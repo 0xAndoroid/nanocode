@@ -22,18 +22,18 @@ use nanocode::{
     hedge::{HedgePolicy, Hedging},
     http::{BoxFuture, Error, Request, Response, Sender},
     session_host::{
-        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox,
-        TurnLog, TurnRecord, TurnState,
+        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox, TurnLog,
+        TurnRecord, TurnState,
     },
 };
 use nanocode_agent::GateLog;
+use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
-use nanocode_tool_host::effects::EffectClass;
-use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
 use nanocode_http::sim::Mutation as HttpMutation;
 use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
+use nanocode_tool_host::effects::EffectClass;
 use serde_json::{Value, json};
 
 mod delivered;
@@ -45,6 +45,7 @@ mod persist;
 mod pinned;
 mod reopened;
 mod retry;
+mod stall;
 
 use crate::{
     antigravitydurable::Gemini,
@@ -86,11 +87,14 @@ pub enum HostInterruptMutation {
     TurnRateLimitUnclassified,
     GenerationEofRetried,
     GenerationEofBeforeSelection,
+    ModelProgressDeadlineDisabled,
     AntigravityFactsJournalOnStore,
     AntigravityFactsResumeExecutes,
     BlindRestart,
     PendingWireDrops,
     BoundaryUnpinned,
+    FirstStartUnpinned,
+    MixedStartPinned,
     ResumableReread,
     RecoveredTurnsDropped,
     GateTurnsUnread,
@@ -100,7 +104,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 23] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -110,11 +114,14 @@ impl HostInterruptMutation {
         Self::TurnRateLimitUnclassified,
         Self::GenerationEofRetried,
         Self::GenerationEofBeforeSelection,
+        Self::ModelProgressDeadlineDisabled,
         Self::AntigravityFactsJournalOnStore,
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
         Self::PendingWireDrops,
         Self::BoundaryUnpinned,
+        Self::FirstStartUnpinned,
+        Self::MixedStartPinned,
         Self::ResumableReread,
         Self::RecoveredTurnsDropped,
         Self::GateTurnsUnread,
@@ -135,11 +142,14 @@ impl HostInterruptMutation {
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
             Self::GenerationEofRetried => "generation_eof_retried",
             Self::GenerationEofBeforeSelection => "generation_eof_before_selection",
+            Self::ModelProgressDeadlineDisabled => "model_progress_deadline_disabled",
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
             Self::PendingWireDrops => "pending_wire_drops",
             Self::BoundaryUnpinned => "boundary_unpinned",
+            Self::FirstStartUnpinned => "first_start_unpinned",
+            Self::MixedStartPinned => "mixed_start_pinned",
             Self::ResumableReread => "resumable_reread",
             Self::RecoveredTurnsDropped => "recovered_turns_dropped",
             Self::GateTurnsUnread => "gate_turns_unread",
@@ -184,6 +194,9 @@ impl HostInterruptMutation {
             Self::GenerationEofBeforeSelection => {
                 client::sim::Mutation::GenerationEofBeforeSelection
             }
+            Self::ModelProgressDeadlineDisabled => {
+                client::sim::Mutation::ModelProgressDeadlineDisabled
+            }
             _ => client::sim::Mutation::None,
         });
         nanocode::claude::sim::mutate(match self {
@@ -192,18 +205,26 @@ impl HostInterruptMutation {
             _ => ClaudeMutation::None,
         });
         nanocode_backend_antigravity::sim::mutate(match self {
-            Self::AntigravityFactsJournalOnStore => nanocode_backend_antigravity::sim::Mutation::FactsJournalOnStore,
-            Self::AntigravityFactsResumeExecutes => nanocode_backend_antigravity::sim::Mutation::FactsResumeExecutes,
+            Self::AntigravityFactsJournalOnStore => {
+                nanocode_backend_antigravity::sim::Mutation::FactsJournalOnStore
+            }
+            Self::AntigravityFactsResumeExecutes => {
+                nanocode_backend_antigravity::sim::Mutation::FactsResumeExecutes
+            }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         });
         nanocode_gates::sim::mutate(match self {
             Self::BoundaryUnpinned => nanocode_gates::sim::Mutation::BoundaryUnpinned,
+            Self::FirstStartUnpinned => nanocode_gates::sim::Mutation::FirstStartUnpinned,
+            Self::MixedStartPinned => nanocode_gates::sim::Mutation::MixedStartPinned,
             Self::ResumableReread => nanocode_gates::sim::Mutation::ResumableReread,
             Self::TakeoverUnclaimed => nanocode_gates::sim::Mutation::TakeoverUnclaimed,
             _ => nanocode_gates::sim::Mutation::None,
         });
         nanocode_agent::gate_log_sim::mutate(match self {
-            Self::RecoveredTurnsDropped => nanocode_agent::gate_log_sim::Mutation::RecoveredTurnsDropped,
+            Self::RecoveredTurnsDropped => {
+                nanocode_agent::gate_log_sim::Mutation::RecoveredTurnsDropped
+            }
             Self::GateTurnsUnread => nanocode_agent::gate_log_sim::Mutation::TurnsUnread,
             Self::FencedLogReused => nanocode_agent::gate_log_sim::Mutation::FencedLogReused,
             _ => nanocode_agent::gate_log_sim::Mutation::None,
@@ -218,7 +239,6 @@ impl HostInterruptMutation {
             _ => nanocode::session_host::inbox_sim::Mutation::None,
         });
     }
-
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -506,13 +526,13 @@ impl Wire {
             Step::Call => Reply::Tool(TOOL, json!({})),
             Step::Answer => Reply::Text(ANSWER),
             Step::Spawn => Reply::Tool(
-                "exec",
-                json!({"code": format!("const spawned = await tools.spawn_agent({{ role: \"worker\", task: \"{CHILD_TASK}\", harness: null, model: null, thinking: null, reasoning_mode: null, output_contract: {{ kind: \"string\" }} }});\ntext(\"spawned \" + spawned.agent_id);")}),
+                "python",
+                json!({"code": format!("spawned = tools.spawn_agent(role=\"worker\", task=\"{CHILD_TASK}\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nprint(\"spawned\", spawned[\"agent_id\"])")}),
             ),
             Step::Wait => Reply::Text(WAITING),
             Step::Submit => Reply::Tool(
-                "exec",
-                json!({"code": format!("const result = await tools.submit_result({{ output: \"{FOUND}\" }});\ntext(JSON.stringify(result));")}),
+                "python",
+                json!({"code": format!("result = tools.submit_result(output=\"{FOUND}\")\nprint(json.dumps(result))")}),
             ),
             Step::Finish => Reply::Text(CHILD_DONE),
         };
@@ -756,7 +776,7 @@ fn assembled_gatelog(
     store: SessionStore,
     facts: Arc<GateFacts>,
 ) -> Result<Nanocode, String> {
-    let tools = Tools::builder()
+    let mut tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
             TOOL,
@@ -767,7 +787,10 @@ fn assembled_gatelog(
         .effect_gate(Arc::clone(&facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>)
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder()
+    if delegated {
+        tools = tools.code_mode_host(crate::simpython::SimPythonHost::code_only());
+    }
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
@@ -895,7 +918,9 @@ async fn gate_interrupted(process: &GateProcess, _wire: &Wire) -> Result<(), Str
             Driven::Finished(record) => format!("a {:?} request", record.state),
             other => format!("{other:?}"),
         };
-        return Err(format!("gatelog drive returned {driven} instead of Interrupted"));
+        return Err(format!(
+            "gatelog drive returned {driven} instead of Interrupted"
+        ));
     };
     if id != REQUEST {
         return Err(format!("the drive interrupted {id} instead of {REQUEST}"));
@@ -908,7 +933,9 @@ async fn gate_interrupted(process: &GateProcess, _wire: &Wire) -> Result<(), Str
         .map(|record| record.map(|record| record.state))
         .map_err(|error| format!("turn: {error}"))?;
     if state != Some(TurnState::Running) {
-        return Err(format!("the host-interrupted request is {state:?} instead of running"));
+        return Err(format!(
+            "the host-interrupted request is {state:?} instead of running"
+        ));
     }
     Ok(())
 }
@@ -1002,7 +1029,9 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                             return Ok((seen, None));
                         }
                     }
-                    gate_finished(&process).await.map(|record| (seen, Some(record)))
+                    gate_finished(&process)
+                        .await
+                        .map(|record| (seen, Some(record)))
                 })
                 .await
             },
@@ -1036,8 +1065,9 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         return (run, calls);
     }
     let Some(record) = record else {
-        run.wrong
-            .push(format!("the request was still open after {EPOCHS_MAX} epochs"));
+        run.wrong.push(format!(
+            "the request was still open after {EPOCHS_MAX} epochs"
+        ));
         return (run, calls);
     };
     if record.state != TurnState::Completed {
@@ -1058,7 +1088,10 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             .map(|(_, body)| body.as_str())
             .unwrap_or_default()
     };
-    let submits = sent.iter().filter(|(step, _)| *step == Step::Submit).count();
+    let submits = sent
+        .iter()
+        .filter(|(step, _)| *step == Step::Submit)
+        .count();
     if case.delegated && submits != 1 {
         run.wrong.push(format!(
             "the interrupted child submitted its result {submits} times instead of once"
@@ -1083,7 +1116,11 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             "the completed tool round ran {lookups} times instead of {expected}"
         ));
     }
-    let rerun = if case.delegated { Step::Submit } else { Step::Answer };
+    let rerun = if case.delegated {
+        Step::Submit
+    } else {
+        Step::Answer
+    };
     let (cut, resent) = (
         case.backend.conversation(body(Step::Interrupt)),
         case.backend.conversation(body(rerun)),
@@ -1126,7 +1163,9 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("reopened {identified} {calls}").as_bytes());
             if let Err(error) = result {
-                wrong.push(format!("reopened Claude (identified={identified}): {error}"));
+                wrong.push(format!(
+                    "reopened Claude (identified={identified}): {error}"
+                ));
             }
         }
     }
@@ -1138,6 +1177,12 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
         };
     }
     if let Err(error) = retry::verify(seed) {
+        wrong.push(error);
+    }
+    if let Err(error) = stall::verify(seed) {
+        wrong.push(error);
+    }
+    if let Err(error) = pinned::verify_boundaries(seed) {
         wrong.push(error);
     }
     let cases = BACKENDS
@@ -1163,7 +1208,10 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
         stats.interrupts += case.interrupts();
         stats.failures += case.failures;
         stats.model_calls += calls;
-        digest = fnv(digest, format!("{case:?} {} {calls}", run.epochs).as_bytes());
+        digest = fnv(
+            digest,
+            format!("{case:?} {} {calls}", run.epochs).as_bytes(),
+        );
         if case.facts_only {
             stats.facts_only += 1;
             stats.facts_only_epochs += run.epochs;

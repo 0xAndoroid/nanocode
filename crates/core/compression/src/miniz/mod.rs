@@ -109,7 +109,6 @@ fn zlib_header(parsing: Parsing, probes: u32) -> [u8; 2] {
 pub struct Writer {
     compressor: Compressor,
     output: Vec<u8>,
-    buffered: usize,
 }
 
 impl Writer {
@@ -117,24 +116,21 @@ impl Writer {
         Self {
             compressor: Compressor::new(level.settings(format)),
             output: Vec::new(),
-            buffered: 0,
         }
     }
 
     pub fn write(&mut self, data: &[u8]) {
         let mut source = 0;
         while source < data.len() {
-            self.buffered = 0;
-            let progress = self.run(&data[source..], WRITER_BUFFER_BYTES, Flush::None);
+            let progress = self.run(&data[source..], Flush::None);
             assert!(progress.consumed != 0 || progress.written != 0);
-            assert!(!progress.stream_end);
+            assert!(progress.completed == Flush::None);
             source += progress.consumed;
         }
     }
 
     pub fn flush(&mut self) -> Vec<u8> {
-        self.run(&[], WRITER_BUFFER_BYTES - self.buffered, Flush::Sync);
-        self.drain(Flush::None);
+        self.drain(Flush::Sync);
         core::mem::take(&mut self.output)
     }
 
@@ -145,21 +141,20 @@ impl Writer {
 
     fn drain(&mut self, flush: Flush) {
         loop {
-            self.buffered = 0;
-            if self.run(&[], WRITER_BUFFER_BYTES, flush).written == 0 {
+            let progress = self.run(&[], flush);
+            if progress.completed == flush {
                 return;
             }
+            assert_ne!(progress.written, 0);
         }
     }
 
-    fn run(&mut self, input: &[u8], space: usize, flush: Flush) -> compressor::Progress {
+    fn run(&mut self, input: &[u8], flush: Flush) -> compressor::Progress {
         let mut sink = Sink {
             bytes: &mut self.output,
-            space,
+            space: WRITER_BUFFER_BYTES,
         };
-        let progress = self.compressor.deflate(input, &mut sink, flush);
-        self.buffered += progress.written;
-        progress
+        self.compressor.deflate(input, &mut sink, flush)
     }
 }
 
@@ -188,7 +183,7 @@ pub fn compress_to_vec(data: &[u8], level: Level, format: Format) -> Vec<u8> {
         };
         let progress = compressor.deflate(&data[source..], &mut sink, Flush::Finish);
         source += progress.consumed;
-        if progress.stream_end {
+        if progress.completed == Flush::Finish {
             return output;
         }
         if capacity - output.len() < VEC_SPACE_BYTES_MIN {

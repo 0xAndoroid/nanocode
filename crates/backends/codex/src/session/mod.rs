@@ -159,12 +159,15 @@ impl CommittedSession {
             workspace: self.model.workspace().to_owned(),
             base_instructions: None,
             request_prefix: Some(Arc::clone(self.model.shared_request_prefix())),
+            host_binding: self.model.host_binding.clone(),
+            request_prefix_settings: self.model.prefix_settings().map(str::to_owned),
             canonical_context: self.model.canonical_context().clone(),
             history: self.model.history(),
             client_authored: self.model.client_authored().clone(),
             context_snapshot: Some(self.model.context_baseline().clone()),
             context_usage: Some(self.model.context_usage()),
             reasoning: self.model.reasoning().clone(),
+            context_step: self.model.context_step(),
             thinking: Some(self.thinking),
             service_tier: Some(self.service_tier),
             reasoning_mode: Some(self.reasoning_mode),
@@ -185,6 +188,8 @@ pub(crate) struct ContextUsage {
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct SessionSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     version: u32,
     model: String,
     lineage_id: String,
@@ -194,6 +199,8 @@ pub struct SessionSnapshot {
     base_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_prefix: Option<Arc<[ResponseItem]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_prefix_settings: Option<String>,
     canonical_context: ResponseItem,
     #[serde(with = "shared_history")]
     history: ResponseHistory,
@@ -205,6 +212,11 @@ pub struct SessionSnapshot {
     context_usage: Option<ContextUsage>,
     #[serde(default)]
     reasoning: crate::reasoning::ReasoningState,
+    #[serde(
+        default,
+        skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+    )]
+    context_step: u8,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking: Option<crate::Thinking>,
@@ -236,7 +248,7 @@ fn content_text(content: &[crate::client::ContentItem]) -> String {
             crate::client::ContentItem::InputImage { .. }
             | crate::client::ContentItem::InputImageFile { .. } => "[image]".to_owned(),
             crate::client::ContentItem::InputAudio { .. } => "[audio]".to_owned(),
-            crate::client::ContentItem::InputFile { .. } => "[document]".to_owned(),
+            crate::client::ContentItem::InputFile { .. } => "[file]".to_owned(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -254,7 +266,7 @@ fn output_text(output: &crate::client::FunctionOutputBody) -> String {
                     "[image]".to_owned()
                 }
                 crate::client::FunctionOutputContent::InputAudio { .. } => "[audio]".to_owned(),
-                crate::client::FunctionOutputContent::InputFile { .. } => "[document]".to_owned(),
+                crate::client::FunctionOutputContent::InputFile { .. } => "[file]".to_owned(),
                 crate::client::FunctionOutputContent::EncryptedContent { .. } => {
                     "[encrypted content]".to_owned()
                 }
@@ -379,11 +391,13 @@ impl SessionSnapshot {
         prompt_cache_key: String,
         workspace: String,
         request_prefix: Option<Arc<[ResponseItem]>>,
+        request_prefix_settings: Option<String>,
         canonical_context: ResponseItem,
         history: ResponseHistory,
         client_authored: std::collections::BTreeSet<String>,
         settings: Option<crate::durability::Settings>,
         reasoning: crate::reasoning::ReasoningState,
+        context_step: u8,
     ) -> Self {
         Self {
             version: SESSION_SNAPSHOT_VERSION,
@@ -393,18 +407,31 @@ impl SessionSnapshot {
             workspace,
             base_instructions: None,
             request_prefix,
+            request_prefix_settings,
+            host_binding: None,
             canonical_context,
             history,
             client_authored,
             context_snapshot: None,
             context_usage: None,
             reasoning,
+            context_step,
             thinking: settings.map(|settings| settings.thinking),
             service_tier: settings.map(|settings| settings.service_tier),
             reasoning_mode: settings.map(|settings| settings.reasoning_mode),
             continuation: None,
             continuation_policy: None,
         }
+    }
+
+    pub(crate) fn with_cut(
+        mut self,
+        binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
+        baseline: Option<ContextBaseline>,
+    ) -> Self {
+        self.host_binding = binding;
+        self.context_snapshot = baseline;
+        self
     }
 
     pub(crate) fn continuing(mut self, continuation: Option<(String, usize)>) -> Self {
@@ -428,6 +455,7 @@ impl SessionSnapshot {
         use crate::durability::CodexDecision;
         let mut seeded = vec![
             CodexDecision::Template {
+                host_binding: self.host_binding.clone(),
                 request: serde_json::value::to_raw_value(&serde_json::json!({
                     "model": self.model,
                     "prompt_cache_key": self.prompt_cache_key,
@@ -438,6 +466,7 @@ impl SessionSnapshot {
                     crate::client::session::TOOL_OUTPUT_TOKEN_LIMIT,
                     crate::model::run::spawned_tool_output_tokens,
                 ),
+                settings: self.request_prefix_settings.clone(),
             },
             CodexDecision::Context {
                 workspace: self.workspace.clone(),
@@ -457,6 +486,9 @@ impl SessionSnapshot {
                 self.service_tier.unwrap_or_default(),
                 self.reasoning_mode.unwrap_or_default(),
             )));
+        }
+        if self.context_step != 0 {
+            seeded.push(CodexDecision::ContextStep(self.context_step));
         }
         if self.reasoning != crate::reasoning::ReasoningState::default() {
             seeded.push(CodexDecision::Reasoning(self.reasoning.clone()));
@@ -627,8 +659,13 @@ impl SessionSnapshot {
                             (previous_response_id.as_str(), *delta_start)
                         }),
                     self.continuation_policy,
+                    self.context_step,
                 )?;
+                checkpoint.host_binding.clone_from(&self.host_binding);
                 checkpoint.restore_reasoning(self.reasoning.clone());
+                checkpoint.restore_prefix_settings(
+                    self.request_prefix_settings.as_deref().map(Arc::from),
+                );
                 if let Some(usage) = self.context_usage.as_ref() {
                     checkpoint.restore_context_usage(usage);
                 }
@@ -646,6 +683,7 @@ impl SessionSnapshot {
             client_authored: self.client_authored,
             context_baseline: self.context_snapshot,
             reasoning: self.reasoning,
+            context_step: self.context_step,
             checkpoint,
         })
     }
@@ -661,5 +699,6 @@ pub(crate) struct SessionResume {
     pub(crate) client_authored: std::collections::BTreeSet<String>,
     pub(crate) context_baseline: Option<ContextBaseline>,
     pub(crate) reasoning: crate::reasoning::ReasoningState,
+    pub(crate) context_step: u8,
     pub(crate) checkpoint: Option<ModelCheckpoint>,
 }

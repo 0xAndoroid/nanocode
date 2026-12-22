@@ -63,24 +63,69 @@ impl Serialize for RecordedModelResult {
     }
 }
 
+pub(super) const STEER_CUT: &str = "a steer preempted this model call";
+
+pub(super) enum RecordedModelStep {
+    Result(RecordedModelResult),
+    Refused,
+}
+
+impl<'de> Deserialize<'de> for RecordedModelStep {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Refusal {
+            refused: Option<String>,
+        }
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let refusal: Refusal = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        match refusal.refused {
+            Some(_) => Ok(Self::Refused),
+            None => serde_json::from_str(raw.get())
+                .map(Self::Result)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 pub(super) struct ModelCallOutcome {
+    pub(super) replayed: bool,
     pub(super) request: RequestHistory,
     pub(super) response: TurnResult,
     pub(super) transport_continuation_valid: bool,
     pub(super) server_reasoning_included: bool,
     pub(super) images_omitted: bool,
+    pub(super) audio_omitted: bool,
+    pub(super) files_omitted: bool,
 }
 
 impl ModelRun {
+    pub(super) fn fact_tool_tokens(&self) -> usize {
+        history_tool_output_tokens(
+            self.model,
+            tool_output_tokens(self.model, self.config.custom_tool_output_tokens),
+            self.context_source
+                .session_context()
+                .settings
+                .tool_output_max_chars,
+        )
+    }
+
     pub(super) async fn perform_model_call(
         &mut self,
         call_index: u32,
-        workspace: &str,
-        conversation: &ConversationState,
-        factory: &ResponsesAttemptFactory,
-        admitted: Option<crate::agent::ExecutionStep<RecordedModelResult>>,
+        (workspace, conversation, factory, prefix_settings, host_binding): (
+            &str,
+            &ConversationState,
+            &ResponsesAttemptFactory,
+            Option<&str>,
+            Option<&StagedToolDescription>,
+        ),
+        admitted: Option<crate::agent::ExecutionStep<RecordedModelStep>>,
         refusal_nudged: &mut bool,
-    ) -> Result<ModelCallOutcome> {
+        steered: std::pin::Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<Option<ModelCallOutcome>> {
         let step_id = model_step_id(call_index);
         let model = self.model;
         let thinking = self.thinking;
@@ -131,10 +176,7 @@ impl ModelRun {
         let trace = trace_content_enabled().then(|| span.clone());
         let execution_steps = self.execution_steps.clone();
         let facts = execution_steps.as_ref().and_then(ExecutionSteps::facts);
-        let history_tokens = history_tool_output_tokens(
-            model,
-            tool_output_tokens(model, self.config.custom_tool_output_tokens),
-        );
+        let history_tokens = self.fact_tool_tokens();
         if let Some(facts) = facts.filter(|facts| !facts.replays()) {
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(model.as_str()));
@@ -142,9 +184,11 @@ impl ModelRun {
             super::facts::sync_facts(
                 facts,
                 super::facts::FactRequest {
+                    host_binding: host_binding.cloned(),
                     template,
                     tool_output_tokens: history_tokens,
                     prefix: factory.profile().shared_prefix(),
+                    prefix_settings: prefix_settings.map(Arc::from),
                     sent: sent.full().clone(),
                     turn: execution_steps
                         .as_ref()
@@ -198,7 +242,7 @@ impl ModelRun {
                 Some(admitted) => admitted,
                 None => {
                     steps
-                        .begin::<_, RecordedModelResult>(&step_id, "model_call", &())
+                        .begin::<_, RecordedModelStep>(&step_id, "model_call", &())
                         .await?
                 }
             };
@@ -209,7 +253,12 @@ impl ModelRun {
                     ));
                 }
                 crate::agent::ExecutionStep::Execute => None,
-                crate::agent::ExecutionStep::Replay(mut output) => {
+                crate::agent::ExecutionStep::Replay(RecordedModelStep::Refused) => {
+                    return self
+                        .model_call_cut(call_index, (&step_id, false), started_at, &span)
+                        .await;
+                }
+                crate::agent::ExecutionStep::Replay(RecordedModelStep::Result(mut output)) => {
                     output.response.restore_derived_fields();
                     Some(output)
                 }
@@ -217,8 +266,17 @@ impl ModelRun {
         } else {
             None
         };
+        let cuttable = execution_steps.as_ref().is_none_or(|steps| {
+            steps
+                .facts()
+                .is_some_and(crate::durability::CodexFacts::keeps_only_facts)
+                || crate::formats::model_cut_written()
+                || crate::sim::mutated(crate::sim::Mutation::CutUngated)
+        });
         let replayed = recovered.is_some();
         let mut images_omitted = false;
+        let mut audio_omitted = false;
+        let mut files_omitted = false;
         let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) =
             recovered
         {
@@ -226,77 +284,102 @@ impl ModelRun {
                 && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
             (output, continues, intact_tool_results(&sent))
         } else {
-            let mut current = sent.clone();
-            let request = build(&inline_images(&self.images, current.clone()).await?)
-                .with_input_trace(trace.clone());
-            let preparation_ns = elapsed_ns(started_at);
-            let mut outcome = self.client.execute(request).instrument(span.clone()).await;
-            let mut empty_retries = 0_u32;
-            let max_empty_retries = STREAM_MAX_RETRIES.min(2);
-            while let Err(error) = &outcome
-                && error
-                    .responses_error()
-                    .is_some_and(ResponsesError::is_empty_incomplete)
-                && advance_empty_incomplete_retry(
-                    &mut current,
-                    &mut empty_retries,
-                    max_empty_retries,
-                    &mut images_omitted,
-                )
-            {
+            let network = async {
+                let mut current = sent.clone();
                 let request = build(&inline_images(&self.images, current.clone()).await?)
                     .with_input_trace(trace.clone());
-                outcome = self.client.execute(request).instrument(span.clone()).await;
-            }
-            let mut cut = Vec::new();
-            let mut cuts = 0;
-            while cuts < STREAM_MAX_RETRIES
-                && let Err(error) = &outcome
-                && let Some(items) = error.responses_error().and_then(ResponsesError::cut_output)
-            {
-                cuts += 1;
-                append_cut_output(&mut current, &mut cut, items);
-                let request = build(&inline_images(&self.images, current.clone()).await?)
-                    .with_input_trace(trace.clone());
-                outcome = self.client.execute(request).instrument(span.clone()).await;
-            }
-            if self.config.headless_tuning()
-                && !*refusal_nudged
-                && outcome.as_ref().is_err_and(|error| {
-                    error
+                let preparation_ns = elapsed_ns(started_at);
+                let mut outcome = self.client.execute(request).instrument(span.clone()).await;
+                let mut empty_retries = 0_u32;
+                let max_empty_retries = STREAM_MAX_RETRIES.min(2);
+                while let Err(error) = &outcome
+                    && error
                         .responses_error()
-                        .is_some_and(ResponsesError::is_content_filter)
-                })
-            {
-                *refusal_nudged = true;
-                nanocode_trace::info!(
-                    target: "nanocode",
-                    model_call_index = call_index,
-                    "headless model call ended with content_filter in an authorized sandbox; continuing once"
-                );
-                current.clear_continuation();
-                current.push(ResponseItem::message(
-                    crate::client::responses::MessageRole::User,
-                    [crate::client::responses::ContentItem::input_text(
-                        nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
-                    )],
-                ));
-                let request = build(&inline_images(&self.images, current.clone()).await?)
-                    .with_input_trace(trace.clone());
-                outcome = self.client.execute(request).instrument(span.clone()).await;
-            }
-            images_omitted &= outcome.is_ok();
+                        .is_some_and(ResponsesError::is_empty_incomplete)
+                    && advance_empty_incomplete_retry(
+                        &mut current,
+                        &mut empty_retries,
+                        max_empty_retries,
+                        &mut images_omitted,
+                        &mut audio_omitted,
+                        &mut files_omitted,
+                    )
+                {
+                    let request = build(&inline_images(&self.images, current.clone()).await?)
+                        .with_input_trace(trace.clone());
+                    outcome = self.client.execute(request).instrument(span.clone()).await;
+                }
+                let mut cut = Vec::new();
+                let mut cuts = 0;
+                while cuts < STREAM_MAX_RETRIES
+                    && let Err(error) = &outcome
+                    && let Some(items) =
+                        error.responses_error().and_then(ResponsesError::cut_output)
+                {
+                    cuts += 1;
+                    append_cut_output(&mut current, &mut cut, items);
+                    let request = build(&inline_images(&self.images, current.clone()).await?)
+                        .with_input_trace(trace.clone());
+                    outcome = self.client.execute(request).instrument(span.clone()).await;
+                }
+                if self.config.headless_tuning()
+                    && !self
+                        .context_source
+                        .session_context()
+                        .settings
+                        .exact_instructions
+                    && !*refusal_nudged
+                    && outcome.as_ref().is_err_and(|error| {
+                        error
+                            .responses_error()
+                            .is_some_and(ResponsesError::is_content_filter)
+                    })
+                {
+                    *refusal_nudged = true;
+                    nanocode_trace::info!(
+                        target: "nanocode",
+                        model_call_index = call_index,
+                        "headless model call ended with content_filter in an authorized sandbox; continuing once"
+                    );
+                    current.clear_continuation();
+                    current.push(ResponseItem::message(
+                        crate::client::responses::MessageRole::User,
+                        [crate::client::responses::ContentItem::input_text(
+                            nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
+                        )],
+                    ));
+                    let request = build(&inline_images(&self.images, current.clone()).await?)
+                        .with_input_trace(trace.clone());
+                    outcome = self.client.execute(request).instrument(span.clone()).await;
+                }
+                images_omitted &= outcome.is_ok();
+                audio_omitted &= outcome.is_ok();
+                files_omitted &= outcome.is_ok();
+                Ok::<_, NanocodeError>((current, cut, preparation_ns, outcome))
+            };
+            let raced = if cuttable {
+                nanocode_sync::select! {
+                    raced = network => Some(raced),
+                    () = steered => None,
+                }
+            } else {
+                Some(network.await)
+            };
+            let Some(raced) = raced else {
+                return self
+                    .model_call_cut(call_index, (&step_id, true), started_at, &span)
+                    .await;
+            };
+            let (current, cut, preparation_ns, outcome) = raced?;
             let success = match outcome {
                 Ok(success) => success,
                 Err(error) => {
                     span.record("status", "failed");
                     span.record("otel.status_code", "ERROR");
                     span.record("duration_ns", elapsed_ns(started_at));
-                    return self.model_call_failed(
-                        call_index,
-                        started_at,
-                        NanocodeError::from(error),
-                    );
+                    return self
+                        .model_call_failed(call_index, started_at, NanocodeError::from(error))
+                        .map(Some);
                 }
             };
             let attempt = success.attempt();
@@ -410,13 +493,47 @@ impl ModelRun {
                 tool_results: &carried_results,
             },
         )?;
-        Ok(ModelCallOutcome {
+        Ok(Some(ModelCallOutcome {
             request: request_history,
             response,
+            replayed,
             transport_continuation_valid,
             server_reasoning_included,
             images_omitted,
-        })
+            audio_omitted,
+            files_omitted,
+        }))
+    }
+
+    async fn model_call_cut(
+        &mut self,
+        call_index: u32,
+        (step_id, settle): (&str, bool),
+        started_at: Instant,
+        span: &nanocode_trace::Span,
+    ) -> Result<Option<ModelCallOutcome>> {
+        let duration_ns = elapsed_ns(started_at);
+        span.record("status", "preempted");
+        span.record("duration_ns", duration_ns);
+        self.stats.model_duration_ns += duration_ns;
+        if settle
+            && !crate::sim::mutated(crate::sim::Mutation::CutUnsettled)
+            && let Some(steps) = &self.execution_steps
+        {
+            steps
+                .complete_model(step_id, &serde_json::json!({ "refused": STEER_CUT }))
+                .await?;
+        }
+        self.events.emit(
+            AgentEventKind::ModelCallFailed,
+            ModelCallFailed {
+                call_index,
+                model: self.model.as_str(),
+                duration_ns,
+                error: STEER_CUT,
+            },
+        )?;
+        Ok(None)
     }
 
     pub(super) fn model_call_failed<T>(
@@ -454,17 +571,24 @@ pub(super) fn validate_provider_response_id(response_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn unsupported_tool_message(tools: &ToolRuntime, call: &CodeCall) -> Option<String> {
+pub(super) fn unsupported_tool_message(
+    tools: &ToolRuntime,
+    call: &CodeCall,
+    settings: &nanocode_home::SessionSettings,
+) -> Option<String> {
     let qualified_name = qualified_tool_name(call);
-    if (call.namespace.is_none() && matches!(call.name.as_str(), "exec" | "wait"))
-        || tools.contains(&qualified_name)
-    {
+    if tools.can_call_direct(&qualified_name) {
         return None;
+    }
+    if let Some(message) =
+        nanocode_tool_host::__private::python_only_refusal(&qualified_name, settings)
+    {
+        return Some(message);
     }
     Some(match &call.kind {
         CodeCallKind::Custom => format!("unsupported custom tool call: {qualified_name}"),
         CodeCallKind::Function => format!("unsupported call: {qualified_name}"),
-        CodeCallKind::ToolSearch => return None,
+        CodeCallKind::ToolSearch => "unsupported tool search".to_owned(),
     })
 }
 
@@ -527,11 +651,11 @@ pub(super) fn owned_code_context(
     host_context: Option<&str>,
     instruction_revision: Option<u64>,
 ) -> Result<Option<OwnedToolContext>> {
-    if call.name != "exec" {
+    if call.name != nanocode_tool_host::code_mode::PYTHON_TOOL_NAME {
         return Ok(None);
     }
     let history = history.ok_or(NanocodeError::MalformedResponse {
-        detail: "exec call did not have an owned history snapshot",
+        detail: "python call did not have an owned history snapshot",
     })?;
     Ok(Some(
         OwnedToolContext::new(
@@ -788,6 +912,8 @@ pub(super) fn sent_history(
     config: &ModelConfig,
 ) -> RequestHistory {
     let sent = evict_images(history, model);
+    let sent = evict_audio(&sent, config);
+    let sent = evict_files(&sent, config);
     if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
         omit_reasoning(&sent)
     } else {
@@ -818,9 +944,10 @@ pub(super) fn model_tools(
     config: &ModelConfig,
     model: Model,
     session_id: &str,
+    settings: &nanocode_home::SessionSettings,
 ) -> Vec<ToolDefinition> {
     let (mut tool_specs, _) = model_tool_contract(tools, session_id);
-    append_web_search(tools, config, model, &mut tool_specs);
+    append_web_search(tools, config, model, settings, &mut tool_specs);
     tool_specs
 }
 
@@ -829,23 +956,24 @@ pub(super) fn try_model_tools(
     config: &ModelConfig,
     model: Model,
     session_id: &str,
+    settings: &nanocode_home::SessionSettings,
 ) -> Result<Vec<ToolDefinition>> {
     let (mut tool_specs, _) =
         try_model_tool_contract(tools, session_id).map_err(NanocodeError::InvalidRequest)?;
-    append_web_search(tools, config, model, &mut tool_specs);
+    append_web_search(tools, config, model, settings, &mut tool_specs);
     Ok(tool_specs)
 }
 
-fn append_web_search(
+pub(super) fn append_web_search(
     tools: &ToolRuntime,
     config: &ModelConfig,
     model: Model,
+    settings: &nanocode_home::SessionSettings,
     tool_specs: &mut Vec<ToolDefinition>,
 ) {
-    if tools.web_search_enabled()
-        && !model.uses_responses_lite()
-        && config.responses_gateway.is_none()
-        && config.chat_gateway.is_none()
+    use crate::builtin_tools::{CodexWebMode, codex_web_mode};
+    if codex_web_mode(tools.web_search_enabled(), config, model, settings)
+        == CodexWebMode::NativeResponsesSearch
     {
         tool_specs.push(ToolDefinition::web_search(true));
     }
@@ -901,10 +1029,10 @@ pub(super) fn attempt_factory(
     prompt_cache: &ModelPromptCache,
     model: Model,
     tools: &ToolRuntime,
-    config: &ModelConfig,
+    (config, settings): (&ModelConfig, &nanocode_home::SessionSettings),
 ) -> Result<ResponsesAttemptFactory> {
     let system_prompt = config.base_system_prompt();
-    let tool_specs = try_model_tools(tools, config, model, events.request_id())?;
+    let tool_specs = try_model_tools(tools, config, model, events.request_id(), settings)?;
     let (tool_specs, system_prompt) = transformed_prefix(
         tool_specs,
         &system_prompt,
@@ -988,6 +1116,8 @@ fn advance_empty_incomplete_retry(
     empty_retries: &mut u32,
     max_empty_retries: u32,
     images_omitted: &mut bool,
+    audio_omitted: &mut bool,
+    files_omitted: &mut bool,
 ) -> bool {
     if *empty_retries == 0 && *empty_retries < max_empty_retries {
         *empty_retries += 1;
@@ -997,6 +1127,16 @@ fn advance_empty_incomplete_retry(
     if !*images_omitted && let Some(omitted) = omit_images(current) {
         *current = omitted;
         *images_omitted = true;
+        return true;
+    }
+    if !*audio_omitted && let Some(omitted) = omit_audio(current) {
+        *current = omitted;
+        *audio_omitted = true;
+        return true;
+    }
+    if !*files_omitted && let Some(omitted) = omit_files(current) {
+        *current = omitted;
+        *files_omitted = true;
         return true;
     }
     if *empty_retries < max_empty_retries {
@@ -1061,6 +1201,8 @@ mod tests {
 
         let mut retries = 0;
         let mut images_omitted = false;
+        let mut audio_omitted = false;
+        let mut files_omitted = false;
         let max_retries = STREAM_MAX_RETRIES.min(2);
 
         assert!(advance_empty_incomplete_retry(
@@ -1068,9 +1210,13 @@ mod tests {
             &mut retries,
             max_retries,
             &mut images_omitted,
+            &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert_eq!(retries, 1);
         assert!(!images_omitted);
+        assert!(!audio_omitted);
+        assert!(!files_omitted);
         assert_eq!(current.previous_response_id(), None);
         assert_eq!(current.incremental_start(), 0);
 
@@ -1079,6 +1225,8 @@ mod tests {
             &mut retries,
             max_retries,
             &mut images_omitted,
+            &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert_eq!(retries, 2);
 
@@ -1087,6 +1235,8 @@ mod tests {
             &mut retries,
             max_retries,
             &mut images_omitted,
+            &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert_eq!(retries, 2);
     }
@@ -1099,6 +1249,8 @@ mod tests {
         ]);
         let mut retries = 0;
         let mut images_omitted = false;
+        let mut audio_omitted = false;
+        let mut files_omitted = false;
         let max_retries = STREAM_MAX_RETRIES.min(2);
 
         assert!(advance_empty_incomplete_retry(
@@ -1106,6 +1258,8 @@ mod tests {
             &mut retries,
             max_retries,
             &mut images_omitted,
+            &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert!(!images_omitted);
         assert_eq!(retries, 1);
@@ -1117,6 +1271,8 @@ mod tests {
             &mut retries,
             max_retries,
             &mut images_omitted,
+            &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert!(images_omitted);
         assert_eq!(retries, 1);

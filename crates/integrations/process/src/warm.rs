@@ -16,7 +16,15 @@ use nanocode_sync::{Atom, Inbox, Slot};
 
 use super::{SessionEnvironment, process, selection::Shell};
 
-static POOL: OnceLock<Pool> = OnceLock::new();
+const WARM_PPID_VAR: &str = "PSH_WARM_PPID";
+
+static POOL: OnceLock<Option<Pool>> = OnceLock::new();
+
+extern "C" fn shutdown_pool() {
+    if let Some(Some(pool)) = POOL.get() {
+        pool.shutdown();
+    }
+}
 
 pub(super) async fn spawn(
     script: &str,
@@ -29,7 +37,9 @@ pub(super) async fn spawn(
         return None;
     }
     let (moved, base): (Vec<_>, Vec<_>) = environment.iter().cloned().partition(|(name, _)| {
-        SessionEnvironment::controls(name) || name == super::foreground::MARK_VARIABLE
+        SessionEnvironment::controls(name)
+            || name == super::foreground::MARK_VARIABLE
+            || name == WARM_PPID_VAR
     });
     let mut input = Vec::with_capacity(script.len() + 128);
     for (name, value) in &moved {
@@ -40,7 +50,16 @@ pub(super) async fn spawn(
     }
     input.push(0);
     input.extend_from_slice(script.as_bytes());
-    let pool = POOL.get_or_init(Pool::new);
+    let pool = POOL
+        .get_or_init(|| {
+            nanocode_sys::unix::on_exit(shutdown_pool)
+                .ok()
+                .map(|()| Pool::new())
+        })
+        .as_ref()?;
+    if pool.closed.load(Ordering::SeqCst) {
+        return None;
+    }
     let (lane, evicted) = pool.lane(shell, login, workdir, &base);
     let (taken, discarded) = lane.take(pool);
     let fill = lane.count.load(Ordering::Relaxed) < lane.depth.load(Ordering::Relaxed)
@@ -125,7 +144,7 @@ impl Idle {
             },
             pid,
             true,
-        );
+        )?;
         if !ready {
             let mut marker = [0_u8; 1];
             stdout.read_exact(&mut marker).await?;
@@ -219,16 +238,19 @@ impl Lane {
 
     fn launch(&self) -> io::Result<Idle> {
         let workdir = identity(&self.workdir).ok_or_else(|| io::Error::other("workdir is gone"))?;
-        let mut child = Command::new(&self.shell)
+        let mut command = Command::new(&self.shell);
+        let mut child = command
             .args(&self.args)
             .current_dir(&self.workdir)
             .env_clear()
             .envs(self.environment.iter().cloned())
+            .env(WARM_PPID_VAR, std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()?;
+        drop(command);
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -266,6 +288,7 @@ struct Pool {
     total: AtomicUsize,
     limit: usize,
     epoch: Instant,
+    closed: AtomicBool,
 }
 
 impl Pool {
@@ -275,6 +298,15 @@ impl Pool {
             total: AtomicUsize::new(0),
             limit: std::thread::available_parallelism().map_or(1, usize::from),
             epoch: Instant::now(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let lanes = self.lanes.update(std::mem::take);
+        for lane in lanes {
+            lane.drain(self).into_iter().for_each(Idle::kill);
         }
     }
 
@@ -338,6 +370,9 @@ impl Pool {
 
     fn fill(&self, lane: &Arc<Lane>) {
         loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
             let depth = lane.depth.load(Ordering::Relaxed);
             if lane
                 .count
@@ -366,9 +401,10 @@ impl Pool {
                     return;
                 }
             }
-            if !self
-                .lanes
-                .read(|lanes| lanes.iter().any(|listed| Arc::ptr_eq(listed, lane)))
+            if self.closed.load(Ordering::SeqCst)
+                || !self
+                    .lanes
+                    .read(|lanes| lanes.iter().any(|listed| Arc::ptr_eq(listed, lane)))
             {
                 lane.drain(self).into_iter().for_each(Idle::kill);
                 return;

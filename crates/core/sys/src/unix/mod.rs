@@ -48,6 +48,63 @@ pub fn read(fd: impl AsFd, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(read)
 }
 
+pub fn euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+pub const UNIX_SUN_PATH_MAX: usize = if cfg!(target_vendor = "apple") {
+    103
+} else {
+    107
+};
+
+#[repr(C)]
+struct SockaddrUn {
+    #[cfg(target_vendor = "apple")]
+    sun_len: u8,
+    sun_family: libc::sa_family_t,
+    sun_path: [u8; UNIX_SUN_PATH_MAX + 1],
+}
+
+pub struct BoundUnixSocket {
+    fd: OwnedFd,
+}
+
+impl BoundUnixSocket {
+    pub fn bind(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.contains(&0) || bytes.len() > UNIX_SUN_PATH_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Unix socket pathname",
+            ));
+        }
+        let length = std::mem::offset_of!(SockaddrUn, sun_path) + bytes.len() + 1;
+        let mut addr = SockaddrUn {
+            #[cfg(target_vendor = "apple")]
+            sun_len: u8::try_from(length).expect("sockaddr_un is short"),
+            sun_family: libc::sa_family_t::try_from(libc::AF_UNIX).expect("AF_UNIX fits"),
+            sun_path: [0; UNIX_SUN_PATH_MAX + 1],
+        };
+        addr.sun_path[..bytes.len()].copy_from_slice(bytes);
+        let length = libc::socklen_t::try_from(length).expect("sockaddr_un is short");
+        let fd = poll::stream_socket(libc::AF_UNIX)?;
+        checked(unsafe { libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), length) })?;
+        Ok(Self { fd })
+    }
+
+    pub fn listen(self) -> io::Result<std::os::unix::net::UnixListener> {
+        #[cfg(target_os = "android")]
+        const BACKLOG: libc::c_int = 128;
+        #[cfg(not(target_os = "android"))]
+        const BACKLOG: libc::c_int = -1;
+        checked(unsafe { libc::listen(self.fd.as_raw_fd(), BACKLOG) })?;
+        Ok(std::os::unix::net::UnixListener::from(self.fd))
+    }
+}
+
 pub fn set_close_on_exec(fd: impl AsFd, close: bool) -> io::Result<()> {
     let flags = if close { libc::FD_CLOEXEC } else { 0 };
     checked(unsafe { libc::fcntl(raw(&fd), libc::F_SETFD, flags) }).map(drop)
@@ -237,6 +294,31 @@ pub fn open_pseudoterminal() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((controller, unsafe { OwnedFd::from_raw_fd(terminal) }))
 }
 
+pub fn peek_exit(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid writes a siginfo_t, or leaves the zeroed PID on WNOHANG.
+    let info = unsafe {
+        checked(libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ))?;
+        info.assume_init()
+    };
+    // SAFETY: WEXITED selects the child-status fields of siginfo_t.
+    let (child, status) = unsafe { (info.si_pid(), info.si_status()) };
+    Ok((child != 0).then(|| {
+        std::process::ExitStatus::from_raw(if info.si_code == libc::CLD_EXITED {
+            status << 8
+        } else {
+            status
+        })
+    }))
+}
+
 pub fn lead_session(command: &mut Command, default_signals: &'static [libc::c_int]) {
     let lead = move || -> io::Result<()> {
         for &signal in default_signals {
@@ -376,4 +458,31 @@ pub fn receive_descriptor(socket: impl AsFd) -> io::Result<Option<OwnedFd>> {
         header = unsafe { libc::CMSG_NXTHDR(&raw const message, header) };
     }
     Ok(found)
+}
+
+pub fn on_exit(handler: extern "C" fn()) -> io::Result<()> {
+    if unsafe { libc::atexit(handler) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("atexit failed"))
+    }
+}
+
+pub fn parent_pid() -> u32 {
+    unsafe { libc::getppid() as u32 }
+}
+
+pub fn readable_before_exit(input: BorrowedFd<'_>, parent: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut descriptors = [input, parent].map(|fd| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        match checked(unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) }) {
+            Ok(_) => return Ok(descriptors[0].revents != 0),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }

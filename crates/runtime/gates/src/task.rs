@@ -1,7 +1,8 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use nanocode_durability_core::{Append, Replay, Snapshot, StoredFact};
+use nanocode_durability_core::{Replay, Snapshot, StoredFact};
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass,
     Key, LiveContext, Outcome, Session, Status, ValueKind,
@@ -10,23 +11,40 @@ use nanocode_sync::{Actor, AtomMap};
 
 use crate::effects::{Tools, Workspace};
 use crate::extract::Extract;
-use crate::facts::Frontier;
+use crate::facts::{AppendReceipt, FactWrite, Frontier, PromptWrite};
 use crate::open::{Recovery, Unresolved};
 use crate::writer::{Batch, GateSession, GatesError, Policy, Resumable};
 
 macro_rules! owned {
     ($task:expr, |$session:ident| $body:expr) => {
+        owned!($task, run, |$session| $body)
+    };
+    ($task:expr, $method:ident, |$session:ident| $body:expr) => {
         $task
             .actor
-            .run(move |$session: &mut GateSession| Box::pin(async move { $body }))
+            .$method(move |$session: &mut GateSession| Box::pin(async move { $body }))
             .await
             .map_err(|_| GatesError::Stopped)?
     };
 }
 
+macro_rules! published {
+    ($task:expr, $method:ident, |$session:ident| $body:expr) => {{
+        let tip = Arc::clone(&$task.tip);
+        owned!($task, $method, |$session| {
+            let result: Result<(_, u64), GatesError> = $body;
+            if let Ok((_, last)) = &result {
+                tip.store(*last, Ordering::Release);
+            }
+            result
+        })
+    }};
+}
+
 #[derive(Clone)]
 pub struct GateTask {
     actor: Actor<GateSession>,
+    tip: Arc<AtomicU64>,
 }
 
 impl GateTask {
@@ -36,11 +54,11 @@ impl GateTask {
         policy: Policy,
         workspace: Option<Arc<dyn Workspace>>,
     ) -> Result<Self, GatesError> {
-        let opened = GateSession::open(store, session, policy)
-            .await?
-            .with_workspace(workspace);
-        let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
-        Ok(Self { actor })
+        Self::from_session(GateSession::open(store, session, policy).await?, workspace)
+    }
+
+    pub(crate) fn last(&self) -> u64 {
+        self.tip.load(Ordering::Acquire)
     }
 
     pub(crate) fn from_session(
@@ -49,7 +67,10 @@ impl GateTask {
     ) -> Result<Self, GatesError> {
         let opened = session.with_workspace(workspace);
         let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
-        Ok(Self { actor })
+        Ok(Self {
+            actor,
+            tip: Arc::default(),
+        })
     }
 
     pub async fn open_resumed(
@@ -61,12 +82,10 @@ impl GateTask {
         prefetched: Vec<(Hash, Vec<u8>)>,
         prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     ) -> Result<Self, GatesError> {
-        let opened =
+        let session =
             GateSession::open_resumed(store, session, policy, live, prefetched, prefetched_chunks)
-                .await?
-                .with_workspace(workspace);
-        let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
-        Ok(Self { actor })
+                .await?;
+        Self::from_session(session, workspace)
     }
 
     pub(crate) async fn open_resumable(
@@ -76,11 +95,8 @@ impl GateTask {
         workspace: Option<Arc<dyn Workspace>>,
         resumable: Resumable,
     ) -> Result<Self, GatesError> {
-        let opened = GateSession::open_resumable(store, session, policy, resumable)
-            .await?
-            .with_workspace(workspace);
-        let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
-        Ok(Self { actor })
+        let session = GateSession::open_resumable(store, session, policy, resumable).await?;
+        Self::from_session(session, workspace)
     }
 
     pub async fn fenced(&self) -> Result<Option<Head>, GatesError> {
@@ -147,7 +163,55 @@ impl GateTask {
     }
 
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
-        owned!(self, |session| session.ack().await)
+        owned!(self, run_to_completion, |session| session.ack().await)
+    }
+
+    pub(crate) async fn commit_prompt(
+        &self,
+        write: PromptWrite,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<AppendReceipt, GatesError> {
+        published!(self, run_to_completion, |session| session
+            .commit_prompt(write, &*extract, &*tools, &keys)
+            .await)
+        .map(|(receipt, _)| receipt)
+    }
+
+    pub(crate) async fn acknowledge_prompt(
+        &self,
+        id: ClientId,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<(), GatesError> {
+        owned!(self, run_to_completion, |session| session
+            .acknowledge_prompt(id, &*extract, &*tools, &keys)
+            .await)
+    }
+
+    pub(crate) async fn ack_input(
+        &self,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        rejected: Arc<nanocode_sync::Atom<Option<String>>>,
+    ) -> Result<(), GatesError> {
+        owned!(self, run_to_completion, |session| {
+            let result = async {
+                session.drain(&*extract, &*tools, &keys).await?;
+                session.ack().await.map(drop)
+            }
+            .await;
+            if result.is_err() {
+                if !session.facts.turn.is_empty() {
+                    rejected.set(Some(session.facts.turn.clone()));
+                }
+                session.rollback(&*extract, &*tools, &keys).await?;
+            }
+            result
+        })
     }
 
     pub async fn claim(&self) -> Result<(), GatesError> {
@@ -228,6 +292,31 @@ impl GateTask {
         })
     }
 
+    pub(crate) async fn abandon(
+        &self,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        call: String,
+        reason: String,
+        owners: Option<Arc<AtomMap<String, String>>>,
+    ) -> Result<Option<String>, GatesError> {
+        let tip = Arc::clone(&self.tip);
+        owned!(self, |session| {
+            if !crate::sim::mutated(crate::sim::Mutation::AbandonUndrained) {
+                session.drain(&*extract, &*tools, &keys).await?;
+            }
+            let result = session.abandon_call(&call, &*extract, &keys, reason)?;
+            if let Some(owners) = owners {
+                owners.remove_if(&call, |owner| owner == session.session().id());
+            }
+            Ok(result.map(|(last, message)| {
+                tip.store(last, Ordering::Release);
+                message
+            }))
+        })
+    }
+
     pub(crate) async fn pin(
         &self,
         extract: Arc<dyn Extract>,
@@ -235,7 +324,7 @@ impl GateTask {
         keys: Arc<AtomMap<String, Key>>,
         running: std::collections::HashSet<String>,
     ) -> Result<Option<Committed>, GatesError> {
-        owned!(self, |session| session
+        owned!(self, run_to_completion, |session| session
             .pinned(&*extract, &*tools, &keys, &running)
             .await)
     }
@@ -248,7 +337,7 @@ impl GateTask {
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
     ) -> Result<(Replay, u64), GatesError> {
-        owned!(self, |session| {
+        published!(self, run, |session| {
             let wanted = wanted
                 .as_ref()
                 .map(|(family, format)| (family.as_str(), *format));
@@ -285,7 +374,7 @@ impl GateTask {
         keys: Arc<AtomMap<String, Key>>,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
     ) -> Result<(R, u64), GatesError> {
-        owned!(self, |session| session
+        published!(self, run, |session| session
             .visited(&*extract, &*tools, &keys, visit)
             .await)
     }
@@ -298,7 +387,7 @@ impl GateTask {
         state: S,
         fold: impl FnMut(&mut S, &StoredFact) + Send + 'static,
     ) -> Result<(S, u64), GatesError> {
-        owned!(self, |session| session
+        published!(self, run, |session| session
             .turns_folded(state, &*extract, &*tools, &keys, fold)
             .await)
     }
@@ -310,7 +399,7 @@ impl GateTask {
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
     ) -> Result<(crate::TurnIndex, u64), GatesError> {
-        owned!(self, |session| session
+        published!(self, run, |session| session
             .turn_indexed(&reader, &*extract, &*tools, &keys)
             .await)
     }
@@ -323,7 +412,7 @@ impl GateTask {
         keys: Arc<AtomMap<String, Key>>,
         visit: impl FnOnce(&mut dyn Iterator<Item = (u64, &StoredFact)>) -> R + Send + 'static,
     ) -> Result<(R, u64), GatesError> {
-        owned!(self, |session| session
+        published!(self, run, |session| session
             .visited_sequenced(&reader, &*extract, &*tools, &keys, visit)
             .await)
     }
@@ -338,7 +427,7 @@ impl GateTask {
         state: S,
         visit: impl FnMut(&mut S, u64, &StoredFact) -> ControlFlow<()> + Send + 'static,
     ) -> Result<(S, u64), GatesError> {
-        owned!(self, |session| {
+        published!(self, run, |session| {
             let mut state = state;
             let mut visit = visit;
             let last = session
@@ -359,13 +448,14 @@ impl GateTask {
         &self,
         reader: Frontier,
         after: Option<u64>,
-        write: Append,
+        write: FactWrite,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
-    ) -> Result<(u64, u64), GatesError> {
-        owned!(self, |session| session
+    ) -> Result<AppendReceipt, GatesError> {
+        published!(self, run_to_completion, |session| session
             .appended(&reader, after, write, &*extract, &*tools, &keys)
             .await)
+        .map(|(receipt, _)| receipt)
     }
 }

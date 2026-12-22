@@ -49,7 +49,14 @@ fn body(ctx: &mut SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
         ctx.error("needs the machine's own files");
         return 1;
     };
-    let program = match program() {
+    let home = nanocode_home::AgentHome::from_vars(|name| {
+        ctx.env()
+            .iter()
+            .rev()
+            .find(|(key, _)| &key[..] == name.as_bytes())
+            .map(|(_, value)| os(value))
+    });
+    let program = match home.map_err(|error| error.to_string()).and_then(program) {
         Ok(program) => program,
         Err(error) => {
             ctx.error(&error);
@@ -262,7 +269,7 @@ fn wait(
 /// The program: in a release build the one whose SHA-256 the build recorded, kept in
 /// nanocode's home and downloaded from the release the first time; in any other build
 /// the one built beside this executable.
-fn program() -> Result<PathBuf, String> {
+fn program(home: nanocode_home::AgentHome) -> Result<PathBuf, String> {
     let Some(digest) = DIGEST else {
         let beside = std::env::current_exe()
             .map_err(|error| error.to_string())?
@@ -275,7 +282,6 @@ fn program() -> Result<PathBuf, String> {
             ))
         };
     };
-    let home = nanocode_home::AgentHome::from_env().map_err(|error| error.to_string())?;
     let directory = home.nanocode_home().join("bin");
     let path = directory.join(format!(
         "{PROGRAM}-{digest}{}",

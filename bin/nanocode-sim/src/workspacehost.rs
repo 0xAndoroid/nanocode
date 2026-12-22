@@ -19,7 +19,6 @@ use nanocode_process_contracts::{ExecCommand, SessionEnvironment, ShellExecutor}
 use nanocode_shell::{
     Commands, FileSystem, HostInfo, Identity, Limits, Machine, MemFs, NoCommands,
 };
-use nanocode_sync::block_on;
 use nanocode_sys::base64::STANDARD;
 use nanocode_workspace::{
     Command, Config, Workspace, WorkspaceHost,
@@ -109,18 +108,21 @@ impl WorkspaceHostMutation {
         }
     }
 
-    const fn claude(self) -> nanocode::claude::sim::Mutation {
+    const fn claude_tools(self) -> nanocode_backend_claude_tools::sim::Mutation {
         match self {
-            Self::HandEnvironmentIgnored => nanocode::claude::sim::Mutation::HandEnvironmentIgnored,
-            Self::ReadPdfDropped => nanocode::claude::sim::Mutation::HostReadPdfDropped,
-            _ => nanocode::claude::sim::Mutation::None,
+            Self::HandEnvironmentIgnored => {
+                nanocode_backend_claude_tools::sim::Mutation::HandEnvironmentIgnored
+            }
+            _ => nanocode_backend_claude_tools::sim::Mutation::None,
         }
     }
 
-    const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
+    const fn codex(self) -> nanocode_backend_codex_tools::sim::Mutation {
         match self {
-            Self::ViewPdfDecoded => nanocode_backend_codex::sim::Mutation::ViewPdfDecodedAsImage,
-            _ => nanocode_backend_codex::sim::Mutation::None,
+            Self::ViewPdfDecoded => {
+                nanocode_backend_codex_tools::sim::Mutation::ViewPdfDecodedAsImage
+            }
+            _ => nanocode_backend_codex_tools::sim::Mutation::None,
         }
     }
 }
@@ -219,7 +221,7 @@ fn attaches_pdf(output: &ToolOutput, filename: Option<&str>) -> bool {
     };
     output.success
         && content.iter().any(|item| {
-            matches!(item, ToolOutputContent::InputFile { file_data, filename: named }
+            matches!(item, ToolOutputContent::InputFile { file_data, filename: named, .. }
                 if *file_data == expected && named.as_deref() == filename)
         })
 }
@@ -331,7 +333,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
     let mut digest = FNV_OFFSET;
     crate::host::enter(seed, &crate::executor::Clock::new());
     let files = start(seed);
-    let wrong = block_on(async {
+    let wrong = crate::host::drive(&mut Vec::new(), async {
         files.write(b"/w/.keep", b"").await.map_err(|error| format!("setup: {error}"))?;
         let deep = Rng::derive(seed, "workspace_host_depth").range(1, u64::from(DEPTH) - 1);
         let nested = files
@@ -353,7 +355,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
         let built = nanocode::claude::host_tools(
             PathBuf::from(ROOT),
             Arc::new(files.clone()),
-            Arc::new(files.clone()),
+            Arc::new(files.clone()), crate::context(),
         )
         .map_err(|error| format!("host tools: {error:?}"))?;
         let host = WorkspaceHost::new(
@@ -364,8 +366,9 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
             built.registered_tools().cloned(),
         );
         workspace_sim::mutate(mutation.rule());
-        nanocode::claude::sim::mutate(mutation.claude());
-        nanocode_backend_codex::sim::mutate(mutation.codex());
+        nanocode_backend_claude_tools::sim::mutate(mutation.claude_tools());
+        nanocode::claude::sim::mutate(if mutation == WorkspaceHostMutation::ReadPdfDropped {nanocode::claude::sim::Mutation::HostReadPdfDropped} else {nanocode::claude::sim::Mutation::None});
+        nanocode_backend_codex_tools::sim::mutate(mutation.codex());
         let calling = ToolContext::new("", SESSION, "environment", &[], usize::MAX)
             .with_root_session_id(Some(ROOT_SESSION));
         let environment = host
@@ -592,7 +595,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
     })
     .err();
     workspace_sim::mutate(Rule::None);
-    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    nanocode_backend_claude_tools::sim::mutate(nanocode_backend_claude_tools::sim::Mutation::None);
     WorkspaceHostOutcome {
         digest,
         wrong,
@@ -604,7 +607,9 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
 fn run_seed(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome {
     std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
         workspace_sim::mutate(Rule::None);
-        nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+        nanocode_backend_claude_tools::sim::mutate(
+            nanocode_backend_claude_tools::sim::Mutation::None,
+        );
         let message = panic
             .downcast_ref::<String>()
             .cloned()

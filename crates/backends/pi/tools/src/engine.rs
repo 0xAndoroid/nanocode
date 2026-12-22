@@ -1,5 +1,5 @@
 use crate::read::ReadOutput;
-use nanocode_process_contracts::{FileHost, SessionEnvironment, ShellExecutor};
+use nanocode_process_contracts::{FileHost, SessionContext, SessionEnvironment, ShellExecutor};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ pub enum ToolRunOutput {
         text: String,
         mime: &'static str,
         data_base64: String,
+        detail: nanocode_image::ImageDetail,
     },
     Pdf {
         text: String,
@@ -24,6 +25,7 @@ pub struct Engine {
     shell: Arc<dyn ShellExecutor>,
     files: Arc<dyn FileHost>,
     workspace: PathBuf,
+    context: Arc<SessionContext>,
 }
 
 impl Engine {
@@ -32,11 +34,13 @@ impl Engine {
         shell: Arc<dyn ShellExecutor>,
         files: Arc<dyn FileHost>,
         workspace: PathBuf,
+        context: Arc<SessionContext>,
     ) -> Self {
         Self {
             shell,
             files,
             workspace,
+            context,
         }
     }
 
@@ -53,31 +57,37 @@ impl Engine {
         args: &Value,
     ) -> Result<ToolRunOutput, String> {
         match name {
-            "read" => match crate::read::run(self.files.as_ref(), &self.workspace, args).await? {
-                ReadOutput::Text(text) => Ok(ToolRunOutput::Text(text)),
-                ReadOutput::Image {
-                    text,
-                    mime,
-                    data_base64,
-                } => Ok(ToolRunOutput::Image {
-                    text,
-                    mime,
-                    data_base64,
-                }),
-                ReadOutput::Pdf {
-                    text,
-                    data_base64,
-                    filename,
-                } => Ok(ToolRunOutput::Pdf {
-                    text,
-                    data_base64,
-                    filename,
-                }),
-            },
-            "write" => crate::write::run(self.files.as_ref(), &self.workspace, args)
+            "read" => {
+                match crate::read::run(&self.context, self.files.as_ref(), &self.workspace, args)
+                    .await?
+                {
+                    ReadOutput::Text(text) => Ok(ToolRunOutput::Text(text)),
+                    ReadOutput::Image {
+                        text,
+                        mime,
+                        data_base64,
+                        detail,
+                    } => Ok(ToolRunOutput::Image {
+                        text,
+                        mime,
+                        data_base64,
+                        detail,
+                    }),
+                    ReadOutput::Pdf {
+                        text,
+                        data_base64,
+                        filename,
+                    } => Ok(ToolRunOutput::Pdf {
+                        text,
+                        data_base64,
+                        filename,
+                    }),
+                }
+            }
+            "write" => crate::write::run(&self.context, self.files.as_ref(), &self.workspace, args)
                 .await
                 .map(ToolRunOutput::Text),
-            "edit" => crate::edit::run(self.files.as_ref(), &self.workspace, args)
+            "edit" => crate::edit::run(&self.context, self.files.as_ref(), &self.workspace, args)
                 .await
                 .map(ToolRunOutput::Text),
             "bash" => crate::bash::run(

@@ -60,10 +60,7 @@ impl McpHandle {
                     entries: ToolEntry::new_many(
                         &configured.name,
                         &configured.model_namespace,
-                        tools
-                            .into_iter()
-                            .filter(|tool| configured.config.includes_tool(&tool.name))
-                            .collect(),
+                        tools,
                         client.clone(),
                         &configured.config,
                     ),

@@ -7,17 +7,16 @@ pub enum Mutation {
     AbandonedCommitPoisons,
     IdentifiedRefused,
     NudgeReplyReplacesFinal,
-    SamplingSteerPreemptsCell,
-    ToolSteerWaits,
+    SteerPreemptsCell,
     ExtractUnshifted,
     FactsResumeExecutes,
     FactsTurnUnseeded,
     CompactionUnclassified,
     CompactionTurnUncounted,
+    CompactionKeepsReasoning,
     SettingsUnrestored,
     ContinuationUnrestored,
     ResultUntruncated,
-    FactsRedispatches,
     FactsRoundUnreplayed,
     FoldedSettingsOverride,
     FactsSteerReceiptsUnsupported,
@@ -50,8 +49,24 @@ pub enum Mutation {
     ServedTierIgnored,
     ToolFileOmitted,
     InputFileUngated,
-    ViewPdfDecodedAsImage,
-    NestedPdfHidden,
+    EndAfterToolsKeepsSteers,
+    NowWaits,
+    SteerDeadlineIgnored,
+    TriggerIgnored,
+    ReopenKeepsRecordedModel,
+    PinDropsOnSettings,
+    DriftNoticeRepeats,
+    CompactionKeepsPin,
+    NowKeepsOutput,
+    CutUnsettled,
+    CutUngated,
+    TransientForkPersists,
+    TransientForkChangesCacheKey,
+    SettingsChangeKeepsPin,
+    PythonOnlyShortOutput,
+    PythonOnlyNativeSearch,
+    LegacyPythonOnlyStaleTools,
+    CacheWriteDetailsDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -119,7 +134,14 @@ pub fn input_files_released() -> bool {
     INPUT_FILES_RELEASED.load(Ordering::Relaxed)
 }
 
-#[doc(hidden)]
-pub fn standard_tool_policy() -> std::sync::Arc<dyn nanocode_tool_host::CodeModeToolPolicy> {
-    crate::builtin_tools::code_mode_policy::standard_tool_policy()
+std::thread_local! {
+    static MODEL_CUT_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn release_model_cut(released: bool) {
+    MODEL_CUT_RELEASED.set(released);
+}
+
+pub(crate) fn model_cut_released() -> bool {
+    MODEL_CUT_RELEASED.get()
 }

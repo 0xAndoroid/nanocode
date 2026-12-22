@@ -43,6 +43,7 @@ struct Drainer {
 
 pub struct Semaphore {
     word: AtomicUsize,
+    pub(crate) returned: AtomicWaker,
     queued: AtomicUsize,
     queue: Box<Queue<Arc<Node>>>,
     drainer: AtomicBox<Drainer>,
@@ -110,6 +111,7 @@ impl Semaphore {
         let consumer = queue.consumer().expect("a new queue has no consumer yet");
         Self {
             word: AtomicUsize::new(permits << FLAG_BITS),
+            returned: AtomicWaker::new(),
             queued: AtomicUsize::new(0),
             queue,
             drainer: AtomicBox::new(Some(Box::new(Drainer {
@@ -135,7 +137,7 @@ impl Semaphore {
             added <= Self::MAX_PERMITS,
             "a semaphore holds at most MAX_PERMITS permits"
         );
-        let previous = self.word.fetch_add(added << FLAG_BITS, Ordering::SeqCst);
+        let previous = self.give_back(added);
         assert!(
             (previous >> FLAG_BITS) <= Self::MAX_PERMITS - added,
             "a semaphore holds at most MAX_PERMITS permits"
@@ -287,7 +289,7 @@ impl Semaphore {
                     return;
                 }
                 Assigned::Cancelled => {
-                    self.word.fetch_add(taken << FLAG_BITS, Ordering::SeqCst);
+                    self.give_back(taken);
                 }
             }
         }
@@ -401,6 +403,14 @@ impl Semaphore {
             Poll::Pending
         })
         .await
+    }
+
+    fn give_back(&self, permits: usize) -> usize {
+        let previous = self.word.fetch_add(permits << FLAG_BITS, Ordering::SeqCst);
+        if previous & CLOSED != 0 {
+            self.returned.wake();
+        }
+        previous
     }
 
     pub(crate) fn release(&self, permits: usize) {

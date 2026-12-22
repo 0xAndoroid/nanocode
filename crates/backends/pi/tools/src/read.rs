@@ -1,6 +1,9 @@
-use crate::path::resolve_to_cwd;
-use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_head};
-use nanocode_process_contracts::FileHost;
+use crate::path::{home_dir, resolve_to_cwd};
+use crate::truncate::{
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_head,
+};
+use nanocode_image::Format;
+use nanocode_process_contracts::{FileHost, SessionContext};
 use serde_json::Value;
 use std::path::Path;
 
@@ -11,6 +14,7 @@ pub enum ReadOutput {
         text: String,
         mime: &'static str,
         data_base64: String,
+        detail: nanocode_image::ImageDetail,
     },
     Pdf {
         text: String,
@@ -19,56 +23,15 @@ pub enum ReadOutput {
     },
 }
 
-fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
-        return Some("image/png");
-    }
-    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
-        return Some("image/jpeg");
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
-        return Some("image/bmp");
-    }
-    None
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map_or(0, u32::from);
-        let b2 = chunk.get(2).copied().map_or(0, u32::from);
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 fn number_arg(args: &Value, key: &str) -> Option<usize> {
     let value = args.get(key)?;
     if let Some(unsigned) = value.as_u64() {
         return usize::try_from(unsigned).ok();
     }
     if let Some(signed) = value.as_i64() {
-        return (signed >= 0).then(|| usize::try_from(signed).ok()).flatten();
+        return (signed >= 0)
+            .then(|| usize::try_from(signed).ok())
+            .flatten();
     }
     value
         .as_f64()
@@ -76,35 +39,55 @@ fn number_arg(args: &Value, key: &str) -> Option<usize> {
         .map(|num| num.trunc() as usize)
 }
 
-pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadOutput, String> {
+pub async fn run(
+    context: &SessionContext,
+    files: &dyn FileHost,
+    cwd: &Path,
+    args: &Value,
+) -> Result<ReadOutput, String> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing required parameter: path".to_owned())?;
     let offset = number_arg(args, "offset");
     let limit = number_arg(args, "limit");
-    let absolute_path = resolve_to_cwd(raw_path, cwd);
+    let absolute_path = resolve_to_cwd(raw_path, cwd, home_dir(context).as_deref());
 
-    let bytes = files
-        .read_bytes(&absolute_path)
-        .await?
-        .ok_or_else(|| format!("ENOENT: no such file or directory, open '{}'", absolute_path.display()))?;
+    let bytes = files.read_bytes(&absolute_path).await?.ok_or_else(|| {
+        format!(
+            "ENOENT: no such file or directory, open '{}'",
+            absolute_path.display()
+        )
+    })?;
+
+    if matches!(
+        nanocode_image::guess_format(&bytes),
+        Some(Format::Png | Format::Jpeg | Format::Gif | Format::WebP | Format::Bmp)
+    ) {
+        let detail = args
+            .get("detail")
+            .map(|value| value.as_str().ok_or("detail must be a string"))
+            .transpose()?;
+        let detail = nanocode_image::parse_image_detail(detail)?;
+        let image = nanocode_image::prepare_file(&absolute_path, bytes, detail, None).await?;
+        return Ok(ReadOutput::Image {
+            text: format!("Read image file [{}]", image.mime),
+            mime: image.mime,
+            data_base64: nanocode_sys::base64::STANDARD.encode(image.bytes),
+            detail,
+        });
+    }
+    if args.get("detail").is_some() {
+        return Err("detail is only applicable to image files".into());
+    }
 
     if bytes.starts_with(b"%PDF-") {
         return Ok(ReadOutput::Pdf {
             text: "Read PDF file [application/pdf]".to_owned(),
-            data_base64: encode_base64(&bytes),
+            data_base64: nanocode_sys::base64::STANDARD.encode(&bytes),
             filename: absolute_path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned()),
-        });
-    }
-
-    if let Some(mime) = image_mime_from_bytes(&bytes) {
-        return Ok(ReadOutput::Image {
-            text: format!("Read image file [{mime}]"),
-            mime,
-            data_base64: encode_base64(&bytes),
         });
     }
 
@@ -123,20 +106,25 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
     }
 
     let (selected_content, user_limited_lines) = if let Some(limit_lines) = limit {
-        let end_line = (start_line + limit_lines).min(total_file_lines);
+        let end_line = start_line.saturating_add(limit_lines).min(total_file_lines);
         let slice = all_lines[start_line..end_line].join("\n");
         (slice, Some(end_line - start_line))
     } else {
         (all_lines[start_line..].join("\n"), None)
     };
 
-    let truncation = truncate_head(&selected_content, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+    let max_bytes = context.settings.file_read_bytes(DEFAULT_MAX_BYTES);
+    #[cfg(not(target_family = "wasm"))]
+    let (selected_content, spill) =
+        nanocode_process::SpillOutput::prepare_file(context, selected_content, 0);
+    let truncation = truncate_head(&selected_content, DEFAULT_MAX_LINES, max_bytes);
 
     let output_text = if truncation.first_line_exceeds_limit {
         let first_line_size = format_size(all_lines.get(start_line).map_or(0, |line| line.len()));
         format!(
-            "[Line {start_line_display} is {first_line_size}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {raw_path} | head -c {DEFAULT_MAX_BYTES}]",
-            format_size(DEFAULT_MAX_BYTES)
+            "[Line {start_line_display} is {first_line_size}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {raw_path} | head -c {max_bytes}. Use offset={} to skip this line.]",
+            format_size(max_bytes),
+            start_line_display + 1
         )
     } else if truncation.truncated {
         let end_line_display = start_line_display + truncation.output_lines - 1;
@@ -150,7 +138,7 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
             format!(
                 "{}\n\n[Showing lines {start_line_display}-{end_line_display} of {total_file_lines} ({} limit). Use offset={next_offset} to continue.]",
                 truncation.content,
-                format_size(DEFAULT_MAX_BYTES)
+                format_size(max_bytes)
             )
         }
     } else if let Some(limited) = user_limited_lines
@@ -166,5 +154,9 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
         truncation.content
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(note) = spill {
+        return Ok(ReadOutput::Text(output_text + "\n\n" + &note));
+    }
     Ok(ReadOutput::Text(output_text))
 }

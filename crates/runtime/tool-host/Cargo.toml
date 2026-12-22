@@ -21,7 +21,6 @@ nanocode-tool-contracts.workspace = true
 nanocode-tool-provider.workspace = true
 nanocode-sync.workspace = true
 nanocode-tools.workspace = true
-nanocode-types.workspace = true
 nanocode-types-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,6 +28,10 @@ nanocode-trace.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-http.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-executor.workspace = true
+nanocode-process.workspace = true
 
 [lints]
 workspace = true

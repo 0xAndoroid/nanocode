@@ -2,6 +2,7 @@ use std::path::Path;
 
 pub const SYSTEM: &str = include_str!("../prompts/system.md");
 pub const SKILLS: &str = include_str!("../prompts/skills.md");
+pub const MESSAGING: &str = include_str!("../prompts/messaging.md");
 pub const SEARCH: &str = include_str!("../prompts/search_web.md");
 const LOGS: &str = "<appDataDir>/brain/<conversation-id>/.system_generated/logs";
 pub const COMPACTION: &str = include_str!("../prompts/compaction.md");
@@ -10,6 +11,15 @@ pub struct Environment<'a> {
     pub os: &'a str,
     pub workspace: &'a Path,
     pub skills: &'a [(String, String, String)],
+    pub messaging: bool,
+}
+
+pub(crate) fn relocate(system: &mut String, prior: &str, workspace: &str) {
+    let location =
+        |path: &str| format!("Active Workspaces:\n- {path}\nCommand Working Directory: {path}\n");
+    if let Some((before, after)) = system.split_once(&location(prior)) {
+        *system = format!("{before}{}{after}", location(workspace));
+    }
 }
 
 pub fn system(environment: &Environment<'_>) -> String {
@@ -27,7 +37,12 @@ pub fn system(environment: &Environment<'_>) -> String {
                 .join("\n"),
         ),
     };
+    let messaging = match environment.messaging {
+        true => MESSAGING,
+        false => "",
+    };
     SYSTEM
+        .replace("{{messaging}}", messaging)
         .replace("{{skills}}", &skills)
         .replace("{{os}}", environment.os)
         .replace(
@@ -111,6 +126,13 @@ pub fn user_request(text: &str, local_time: &str, settings_change: Option<&str>)
         out.push_str(SETTINGS_TAIL);
     }
     out
+}
+
+pub(crate) fn request_text(rendered: &str) -> Option<&str> {
+    let (text, _) = rendered
+        .strip_prefix(REQUEST_HEAD)?
+        .rsplit_once(REQUEST_TIME)?;
+    request_parts(text, rendered).map(|_| text)
 }
 
 pub(crate) fn request_parts(text: &str, rendered: &str) -> Option<(String, Option<String>)> {

@@ -198,7 +198,7 @@ impl RuntimeBackend for CodexHarness {
             };
             #[cfg(not(target_family = "wasm"))]
             let placement = Arc::clone(&spec.spawn_factory);
-            let mut builder = crate::Agent::builder(client)
+            let mut builder = crate::CodexBuilder::new(client, services.session_context())
                 .model(model)
                 .thinking(spec.thinking)
                 .spawn_factory(spec.spawn_factory)
@@ -206,6 +206,7 @@ impl RuntimeBackend for CodexHarness {
                 .headless(headless)
                 .codesign(codesign)
                 .workspace(workspace.to_path_buf());
+            builder.model_explicit = spec.parent.is_none() && spec.checkpoint.is_none();
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);
             }
@@ -256,6 +257,7 @@ impl RuntimeBackend for CodexHarness {
                             crate::builtin_tools::WorkspaceTools::with_process_executors(
                                 workspace.to_path_buf(),
                                 services.process_executors(),
+                                services.session_context(),
                             )
                             .into_source(),
                         );
@@ -352,7 +354,7 @@ impl nanocode_agent_config::configuration::DefaultRuntimeBackend for CodexHarnes
     fn backend_id() -> BackendId {
         BackendId::new("codex")
     }
-    fn native_default() -> Option<Self> {
+    fn native_default(_context: &Arc<nanocode_home::SessionContext>) -> Option<Self> {
         #[cfg(not(target_family = "wasm"))]
         {
             Some(Self::default())

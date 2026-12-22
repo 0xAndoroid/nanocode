@@ -1,7 +1,7 @@
 use super::{
     AttachmentError, AttachmentTarget, RemoteMode, RemoteRunner, RunnerConnection,
-    catalog_wait_error, dial_upgrade_error, host::DialedSocket, routing::Route,
-    websocket_upgrade_error,
+    catalog_wait_error, dial_upgrade_error, host::DialedSocket, is_absolute_remote_workspace,
+    routing::Route, websocket_upgrade_error,
 };
 use crate::{
     embedded::CodeModeHost,
@@ -34,11 +34,19 @@ pub struct Runner {
     endpoint: String,
     token: String,
     name: String,
-    named: bool,
+    naming: Naming,
     mode: RemoteMode,
     timeout: Option<Duration>,
     connect_within: Option<Duration>,
+    reconnect_within: Option<Duration>,
     workspace: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    Automatic,
+    Alias,
+    Advertised,
 }
 
 pub struct RunnerSpec {
@@ -54,7 +62,7 @@ impl Runner {
         RunnerSpec {
             endpoint: self.endpoint.clone(),
             token: self.token.clone(),
-            name: self.named.then(|| self.name.clone()),
+            name: (self.naming == Naming::Alias).then(|| self.name.clone()),
             replace: self.mode == RemoteMode::Replace,
             call_timeout: self.timeout,
         }
@@ -85,10 +93,11 @@ impl Runner {
             endpoint: url.into(),
             token: String::new(),
             name: "runner".into(),
-            named: false,
+            naming: Naming::Automatic,
             mode: RemoteMode::Alongside,
             timeout: None,
             connect_within: None,
+            reconnect_within: None,
             workspace: None,
         }
     }
@@ -98,7 +107,11 @@ impl Runner {
     }
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
-        self.named = true;
+        self.naming = Naming::Alias;
+        self
+    }
+    pub const fn require_advertised_name(mut self) -> Self {
+        self.naming = Naming::Advertised;
         self
     }
     pub const fn alongside(mut self) -> Self {
@@ -115,6 +128,10 @@ impl Runner {
     }
     pub const fn connect_within(mut self, limit: Duration) -> Self {
         self.connect_within = Some(limit);
+        self
+    }
+    pub const fn reconnect_within(mut self, limit: Duration) -> Self {
+        self.reconnect_within = Some(limit);
         self
     }
 }
@@ -553,20 +570,64 @@ impl RunnerPool {
         nanocode_platform::spawn_task(supervise(Arc::downgrade(&self.inner), config, receipt));
         Ok(started)
     }
+    pub async fn bind_replacement(
+        &self,
+        config: Runner,
+        name: &str,
+        cwd: &std::path::Path,
+    ) -> Result<nanocode_code_mode::remote::HandDescription, AttachmentError> {
+        if config.mode != RemoteMode::Replace
+            || config.workspace.is_some()
+            || config.naming == Naming::Alias
+            || config.token.trim().is_empty()
+            || !is_absolute_remote_workspace(cwd)
+        {
+            return Err(AttachmentError::Catalog("replacement binding requires an authenticated unaliased runner and an absolute UTF-8 workspace".into()));
+        }
+        RemoteRunner::new(name)?;
+        let limit = config.connect_within;
+        let connect = self.connect_detected(config.require_advertised_name(), Some((name, cwd)));
+        let handle = match limit {
+            Some(timeout) => nanocode_platform::timeout(timeout, connect)
+                .await
+                .map_err(error)??,
+            None => connect.await?,
+        };
+        let hand = self
+            .inner
+            .code_mode
+            .require_replacement()
+            .await
+            .map_err(error)?;
+        if self.inner.code_mode.required_executor().as_deref() != Some(name)
+            || hand.workspace.as_deref() != cwd.to_str()
+            || handle.status() != RunnerStatus::Ready
+        {
+            return Err(AttachmentError::Catalog(
+                "replacement hand changed during binding".into(),
+            ));
+        }
+        Ok(hand)
+    }
+
     pub fn connect<'call>(
         &'call self,
         config: Runner,
     ) -> nanocode_sync::future::BoxFuture<'call, Result<RunnerHandle, AttachmentError>> {
         Box::pin(async move {
             let name = config.name.clone();
-            let result = self.connect_detected(config).await;
+            let result = self.connect_detected(config, None).await;
             if let Err(error) = &result {
                 self.report_failure(name, error.to_string());
             }
             result
         })
     }
-    async fn connect_detected(&self, config: Runner) -> Result<RunnerHandle, AttachmentError> {
+    async fn connect_detected(
+        &self,
+        config: Runner,
+        expected: Option<(&str, &std::path::Path)>,
+    ) -> Result<RunnerHandle, AttachmentError> {
         config.validate()?;
         nanocode_platform::Handle::try_current().map_err(error)?;
         super::install_default_rustls_crypto_provider();
@@ -576,17 +637,51 @@ impl RunnerPool {
         let target = AttachmentTarget::new(&config.endpoint, config.token.clone())?;
         let (socket, first, decoder) = dial(&target, &config.name).await?;
         if code_mode_catalog(&first) {
-            let transport = SocketTransport::established(
-                socket,
-                first,
-                decoder,
-                SocketPolicy::runner(),
-                config.timeout,
-            )
-            .await
+            let transport = match config.reconnect_within {
+                Some(within) => {
+                    let name = config.name.clone();
+                    let redial: crate::remote::SocketDialer = Arc::new(move || {
+                        let target = target.clone();
+                        let name = name.clone();
+                        Box::pin(async move { dial(&target, &name).await })
+                    });
+                    SocketTransport::redialing(
+                        socket,
+                        first,
+                        decoder,
+                        SocketPolicy::runner(),
+                        config.timeout,
+                        redial,
+                        within,
+                    )
+                    .await
+                }
+                None => {
+                    SocketTransport::established(
+                        socket,
+                        first,
+                        decoder,
+                        SocketPolicy::runner(),
+                        config.timeout,
+                    )
+                    .await
+                }
+            }
             .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
+            if let Some((name, cwd)) = expected
+                && (transport.name() != Some(name) || transport.workspace() != cwd.to_str())
+            {
+                return Err(AttachmentError::Catalog(
+                    "advertised hand identity or workspace does not match binding".into(),
+                ));
+            }
             let name = match transport.name() {
-                Some(advertised) if !config.named => {
+                None if config.naming == Naming::Advertised => {
+                    return Err(AttachmentError::Catalog(
+                        "the hand must advertise its name".into(),
+                    ));
+                }
+                Some(advertised) if config.naming != Naming::Alias => {
                     self.inner
                         .state
                         .read(|state| validate_registration(state, advertised, config.mode))?;
@@ -596,7 +691,7 @@ impl RunnerPool {
             };
             let redial = Runner {
                 name: name.clone(),
-                named: true,
+                naming: Naming::Alias,
                 ..config.clone()
             };
             return self.register_executor(
@@ -608,6 +703,11 @@ impl RunnerPool {
                 false,
                 Some(redial),
             );
+        }
+        if expected.is_some() {
+            return Err(AttachmentError::Catalog(
+                "replacement hand must advertise a Code Mode catalog".into(),
+            ));
         }
         let timeout = config.timeout;
         let handle = self.start_inner(config, Some((socket, first)))?;
@@ -640,6 +740,7 @@ impl RunnerPool {
         config: Option<Runner>,
     ) -> Result<RunnerHandle, AttachmentError> {
         RemoteRunner::new(&name)?;
+        let advertised = transport.name().map(str::to_owned);
         let workspace = workspace.or_else(|| transport.workspace().map(PathBuf::from));
         let tool_count = transport.definitions().len();
         let runtime_id = transport.runtime_id().map(Box::<str>::from);
@@ -743,15 +844,29 @@ impl RunnerPool {
                 });
             }
         };
-        self.inner.publish(revision, Vec::new());
-        self.inner
-            .code_mode
-            .insert(name.as_str(), Arc::clone(&host));
-        if mode == RemoteMode::Replace {
-            self.inner
-                .code_mode
-                .set_default(Some(Arc::from(name.as_str())));
+        if let Err(reason) = self.inner.code_mode.register(
+            Arc::from(name.as_str()),
+            Arc::clone(&host),
+            advertised.as_deref(),
+            mode == RemoteMode::Replace,
+        ) {
+            shutdown.close();
+            if let Some(monitor) = entry.monitor.take() {
+                monitor.abort();
+            }
+            if let Some(revision) = self.inner.state.try_update(|state| {
+                if !Arc::ptr_eq(state.executors.get(&name)?, &entry) {
+                    return None;
+                }
+                state.executors.remove(&name);
+                state.revision += 1;
+                Some(state.revision)
+            }) {
+                self.inner.publish(revision, Vec::new());
+            }
+            return Err(AttachmentError::Catalog(reason.to_string().into()));
         }
+        self.inner.publish(revision, Vec::new());
         let current = self.inner.state.read(|state| {
             state
                 .executors
@@ -1134,8 +1249,12 @@ async fn supervise(
             inner,
             model_management: true,
         };
-        match pool_handle.connect_detected(config.clone()).await {
+        match pool_handle.connect_detected(config.clone(), None).await {
             Ok(handle) => {
+                if config.mode == RemoteMode::Replace && matches!(handle.kind, HandleKind::Tools(_))
+                {
+                    pool_handle.inner.code_mode.await_replacement(false);
+                }
                 started(Ok(()));
                 connected = true;
                 backoff = super::INITIAL_TRANSPORT_BACKOFF;
@@ -1207,7 +1326,7 @@ async fn supervise(
                     );
                     reported = true;
                 }
-                if remaining.is_none() {
+                if remaining.is_none() && config.mode == RemoteMode::Alongside {
                     started(Ok(()));
                 }
                 drop(pool_handle);
@@ -1843,5 +1962,132 @@ fn revoked_close() -> CloseFrame {
     CloseFrame {
         code: CloseCode::Policy,
         reason: super::driver::ATTACHMENT_REVOKED_REASON.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AttachmentError, JoinHandle, Message, Request, Runner, RunnerPool, TcpListener};
+    use nanocode_executor::Builder;
+    use nanocode_sync::{SinkExt, StreamExt};
+    use serde_json::json;
+    use std::{future::Future, path::Path, time::Duration};
+
+    const UNIX: &str = "/remote/work space";
+    const VERBATIM: &str = r"\\?\C:\Users\user\work space";
+    const FOREIGN: &str = if cfg!(windows) { UNIX } else { VERBATIM };
+    const TOKEN: &str = "fixture-only";
+    const NAME: &str = "loopback";
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn run(future: impl Future<Output = Result<()>>) -> Result<()> {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async { nanocode_executor::timeout(DEADLINE, future).await? })
+    }
+
+    async fn advertise(name: &str, workspace: &str) -> Result<(String, JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let catalog =
+            json!({"type": "catalog", "name": name, "workspace": workspace, "definitions": []})
+                .to_string();
+        let served = nanocode_executor::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut ws =
+                nanocode_websocket::accept_hdr_async(stream, |request: &Request, response| {
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("Bearer fixture-only")
+                    );
+                    Ok(response)
+                })
+                .await?;
+            ws.send(Message::text(catalog)).await?;
+            while let Some(Ok(message)) = ws.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        Ok((url, served))
+    }
+
+    fn replacement(url: String) -> Runner {
+        Runner::connect(url)
+            .token(TOKEN)
+            .replace()
+            .connect_within(DEADLINE)
+    }
+
+    #[test]
+    fn bind_replacement_keeps_foreign_workspace() -> Result<()> {
+        run(async {
+            let (url, served) = advertise(NAME, FOREIGN).await?;
+            let pool = RunnerPool::new();
+            let description = pool
+                .bind_replacement(replacement(url), NAME, Path::new(FOREIGN))
+                .await?;
+            assert_eq!(description.workspace.as_deref(), Some(FOREIGN));
+            assert_eq!(
+                pool.code_mode_executors().required_executor().as_deref(),
+                Some(NAME)
+            );
+            pool.shutdown().await?;
+            served.await??;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bind_replacement_rejects_changed_catalog_before_registration() -> Result<()> {
+        run(async {
+            let alternate = if cfg!(windows) {
+                "/remote//work space"
+            } else {
+                r"\\?\c:\Users\user\work space"
+            };
+            for (name, workspace) in [(NAME, alternate), ("different", FOREIGN)] {
+                let (url, served) = advertise(name, workspace).await?;
+                let pool = RunnerPool::new();
+                let result = pool
+                    .bind_replacement(replacement(url), NAME, Path::new(FOREIGN))
+                    .await;
+                assert!(matches!(result, Err(AttachmentError::Catalog(_))));
+                assert!(pool.list().is_empty());
+                assert!(pool.code_mode_executors().required_executor().is_none());
+                pool.shutdown().await?;
+                served.await??;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bind_replacement_refuses_bad_credentials_mode_alias_override_and_relative_cwd() -> Result<()>
+    {
+        run(async {
+            let pool = RunnerPool::new();
+            let runner = replacement("ws://127.0.0.1:0".into());
+            for (config, cwd) in [
+                (runner.clone().token(""), FOREIGN),
+                (runner.clone().alongside(), FOREIGN),
+                (runner.clone().name(NAME), FOREIGN),
+                (runner.clone().workspace(std::env::temp_dir()), FOREIGN),
+                (runner.clone(), "C:work"),
+                (runner, "../foo"),
+            ] {
+                let result = pool.bind_replacement(config, NAME, Path::new(cwd)).await;
+                assert!(matches!(result, Err(AttachmentError::Catalog(_))));
+            }
+            assert!(pool.list().is_empty());
+            pool.shutdown().await?;
+            Ok(())
+        })
     }
 }

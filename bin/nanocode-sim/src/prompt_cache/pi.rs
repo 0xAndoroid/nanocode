@@ -107,17 +107,29 @@ impl Sender for ScriptedSseSender {
 }
 
 fn anthropic_sse(model: &str, text: &str) -> String {
+    anthropic_sse_usage(
+        model,
+        text,
+        json!({
+            "input_tokens": 120,
+            "cache_read_input_tokens": 40,
+            "cache_creation_input_tokens": 80,
+            "output_tokens": 1
+        }),
+    )
+}
+
+fn anthropic_sse_usage(model: &str, text: &str, usage: Value) -> String {
+    anthropic_sse_usage_stop(model, text, usage, "end_turn")
+}
+
+fn anthropic_sse_usage_stop(model: &str, text: &str, usage: Value, stop_reason: &str) -> String {
     let start = json!({
         "type": "message_start",
         "message": {
             "id": "msg_sim",
             "model": model,
-            "usage": {
-                "input_tokens": 120,
-                "cache_read_input_tokens": 40,
-                "cache_creation_input_tokens": 80,
-                "output_tokens": 1
-            }
+            "usage": usage
         }
     });
     let blk_start = json!({
@@ -133,7 +145,7 @@ fn anthropic_sse(model: &str, text: &str) -> String {
     let blk_stop = json!({"type": "content_block_stop", "index": 0});
     let msg_delta = json!({
         "type": "message_delta",
-        "delta": {"stop_reason": "end_turn"},
+        "delta": {"stop_reason": stop_reason},
         "usage": {"output_tokens": 12}
     });
     let msg_stop = json!({"type": "message_stop"});
@@ -277,6 +289,7 @@ fn openai_endpoint() -> OpenAiEndpoint {
         api_key: Some("sim-key".to_owned()),
         subscription: false,
         model_prefix: None,
+        provider_routing: None,
     }
 }
 
@@ -354,7 +367,7 @@ fn check_resume_rebuilds_prefix(
                     content: ctx_v1,
                 }]);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .instructions(inst_v1)
                 .runner_management(false)
                 .thinking(Thinking::Low)
@@ -434,7 +447,7 @@ fn check_resume_rebuilds_prefix(
                     content: ctx_v2,
                 }]);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .instructions(inst_v2)
                 .runner_management(false)
                 .thinking(Thinking::Low)
@@ -649,7 +662,7 @@ fn check_google_alias_strips_thought_signature(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::High)
                 .workspace(workspace)
@@ -703,7 +716,7 @@ fn check_google_alias_strips_thought_signature(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::High)
                 .workspace(workspace)
@@ -787,7 +800,7 @@ fn check_resume_drops_one_hour_cache(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -861,7 +874,7 @@ fn check_resume_drops_one_hour_cache(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -908,6 +921,208 @@ fn check_resume_drops_one_hour_cache(
     Ok(())
 }
 
+// pi_compaction_usage_raw (CompactionUsageRaw)
+fn check_compaction_usage(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0x7069_0010, "pi");
+    let session_id = sim_uuid(&mut rng);
+    let filler = "x".repeat(100_000);
+    let p1 = format!("t1-{:08x} {filler}", rng.draw() as u32);
+    let p2 = format!("t2-{:08x} {filler}", rng.draw() as u32);
+    let p3 = format!("t3-{:08x}", rng.draw() as u32);
+    let clock = Clock::new();
+    host::enter(seed ^ 0x7069_0010, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let workspace = PathBuf::from(format!("/workspace/pi-compaction-usage-{seed}"));
+    let (bodies, events) = run_sim(seed, &clock, "pi_compaction_usage", async move {
+        let sender = Arc::new(ScriptedSseSender::new(vec![
+            anthropic_sse_usage(
+                CLAUDE_MODEL,
+                "r1",
+                json!({"input_tokens": 100, "output_tokens": 1}),
+            ),
+            anthropic_sse_usage(
+                CLAUDE_MODEL,
+                "r2",
+                json!({"input_tokens": 60_000, "output_tokens": 1}),
+            ),
+            anthropic_sse(CLAUDE_MODEL, "summary of t1"),
+            anthropic_sse(CLAUDE_MODEL, "summary of t2"),
+            anthropic_sse(CLAUDE_MODEL, "r3"),
+        ]));
+        let tools = Tools::builder()
+            .without_defaults()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let harness = PiHarness::new()
+            .anthropic(anthropic_endpoint())
+            .anthropic_sender(Arc::clone(&sender) as Arc<dyn Sender>)
+            .workspace(workspace.clone())
+            .tools(tools);
+        let runtime = Nanocode::builder(crate::context())
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(workspace)
+            .gates(open_pi_gatelog(&gates))
+            .pi(harness)
+            .for_backend::<Pi>()
+            .model(CLAUDE_MODEL.to_owned())
+            .build()
+            .map_err(|e| format!("pi compaction usage runtime: {e}"))?;
+        let (agent, _events) = runtime
+            .spawn()
+            .session_id(session_id)
+            .build()
+            .await
+            .map_err(|e| format!("pi compaction usage spawn: {e}"))?;
+        agent
+            .set_auto_compact_token_limit(Some(50_000))
+            .await
+            .map_err(|e| e.to_string())?;
+        for (prompt, id) in [(p1, "pi-cu-t1"), (p2, "pi-cu-t2")] {
+            agent
+                .prompt(PromptRequest::new(prompt).request_id(id))
+                .await
+                .map_err(|e| e.to_string())?
+                .result()
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let mut turn = agent
+            .prompt(PromptRequest::new(p3).request_id("pi-cu-t3"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut events = Vec::new();
+        while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
+            events.push(event);
+        }
+        turn.await.map_err(|e| e.to_string())?;
+        agent.shutdown().await.map_err(|e| e.to_string())?;
+        Ok((sender.captured(), events))
+    })?;
+    super::check_compaction_usage(
+        "pi_compaction_usage_raw",
+        &events,
+        &super::CompactionTokens {
+            input: 480,
+            cached: 80,
+            cache_write: 160,
+            output: 24,
+        },
+    )?;
+    for body in &bodies {
+        *digest = fnv(*digest, body.to_string().as_bytes());
+    }
+    stats.pi_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
+fn check_manual_compaction_rejected_usage(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0x7069_0011, "pi");
+    let session_id = sim_uuid(&mut rng);
+    let filler = "x".repeat(100_000);
+    let p1 = format!("tr1-{:08x} {filler}", rng.draw() as u32);
+    let p2 = format!("tr2-{:08x} {filler}", rng.draw() as u32);
+    let clock = Clock::new();
+    host::enter(seed ^ 0x7069_0011, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let workspace = PathBuf::from(format!("/workspace/pi-compaction-rejected-{seed}"));
+    let (bodies, events) = run_sim(seed, &clock, "pi_compaction_rejected_usage", async move {
+        let sender = Arc::new(ScriptedSseSender::new(vec![
+            anthropic_sse_usage(
+                CLAUDE_MODEL,
+                "r1",
+                json!({"input_tokens": 100, "output_tokens": 1}),
+            ),
+            anthropic_sse_usage(
+                CLAUDE_MODEL,
+                "r2",
+                json!({"input_tokens": 60_000, "output_tokens": 1}),
+            ),
+            anthropic_sse_usage_stop(
+                CLAUDE_MODEL,
+                "truncated summary",
+                json!({
+                    "input_tokens": 240,
+                    "cache_read_input_tokens": 80,
+                    "cache_creation_input_tokens": 160,
+                    "output_tokens": 1
+                }),
+                "max_tokens",
+            ),
+        ]));
+        let tools = Tools::builder()
+            .without_defaults()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let harness = PiHarness::new()
+            .anthropic(anthropic_endpoint())
+            .anthropic_sender(Arc::clone(&sender) as Arc<dyn Sender>)
+            .workspace(workspace.clone())
+            .tools(tools);
+        let runtime = Nanocode::builder(crate::context())
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(workspace)
+            .gates(open_pi_gatelog(&gates))
+            .pi(harness)
+            .for_backend::<Pi>()
+            .model(CLAUDE_MODEL.to_owned())
+            .build()
+            .map_err(|e| format!("pi rejected compaction runtime: {e}"))?;
+        let (agent, _events) = runtime
+            .spawn()
+            .session_id(session_id)
+            .build()
+            .await
+            .map_err(|e| format!("pi rejected compaction spawn: {e}"))?;
+        for (prompt, id) in [(p1, "pi-cr-t1"), (p2, "pi-cr-t2")] {
+            agent
+                .prompt(PromptRequest::new(prompt).request_id(id))
+                .await
+                .map_err(|e| e.to_string())?
+                .result()
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let mut sub = agent.subscribe();
+        let result = agent.compact_with_result(None).await;
+        let mut events = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            events.push(event);
+        }
+        agent.shutdown().await.map_err(|e| e.to_string())?;
+        if result.is_ok() {
+            return Err("a Pi manual compaction truncated by max_tokens was applied".to_owned());
+        }
+        Ok((sender.captured(), events))
+    })?;
+    super::check_rejected_compaction_usage(
+        "pi_compaction_rejected_usage_dropped",
+        &events,
+        &super::CompactionTokens {
+            input: 480,
+            cached: 80,
+            cache_write: 160,
+            output: 12,
+        },
+    )?;
+    for body in &bodies {
+        *digest = fnv(*digest, body.to_string().as_bytes());
+    }
+    stats.pi_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
 fn check_subagent_promotes_one_hour_cache(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -941,7 +1156,7 @@ fn check_subagent_promotes_one_hour_cache(
                 .tools(tools);
             let kv = SimSql::open(seed, &clock);
             let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1051,7 +1266,7 @@ fn check_openai_retention_missing(
             let kv_short = SimSql::open(seed, &clock_inner);
             let store_short =
                 nanocode::session_store(kv_short.store()).map_err(|e| e.to_string())?;
-            let runtime_short = Nanocode::builder()
+            let runtime_short = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace.clone())
@@ -1094,7 +1309,7 @@ fn check_openai_retention_missing(
                 .tools(tools_long);
             let kv_long = SimSql::open(seed ^ 1, &clock_inner);
             let store_long = nanocode::session_store(kv_long.store()).map_err(|e| e.to_string())?;
-            let runtime_long = Nanocode::builder()
+            let runtime_long = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1352,7 +1567,7 @@ fn check_tool_order_shuffled(
                 .tools(tools);
             let kv = SimSql::open(seed, &clock_inner);
             let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1460,7 +1675,7 @@ fn check_resume_drops_thinking(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1526,7 +1741,7 @@ fn check_resume_drops_thinking(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1613,7 +1828,7 @@ fn check_resume_drops_developer_message(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1664,7 +1879,7 @@ fn check_resume_drops_developer_message(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1764,6 +1979,7 @@ fn check_upstream_pi_defaults_and_wire(
         api_key: Some("tok".to_owned()),
         subscription: true,
         model_prefix: None,
+        provider_routing: None,
     };
     let tool_msgs = vec![
         PiMessage::user_text("run tool"),
@@ -1981,6 +2197,8 @@ pub fn run(
     check_resume_rebuilds_prefix(seed, stats, digest)?;
     check_google_alias_strips_thought_signature(seed, stats, digest)?;
     check_resume_drops_one_hour_cache(seed, stats, digest)?;
+    check_compaction_usage(seed, stats, digest)?;
+    check_manual_compaction_rejected_usage(seed, stats, digest)?;
     check_subagent_promotes_one_hour_cache(seed, stats, digest)?;
     check_openai_retention_missing(seed, stats, digest)?;
     check_openai_assistant_id_shifts(seed, stats, digest)?;

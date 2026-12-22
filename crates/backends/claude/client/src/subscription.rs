@@ -1,9 +1,12 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, Weak},
+};
 
 use nanocode_digest::Sha256;
 use nanocode_http::types::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use nanocode_platform::UNIX_EPOCH;
-use nanocode_sync::SingleFlight;
+use nanocode_sync::{Atom, FutureExt as _, SingleFlight, future::Shared, oneshot};
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_url::Url;
 use serde::{Deserialize, Serialize};
@@ -136,6 +139,18 @@ redacted_debug!(
     ClaudeSubscriptionHttpResponse
 );
 
+pub struct ClaudeSubscriptionLock {
+    _held: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl ClaudeSubscriptionLock {
+    pub fn new(held: impl std::any::Any + Send + Sync) -> Self {
+        Self {
+            _held: Box::new(held),
+        }
+    }
+}
+
 pub trait ClaudeSubscriptionHost: Send + Sync + 'static {
     fn load<'a>(
         &'a self,
@@ -161,6 +176,16 @@ pub trait ClaudeSubscriptionHost: Send + Sync + 'static {
         '_,
         std::result::Result<ClaudeSubscriptionHttpResponse, ClaudeSubscriptionHostError>,
     >;
+
+    fn exchange_lock<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> ClaudeAuthFuture<
+        'a,
+        std::result::Result<Option<ClaudeSubscriptionLock>, ClaudeSubscriptionHostError>,
+    > {
+        Box::pin(std::future::ready(Ok(None)))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,20 +253,53 @@ pub enum ClaudeSubscriptionStatus {
 pub struct ClaudeSubscription {
     inner: Arc<Inner>,
 }
+type Renewal = Shared<oneshot::Receiver<Result<()>>>;
+
 struct Inner {
     host: Arc<dyn ClaudeSubscriptionHost>,
     key: String,
     config: ClaudeSubscriptionConfig,
     binding: String,
     resolving: SingleFlight<Result<HeaderMap>>,
+    refreshing: Atom<Weak<Renewal>>,
 }
 redacted_debug!(ClaudeSubscription);
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone)]
+pub(crate) struct WeakClaudeSubscription(Weak<Inner>);
+
+#[cfg(not(target_family = "wasm"))]
+impl WeakClaudeSubscription {
+    pub(crate) fn upgrade(&self) -> Option<ClaudeSubscription> {
+        self.0.upgrade().map(|inner| ClaudeSubscription { inner })
+    }
+}
+
+enum Settled {
+    Moved,
+    Abandoned,
+    Unguarded,
+}
+
+enum TokenResolution {
+    Client,
+    Refresh,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     version: u8,
     binding: String,
     state: State,
+}
+
+pub(crate) fn is_authenticated_payload(payload: &str) -> bool {
+    serde_json::from_str::<Envelope>(payload)
+        .ok()
+        .is_some_and(|envelope| {
+            envelope.version == 1 && matches!(envelope.state, State::Ready { .. })
+        })
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -254,7 +312,10 @@ enum State {
         redirect: String,
         expires_at: u64,
     },
-    Exchanging,
+    Exchanging {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Restore>,
+    },
     Validating {
         token: Token,
         prior: Option<Identity>,
@@ -270,6 +331,11 @@ struct Identity {
     organization: String,
 }
 #[derive(Serialize, Deserialize)]
+struct Restore {
+    token: Token,
+    identity: Identity,
+}
+#[derive(Clone, Serialize, Deserialize)]
 struct Token {
     access: String,
     refresh: String,
@@ -337,8 +403,14 @@ impl ClaudeSubscription {
                 config,
                 binding,
                 resolving: SingleFlight::default(),
+                refreshing: Atom::default(),
             }),
         })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn downgrade(&self) -> WeakClaudeSubscription {
+        WeakClaudeSubscription(Arc::downgrade(&self.inner))
     }
 
     async fn load(&self) -> Result<(u64, State)> {
@@ -444,7 +516,8 @@ impl ClaudeSubscription {
         let (revision, state) = self.load().await?;
         match state {
             State::Validating { token, prior } => {
-                self.resume_validation(revision, token, prior).await?;
+                self.resume_validation(revision, token, prior, &mut TokenResolution::Client)
+                    .await?;
             }
             State::Pending {
                 verifier,
@@ -456,11 +529,11 @@ impl ClaudeSubscription {
                     return Err(ClaudeSubscriptionError::LoginRequired);
                 }
                 let code = parse_callback(callback_or_code, &redirect, &state)?;
-                let claim = self.save(revision, State::Exchanging).await?;
+                let (claim, _exchanging) = self.claim(revision, None).await?;
                 let body = serde_json::json!({"grant_type":"authorization_code", "code":code, "redirect_uri":redirect, "client_id":self.inner.config.client_id, "code_verifier":verifier, "state":state});
                 self.exchange(claim, body, None, None).await?;
             }
-            State::Exchanging => return Err(ClaudeSubscriptionError::ExchangeUncertain),
+            State::Exchanging { .. } => return Err(ClaudeSubscriptionError::ExchangeUncertain),
             _ => return Err(ClaudeSubscriptionError::LoginRequired),
         }
         self.status().await
@@ -474,7 +547,7 @@ impl ClaudeSubscription {
                 ClaudeSubscriptionStatus::Pending { expires_at }
             }
             State::Pending { .. } => ClaudeSubscriptionStatus::Expired,
-            State::Exchanging => ClaudeSubscriptionStatus::ExchangeUncertain,
+            State::Exchanging { .. } => ClaudeSubscriptionStatus::ExchangeUncertain,
             State::Validating { .. } => ClaudeSubscriptionStatus::Validating,
             State::Ready {
                 token, identity, ..
@@ -500,9 +573,11 @@ impl ClaudeSubscription {
                 .and_then(|payload| serde_json::from_str::<Envelope>(payload).ok())
                 .filter(|envelope| envelope.binding == self.inner.binding && envelope.version == 1)
                 .and_then(|envelope| match envelope.state {
-                    State::Ready { token, .. } | State::Validating { token, .. } => {
-                        Some(token.refresh)
-                    }
+                    State::Ready { token, .. }
+                    | State::Validating { token, .. }
+                    | State::Exchanging {
+                        restore: Some(Restore { token, .. }),
+                    } => Some(token.refresh),
                     _ => None,
                 });
             match self.save(value.revision, State::SignedOut).await {
@@ -596,7 +671,11 @@ impl ClaudeSubscription {
             && let Some(old) = &old_token
             && provider_error(&response.body).as_deref() == Some("invalid_scope")
         {
-            claim = self.save(claim, State::Exchanging).await?;
+            let restore = prior.clone().map(|identity| Restore {
+                token: old.clone(),
+                identity,
+            });
+            claim = self.save(claim, State::Exchanging { restore }).await?;
             body["scope"] = serde_json::Value::String(old.scopes.join(" "));
             response = match self
                 .request(
@@ -655,6 +734,11 @@ impl ClaudeSubscription {
                     .await;
             }
             return Err(ClaudeSubscriptionError::ProviderRejected);
+        }
+        if old_token.is_some() && prior.is_some() {
+            claim = self
+                .save(claim, State::Exchanging { restore: None })
+                .await?;
         }
         let response: TokenResponse =
             serde_json::from_str(&response.body).map_err(|_| ClaudeSubscriptionError::Invalid)?;
@@ -743,7 +827,7 @@ impl ClaudeSubscription {
         mut token: Token,
         prior: Option<Identity>,
     ) -> Result<()> {
-        let mut headers = token_headers(&token)?;
+        let mut headers = token_headers(&token.access)?;
         headers.remove("anthropic-beta");
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         headers.insert("cache-control", HeaderValue::from_static("no-cache"));
@@ -795,8 +879,10 @@ impl ClaudeSubscription {
         revision: u64,
         token: Token,
         prior: Option<Identity>,
+        resolution: &mut TokenResolution,
     ) -> Result<()> {
         if token.expires_at.saturating_sub(now()) <= self.inner.config.refresh_margin_millis {
+            *resolution = TokenResolution::Refresh;
             self.refresh_token(revision, token, prior).await
         } else {
             self.validate_profile(revision, token, prior).await
@@ -809,6 +895,37 @@ impl ClaudeSubscription {
         token: Token,
         prior: Option<Identity>,
     ) -> Result<()> {
+        let (send, receive) = oneshot::channel();
+        let result = receive.shared();
+        let renewal = Arc::new(result.clone());
+        if let Err(active) = self.inner.refreshing.modify(|pending| {
+            if let Some(active) = pending.upgrade() {
+                return Err((*active).clone());
+            }
+            *pending = Arc::downgrade(&renewal);
+            Ok(())
+        }) {
+            return active.await.map_err(|_| ClaudeSubscriptionError::Host)?;
+        }
+        let subscription = self.clone();
+        let refresh = async move {
+            let outcome = subscription.renew(revision, token, prior).await;
+            drop(renewal);
+            let _ = send.send(outcome);
+        };
+        #[cfg(not(target_family = "wasm"))]
+        match nanocode_platform::Handle::try_current() {
+            Ok(runtime) => runtime.spawn(refresh),
+            Err(_) => drop(nanocode_platform::spawn_blocking(move || {
+                nanocode_platform::block_on(refresh)
+            })),
+        }
+        #[cfg(target_family = "wasm")]
+        nanocode_platform::spawn(refresh);
+        result.await.map_err(|_| ClaudeSubscriptionError::Host)?
+    }
+
+    async fn renew(&self, revision: u64, token: Token, prior: Option<Identity>) -> Result<()> {
         if token
             .refresh_expires_at
             .is_some_and(|expiry| now() >= expiry)
@@ -835,48 +952,134 @@ impl ClaudeSubscription {
             }
         }
         let body = serde_json::json!({"grant_type":"refresh_token", "refresh_token":token.refresh, "client_id":self.inner.config.client_id, "scope":refresh_scopes.join(" ")});
-        let claim = self.save(revision, State::Exchanging).await?;
+        let restore = prior.clone().map(|identity| Restore {
+            token: token.clone(),
+            identity,
+        });
+        let (claim, _exchanging) = self.claim(revision, restore).await?;
         self.exchange(claim, body, Some(token), prior).await
+    }
+
+    async fn claim(
+        &self,
+        revision: u64,
+        restore: Option<Restore>,
+    ) -> Result<(u64, Option<ClaudeSubscriptionLock>)> {
+        let lock = self
+            .inner
+            .host
+            .exchange_lock(&self.inner.key)
+            .await
+            .map_err(|_| ClaudeSubscriptionError::Host)?;
+        let claim = self.save(revision, State::Exchanging { restore }).await?;
+        Ok((claim, lock))
+    }
+
+    async fn settle(&self, revision: u64) -> Result<Settled> {
+        let Some(_settled) = self
+            .inner
+            .host
+            .exchange_lock(&self.inner.key)
+            .await
+            .map_err(|_| ClaudeSubscriptionError::Host)?
+        else {
+            return Ok(Settled::Unguarded);
+        };
+        let current = self
+            .inner
+            .host
+            .load(&self.inner.key)
+            .await
+            .map_err(|_| ClaudeSubscriptionError::Host)?;
+        Ok(if current.revision == revision {
+            Settled::Abandoned
+        } else {
+            Settled::Moved
+        })
+    }
+
+    async fn load_for_use(&self) -> Result<(u64, State)> {
+        let refreshing = &self.inner.refreshing;
+        for _ in 0..RETRIES {
+            let before = refreshing.read(Weak::clone);
+            let active = before.upgrade().as_deref().cloned();
+            if let Some(active) = active {
+                match active.await.map_err(|_| ClaudeSubscriptionError::Host)? {
+                    Ok(()) | Err(ClaudeSubscriptionError::Conflict) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let loaded = self.load().await;
+            if refreshing.read(|after| before.ptr_eq(after)) {
+                return loaded;
+            }
+        }
+        Err(ClaudeSubscriptionError::Conflict)
     }
 
     async fn resolve_headers(&self) -> Result<HeaderMap> {
         let subscription = self.clone();
         self.inner
             .resolving
-            .run(|| async move { subscription.resolve_loaded(None).await })
+            .run(|| async move {
+                let (access, _) = subscription
+                    .resolve_token(&mut TokenResolution::Client)
+                    .await?;
+                token_headers(&access)
+            })
             .await
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn ready_headers(&self) -> Option<Result<HeaderMap>> {
-        match self.load().await {
-            Ok((_, State::Ready { .. })) => Some(self.resolve_headers().await),
-            _ => None,
-        }
-    }
-
-    async fn resolve_loaded(&self, mut loaded: Option<(u64, State)>) -> Result<HeaderMap> {
+    async fn resolve_token(&self, resolution: &mut TokenResolution) -> Result<(String, u64)> {
         for _ in 0..RETRIES {
-            let (revision, state) = match loaded.take() {
-                Some(loaded) => loaded,
-                None => self.load().await?,
+            let (revision, state) = self.load_for_use().await?;
+            let abandoned = match state {
+                State::Exchanging { .. } | State::Validating { .. } => {
+                    match self.settle(revision).await? {
+                        Settled::Moved => continue,
+                        Settled::Abandoned => true,
+                        Settled::Unguarded => false,
+                    }
+                }
+                _ => false,
             };
             match state {
                 State::Ready { token, identity } => {
-                    if token.expires_at.saturating_sub(now())
-                        > self.inner.config.refresh_margin_millis
-                    {
-                        return token_headers(&token);
+                    let remaining = token.expires_at.saturating_sub(now());
+                    let fresh = match *resolution {
+                        TokenResolution::Client => {
+                            remaining > self.inner.config.refresh_margin_millis
+                        }
+                        TokenResolution::Refresh => true,
+                    };
+                    if remaining > 0 && fresh {
+                        return Ok((token.access, token.expires_at));
                     }
                     match self.refresh_token(revision, token, Some(identity)).await {
                         Err(ClaudeSubscriptionError::Conflict) => continue,
-                        result => result?,
+                        result => {
+                            *resolution = TokenResolution::Refresh;
+                            result?;
+                        }
                     }
                 }
                 State::Validating { token, prior } => {
-                    self.resume_validation(revision, token, prior).await?;
+                    match self
+                        .resume_validation(revision, token, prior, resolution)
+                        .await
+                    {
+                        Err(ClaudeSubscriptionError::Conflict) => {}
+                        result => result?,
+                    }
                 }
-                State::Exchanging => return Err(ClaudeSubscriptionError::ExchangeUncertain),
+                State::Exchanging {
+                    restore: Some(Restore { token, identity }),
+                } if abandoned => match self.save(revision, State::Ready { token, identity }).await
+                {
+                    Ok(_) | Err(ClaudeSubscriptionError::Conflict) => {}
+                    Err(error) => return Err(error),
+                },
+                State::Exchanging { .. } => return Err(ClaudeSubscriptionError::ExchangeUncertain),
                 State::AccountOnHold => return Err(ClaudeSubscriptionError::AccountOnHold),
                 _ => return Err(ClaudeSubscriptionError::LoginRequired),
             }
@@ -1028,9 +1231,9 @@ fn bearer(value: &str) -> Result<HeaderValue> {
     header.set_sensitive(true);
     Ok(header)
 }
-fn token_headers(token: &Token) -> Result<HeaderMap> {
+pub fn token_headers(access: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
-    headers.insert(AUTHORIZATION, bearer(&token.access)?);
+    headers.insert(AUTHORIZATION, bearer(access)?);
     headers.insert(
         "anthropic-beta",
         HeaderValue::from_static(CLAUDE_OAUTH_BETA),
@@ -1121,3 +1324,22 @@ fn continuity_assertion(new: Option<String>, old: Option<&String>) -> Result<Opt
     }
     Ok(new.or_else(|| old.cloned()))
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn explicit_default_login_uses_the_primary_subscription_key() {
+    let home = std::env::temp_dir().join(format!("default-{}", nanocode_platform::uuid_v4()));
+    let primary = ClaudeSubscription::home(&home).unwrap();
+    let named = ClaudeSubscription::home_account(&home, "default").unwrap();
+    assert_eq!(named.inner.key, primary.inner.key);
+    assert_ne!(
+        ClaudeSubscription::home_account(&home, "work")
+            .unwrap()
+            .inner
+            .key,
+        primary.inner.key
+    );
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;

@@ -144,6 +144,24 @@ pub fn scenarios(
     if !reached.contains(sim.package) {
         return Ok(Vec::new());
     }
+    Ok(reachable_scenarios(
+        sim,
+        modules,
+        graph,
+        reached,
+        changed,
+        all_scenarios(modules)?,
+    ))
+}
+
+pub fn reachable_scenarios(
+    sim: &Simulator,
+    modules: &Modules,
+    graph: &Graph,
+    reached: &BTreeSet<String>,
+    changed: &[String],
+    names: impl IntoIterator<Item = String>,
+) -> Vec<String> {
     let crate_of: BTreeMap<String, &str> = graph
         .packages
         .values()
@@ -172,7 +190,6 @@ pub fn scenarios(
             });
         }
     }
-    let names = all_scenarios(modules)?;
     let all_files: BTreeSet<&str> = modules
         .values()
         .flatten()
@@ -233,7 +250,7 @@ pub fn scenarios(
             picked.push(scenario);
         }
     }
-    Ok(picked)
+    picked
 }
 
 pub fn default_table(script: &str) -> String {

@@ -220,6 +220,15 @@ impl ToolRegistry {
                     .any(|provider| provider.contains(name)))
     }
 
+    fn direct_provider(&self, name: &str) -> Option<&Arc<dyn DynamicToolProvider>> {
+        if host_owned_name(name) {
+            return None;
+        }
+        self.providers
+            .iter()
+            .find(|provider| provider.can_call_direct(name))
+    }
+
     pub(crate) fn supports_parallel_tool_calls(&self, name: &str) -> bool {
         if let Some((handler, _)) = self.get(name) {
             return handler.supports_parallel_tool_calls();
@@ -276,14 +285,7 @@ impl ToolRegistry {
                     ));
                 }
             };
-            let Some(provider) = (!host_owned_name(name))
-                .then(|| {
-                    self.providers
-                        .iter()
-                        .find(|provider| provider.contains(name))
-                })
-                .flatten()
-            else {
+            let Some(provider) = self.direct_provider(name) else {
                 return ToolOutput::error(format!("unsupported tool call: {name}"));
             };
             if let Some(execution) = provider.execute(name, provider_input, context).await {
@@ -457,7 +459,8 @@ impl ToolRegistry {
             Ok(execution) => execution,
             Err(payload) => panicked_tool_output(&span, payload),
         };
-        let execution = with_written(execution, written);
+        let mut execution = with_written(execution, written);
+        nanocode_image::prepare_image_attachments(&mut execution.output).await;
         let output_content = trace_content
             .then(|| serde_json::to_string(&execution.output).ok())
             .flatten();
@@ -537,6 +540,10 @@ impl ToolRegistry {
         }))
     }
 
+    pub(super) fn brain_owned(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|(tool, _)| tool.brain_owned())
+    }
+
     pub(crate) fn workspace_tool(&self, name: &str) -> bool {
         self.policies
             .iter()
@@ -561,6 +568,40 @@ impl ToolRegistry {
             })
             .map(|((tool, _), _)| Arc::clone(tool))
             .collect()
+    }
+
+    pub(super) fn render_nested(
+        &self,
+        nested: &[ToolDefinition],
+        lines: Option<&str>,
+    ) -> Vec<ToolDefinition> {
+        nested
+            .iter()
+            .map(|definition| {
+                if definition.name() == nanocode_tools::MCP_DISPATCH_TOOL
+                    && let Some((_, original)) = self.get(definition.name())
+                {
+                    crate::policy::code_mode_definition(
+                        &self.policies,
+                        crate::description_override(original.clone(), lines),
+                    )
+                } else {
+                    definition.clone()
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn hand_catalog(&self, definitions: Vec<ToolDefinition>) -> Arc<Catalog> {
+        let definitions = definitions
+            .into_iter()
+            .map(|tool| crate::policy::code_mode_definition(&self.policies, tool))
+            .collect::<Vec<_>>();
+        Catalog::of(
+            &definitions,
+            &vec![ToolExposure::CodeModeOnly; definitions.len()],
+            &self.excluded_code_tools,
+        )
     }
 
     pub(super) fn catalog(&self) -> &Arc<Catalog> {
@@ -694,7 +735,7 @@ impl ToolRegistry {
             .map(|(index, definition)| (definition.name().into(), index))
             .collect();
         Self {
-            exposures: vec![ToolExposure::CodeModeOnly; definitions.len()],
+            exposures: vec![ToolExposure::default(); definitions.len()],
             ordered,
             definitions,
             by_name,
@@ -728,15 +769,16 @@ impl ToolRegistry {
         self.catalog = OnceLock::new();
     }
 
-    pub(super) fn also_direct(&mut self, names: &[String]) {
-        for name in names {
-            if let Some(&index) = self.by_name.get(name.as_str())
-                && self.exposures[index] == ToolExposure::CodeModeOnly
-            {
-                self.exposures[index] = ToolExposure::DirectAndCodeMode;
-                self.catalog = OnceLock::new();
-            }
+    pub(super) fn apply_exposure_overrides(&mut self, names: &[String]) {
+        for (definition, exposure) in self.definitions.iter().zip(&mut self.exposures) {
+            *exposure = crate::policy::effective_exposure(
+                &self.policies,
+                names,
+                definition.name(),
+                *exposure,
+            );
         }
+        self.catalog = OnceLock::new();
     }
 
     pub(super) fn extend(
@@ -809,8 +851,13 @@ impl ToolRegistry {
         Some((self.ordered.get(index)?, self.definitions.get(index)?))
     }
 
-    pub(crate) fn definitions(&self) -> &[ToolDefinition] {
-        &self.definitions
+    pub(super) fn can_call_direct(&self, name: &str, default: ToolExposure) -> bool {
+        if let Some(&index) = self.by_name.get(name) {
+            return self.exposures[index].is_direct();
+        }
+        default.is_direct()
+            && !crate::policy::code_mode_only(&self.policies, name)
+            && self.direct_provider(name).is_some()
     }
 
     pub(crate) fn direct_definitions(&self) -> impl Iterator<Item = &ToolDefinition> {
@@ -820,9 +867,12 @@ impl ToolRegistry {
             .filter_map(|(definition, exposure)| exposure.is_direct().then_some(definition))
     }
 
-    pub(crate) fn code_mode_tool_names(&self) -> Vec<(String, String)> {
-        let mut names = self
-            .model_code_mode_definitions()
+    pub(super) fn code_mode_tool_names(&self, hand: Option<&Catalog>) -> Vec<(String, String)> {
+        let definitions = match hand {
+            Some(catalog) => catalog.registered.clone(),
+            None => self.model_code_mode_definitions(),
+        };
+        let mut names = definitions
             .into_iter()
             .map(|definition| {
                 (

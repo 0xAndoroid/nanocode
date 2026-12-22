@@ -100,6 +100,7 @@ pub fn remote_compaction(model: &str) -> bool {
             | "gpt-6.1-terra"
             | "gpt-6-luna"
             | "gpt-daybreak-blue-latest"
+            | "gpt-6-sol"
     )
 }
 
@@ -109,7 +110,7 @@ pub const fn context_window_compact_token_limit(context_window_tokens: u64) -> u
 }
 
 #[must_use]
-pub fn default_auto_compact_token_limit(_model: &str, context_window_tokens: u64) -> u64 {
+pub const fn default_auto_compact_token_limit(_model: &str, context_window_tokens: u64) -> u64 {
     context_window_compact_token_limit(context_window_tokens)
 }
 
@@ -606,19 +607,21 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
                 truncated.push(content_item);
             }
-            ContentItem::InputFile { file_data, .. } => {
-                if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
-                    truncated.push(content_item);
-                    continue;
-                }
-                let tokens = approx_tokens(file_bytes_estimate(file_data));
+            ContentItem::InputAudio { audio_url, format } => {
+                let tokens = approx_tokens(estimate::audio_bytes(audio_url, format.as_ref()));
                 if tokens <= remaining {
                     remaining = remaining.saturating_sub(tokens);
                     truncated.push(content_item);
                 }
             }
-            ContentItem::InputAudio { audio_url } => {
-                let tokens = approx_tokens(estimate::audio_bytes(audio_url));
+            ContentItem::InputFile {
+                file_data, detail, ..
+            } => {
+                if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
+                    truncated.push(content_item);
+                    continue;
+                }
+                let tokens = approx_tokens(estimate::file_bytes(file_data, *detail));
                 if tokens <= remaining {
                     remaining = remaining.saturating_sub(tokens);
                     truncated.push(content_item);
@@ -708,16 +711,10 @@ fn file_bytes_estimate(file_data: &str) -> usize {
         return file_data.len();
     }
     cached_estimate(file_data, || {
-        let (metadata, payload) = file_data.strip_prefix("data:")?.split_once(',')?;
-        let mut metadata = metadata.split(';');
-        let pdf = metadata
-            .next()
-            .is_some_and(|mime| mime.eq_ignore_ascii_case("application/pdf"));
-        if !pdf || !metadata.any(|part| part.eq_ignore_ascii_case("base64")) {
-            return None;
-        }
-        let bytes = nanocode_sys::base64::STANDARD.decode(payload).ok()?;
-        Some(nanocode_image::pdf_pages(&bytes)?.saturating_mul(PDF_PAGE_BYTES_ESTIMATE))
+        let pages = nanocode_image::pdf::validate_pdf_data_url(file_data)
+            .ok()?
+            .estimated_pages?;
+        Some(pages.saturating_mul(PDF_PAGE_BYTES_ESTIMATE))
     })
     .unwrap_or(file_data.len())
 }
@@ -964,6 +961,7 @@ mod tests {
                 },
                 ContentItem::InputAudio {
                     audio_url: "data:audio/wav;base64,AAAA".into(),
+                    format: None,
                 },
             ],
         );
@@ -1069,7 +1067,8 @@ mod tests {
         assert!(
             !installed
                 .iter()
-                .any(|item| json_vec(&[item.clone()]) == json_vec(&[older_user.clone()])),
+                .any(|item| json_vec(std::slice::from_ref(item))
+                    == json_vec(std::slice::from_ref(&older_user))),
             "overflowing newer agent message must stop recency walk rather than retaining older messages out of order"
         );
         assert!(
@@ -1082,7 +1081,7 @@ mod tests {
         );
         let ctx_pos = installed
             .iter()
-            .position(|item| json_vec(&[item.clone()]) == json_vec(&initial_context))
+            .position(|item| json_vec(std::slice::from_ref(item)) == json_vec(&initial_context))
             .expect("initial_context present");
         assert_eq!(
             ctx_pos + 2,

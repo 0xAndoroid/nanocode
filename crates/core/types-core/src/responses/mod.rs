@@ -8,14 +8,15 @@ mod item;
 mod tool;
 
 pub use content::{
-    AgentMessageContent, ContentItem, FunctionOutputBody, FunctionOutputContent,
+    AgentMessageContent, ContentItem, FunctionOutputBody, FunctionOutputContent, InputAudioFormat,
     InternalMessageMetadata, ItemStatus, LocalShellAction, LocalShellExecAction, LocalShellStatus,
     MessagePhase, MessageRole, OutputTextAnnotation, OutputTextLogprob, OutputTextTopLogprob,
     ReasoningContent, ReasoningSummary, ToolCaller, WebSearchAction,
 };
 pub use event::{
-    CompletedResponse, InputTokenDetails, OutputTokenDetails, ResponseEvent, ServerEvent, Usage,
-    WarmupResponse, WarmupServerEvent,
+    CacheWriteTokenDetails, CompletedResponse, InputTokenDetails, OutputTokenDetails,
+    ReasoningPart, ResponseEvent, ServerEvent, StreamedReasoning, Usage, WarmupResponse,
+    WarmupServerEvent,
 };
 pub use format::StrictJsonSchema;
 pub use item::{ConfigurationUpdateReasoning, ResponseItem, ResponseItemId};

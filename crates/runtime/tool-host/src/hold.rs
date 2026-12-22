@@ -265,6 +265,23 @@ mod provider {
     }
 
     impl DynamicToolProvider for HeldProvider {
+        fn stage_compaction_description(
+            &self,
+            session_id: &str,
+        ) -> Option<nanocode_tool_provider::DescriptionFuture<'_>> {
+            self.inner.stage_compaction_description(session_id)
+        }
+        fn commit_compaction_description(
+            &self,
+            session_id: &str,
+            staged: &crate::StagedToolDescription,
+        ) {
+            self.inner.commit_compaction_description(session_id, staged);
+        }
+        fn current_host_binding(&self, session_id: &str) -> Option<crate::StagedToolDescription> {
+            self.inner.current_host_binding(session_id)
+        }
+
         fn start(&self) {
             self.inner.start();
         }
@@ -279,6 +296,14 @@ mod provider {
 
         fn direct_tools_for_exposure(&self, exposure: ToolExposure) -> Vec<Arc<dyn Tool>> {
             self.inner.direct_tools_for_exposure(exposure)
+        }
+
+        fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.inner.code_mode_tools()
+        }
+
+        fn brain_owned(&self) -> bool {
+            self.inner.brain_owned()
         }
 
         fn available_definitions(&self) -> Vec<ToolDefinition> {
@@ -299,6 +324,14 @@ mod provider {
 
         fn contains(&self, name: &str) -> bool {
             self.inner.contains(name)
+        }
+
+        fn callable_definition(&self, name: &str) -> Option<ToolDefinition> {
+            self.inner.callable_definition(name)
+        }
+
+        fn can_call_direct(&self, name: &str) -> bool {
+            self.inner.can_call_direct(name)
         }
 
         fn supports_parallel_tool_calls(&self, name: &str) -> bool {
@@ -356,6 +389,10 @@ mod provider {
 impl Tool for Holding {
     fn definition(&self) -> ToolDefinition {
         self.inner.definition()
+    }
+
+    fn brain_owned(&self) -> bool {
+        self.inner.brain_owned()
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {

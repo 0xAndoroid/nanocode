@@ -177,6 +177,10 @@ pub type OpenAiAuthFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub trait OpenAiAuthSource: Send + Sync {
     fn validate(&self) -> Result<(), OpenAiAuthError>;
 
+    fn is_current(&self, _snapshot: &OpenAiAuthSnapshot) -> bool {
+        true
+    }
+
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>>;
 
     fn recover_unauthorized(
@@ -275,6 +279,10 @@ impl OpenAiAuth {
         self.source.snapshot().await
     }
 
+    pub(crate) fn is_current(&self, snapshot: &OpenAiAuthSnapshot) -> bool {
+        self.source.is_current(snapshot)
+    }
+
     pub async fn recover_unauthorized(
         &self,
         rejected: &OpenAiAuthSnapshot,
@@ -337,34 +345,88 @@ impl From<&str> for OpenAiAuth {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn chatgpt_auth_file() -> Result<std::path::PathBuf, nanocode_home::HomeError> {
-    Ok(nanocode_home::AgentHome::from_env()?
-        .nanocode_home()
-        .join("auth.json"))
+#[must_use]
+pub fn chatgpt_auth_file(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("auth.json")
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn chatgpt_account_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+pub fn chatgpt_account_file(
+    home: &std::path::Path,
+    name: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    if name == "default" {
+        return Ok(home.join("auth.json"));
+    }
     if !nanocode_credential_pool::is_account_name(name) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "a ChatGPT account name uses only letters, digits, '-' and '_'",
         ));
     }
-    Ok(chatgpt_accounts_dir()?.join(format!("{name}.json")))
+    Ok(home.join("chatgpt-accounts").join(format!("{name}.json")))
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn chatgpt_accounts_dir() -> std::io::Result<std::path::PathBuf> {
-    Ok(nanocode_home::AgentHome::from_env()
-        .map_err(std::io::Error::other)?
-        .nanocode_home()
-        .join("chatgpt-accounts"))
+pub fn chatgpt_signed_in_accounts(home: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let mut accounts = Vec::new();
+    let default_path = home.join("auth.json");
+    if default_path.try_exists()? && load_chatgpt_auth(&default_path).is_ok() {
+        accounts.push("default".to_owned());
+    }
+    let dir = home.join("chatgpt-accounts");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(accounts),
+        Err(error) => return Err(error),
+    };
+    let mut named = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+            && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+            && nanocode_credential_pool::is_account_name(name)
+            && load_chatgpt_auth(&path).is_ok()
+        {
+            named.push(name.to_owned());
+        }
+    }
+    named.sort_unstable();
+    accounts.extend(named);
+    Ok(accounts)
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn chatgpt_accounts() -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
-    let entries = match std::fs::read_dir(chatgpt_accounts_dir()?) {
+pub fn load_chatgpt_home_account(account: Option<&str>) -> Result<OpenAiAuth, OpenAiAuthError> {
+    let home = nanocode_home::AgentHome::from_env()
+        .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
+    load_chatgpt_home_account_from(home.nanocode_home(), account)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn load_chatgpt_home_account_from(
+    home: &std::path::Path,
+    account: Option<&str>,
+) -> Result<OpenAiAuth, OpenAiAuthError> {
+    let Some(name) = account else {
+        return load_chatgpt_home_from(home);
+    };
+    let path = chatgpt_account_file(home, name)
+        .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
+    load_chatgpt_auth(&path).map_err(|error| {
+        OpenAiAuthError::LoginRequired(Arc::from(format!(
+            "ChatGPT account '{name}' is not signed in ({error}); run `nc login codex --account {name}`"
+        )))
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn chatgpt_accounts_in(
+    dir: &std::path::Path,
+) -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -386,11 +448,12 @@ fn chatgpt_accounts() -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
+fn load_chatgpt_home_from(home: &std::path::Path) -> Result<OpenAiAuth, OpenAiAuthError> {
     let unavailable =
         |error: &dyn fmt::Display| OpenAiAuthError::Unavailable(Arc::from(error.to_string()));
-    let path = chatgpt_auth_file().map_err(|error| unavailable(&error))?;
-    let accounts = chatgpt_accounts().map_err(|error| unavailable(&error))?;
+    let path = home.join("auth.json");
+    let accounts =
+        chatgpt_accounts_in(&home.join("chatgpt-accounts")).map_err(|error| unavailable(&error))?;
     let default = load_chatgpt_auth(&path);
     if accounts.is_empty() {
         return default.map_err(|error| {
@@ -420,6 +483,13 @@ fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
         1 => Ok(members.remove(0)),
         _ => OpenAiAuth::pool(members, nanocode_credential_pool::UNHINTED_COOLDOWN),
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
+    let home = nanocode_home::AgentHome::from_env()
+        .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
+    load_chatgpt_home_from(home.nanocode_home())
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -541,4 +611,18 @@ impl OpenAiAuthSource for ApiKeyAuth {
             "the API key was rejected",
         )))))
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn explicit_default_login_uses_the_primary_auth_file() {
+    let home = std::env::temp_dir().join(format!("default-{}", nanocode_platform::uuid_v4()));
+    assert_eq!(
+        chatgpt_account_file(&home, "default").unwrap(),
+        chatgpt_auth_file(&home)
+    );
+    assert_eq!(
+        chatgpt_account_file(&home, "work").unwrap(),
+        home.join("chatgpt-accounts/work.json")
+    );
 }

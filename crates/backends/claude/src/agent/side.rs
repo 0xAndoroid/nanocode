@@ -5,7 +5,7 @@ use super::{
 use crate::{FrozenWireProfile, ToolResultContent};
 use nanocode_agent_core::{
     SideAnswer,
-    backend::{TranscriptBuilder, side_question_prompt},
+    backend::{ContextBudget, TranscriptBuilder, side_question_prompt},
     input::PromptMessage,
 };
 use serde_json::Value;
@@ -90,6 +90,24 @@ const RUNNING_TOOL_RESULT: &str =
 
 const PENDING_REQUEST: &str = "<system-reminder>The user message above is still being handled by the main agent. Do not answer it or act on it here; only answer the side question below.</system-reminder>";
 
+fn side_snapshot(messages: &[HistoryMessage]) -> Vec<HistoryMessage> {
+    messages.iter().map(HistoryMessage::snapshot).collect()
+}
+
+fn side_reads(messages: &[HistoryMessage], cache: bool) -> Vec<HistoryMessage> {
+    let mut needed = Vec::new();
+    for (offset, message) in messages.iter().rev().enumerate() {
+        let landing = cache && crate::WireMessage::layout(message).has_cacheable_block();
+        if (landing || offset == 0 && message.role() != Role::System) && message.is_unloaded() {
+            needed.push(message.clone());
+        }
+        if !cache || landing {
+            break;
+        }
+    }
+    needed
+}
+
 fn side_messages(mut messages: Vec<HistoryMessage>, question: &str) -> Vec<HistoryMessage> {
     let running = messages
         .last()
@@ -140,6 +158,20 @@ impl State {
         }
         let snapshot = self.latest_boundary().await?;
         Ok(claude_transcript(&snapshot.conversation.packed_messages()))
+    }
+
+    pub(super) async fn context_budget(&self) -> Result<ContextBudget> {
+        if self.life.stopped() {
+            return Err(NanocodeError::AgentStopped);
+        }
+        let conversation = self.latest_boundary().await?.conversation;
+        Ok(ContextBudget {
+            window: self.context_window_tokens,
+            trigger: (!conversation.auto_compaction_suppressed
+                && self.session_context.settings.auto_compact != Some(false))
+            .then(|| self.compaction_threshold()),
+            estimated_input: conversation.active_context_tokens,
+        })
     }
 
     pub(super) fn clear_side_view(&self) {
@@ -209,31 +241,37 @@ impl State {
             .busy()
             .then(|| Option::clone(&self.side_view.get()));
         if let Some(Some(messages)) = live {
-            return Ok(messages.to_vec());
+            return Ok(side_snapshot(&messages));
         }
-        Ok(self
-            .latest_boundary()
-            .await?
-            .conversation
-            .packed_messages()
-            .into_vec())
+        let conversation = self.latest_boundary().await?.conversation;
+        let packed = conversation.with_summary(super::history::History::default());
+        let mut messages = super::history::History::from(side_snapshot(&packed));
+        if !conversation.summary.is_empty() {
+            let end = messages.len();
+            self.strip_stored_thinking(&mut messages, end, None).await?;
+        }
+        conversation.append_recovery_notices(&mut messages);
+        Ok(messages.into_vec())
     }
 }
 
 impl State {
-    pub(super) async fn side_question(&self, question: String) -> Result<SideAnswer> {
-        if self.life.stopped() {
-            return Err(NanocodeError::AgentStopped);
-        }
-        let transcript = self.side_transcript().await?;
-        let (mut template, wire_profile) = self.side_template();
-        let breakpoint = crate::cache_tail(&transcript);
-        let mut messages = side_messages(transcript, &question);
+    fn prepare_side_messages(
+        &self,
+        transcript: Vec<HistoryMessage>,
+        question: &str,
+        template: &mut MessagesRequest,
+        wire_profile: Option<&FrozenWireProfile>,
+    ) -> Result<Vec<HistoryMessage>> {
+        let breakpoint = template
+            .cache_control
+            .as_ref()
+            .and_then(|_| crate::cache_tail(&transcript));
+        let mut messages = side_messages(transcript, question);
         if let (Some(control), Some((message, block))) =
             (template.cache_control.clone(), breakpoint)
         {
             let subscription = wire_profile
-                .as_ref()
                 .map_or_else(
                     || self.client.wire_profile(),
                     crate::FrozenWireProfile::view,
@@ -248,6 +286,27 @@ impl State {
                 .set_cache_control(&control)
                 .map_err(provider_error)?;
         }
+        Ok(messages)
+    }
+
+    pub(super) async fn side_question(&self, question: String) -> Result<SideAnswer> {
+        if self.life.stopped() {
+            return Err(NanocodeError::AgentStopped);
+        }
+        let transcript = self.side_transcript().await?;
+        let (mut template, wire_profile) = self.side_template();
+        let stored_transcript = transcript.clone();
+        let reads = side_reads(&transcript, template.cache_control.is_some());
+        let loaded = self.load_stored(&reads).await?;
+        let prepared =
+            self.prepare_side_messages(transcript, &question, &mut template, wire_profile.as_ref());
+        Self::unload_stored(loaded);
+        let messages = prepared?;
+        let render = super::SideRender {
+            cache: self.wire_cache.fresh_empty(),
+            blob_sizes: Default::default(),
+            elided_memo: Default::default(),
+        };
         let response = self
             .response(
                 &messages,
@@ -256,8 +315,9 @@ impl State {
                 None,
                 0,
                 ResponseContext {
+                    paid: None,
                     origin: self.host_context.clone(),
-                    disable_tools: false,
+                    compaction: None,
                     force_text: false,
                     container: None,
                     previous_message_id: None,
@@ -267,7 +327,8 @@ impl State {
                     journal: None,
                     threaded: false,
                     preempt: None,
-                    stamp: None,
+                    scope: super::WireScope::Side(&render),
+                    stored: Some(&stored_transcript),
                 },
             )
             .await

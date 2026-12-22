@@ -1,9 +1,9 @@
+use crate::durability_rt::BlobUrl;
 use crate::{ContentBlock, Message, Role};
 use nanocode_agent_core::{
     NanocodeError, Result,
     input::{Prompt, PromptInput, PromptMessageRole, UserInput},
 };
-use crate::durability_rt::BlobUrl;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_image::prepare_base64_images;
 use nanocode_sys::base64::STANDARD;
@@ -28,10 +28,12 @@ fn invalid(message: impl Into<String>) -> NanocodeError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ImageResolution {
     max_edge: u32,
-    max_tokens: u32,
+    pub(crate) max_tokens: u32,
 }
 
 impl ImageResolution {
+    pub(crate) const STANDARD_TOKENS: u32 = 1568;
+
     pub(crate) fn of(model: &str) -> Self {
         match model {
             "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-opus-5-5" | "claude-fable-5-5"
@@ -43,7 +45,7 @@ impl ImageResolution {
             },
             _ => Self {
                 max_edge: 1568,
-                max_tokens: 1568,
+                max_tokens: Self::STANDARD_TOKENS,
             },
         }
     }
@@ -465,6 +467,12 @@ pub(crate) async fn freeze(
                 },
                 _ => continue,
             };
+            let mut resolution = resolution;
+            if detail != Some(nanocode_image::ImageDetail::Original) {
+                resolution.max_edge = resolution
+                    .max_edge
+                    .min(nanocode_image::HIGH_DETAIL_MAX_EDGE);
+            }
             *item = match prepare_image(image_url, resolution).await {
                 Ok(image_url) => {
                     total += image_source(&image_url)?.1;

@@ -311,6 +311,7 @@ impl ModelSelection {
                                 | Model::Terra
                                 | Model::Luna
                                 | Model::DaybreakBlue
+                                | Model::Sol60
                         ),
                         matches!(transport, ModelTransport::Native)
                             && matches!(
@@ -389,6 +390,23 @@ impl ModelSelection {
                     false,
                 ),
             };
+        let cache_ttls = if self.backend == BackendId::Claude {
+            &[CacheTtlOption::FiveMinutes, CacheTtlOption::OneHour][..]
+        } else {
+            match transport {
+                ModelTransport::Managed => &[][..],
+                ModelTransport::Native if self.backend == BackendId::Codex => {
+                    let canonical = self.as_codex().map(Model::as_str);
+                    let canonical = canonical.unwrap_or(self.model.as_str());
+                    if supports_openai_prompt_cache_ttl(canonical) {
+                        &[CacheTtlOption::ThirtyMinutes, CacheTtlOption::TwelveHours][..]
+                    } else {
+                        &[][..]
+                    }
+                }
+                ModelTransport::Native => &[][..],
+            }
+        };
         ModelCapabilities {
             model: self.clone(),
             transport,
@@ -397,6 +415,7 @@ impl ModelSelection {
             fast_mode,
             ultrafast,
             pro,
+            cache_ttls,
         }
     }
 
@@ -450,6 +469,26 @@ impl ModelTransport {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheTtlOption {
+    FiveMinutes,
+    ThirtyMinutes,
+    OneHour,
+    TwelveHours,
+}
+
+impl CacheTtlOption {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "5m",
+            Self::ThirtyMinutes => "30m",
+            Self::OneHour => "1h",
+            Self::TwelveHours => "12h",
+        }
+    }
+}
+
 const fn thinking_bit(thinking: Thinking) -> u8 {
     1 << thinking as u8
 }
@@ -463,6 +502,7 @@ pub struct ModelCapabilities {
     fast_mode: bool,
     ultrafast: bool,
     pro: bool,
+    cache_ttls: &'static [CacheTtlOption],
 }
 
 impl ModelCapabilities {
@@ -567,6 +607,10 @@ impl ModelCapabilities {
         )))
     }
 
+    pub fn supports_cache_ttl(&self, ttl: CacheTtlOption) -> bool {
+        self.cache_ttls.contains(&ttl)
+    }
+
     pub fn check_service_tier(&self, tier: ServiceTier) -> crate::Result<()> {
         if self.supports_service_tier(tier) {
             return Ok(());
@@ -576,6 +620,25 @@ impl ModelCapabilities {
             &format!(
                 "supported tiers: {}",
                 join(self.service_tiers().map(ServiceTier::as_str))
+            ),
+        ))
+    }
+
+    pub fn check_cache_ttl(&self, ttl: CacheTtlOption) -> crate::Result<()> {
+        if self.supports_cache_ttl(ttl) {
+            return Ok(());
+        }
+        if self.cache_ttls.is_empty() {
+            return Err(self.unsupported(
+                &format!("the {} cache TTL", ttl.as_str()),
+                "cache TTL is not supported for this model",
+            ));
+        }
+        Err(self.unsupported(
+            &format!("the {} cache TTL", ttl.as_str()),
+            &format!(
+                "supported cache TTLs: {}",
+                join(self.cache_ttls.iter().copied().map(CacheTtlOption::as_str))
             ),
         ))
     }
@@ -669,6 +732,12 @@ pub fn model_catalog(transport: ModelTransport) -> impl Iterator<Item = ModelInf
         .map(move |model| ModelInfo::new(&model.capabilities(transport)))
 }
 
+fn supports_openai_prompt_cache_ttl(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-6") || tail.starts_with("gpt-5.6")
+}
+
 pub fn is_openai_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     let name = lower.strip_prefix("openai/").unwrap_or(lower.as_str());
@@ -720,6 +789,7 @@ fn display_name(model: &ModelSelection) -> &'static str {
         (Some(Model::DaybreakBlue), _, _) => "GPT Daybreak Blue",
         (_, Some(ClaudeModel::Opus56), _) => "Claude Opus 5.6",
         (_, Some(ClaudeModel::Sonnet56), _) => "Claude Sonnet 5.6",
+        (Some(Model::Sol60), _, _) => "GPT-6 Sol",
         (_, Some(ClaudeModel::Opus55), _) => "Claude Opus 5.5",
         (_, Some(ClaudeModel::Sonnet55), _) => "Claude Sonnet 5.5",
         (_, Some(ClaudeModel::Haiku55), _) => "Claude Haiku 5.5",

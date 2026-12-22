@@ -102,6 +102,7 @@ pub struct FunctionTool {
     parameters: nanocode_types_core::responses::JsonSchema,
     handler: Handler,
     parallel: bool,
+    brain_owned: bool,
     content_results: bool,
     json_strings: bool,
     output_schema: Option<nanocode_types_core::responses::JsonSchema>,
@@ -130,6 +131,7 @@ impl FunctionTool {
             parameters: parameters.into(),
             handler,
             parallel: false,
+            brain_owned: false,
             content_results: false,
             json_strings: false,
             output_schema: None,
@@ -165,6 +167,12 @@ impl FunctionTool {
     }
 
     #[must_use]
+    pub const fn with_brain_ownership(mut self) -> Self {
+        self.brain_owned = true;
+        self
+    }
+
+    #[must_use]
     pub const fn parallel_tool_calls(mut self, parallel: bool) -> Self {
         self.parallel = parallel;
         self
@@ -191,7 +199,7 @@ impl FunctionTool {
         self
     }
 
-    fn output(&self, output: Value) -> ToolOutput {
+    async fn output(&self, output: Value) -> ToolOutput {
         if !self.content_results {
             return match output {
                 Value::String(output) if !self.json_strings => ToolOutput::text(output),
@@ -210,8 +218,13 @@ impl FunctionTool {
                 }
                 match serde_json::from_value::<Vec<ToolOutputContent>>(content) {
                     Ok(content) => {
-                        let result = call_tool_result(&content, structured);
-                        ToolOutput::content(content).with_structured_result(result)
+                        let mut output = ToolOutput::content(content);
+                        nanocode_image::prepare_image_attachments(&mut output.output).await;
+                        let crate::contract::ToolOutputBody::Content(parts) = &output.output else {
+                            return output;
+                        };
+                        let result = call_tool_result(parts, structured);
+                        output.with_structured_result(result)
                     }
                     Err(error) => ToolOutput::error(format!(
                         "{} returned an invalid content result: {error}",
@@ -245,20 +258,36 @@ fn call_tool_result(content: &[ToolOutputContent], structured: Option<Value>) ->
             ToolOutputContent::InputImage { image_url, detail } => {
                 let mut block = media_block("image", image_url);
                 if let Value::Object(map) = &mut block {
-                    map.insert(
-                        "_meta".to_owned(),
-                        json!({"codex/imageDetail": detail}),
-                    );
+                    map.insert("_meta".to_owned(), json!({"codex/imageDetail": detail}));
                 }
                 Some(block)
             }
-            ToolOutputContent::InputAudio { audio_url } => Some(media_block("audio", audio_url)),
+            ToolOutputContent::InputAudio { audio_url, format } => {
+                let mut block = media_block("audio", audio_url);
+                if let (Some(format), Value::Object(map)) = (format, &mut block) {
+                    map.insert("format".to_owned(), json!(format));
+                }
+                Some(block)
+            }
             ToolOutputContent::InputImageFile { file_id, detail } => {
                 Some(json!({"type": "input_image", "file_id": file_id, "detail": detail}))
             }
-            ToolOutputContent::InputFile { .. } => Some(
-                json!({"type": "text", "text": "[document omitted: function tool results carry text, images and audio]"}),
-            ),
+            ToolOutputContent::InputFile {
+                file_data,
+                filename,
+                detail,
+            } => {
+                let mut block = json!({"type": "input_file", "file_data": file_data});
+                if let Value::Object(map) = &mut block {
+                    if let Some(filename) = filename {
+                        map.insert("filename".to_owned(), json!(filename));
+                    }
+                    if let Some(detail) = detail {
+                        map.insert("detail".to_owned(), json!(detail));
+                    }
+                }
+                Some(block)
+            }
             ToolOutputContent::EncryptedContent { .. } => None,
         })
         .collect::<Vec<_>>();
@@ -282,6 +311,10 @@ fn media_block(kind: &str, url: &str) -> Value {
 }
 
 impl Tool for FunctionTool {
+    fn brain_owned(&self) -> bool {
+        self.brain_owned
+    }
+
     fn definition(&self) -> ToolDefinition {
         let definition = ToolDefinition::function(
             self.name.as_str(),
@@ -339,7 +372,7 @@ impl Tool for FunctionTool {
                 }
             };
             Ok(match result {
-                Ok(output) => self.output(output),
+                Ok(output) => self.output(output).await,
                 Err(error) => ToolOutput::error(error),
             })
         })

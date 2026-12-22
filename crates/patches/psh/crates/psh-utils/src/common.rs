@@ -203,6 +203,13 @@ impl Input {
             Input::File(f) => f.read_to_end(out, held).await,
         }
     }
+
+    pub fn seek(&self, ctx: &UtilCtx<'_>, pos: io::SeekFrom) -> Option<io::Result<u64>> {
+        match self {
+            Input::Stdin => ctx.seek_stdin(pos),
+            Input::File(f) => f.seek(pos),
+        }
+    }
 }
 
 /// The operands, or `-` when there are none.

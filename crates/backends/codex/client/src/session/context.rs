@@ -59,7 +59,7 @@ impl ContextManager {
     pub(super) fn resume(items: Vec<ResponseItem>, loaded: Option<ResponseHistory>) -> Self {
         let mut context = Self::new(Vec::new());
         let len = items.len();
-        let truncated = context.record(items);
+        let truncated = context.record(items, Some(context.tool_output_token_limit));
         if let Some(loaded) = loaded
             && !truncated
             && context.items.len() == len
@@ -70,11 +70,11 @@ impl ContextManager {
         context
     }
 
-    pub(super) fn try_resume_history(loaded: &ResponseHistory) -> Option<Self> {
+    pub(super) fn try_resume_history(loaded: &ResponseHistory, rendered: bool) -> Option<Self> {
         let token_limit = TOOL_OUTPUT_TOKEN_LIMIT;
         let mut calls = CallIds::default();
         for item in loaded {
-            if !is_api_item(item) || item_needs_truncation(item, token_limit) {
+            if !is_api_item(item) || (!rendered && item_needs_truncation(item, token_limit)) {
                 return None;
             }
             if let ResponseItem::CustomToolCallOutput {
@@ -122,14 +122,21 @@ impl ContextManager {
     }
 
     pub fn record_items(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
-        self.record(items);
+        self.record(items, Some(self.tool_output_token_limit));
     }
 
-    fn record(&mut self, items: impl IntoIterator<Item = ResponseItem>) -> bool {
-        let token_limit = self.tool_output_token_limit;
+    pub(super) fn record_rendered(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
+        self.record(items, None);
+    }
+
+    fn record(
+        &mut self,
+        items: impl IntoIterator<Item = ResponseItem>,
+        token_limit: Option<usize>,
+    ) -> bool {
         let mut truncated = false;
         for mut item in items.into_iter().filter(is_api_item) {
-            truncated |= truncate_tool_output(&mut item, token_limit);
+            truncated |= token_limit.is_some_and(|limit| truncate_tool_output(&mut item, limit));
             if let ResponseItem::CustomToolCallOutput {
                 call_id,
                 name: Some(_),
@@ -316,6 +323,121 @@ impl ContextManager {
                         ) {
                             *content = FunctionOutputContent::InputText {
                                 text: "[image omitted after the provider rejected its data]".into(),
+                            };
+                            replaced += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if replaced > 0 {
+            self.replace_and_recompute(items, &[]);
+        }
+        replaced
+    }
+
+    pub fn replace_rejected_audio(&mut self) -> usize {
+        let has_audio = self.items.iter().any(|item| match item {
+            ResponseItem::Message { content, .. } => content
+                .iter()
+                .any(|part| matches!(part, ContentItem::InputAudio { .. })),
+            ResponseItem::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => content
+                .iter()
+                .any(|part| matches!(part, FunctionOutputContent::InputAudio { .. })),
+            _ => false,
+        });
+        if !has_audio {
+            return 0;
+        }
+        let mut replaced = 0;
+        let mut items = self.flattened_items();
+        for item in &mut items {
+            match item {
+                ResponseItem::Message { content, .. } => {
+                    for content in content {
+                        if matches!(content, ContentItem::InputAudio { .. }) {
+                            *content = ContentItem::input_text(
+                                "[audio omitted after the provider rejected its data]",
+                            );
+                            replaced += 1;
+                        }
+                    }
+                }
+                ResponseItem::FunctionCallOutput { output, .. }
+                | ResponseItem::CustomToolCallOutput { output, .. } => {
+                    let FunctionOutputBody::Content(content) = output else {
+                        continue;
+                    };
+                    for content in content {
+                        if matches!(content, FunctionOutputContent::InputAudio { .. }) {
+                            *content = FunctionOutputContent::InputText {
+                                text: "[audio omitted after the provider rejected its data]".into(),
+                            };
+                            replaced += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if replaced > 0 {
+            self.replace_and_recompute(items, &[]);
+        }
+        replaced
+    }
+
+    pub fn replace_rejected_files(&mut self) -> usize {
+        let has_files = self.items.iter().any(|item| match item {
+            ResponseItem::Message { content, .. } => content
+                .iter()
+                .any(|part| matches!(part, ContentItem::InputFile { .. })),
+            ResponseItem::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => content
+                .iter()
+                .any(|part| matches!(part, FunctionOutputContent::InputFile { .. })),
+            _ => false,
+        });
+        if !has_files {
+            return 0;
+        }
+        let mut replaced = 0;
+        let mut items = self.flattened_items();
+        for item in &mut items {
+            match item {
+                ResponseItem::Message { content, .. } => {
+                    for content in content {
+                        if matches!(content, ContentItem::InputFile { .. }) {
+                            *content = ContentItem::input_text(
+                                "[document omitted after the provider rejected its data]",
+                            );
+                            replaced += 1;
+                        }
+                    }
+                }
+                ResponseItem::FunctionCallOutput { output, .. }
+                | ResponseItem::CustomToolCallOutput { output, .. } => {
+                    let FunctionOutputBody::Content(content) = output else {
+                        continue;
+                    };
+                    for content in content {
+                        if matches!(content, FunctionOutputContent::InputFile { .. }) {
+                            *content = FunctionOutputContent::InputText {
+                                text: "[document omitted after the provider rejected its data]"
+                                    .into(),
                             };
                             replaced += 1;
                         }
@@ -955,9 +1077,9 @@ fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
                         }
                         remaining -= tokens;
                     }
-                    FunctionOutputContent::InputAudio { .. } => return true,
                     FunctionOutputContent::InputImage { .. }
                     | FunctionOutputContent::InputImageFile { .. }
+                    | FunctionOutputContent::InputAudio { .. }
                     | FunctionOutputContent::InputFile { .. }
                     | FunctionOutputContent::EncryptedContent { .. } => {}
                 }
@@ -1059,9 +1181,9 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
             }
             FunctionOutputContent::InputImage { .. }
             | FunctionOutputContent::InputImageFile { .. }
+            | FunctionOutputContent::InputAudio { .. }
             | FunctionOutputContent::InputFile { .. }
             | FunctionOutputContent::EncryptedContent { .. } => output.push(item),
-            FunctionOutputContent::InputAudio { .. } => truncated = true,
         }
     }
     let omitted = earlier + omitted_text_items;
@@ -1072,4 +1194,31 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
     }
     *items = output;
     truncated || omitted_text_items > 0
+}
+
+#[cfg(test)]
+mod audio_truncation_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_output_preserves_input_audio() {
+        let output = FunctionOutputBody::Content(vec![
+            FunctionOutputContent::InputText {
+                text: "x".repeat(400).into_boxed_str(),
+            },
+            FunctionOutputContent::InputAudio {
+                audio_url: "data:audio/wav;base64,AAAA".into(),
+                format: None,
+            },
+        ]);
+        let trimmed = truncated_output(&output, 10).expect("long text should truncate");
+        let FunctionOutputBody::Content(parts) = trimmed else {
+            panic!("expected content output");
+        };
+        assert!(
+            parts
+                .iter()
+                .any(|part| matches!(part, FunctionOutputContent::InputAudio { .. }))
+        );
+    }
 }

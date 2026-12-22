@@ -5,13 +5,16 @@ mod app;
 #[cfg(target_os = "linux")]
 mod arguments;
 mod attempts;
+pub(crate) use nanocode_embed::auth_mode;
 mod cells;
 mod cli;
 mod commands;
+pub use nanocode_embed::continuation;
 #[cfg(unix)]
 mod cua;
 mod custom_endpoint;
 mod defaults;
+pub use nanocode_embed::embedded;
 mod events;
 mod exec;
 mod extras;
@@ -20,7 +23,7 @@ mod help;
 mod history;
 mod host;
 mod interactive;
-mod login;
+pub mod login;
 mod mcp_config;
 mod models;
 mod naming;
@@ -31,6 +34,7 @@ mod openrouter;
 mod patch;
 mod prepare;
 mod python;
+pub use nanocode_embed::quota;
 mod rewind;
 mod rex;
 mod rex_mentions;
@@ -60,8 +64,8 @@ use nanocode_sync::{FutureExt, StreamExt};
 
 use crate::{
     cli::{
-        Cli, Command, GatewayArgs, HandArgs, HarnessArg, LogArgs, LogCommand, SessionArgs,
-        SessionsArgs,
+        AuthModeArg, Cli, Command, GatewayArgs, HandArgs, HarnessArg, LogArgs, LogCommand,
+        LoginCommand, SessionArgs, SessionsArgs,
     },
     host::{Host, HostConfig, Result},
 };
@@ -98,34 +102,69 @@ fn session_gateway(cli: &Cli) -> Option<GatewayArgs> {
     }
 }
 
-fn cli_home(cli: &Cli) -> Result<PathBuf> {
-    let explicit_home = match &cli.command {
+fn session_auth_mode(cli: &Cli) -> AuthModeArg {
+    match &cli.command {
+        Some(Command::Exec(args)) => args.auth_mode.or(cli.session.auth_mode).unwrap_or_default(),
+        _ => cli.session.auth_mode.unwrap_or_default(),
+    }
+}
+
+fn wants_tempo_model(cli: &Cli) -> bool {
+    let model = match &cli.command {
+        Some(Command::Exec(args)) => args.model.as_deref().or(cli.session.model.as_deref()),
+        _ => cli.session.model.as_deref(),
+    };
+    model.is_some_and(|name| name.trim().starts_with(tempo::Tempo::PREFIX))
+}
+
+fn explicit_home(cli: &Cli) -> Option<&Path> {
+    match &cli.command {
         Some(Command::Exec(args)) => args.home.as_deref(),
         Some(Command::Sessions(args)) => args.home.as_deref(),
-        Some(Command::Log(LogArgs {
-            command: LogCommand::Dump(args),
-        })) => args.home.as_deref(),
+        Some(Command::Log(args)) => match &args.command {
+            LogCommand::Dump(dump) => dump.home.as_deref(),
+        },
+        Some(Command::Login(args)) => args.home.as_deref(),
+        Some(Command::Quota(args)) => args.home.as_deref(),
         _ => None,
     }
-    .or(cli.session.home.as_deref());
-    host::home_dir(explicit_home)
+    .or(cli.session.home.as_deref())
+}
+
+fn cli_home(cli: &Cli) -> Result<PathBuf> {
+    host::home_dir(explicit_home(cli))
 }
 
 fn install_telemetry(
     cli: &Cli,
     home: &Path,
-) -> Result<Option<nanocode_observability::ObservabilityGuard>> {
-    match telemetry(cli, home, true).install() {
+    redaction: &nanocode_home::SessionContext,
+) -> Result<nanocode_observability::ObservabilityGuard> {
+    install_local(telemetry(cli, home, true), home, redaction, || {
+        telemetry(cli, home, false)
+    })
+}
+
+fn install_local(
+    local: nanocode_observability::ObservabilityBuilder,
+    home: &Path,
+    redaction: &nanocode_home::SessionContext,
+    fallback: impl FnOnce() -> nanocode_observability::ObservabilityBuilder,
+) -> Result<nanocode_observability::ObservabilityGuard> {
+    match local.install() {
         Err(nanocode_observability::ObservabilityError::LocalFile(path, error))
             if path.starts_with(home) =>
         {
-            eprintln!(
-                "nanocode: running without local logs and telemetry: cannot write {}: {error}; set --home or NANOCODE_HOME to a writable directory to keep them",
-                path.display()
+            report_error_in(
+                redaction,
+                format_args!(
+                    "running without local logs and telemetry: cannot write {}: {error}; set --home or NANOCODE_HOME to a writable directory to keep them",
+                    path.display()
+                ),
             );
-            Ok(Some(telemetry(cli, home, false).install()?))
+            Ok(fallback().install()?)
         }
-        installed => Ok(Some(installed?)),
+        installed => Ok(installed?),
     }
 }
 
@@ -144,6 +183,8 @@ fn telemetry(
                 | Command::Log(_)
                 | Command::Models
                 | Command::Default { .. }
+                | Command::Login(_)
+                | Command::Quota(_)
         )
     ) && !is_cua(cli);
     let output = match (args.log_filter().is_some(), interactive, local_files) {
@@ -160,7 +201,13 @@ fn telemetry(
             output,
             if matches!(
                 cli.command,
-                Some(Command::Hand(_) | Command::Sessions(_) | Command::Log(_))
+                Some(
+                    Command::Hand(_)
+                        | Command::Sessions(_)
+                        | Command::Log(_)
+                        | Command::Login(_)
+                        | Command::Quota(_)
+                )
             ) {
                 nanocode_observability::Telemetry::Off
             } else {
@@ -199,6 +246,11 @@ const fn is_cua(_: &Cli) -> bool {
 }
 
 pub const RESUME_TOKEN: &str = "OSC7577_TOKEN";
+pub const RUNNER_TOKEN: &str = "NANOCODE_RUNNER_TOKEN";
+
+fn runner_token() -> Option<&'static str> {
+    nanocode_sys::environment::taken(RUNNER_TOKEN)?.to_str()
+}
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn split_read_only_segments() {
@@ -231,20 +283,29 @@ pub fn run_exec() -> ExitCode {
     start::<true>(ModelClients::default())
 }
 
-fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
+fn fast_command(
+    cli: &Cli,
+    clients: &ModelClients,
+    redaction: &nanocode_home::SessionContext,
+) -> Option<ExitCode> {
     match &cli.command {
         Some(Command::Default { words })
             if words.is_empty()
-                && session_gateway(cli).is_none_or(|args| args.gateway.is_none())
-                && !custom_endpoint::may_list_models(clients) =>
+                && session_gateway(cli).is_none_or(|args| args.gateway.is_none()) =>
         {
             let home = match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => home,
                 Err(error) => {
-                    eprintln!("nanocode: failed to resolve the home directory: {error}");
+                    report_error_in(
+                        redaction,
+                        format_args!("failed to resolve the home directory: {error}"),
+                    );
                     return Some(ExitCode::FAILURE);
                 }
             };
+            if custom_endpoint::may_list_models(clients, &home) {
+                return None;
+            }
             match defaults::show_local(&home, clients) {
                 Ok(Some(report)) => {
                     print!("{report}");
@@ -252,7 +313,7 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    eprintln!("nanocode: {error}");
+                    report_error_in(redaction, error);
                     Some(ExitCode::FAILURE)
                 }
             }
@@ -266,20 +327,45 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    eprintln!("nanocode: failed to start runtime: {error}");
+                    report_error_in(redaction, format_args!("failed to start runtime: {error}"));
                     return Some(ExitCode::FAILURE);
                 }
             };
             Some(match runtime.block_on(interactive::list_sessions(args)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("nanocode: {error}");
+                    report_error_in(redaction, error);
                     ExitCode::FAILURE
                 }
             })
         }
         _ => None,
     }
+}
+
+fn report_error_in(context: &nanocode_home::SessionContext, error: impl std::fmt::Display) {
+    eprintln!(
+        "nanocode: {}",
+        nanocode_process::redact_output(context, error.to_string())
+    );
+}
+
+fn cli_redaction_context<'a>(
+    pass_env: impl Iterator<Item = &'a String>,
+) -> nanocode_home::SessionContext {
+    let mut context = nanocode_home::SessionContext::from_process_env(
+        PathBuf::new(),
+        nanocode_home::SessionSettings::default(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    );
+    context.pass_env = pass_env
+        .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
+        .collect();
+    if let Some(token) = runner_token() {
+        context.register_output_secret(token);
+    }
+    context
 }
 
 fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
@@ -298,7 +384,18 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();
-    if let Some(code) = fast_command(&cli, &clients) {
+    let extra = match &cli.command {
+        Some(Command::Exec(args)) => args.pass_env.as_slice(),
+        _ => &[],
+    };
+    let redaction = cli_redaction_context(cli.session.pass_env.iter().chain(extra));
+    if let Some(Command::Hand(args)) = &cli.command
+        && let Err(error) = interactive::configure_hand(args, &redaction)
+    {
+        report_error_in(&redaction, error);
+        return ExitCode::FAILURE;
+    }
+    if let Some(code) = fast_command(&cli, &clients, &redaction) {
         return code;
     }
     let shell = nanocode_psh::shell();
@@ -307,63 +404,89 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         || matches!(&cli.command, Some(cli::Command::Exec(args)) if args.prompt.is_some()))
         && let Err(error) = arguments::hide()
     {
-        eprintln!("nanocode: the prompt stays visible in this process's arguments: {error}");
+        report_error_in(
+            &redaction,
+            format_args!("the prompt stays visible in this process's arguments: {error}"),
+        );
     }
     let parsed = entered.elapsed();
     let chosen = shell.map(nanocode_home::shell::choose);
     if !matches!(chosen, Ok(Ok(()))) || !embedded(&cli) {
-        eprintln!("nanocode: failed to make psh the shell: {chosen:?}");
+        report_error_in(
+            &redaction,
+            format_args!("failed to make psh the shell: {chosen:?}"),
+        );
         return ExitCode::FAILURE;
     }
     if let Err(error) = cells::apply() {
-        eprintln!("nanocode: {error}");
+        report_error_in(&redaction, error);
         return ExitCode::FAILURE;
     }
-    let gateway = session_gateway(&cli);
-    let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
-    let clients = match custom_endpoint::apply(clients, requested)
-        .and_then(opencode_go::apply)
-        .and_then(openrouter::apply)
-    {
-        Ok(clients) => clients,
+    let home = match cli_home(&cli) {
+        Ok(home) => home,
         Err(error) => {
-            eprintln!("nanocode: {error}");
+            report_error_in(
+                &redaction,
+                format_args!("failed to resolve the home directory: {error}"),
+            );
             return ExitCode::FAILURE;
         }
     };
-    let (clients, mut closing) = match gateway {
-        Some(gateway) => match tempo::apply(
+    let gateway = session_gateway(&cli);
+    let auth_mode = session_auth_mode(&cli);
+    let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
+    let clients = if auth_mode == AuthModeArg::Auto
+        && !matches!(cli.command, Some(Command::Hand(_) | Command::Quota(_)))
+    {
+        match custom_endpoint::apply(clients, requested, &home)
+            .and_then(|clients| opencode_go::apply(clients, &home))
+            .and_then(|clients| openrouter::apply(clients, &home))
+        {
+            Ok(clients) => clients,
+            Err(error) => {
+                report_error_in(&redaction, error);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        clients
+    };
+    let tempo_disabled = gateway
+        .as_ref()
+        .is_some_and(|args| args.no_tempo_tools && !wants_tempo_model(&cli));
+    let (clients, mut closing) = match (&gateway, auth_mode, tempo_disabled) {
+        (Some(gateway), AuthModeArg::Auto, false) => match tempo::apply(
             clients,
-            &gateway,
+            gateway,
             matches!(cli.command, Some(Command::Exec(_))),
         ) {
             Ok(applied) => applied,
             Err(error) => {
-                eprintln!("nanocode: {error}");
+                report_error_in(&redaction, error);
                 return ExitCode::FAILURE;
             }
         },
-        None => (clients, None),
+        _ => (clients, None),
     };
-    let home = match cli_home(&cli) {
-        Ok(home) => home,
-        Err(error) => {
-            eprintln!("nanocode: failed to resolve the home directory: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let clients = match mcp_config::apply(clients, &home) {
-        Ok(clients) => clients,
-        Err(error) => {
-            eprintln!("nanocode: {error}");
-            return ExitCode::FAILURE;
+    let clients = if matches!(cli.command, Some(Command::Hand(_))) {
+        clients
+    } else {
+        match mcp_config::apply(clients, &home) {
+            Ok(clients) => clients,
+            Err(error) => {
+                report_error_in(&redaction, error);
+                return ExitCode::FAILURE;
+            }
         }
     };
     let telemetry_started = std::time::Instant::now();
-    let telemetry = match install_telemetry(&cli, &home) {
+    let telemetry = match install_telemetry(&cli, &home, &redaction) {
         Ok(telemetry) => telemetry,
         Err(error) => {
-            eprintln!("nanocode: failed to start telemetry: {error}");
+            report_error_in(
+                &redaction,
+                format_args!("failed to start telemetry: {error}"),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -392,7 +515,10 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }) {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("nanocode: failed to start the async runtime: {error}");
+            report_error_in(
+                &redaction,
+                format_args!("failed to start the async runtime: {error}"),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -419,18 +545,14 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         paying => paying,
     };
     let drawn = matches!(cli.command, None | Some(Command::Resume { .. }));
-    let threads = telemetry
-        .as_ref()
-        .map(nanocode_observability::ObservabilityGuard::exporter_threads);
-    if !drawn && let Some(threads) = &threads {
+    let threads = telemetry.exporter_threads();
+    if !drawn {
         threads.start();
     }
-    if warming.is_some() || paying.is_some() || (drawn && threads.is_some()) {
+    if warming.is_some() || paying.is_some() || drawn {
         nanocode_platform::spawn_on(runtime.handle(), async move {
             if drawn {
                 app::FIRST_FRAME.wait().await;
-            }
-            if let Some(threads) = threads {
                 threads.start();
             }
             if let Some(start) = paying {
@@ -447,17 +569,49 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 return on_worker(exec(Box::new(args.or(cli.session)), clients)).await;
             }
             _ if EXEC => Err("this executable runs only nanocode exec".into()),
-            Some(Command::Hand(args)) => hand(args).await,
+            Some(Command::Hand(args)) => {
+                let (context, _) = prepare::build_session_context(
+                    home,
+                    &cli.session,
+                    nanocode_home::SessionSettings::default(),
+                    runner_token(),
+                )?;
+                if let Some(token) = &args.token {
+                    context.register_output_secret(token);
+                }
+                hand(args, context).await
+            }
             #[cfg(unix)]
-            Some(Command::Cua(args)) => cua::cua(args).await,
+            Some(Command::Cua(args)) => cua::cua(args, &home).await,
             #[cfg(unix)]
             Some(Command::Update) => update::update().await,
-            Some(Command::Setup(args)) => setup::setup(args).await,
-            Some(Command::Login(args)) if args.opencode => opencode_login().await,
-            Some(Command::Login(mut args)) => {
-                args.google = args.google.or(cli.session.google);
-                setup::login(args).await
+            Some(Command::Setup(args)) => setup::setup(args, &home).await,
+            Some(Command::Quota(args)) => {
+                quota::run(
+                    args.harness,
+                    args.account.as_deref().or(cli.session.account.as_deref()),
+                    &home,
+                    args.json,
+                )
+                .await
             }
+            Some(Command::Login(args)) => match args.command {
+                LoginCommand::Claude {
+                    account,
+                    no_browser,
+                } => login::cli_claude(&home, account, no_browser).await,
+                LoginCommand::Codex {
+                    account,
+                    no_browser,
+                } => login::cli_codex(&home, account, no_browser).await,
+                LoginCommand::Status { json } => login::cli_status(&home, json).await,
+                LoginCommand::OpenCode => opencode_login(&home).await,
+                LoginCommand::Google {
+                    google,
+                    account,
+                    no_browser,
+                } => setup::login(&home, google.or(cli.session.google), account, no_browser).await,
+            },
             Some(Command::Sessions(mut args)) => {
                 args.home = args.home.or(cli.session.home);
                 on_worker(list_sessions(args)).await
@@ -489,20 +643,20 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     match outcome {
         Ok(status) => status,
         Err(error) => {
-            eprintln!("nanocode: {error}");
+            report_error_in(&redaction, error);
             ExitCode::FAILURE
         }
     }
 }
 
-async fn opencode_login() -> Result<()> {
+async fn opencode_login(home: &Path) -> Result<()> {
     let login = opencode_console::DeviceLogin::start().await?;
     eprintln!(
         "{}\nCheck that it shows {}",
         login::browse("OpenCode sign-in", login.url()),
         login.user_code()
     );
-    let path = login.complete().await?;
+    let path = login.complete(home).await?;
     eprintln!(
         "signed in to OpenCode; saved to {}; opencode-go/<model> now runs on your OpenCode Go subscription ('nanocode models' lists them)",
         path.display()
@@ -533,7 +687,14 @@ async fn prepare(
     notify: &mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
 ) -> Result<Prepared> {
-    prepare::prepare(args, clients, notify, headless).await
+    let home = host::home_dir(args.home.as_deref())?;
+    let (session_context, passed_env) = prepare::build_session_context(
+        home,
+        args,
+        nanocode_home::SessionSettings::default(),
+        runner_token(),
+    )?;
+    prepare::prepare(args, clients, notify, headless, session_context, passed_env).await
 }
 
 fn working_state_policy(
@@ -585,12 +746,7 @@ fn runner_failure(event: &nanocode::RunnerEvent) -> Option<String> {
 }
 
 fn family(harness: HarnessArg) -> nanocode::HarnessFamily {
-    match harness {
-        HarnessArg::Codex => nanocode::HarnessFamily::Codex,
-        HarnessArg::Claude => nanocode::HarnessFamily::Claude,
-        HarnessArg::Antigravity => nanocode::HarnessFamily::new(nanocode::antigravity::FAMILY),
-        HarnessArg::Pi => nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
-    }
+    harness.family()
 }
 
 async fn interactive(args: SessionArgs, clients: ModelClients) -> Result<()> {
@@ -1018,8 +1174,11 @@ async fn print_models(clients: &ModelClients) -> Result<()> {
     listed
 }
 
-async fn hand(args: HandArgs) -> Result<()> {
-    interactive::hand(args).await
+async fn hand(
+    args: HandArgs,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> Result<()> {
+    interactive::hand(args, session_context).await
 }
 
 #[cfg(unix)]
@@ -1046,16 +1205,6 @@ fn reader() -> std::io::Result<std::process::Command> {
 }
 
 #[cfg(unix)]
-fn hand_over() -> std::io::Result<()> {
-    std::process::exit(nanocode_process::hand_over(reader()?)?.into())
-}
-
-#[cfg(not(unix))]
-const fn hand_over() -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
 fn leave_reader() -> std::io::Result<()> {
     if nanocode_process::leave_reader(reader()?)? {
         eprintln!(
@@ -1078,4 +1227,466 @@ pub(crate) fn leave_commands() -> std::io::Result<bool> {
 #[cfg(not(unix))]
 pub(crate) const fn leave_commands() -> std::io::Result<bool> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        let matches = cli::COMMAND
+            .parse_from(args.iter().copied())
+            .expect("cli should parse");
+        Cli::from_matches(&matches)
+    }
+
+    #[test]
+    fn cli_parses_exec_flags_login_commands_and_tempo_disable() {
+        let cli = parse(&[
+            "nc",
+            "exec",
+            "--home",
+            "/tmp/fixture-home",
+            "--system-prompt-file",
+            "/tmp/sys.md",
+            "--pass-env",
+            "FIXTURE_CLI_TOKEN",
+            "--pass-env",
+            "CUSTOM_SECRET",
+            "--auth-mode",
+            "api-key",
+            "--account",
+            "work",
+            "--no-tempo-tools",
+            "--json",
+            "-m",
+            "claude-sonnet-4-6",
+            "hello",
+        ]);
+        assert_eq!(explicit_home(&cli), Some(Path::new("/tmp/fixture-home")));
+        assert_eq!(session_auth_mode(&cli), AuthModeArg::ApiKey);
+        assert!(!wants_tempo_model(&cli));
+        let Some(Command::Exec(args)) = &cli.command else {
+            panic!("expected exec subcommand");
+        };
+        assert_eq!(
+            args.system_prompt_file.as_deref(),
+            Some(Path::new("/tmp/sys.md"))
+        );
+        assert_eq!(args.pass_env, vec!["FIXTURE_CLI_TOKEN", "CUSTOM_SECRET"]);
+        assert_eq!(args.auth_mode, Some(AuthModeArg::ApiKey));
+        assert_eq!(args.account.as_deref(), Some("work"));
+        assert!(args.gateway.no_tempo_tools);
+        assert!(args.json);
+
+        let login_claude = parse(&[
+            "nc",
+            "login",
+            "claude",
+            "--account",
+            "work",
+            "--no-browser",
+            "--home",
+            "/tmp/h",
+        ]);
+        assert_eq!(explicit_home(&login_claude), Some(Path::new("/tmp/h")));
+        assert!(matches!(
+            login_claude.command,
+            Some(Command::Login(cli::LoginArgs {
+                command: LoginCommand::Claude {
+                    account: Some(ref name),
+                    no_browser: true,
+                },
+                ..
+            })) if name == "work"
+        ));
+
+        let login_codex = parse(&["nc", "login", "codex", "--account", "team", "--no-browser"]);
+        assert!(matches!(
+            login_codex.command,
+            Some(Command::Login(cli::LoginArgs {
+                command: LoginCommand::Codex {
+                    account: Some(ref name),
+                    no_browser: true,
+                },
+                ..
+            })) if name == "team"
+        ));
+
+        let login_status = parse(&["nc", "login", "status", "--json", "--home", "/tmp/h2"]);
+        assert_eq!(explicit_home(&login_status), Some(Path::new("/tmp/h2")));
+        assert!(matches!(
+            login_status.command,
+            Some(Command::Login(cli::LoginArgs {
+                command: LoginCommand::Status { json: true },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn session_started_jsonl_matches_wire_contract() {
+        let mut out = Vec::new();
+        stream::write_session_started(&mut out, "sess_abc123").expect("write session.started");
+        let line = String::from_utf8(out).expect("utf8");
+        assert!(line.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).expect("valid json");
+        assert_eq!(parsed["protocol_version"], 1);
+        assert_eq!(parsed["request_id"], "");
+        assert_eq!(parsed["seq"], 0);
+        assert_eq!(parsed["type"], "session.started");
+        assert_eq!(parsed["payload"]["session_id"], "sess_abc123");
+    }
+
+    #[test]
+    fn login_status_reports_accounts_without_leaking_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-login-status-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let secret = "SUPER_SECRET_OAUTH_TOKEN_NEVER_PRINT";
+        let payload = serde_json::json!({
+            "version": 1,
+            "binding": "test",
+            "state": {
+                "kind": "Ready",
+                "token": {
+                    "access": secret,
+                    "refresh": format!("refresh-{secret}"),
+                    "expires_at": 9_999_999_999_000u64,
+                    "scopes": ["user:inference"]
+                },
+                "identity": {
+                    "account": "acct-1",
+                    "organization": "org-1"
+                }
+            }
+        })
+        .to_string();
+        let entries = serde_json::json!({
+            "claude": {"revision": 1, "payload": payload},
+            "claude/work": {"revision": 1, "payload": payload}
+        });
+        std::fs::write(
+            dir.join("claude.json"),
+            serde_json::to_vec(&entries).expect("encode"),
+        )
+        .expect("write claude.json");
+
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let report = runtime
+            .block_on(login::collect_status(&dir))
+            .expect("collect status");
+        assert!(report.providers.claude.signed_in);
+        assert_eq!(report.providers.claude.accounts, vec!["default", "work"]);
+        assert!(!report.providers.codex.signed_in);
+        assert!(!report.providers.antigravity.signed_in);
+        assert!(!report.providers.google_ai_plan.signed_in);
+
+        let encoded = serde_json::to_string(&report).expect("json");
+        assert!(!encoded.contains(secret));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_prompt_file_reads_over_32kib_without_truncation() {
+        crate::prepare::choose_test_shell();
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-sysprompt-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("prompt.md");
+        let large = "A".repeat(48 * 1024);
+        std::fs::write(&file, &large).expect("write prompt");
+
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let cli = parse(&[
+            "nc",
+            "exec",
+            "--ephemeral",
+            "--home",
+            dir.to_str().expect("utf8 path"),
+            "--system-prompt-file",
+            file.to_str().expect("utf8 path"),
+            "-m",
+            "claude-sonnet-4-6",
+            "hi",
+        ]);
+        let Some(Command::Exec(args)) = cli.command else {
+            panic!("expected exec");
+        };
+        let prepared = runtime
+            .block_on(prepare(
+                &args,
+                ModelClients::default(),
+                &mut |_| Ok(()),
+                true,
+            ))
+            .expect("prepare should succeed");
+        assert_eq!(
+            prepared.host.config.system_prompt.as_deref().map(str::len),
+            Some(48 * 1024)
+        );
+
+        let missing = dir.join("does-not-exist.md");
+        let mut missing_args = args;
+        missing_args.system_prompt_file = Some(missing);
+        let err = runtime
+            .block_on(prepare(
+                &missing_args,
+                ModelClients::default(),
+                &mut |_| Ok(()),
+                true,
+            ))
+            .err()
+            .expect("missing file should fail");
+        assert!(err.to_string().contains("--system-prompt-file"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_quota_cache_ttl_cyber_access_and_antigravity_account() {
+        let quota = parse(&[
+            "nc",
+            "quota",
+            "--harness",
+            "antigravity",
+            "--account",
+            "gemini2",
+            "--home",
+            "/tmp/q-home",
+            "--json",
+        ]);
+        assert_eq!(explicit_home(&quota), Some(Path::new("/tmp/q-home")));
+        let Some(Command::Quota(quota_args)) = quota.command else {
+            panic!("expected quota command");
+        };
+        assert_eq!(quota_args.harness, quota::QuotaHarness::Antigravity);
+        assert_eq!(quota_args.account.as_deref(), Some("gemini2"));
+        assert!(quota_args.json);
+
+        let login_agy = parse(&[
+            "nc",
+            "login",
+            "antigravity",
+            "--account",
+            "gemini3",
+            "--no-browser",
+            "--home",
+            "/tmp/agy-home",
+        ]);
+        assert!(matches!(
+            login_agy.command,
+            Some(Command::Login(cli::LoginArgs {
+                command: LoginCommand::Google {
+                    account: Some(ref name),
+                    no_browser: true,
+                    ..
+                },
+                ..
+            })) if name == "gemini3"
+        ));
+
+        let exec_flags = parse(&[
+            "nc",
+            "exec",
+            "--cache-ttl",
+            "1h",
+            "--cyber-access-program",
+            "daybreak_blue",
+            "--tier",
+            "ultrafast",
+            "-m",
+            "gpt-6-astra",
+            "hello",
+        ]);
+        let Some(Command::Exec(exec_args)) = exec_flags.command else {
+            panic!("expected exec");
+        };
+        assert_eq!(exec_args.cache_ttl, Some(cli::CacheTtlArg::OneHour));
+        assert_eq!(
+            exec_args.cyber_access_program,
+            Some(cli::CyberAccessProgramArg::DaybreakBlue)
+        );
+        assert_eq!(exec_args.tier.as_deref(), Some("ultrafast"));
+    }
+
+    #[test]
+    fn login_status_lists_multiple_antigravity_accounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-agy-status-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        let accounts_dir = dir.join(nanocode::antigravity::SUBSCRIPTION_ACCOUNTS_DIR);
+        std::fs::create_dir_all(&accounts_dir).expect("accounts dir");
+        for name in ["gemini0", "gemini1", "gemini2", "gemini3"] {
+            let creds = nanocode::antigravity::SubscriptionCredentials {
+                access_token: format!("secret-token-{name}"),
+                refresh_token: format!("secret-refresh-{name}"),
+                expires_at: 9_999_999_999,
+                project: format!("proj-{name}"),
+            };
+            std::fs::write(
+                accounts_dir.join(format!("{name}.json")),
+                serde_json::to_vec(&creds).unwrap(),
+            )
+            .unwrap();
+        }
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let report = runtime
+            .block_on(login::collect_status(&dir))
+            .expect("collect status");
+        assert!(report.providers.antigravity.signed_in);
+        assert_eq!(
+            report.providers.antigravity.accounts,
+            vec!["gemini0", "gemini1", "gemini2", "gemini3"]
+        );
+        let encoded = serde_json::to_string(&report).unwrap();
+        assert!(!encoded.contains("secret-token"));
+        assert!(!encoded.contains("secret-refresh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pi_custom_provider_requires_a_destination() {
+        assert!(
+            host::configure_pi_harness(
+                nanocode::pi::PiHarness::new(),
+                Some(&host::PiEndpointConfig {
+                    provider: Some("sparks".to_owned()),
+                    base_url: None,
+                    provider_routing: None,
+                }),
+                &[],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn strict_hosts_reject_unconfigured_families_and_pin_child_admission() {
+        use nanocode::HarnessFamily;
+        use nanocode::claude::ANTHROPIC_MESSAGES_URL;
+
+        let home = std::env::temp_dir().join(format!(
+            "nanocode-auth-mode-strict-host-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&home).expect("temp home");
+        let payload = serde_json::json!({
+            "version": 1,
+            "binding": "test",
+            "state": {
+                "kind": "Ready",
+                "token": {
+                    "access": "fixture",
+                    "refresh": "refresh-fixture",
+                    "expires_at": 9_999_999_999_000u64,
+                    "scopes": ["user:inference"]
+                },
+                "identity": {
+                    "account": "acct-1",
+                    "organization": "org-1"
+                }
+            }
+        })
+        .to_string();
+        let entries = serde_json::json!({
+            "claude/work": {"revision": 1, "payload": payload}
+        });
+        std::fs::write(
+            home.join("claude.json"),
+            serde_json::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+        crate::prepare::choose_test_shell();
+        let rt = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let args = SessionArgs {
+                home: Some(home.clone()),
+                workspace: Some(home.clone()),
+                ephemeral: true,
+                account: Some("work".into()),
+                harness: Some(HarnessArg::Claude),
+                auth_mode: Some(AuthModeArg::Plan),
+                model: Some("claude-sonnet-4-6".into()),
+                ..SessionArgs::default()
+            };
+            let mut prepared =
+                crate::prepare(&args, ModelClients::default(), &mut |_| Ok(()), true)
+                    .await
+                    .unwrap();
+            for mode in [AuthModeArg::Plan, AuthModeArg::ApiKey] {
+                if mode == AuthModeArg::ApiKey {
+                    let mut config = prepared.host.config.clone();
+                    config.auth_mode = mode;
+                    let (embed, google_override) = auth_mode::apply(
+                        auth_mode::ResolvedAuth::ClaudeApiKey {
+                            api_key: "fixture".into(),
+                            endpoint: ANTHROPIC_MESSAGES_URL,
+                        },
+                        &home,
+                        nanocode_embed::host::EmbedClients::default(),
+                    )
+                    .unwrap();
+                    config.clients = ModelClients::default();
+                    config.clients.embed = embed;
+                    config.google_override = google_override;
+                    prepared.host = Host::build(config, &prepared.model, prepared.thinking)
+                        .await
+                        .unwrap();
+                }
+                let runtime = &prepared.host.runtime;
+                let policy = runtime.subagents().unwrap().spawn_policy();
+                assert!(policy.admit_model(&prepared.model).is_ok());
+                let (parent, _) = runtime
+                    .spawn()
+                    .harness_model(prepared.model.clone())
+                    .build()
+                    .await
+                    .unwrap();
+                let (child, _) = parent.spawn().await.unwrap();
+                let (grandchild, _) = child.spawn().await.unwrap();
+                assert_eq!(grandchild.settings().await.unwrap().0, prepared.model);
+                for other in [
+                    HarnessFamily::Codex.default_model(),
+                    nanocode::pi::PiHarness::selection("gpt-5.4"),
+                    HarnessFamily::new(nanocode::antigravity::FAMILY).default_model(),
+                ] {
+                    assert!(
+                        runtime
+                            .spawn()
+                            .harness_model(other.clone())
+                            .build()
+                            .await
+                            .is_err(),
+                        "{mode:?}: {other}"
+                    );
+                    assert!(policy.admit_model(&other).is_err(), "{mode:?}: {other}");
+                    let options = nanocode::agent::SpawnOptions::new().harness_model(other.clone());
+                    assert!(
+                        grandchild.spawn_with(options).await.is_err(),
+                        "{mode:?}: {other}"
+                    );
+                }
+                runtime.shutdown().await.unwrap();
+            }
+        });
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

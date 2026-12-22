@@ -1,7 +1,10 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
+pub(super) fn compact(
+    this: &Driver,
+    instructions: Option<String>,
+) -> BackendFuture<Result<Option<CompactionResult>>> {
     let state = this.state.clone();
     Box::pin(async move {
         let (accepted, receipt) = oneshot::channel();
@@ -32,7 +35,13 @@ pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
                             notified.await;
                         }
                         let mut conversation = state.lend_conversation().await?;
-                        compact_held(Arc::clone(&state), &mut conversation, cancellation).await
+                        compact_held(
+                            Arc::clone(&state),
+                            &mut conversation,
+                            cancellation,
+                            instructions,
+                        )
+                        .await
                     })
                 })
                 .await
@@ -180,6 +189,8 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
             Err(_) => ("failed", AgentEventKind::RunFailed),
         };
 
+        let usage = result.as_ref().ok().and_then(TurnResult::usage);
+        let cost = usage.and_then(TurnUsage::estimated_cost);
         state.emit(
             &request.events,
             kind,
@@ -190,9 +201,11 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
                 "replayed":true,"model_calls":0,"tool_calls":0,
                 "duration_ms":0,"duration_ns":0,
                 "final_message":result.as_ref().ok().map(TurnResult::final_message),
-                "usage":result.as_ref().ok().and_then(TurnResult::usage),
+                "usage":event::RunUsage::from(usage),
                 "error":result.as_ref().err().map(ToString::to_string),
-                "estimated_cost":null,"cost_usd":null,"cost_status":"other"
+                "estimated_cost":cost,
+                "cost_usd":cost.map(|cost| cost.amount().as_f64()),
+                "cost_status":usage.map_or(CostStatus::Other, TurnUsage::cost_status)
             }),
         );
         return Ok(AdmittedTurn {
@@ -305,12 +318,14 @@ pub(super) fn route(
                         _ => false,
                     };
                     if !unfinished
-                        && let Some((_, turn)) = turns
+                        && let Some((key, turn)) = turns
                             .iter_mut()
                             .filter(|(_, turn)| turn.accepting)
                             .min_by_key(|(key, _)| key.0)
                     {
-                        owner.steer_turn(turn, request_id, prompt).await?;
+                        owner
+                            .steer_turn(turn, *key, request_id, prompt, SteerPriority::Next)
+                            .await?;
                         Ok(true)
                     } else {
                         Ok(false)
@@ -366,7 +381,8 @@ fn compact_held(
     state: Arc<State>,
     context: &mut Conversation,
     cancellation: Arc<Cancellation>,
-) -> AgentFuture<'_, Result<()>> {
+    instructions: Option<String>,
+) -> AgentFuture<'_, Result<Option<CompactionResult>>> {
     Box::pin(async move {
         let mut operation = None;
         let mut _compaction_attempt = None;
@@ -379,7 +395,7 @@ fn compact_held(
                 )
                 .await?;
             match admission {
-                Admission::Completed { .. } => return Ok(()),
+                Admission::Completed { .. } => return Ok(None),
                 Admission::Failed { error, .. } => {
                     return Err(NanocodeError::ReplayedExecutionFailed(error));
                 }
@@ -409,6 +425,7 @@ fn compact_held(
             .stage_cursor(&mut cursor, context, &mut journal)
             .await?;
         state.flush_journal(&mut journal).await?;
+        cursor.compact_instructions = instructions;
         let compaction_started = nanocode_platform::now();
         State::publish(
             &state.session_events,
@@ -419,45 +436,31 @@ fn compact_held(
                 "auto_compact_token_limit": cursor.threshold,
             }),
         );
+        let mut usage = Usage::default();
         let result = state
             .compact_locked(
                 context,
                 &cancellation,
                 CompactionMode::Manual,
-                &cursor,
+                &mut cursor,
                 "manual-compact",
+                &mut usage,
             )
             .await;
-        let (kind, payload) = match &result {
-            Ok(_) => (
-                AgentEventKind::ModelCompactionCompleted,
-                State::compacted_payload(0, compaction_started),
-            ),
-            Err(error) => (
-                AgentEventKind::ModelCompactionFailed,
-                json!({
-                    "after_model_call_index": 0,
-                    "duration_ns": u64::try_from(nanocode_platform::elapsed(compaction_started).as_nanos()).unwrap_or(u64::MAX),
-                    "error": error.to_string(),
-                }),
-            ),
-        };
+        let (kind, payload) = State::compaction_finished(0, compaction_started, &usage, &result);
         State::publish(&state.session_events, kind, &payload);
         state.publish_round_boundary(context).await;
-        if let (Some(policy), Some(id)) = (&state.policy, operation) {
-            if result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.execution_policy_disposition().is_some())
-            {
+        if let Err(error) = &result
+            && let (Some(policy), Some(id)) = (&state.policy, operation)
+        {
+            if error.execution_policy_disposition().is_some() {
                 state.life.stop();
             } else {
                 let checkpoint =
                     serde_json::to_value(state.snapshot(context).await?).map_err(provider_error)?;
-                let settled = match &result {
-                    Ok(_) => policy.complete(id, checkpoint, Value::Null).await,
-                    Err(NanocodeError::TurnCancelled) => policy.cancel(id, checkpoint).await,
-                    Err(error) => policy.fail(id, checkpoint, error.to_string()).await,
+                let settled = match error {
+                    NanocodeError::TurnCancelled => policy.cancel(id, checkpoint).await,
+                    error => policy.fail(id, checkpoint, error.to_string()).await,
                 };
                 if settled.is_err() {
                     state.life.stop();
@@ -471,7 +474,14 @@ fn compact_held(
             }
         }
         result
-            .map(|_| ())
+            .map(|(summary, staged)| {
+                Some(CompactionResult::plaintext(
+                    turn_usage(&usage),
+                    summary,
+                    staged,
+                ))
+            })
+            .map_err(|error| CompactionStatus::settlement_error(error, turn_usage(&usage)))
             .map_err(|error| match error.execution_policy_disposition() {
                 Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry) => {
                     durable::recovery_error(error)

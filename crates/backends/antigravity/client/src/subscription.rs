@@ -1,20 +1,25 @@
 pub(crate) mod storage;
 mod wire;
 
-pub use storage::{SubscriptionStorage, SubscriptionStore};
+pub use storage::{
+    SubscriptionStorage, SubscriptionStore, antigravity_account_file_in,
+    antigravity_signed_in_accounts, validate_account_name,
+};
 
 use nanocode_digest::Sha256;
 use nanocode_http::layer::Sender;
-use nanocode_sync::{Atom, OnceCell, SingleFlight};
+use nanocode_sync::{Atom, FutureExt as _, OnceCell, SingleFlight, future::Shared, oneshot};
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_url::Url;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SUBSCRIPTION_REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
 pub const SUBSCRIPTION_STATE_FILE: &str = "antigravity-subscription.json";
+pub const SUBSCRIPTION_ACCOUNTS_DIR: &str = "antigravity-accounts";
 pub const SUBSCRIPTION_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 const CLIENT_SECRET: &str = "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";
@@ -43,7 +48,7 @@ impl fmt::Debug for SubscriptionCredentials {
 }
 
 impl SubscriptionCredentials {
-    fn validate(&self) -> Result<(), String> {
+    pub(super) fn validate(&self) -> Result<(), String> {
         if self.access_token.trim().is_empty()
             || self.refresh_token.trim().is_empty()
             || self.expires_at == 0
@@ -55,8 +60,8 @@ impl SubscriptionCredentials {
         Ok(())
     }
 
-    fn fresh(&self) -> bool {
-        self.expires_at.saturating_sub(now()) > REFRESH_MARGIN_SECONDS
+    fn remaining(&self) -> u64 {
+        self.expires_at.saturating_sub(now())
     }
 }
 
@@ -206,11 +211,13 @@ impl SubscriptionLogin {
     }
 }
 
+type Pending = Shared<oneshot::Receiver<Result<(String, u64), String>>>;
+
 #[derive(Clone)]
 enum TokenState {
     Ready(SubscriptionCredentials),
     Rejected(SubscriptionCredentials),
-    Refreshing,
+    Refreshing(Pending),
     Unsaved {
         previous: SubscriptionCredentials,
         credentials: SubscriptionCredentials,
@@ -227,7 +234,7 @@ struct Inner {
     project: String,
     state: Atom<TokenState>,
     sender: Arc<dyn Sender>,
-    flight: SingleFlight<Result<String, String>>,
+    flight: SingleFlight<Result<(String, u64), String>>,
     search_model: OnceCell<String>,
     store: Atom<Option<SubscriptionStore>>,
 }
@@ -274,10 +281,11 @@ impl SubscriptionAuth {
     }
 
     pub async fn discover(
+        configured: Option<PathBuf>,
         lookup: &(dyn Fn(&str) -> Option<String> + Sync),
         sender: Arc<dyn Sender>,
     ) -> Result<Self, String> {
-        SubscriptionStore::locate(None, lookup)?
+        SubscriptionStore::locate(configured, lookup)?
             .load_auth(sender)
             .await
     }
@@ -287,8 +295,13 @@ impl SubscriptionAuth {
     }
 
     pub async fn available_models(&self) -> Result<serde_json::Value, String> {
-        let token = self.token().await?;
-        wire::available_models(self.inner.sender.as_ref(), &token, self.project()).await
+        let (token, project) = self.snapshot().await?;
+        wire::available_models(self.inner.sender.as_ref(), &token, &project).await
+    }
+
+    pub(crate) async fn snapshot(&self) -> Result<(String, String), String> {
+        let (token, _) = self.inner.flight.run(|| self.resolve()).await?;
+        Ok((token, self.project().to_owned()))
     }
 
     pub(crate) async fn web_search_model(&self) -> Result<&str, SearchModelError> {
@@ -313,24 +326,58 @@ impl SubscriptionAuth {
     }
 
     pub async fn token(&self) -> Result<String, String> {
-        self.inner.flight.run(|| self.resolve()).await
+        self.snapshot().await.map(|(token, _)| token)
     }
 
-    async fn resolve(&self) -> Result<String, String> {
+    async fn resolve(&self) -> Result<(String, u64), String> {
         let credentials = match self.inner.state.read(Clone::clone) {
             TokenState::Ready(credentials) => {
                 credentials.validate()?;
-                if credentials.fresh() {
-                    return Ok(credentials.access_token);
+                if credentials.remaining() > REFRESH_MARGIN_SECONDS {
+                    return Ok((credentials.access_token, credentials.expires_at));
                 }
                 credentials
             }
             TokenState::Rejected(credentials) => credentials,
-            TokenState::Unsaved { previous, credentials } => return self.persist(previous, credentials).await,
-            TokenState::Refreshing => return Err("Antigravity token refresh was interrupted and its outcome is unknown; sign in again".into()),
+            TokenState::Unsaved {
+                previous,
+                credentials,
+            } => return self.persist(previous, credentials).await,
+            TokenState::Refreshing(pending) => return joined(pending).await,
             TokenState::Failed(error) => return Err(error),
         };
-        self.inner.state.set(TokenState::Refreshing);
+        #[cfg(not(target_family = "wasm"))]
+        let lock = if let Some(store) = self.inner.store.read(Clone::clone) {
+            let lock = store.refresh_lock().await?;
+            if lock.is_some() {
+                let current = store.load().await?;
+                if current != credentials {
+                    if current.project != credentials.project || current.remaining() == 0 {
+                        return Err("Antigravity login changed; reload credentials".into());
+                    }
+                    self.inner.state.set(TokenState::Ready(current.clone()));
+                    return Ok((current.access_token, current.expires_at));
+                }
+            }
+            lock
+        } else {
+            None
+        };
+        let (send, receive) = oneshot::channel();
+        let pending = receive.shared();
+        self.inner
+            .state
+            .set(TokenState::Refreshing(pending.clone()));
+        let auth = self.clone();
+        crate::detach(async move {
+            #[cfg(not(target_family = "wasm"))]
+            let _lock = lock;
+            let _ = send.send(auth.refresh(credentials).await);
+        });
+        joined(pending).await
+    }
+
+    async fn refresh(&self, credentials: SubscriptionCredentials) -> Result<(String, u64), String> {
         let started = now();
         let result = wire::token(
             self.inner.sender.as_ref(),
@@ -378,12 +425,12 @@ impl SubscriptionAuth {
         &self,
         previous: SubscriptionCredentials,
         credentials: SubscriptionCredentials,
-    ) -> Result<String, String> {
+    ) -> Result<(String, u64), String> {
         if let Some(store) = self.inner.store.read(Clone::clone) {
             store.replace(&previous, &credentials).await?;
         }
         self.inner.state.set(TokenState::Ready(credentials.clone()));
-        Ok(credentials.access_token)
+        Ok((credentials.access_token, credentials.expires_at))
     }
 
     pub fn invalidate(&self, rejected: &str) {
@@ -395,6 +442,15 @@ impl SubscriptionAuth {
             }
         });
     }
+}
+
+async fn joined(pending: Pending) -> Result<(String, u64), String> {
+    pending.await.unwrap_or_else(|_| {
+        Err(
+            "Antigravity token refresh was interrupted and its outcome is unknown; sign in again"
+                .into(),
+        )
+    })
 }
 
 fn random_secret<const N: usize>() -> Result<String, String> {

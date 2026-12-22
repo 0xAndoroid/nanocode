@@ -9,13 +9,15 @@ use nanocode_sys::base64::STANDARD;
 mod bmp;
 mod codec;
 mod decode;
+mod elision;
 mod metadata;
 mod pam;
-mod pdf;
+pub mod pdf;
 mod pixels;
 mod pnm;
 mod resample;
 mod thumbnail;
+mod tool_text;
 mod window;
 
 pub use codec::{Builtin, Codec, Encoding, Filter, encode, install};
@@ -23,14 +25,19 @@ pub use decode::{
     DEFAULT_ALLOC_BYTES_MAX, DecodeError, Decoded, Decoder, Format, Header, Limits, dimensions,
     guess_format,
 };
+pub use elision::{
+    ElidedImage, ElisionMessage, ElisionMessageKind, ElisionPlan, ToolImage, ToolImageSource,
+    elision_placeholder, finished_turns_end, plan_elision,
+};
 pub use pdf::{PDF_PAGE_TEXT_TOKENS, pdf_pages};
 pub use pixels::{Image, Pixels, RgbLayout};
 pub use resample::lanczos3;
 pub use thumbnail::thumbnail;
+pub use tool_text::{omit_image_data, omit_image_data_from_text};
 pub use window::ImageWindow;
 
 use nanocode_digest::Sha1;
-pub use nanocode_types_core::ImageDetail;
+pub use nanocode_types_core::{FileDetail, ImageDetail};
 use nanocode_types_core::{PromptInput, UserInput, responses::ContentItem};
 
 use nanocode_types_core::tools::{ToolOutputBody, ToolOutputContent};
@@ -43,7 +50,9 @@ const REMOTE_IMAGE_URL_PLACEHOLDER: &str =
     "image content omitted because remote image URLs are not supported";
 
 const DATA_URL_PREFIX: &str = "data:";
+const IMAGE_URL_PREFIX: &str = "data:image/";
 const JPEG_QUALITY: u8 = 85;
+const PNG_KEEP_MAX_BYTES: usize = 512 * 1024;
 const BASE64_ERROR: &str = "Base64Error";
 const PROMPT_IMAGE_PATCH_SIZE: u32 = 32;
 const WASM_INPUT_COPIES: u64 = 4;
@@ -65,9 +74,10 @@ const MAX_IMAGE_CACHE_BYTES: usize = if cfg!(target_family = "wasm") {
 };
 
 const HIGH_DETAIL_LIMITS: PromptImageResizeLimits = PromptImageResizeLimits {
-    max_dimension: 2048,
-    max_patches: 2_500,
+    max_dimension: 1568,
+    max_patches: 2_401,
 };
+pub const HIGH_DETAIL_MAX_EDGE: u32 = HIGH_DETAIL_LIMITS.max_dimension;
 const ORIGINAL_DETAIL_LIMITS: PromptImageResizeLimits = PromptImageResizeLimits {
     max_dimension: 6000,
     max_patches: 10_000,
@@ -80,13 +90,13 @@ struct PromptImageResizeLimits {
 }
 
 #[derive(Clone)]
-struct EncodedImage {
-    bytes: Arc<[u8]>,
-    mime: &'static str,
+pub struct EncodedImage {
+    pub bytes: Arc<[u8]>,
+    pub mime: &'static str,
 }
 
 impl EncodedImage {
-    fn into_data_url(self) -> String {
+    pub fn into_data_url(self) -> String {
         encode_data_url(self.mime, &self.bytes)
     }
 }
@@ -207,13 +217,10 @@ fn remember_size(digest: [u8; 20], size: (u32, u32)) {
     });
 }
 
-pub fn remember(bytes: &[u8], width: u32, height: u32) {
-    remember_size(Sha1::digest(bytes), (width, height));
-}
-
 #[derive(Debug)]
 enum ImagePreparationError {
     RemoteUrlUnsupported,
+    UnknownFormat(std::path::PathBuf),
     ImageTooLarge {
         representation: &'static str,
         size: usize,
@@ -225,6 +232,12 @@ enum ImagePreparationError {
 impl std::fmt::Display for ImagePreparationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnknownFormat(path) => write!(
+                formatter,
+                "unable to identify image at `{}`: {}",
+                path.display(),
+                DecodeError::UnknownFormat
+            ),
             Self::RemoteUrlUnsupported => {
                 formatter.write_str("remote image URLs are not supported")
             }
@@ -248,28 +261,35 @@ impl ImagePreparationError {
         match self {
             Self::RemoteUrlUnsupported => REMOTE_IMAGE_URL_PLACEHOLDER,
             Self::ImageTooLarge { .. } => IMAGE_TOO_LARGE_PLACEHOLDER,
-            Self::Processing(_) => IMAGE_PROCESSING_ERROR_PLACEHOLDER,
+            Self::UnknownFormat(_) | Self::Processing(_) => IMAGE_PROCESSING_ERROR_PLACEHOLDER,
         }
     }
+}
+
+pub async fn prepare_output_images(output: &mut ToolOutputBody) {
+    omit_image_data(output);
+    if let ToolOutputBody::Content(content) = output {
+        for item in content {
+            if let ToolOutputContent::InputImageFile { file_id, .. } = item
+                && !nanocode_types_core::responses::valid_image_file_id(file_id)
+            {
+                *item = ToolOutputContent::InputText {
+                    text: "Image file reference is malformed".to_owned(),
+                };
+            }
+        }
+    }
+    prepare_image_attachments(output).await;
 }
 
 #[allow(
     clippy::unused_async,
     reason = "WASM prepares images inline without a blocking pool"
 )]
-pub async fn prepare_output_images(output: &mut ToolOutputBody) {
+pub async fn prepare_image_attachments(output: &mut ToolOutputBody) {
     let ToolOutputBody::Content(content) = output else {
         return;
     };
-    for item in content.iter_mut() {
-        if let ToolOutputContent::InputImageFile { file_id, .. } = item
-            && !nanocode_types_core::responses::valid_image_file_id(file_id)
-        {
-            *item = ToolOutputContent::InputText {
-                text: "Image file reference is malformed".to_owned(),
-            };
-        }
-    }
     if !content
         .iter()
         .any(|item| matches!(item, ToolOutputContent::InputImage { .. }))
@@ -385,10 +405,16 @@ pub async fn prepare_user_input(input: &PromptInput) -> Vec<ContentItem> {
         prepare_user_content(input)
     }
     #[cfg(not(target_family = "wasm"))]
-    if !input
-        .iter()
-        .any(|item| matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }))
-    {
+    if !input.iter().any(|item| {
+        matches!(
+            item,
+            UserInput::Image { .. }
+                | UserInput::LocalImage { .. }
+                | UserInput::Audio { .. }
+                | UserInput::LocalAudio { .. }
+                | UserInput::File { .. }
+        )
+    }) {
         return prepare_user_content(input);
     }
     #[cfg(not(target_family = "wasm"))]
@@ -402,6 +428,7 @@ pub async fn prepare_user_input(input: &PromptInput) -> Vec<ContentItem> {
 }
 
 pub fn prepare_embedded_output_images(output: &mut ToolOutputBody) {
+    omit_image_data(output);
     if let ToolOutputBody::Content(content) = output {
         *content = prepare_content(std::mem::take(content));
     }
@@ -421,6 +448,8 @@ fn prepare_user_content(input: Vec<UserInput>) -> Vec<ContentItem> {
 }
 
 fn prepare_user_content_for_host(input: Vec<UserInput>, embedded: bool) -> Vec<ContentItem> {
+    #[cfg(target_family = "wasm")]
+    let _ = embedded;
     let mut content = Vec::with_capacity(input.len());
     #[cfg(not(target_family = "wasm"))]
     let mut image_index = 0;
@@ -484,34 +513,138 @@ fn prepare_user_content_for_host(input: Vec<UserInput>, embedded: bool) -> Vec<C
                 }
             }
             UserInput::Audio { audio_url } => {
-                if embedded {
-                    content.push(ContentItem::InputAudio {
-                        audio_url: audio_url.into_boxed_str(),
-                    });
-                } else {
-                    content.push(input_text("Codex does not support audio input yet."));
-                }
+                content.push(prepare_user_audio(audio_url));
             }
+            #[cfg(target_family = "wasm")]
+            UserInput::LocalAudio { path } => {
+                content.push(input_text(format!(
+                    "Local audio paths are unavailable in browser WASM: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(not(target_family = "wasm"))]
             UserInput::LocalAudio { path } => {
                 if embedded {
                     content.push(input_text(format!(
                         "Local audio paths are unavailable in browser WASM: {}",
                         path.display()
                     )));
-                } else {
-                    content.push(input_text("Codex does not support local audio input yet."));
+                    continue;
                 }
+                content.push(prepare_local_user_audio(&path));
             }
             UserInput::File {
                 file_data,
                 filename,
-            } => content.push(ContentItem::InputFile {
-                file_data: file_data.into_boxed_str(),
-                filename: filename.map(String::into_boxed_str),
-            }),
+            } => {
+                content.push(prepare_user_file(file_data, filename));
+            }
         }
     }
     content
+}
+
+fn prepare_user_file(file_data: String, filename: Option<String>) -> ContentItem {
+    match pdf::validate_pdf_data_url(&file_data) {
+        Ok(_) => {
+            let file_data = pdf::canonicalize_pdf_data_url(&file_data).unwrap_or(file_data);
+            let filename = Some(
+                filename
+                    .as_deref()
+                    .map_or_else(
+                        || pdf::DEFAULT_PDF_FILENAME.to_owned(),
+                        pdf::sanitize_pdf_filename,
+                    )
+                    .into_boxed_str(),
+            );
+            ContentItem::InputFile {
+                file_data: file_data.into_boxed_str(),
+                filename,
+                detail: None,
+            }
+        }
+        Err(error) => {
+            nanocode_trace::warn!(%error, "failed to prepare message file");
+            input_text(format!("[document omitted: {error}]"))
+        }
+    }
+}
+
+fn prepare_user_audio(audio_url: String) -> ContentItem {
+    match nanocode_audio::validate_audio_data_url(&audio_url, None) {
+        Ok(info) => {
+            let url = nanocode_audio::canonicalize_audio_data_url(&audio_url, info.media_type)
+                .unwrap_or(audio_url);
+            ContentItem::InputAudio {
+                audio_url: url.into_boxed_str(),
+                format: None,
+            }
+        }
+        Err(error) => {
+            nanocode_trace::warn!(%error, "failed to prepare message audio");
+            input_text(format!("[audio omitted: {error}]"))
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn prepare_local_user_audio(path: &Path) -> ContentItem {
+    use std::io::Read as _;
+    let max_raw = nanocode_audio::MAX_AUDIO_RAW_BYTES as u64;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            return input_text(format!(
+                "Codex could not read the local audio at `{}`: {error}",
+                path.display()
+            ));
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            return input_text(format!(
+                "Codex could not read the local audio at `{}`: path is not a file",
+                path.display()
+            ));
+        }
+        Err(error) => {
+            return input_text(format!(
+                "Codex could not read the local audio at `{}`: {error}",
+                path.display()
+            ));
+        }
+    };
+    if metadata.len() > max_raw {
+        return input_text(format!(
+            "[audio omitted: local audio `{}` is {} bytes, exceeding the {max_raw}-byte inline limit]",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file.take(max_raw.saturating_add(1)).read_to_end(&mut bytes) {
+        return input_text(format!(
+            "Codex could not read the local audio at `{}`: {error}",
+            path.display()
+        ));
+    }
+    if bytes.len() as u64 > max_raw {
+        return input_text(format!(
+            "[audio omitted: local audio `{}` exceeded the {max_raw}-byte inline limit while reading]",
+            path.display()
+        ));
+    }
+    match nanocode_audio::load_audio_for_prompt(path, &bytes, None) {
+        Ok(loaded) => ContentItem::InputAudio {
+            audio_url: loaded.audio_url.into_boxed_str(),
+            format: loaded.format,
+        },
+        Err(error) => {
+            nanocode_trace::warn!(%error, path = %path.display(), "failed to prepare local message audio");
+            input_text(format!("[audio omitted: {error}]"))
+        }
+    }
 }
 
 fn prepare_user_image(mut image_url: String, detail: ImageDetail) -> ContentItem {
@@ -533,7 +666,7 @@ fn input_text(text: impl Into<String>) -> ContentItem {
     }
 }
 
-fn prepare_content(mut content: Vec<ToolOutputContent>) -> Vec<ToolOutputContent> {
+pub fn prepare_content(mut content: Vec<ToolOutputContent>) -> Vec<ToolOutputContent> {
     for item in &mut content {
         let ToolOutputContent::InputImage { image_url, detail } = item else {
             continue;
@@ -555,10 +688,7 @@ fn prepare_image(image_url: &mut String, detail: ImageDetail) -> Result<(), Imag
     if !is_data_url(image_url) {
         return Ok(());
     }
-    let limits = match detail {
-        ImageDetail::Auto | ImageDetail::Low | ImageDetail::High => HIGH_DETAIL_LIMITS,
-        ImageDetail::Original => ORIGINAL_DETAIL_LIMITS,
-    };
+    let limits = detail_limits(detail);
     let bytes = decode_data_url(image_url, MAX_PROMPT_IMAGE_INPUT_BYTES)?;
     *image_url =
         load_for_prompt_bytes(Path::new("<data-url-image>"), bytes, limits)?.into_data_url();
@@ -689,6 +819,7 @@ fn bound_bytes(bytes: Vec<u8>, max_bytes: usize) -> Result<EncodedImage, ImagePr
     };
     let format = guess_format(&bytes).ok_or_else(|| decode_error(DecodeError::UnknownFormat))?;
     let source = decode_prompt(&bytes, format, decode_error)?.image;
+    let source = flatten(&source).map_err(ImagePreparationError::Processing)?;
     let (mut width, mut height) = (source.width(), source.height());
     loop {
         let resized = ((width, height) != (source.width(), source.height()))
@@ -791,13 +922,8 @@ fn load_for_prompt_bytes(
         return Ok(image);
     }
 
-    let guessed_format = guess_format(&file_bytes).ok_or_else(|| {
-        ImagePreparationError::Processing(format!(
-            "unable to identify image at `{}`: {}",
-            path.display(),
-            DecodeError::UnknownFormat
-        ))
-    })?;
+    let guessed_format = guess_format(&file_bytes)
+        .ok_or_else(|| ImagePreparationError::UnknownFormat(path.to_owned()))?;
     let preserved_format = match guessed_format {
         Format::Png | Format::Jpeg | Format::WebP => Some(guessed_format),
         _ => None,
@@ -876,18 +1002,131 @@ fn load_for_prompt_bytes(
     Ok(image)
 }
 
+pub fn parse_image_detail(value: Option<&str>) -> Result<ImageDetail, String> {
+    match value {
+        None | Some("high") => Ok(ImageDetail::High),
+        Some("original") => Ok(ImageDetail::Original),
+        Some(value) => Err(format!(
+            "invalid image detail `{value}`: expected `high` or `original`"
+        )),
+    }
+}
+
+const fn detail_limits(detail: ImageDetail) -> PromptImageResizeLimits {
+    match detail {
+        ImageDetail::Auto | ImageDetail::Low | ImageDetail::High => HIGH_DETAIL_LIMITS,
+        ImageDetail::Original => ORIGINAL_DETAIL_LIMITS,
+    }
+}
+
 pub fn load_for_prompt_data_url(
     path: &Path,
     file_bytes: Vec<u8>,
     detail: ImageDetail,
 ) -> Result<String, String> {
-    let limits = match detail {
-        ImageDetail::Auto | ImageDetail::Low | ImageDetail::High => HIGH_DETAIL_LIMITS,
-        ImageDetail::Original => ORIGINAL_DETAIL_LIMITS,
-    };
-    load_for_prompt_bytes(path, file_bytes, limits)
-        .map(EncodedImage::into_data_url)
+    load_for_prompt_encoded(path, file_bytes, detail).map(EncodedImage::into_data_url)
+}
+
+pub fn load_for_prompt_encoded(
+    path: &Path,
+    file_bytes: Vec<u8>,
+    detail: ImageDetail,
+) -> Result<EncodedImage, String> {
+    load_for_prompt_bytes(path, file_bytes, detail_limits(detail))
         .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Copy)]
+pub struct ImageBounds {
+    pub max_edge: u32,
+    pub max_bytes: usize,
+}
+
+impl ImageBounds {
+    pub fn load(
+        self,
+        path: &Path,
+        bytes: Vec<u8>,
+        detail: ImageDetail,
+    ) -> Result<EncodedImage, String> {
+        let mut limits = detail_limits(detail);
+        limits.max_dimension = limits.max_dimension.min(self.max_edge);
+        let image =
+            load_for_prompt_bytes(path, bytes, limits).map_err(|error| error.to_string())?;
+        if image.bytes.len() <= self.max_bytes {
+            return Ok(image);
+        }
+        bound_bytes(image.bytes.to_vec(), self.max_bytes).map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn prepare<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    nanocode_platform::spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(target_family = "wasm")]
+fn prepare<T>(work: impl FnOnce() -> Result<T, String>) -> std::future::Ready<Result<T, String>> {
+    std::future::ready(work())
+}
+
+pub async fn prepare_file(
+    path: &Path,
+    bytes: Vec<u8>,
+    detail: ImageDetail,
+    bounds: Option<ImageBounds>,
+) -> Result<EncodedImage, String> {
+    let path = path.to_owned();
+    prepare(move || match bounds {
+        Some(bounds) => bounds.load(&path, bytes, detail),
+        None => load_for_prompt_encoded(&path, bytes, detail),
+    })
+    .await
+}
+
+pub async fn prepare_data_url(mut url: String, detail: ImageDetail) -> Result<String, String> {
+    prepare(move || match prepare_image(&mut url, detail) {
+        Ok(()) | Err(ImagePreparationError::UnknownFormat(_)) => Ok(url),
+        Err(error) => Err(error.to_string()),
+    })
+    .await
+}
+
+pub async fn prepare_prompt_images(input: &mut PromptInput) -> bool {
+    let PromptInput::Content(items) = input else {
+        return false;
+    };
+    let mut prepared = false;
+    for item in items {
+        let (url, detail) = match item {
+            UserInput::Image { image_url, detail } if is_data_url(image_url) => {
+                (image_url, detail.unwrap_or(ImageDetail::High))
+            }
+            UserInput::File { file_data, .. }
+                if file_data
+                    .get(..IMAGE_URL_PREFIX.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(IMAGE_URL_PREFIX)) =>
+            {
+                (file_data, ImageDetail::High)
+            }
+            _ => continue,
+        };
+        prepared = true;
+        match prepare_data_url(std::mem::take(url), detail).await {
+            Ok(prepared) => *url = prepared,
+            Err(error) => {
+                nanocode_trace::warn!(%error, "failed to prepare prompt image");
+                *item = UserInput::Text {
+                    text: IMAGE_PROCESSING_ERROR_PLACEHOLDER.to_owned(),
+                };
+            }
+        }
+    }
+    prepared
 }
 
 fn prompt_image_output_dimensions_for_limits(
@@ -975,6 +1214,16 @@ fn encode_image(
         quality: JPEG_QUALITY,
     })
     .map_err(ImagePreparationError::Processing)?;
+    if target_format == Format::Png && bytes.len() > PNG_KEEP_MAX_BYTES {
+        let flattened = flatten(image).map_err(ImagePreparationError::Processing)?;
+        let jpeg = encode_jpeg(&flattened).map_err(ImagePreparationError::Processing)?;
+        if jpeg.len() < bytes.len() {
+            return Ok(EncodedImage {
+                bytes: jpeg.into(),
+                mime: "image/jpeg",
+            });
+        }
+    }
     Ok(EncodedImage {
         bytes: bytes.into(),
         mime: format_to_mime(target_format),
@@ -1013,22 +1262,9 @@ pub fn fit_data_url(url: &str, max_bytes: usize) -> Result<String, String> {
     .map_err(|error| error.to_string())?
     .image;
     drop(bytes);
-    let rgb: Vec<u8> = image
-        .to_rgba8()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|pixel| {
-            let alpha = u16::from(pixel[3]);
-            [0, 1, 2].map(|channel| {
-                ((u16::from(pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
-            })
-        })
-        .collect();
-    let (full_width, full_height) = (image.width(), image.height());
+    let full = flatten(&image)?;
+    let (full_width, full_height) = (full.width(), full.height());
     drop(image);
-    let full = Image::new(full_width, full_height, Pixels::Rgb8(rgb))
-        .ok_or_else(|| "decoded image has inconsistent dimensions".to_owned())?;
     let (mut width, mut height) = (full_width, full_height);
     loop {
         let jpeg = if (width, height) == (full_width, full_height) {
@@ -1061,6 +1297,23 @@ pub fn fit_data_url(url: &str, max_bytes: usize) -> Result<String, String> {
             next
         };
     }
+}
+
+fn flatten(image: &Image) -> Result<Image, String> {
+    let rgb: Vec<u8> = image
+        .to_rgba8()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|pixel| {
+            let alpha = u16::from(pixel[3]);
+            [0, 1, 2].map(|channel| {
+                ((u16::from(pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+            })
+        })
+        .collect();
+    Image::new(image.width(), image.height(), Pixels::Rgb8(rgb))
+        .ok_or_else(|| "decoded image has inconsistent dimensions".to_owned())
 }
 
 fn encode_jpeg(image: &Image) -> Result<Vec<u8>, String> {

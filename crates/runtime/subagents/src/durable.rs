@@ -3122,12 +3122,23 @@ pub(super) fn restored_session(
     let running = agent.running();
 
     let accepted = running.then_some(agent.accepted_output).flatten();
-    let in_flight = running && accepted.is_none();
-    let kept = (in_flight && agent.keeps_result)
+    let completed_by_acceptance = accepted.is_some();
+    let mut kept = (running && !completed_by_acceptance && agent.keeps_result)
         .then(|| agent.last_output.clone())
         .flatten();
-    let completed_by_acceptance = accepted.is_some();
+    let lost_follow_up = kept.take_if(|_| {
+        !recoverable && !crate::sim::mutated(crate::sim::Mutation::LostCheckpointDropsResult)
+    });
     let evidence = in_flight_evidence(&agent.in_flight_calls, agent.in_flight_omitted);
+    if lost_follow_up.is_some() {
+        nanocode_trace::warn!(
+            id = %agent.descriptor.id,
+            ?evidence,
+            "could not restore subagent follow-up: no portable checkpoint was available"
+        );
+    }
+    let completed = accepted.or(lost_follow_up);
+    let in_flight = running && completed.is_none();
     let status = if terminal {
         AgentStatus::Closed
     } else if in_flight && !recoverable {
@@ -3141,7 +3152,7 @@ pub(super) fn restored_session(
         AgentStatus::Failed { error }
     } else if in_flight {
         AgentStatus::Interrupted
-    } else if let Some(output) = &accepted {
+    } else if let Some(output) = &completed {
         AgentStatus::Completed {
             output: output.clone(),
         }
@@ -3170,7 +3181,7 @@ pub(super) fn restored_session(
             None => StoredRuntime::None,
         },
         agent.next_instruction_revision,
-        accepted.or(agent.last_output),
+        completed.or(agent.last_output),
     );
     if let Some(task) = binding_task {
         session.binding_task = task;

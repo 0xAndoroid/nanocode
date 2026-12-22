@@ -38,7 +38,7 @@ const GATE_DELTA_RELEASES: [(u8, Option<&str>); 2] = [
     (GATE_DELTA_WINDOW_VERSION, None),
 ];
 
-/// Whether sole SQLite stores write delta rows by default: not until a release reads them.
+/// Default delta-row format written by sole SQLite and append-only Postgres gate stores.
 pub const DEFAULT_GATE_DELTA: Option<u8> = Some(GATE_DELTA_WINDOW_VERSION);
 
 #[must_use]
@@ -64,7 +64,7 @@ pub const CODEX_TURN_VERSION: u8 = 1;
 
 const CODEX_TURN_RELEASES: [(u8, Option<&str>); 1] = [(CODEX_TURN_VERSION, Some("build-79b2d1e"))];
 
-/// Whether Codex gates keep the envelope by default: not until every consumer reads it.
+/// Default turn-envelope format written to Codex model output gates.
 pub const DEFAULT_CODEX_TURN: Option<u8> = Some(CODEX_TURN_VERSION);
 
 #[must_use]
@@ -80,6 +80,29 @@ pub fn codex_turn_default() -> Option<u8> {
 #[must_use]
 pub fn codex_turns_written() -> bool {
     codex_turn_default().is_some() || crate::sim::codex_turns_released()
+}
+
+pub const PI_UNLISTED_FAMILY: &str = "gatelog_pi_unlisted";
+
+pub const PI_UNLISTED_VERSION: u8 = 1;
+
+const PI_UNLISTED_RELEASES: [(u8, Option<&str>); 1] = [(PI_UNLISTED_VERSION, None)];
+
+pub const DEFAULT_PI_UNLISTED: Option<u8> = Some(PI_UNLISTED_VERSION);
+
+#[must_use]
+pub fn pi_unlisted_releases() -> Vec<(u8, Option<&'static str>)> {
+    PI_UNLISTED_RELEASES.to_vec()
+}
+
+#[must_use]
+pub const fn pi_unlisted_default() -> Option<u8> {
+    DEFAULT_PI_UNLISTED
+}
+
+#[must_use]
+pub const fn pi_unlisted_written() -> bool {
+    pi_unlisted_default().is_some()
 }
 
 /// A compressed gate keeps its new chunks as one row: their hashes and plain lengths, then one

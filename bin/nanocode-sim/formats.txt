@@ -38,13 +38,14 @@ gatelog_snapshot 8 read build-1d16897 deployed 2026-12-06
 gatelog_delta 1 read build-79b2d1e deployed 2026-12-06
 gatelog_delta 2 unreleased
 gatelog_codex_turn 1 read build-79b2d1e deployed 2026-12-06
+gatelog_pi_unlisted 1 unreleased
 gatelog_frame 1 unreleased
 gatelog_cells 1 read build-5716e5d
 gatelog_cells 2 read build-37c503f
 gatelog_cells 3 unreleased
+codex_model_cut 1 unreleased
 context_notice 1 unreleased
 run_config 1 unreleased
-codex_input_file 1 unreleased
 gate_wakes 1 unreleased
 gate_holds 1 unreleased
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
@@ -63,11 +64,12 @@ default claude_fold_cold 3
 default gatelog_snapshot 8
 default gatelog_delta 2
 default gatelog_codex_turn 1
+default gatelog_pi_unlisted 1
 default gatelog_frame 1
+default codex_model_cut unwritten
 default session_checkpoint nanocode-session-checkpoint/1
 default antigravity_state antigravity.v2
 default context_notice unwritten
 default run_config unwritten
-default codex_input_file unwritten
 default gate_wakes unwritten
 default gate_holds unwritten

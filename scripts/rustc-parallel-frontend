@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 spans=
 case "$NANOCODE_INCREMENTAL_SPANS $*" in
   "off "*" -C incremental="*) spans=-Zincremental-ignore-spans=yes ;;

@@ -472,6 +472,7 @@ unsafe extern "C" {
         newpath: *const c_char,
         flags: c_int,
     ) -> c_int;
+    pub fn listen(socket: c_int, backlog: c_int) -> c_int;
     pub fn localeconv() -> *mut lconv;
     pub fn localtime_r(time_p: *const time_t, result: *mut tm) -> *mut tm;
     pub fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;

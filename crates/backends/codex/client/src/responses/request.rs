@@ -171,6 +171,13 @@ impl RequestProfile {
             .as_deref()
     }
 
+    pub(crate) fn with_prefix(mut self, prefix: Arc<[ResponseItem]>) -> Self {
+        self.shared = shared_prefix(&prefix);
+        self.prefix = prefix;
+        self.wire = Arc::default();
+        self
+    }
+
     pub(crate) fn with_request_content(
         mut self,
         prompt_cache_key: String,
@@ -209,6 +216,10 @@ struct HistoryTotals {
     reasoning_tokens: u64,
     images: usize,
     first_image: Option<usize>,
+    audio: usize,
+    first_audio: Option<usize>,
+    files: usize,
+    first_file: Option<usize>,
 }
 
 impl HistoryTotals {
@@ -229,6 +240,16 @@ impl HistoryTotals {
             if images > 0 {
                 self.images += images;
                 self.first_image.get_or_insert(offset + index);
+            }
+            let audio = audio_count(item);
+            if audio > 0 {
+                self.audio += audio;
+                self.first_audio.get_or_insert(offset + index);
+            }
+            let files = file_count(item);
+            if files > 0 {
+                self.files += files;
+                self.first_file.get_or_insert(offset + index);
             }
         }
         self
@@ -403,6 +424,18 @@ impl ResponseHistory {
     pub fn images_before(&self, end: usize) -> (usize, Option<usize>) {
         let totals = self.totals_before(end);
         (totals.images, totals.first_image)
+    }
+
+    #[must_use]
+    pub fn audio_before(&self, end: usize) -> (usize, Option<usize>) {
+        let totals = self.totals_before(end);
+        (totals.audio, totals.first_audio)
+    }
+
+    #[must_use]
+    pub fn files_before(&self, end: usize) -> (usize, Option<usize>) {
+        let totals = self.totals_before(end);
+        (totals.files, totals.first_file)
     }
 
     pub(crate) fn reasoning_tokens_before(&self, end: usize) -> u64 {
@@ -679,6 +712,20 @@ impl<'a> ResponsesInput<'a> {
         }
     }
 
+    pub(crate) fn contains_file(self) -> bool {
+        self.first
+            .iter()
+            .chain(self.second)
+            .chain(self.tail)
+            .any(|item| file_count(item) > 0)
+            || self.history.is_some_and(|history| {
+                let (files, _) = history.files_before(history.len());
+                files > 0
+                    && (self.history_start == 0
+                        || files > history.files_before(self.history_start).0)
+            })
+    }
+
     #[must_use]
     pub fn iter(self) -> ResponsesInputIter<'a> {
         ResponsesInputIter {
@@ -953,6 +1000,48 @@ fn image_count(item: &ResponseItem) -> usize {
                         | FunctionOutputContent::InputImageFile { .. }
                 )
             })
+            .count(),
+        _ => 0,
+    }
+}
+
+fn audio_count(item: &ResponseItem) -> usize {
+    match item {
+        ResponseItem::Message { content, .. } => content
+            .iter()
+            .filter(|part| matches!(part, ContentItem::InputAudio { .. }))
+            .count(),
+        ResponseItem::FunctionCallOutput {
+            output: FunctionOutputBody::Content(content),
+            ..
+        }
+        | ResponseItem::CustomToolCallOutput {
+            output: FunctionOutputBody::Content(content),
+            ..
+        } => content
+            .iter()
+            .filter(|part| matches!(part, FunctionOutputContent::InputAudio { .. }))
+            .count(),
+        _ => 0,
+    }
+}
+
+fn file_count(item: &ResponseItem) -> usize {
+    match item {
+        ResponseItem::Message { content, .. } => content
+            .iter()
+            .filter(|part| matches!(part, ContentItem::InputFile { .. }))
+            .count(),
+        ResponseItem::FunctionCallOutput {
+            output: FunctionOutputBody::Content(content),
+            ..
+        }
+        | ResponseItem::CustomToolCallOutput {
+            output: FunctionOutputBody::Content(content),
+            ..
+        } => content
+            .iter()
+            .filter(|part| matches!(part, FunctionOutputContent::InputFile { .. }))
             .count(),
         _ => 0,
     }
@@ -1330,6 +1419,7 @@ impl RenderTemplate {
                     | crate::client::Model::Luna
                     | crate::client::Model::Astra
                     | crate::client::Model::DaybreakBlue
+                    | crate::client::Model::Sol60
             ),
         })
     }
@@ -1883,6 +1973,39 @@ mod tests {
         }
         let custom: Model = "gpt-5.4".parse().expect("custom model");
         assert!(render_parallel_tool_calls(custom, direct_mode_tools));
+    }
+
+    #[test]
+    fn gpt_6_sol_daybreak_request_names_the_model_and_cyber_access_program() {
+        let model = Model::known("gpt-6-sol").expect("gpt-6-sol is a catalog model");
+        let mut config = ModelConfig::for_sim(model);
+        config.thinking = Thinking::Max;
+        config.cyber_access_program = Some(crate::client::CyberAccessProgram::DaybreakBlue);
+        let prefix =
+            shared_request_prefix("cache-key", Vec::new(), "system").expect("prefix serializes");
+        let profile = RequestProfile::new("sess-daybreak", "cache-key", prefix);
+        let template = RenderTemplate::resolve(
+            &config,
+            model,
+            config.thinking,
+            config.service_tier,
+            &profile,
+        )
+        .expect("template resolves");
+        let user = [ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::input_text("review this code")],
+        )];
+        let encoded = template
+            .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
+            .expect("request renders");
+        let payload: serde_json::Value = serde_json::from_str(&encoded).expect("valid json");
+        assert_eq!(payload["model"], "gpt-6-sol");
+        assert_eq!(payload["reasoning"]["effort"], "max");
+        assert_eq!(
+            payload["access_programs"],
+            serde_json::json!({"cyber": "daybreak_blue"})
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub(crate) mod fold;
 mod prefix;
 mod referenced;
 mod resume;
+mod rewind;
 mod spliced;
 pub(crate) mod v7;
 
@@ -44,6 +45,7 @@ pub use prefix::forget_templates;
 pub(crate) use prefix::{Prefix, prefix};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
+pub use rewind::{Refusal, Trigger, refusal};
 pub use spliced::{spliced, spliced_resumable, spliced_session};
 
 pub struct ClaudeCheckpointFormat;
@@ -293,12 +295,7 @@ impl ScratchInner {
         }
         let mut kept = VecDeque::with_capacity(self.order.len());
         while let Some(id) = self.order.pop_front() {
-            if terminal > limit
-                && self
-                    .ops
-                    .get(&id)
-                    .is_some_and(|op| op.status.is_terminal())
-            {
+            if terminal > limit && self.ops.get(&id).is_some_and(|op| op.status.is_terminal()) {
                 self.ops.remove(&id);
                 terminal -= 1;
                 self.pruned = true;
@@ -310,9 +307,10 @@ impl ScratchInner {
     }
 
     fn require_running(&self, id: &str) -> Result<&ScratchOp, Error> {
-        let op = self.ops.get(id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{id}` was not accepted"))
-        })?;
+        let op = self
+            .ops
+            .get(id)
+            .ok_or_else(|| Error::InvalidState(format!("operation `{id}` was not accepted")))?;
         if !op.claimed {
             return Err(Error::OperationNotClaimed {
                 operation_id: id.to_owned(),
@@ -332,9 +330,10 @@ impl ScratchInner {
     }
 
     fn require_running_mut(&mut self, id: &str) -> Result<&mut ScratchOp, Error> {
-        let op = self.ops.get_mut(id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{id}` was not accepted"))
-        })?;
+        let op = self
+            .ops
+            .get_mut(id)
+            .ok_or_else(|| Error::InvalidState(format!("operation `{id}` was not accepted")))?;
         if !op.claimed {
             return Err(Error::OperationNotClaimed {
                 operation_id: id.to_owned(),
@@ -359,9 +358,7 @@ impl ScratchInner {
         input: Value,
         automatic: bool,
     ) -> Result<(String, ClaudeAdmission), Error> {
-        if automatic
-            && let Some(pending_id) = self.first_pending_unclaimed().map(str::to_owned)
-        {
+        if automatic && let Some(pending_id) = self.first_pending_unclaimed().map(str::to_owned) {
             let stored_input = self.ops.get(&pending_id).map(|op| &op.input);
             if stored_input != Some(&input) {
                 return Err(Error::OperationBlocked {
@@ -604,10 +601,9 @@ async fn write_steer_fact(
     {
         return Ok(());
     }
-    let metadata = RawValue::from_string(
-        serde_json::json!({ PENDING_AFTER: after, MOVED: true }).to_string(),
-    )
-    .map_err(|error| agent_error(Error::InvalidPayload(error)))?;
+    let metadata =
+        RawValue::from_string(serde_json::json!({ PENDING_AFTER: after, MOVED: true }).to_string())
+            .map_err(|error| agent_error(Error::InvalidPayload(error)))?;
     facts
         .commit(Fact::Input(Input {
             turn,
@@ -719,7 +715,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .lock()
                 .expect("scratch lock")
                 .steer_receipt(&message_id, &identity);
-            if !matches!(status, SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown) {
+            if !matches!(
+                status,
+                SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown
+            ) {
                 return Ok(status);
             }
             Ok(match held_steer(&self.facts, &message_id).await? {
@@ -798,7 +797,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                         Some(HeldSteer::Placed(_) | HeldSteer::Unplaced(_) | HeldSteer::Seen)
                         | None => {}
                     }
-                    if !inner.carried(&id, &message_id, &identity).map_err(agent_error)? {
+                    if !inner
+                        .carried(&id, &message_id, &identity)
+                        .map_err(agent_error)?
+                    {
                         results.push(None);
                         continue;
                     }
@@ -1065,8 +1067,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         Box::pin(async move {
             match settlement {
                 Settlement::Complete(output) => {
-                    let output: Value = serde_json::from_str(output.get())
-                        .map_err(crate::agent::provider_error)?;
+                    let output: Value =
+                        serde_json::from_str(output.get()).map_err(crate::agent::provider_error)?;
                     self.complete(id, Value::Null, output).await
                 }
                 Settlement::Fail(error) => self.fail(id, Value::Null, error).await,

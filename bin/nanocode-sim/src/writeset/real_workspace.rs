@@ -210,8 +210,7 @@ impl Files {
             .collect(&self.roots)
             .await
             .map_err(|failure| format!("collect the workspace's blobs: {failure}"))?;
-        self.collected
-            .fetch_add(collected as u64, Ordering::AcqRel);
+        self.collected.fetch_add(collected as u64, Ordering::AcqRel);
         self.marked
             .fetch_add(self.gates.reads().gate_bytes - before, Ordering::AcqRel);
         Ok(())
@@ -781,7 +780,7 @@ async fn session(
     .map_err(|error| error.to_string())?
     .with_transport(Wire(Arc::clone(&shared)));
     let tools = Arc::clone(&shared);
-    let (agent, _): (Agent, _) = Claude::builder(client, MODEL)
+    let (agent, _): (Agent, _) = Claude::builder(client, MODEL, crate::context())
         .session_id(SESSION)
         .tools_factory(move |_| Ok(catalog(&tools, &gate)))
         .durability(state)
@@ -1332,7 +1331,12 @@ fn judge_collected(
     if released > 0 {
         run.cover("workspace_root_released");
     }
-    judge_held(run, shared, &BTreeSet::new(), "after a compaction that retained no reads");
+    judge_held(
+        run,
+        shared,
+        &BTreeSet::new(),
+        "after a compaction that retained no reads",
+    );
     Ok(())
 }
 

@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ImageDetail;
+use crate::{FileDetail, ImageDetail};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +34,23 @@ pub enum ItemStatus {
     Failed,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct InputAudioFormat {
+    #[serde(rename = "type")]
+    pub media_type: Box<str>,
+    pub sample_rate: u32,
+}
+
+impl InputAudioFormat {
+    #[must_use]
+    pub fn pcm(sample_rate: u32) -> Self {
+        Self {
+            media_type: "audio/pcm".into(),
+            sample_rate,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InternalMessageMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,12 +80,16 @@ pub enum ContentItem {
 
     InputAudio {
         audio_url: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     InputFile {
         file_data: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<FileDetail>,
     },
 
     OutputText {
@@ -110,6 +131,31 @@ impl ContentItem {
     pub fn input_audio(audio_url: impl Into<Box<str>>) -> Self {
         Self::InputAudio {
             audio_url: audio_url.into(),
+            format: None,
+        }
+    }
+
+    #[must_use]
+    pub fn input_audio_with_format(
+        audio_url: impl Into<Box<str>>,
+        format: Option<InputAudioFormat>,
+    ) -> Self {
+        Self::InputAudio {
+            audio_url: audio_url.into(),
+            format,
+        }
+    }
+
+    #[must_use]
+    pub fn input_file(
+        file_data: impl Into<Box<str>>,
+        filename: Option<Box<str>>,
+        detail: Option<FileDetail>,
+    ) -> Self {
+        Self::InputFile {
+            file_data: file_data.into(),
+            filename,
+            detail,
         }
     }
 
@@ -293,12 +339,16 @@ pub enum FunctionOutputContent {
 
     InputAudio {
         audio_url: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     InputFile {
         file_data: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<FileDetail>,
     },
 
     EncryptedContent {
@@ -321,12 +371,16 @@ enum ContentItemFields {
 
     InputAudio {
         audio_url: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     InputFile {
         file_data: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<FileDetail>,
     },
 
     OutputText {
@@ -396,12 +450,16 @@ enum FunctionOutputContentFields {
 
     InputAudio {
         audio_url: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     InputFile {
         file_data: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<FileDetail>,
     },
 
     EncryptedContent {

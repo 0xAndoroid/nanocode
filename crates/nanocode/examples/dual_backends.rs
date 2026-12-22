@@ -2,10 +2,16 @@
 #[path = "support/agents.rs"]
 mod agents;
 #[cfg(not(target_family = "wasm"))]
+#[path = "support/spawn.rs"]
+mod spawn;
+#[cfg(not(target_family = "wasm"))]
 #[path = "support/stream.rs"]
 mod stream;
 #[cfg(not(target_family = "wasm"))]
 mod support;
+#[cfg(not(target_family = "wasm"))]
+#[path = "support/tools.rs"]
+mod tools;
 
 #[cfg(not(target_family = "wasm"))]
 async fn run() -> support::Result<()> {
@@ -22,10 +28,10 @@ async fn run() -> support::Result<()> {
     } else {
         args.join(" ")
     };
-    let runtime = agents::runtime(support::tools()?)?.build_async().await?;
+    let runtime = agents::runtime(tools::tools()?)?.build_async().await?;
     let outcome: support::Result<()> = async {
         for backend in ["claude", "codex"] {
-            let (agent, mut events) = agents::spawn(&runtime, backend).await?;
+            let (agent, mut events) = spawn::spawn(&runtime, backend).await?;
             eprintln!("{backend} session {}", agent.session_id());
             stream::prompt(&agent, &mut events, prompt.clone()).await?;
             agent.flush().await?;

@@ -1,3 +1,10 @@
+pub use nanocode_embed::login::{
+    LoginStatusReport, ProviderLoginStatus, ProvidersLoginStatus, collect_status, login_at,
+};
+pub(crate) use nanocode_embed::login::{
+    browse, browse_if, browser_notice, cli_claude, cli_codex, cli_status, opens_browser,
+};
+
 use nanocode::{
     antigravity::{AuthMethod, DEFAULT_MODEL},
     claude::{ClaudeHomeLogin, subscription::ClaudeSubscriptionStatus},
@@ -34,7 +41,8 @@ impl App {
                 nanocode_platform::spawn_task(tempo(tx));
             }
             "opencode" | "opencode-go" => {
-                nanocode_platform::spawn_task(opencode(tx));
+                let home = self.home.clone();
+                nanocode_platform::spawn_task(async move { opencode(tx, &home).await });
             }
             "antigravity" => self.login_google(
                 rest.trim(),
@@ -106,10 +114,11 @@ impl App {
                 let (sender, receiver) = channel(1);
                 *pending = Some(sender.downgrade());
                 let tx = self.tx.clone();
+                let home = self.home.clone();
                 nanocode_platform::spawn_task(async move {
                     match login {
-                        Pasting::Codex => codex(tx, receiver, account).await,
-                        Pasting::Claude => claude(tx, receiver, account).await,
+                        Pasting::Codex => codex(tx, receiver, &home, account).await,
+                        Pasting::Claude => claude(tx, receiver, &home, account).await,
                     }
                     drop(sender);
                 });
@@ -150,6 +159,7 @@ impl App {
                 };
                 nanocode_platform::spawn_task(google(
                     self.tx.clone(),
+                    self.home.clone(),
                     self.host.config.google.clone(),
                     method,
                     model,
@@ -268,12 +278,13 @@ impl Pasting {
 async fn codex(
     tx: UnboundedSender<AppEvent>,
     mut callbacks: Receiver<String>,
+    home: &std::path::Path,
     account: Option<String>,
 ) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let path = match &account {
-        Some(account) => chatgpt_account_file(account).map_err(|error| error.to_string()),
-        None => chatgpt_auth_file().map_err(|error| error.to_string()),
+        Some(account) => chatgpt_account_file(home, account).map_err(|error| error.to_string()),
+        None => Ok(chatgpt_auth_file(home)),
     };
     let path = match path {
         Ok(path) => path,
@@ -317,12 +328,13 @@ async fn codex(
 async fn claude(
     tx: UnboundedSender<AppEvent>,
     mut callbacks: Receiver<String>,
+    home: &std::path::Path,
     account: Option<String>,
 ) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let started = match &account {
-        Some(account) => ClaudeHomeLogin::start_account_with_paste_fallback(account).await,
-        None => ClaudeHomeLogin::start_with_paste_fallback().await,
+        Some(account) => ClaudeHomeLogin::start_account_with_paste_fallback(home, account).await,
+        None => ClaudeHomeLogin::start_with_paste_fallback(home).await,
     };
     let login = match started {
         Ok(login) => login,
@@ -362,6 +374,7 @@ async fn claude(
 
 async fn google(
     tx: UnboundedSender<AppEvent>,
+    home: std::path::PathBuf,
     args: crate::cli::GoogleArgs,
     method: Option<nanocode::antigravity::AuthMethod>,
     model: String,
@@ -382,7 +395,7 @@ async fn google(
             config.method = Some(method);
             config
         }
-        None => match args.resolved_config().await {
+        None => match args.resolved_config(&home).await {
             Ok(config) => crate::setup::login_config(config),
             Err(error) => {
                 notice(NoticeLevel::Error, format!("login google: {error}"));
@@ -390,7 +403,7 @@ async fn google(
             }
         },
     };
-    match crate::setup::google(&config, &model, &mut report).await {
+    match crate::setup::google(&config, &model, &mut report, &home).await {
         Ok(account) => {
             let text = match config.method {
                 Some(AuthMethod::GoogleAiPlan) => format!(
@@ -443,7 +456,7 @@ async fn tempo(tx: UnboundedSender<AppEvent>) {
     }
 }
 
-async fn opencode(tx: UnboundedSender<AppEvent>) {
+async fn opencode(tx: UnboundedSender<AppEvent>, home: &std::path::Path) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let login = match crate::opencode_console::DeviceLogin::start().await {
         Ok(login) => login,
@@ -457,7 +470,7 @@ async fn opencode(tx: UnboundedSender<AppEvent>) {
             login.user_code()
         ),
     );
-    match login.complete().await {
+    match login.complete(home).await {
         Ok(_) => notice(
             NoticeLevel::Info,
             "signed in to OpenCode; restart nanocode to run opencode-go/<model> on your OpenCode Go subscription".to_owned(),
@@ -494,24 +507,4 @@ async fn account(tx: UnboundedSender<AppEvent>) {
         NoticeLevel::Info,
         format!("{}\n{held}", browse("Tempo ID", tempo_id::TEMPO_ID_URL)),
     );
-}
-
-pub(crate) fn opens_browser(no_browser: bool) -> bool {
-    !no_browser && !crate::extras::over_ssh()
-}
-
-pub(crate) fn browse(page: &str, url: &str) -> String {
-    browse_if(page, url, opens_browser(false))
-}
-
-pub(crate) fn browse_if(page: &str, url: &str, open: bool) -> String {
-    browser_notice(page, url, open && crate::extras::open_url(url))
-}
-
-pub(crate) fn browser_notice(page: &str, url: &str, opened: bool) -> String {
-    if opened {
-        format!("Opened {page} in your browser. If it did not appear, visit\n{url}")
-    } else {
-        format!("Visit this URL for {page}\n{url}")
-    }
 }

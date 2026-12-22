@@ -1,20 +1,19 @@
 use std::{
     cell::RefCell,
-    sync::{
-        Arc,
-        atomic::AtomicU64,
-    },
+    future::poll_fn,
+    pin::pin,
+    sync::{Arc, atomic::AtomicU64},
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use nanocode_platform::{Host, HostFuture, Lent};
-use nanocode_sync::Slot;
+use nanocode_sync::{Slot, block_on};
 
 use crate::{executor::Clock, rng::Rng};
 
 pub const SIMULATED_START_UNIX_SECS: u64 = 1_794_441_600;
 pub const SIMULATED_BUILD: &str = "nanocode-sim";
-
 
 struct Simulation {
     clock: Arc<Clock>,
@@ -184,6 +183,18 @@ pub fn entered<R>(seed: u64, clock: &Arc<Clock>, run: impl FnOnce() -> R) -> R {
     let ran = run();
     drop(kept);
     ran
+}
+
+pub fn drive<T>(tasks: &mut Vec<HostFuture>, call: impl Future<Output = T>) -> T {
+    let mut call = pin!(call);
+    block_on(poll_fn(|context| {
+        if let Poll::Ready(output) = call.as_mut().poll(context) {
+            return Poll::Ready(output);
+        }
+        tasks.extend(spawned().into_iter().map(|(task, _)| task));
+        tasks.retain_mut(|task| task.as_mut().poll(context).is_pending());
+        Poll::Pending
+    }))
 }
 
 pub fn spawned() -> Vec<(HostFuture, String)> {

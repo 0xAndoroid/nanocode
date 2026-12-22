@@ -72,6 +72,38 @@
 | `nanocode-backend-codex-client` | The Responses protocol, ChatGPT and API authentication, credential pools, WebSocket and HTTPS transports, gateways, pricing |
 | `nanocode-backend-codex` | The Codex driver, built-in tools, compaction, durability format |
 
+### Stream starts
+
+`model.response.started` marks the first provider stream event of a generation attempt, not request dispatch, response headers or a replay. `reasoning.started` marks the first reasoning block or reasoning delta, including empty and redacted blocks. Both carry `model_call_index` but no content.
+
+Retries can repeat these markers for the same call. On a hedged Codex attempt the first observation of each kind wins across both streams, even if the other stream supplies the output. Reading the buffered events again does not repeat the markers.
+
+Neither marker implies visible output. A final reasoning token count alone supplies no reasoning start. The Claude adapter for OpenAI Responses can report reasoning only when it opens a synthetic thinking block, which may be at the end of reasoning.
+
+### Claude refusal fallback
+
+The first `model.refusal_fallback` event of each Claude turn restates the current course, including on reopen. Later events in that turn report transitions. Only a refusal transition can carry a `category`.
+
+`main` and `returned` route requests to the selected model. `serving` routes one request to the fallback `model`; `latched` keeps routing subsequent requests there.
+
+### Text boundaries
+
+`assistant.text_block_end` closes a nonempty run of `assistant.delta` events. It carries `model_call_index` and, when available, `item_id` and `phase`, but no text. It neither completes a message nor replaces `assistant.message`. Consumers that assemble whole messages can ignore it.
+
+Pi retries within a model call compare visible blocks by ordinal and exact text, independent of delta splits. A repeat of a completed block emits neither its deltas nor its end again. A cut is not an end: a matching unfinished prefix resumes with the suffix, and the provider verdict can still end that block. Changed text and equal text at a later position have their own ends.
+
+After a cut, a Pi retry that diverges from the published prefix restarts the whole block. No marker distinguishes a restart from a resume, so consumers that append each delta can repeat text.
+
+`AssistantText` clears the call's live text on `ModelAttemptRetrying`. Until `assistant.message` arrives, it shows only the suffix of a resumed Pi block and nothing for a replayed block.
+
+| Stream | Boundary |
+| --- | --- |
+| Claude Messages and pi Anthropic | `content_block_stop` for text. Pi also closes open text at the next block, stop reason or message stop. |
+| Codex Responses and pi OpenAI | `response.output_text.done`, with content-part, item or response completion and the next item or tool input as fallbacks. |
+| Claude on Responses | The adapter closes text on output-text or message completion, or before opening a function call. |
+| Codex on Messages or Chat Completions | The adapters translate a text block stop or the first tool fragment into output-text or content-part completion. |
+| Antigravity and pi Google | Gemini streams adjacent text parts without a stop. A thought, function call or successful response end closes the run. A function part may already contain its arguments. |
+
 ## integrations
 
 | Crate | Owns |

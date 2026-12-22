@@ -48,36 +48,50 @@
   ],
   "local_artifacts": [
     {
-      "path": "src/builtin_tools/standard.rs",
-      "sha256": "ee1176c8476f8a139f4d03442df294b2b361c0270e277aa2d9c7a8798a609977"
+      "path": "tools/src/standard.rs",
+      "sha256": "9471ed5337424eb157ac257137c00c59f018338e8594a673b52604991281d7ab"
     },
     {
-      "path": "src/builtin_tools/apply_patch/apply_patch.lark",
+      "path": "tools/src/apply_patch/apply_patch.lark",
       "sha256": "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
     },
     {
       "path": "client/src/openai/config.rs",
-      "sha256": "1d8696db9cb9d671c4ef2eba7820d1847143887c37effb4b7d20373eb56146b8"
+      "sha256": "098576ee8618dae68755e2ae287253fa6b0c326fccb185b0bbd4fb9a76380570"
     },
     {
       "path": "src/model/input.rs",
-      "sha256": "af36086ebc07df51fc377f8499ae91afd55a4055956f9a7b7fac1d18024dc0d4"
+      "sha256": "cd3a59643b5c4d4a03905ae655439b2a9e15f31f5a452e1efe335a13bd371183"
     },
     {
       "path": "src/model/run/mod.rs",
-      "sha256": "0c941246efbe12a4379a24909f81841f2f1665012e1e2e4f8bd192741c14a61b"
+      "sha256": "578724b3f134f45a957253bb9f4bbdca33b93ec6241eca41e2d79fa42e605e22"
     },
     {
       "path": "src/model/run/turn.rs",
-      "sha256": "8f23a68144d70e702c528ba129e1877fbbf4c663f8cd88ffe1e93c27f1bf1ad3"
+      "sha256": "a12ca041d1236eae4672b21cfa301ac75a4cfb37b06fa7b223db24c79e951592"
     },
     {
       "path": "src/model/run/lifecycle.rs",
-      "sha256": "136bc787b8fc2383840a37a57a0b73f00c71aae5bbf759b10f9223f9d4e305d9"
+      "sha256": "36b509fee7e1032b28e1dd6c53da4ae8fbd4b3da6a3039bb4387d7fbd64fc3a7"
+    },
+    {
+      "path": "src/model/run/responses.rs",
+      "sha256": "875484940ada5a537cb09781999daf0f23c745113350f864fae1a9867fe16267"
+    },
+    {
+      "path": "src/model/run/tool_calls.rs",
+      "sha256": "89a9b0645b0b6ff9f274adc19c69a91610170fe0da5da5d56fe2884de0611b91"
+    },
+    {
+      "path": "src/model/run/continuation.rs",
+      "sha256": "2efda9ad82058d185a738ecf131d86db66e3da11bd5538bb3df5d157d4b8a5d7"
     }
   ],
-  "scope": "Reviewed StandardTool definitions only, before host routing or Code Mode exposure. Tool source and implementation hashes certify the reviewed artifacts; they are not an automatic Rust semantic equivalence proof. Input names, descriptions, schemas, strict=false and apply_patch grammar match the selected upstream profile. Output schemas remain host metadata and are skipped on the Responses wire, as upstream does. Host handlers, availability, Code Mode, remote routing, permission policy, output budgets and result rendering are SDK behavior.",
+  "scope": "Reviewed StandardTool definitions only, before host routing or Code Mode exposure. Tool source and implementation hashes certify the reviewed artifacts; they are not an automatic Rust semantic equivalence proof. For exec_command, write_stdin, update_plan and apply_patch, input names, descriptions, schemas, strict=false and apply_patch grammar match the selected upstream profile. For view_image, only the tool and detail parameter descriptions differ: the SDK documents the 1,568 px longest-side limit for high detail and original for full resolution up to model and transport limits. Output schemas remain host metadata and are skipped on the Responses wire, as upstream does. Host handlers, availability, Code Mode, remote routing, permission policy, output budgets and result rendering are SDK behavior.",
   "extensions": {
+    "view_audio": "SDK-only StandardTool extension for local audio inspection, outside the pinned upstream Codex profile.",
+    "view_pdf": "SDK-only StandardTool extension for local PDF inspection, outside the pinned upstream Codex profile.",
     "web.run": "Local function adapter to the search endpoint, not the upstream provider server tool type web_search.",
     "image_gen.imagegen": "Local function adapter to image HTTP endpoints, not a claim of upstream provider server tool parity.",
     "extensions/specs.json": "SDK attachment and agent extensions, with caller-controlled lifecycle contracts; not upstream Codex tool parity."

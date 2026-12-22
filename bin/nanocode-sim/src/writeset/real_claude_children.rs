@@ -330,7 +330,7 @@ async fn deferred_parent(
 ) -> Result<(nanocode_agent::Runtime<Announcing>, Agent), String> {
     let sessions = nanocode::session_store(GateStateStore::new(Arc::clone(gates)))
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = nanocode_agent::Runtime::<Announcing>::builder()
+    let runtime = nanocode_agent::Runtime::<Announcing>::builder(crate::context())
         .tools(catalog(shared).map_err(|error| format!("tools: {error}"))?)
         .workspace(std::env::temp_dir())
         .durability(sessions)
@@ -375,7 +375,7 @@ async fn parent(
     let host = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&host);
     let tooled = Arc::clone(shared);
-    let (agent, _): (Agent, _) = Claude::builder(client, MODEL)
+    let (agent, _): (Agent, _) = Claude::builder(client, MODEL, crate::context())
         .session_id(ROOT)
         .tools_factory(move |handle| {
             if handle.session_id() == ROOT {
@@ -789,7 +789,9 @@ pub(super) async fn recorded(
     let shown = listed.iter().any(|brief| brief.session_id == child);
     match (fork, shown) {
         (true, false) => Err(format!("fork {child} is missing from the user's sessions")),
-        (false, true) => Err(format!("subagent {child} is listed among the user's sessions")),
+        (false, true) => Err(format!(
+            "subagent {child} is listed among the user's sessions"
+        )),
         _ => Ok(()),
     }
 }
@@ -859,7 +861,10 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             live.spawned.read(Clone::clone),
             (plan.arm == Arm::Fork, false),
         );
-        match finished("the restarted session store", epoch(seed, &clock, RESTARTED, work)) {
+        match finished(
+            "the restarted session store",
+            epoch(seed, &clock, RESTARTED, work),
+        ) {
             Ok(()) => run.cover("claude_children_recorded"),
             Err(error) => run.fail(Invariant::D1, error),
         }

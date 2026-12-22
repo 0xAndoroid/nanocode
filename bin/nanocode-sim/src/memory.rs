@@ -53,8 +53,20 @@ const KEEP_TASKS_PER_SESSION: u64 = 1;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
 const HOST_LIMITS: [&str; 14] = [
-    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "SLOPE", "TAIL",
-    "REPARSE", "LEAK",
+    "PREFIX",
+    "CACHE_KEY",
+    "CACHE_FLOOR",
+    "WIRE_REBUILD",
+    "REPLAY",
+    "BUDGET",
+    "WRITE",
+    "REOPEN",
+    "FLAT",
+    "BUILD",
+    "SLOPE",
+    "TAIL",
+    "REPARSE",
+    "LEAK",
 ];
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -392,13 +404,10 @@ impl Gated {
             .collect()
     }
 
-    fn gated(&self) -> bool {
+    const fn gated(&self) -> bool {
         matches!(
             self.verdict,
-            Verdict::Full
-                | Verdict::Retained
-                | Verdict::Limits
-                | Verdict::Peak
+            Verdict::Full | Verdict::Retained | Verdict::Limits | Verdict::Peak
         )
     }
 
@@ -703,7 +712,10 @@ pub fn main(args: &[String]) -> ExitCode {
             .any(|(_, _, entry)| entry.is_some_and(|entry| std::ptr::eq(entry, only)))
         {
             failed += 1;
-            println!("{:<14} ERROR no backend/mode runs this line: {}", only.combo, only.line);
+            println!(
+                "{:<14} ERROR no backend/mode runs this line: {}",
+                only.combo, only.line
+            );
         }
     }
     for (backend, mode, entry) in runs {
@@ -792,9 +804,7 @@ impl MemoryMutation {
             && entry.gated()
             && entry.peak.is_some()
             && entry.case.reopen.is_none();
-        let referring = entry.verdict == Verdict::Report
-            && entry.case.budget.is_some()
-            && false;
+        let referring = entry.verdict == Verdict::Report && entry.case.budget.is_some() && false;
         let gates_reopen = entry.combo == "claude/gates_reopen" && entry.gated();
         match self {
             Self::None => peaked || referring || gates_reopen,
@@ -829,33 +839,23 @@ impl MemoryMutation {
                     && entry.gated()
                     && entry.profiled("tools")
             }
-            Self::SharedPrefixCacheKey => {
-                entry.combo == "codex/paged" && entry.gated()
-            }
+            Self::SharedPrefixCacheKey => entry.combo == "codex/paged" && entry.gated(),
         }
     }
 
     const fn longest(self) -> bool {
-        matches!(
-            self,
-            Self::FirstTurnRehydrates
-                | Self::AdmittedRunsUnjoined
-                )
+        matches!(self, Self::FirstTurnRehydrates | Self::AdmittedRunsUnjoined)
     }
 
     const fn watched(self) -> &'static [&'static str] {
         match self {
-            Self::None
-            | Self::StepTransientAlloc
-            | Self::ContentsCopied => &[],
+            Self::None | Self::StepTransientAlloc | Self::ContentsCopied => &[],
             Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
-            Self::FirstTurnRehydrates => {
-                &["REOPEN", "FLAT", "BUDGET"]
+            Self::FirstTurnRehydrates => &["REOPEN", "FLAT", "BUDGET"],
+            Self::BufferRequestBody | Self::AdmittedRunsUnjoined | Self::GatesInputCopied => {
+                &["PEAK"]
             }
-            Self::BufferRequestBody
-            | Self::AdmittedRunsUnjoined
-            | Self::GatesInputCopied => &["PEAK"],
             Self::CommittedKeysOwned => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::SharedPrefixCacheKey => &["CACHE_KEY"],
@@ -871,9 +871,7 @@ impl MemoryMutation {
             | Self::ResumableReadsHistory
             | Self::CommittedKeysOwned
             | Self::GatesInputCopied => ClaudeMutation::None,
-            Self::FirstTurnRehydrates => {
-                ClaudeMutation::FirstTurnRehydratesConversation
-            }
+            Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
             Self::WireTypedKept => ClaudeMutation::WireTypedKept,
@@ -896,7 +894,9 @@ impl MemoryMutation {
 
     const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
         match self {
-            Self::SharedPrefixCacheKey => nanocode_backend_codex::sim::Mutation::SharedPrefixCacheKey,
+            Self::SharedPrefixCacheKey => {
+                nanocode_backend_codex::sim::Mutation::SharedPrefixCacheKey
+            }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
@@ -1424,8 +1424,6 @@ struct Stores {
     largest: Arc<AtomicU64>,
 }
 
-
-
 impl Stores {
     async fn open(
         backend: &Backend,
@@ -1484,16 +1482,14 @@ impl Stores {
         })
     }
 
-
     fn largest_write(&self) -> u64 {
         self.largest.load(Ordering::Acquire)
     }
 
-    async fn flush(&mut self) -> Result<(), String> { Ok(()) }
+    async fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
-
-
-
 
 async fn run(
     backend: &Backend,
@@ -1523,11 +1519,7 @@ async fn run(
     let reparsed = nanocode::claude::sim::records_reparsed();
     let wire_rebuilds_before = nanocode::claude::sim::wire_rebuilds();
     let marks = marks(mode, options.turns, options.compact, options.seed);
-    let total = options.turns
-        + u64::from(matches!(
-            mode.reopen,
-            Reopen::Marks
-        ));
+    let total = options.turns + u64::from(matches!(mode.reopen, Reopen::Marks));
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
     for turn in 0..total {
         let start = Heap::reset_peak();
@@ -1637,7 +1629,6 @@ fn marks(mode: &Mode, turns: u64, compact: Option<u64>, seed: u64) -> Vec<u64> {
     );
     marks
 }
-
 
 async fn reopened(
     runtime: &Nanocode,
@@ -2388,14 +2379,46 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
-static GATE_FACTS: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<nanocode_gates::GateFacts>>>> = std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
+static GATE_FACTS: std::sync::LazyLock<
+    nanocode_sync::Atom<Option<Arc<nanocode_gates::GateFacts>>>,
+> = std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
 
-fn builder(store: Option<SessionStore>, tools: Tools) -> nanocode::NanocodeBuilder {
-    let builder = Nanocode::builder()
+const SIM_HOME: &str = "/sim-home";
+const SIM_WORKSPACE: &str = "/sim-workspace";
+
+fn sim_context() -> Arc<nanocode_home::SessionContext> {
+    Arc::new(nanocode_home::SessionContext::new(
+        PathBuf::from(SIM_HOME),
+        nanocode_home::SessionSettings {
+            load_user_settings: Some(false),
+            load_project_instructions: Some(false),
+            ..Default::default()
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
+}
+
+fn claude_environment() -> nanocode::claude::ClaudeEnvironment {
+    nanocode::claude::ClaudeEnvironment::new()
+        .working_directory(SIM_WORKSPACE)
+        .git_repository(false)
+        .platform("linux")
+        .shell("sh")
+        .date("2026-11-12")
+}
+
+fn builder(
+    store: Option<SessionStore>,
+    tools: Tools,
+    workspace: PathBuf,
+) -> nanocode::NanocodeBuilder {
+    let builder = Nanocode::builder(sim_context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir());
+        .workspace(workspace);
     let builder = match store {
         Some(store) => builder.durability(store),
         None => builder,
@@ -2416,11 +2439,16 @@ pub(crate) fn claude_runtime(
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(ClaudeWire(Arc::clone(model)));
     let threads = THREADS.load(Ordering::Acquire);
-    builder(store, tools)
+    builder(store, tools, PathBuf::from(SIM_WORKSPACE))
         .claude(
             nanocode::ClaudeHarness::new(client)
                 .direct_tools_for(|_| true)
-                .configure(move |claude| Ok(claude.message_threads(threads))),
+                .configure(move |claude| {
+                    Ok(claude
+                        .message_threads(threads)
+                        .workspace(SIM_WORKSPACE)
+                        .environment(claude_environment()))
+                }),
         )
         .build()
         .map_err(|error| format!("runtime build: {error}"))
@@ -2458,7 +2486,7 @@ fn codex_runtime(
         .model(nanocode::codex::Model::Luna)
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
-    builder(store, tools)
+    builder(store, tools, std::env::temp_dir())
         .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
         .build()
         .map_err(|error| format!("runtime build: {error}"))
@@ -2538,7 +2566,10 @@ fn gemini_runtime(
         })
         .sender(Arc::new(GeminiWire(Arc::clone(model))))
         .app_data(std::env::temp_dir().join("nanocode-sim-memory-gemini"));
-    nanocode::antigravity::GoogleBuilder::google(builder(store, tools), harness)
+    nanocode::antigravity::GoogleBuilder::google(
+        builder(store, tools, std::env::temp_dir()),
+        harness,
+    )
         .for_backend::<crate::antigravitydurable::Gemini>()
         .model(GEMINI_MODEL)
         .build()
@@ -2638,6 +2669,7 @@ impl Sql for Measured {
                 });
             }
         }
-        self.lite.stream(access, settle, operation, statements, sink)
+        self.lite
+            .stream(access, settle, operation, statements, sink)
     }
 }

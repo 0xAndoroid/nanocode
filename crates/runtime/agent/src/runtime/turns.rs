@@ -1,14 +1,15 @@
 use std::fmt;
 
+use nanocode_agent_core::backend::{DurableTurns, TurnEnding};
+
 use super::{AgentRuntime, catalog_error};
 use crate::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, NanocodeError, PromptRequest,
-    durability::{StoreError, TurnStatus},
+    durability::{StoreError, TurnStatus, facts::COMPLETION_REQUEST_PREFIX},
     input::Prompt,
     session_log::{TurnRecord, TurnState},
     turn_log::TurnLog,
 };
-use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
 
 fn gate_error(error: StoreError) -> NanocodeError {
     NanocodeError::Backend {
@@ -193,6 +194,44 @@ impl AgentRuntime {
             return Ok(None);
         }
         gated.turns(session_id).await.map(Some)
+    }
+
+    pub async fn prepare_serial_turn(
+        &self,
+        agent: &Agent,
+        request_id: &str,
+    ) -> Result<(), NanocodeError> {
+        self.prepare_serial_turn_with_status(agent, request_id)
+            .await
+            .map(drop)
+    }
+
+    pub async fn prepare_serial_turn_with_status(
+        &self,
+        agent: &Agent,
+        request_id: &str,
+    ) -> Result<bool, NanocodeError> {
+        let Some(turns) = self.gate_turns(agent.session_id()).await? else {
+            return Ok(false);
+        };
+        agent.leave_interrupted_turns_to_host();
+        let rejected = turns.log().facts().rejected_input().is_some();
+        if rejected {
+            agent.reopen().await?;
+        }
+        let mut interrupted = false;
+        for (id, _) in turns.interrupted().await.map_err(gate_error)? {
+            if id != request_id {
+                turns
+                    .end(id, TurnEnding::Failed("turn was interrupted".into()))
+                    .await?;
+                interrupted = true;
+            }
+        }
+        if interrupted {
+            agent.reopen().await?;
+        }
+        Ok(rejected || interrupted)
     }
 
     async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {

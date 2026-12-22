@@ -1,4 +1,4 @@
-pub use nanocode_home::SessionEnvironment;
+pub use nanocode_home::{SessionContext, SessionEnvironment, SessionSettings, ShellCommands};
 use serde::Serialize;
 use std::{
     ffi::OsString,
@@ -35,6 +35,17 @@ pub enum OutputUnit {
     #[default]
     Tokens,
     Chars,
+}
+
+#[must_use]
+pub fn format_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 impl ExecCommand {
@@ -174,11 +185,47 @@ pub struct ForegroundOutput {
 }
 
 pub trait ShellExecutor: Send + Sync {
+    fn streams_tail(&self) -> bool {
+        false
+    }
     fn execute<'a>(
         &'a self,
         command: ExecCommand,
         workspace: &'a Path,
     ) -> ProcessFuture<'a, ExecCommandResult>;
+    fn execute_with_spill<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        _spill: &'a mut Option<SpilledOutput>,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.execute(command, workspace)
+    }
+    fn write_stdin_with_spill<'a>(
+        &'a self,
+        request: WriteStdin,
+        _spill: &'a mut Option<SpilledOutput>,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.write_stdin(request)
+    }
+    fn execute_with_timeout<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        _timeout: Option<Duration>,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.execute(command, workspace)
+    }
+    fn execute_with_tail<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        timeout: Option<Duration>,
+        _bytes: usize,
+        _lines: usize,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.execute_with_timeout(command, workspace, timeout)
+    }
     fn write_stdin(&self, request: WriteStdin) -> ProcessFuture<'_, ExecCommandResult>;
     fn terminate_all(&self) -> ProcessFuture<'_, ()>;
     fn terminate(&self, _session_id: i64, _caller: Option<String>) -> ProcessFuture<'_, ()> {
@@ -263,9 +310,24 @@ pub trait ForegroundExecutor: Send + Sync {
         &'a self,
         command: ForegroundCommand<'a>,
     ) -> ProcessFuture<'a, Result<ForegroundOutput, String>>;
+
+    fn execute_hooked<'a>(
+        &'a self,
+        command: ForegroundCommand<'a>,
+        _hook_command: &'a str,
+    ) -> ProcessFuture<'a, Result<ForegroundOutput, String>> {
+        self.execute(command)
+    }
 }
 
 pub trait FileHost: Send + Sync {
+    /// None delegates to write. A failed private spill must not retry with weaker permissions.
+    fn spill_output<'a>(
+        &'a self,
+        _contents: &'a str,
+    ) -> Option<ProcessFuture<'a, Result<PathBuf, String>>> {
+        None
+    }
     fn read<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>>;
     fn write<'a>(
         &'a self,
@@ -403,13 +465,30 @@ fn cut_middle(output: &str, limit: usize, unit: OutputUnit) -> String {
             "{} tokens",
             output.len().saturating_sub(limit).saturating_add(3) / BYTES_PER_TOKEN
         ),
-        OutputUnit::Chars => format!("{} chars", output[prefix_end..suffix_start].chars().count()),
+        OutputUnit::Chars => {
+            format!("{} chars", output[prefix_end..suffix_start].chars().count())
+        }
     };
     format!(
         "{}…{removed} truncated…{}",
         &output[..prefix_end],
         &output[suffix_start..],
     )
+}
+
+pub struct SpilledOutput {
+    pub cut: OutputCut,
+    pub note: String,
+}
+
+impl SpilledOutput {
+    #[must_use]
+    pub fn preview(&self, limit: usize, unit: OutputUnit) -> String {
+        let mut preview = self.cut.preview(limit.min(self.cut.limit), unit);
+        preview.push_str("\n\n");
+        preview.push_str(&self.note);
+        preview
+    }
 }
 
 pub struct OutputCut {
@@ -472,14 +551,19 @@ impl OutputCut {
         if !self.trimmed {
             return redact_and_limit_in(self.first + &self.last, &[], self.limit, unit);
         }
-        let original_token_count = self.len.saturating_add(3) / BYTES_PER_TOKEN;
+        (self.preview(self.limit, unit), true)
+    }
+
+    fn preview(&self, limit: usize, unit: OutputUnit) -> String {
+        let original_token_count = self.len.div_ceil(BYTES_PER_TOKEN);
         let total_lines = self.newlines + usize::from(!self.newline_last);
-        let cut = self.cut(unit);
-        (
-            format!(
-                "Warning: truncated output (original token count: {original_token_count})\nTotal output lines: {total_lines}\n\n{cut}"
-            ),
-            true,
+        let cut = if self.trimmed {
+            self.cut(limit, unit)
+        } else {
+            cut_middle(&format!("{}{}", self.first, self.last), limit, unit)
+        };
+        format!(
+            "Warning: truncated output (original token count: {original_token_count})\nTotal output lines: {total_lines}\n\n{cut}"
         )
     }
 
@@ -498,7 +582,7 @@ impl OutputCut {
                 original_token_count,
             );
         }
-        let kept = self.cut(unit);
+        let kept = self.cut(self.limit, unit);
         let notice = if kept.contains(marker) {
             String::new()
         } else {
@@ -512,15 +596,15 @@ impl OutputCut {
         )
     }
 
-    fn cut(&self, unit: OutputUnit) -> String {
-        let prefix_end = self.first.floor_char_boundary(self.left);
-        let right = self.limit - self.left;
+    fn cut(&self, limit: usize, unit: OutputUnit) -> String {
+        let prefix_end = self.first.floor_char_boundary(limit / 2);
+        let right = limit - limit / 2;
         let start = self.len - self.last.len();
         let suffix_start = self.last.ceil_char_boundary(self.len - right - start);
         let removed = match unit {
             OutputUnit::Tokens => format!(
                 "{} tokens",
-                self.len.saturating_sub(self.limit).saturating_add(3) / BYTES_PER_TOKEN
+                self.len.saturating_sub(limit).saturating_add(3) / BYTES_PER_TOKEN
             ),
             OutputUnit::Chars => format!(
                 "{} chars",
@@ -564,7 +648,14 @@ impl Redactor {
     }
 
     pub fn add(&mut self, value: &str, placeholder: &str) -> bool {
-        if value.is_empty() || value.len() < self.min_bytes {
+        if value.len() < self.min_bytes {
+            return false;
+        }
+        self.add_explicit(value, placeholder)
+    }
+
+    pub fn add_explicit(&mut self, value: &str, placeholder: &str) -> bool {
+        if value.is_empty() {
             return false;
         }
         let escaped = (!self.raw).then(|| json_escape(value));

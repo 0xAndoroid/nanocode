@@ -396,11 +396,7 @@ pub enum Connecting {
     InProgress(OwnedFd),
 }
 
-pub fn connect_nonblocking(address: &SocketAddr) -> io::Result<Connecting> {
-    let family = match address {
-        SocketAddr::V4(_) => libc::AF_INET,
-        SocketAddr::V6(_) => libc::AF_INET6,
-    };
+pub(super) fn stream_socket(family: libc::c_int) -> io::Result<OwnedFd> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let socket = {
         let raw = checked(unsafe {
@@ -430,6 +426,15 @@ pub fn connect_nonblocking(address: &SocketAddr) -> io::Result<Connecting> {
         })?;
         socket
     };
+    Ok(socket)
+}
+
+pub fn connect_nonblocking(address: &SocketAddr) -> io::Result<Connecting> {
+    let family = match address {
+        SocketAddr::V4(_) => libc::AF_INET,
+        SocketAddr::V6(_) => libc::AF_INET6,
+    };
+    let socket = stream_socket(family)?;
     let (storage, length) = socket_address(address);
     let connected =
         unsafe { libc::connect(socket.as_raw_fd(), (&raw const storage).cast(), length) };

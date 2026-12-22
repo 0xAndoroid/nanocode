@@ -39,7 +39,7 @@ async fn prompt_once(
     session: &str,
     custom_tools: bool,
 ) -> Result<String, String> {
-    let mut builder = Nanocode::builder()
+    let mut builder = Nanocode::builder(crate::context())
         .instructions(INSTRUCTIONS)
         .runner_management(false)
         .thinking(Thinking::Low)

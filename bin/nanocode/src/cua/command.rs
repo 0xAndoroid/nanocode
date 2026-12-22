@@ -1,10 +1,12 @@
 use super::*;
 
 #[inline(never)]
-pub(super) fn cua(args: CuaArgs) -> nanocode_sync::future::LocalBoxFuture<'static, Result<()>> {
+pub(super) fn cua(
+    args: CuaArgs,
+    state: PathBuf,
+) -> nanocode_sync::future::LocalBoxFuture<'static, Result<()>> {
     Box::pin(async move {
         let home = home()?;
-        let state = state()?;
         match args.command {
             CuaCommand::Install {
                 browser: names,

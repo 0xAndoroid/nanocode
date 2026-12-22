@@ -45,7 +45,6 @@ const RESULT_A: &str = "found-alpha";
 const RESULT_B: &str = "found-bravo";
 const ADDENDUM: &str = "one more detail";
 const COMPLETION_MARK: &str = "<subagent_completion";
-const RUNNING_MARK: &str = "Script running with cell ID ";
 const EPOCHS_MAX: u64 = 6;
 const CRASH_AFTER: Duration = Duration::from_secs(600);
 const DRIVES_MAX: u64 = 400;
@@ -57,7 +56,9 @@ pub enum RequestCloseMutation {
     OwnedCancelCloses,
     CancelHoldKept,
     LatePassReplacesAnswer,
+    AnswerKeepsUnread,
     HoldSubscribesFirst,
+    CompletionPreemptsCell,
     AnswersUnread,
     UnloggedCancelIgnored,
     ResumeReplaysActive,
@@ -65,12 +66,14 @@ pub enum RequestCloseMutation {
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
+        Self::AnswerKeepsUnread,
         Self::HoldSubscribesFirst,
+        Self::CompletionPreemptsCell,
         Self::AnswersUnread,
         Self::UnloggedCancelIgnored,
         Self::ResumeReplaysActive,
@@ -84,7 +87,9 @@ impl RequestCloseMutation {
             Self::OwnedCancelCloses => "owned_cancel_closes",
             Self::CancelHoldKept => SubagentMutation::CancelHoldKept.name(),
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
+            Self::AnswerKeepsUnread => "answer_keeps_unread",
             Self::HoldSubscribesFirst => "hold_subscribes_first",
+            Self::CompletionPreemptsCell => "completion_preempts_cell",
             Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
             Self::UnloggedCancelIgnored => "unlogged_cancel_ignored",
             Self::ResumeReplaysActive => "resume_replays_active",
@@ -103,11 +108,13 @@ impl RequestCloseMutation {
             Self::OwnedRequestHeld => inbox_sim::Mutation::OwnedRequestHeld,
             Self::OwnedCancelCloses => inbox_sim::Mutation::OwnedCancelCloses,
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
+            Self::AnswerKeepsUnread => inbox_sim::Mutation::AnswerKeepsUnread,
             Self::UnloggedCancelIgnored => inbox_sim::Mutation::UnloggedCancelIgnored,
             Self::ResumeReplaysActive => inbox_sim::Mutation::ResumeReplaysActive,
             Self::None
             | Self::CancelHoldKept
             | Self::HoldSubscribesFirst
+            | Self::CompletionPreemptsCell
             | Self::AnswersUnread
             | Self::CancelMarkUnread => inbox_sim::Mutation::None,
         });
@@ -116,10 +123,10 @@ impl RequestCloseMutation {
         } else {
             nanocode_agent::backend::sim::Mutation::None
         });
-        nanocode::claude::sim::mutate(if self == Self::HoldSubscribesFirst {
-            nanocode::claude::sim::Mutation::HoldSubscribesFirst
-        } else {
-            nanocode::claude::sim::Mutation::None
+        nanocode::claude::sim::mutate(match self {
+            Self::HoldSubscribesFirst => nanocode::claude::sim::Mutation::HoldSubscribesFirst,
+            Self::CompletionPreemptsCell => nanocode::claude::sim::Mutation::SteerPreemptsCell,
+            _ => nanocode::claude::sim::Mutation::None,
         });
         nanocode_gates::sim::mutate(if self == Self::AnswersUnread {
             nanocode_gates::sim::Mutation::AnswersUnread
@@ -176,9 +183,10 @@ enum Case {
     HostOwnedCancelCompletion,
     HostOwnedCancelPendingCompletion,
     WaitRead,
+    FastChild,
 }
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 14] = [
     Case::NoCrash,
     Case::CrashWhileAwaitingChild,
     Case::CrashInContinuation,
@@ -192,6 +200,7 @@ const CASES: [Case; 13] = [
     Case::HostOwnedCancelCompletion,
     Case::HostOwnedCancelPendingCompletion,
     Case::WaitRead,
+    Case::FastChild,
 ];
 
 #[derive(Default)]
@@ -202,6 +211,7 @@ struct Wire {
     held: AtomicBool,
     late: AtomicBool,
     waits: AtomicBool,
+    cell_failure: Atom<Option<String>>,
     answered: AtomicBool,
     hold_completion: AtomicBool,
     completion_held: AtomicBool,
@@ -222,8 +232,8 @@ fn content(message: &Value) -> String {
     text_of(message.get("content").unwrap_or(&Value::Null))
 }
 
-fn exec(code: &str) -> (Value, Option<Value>, &'static str) {
-    tool("exec", &json!({ "code": code }))
+fn python(code: &str) -> (Value, Option<Value>, &'static str) {
+    tool("python", &json!({ "code": code }))
 }
 
 fn tool(name: &str, input: &Value) -> (Value, Option<Value>, &'static str) {
@@ -242,14 +252,6 @@ fn say(text: &str) -> (Value, Option<Value>, &'static str) {
     )
 }
 
-fn running_cell(last: &str) -> Option<String> {
-    let at = last.find(RUNNING_MARK)? + RUNNING_MARK.len();
-    last[at..]
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .next()
-        .map(str::to_owned)
-}
-
 impl Wire {
     async fn reply(&self, body: &str) -> (Value, Option<Value>, &'static str) {
         let messages = messages(body);
@@ -258,9 +260,6 @@ impl Wire {
         if self.late.load(Ordering::Acquire) && last.contains(NEXT_PROMPT) {
             self.released.store(true, Ordering::Release);
             nanocode_platform::sleep(Duration::from_secs(5)).await;
-        }
-        if let Some(cell) = running_cell(&last) {
-            return tool("wait", &json!({"cell_id": cell, "yield_time_ms": 30_000}));
         }
         let child = [(CHILD_A, RESULT_A), (CHILD_B, RESULT_B)]
             .into_iter()
@@ -274,9 +273,18 @@ impl Wire {
                     nanocode_platform::sleep(Duration::from_millis(5)).await;
                 }
             }
-            return exec(&format!(
-                "const result = await tools.submit_result({{ output: \"{result}\" }});\ntext(JSON.stringify(result));"
+            return python(&format!(
+                "result = tools.submit_result(output=\"{result}\")\nprint(json.dumps(result))"
             ));
+        }
+        if self.waits.load(Ordering::Acquire)
+            && let Some(failure) = messages
+                .iter()
+                .filter_map(|message| message.get("content")?.as_array())
+                .flatten()
+                .find(|block| block["type"] == "tool_result" && block["is_error"] == true)
+        {
+            self.cell_failure.set(Some(content(failure)));
         }
         self.root_calls.update(|calls| calls.push(last.clone()));
         if self.answered.load(Ordering::Acquire) {
@@ -284,14 +292,14 @@ impl Wire {
         }
         if self.waits.load(Ordering::Acquire) && last.contains("spawned 2") {
             self.released.store(true, Ordering::Release);
-            return exec(
-                "const first = await tools.wait_agent({ agent_ids: [1], timeout_ms: 600000 });\nconst second = await tools.wait_agent({ agent_ids: [2], timeout_ms: 600000 });\ntext(JSON.stringify([first, second]));",
+            return python(
+                "first = tools.wait_agent(agent_ids=[1], timeout_ms=600000)\nsecond = tools.wait_agent(agent_ids=[2], timeout_ms=600000)\nprint(json.dumps([first, second]))",
             );
         }
         let fresh = messages.len() == 1 || last.contains(PROMPT) && !last.contains("spawned");
         if fresh && !last.contains(COMPLETION_MARK) {
-            return exec(&format!(
-                "const ids = [];\nfor (const task of [\"{CHILD_A} lookup\", \"{CHILD_B} lookup\"]) {{ const spawned = await tools.spawn_agent({{ role: \"worker\", task, harness: null, model: null, thinking: null, reasoning_mode: null, output_contract: {{ kind: \"string\" }} }}); ids.push(spawned.agent_id); }}\ntext(\"spawned \" + ids.length);"
+            return python(&format!(
+                "a = tools.spawn_agent(role=\"worker\", task=\"{CHILD_A} lookup\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nb = tools.spawn_agent(role=\"worker\", task=\"{CHILD_B} lookup\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nprint(\"spawned 2\")"
             ));
         }
         let history: String = messages.iter().map(content).collect();
@@ -375,6 +383,8 @@ impl HttpTransport for WireTransport {
 struct Inbox {
     hang_result: AtomicBool,
     hang_finishing: AtomicBool,
+    pause_pass_end: AtomicBool,
+    pass_end_paused: AtomicBool,
     owns: AtomicBool,
     answer: Atom<Option<String>>,
     replayed: Atom<Vec<String>>,
@@ -408,6 +418,16 @@ impl InboxHost for Inbox {
                 event.request_id.as_deref() == Some(REQUEST)
                     && event.event.get().contains("\"type\":\"result\"")
             });
+            let pass_end = events.iter().any(|event| {
+                event.request_id.as_deref() == Some(REQUEST)
+                    && event.event.get().contains("\"run.completed\"")
+            });
+            if pass_end && self.pause_pass_end.swap(false, Ordering::AcqRel) {
+                self.pass_end_paused.store(true, Ordering::Release);
+                while self.pass_end_paused.load(Ordering::Acquire) {
+                    nanocode_platform::sleep(Duration::from_millis(5)).await;
+                }
+            }
             for event in &events {
                 if let Ok(body) = serde_json::from_str::<Value>(event.event.get()) {
                     if body
@@ -503,6 +523,7 @@ struct Process<L: TurnLog + ?Sized = GateLog> {
     pump: HostFuture<'static, ()>,
     runtime: Nanocode,
     store: SessionStore,
+    host: Arc<Inbox>,
 }
 
 struct SessionMedia {
@@ -532,8 +553,9 @@ async fn open_session_log(
     let tools = Tools::builder()
         .without_defaults()
         .build()
-        .map_err(|error| format!("tools: {error}"))?;
-    let runtime = Nanocode::builder()
+        .map_err(|error| format!("tools: {error}"))?
+        .code_mode_host(crate::simpython::SimPythonHost::new());
+    let runtime = Nanocode::builder(crate::context())
         .claude(nanocode::ClaudeHarness::new(claude))
         .tools(tools)
         .runner_management(false)
@@ -563,6 +585,7 @@ async fn open_session_log(
         pump,
         runtime,
         store,
+        host: Arc::clone(inbox_host),
     })
 }
 
@@ -570,6 +593,7 @@ async fn open(
     gates: &Arc<MemoryGates>,
     wire: &Arc<Wire>,
     inbox_host: &Arc<Inbox>,
+    drop_receipts: bool,
 ) -> Result<Process<GateLog>, String> {
     let facts = Arc::new(
         GateFacts::new(GateConfig {
@@ -581,8 +605,7 @@ async fn open(
                 thinking: nanocode_gatelog::ThinkingRetention::Session,
             },
             extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
-                "exec".to_owned(),
-                "wait".to_owned(),
+                "python".to_owned(),
                 "spawn_agent".to_owned(),
                 "wait_agent".to_owned(),
                 "submit_result".to_owned(),
@@ -605,12 +628,14 @@ async fn open(
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(WireTransport(Arc::clone(wire)));
+    let python = crate::simpython::SimPythonHost::new().with_receipt_loss(drop_receipts);
     let tools = Tools::builder()
         .without_defaults()
         .effect_gate(Arc::clone(&facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>)
         .build()
-        .map_err(|error| format!("tools: {error}"))?;
-    let runtime = Nanocode::builder()
+        .map_err(|error| format!("tools: {error}"))?
+        .code_mode_host(python);
+    let runtime = Nanocode::builder(crate::context())
         .claude(nanocode::ClaudeHarness::new(claude))
         .tools(tools)
         .runner_management(false)
@@ -641,6 +666,7 @@ async fn open(
         pump,
         runtime,
         store,
+        host: Arc::clone(inbox_host),
     })
 }
 
@@ -770,6 +796,9 @@ async fn watch<L: Submittable + ?Sized>(
     case: Case,
 ) -> Result<(), String> {
     let inbox = &process.inbox;
+    if case == Case::FastChild {
+        return finish_child_at_pass_end(process, wire).await;
+    }
     let cancels = matches!(
         case,
         Case::CancelWhileAwaitingChild | Case::HostOwnedCancel | Case::HostOwnedCancelLate
@@ -839,6 +868,25 @@ async fn watch<L: Submittable + ?Sized>(
     }
 }
 
+async fn finish_child_at_pass_end<L: Submittable + ?Sized>(
+    process: &Process<L>,
+    wire: &Wire,
+) -> Result<(), String> {
+    let Some(subagents) = process.runtime.subagents() else {
+        return Err("the runtime has no subagent control".to_owned());
+    };
+    while !process.host.pass_end_paused.load(Ordering::Acquire) {
+        nanocode_platform::sleep(Duration::from_millis(5)).await;
+    }
+    wire.released.store(true, Ordering::Release);
+    let mut activity = subagents.activity(SESSION).await;
+    while !activity.active.is_empty() || activity.pending_completions.is_empty() {
+        activity = subagents.activity_after(SESSION, activity.revision).await;
+    }
+    process.host.pass_end_paused.store(false, Ordering::Release);
+    Ok(())
+}
+
 async fn settle<L: TurnLog + ?Sized>(process: &Process<L>) -> Result<(), String> {
     for _ in 0..DRIVES_MAX {
         let driven = process
@@ -872,7 +920,7 @@ async fn inspect<L: TurnLog + ?Sized>(process: &Process<L>) -> Result<Option<Tur
         .map_err(|error| format!("turn: {error}"))
 }
 
-fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
+fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let gates = Arc::new(MemoryGates::new());
@@ -944,6 +992,10 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                 .set(Some((PROMPT.to_owned(), "spawned".to_owned())));
         }
         Case::WaitRead => wire.waits.store(true, Ordering::Release),
+        Case::FastChild => {
+            wire.held.store(true, Ordering::Release);
+            inbox.pause_pass_end.store(true, Ordering::Release);
+        }
     }
     let mut run = Run::default();
     let mut done = false;
@@ -959,7 +1011,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                     let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
                     pumped(&mut pump, serve(&process, &wire, number == 0, case)).await
                 } else {
-                    let mut process = open(&gates, &wire, &inbox).await?;
+                    let mut process = open(&gates, &wire, &inbox, drop_receipts).await?;
                     let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
                     pumped(&mut pump, serve(&process, &wire, number == 0, case)).await
                 }
@@ -997,6 +1049,12 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         run.wrong
             .extend((run.crashes == 0).then(|| "the crash never happened".to_owned()));
     }
+    if case == Case::FastChild && run.crashes > 0 {
+        run.wrong.push(format!(
+            "the request's pass end waited for child B to finish and the run crashed {} times",
+            run.crashes
+        ));
+    }
     let calls = *wire.calls.get();
     if !run.wrong.is_empty() {
         return (run, calls);
@@ -1010,7 +1068,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                 let process = open_session_log(media, &wire, &inbox).await?;
                 inspect(&process).await
             } else {
-                let process = open(&gates, &wire, &inbox).await?;
+                let process = open(&gates, &wire, &inbox, drop_receipts).await?;
                 inspect(&process).await
             }
         },
@@ -1106,6 +1164,10 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             }
         }
         Case::WaitRead => {
+            if let Some(failure) = wire.cell_failure.get().as_ref() {
+                run.wrong
+                    .push(format!("the root Python cell failed: {failure}"));
+            }
             if state != Some(TurnState::Completed)
                 || !message.contains(RESULT_A)
                 || !message.contains(RESULT_B)
@@ -1126,7 +1188,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             }
             for result in [RESULT_A, RESULT_B] {
                 let count = delivered(result);
-                let ok = if case == Case::NoCrash {
+                let ok = if matches!(case, Case::NoCrash | Case::FastChild) {
                     count == 1
                 } else {
                     count >= 1
@@ -1148,14 +1210,15 @@ struct Outcome {
 }
 
 fn simulate(seed: u64) -> Outcome {
+    let before = nanocode::claude::sim::holdless_subscriptions();
     let mut stats = RequestCloseStats {
         seeds: 1,
         ..RequestCloseStats::default()
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    for case in CASES {
-        let (run, calls) = simulate_case(seed, case);
+    let mut check = |case, drop_receipts| {
+        let (run, calls) = simulate_case(seed, case, drop_receipts);
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.crashes += run.crashes;
@@ -1165,8 +1228,19 @@ fn simulate(seed: u64) -> Outcome {
             format!("{case:?} {} {} {calls}", run.epochs, run.crashes).as_bytes(),
         );
         if !run.wrong.is_empty() {
-            wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
+            let fault = if drop_receipts { " unbound" } else { "" };
+            wrong.push(format!("{case:?}{fault}: {}", run.wrong.join("; ")));
         }
+    };
+    for case in CASES {
+        check(case, false);
+    }
+    check(Case::WaitRead, true);
+    let extra = nanocode::claude::sim::holdless_subscriptions() - before;
+    if extra != 0 {
+        wrong.push(format!(
+            "turns without holds subscribed to preemption {extra} times"
+        ));
     }
     Outcome {
         digest,

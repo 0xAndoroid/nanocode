@@ -1,4 +1,5 @@
 use super::*;
+use nanocode_agent_core::events::StreamStart;
 use serde_json::json;
 
 #[allow(clippy::too_many_arguments)]
@@ -17,9 +18,10 @@ fn emit_model_call_completed(
     thread: Option<ThreadMode>,
     hedge: HedgeOutcome,
     speed: Option<crate::Speed>,
-    tool_results: &[String],
+    outgoing: &[HistoryMessage],
 ) {
     let Some(events) = events else { return };
+    let tool_results = intact_tool_results(outgoing);
     let duration_ns =
         u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
     timing.total_ns = duration_ns;
@@ -33,11 +35,6 @@ fn emit_model_call_completed(
             dispatch_ns: dispatch,
         },
     );
-    let input_tokens = response
-        .usage
-        .input_tokens
-        .saturating_add(response.usage.cache_read_input_tokens)
-        .saturating_add(response.usage.cache_creation_input_tokens);
     state.emit(
         events,
         AgentEventKind::ModelCallCompleted,
@@ -57,20 +54,7 @@ fn emit_model_call_completed(
                 .iter()
                 .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
                 .count(),
-            usage: event::ModelCallUsage {
-                input_tokens,
-                input_tokens_details: event::InputTokensDetails {
-                    cached_tokens: response.usage.cache_read_input_tokens,
-                    cache_write_tokens: response.usage.cache_creation_input_tokens,
-                },
-                output_tokens: response.usage.output_tokens,
-                output_tokens_details: (response.usage.reasoning_output_tokens > 0).then_some(
-                    event::OutputTokensDetails {
-                        reasoning_tokens: response.usage.reasoning_output_tokens,
-                    },
-                ),
-                total_tokens: input_tokens.saturating_add(response.usage.output_tokens),
-            },
+            usage: event::ModelCallUsage::from(&response.usage),
             speed: match speed {
                 Some(crate::Speed::Fast) => "fast",
                 Some(crate::Speed::Standard) | None => "standard",
@@ -81,7 +65,7 @@ fn emit_model_call_completed(
                 create_reason: mode.create_reason().map(CreateReason::as_str),
             }),
             hedge,
-            tool_results,
+            tool_results: &tool_results,
         },
     );
 }
@@ -101,6 +85,7 @@ fn process_stream_event(
     recovery: &mut Option<ServerRecovery>,
     shown: &mut Option<String>,
     message_id: &mut Option<String>,
+    reasoning_started: &mut bool,
     thinking_item: &mut Option<(usize, String)>,
     tool_blocks: &mut HashMap<usize, (String, String)>,
     accumulator: &mut Option<MessageAccumulator>,
@@ -113,8 +98,24 @@ fn process_stream_event(
     let elapsed_ns =
         || u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
     pipeline.event_count = pipeline.event_count.saturating_add(1);
+    let start = StreamStart {
+        model_call_index: index.saturating_add(1),
+    };
     if first_event.is_none() {
         *first_event = Some(elapsed_ns());
+        if let Some(events) = events {
+            state.emit(events, AgentEventKind::ModelResponseStarted, start);
+        }
+    }
+    if !*reasoning_started
+        && let StreamEvent::ContentBlockStart {
+            content_block: ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. },
+            ..
+        } = &event
+        && let Some(events) = events
+    {
+        *reasoning_started = true;
+        state.emit(events, AgentEventKind::ReasoningStarted, start);
     }
     if let Some(recovery) = recovery.as_mut() {
         recovery.observe(&event);
@@ -130,6 +131,22 @@ fn process_stream_event(
     {
         tool_blocks.insert(*block, (id.clone(), name.clone()));
     }
+    if let StreamEvent::ContentBlockStop { index: block } = &event
+        && let Some(events) = events
+        && accumulator
+            .as_ref()
+            .is_some_and(|message| message.has_text(*block))
+    {
+        state.emit(
+            events,
+            AgentEventKind::AssistantTextBlockEnd,
+            nanocode_agent_core::events::AssistantTextBlockEnd {
+                model_call_index: index.saturating_add(1),
+                item_id: message_id.clone(),
+                phase: None,
+            },
+        );
+    }
     let delta = match &event {
         StreamEvent::ContentBlockStart {
             index: block,
@@ -137,7 +154,11 @@ fn process_stream_event(
         } if !thinking.is_empty() => {
             Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
         }
-        StreamEvent::ContentBlockDelta {
+        StreamEvent::ContentBlockStart {
+            index: block,
+            content_block: ContentBlock::Text { text, .. },
+        }
+        | StreamEvent::ContentBlockDelta {
             index: block,
             delta: ContentDelta::TextDelta { text },
         } if !text.is_empty() => Some((AgentEventKind::AssistantDelta, *block, text)),
@@ -228,7 +249,7 @@ pub(super) fn request_response<'a>(
     cancel: &'a Cancellation,
     events: Option<&'a AgentEventPublisher>,
     index: u32,
-    context: ResponseContext<'a>,
+    mut context: ResponseContext<'a>,
 ) -> AgentFuture<'a, std::result::Result<ResponseOutcome, ResponseFailure>> {
     Box::pin(async move {
         let started = nanocode_platform::now();
@@ -243,7 +264,7 @@ pub(super) fn request_response<'a>(
                          thread: Option<ThreadMode>,
                          hedge: HedgeOutcome,
                          speed: Option<crate::Speed>,
-                         tool_results: &[String]| {
+                         outgoing: &[HistoryMessage]| {
             emit_model_call_completed(
                 state,
                 events,
@@ -258,7 +279,7 @@ pub(super) fn request_response<'a>(
                 thread,
                 hedge,
                 speed,
-                tool_results,
+                outgoing,
             );
         };
         let cache_key = if crate::sim::mutated(crate::sim::Mutation::OpenAiForkChangesCacheKey)
@@ -280,7 +301,8 @@ pub(super) fn request_response<'a>(
         if let Some(tools) = tools {
             request.tools = tools;
         }
-        let mut recovery = (!context.disable_tools
+        let compacting = context.compaction.is_some();
+        let mut recovery = (!compacting
             && request
                 .tools
                 .iter()
@@ -294,31 +316,120 @@ pub(super) fn request_response<'a>(
         }
         request.tool_choice = context.force_text.then(|| json!({"type":"none"}));
 
+        let policy = state.render_policy();
+        let main = matches!(context.scope, WireScope::Main(_));
+        let (cache, blob_sizes, memo_store) = match context.scope {
+            WireScope::Main(_) => (&state.wire_cache, &state.blob_sizes, &state.elided_memo),
+            WireScope::Side(side) => (&side.cache, &side.blob_sizes, &side.elided_memo),
+        };
+        let stored = if crate::sim::mutated(crate::sim::Mutation::ImageElisionIncludesRequestOnly) {
+            messages
+        } else {
+            context.stored.unwrap_or(messages)
+        };
+        let elision_active = policy.image_elision == ImageElision::FinishedTurns
+            || crate::sim::mutated(crate::sim::Mutation::ImageElisionOffStillElides);
+        let elided_memo = if elision_active {
+            let memo = memo_store.get();
+            if !memo.is_empty() {
+                let hits = stored
+                    .iter()
+                    .filter(|msg| memo.contains_key(&msg.wire()))
+                    .count();
+                if hits < memo.len() {
+                    let live: HashSet<u64> = stored.iter().map(HistoryMessage::wire).collect();
+                    memo_store.update(|map| {
+                        map.retain(|id, _| live.contains(id));
+                    });
+                    Some(memo_store.get())
+                } else {
+                    Some(memo)
+                }
+            } else {
+                Some(memo)
+            }
+        } else {
+            None
+        };
+        let elision = if elision_active {
+            let need_load =
+                images::plan_elision_loads(policy.image_elision, stored, elided_memo.as_deref());
+            let loaded = if need_load.is_empty() {
+                Vec::new()
+            } else {
+                state.load_stored(&need_load).await?
+            };
+            crate::sim::record_elision_plan_loads(loaded.len() as u64);
+            let plan =
+                images::plan_stored_elision(policy.image_elision, stored, elided_memo.as_deref());
+            State::unload_stored(loaded);
+            plan
+        } else {
+            images::StoredElision::default()
+        };
+
         let cleared = state
             .wire_cleared(
                 messages,
-                context.stamp,
+                context.scope,
                 &suffix,
                 request.effort_updates,
                 request.cache_control.as_ref(),
+                &elision,
             )
             .await?;
-        images::hydrate_blob_sizes(&state.images, &cleared.sent, &state.blob_sizes).await?;
-        let render = state.render(
-            &request.model,
-            context
+        images::hydrate_blob_sizes(&state.images, &cleared.sent, blob_sizes).await?;
+        let render = Render {
+            images: request_images(&request.model, state.context_window_tokens),
+            cache,
+            profile: context
                 .wire_profile
                 .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
+            blob_sizes: Some(blob_sizes),
+            elided_memo: Some(memo_store),
+        };
+        let prefix = context.compaction.map_or(Prefix::Live, Prefix::Compaction);
+        let wire_loaded = state
+            .load_for_elision_wire(
+                &cleared,
+                stored,
+                &elision,
+                elided_memo.as_deref(),
+                request.cache_control.is_some(),
+            )
+            .await?;
+        crate::sim::record_elision_wire_loads(wire_loaded.len() as u64);
+        let rendered = render.prepare(
+            &mut request,
+            cleared,
+            prefix,
+            stored,
+            &elision,
+            elided_memo.as_deref(),
         );
-        let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, true)?;
-        state.sync_wire_lineage(&sent);
-        telemetry::record_prompt(
-            &nanocode_trace::Span::current(),
-            &request,
-            &sent,
-            client.uses_subscription(),
-            &state.wire_cache,
-        );
+        State::unload_stored(wire_loaded);
+        let (mut sent, mut imaged) = rendered?;
+        let mut wire = render
+            .request_body(
+                state,
+                &client,
+                &request,
+                &sent,
+                Some(sent.sent.wire_stamp()),
+            )
+            .await?;
+        if main {
+            state.sync_wire_lineage(&sent);
+        }
+        if events.is_some() {
+            telemetry::record_prompt(
+                &nanocode_trace::Span::current(),
+                &request,
+                &sent,
+                client.uses_subscription(),
+                cache,
+            );
+        }
         if cancel.is_cancelled() && context.effect.is_none() {
             return Err(NanocodeError::TurnCancelled.into());
         }
@@ -350,23 +461,19 @@ pub(super) fn request_response<'a>(
                 )
                 .into());
             }
-            Step::Replay(value) if value.get("refused").is_some() => {
-                return Err(
-                    NanocodeError::Response(nanocode_agent_core::BackendError(Box::new(
-                        crate::ClaudeError::Protocol(
-                            value["refused"].as_str().unwrap_or_default().to_owned(),
-                        ),
-                    )))
-                    .into(),
-                );
+            Step::Replay(mut value) if value.get("refused").is_some() => {
+                return Err(durable::replay_refusal(value["refused"].take())?.into());
             }
             Step::Replay(value) if value.get("code_only_tools").is_some() => Some(
                 serde_json::from_value::<durable::CodeOnlyUpgrade>(value)
                     .map_err(durable::recovery_error)?,
             ),
             Step::Replay(value) => {
-                let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
-                let carried = intact_tool_results(&sent);
+                let response: crate::MessageResponse =
+                    serde_json::from_value(value).map_err(durable::recovery_error)?;
+                if let Some(paid) = context.paid.as_deref_mut() {
+                    add_usage(paid, &response.usage);
+                }
                 completed(
                     &response,
                     0,
@@ -380,7 +487,7 @@ pub(super) fn request_response<'a>(
                     None,
                     HedgeOutcome::Unneeded,
                     None,
-                    &carried,
+                    &sent,
                 );
                 return Ok(ResponseOutcome {
                     hedge: HedgeOutcome::Unneeded,
@@ -395,8 +502,7 @@ pub(super) fn request_response<'a>(
                 });
             }
             Step::Execute if needs_upgrade => {
-                let upgrade =
-                    durable::CodeOnlyUpgrade::new(state.code_only_tools(), context.disable_tools);
+                let upgrade = durable::CodeOnlyUpgrade::new(state.code_only_tools(), compacting);
                 if let Some(effect) = &context.effect {
                     effect
                         .complete(serde_json::to_value(&upgrade).map_err(provider_error)?)
@@ -417,17 +523,60 @@ pub(super) fn request_response<'a>(
         if let Some(upgrade) = &upgrade {
             request.tools = upgrade.code_only_tools.clone();
             suffix.push(Message::text(Role::User, &upgrade.notice).into());
+            let upgrade_combined;
+            let (upgrade_stored, upgrade_elision) =
+                if crate::sim::mutated(crate::sim::Mutation::ImageElisionIncludesRequestOnly) {
+                    upgrade_combined = messages.iter().chain(&suffix).cloned().collect::<Vec<_>>();
+                    let plan = images::plan_stored_elision(
+                        policy.image_elision,
+                        &upgrade_combined,
+                        elided_memo.as_deref(),
+                    );
+                    (upgrade_combined.as_slice(), plan)
+                } else {
+                    (stored, elision.clone())
+                };
             let cleared = state
                 .wire_cleared(
                     messages,
-                    None,
+                    context.scope.without_stamp(),
                     &suffix,
                     request.effort_updates,
                     request.cache_control.as_ref(),
+                    &upgrade_elision,
                 )
                 .await?;
-            (sent, wire, imaged) = render.wire(&mut request, cleared, false)?;
-            state.sync_wire_lineage(&sent);
+            let wire_loaded = state
+                .load_for_elision_wire(
+                    &cleared,
+                    upgrade_stored,
+                    &upgrade_elision,
+                    elided_memo.as_deref(),
+                    request.cache_control.is_some(),
+                )
+                .await?;
+            let rendered = render.prepare(
+                &mut request,
+                cleared,
+                Prefix::Upgrade,
+                upgrade_stored,
+                &upgrade_elision,
+                elided_memo.as_deref(),
+            );
+            State::unload_stored(wire_loaded);
+            (sent, imaged) = rendered?;
+            wire = render
+                .request_body(
+                    state,
+                    &client,
+                    &request,
+                    &sent,
+                    Some(sent.sent.wire_stamp()),
+                )
+                .await?;
+            if main {
+                state.sync_wire_lineage(&sent);
+            }
 
             recovery = Some(ServerRecovery {
                 retirement_notice: Some(upgrade.notice.clone()),
@@ -436,8 +585,11 @@ pub(super) fn request_response<'a>(
             if let Some(effect) = &replacement_effect
                 && let Step::Replay(value) = effect.begin_model(&wire, Vec::new()).await?
             {
-                let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
-                let carried = intact_tool_results(&sent);
+                let response: crate::MessageResponse =
+                    serde_json::from_value(value).map_err(durable::recovery_error)?;
+                if let Some(paid) = context.paid.as_deref_mut() {
+                    add_usage(paid, &response.usage);
+                }
                 completed(
                     &response,
                     0,
@@ -451,7 +603,7 @@ pub(super) fn request_response<'a>(
                     None,
                     HedgeOutcome::Unneeded,
                     None,
-                    &carried,
+                    &sent,
                 );
                 return Ok(ResponseOutcome {
                     hedge: HedgeOutcome::Unneeded,
@@ -472,12 +624,15 @@ pub(super) fn request_response<'a>(
             false => None,
         };
         if let Some(inlined) = &inlined {
-            wire = render.body_fresh(&request, inlined)?;
+            wire = render
+                .request_body(state, &client, &request, inlined, None)
+                .await?;
         }
         if crate::sim::request_bodies_verified() {
             let outgoing = inlined.as_deref().unwrap_or(&sent);
             let assembled = render
-                .body_fresh(&request, outgoing)?
+                .request_body(state, &client, &request, outgoing, None)
+                .await?
                 .resolved()
                 .await
                 .map_err(provider_error)?;
@@ -508,14 +663,16 @@ pub(super) fn request_response<'a>(
         }
         let request = Arc::new(request);
         let sent = Arc::new(sent);
-        state.recycle_wire(&sent);
+        if main {
+            state.recycle_wire(&sent);
+        }
         let outgoing = inlined.as_deref().unwrap_or(&sent);
         let thread = state.message_thread.as_ref().filter(|_| {
             context.threaded
                 && !client.uses_subscription()
                 && !crate::openai_responses::is_openai_model(&request.model)
         });
-        let max_attempts = if context.disable_tools { 3 } else { 11 };
+        let max_attempts = if compacting { 3 } else { 11 };
         let mut attempt = 0;
         let mut waited = Duration::ZERO;
         let mut stalled = false;
@@ -560,13 +717,8 @@ pub(super) fn request_response<'a>(
                             })?,
                         _ => Vec::new(),
                     };
-                    let attached = client.attach_thread(
-                        &mut wire,
-                        &request,
-                        outgoing,
-                        &turn,
-                        Some(&state.wire_cache),
-                    );
+                    let attached =
+                        client.attach_thread(&mut wire, &request, outgoing, &turn, Some(cache));
                     State::unload_stored(loaded);
                     attached.map_err(provider_error)?;
                     if let ThreadMode::Create(reason) = turn.mode() {
@@ -605,7 +757,11 @@ pub(super) fn request_response<'a>(
                         )
                     })
                 });
-            let hedging = state.hedging.as_deref().filter(|_| turn.is_none());
+            let hedging = state.hedging.as_deref().filter(|_| {
+                turn.is_none()
+                    && (!compacting || crate::sim::mutated(crate::sim::Mutation::CompactionHedged))
+            });
+            let before_rate_limit = client.rate_limit_seq();
             let opening = async {
                 match (&parked, hedging) {
                     (Some((call, _)), _) => (
@@ -642,6 +798,11 @@ pub(super) fn request_response<'a>(
                 result = opening.instrument(attempt_span.clone()) => result,
             };
             telemetry::record_hedge(&attempt_span, hedge);
+            if let Some(observed) = client.rate_limit_since(before_rate_limit)
+                && let Some(events) = events
+            {
+                state.emit(events, AgentEventKind::RateLimitObserved, observed);
+            }
             let mut keep_reach = None;
             if opened.is_ok() {
                 response_headers_ns = Some(elapsed_ns());
@@ -661,6 +822,7 @@ pub(super) fn request_response<'a>(
                     let cancelled = cancel.cancelled();
                     let mut cancelled = std::pin::pin!(cancelled);
                     let mut accumulator: Option<MessageAccumulator> = None;
+                    let mut reasoning_started = false;
                     let mut thinking_item: Option<(usize, String)> = None;
                     let mut tool_blocks: HashMap<usize, (String, String)> = HashMap::new();
                     loop {
@@ -711,6 +873,7 @@ pub(super) fn request_response<'a>(
                                 &mut recovery,
                                 &mut shown,
                                 &mut message_id,
+                                &mut reasoning_started,
                                 &mut thinking_item,
                                 &mut tool_blocks,
                                 &mut accumulator,
@@ -764,6 +927,9 @@ pub(super) fn request_response<'a>(
             );
             let error = match result {
                 Ok(mut response) => {
+                    if let Some(paid) = context.paid.as_deref_mut() {
+                        add_usage(paid, &response.usage);
+                    }
                     telemetry::complete_attempt(&attempt_span);
                     if let Some(reach) = keep_reach
                         && events.is_some()
@@ -833,7 +999,7 @@ pub(super) fn request_response<'a>(
                         turn.as_ref().map(ThreadTurn::mode),
                         hedge,
                         request.speed,
-                        &intact_tool_results(outgoing),
+                        outgoing,
                     );
                     let response_duration_ns = elapsed_ns();
                     return Ok(ResponseOutcome {
@@ -876,7 +1042,7 @@ pub(super) fn request_response<'a>(
             }
 
             let patient = !accepted
-                && !context.disable_tools
+                && !compacting
                 && matches!(&error, ClaudeError::Http { status, body, .. } if retry::patient_status_with_body(*status, body));
             let uncertain = !patient
                 && (accepted
@@ -900,7 +1066,7 @@ pub(super) fn request_response<'a>(
                     / 100,
             );
             let delay = retry_after.map_or(backoff, |delay| delay.max(backoff));
-            let throttled = error.is_throttled() && !context.disable_tools;
+            let throttled = error.is_throttled() && !compacting;
             let attempts = if throttled {
                 THROTTLED_ATTEMPTS
             } else {
@@ -952,17 +1118,17 @@ pub(super) fn request_response<'a>(
                 };
                 let error =
                     NanocodeError::Response(nanocode_agent_core::BackendError(Box::new(error)));
-                if (unsigned_thinking(&error)
-                    || refused_thinking_binding(&error)
-                    || request_too_large(&error)
-                    || (refused_summary(&error)
-                        && (request.compaction.is_some()
-                            || error.to_string().contains("compaction")))
-                    || (refused_tool_changes(&error)
-                        && sent.iter().any(|message| {
-                            message.mentions("tool_") && message.any_block(tool_change)
-                        })))
-                    && let Some(effect) = active_effect
+                if let Some(effect) = active_effect
+                    && (unsigned_thinking(&error)
+                        || refused_thinking_binding(&error)
+                        || request_too_large(&error)
+                        || (refused_summary(&error)
+                            && (request.compaction.is_some()
+                                || error.to_string().contains("compaction")))
+                        || (refused_tool_changes(&error)
+                            && sent.iter().any(|message| {
+                                message.role() == Role::System && message.any_block(tool_change)
+                            })))
                 {
                     effect.refuse(&error).await?;
                 }
@@ -1013,6 +1179,21 @@ pub enum ThinkingRetention {
     Turn,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageElision {
+    #[default]
+    Off,
+    FinishedTurns,
+}
+
+impl ImageElision {
+    #[must_use]
+    pub const fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RenderPolicy {
@@ -1022,13 +1203,12 @@ pub struct RenderPolicy {
     pub(super) thinking: ThinkingRetention,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) total_tokens_reminder: bool,
+    #[serde(default, skip_serializing_if = "ImageElision::is_off")]
+    pub(crate) image_elision: ImageElision,
 }
 
 impl RenderPolicy {
-    pub(super) fn prepared(&self, mut messages: history::History) -> history::History {
-        if self.thinking == ThinkingRetention::Turn {
-            history::strip_closed_thinking(&mut messages);
-        }
+    pub(super) fn thinking_end(&self, messages: &[HistoryMessage]) -> usize {
         if self.omit_custom_model_thinking
             && self
                 .model
@@ -1036,8 +1216,21 @@ impl RenderPolicy {
                 .is_err()
             && !crate::openai_responses::is_openai_model(&self.model)
         {
-            history::strip_thinking(&mut messages);
+            messages.len()
+        } else if self.thinking == ThinkingRetention::Turn {
+            history::closed_turns_end(messages)
+        } else {
+            0
         }
+    }
+
+    pub(super) fn prepared_tracking(
+        &self,
+        mut messages: history::History,
+        sources: Option<&mut Vec<u64>>,
+    ) -> history::History {
+        let end = self.thinking_end(&messages);
+        history::strip_thinking_before(&mut messages, end, sources);
         messages
     }
 
@@ -1051,6 +1244,7 @@ impl RenderPolicy {
             cache,
             profile,
             blob_sizes: None,
+            elided_memo: None,
         }
     }
 }
@@ -1074,18 +1268,30 @@ pub(crate) fn rendered_wire(
         .into_iter()
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
+    let elision = images::plan_stored_elision(policy.image_elision, &messages, None);
+    let track = elision.policy == ImageElision::FinishedTurns;
     let cache = crate::WireCache::default();
-    let cleared = policy.prepared(history::History::from(wire_messages(
-        &messages,
-        &[],
-        request.effort_updates,
-    )));
-    let (_, wire, _) = policy.render(&cache, profile.view()).wire(
+    let (mut wire_list, mut wire_sources) =
+        wire_messages_tracked(&messages, &[], request.effort_updates, track);
+    for message in &mut wire_list {
+        if message.has_companions(has_result_companions) {
+            *message = separated_result_companions(message);
+        }
+    }
+    let cleared = policy.prepared_tracking(
+        history::History::from(wire_list),
+        track.then_some(&mut wire_sources),
+    );
+    let render = policy.render(&cache, profile.view());
+    let (sent, _) = render.prepare(
         &mut request,
-        WireScratch::from_history(cleared),
-        true,
+        WireScratch::from_history_with_sources(cleared, wire_sources),
+        Prefix::Live,
+        &messages,
+        &elision,
+        None,
     )?;
-    Ok(wire)
+    render.body(&request, &sent, Some(sent.sent.wire_stamp()))
 }
 
 pub(super) struct Render<'a> {
@@ -1093,28 +1299,126 @@ pub(super) struct Render<'a> {
     cache: &'a crate::WireCache,
     profile: crate::WireProfile<'a>,
     blob_sizes: Option<&'a Atom<HashMap<String, usize>>>,
+    elided_memo: Option<&'a Atom<HashMap<u64, HistoryMessage>>>,
 }
 
-impl State {
-    pub(super) fn render<'a>(&'a self, model: &str, profile: crate::WireProfile<'a>) -> Render<'a> {
-        Render {
-            images: request_images(model, self.context_window_tokens),
-            cache: &self.wire_cache,
-            profile,
-            blob_sizes: Some(&self.blob_sizes),
-        }
+enum Prefix {
+    Live,
+    Compaction(CompactionBoundary),
+    Upgrade,
+}
+
+impl CompactionBoundary {
+    fn breakpoint(self, sent: &[HistoryMessage]) -> Option<(usize, usize)> {
+        let prefix = match self {
+            Self::End => sent,
+            Self::BeforeInstructions => sent.split_last()?.1,
+            Self::BeforeReply => {
+                let reply = sent.iter().rposition(|m| m.role() == Role::Assistant)?;
+                &sent[..reply]
+            }
+        };
+        crate::cache_tail(prefix)
     }
 }
 
 impl Render<'_> {
-    pub(super) fn wire(
+    fn apply_elision(
+        &self,
+        cleared: &mut WireScratch,
+        stored: &[HistoryMessage],
+        elision: &images::StoredElision,
+        memo: Option<&HashMap<u64, HistoryMessage>>,
+    ) {
+        if elision.policy != ImageElision::FinishedTurns {
+            return;
+        }
+        assert_eq!(cleared.sent.len(), cleared.wire_sources.len());
+        let apply_from = if cleared.elision_policy == ImageElision::FinishedTurns {
+            cleared.elision_boundary
+        } else {
+            0
+        };
+        let needs_apply = elision
+            .elided
+            .iter()
+            .any(|entry| entry.stored_index >= apply_from);
+        if needs_apply {
+            let mut wire_pos = HashMap::with_capacity(cleared.wire_sources.len());
+            for (wire_idx, &source_id) in cleared.wire_sources.iter().enumerate() {
+                if source_id != 0 {
+                    wire_pos.entry(source_id).or_insert(wire_idx);
+                }
+            }
+            let use_index = crate::sim::mutated(crate::sim::Mutation::ImageElisionUsesIndexLookup);
+            let mut new_memo = Vec::new();
+            for entry in &elision.elided {
+                if entry.stored_index < apply_from {
+                    continue;
+                }
+                let wire_idx = if use_index {
+                    if entry.stored_index >= cleared.sent.len() {
+                        continue;
+                    }
+                    entry.stored_index
+                } else {
+                    let Some(&wire_idx) = wire_pos.get(&entry.message_id) else {
+                        continue;
+                    };
+                    wire_idx
+                };
+                let elided_msg = if let Some(cached) = memo.and_then(|m| m.get(&entry.message_id)) {
+                    cached.clone()
+                } else {
+                    assert!(
+                        !entry.placeholders.is_empty(),
+                        "an unmemoized elided message carries placeholders"
+                    );
+                    let source_msg = stored
+                        .get(entry.stored_index)
+                        .filter(|msg| {
+                            msg.wire() == entry.message_id && !msg.reaches_wire_uncleared()
+                        })
+                        .unwrap_or(&cleared.sent[wire_idx]);
+                    assert!(
+                        !source_msg.is_unloaded(),
+                        "an elided tool-result message is resident before rewriting"
+                    );
+                    let rewritten =
+                        images::elide_tool_result_images(source_msg, &entry.placeholders);
+                    let wire_msg = separated_result_companions(&rewritten);
+                    wire_msg.mark_wire_cleared();
+                    new_memo.push((entry.message_id, wire_msg.clone()));
+                    wire_msg
+                };
+                cleared.sent.replace_at(wire_idx, elided_msg);
+            }
+            if !new_memo.is_empty()
+                && let Some(memo_atom) = self.elided_memo
+            {
+                memo_atom.update(|map| {
+                    for (id, msg) in &new_memo {
+                        map.insert(*id, msg.clone());
+                    }
+                });
+            }
+        }
+        cleared.elision_policy = ImageElision::FinishedTurns;
+        cleared.elision_boundary = elision.finished_end;
+    }
+
+    fn prepare(
         &self,
         request: &mut MessagesRequest,
         mut cleared: WireScratch,
-        prefix: bool,
-    ) -> Result<(WireScratch, crate::PreparedWire, bool)> {
+        prefix: Prefix,
+        stored: &[HistoryMessage],
+        elision: &images::StoredElision,
+        memo: Option<&HashMap<u64, HistoryMessage>>,
+    ) -> Result<(WireScratch, bool)> {
         let openai = crate::openai_responses::is_openai_model(&request.model);
         let subscription = self.profile.uses_subscription() && !openai;
+        self.apply_elision(&mut cleared, stored, elision, memo);
         let sizes = self.blob_sizes.map(|sizes| sizes.read(Clone::clone));
         let (sent, kept, total, evicted) = images::evict_images_cached_with(
             self.images,
@@ -1127,13 +1431,14 @@ impl Render<'_> {
             cleared.mark_dirty();
         }
         if openai {
-            let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
-            return Ok((cleared, wire, total > 0));
+            return Ok((cleared, total > 0));
         }
+        let elision_floor_idx = resolve_elision_floor_idx(&cleared, elision, stored);
+        let floors = [elision_floor_idx, kept[0], kept[1]];
         if cleared.released_system {
             request.release_system_marker_for(subscription);
         }
-        if kept.iter().any(Option::is_some) {
+        if !cleared.released_system && floors.iter().any(Option::is_some) {
             let layout = self
                 .cache
                 .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
@@ -1148,7 +1453,7 @@ impl Render<'_> {
                     let result = request.cache_floors_editing(
                         layout,
                         messages,
-                        kept,
+                        floors,
                         subscription,
                         |message: &mut HistoryMessage, edit| {
                             floor_edited.set(true);
@@ -1180,16 +1485,25 @@ impl Render<'_> {
                 .map_err(provider_error)?;
             if floor_edited.get() {
                 let released_system = request.system.as_ref().map(Arc::as_ptr) != system_before;
+                let has_window_floor = kept.iter().any(Option::is_some);
+                let dirty = has_window_floor
+                    || crate::sim::mutated(crate::sim::Mutation::ImageElisionRebuildsEveryRequest);
                 cleared.record_floor_edit(
                     request.cache_control.as_ref(),
                     released_system,
-                    true,
+                    dirty,
                     first_edited.get(),
                     marked.into_inner(),
                 );
             }
         }
-        if prefix {
+        cleared.elision_floor =
+            if elision.policy == ImageElision::FinishedTurns && request.cache_control.is_some() {
+                elision.floor
+            } else {
+                None
+            };
+        if !matches!(prefix, Prefix::Upgrade) {
             let layout = self
                 .cache
                 .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
@@ -1197,30 +1511,148 @@ impl Render<'_> {
                 .cache_prefix_with(layout, subscription)
                 .map_err(provider_error)?;
         }
-        let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
-        Ok((cleared, wire, total > 0))
+        if let Prefix::Compaction(boundary) = prefix
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionCachesTail)
+            && let Some(control) = &request.cache_control
+            && let Some((message, block)) = boundary.breakpoint(&cleared)
+        {
+            cleared.sent.vec_mut()[message].make_mut().content[block]
+                .set_cache_control(control)
+                .map_err(provider_error)?;
+            request.cache_control = None;
+            cleared.mark_dirty();
+        }
+        Ok((cleared, total > 0))
     }
 
-    pub(super) fn body(
+    fn body(
         &self,
         request: &MessagesRequest,
         sent: &[HistoryMessage],
         stamp: Option<crate::WireStamp>,
     ) -> Result<crate::PreparedWire> {
+        let fresh = stamp.is_none().then(|| self.cache.fresh_empty());
         self.profile
-            .prepare_cached_wire_stamped(request, sent, true, Some(self.cache), stamp)
+            .prepare_cached_wire_stamped(
+                request,
+                sent,
+                true,
+                Some(fresh.as_ref().unwrap_or(self.cache)),
+                stamp,
+            )
             .map_err(provider_error)
     }
 
-    pub(super) fn body_fresh(
+    async fn request_body(
         &self,
+        state: &State,
+        client: &crate::ClaudeClient,
         request: &MessagesRequest,
         sent: &[HistoryMessage],
+        stamp: Option<crate::WireStamp>,
     ) -> Result<crate::PreparedWire> {
-        let fresh = self.cache.fresh_empty();
-        self.profile
-            .prepare_cached_wire_stamped(request, sent, true, Some(&fresh), None)
-            .map_err(provider_error)
+        if !self.cache.has_record_source() && sent.iter().any(HistoryMessage::is_unloaded) {
+            return Err(NanocodeError::InvalidRequest(
+                "unloaded Claude messages need a record source before encoding".into(),
+            ));
+        }
+        let mut messages = std::borrow::Cow::Borrowed(sent);
+        if self.profile.uses_subscription()
+            && !crate::openai_responses::is_openai_model(&request.model)
+        {
+            for (index, message) in sent.iter().enumerate() {
+                if message.is_unloaded() {
+                    let read = message.snapshot();
+                    let loaded = state.load_stored(std::slice::from_ref(&read)).await?;
+                    let encoded = read.subscription_message(client);
+                    State::unload_stored(loaded);
+                    messages.to_mut()[index] = encoded.map_err(provider_error)?;
+                }
+            }
+        }
+        self.body(request, &messages, stamp)
+    }
+}
+
+fn resolve_elision_floor_idx(
+    cleared: &WireScratch,
+    elision: &images::StoredElision,
+    stored: &[HistoryMessage],
+) -> Option<usize> {
+    if elision.policy != ImageElision::FinishedTurns {
+        return None;
+    }
+    if crate::sim::mutated(crate::sim::Mutation::ImageElisionUsesIndexLookup) {
+        elision
+            .floor
+            .and_then(|floor_id| stored.iter().position(|m| m.wire() == floor_id))
+            .filter(|&idx| idx < cleared.sent.len())
+    } else {
+        elision.floor.and_then(|floor_id| {
+            cleared
+                .wire_sources
+                .iter()
+                .position(|&source_id| source_id == floor_id)
+        })
+    }
+}
+
+impl State {
+    async fn load_for_elision_wire(
+        &self,
+        cleared: &WireScratch,
+        stored: &[HistoryMessage],
+        elision: &images::StoredElision,
+        memo: Option<&HashMap<u64, HistoryMessage>>,
+        has_cache_control: bool,
+    ) -> Result<Vec<HistoryMessage>> {
+        if elision.policy != ImageElision::FinishedTurns {
+            return Ok(Vec::new());
+        }
+        let mut indices = Vec::new();
+        let has_unmemoized = elision
+            .elided
+            .iter()
+            .any(|entry| !memo.is_some_and(|m| m.contains_key(&entry.message_id)));
+        if has_unmemoized {
+            let mut wire_pos = HashMap::with_capacity(cleared.wire_sources.len());
+            for (wire_idx, &source_id) in cleared.wire_sources.iter().enumerate() {
+                if source_id != 0 {
+                    wire_pos.entry(source_id).or_insert(wire_idx);
+                }
+            }
+            for entry in &elision.elided {
+                if memo.is_some_and(|m| m.contains_key(&entry.message_id)) {
+                    continue;
+                }
+                if let Some(&wire_idx) = wire_pos.get(&entry.message_id)
+                    && cleared.sent[wire_idx].is_unloaded()
+                {
+                    indices.push(wire_idx);
+                }
+            }
+        }
+        if !cleared.released_system
+            && has_cache_control
+            && let Some(floor_idx) = resolve_elision_floor_idx(cleared, elision, stored)
+            && let Some(landing_idx) = cleared.sent[..floor_idx]
+                .iter()
+                .rposition(|message| crate::WireMessage::layout(message).has_cacheable_block())
+            && crate::WireMessage::layout(&cleared.sent[landing_idx]).last_cacheable_unmarked()
+            && cleared.sent[landing_idx].is_unloaded()
+        {
+            indices.push(landing_idx);
+        }
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        let need: Vec<HistoryMessage> = indices
+            .into_iter()
+            .map(|wire_idx| cleared.sent[wire_idx].clone())
+            .collect();
+        self.load_stored(&need).await
     }
 }
 

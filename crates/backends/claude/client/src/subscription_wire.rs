@@ -279,7 +279,11 @@ fn prepare_with<M: WireMessage>(
                     .and_then(|c| c.get("ttl"))
                     .and_then(Value::as_str)
                     == Some("1h")
-            }) {
+            }) || messages
+                .iter()
+                .rev()
+                .any(|message| message.layout().cache.bits & crate::CACHE_LONG_TTL != 0)
+            {
                 json!({"type":"ephemeral","ttl":"1h"})
             } else {
                 json!({"type":"ephemeral"})
@@ -370,8 +374,8 @@ impl<'de: 'a, 'a> serde::Deserialize<'de> for RawEntries<'a> {
             ) -> Result<Self::Value, M::Error> {
                 let mut entries: Vec<(std::borrow::Cow<'a, str>, &'a serde_json::value::RawValue)> =
                     Vec::new();
-                while let Some((key, value)) =
-                    map.next_entry::<std::borrow::Cow<'de, str>, &'de serde_json::value::RawValue>()?
+                while let Some((key, value)) = map
+                    .next_entry::<std::borrow::Cow<'de, str>, &'de serde_json::value::RawValue>()?
                 {
                     match entries.iter_mut().find(|(seen, _)| *seen == key) {
                         Some(entry) => entry.1 = value,

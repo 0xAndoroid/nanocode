@@ -6,7 +6,10 @@ mod runtime;
 
 use std::{ops::Range, process::ExitCode};
 
+use nanocode_types_core::events::{AgentEvent, AgentEventData, AgentEventKind, ContextEvent};
+
 use crate::rng::FNV_OFFSET;
+pub(crate) use claude::{check_image_elision_spliced, check_tool_media};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PromptCacheMutation {
@@ -19,10 +22,14 @@ pub enum PromptCacheMutation {
     ToolHostCodeModePinsSkipped,
     ToolHostDirectFallbackDisabled,
     ToolHostPromptFileOmitted,
+    ToolHostPythonOnlyIgnored,
+    ToolHostPythonOnlyDropsMcp,
+    ToolHostPythonOnlyKeepsBudget,
     CodeModeExecDescPlatformDrift,
-    CodeModeReplayWallTimeResets,
     SubagentsIdBeforePreamble,
     ClaudeFoldedCacheTtlDropped,
+    ClaudeOutputLimitUnrecorded,
+    ClaudeSplicedLatestLimits,
     ClaudeFoldedRequestedAtDropped,
     ClaudeFoldedPrefixDropped,
     ClaudeFoldedDateStrictTtlMatch,
@@ -30,6 +37,8 @@ pub enum PromptCacheMutation {
     ClaudeDynamicToolsMutateTemplate,
     ClaudeCodeOnlyRebindMutatesTemplate,
     ClaudeForkDropsOneHourCache,
+    ClaudeInterruptedResultDropped,
+    ClaudeEarlyRoundNotice,
     ClaudeMessageThreadNotRestored,
     ClaudeTurnThinkingStrippedByMidTurnUser,
     ClaudeOpenAiIndexShiftedMessageId,
@@ -39,6 +48,21 @@ pub enum PromptCacheMutation {
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeSubscriptionDropsDefaultOneHourCache,
+    ClaudeCompactionUsageRaw,
+    ClaudeCompactionRejectedUsageDropped,
+    ClaudeImageElisionMidTurnSteerMovesBoundary,
+    ClaudeImageElisionIncludesRequestOnly,
+    ClaudeImageElisionBlocksNoticeTurnStart,
+    ClaudeImageElisionDropsFloor,
+    ClaudeImageElisionFloorStaysOnFinishedTurn,
+    ClaudeImageElisionFloorSingleTurnOnly,
+    ClaudeImageElisionRebuildsEveryRequest,
+    ClaudeImageElisionElidesUserImages,
+    ClaudeImageElisionSkipsSplicedDecline,
+    ClaudeImageElisionOffStillElides,
+    ClaudeImageElisionCountsElidedMedia,
+    ClaudeImageElisionUsesIndexLookup,
+    ClaudeImageElisionPlanLoadsAll,
     CodexPromptCacheRetentionDropped,
     CodexPromptCacheTtlDropped,
     CodexUnsortedToolSchemaKeys,
@@ -48,6 +72,7 @@ pub enum PromptCacheMutation {
     CodexContinuationRestoredAfterImageRewrite,
     CodexTailSpliceDiscontinues,
     CodexLegacyRestoreSplicesLiveTools,
+    CodexLegacyPythonOnlyStaleTools,
     CodexChatCompactionRewritesSystem,
     CodexChatDropsPromptCacheKey,
     CodexAnthropicSingleMessageBreakpoint,
@@ -87,6 +112,8 @@ pub enum PromptCacheMutation {
     PiGemmaFileSent,
     PiGemmaFileEstimated,
     PiFileEstimatedByLength,
+    PiCompactionUsageRaw,
+    PiCompactionRejectedUsageDropped,
 }
 
 impl PromptCacheMutation {
@@ -98,10 +125,14 @@ impl PromptCacheMutation {
         Self::ToolHostCodeModePinsSkipped,
         Self::ToolHostDirectFallbackDisabled,
         Self::ToolHostPromptFileOmitted,
+        Self::ToolHostPythonOnlyIgnored,
+        Self::ToolHostPythonOnlyDropsMcp,
+        Self::ToolHostPythonOnlyKeepsBudget,
         Self::CodeModeExecDescPlatformDrift,
-        Self::CodeModeReplayWallTimeResets,
         Self::SubagentsIdBeforePreamble,
         Self::ClaudeFoldedCacheTtlDropped,
+        Self::ClaudeOutputLimitUnrecorded,
+        Self::ClaudeSplicedLatestLimits,
         Self::ClaudeFoldedRequestedAtDropped,
         Self::ClaudeFoldedPrefixDropped,
         Self::ClaudeFoldedDateStrictTtlMatch,
@@ -109,6 +140,8 @@ impl PromptCacheMutation {
         Self::ClaudeDynamicToolsMutateTemplate,
         Self::ClaudeCodeOnlyRebindMutatesTemplate,
         Self::ClaudeForkDropsOneHourCache,
+        Self::ClaudeInterruptedResultDropped,
+        Self::ClaudeEarlyRoundNotice,
         Self::ClaudeMessageThreadNotRestored,
         Self::ClaudeTurnThinkingStrippedByMidTurnUser,
         Self::ClaudeOpenAiIndexShiftedMessageId,
@@ -118,6 +151,21 @@ impl PromptCacheMutation {
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
+        Self::ClaudeCompactionUsageRaw,
+        Self::ClaudeCompactionRejectedUsageDropped,
+        Self::ClaudeImageElisionMidTurnSteerMovesBoundary,
+        Self::ClaudeImageElisionIncludesRequestOnly,
+        Self::ClaudeImageElisionBlocksNoticeTurnStart,
+        Self::ClaudeImageElisionDropsFloor,
+        Self::ClaudeImageElisionFloorStaysOnFinishedTurn,
+        Self::ClaudeImageElisionFloorSingleTurnOnly,
+        Self::ClaudeImageElisionRebuildsEveryRequest,
+        Self::ClaudeImageElisionElidesUserImages,
+        Self::ClaudeImageElisionSkipsSplicedDecline,
+        Self::ClaudeImageElisionOffStillElides,
+        Self::ClaudeImageElisionCountsElidedMedia,
+        Self::ClaudeImageElisionUsesIndexLookup,
+        Self::ClaudeImageElisionPlanLoadsAll,
         Self::CodexPromptCacheRetentionDropped,
         Self::CodexPromptCacheTtlDropped,
         Self::CodexUnsortedToolSchemaKeys,
@@ -127,6 +175,7 @@ impl PromptCacheMutation {
         Self::CodexContinuationRestoredAfterImageRewrite,
         Self::CodexTailSpliceDiscontinues,
         Self::CodexLegacyRestoreSplicesLiveTools,
+        Self::CodexLegacyPythonOnlyStaleTools,
         Self::CodexChatCompactionRewritesSystem,
         Self::CodexChatDropsPromptCacheKey,
         Self::CodexAnthropicSingleMessageBreakpoint,
@@ -166,6 +215,8 @@ impl PromptCacheMutation {
         Self::PiGemmaFileSent,
         Self::PiGemmaFileEstimated,
         Self::PiFileEstimatedByLength,
+        Self::PiCompactionUsageRaw,
+        Self::PiCompactionRejectedUsageDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -185,10 +236,14 @@ impl PromptCacheMutation {
             Self::ToolHostCodeModePinsSkipped => "tool_host_code_mode_pins_skipped",
             Self::ToolHostDirectFallbackDisabled => "tool_host_direct_fallback_disabled",
             Self::ToolHostPromptFileOmitted => "tool_host_prompt_file_omitted",
+            Self::ToolHostPythonOnlyIgnored => "tool_host_python_only_ignored",
+            Self::ToolHostPythonOnlyDropsMcp => "tool_host_python_only_drops_mcp",
+            Self::ToolHostPythonOnlyKeepsBudget => "tool_host_python_only_keeps_budget",
             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
-            Self::CodeModeReplayWallTimeResets => "code_mode_replay_wall_time_resets",
             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
             Self::ClaudeFoldedCacheTtlDropped => "claude_folded_cache_ttl_dropped",
+            Self::ClaudeOutputLimitUnrecorded => "claude_output_limit_unrecorded",
+            Self::ClaudeSplicedLatestLimits => "claude_spliced_latest_limits",
             Self::ClaudeFoldedRequestedAtDropped => "claude_folded_requested_at_dropped",
             Self::ClaudeFoldedPrefixDropped => "claude_folded_prefix_dropped",
             Self::ClaudeFoldedDateStrictTtlMatch => "claude_folded_date_strict_ttl_match",
@@ -196,6 +251,8 @@ impl PromptCacheMutation {
             Self::ClaudeDynamicToolsMutateTemplate => "claude_dynamic_tools_mutate_template",
             Self::ClaudeCodeOnlyRebindMutatesTemplate => "claude_code_only_rebind_mutates_template",
             Self::ClaudeForkDropsOneHourCache => "claude_fork_drops_one_hour_cache",
+            Self::ClaudeInterruptedResultDropped => "claude_interrupted_result_dropped",
+            Self::ClaudeEarlyRoundNotice => "claude_early_round_notice",
             Self::ClaudeMessageThreadNotRestored => "claude_message_thread_not_restored",
             Self::ClaudeTurnThinkingStrippedByMidTurnUser => {
                 "claude_turn_thinking_stripped_by_mid_turn_user"
@@ -209,6 +266,37 @@ impl PromptCacheMutation {
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
                 "claude_subscription_drops_default_one_hour_cache"
             }
+            Self::ClaudeCompactionUsageRaw => "claude_compaction_usage_raw",
+            Self::ClaudeCompactionRejectedUsageDropped => {
+                "claude_compaction_rejected_usage_dropped"
+            }
+            Self::ClaudeImageElisionMidTurnSteerMovesBoundary => {
+                "claude_image_elision_mid_turn_steer_moves_boundary"
+            }
+            Self::ClaudeImageElisionIncludesRequestOnly => {
+                "claude_image_elision_includes_request_only"
+            }
+            Self::ClaudeImageElisionBlocksNoticeTurnStart => {
+                "claude_image_elision_blocks_notice_turn_start"
+            }
+            Self::ClaudeImageElisionDropsFloor => "claude_image_elision_drops_floor",
+            Self::ClaudeImageElisionFloorStaysOnFinishedTurn => {
+                "claude_image_elision_floor_stays_on_finished_turn"
+            }
+            Self::ClaudeImageElisionFloorSingleTurnOnly => {
+                "claude_image_elision_floor_single_turn_only"
+            }
+            Self::ClaudeImageElisionRebuildsEveryRequest => {
+                "claude_image_elision_rebuilds_every_request"
+            }
+            Self::ClaudeImageElisionElidesUserImages => "claude_image_elision_elides_user_images",
+            Self::ClaudeImageElisionSkipsSplicedDecline => {
+                "claude_image_elision_skips_spliced_decline"
+            }
+            Self::ClaudeImageElisionOffStillElides => "claude_image_elision_off_still_elides",
+            Self::ClaudeImageElisionCountsElidedMedia => "claude_image_elision_counts_elided_media",
+            Self::ClaudeImageElisionUsesIndexLookup => "claude_image_elision_uses_index_lookup",
+            Self::ClaudeImageElisionPlanLoadsAll => "claude_image_elision_plan_loads_all",
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
             Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
@@ -222,6 +310,7 @@ impl PromptCacheMutation {
             }
             Self::CodexTailSpliceDiscontinues => "codex_tail_splice_discontinues",
             Self::CodexLegacyRestoreSplicesLiveTools => "codex_legacy_restore_splices_live_tools",
+            Self::CodexLegacyPythonOnlyStaleTools => "codex_legacy_python_only_stale_tools",
             Self::CodexChatCompactionRewritesSystem => "codex_chat_compaction_rewrites_system",
             Self::CodexChatDropsPromptCacheKey => "codex_chat_drops_prompt_cache_key",
             Self::CodexAnthropicSingleMessageBreakpoint => {
@@ -269,6 +358,8 @@ impl PromptCacheMutation {
             Self::PiGemmaFileSent => "pi_gemma_file_sent",
             Self::PiGemmaFileEstimated => "pi_gemma_file_estimated",
             Self::PiFileEstimatedByLength => "pi_file_estimated_by_length",
+            Self::PiCompactionUsageRaw => "pi_compaction_usage_raw",
+            Self::PiCompactionRejectedUsageDropped => "pi_compaction_rejected_usage_dropped",
         }
     }
 
@@ -311,14 +402,24 @@ impl PromptCacheMutation {
                     nanocode_tool_host::sim::Mutation::PromptFileOmitted,
                 );
             }
+            Self::ToolHostPythonOnlyIgnored => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::PythonOnlyIgnored,
+                );
+            }
+            Self::ToolHostPythonOnlyDropsMcp => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::PythonOnlyDropsMcp,
+                );
+            }
+            Self::ToolHostPythonOnlyKeepsBudget => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::PythonOnlyKeepsBudget,
+                );
+            }
             Self::CodeModeExecDescPlatformDrift => {
                 nanocode_code_mode::sim::mutate(
                     nanocode_code_mode::sim::Mutation::ExecDescPlatformDrift,
-                );
-            }
-            Self::CodeModeReplayWallTimeResets => {
-                nanocode_code_mode::sim::mutate(
-                    nanocode_code_mode::sim::Mutation::ReplayWallTimeResets,
                 );
             }
             Self::SubagentsIdBeforePreamble => {
@@ -330,6 +431,14 @@ impl PromptCacheMutation {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::FoldedCacheTtlDropped,
                 );
+            }
+            Self::ClaudeOutputLimitUnrecorded => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::OutputLimitUnrecorded,
+                );
+            }
+            Self::ClaudeSplicedLatestLimits => {
+                nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::SplicedLatestLimits);
             }
             Self::ClaudeFoldedRequestedAtDropped => {
                 nanocode::claude::sim::mutate(
@@ -363,6 +472,14 @@ impl PromptCacheMutation {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::ForkDropsOneHourCache,
                 );
+            }
+            Self::ClaudeInterruptedResultDropped => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::InterruptedResultDropped,
+                );
+            }
+            Self::ClaudeEarlyRoundNotice => {
+                nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::EarlyRoundNotice);
             }
             Self::ClaudeMessageThreadNotRestored => {
                 nanocode::claude::sim::mutate(
@@ -409,6 +526,79 @@ impl PromptCacheMutation {
                     nanocode::claude::sim::Mutation::SubscriptionDropsDefaultOneHourCache,
                 );
             }
+            Self::ClaudeCompactionUsageRaw => {
+                nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::CompactionUsageRaw);
+            }
+            Self::ClaudeCompactionRejectedUsageDropped => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionRejectedUsageDropped,
+                );
+            }
+            Self::ClaudeImageElisionMidTurnSteerMovesBoundary => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary,
+                );
+            }
+            Self::ClaudeImageElisionIncludesRequestOnly => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionIncludesRequestOnly,
+                );
+            }
+            Self::ClaudeImageElisionBlocksNoticeTurnStart => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionBlocksNoticeTurnStart,
+                );
+            }
+            Self::ClaudeImageElisionDropsFloor => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionDropsFloor,
+                );
+            }
+            Self::ClaudeImageElisionFloorStaysOnFinishedTurn => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionFloorStaysOnFinishedTurn,
+                );
+            }
+            Self::ClaudeImageElisionFloorSingleTurnOnly => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionFloorSingleTurnOnly,
+                );
+            }
+            Self::ClaudeImageElisionRebuildsEveryRequest => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionRebuildsEveryRequest,
+                );
+            }
+            Self::ClaudeImageElisionElidesUserImages => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionElidesUserImages,
+                );
+            }
+            Self::ClaudeImageElisionSkipsSplicedDecline => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionSkipsSplicedDecline,
+                );
+            }
+            Self::ClaudeImageElisionOffStillElides => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionOffStillElides,
+                );
+            }
+            Self::ClaudeImageElisionCountsElidedMedia => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionCountsElidedMedia,
+                );
+            }
+            Self::ClaudeImageElisionUsesIndexLookup => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionUsesIndexLookup,
+                );
+            }
+            Self::ClaudeImageElisionPlanLoadsAll => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionPlanLoadsAll,
+                );
+            }
             Self::CodexPromptCacheRetentionDropped => {
                 nanocode_backend_codex::client::sim::mutate(
                     nanocode_backend_codex::client::sim::Mutation::PromptCacheRetentionDropped,
@@ -452,6 +642,11 @@ impl PromptCacheMutation {
             Self::CodexLegacyRestoreSplicesLiveTools => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::LegacyRestoreSplicesLiveTools,
+                );
+            }
+            Self::CodexLegacyPythonOnlyStaleTools => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::LegacyPythonOnlyStaleTools,
                 );
             }
             Self::CodexChatCompactionRewritesSystem => {
@@ -505,8 +700,8 @@ impl PromptCacheMutation {
                 );
             }
             Self::CodexNestedPdfHidden => {
-                nanocode_backend_codex::sim::mutate(
-                    nanocode_backend_codex::sim::Mutation::NestedPdfHidden,
+                nanocode_backend_codex_tools::sim::mutate(
+                    nanocode_backend_codex_tools::sim::Mutation::NestedPdfHidden,
                 );
             }
             Self::AgyResumeRebuildsPrefix => {
@@ -647,6 +842,16 @@ impl PromptCacheMutation {
                     nanocode_backend_pi::sim::Mutation::FileEstimatedByLength,
                 );
             }
+            Self::PiCompactionUsageRaw => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::CompactionUsageRaw,
+                );
+            }
+            Self::PiCompactionRejectedUsageDropped => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::CompactionRejectedUsageDropped,
+                );
+            }
         }
     }
 
@@ -699,6 +904,91 @@ impl PromptCacheStats {
         self.midnight_rollovers += other.midnight_rollovers;
         self.compactions += other.compactions;
     }
+}
+
+pub(crate) struct CompactionTokens {
+    pub input: u64,
+    pub cached: u64,
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+pub(crate) fn check_rejected_compaction_usage(
+    label: &str,
+    events: &[AgentEvent],
+    expected: &CompactionTokens,
+) -> Result<(), String> {
+    let mut receipts = Vec::new();
+    for event in events {
+        match event.data() {
+            Ok(AgentEventData::Context(ContextEvent::CompactionCompleted(compaction))) => {
+                receipts.push(compaction.status);
+            }
+            Ok(AgentEventData::Context(ContextEvent::CompactionFailed(_))) => {
+                receipts.push("failed without usage".to_owned());
+            }
+            _ => {}
+        }
+    }
+    if receipts != ["failed"] {
+        return Err(format!(
+            "{label}: a rejected manual compaction ended with {receipts:?}, not one failed receipt with its usage"
+        ));
+    }
+    check_compaction_usage(label, events, expected)
+}
+
+pub(crate) fn check_compaction_usage(
+    label: &str,
+    events: &[AgentEvent],
+    expected: &CompactionTokens,
+) -> Result<(), String> {
+    let mut usages = Vec::new();
+    for event in events.iter().filter(|event| {
+        matches!(
+            event.kind,
+            AgentEventKind::ModelCompactionStarted
+                | AgentEventKind::ModelCompactionCompleted
+                | AgentEventKind::ModelCompactionFailed
+        )
+    }) {
+        let data = event.data().map_err(|error| {
+            format!(
+                "{label}: {:?} payload does not decode: {error}: {}",
+                event.kind,
+                event.payload.get()
+            )
+        })?;
+        if let AgentEventData::Context(ContextEvent::CompactionCompleted(completed)) = data {
+            usages.push(completed.usage);
+        }
+    }
+    let [Some(usage)] = usages.as_slice() else {
+        return Err(format!(
+            "{label}: expected one compaction with usage, got {usages:?}"
+        ));
+    };
+    let details = usage.input_tokens_details.clone().unwrap_or_default();
+    let reported = (
+        usage.input_tokens,
+        details.cached_tokens,
+        details.cache_write_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+    );
+    let wanted = (
+        expected.input,
+        expected.cached,
+        expected.cache_write,
+        expected.output,
+        expected.input + expected.output,
+    );
+    if reported != wanted {
+        return Err(format!(
+            "{label}: compaction usage (input, cached, cache_write, output, total) = {reported:?}, expected {wanted:?} in the model-call shape"
+        ));
+    }
+    Ok(())
 }
 
 pub fn run(seed: u64, mutation: PromptCacheMutation) -> (Result<u64, String>, PromptCacheStats) {
@@ -772,6 +1062,17 @@ pub fn report(
         twice,
         totals,
     );
+    if mutation != PromptCacheMutation::None {
+        use std::io::{self, Write};
+
+        let name = mutation.name();
+        if failed > 0 {
+            let _ = writeln!(io::stdout(), "MUTATION {name} caught by {failed} seeds");
+            return ExitCode::SUCCESS;
+        }
+        let _ = writeln!(io::stdout(), "MUTATION {name} NOT caught");
+        return ExitCode::FAILURE;
+    }
     if failed == 0 {
         ExitCode::SUCCESS
     } else {

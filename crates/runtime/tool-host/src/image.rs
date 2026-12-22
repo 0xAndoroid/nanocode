@@ -70,6 +70,7 @@ impl ImageHistory {
     }
 
     pub async fn store_prompt(&self, input: &mut PromptInput) -> Result<(), StoreError> {
+        nanocode_image::prepare_prompt_images(input).await;
         let PromptInput::Content(items) = input else {
             return Ok(());
         };

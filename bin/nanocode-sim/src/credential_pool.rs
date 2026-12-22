@@ -862,6 +862,7 @@ fn run_invariants(mutation: CredentialPoolMutation, digest: u64) -> Result<u64, 
             api_key: Some(secret.to_owned()),
             subscription: false,
             model_prefix: None,
+            provider_routing: None,
         };
         if format!("{pi_openai:?}").contains(secret) {
             return Err("Pi OpenAiEndpoint Debug leaked api_key".to_owned());

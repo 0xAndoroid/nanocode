@@ -1,4 +1,6 @@
+use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{CostStatus, EstimatedUsdCost, ReportedTurnUsage, Thinking, TurnUsage};
+use nanocode_types::events::EventPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -254,32 +256,56 @@ impl PiUsage {
             .saturating_add(other.reasoning_output_tokens);
     }
 
-    #[must_use]
-    pub const fn context_tokens(&self) -> u64 {
+    pub(crate) const fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.cached_input_tokens == 0
+            && self.cache_write_input_tokens == 0
+            && self.output_tokens == 0
+            && self.reasoning_output_tokens == 0
+    }
+
+    pub(crate) const fn total_input_tokens(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cached_input_tokens)
             .saturating_add(self.cache_write_input_tokens)
-            .saturating_add(self.output_tokens)
+    }
+
+    #[must_use]
+    pub const fn context_tokens(&self) -> u64 {
+        self.total_input_tokens().saturating_add(self.output_tokens)
+    }
+
+    pub(crate) fn event_usage(&self) -> Value {
+        serde_json::json!({
+            "input_tokens": self.total_input_tokens(),
+            "input_tokens_details": {
+                "cached_tokens": self.cached_input_tokens,
+                "cache_write_tokens": self.cache_write_input_tokens,
+            },
+            "output_tokens": self.output_tokens,
+            "output_tokens_details": { "reasoning_tokens": self.reasoning_output_tokens },
+            "total_tokens": self.context_tokens(),
+        })
     }
 
     #[must_use]
     pub fn to_turn_usage(&self, estimated_cost: Option<EstimatedUsdCost>) -> TurnUsage {
-        let cost_status = if estimated_cost.is_some() {
-            CostStatus::EstimatedFromUsage
-        } else {
-            CostStatus::UsageNotReported
+        let cost_status = match (&estimated_cost, self.is_zero()) {
+            (Some(_), _) => CostStatus::EstimatedFromUsage,
+            (None, true) => CostStatus::UsageNotReported,
+            (None, false) => CostStatus::Unpriced,
         };
         TurnUsage::from_reported(ReportedTurnUsage {
-            input_tokens: self.input_tokens,
+            input_tokens: if crate::sim::mutated(crate::sim::Mutation::TurnUsageExclusive) {
+                self.input_tokens
+            } else {
+                self.total_input_tokens()
+            },
             cached_input_tokens: self.cached_input_tokens,
             cache_write_input_tokens: self.cache_write_input_tokens,
             output_tokens: self.output_tokens,
             reasoning_output_tokens: self.reasoning_output_tokens,
-            total_tokens: self
-                .input_tokens
-                .saturating_add(self.cached_input_tokens)
-                .saturating_add(self.cache_write_input_tokens)
-                .saturating_add(self.output_tokens),
+            total_tokens: self.context_tokens(),
             estimated_cost,
             cost_status,
         })
@@ -299,6 +325,43 @@ pub struct PiModelResponse {
 }
 
 impl PiModelResponse {
+    pub(crate) fn is_empty_answer(&self) -> bool {
+        matches!(
+            self.stop_reason.as_deref(),
+            Some("completed" | "stop" | "end_turn" | "stop_sequence")
+        ) && !self.content.iter().any(|item| match item {
+            PiContent::Text { text } => !text.trim().is_empty(),
+            PiContent::ToolCall { .. } => true,
+            _ => false,
+        })
+    }
+
+    pub(crate) fn emit_completed(
+        &self,
+        events: &AgentEventPublisher,
+        call_index: u32,
+        model: Option<&str>,
+        attempt: u32,
+        started: nanocode_platform::Instant,
+        first_event: Option<std::time::Duration>,
+    ) {
+        let duration = nanocode_platform::elapsed(started);
+        let payload = serde_json::json!({
+            "call_index": call_index,
+            "model": self.reported_model.as_deref().or(model),
+            "attempt": attempt,
+            "connection_generation": 0,
+            "status": self.stop_reason.as_deref().unwrap_or("unknown"),
+            "duration_ns": duration.as_nanos(),
+            "time_to_first_event_ns": first_event.unwrap_or(duration).as_nanos(),
+            "tool_calls": self.content.iter().filter(|item| matches!(item, PiContent::ToolCall { .. })).count(),
+            "usage": self.usage.event_usage(),
+        });
+        if let Ok(encoded) = EventPayload::encode(&payload) {
+            let _ = events.publish_next(AgentEventKind::ModelCallCompleted, encoded);
+        }
+    }
+
     #[must_use]
     pub fn text(&self) -> String {
         self.content

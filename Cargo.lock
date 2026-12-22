@@ -49,6 +49,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -89,12 +99,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "hashlink"
-version = "0.11.1"
+name = "hashbrown"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
- "hashbrown",
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
+dependencies = [
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -126,9 +145,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.36.0"
+version = "0.38.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95b4103cffefa72eb8428cb6b47d6627161e51c2739fc5e3b734584157bc642a"
+checksum = "f1d20bef17f513b9b3004532233187769cd072d790971f4e4da0e346eb6401e8"
 dependencies = [
  "cc",
  "pkg-config",
@@ -176,6 +195,7 @@ dependencies = [
  "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-gates",
+ "nanocode-hand",
  "nanocode-home",
  "nanocode-io",
  "nanocode-log-query-runtime",
@@ -303,6 +323,7 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-trace",
+ "nanocode-types-core",
 ]
 
 [[package]]
@@ -318,10 +339,10 @@ dependencies = [
  "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
+ "nanocode-image",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
- "nanocode-sys",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-tools",
@@ -354,9 +375,17 @@ dependencies = [
 name = "nanocode-backend-antigravity-tools"
 version = "1.0.0"
 dependencies = [
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-image",
  "nanocode-platform",
+ "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-types-core",
  "serde_json",
 ]
 
@@ -425,12 +454,19 @@ dependencies = [
 name = "nanocode-backend-claude-tools"
 version = "1.0.0"
 dependencies = [
+ "nanocode-executor",
  "nanocode-home",
  "nanocode-image",
+ "nanocode-io",
  "nanocode-platform",
+ "nanocode-process",
+ "nanocode-process-contracts",
  "nanocode-sync",
  "nanocode-sys",
+ "nanocode-tool-host",
  "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-types",
  "nanocode-types-core",
  "serde",
  "serde_json",
@@ -442,7 +478,9 @@ version = "1.0.0"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
+ "nanocode-audio",
  "nanocode-backend-codex-client",
+ "nanocode-backend-codex-tools",
  "nanocode-code-mode",
  "nanocode-digest",
  "nanocode-durability",
@@ -499,15 +537,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-backend-codex-tools"
+version = "1.0.0"
+dependencies = [
+ "nanocode-audio",
+ "nanocode-code-mode",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-image",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-tool-host",
+ "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-backend-pi"
 version = "1.0.0"
 dependencies = [
+ "nanocode-agent",
  "nanocode-agent-config",
  "nanocode-agent-core",
  "nanocode-backend-pi-tools",
  "nanocode-durability",
+ "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-gates",
+ "nanocode-home",
  "nanocode-http",
  "nanocode-image",
  "nanocode-platform",
@@ -526,8 +589,13 @@ dependencies = [
 name = "nanocode-backend-pi-tools"
 version = "1.0.0"
 dependencies = [
+ "nanocode-image",
  "nanocode-platform",
+ "nanocode-process",
  "nanocode-process-contracts",
+ "nanocode-sys",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
  "serde_json",
 ]
 
@@ -632,6 +700,7 @@ dependencies = [
  "nanocode-compression",
  "nanocode-computer",
  "nanocode-computer-repl",
+ "nanocode-embed",
  "nanocode-executor",
  "nanocode-home",
  "nanocode-http",
@@ -660,14 +729,17 @@ dependencies = [
 name = "nanocode-code-mode"
 version = "1.0.0"
 dependencies = [
- "nanocode-audio",
  "nanocode-cell-journal",
- "nanocode-code-mode-engine",
  "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-home",
  "nanocode-image",
+ "nanocode-io",
  "nanocode-platform",
+ "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-sync",
+ "nanocode-sys",
  "nanocode-tool-contracts",
  "nanocode-tools",
  "nanocode-trace",
@@ -681,6 +753,7 @@ dependencies = [
 name = "nanocode-code-mode-engine"
 version = "1.0.0"
 dependencies = [
+ "nanocode-audio",
  "nanocode-cell-journal",
  "nanocode-compression",
  "nanocode-digest",
@@ -843,6 +916,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-embed"
+version = "1.0.0"
+dependencies = [
+ "nanocode",
+ "nanocode-agent",
+ "nanocode-agent-host",
+ "nanocode-compression",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-store-sqlite",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-provider",
+ "nanocode-types-core",
+ "nanocode-websocket",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-executor"
 version = "1.0.0"
 dependencies = [
@@ -892,6 +988,7 @@ dependencies = [
  "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-platform",
+ "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
@@ -916,6 +1013,27 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-url",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-hand"
+version = "1.0.0"
+dependencies = [
+ "nanocode-backend-antigravity-tools",
+ "nanocode-backend-claude-tools",
+ "nanocode-backend-codex-tools",
+ "nanocode-backend-pi-tools",
+ "nanocode-code-mode",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tool-runtime",
+ "nanocode-tools",
+ "nanocode-types-core",
  "serde_json",
 ]
 
@@ -976,6 +1094,7 @@ name = "nanocode-image"
 version = "1.0.0"
 dependencies = [
  "memchr",
+ "nanocode-audio",
  "nanocode-compression",
  "nanocode-digest",
  "nanocode-gif",
@@ -1133,12 +1252,14 @@ dependencies = [
  "nanocode-executor",
  "nanocode-home",
  "nanocode-http",
+ "nanocode-image",
  "nanocode-io",
  "nanocode-mcp",
  "nanocode-mcp-events",
  "nanocode-mcp-http",
  "nanocode-platform",
  "nanocode-process",
+ "nanocode-process-contracts",
  "nanocode-sync",
  "nanocode-tls",
  "nanocode-tool-provider",
@@ -1465,7 +1586,9 @@ dependencies = [
  "nanocode-backend-antigravity-client",
  "nanocode-backend-antigravity-tools",
  "nanocode-backend-claude-client",
+ "nanocode-backend-claude-tools",
  "nanocode-backend-codex",
+ "nanocode-backend-codex-tools",
  "nanocode-backend-pi",
  "nanocode-backend-pi-tools",
  "nanocode-board",
@@ -1532,6 +1655,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-sqlite-vfs"
+version = "1.0.0"
+dependencies = [
+ "rusqlite",
+]
+
+[[package]]
 name = "nanocode-store-sql"
 version = "1.0.0"
 dependencies = [
@@ -1555,6 +1685,8 @@ version = "1.0.0"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-gatelog",
+ "nanocode-platform",
+ "nanocode-sqlite-vfs",
  "nanocode-sync",
  "rusqlite",
  "serde_json",
@@ -1595,6 +1727,7 @@ name = "nanocode-sys"
 version = "1.0.0"
 dependencies = [
  "nanocode-djs-libm",
+ "signal-hook-registry",
 ]
 
 [[package]]
@@ -1640,16 +1773,17 @@ dependencies = [
  "nanocode-code-mode",
  "nanocode-digest",
  "nanocode-durability-core",
+ "nanocode-executor",
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
  "nanocode-platform",
+ "nanocode-process",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-provider",
  "nanocode-tools",
  "nanocode-trace",
- "nanocode-types",
  "nanocode-types-core",
  "serde",
  "serde_json",
@@ -1897,15 +2031,15 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
 dependencies = [
- "hashbrown",
+ "hashbrown 0.16.1",
  "thiserror",
 ]
 
 [[package]]
 name = "rusqlite"
-version = "0.38.0"
+version = "0.40.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1c93dd1c9683b438c392c492109cb702b8090b2bfc8fed6f6e4eb4523f17af3"
+checksum = "23f2a97da3e3873c73cb2a2e71b35c40ff95e0b1eefa8d72d8499a6928c3b5b3"
 dependencies = [
  "bitflags",
  "fallible-iterator",
@@ -2213,6 +2347,16 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "smallvec"

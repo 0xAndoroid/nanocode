@@ -66,7 +66,6 @@ fn truncate_mixed(
     let mut output = Vec::with_capacity(content.len());
     let mut remaining = max_output_tokens;
     let mut omitted_text_items = 0_usize;
-    let mut omitted_audio_items = 0_usize;
     let mut truncated = false;
     for item in content {
         match item {
@@ -95,17 +94,9 @@ fn truncate_mixed(
             }
             media @ (ToolOutputContent::InputImage { .. }
             | ToolOutputContent::InputImageFile { .. }
+            | ToolOutputContent::InputAudio { .. }
             | ToolOutputContent::InputFile { .. }) => output.push(media),
             encrypted @ ToolOutputContent::EncryptedContent { .. } => output.push(encrypted),
-            ToolOutputContent::InputAudio { audio_url } => {
-                let cost = super::audio::estimate_audio_token_count(&audio_url);
-                if cost <= remaining {
-                    output.push(ToolOutputContent::InputAudio { audio_url });
-                    remaining = remaining.saturating_sub(cost);
-                } else {
-                    omitted_audio_items = omitted_audio_items.saturating_add(1);
-                }
-            }
         }
     }
     if omitted_text_items > 0 {
@@ -113,15 +104,7 @@ fn truncate_mixed(
             text: format!("[omitted {omitted_text_items} text items ...]"),
         });
     }
-    if omitted_audio_items > 0 {
-        output.push(ToolOutputContent::InputText {
-            text: format!("[omitted {omitted_audio_items} audio items ...]"),
-        });
-    }
-    (
-        output,
-        truncated || omitted_text_items > 0 || omitted_audio_items > 0,
-    )
+    (output, truncated || omitted_text_items > 0)
 }
 
 fn truncate_middle_tokens(text: &str, max_tokens: usize) -> String {
@@ -190,6 +173,25 @@ mod tests {
                 if text.contains("original token count: 12")
                     && text.contains("…2 tokens truncated…")
         ));
+    }
+
+    #[test]
+    fn truncate_mixed_preserves_input_audio_without_consuming_text_budget() {
+        let items = vec![
+            ToolOutputContent::InputText {
+                text: "a".repeat(200),
+            },
+            ToolOutputContent::InputAudio {
+                audio_url: "data:audio/wav;base64,AAAA".to_owned(),
+                format: None,
+            },
+        ];
+        let (out, truncated) = truncate_content(items, Some(10));
+        assert!(truncated);
+        assert!(
+            out.iter()
+                .any(|item| matches!(item, ToolOutputContent::InputAudio { .. }))
+        );
     }
 
     #[test]

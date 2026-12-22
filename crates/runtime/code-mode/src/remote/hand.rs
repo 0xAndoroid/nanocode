@@ -25,7 +25,7 @@ use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput,
     embedded::{
         CodeModeExecution, CodeModeHostError, CodeModeObserver, CodeModeUpdate, HandCalls,
-        HostFuture, JobNotices, OwnedToolContext,
+        HostFuture, JobNotices, NestedToolRoute, OwnedToolContext,
     },
 };
 
@@ -71,6 +71,7 @@ pub struct ExecutorOptions {
     pub tools_only: bool,
     pub environment: Option<HandEnvironment>,
     pub moves: bool,
+    pub keeps_runtime: bool,
     pub version: Option<String>,
     pub host_info: Option<HostInfoSource>,
 }
@@ -104,6 +105,10 @@ pub trait HandHost: Send + Sync + 'static {
 
     fn runs_cells(&self) -> bool {
         true
+    }
+
+    fn forwards_mcp(&self) -> bool {
+        false
     }
 
     fn capabilities(&self) -> HostFuture<'_, Vec<HandCapability>> {
@@ -696,7 +701,7 @@ fn unsent_update(update: &CodeModeUpdate<'_>, issue: &CodeModeHostError) -> Valu
             "success":call.success,
             "started_after_ns":call.started_after_ns,
             "duration_ns":call.duration_ns,
-            "metadata":Value::Null,
+            "metadata":call.route().receipt(Value::Null),
         }}),
         CodeModeUpdate::Notification(notification) => {
             json!({"notification":{"call_id":notification.call_id,"text":format!("{issue}; the notification was not sent")}})
@@ -833,13 +838,23 @@ fn set_execution_output(frame: &mut Frame, output: Value) {
     }
 }
 
-fn format_cut(whole: &str, keep: usize, omitted_media: usize, limit: usize) -> String {
+fn format_cut(
+    whole: &str,
+    keep: usize,
+    omitted_media: usize,
+    limit: usize,
+    prefix: usize,
+) -> String {
+    let keep = keep.max(prefix);
     let (head, tail) = if keep >= whole.len() {
         (whole.len(), whole.len())
     } else {
-        let head = whole.floor_char_boundary(keep / 2);
-        let tail = whole.ceil_char_boundary(whole.len() - (keep - keep / 2));
-        (head, tail)
+        let head = (keep / 2).max(prefix);
+        let tail = whole.len() - (keep - head);
+        (
+            whole.floor_char_boundary(head),
+            whole.ceil_char_boundary(tail),
+        )
     };
     let omitted = if omitted_media == 0 {
         String::new()
@@ -857,27 +872,38 @@ fn format_cut(whole: &str, keep: usize, omitted_media: usize, limit: usize) -> S
 
 fn cut_output(outgoing: &Outgoing, frame: &mut Frame) -> Option<String> {
     let limit = outgoing.limit.load(Ordering::Relaxed);
-    let (whole, media_items) = match frame {
-        Frame::Reply {
-            result: Ok(Some(Value::Object(execution))),
-            ..
-        } => match execution.get("output")? {
-            Value::String(text) => (text.clone(), Vec::new()),
-            Value::Array(items) => {
-                let mut texts = Vec::new();
-                let mut media_items = Vec::new();
-                for item in items {
-                    if let Some(text) = item.get("text").and_then(Value::as_str) {
-                        texts.push(text);
-                    } else {
-                        media_items.push(item.clone());
-                    }
+    let Frame::Reply {
+        result: Ok(Some(Value::Object(execution))),
+        ..
+    } = frame
+    else {
+        return None;
+    };
+    let failed = execution.get("success") == Some(&Value::Bool(false));
+    let (whole, media_items) = match execution.get("output")? {
+        Value::String(text) => (text.clone(), Vec::new()),
+        Value::Array(items) => {
+            let mut texts = Vec::new();
+            let mut media_items = Vec::new();
+            for item in items {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    texts.push(text);
+                } else {
+                    media_items.push(item.clone());
                 }
-                (texts.join("\n"), media_items)
             }
-            _ => return None,
-        },
+            (texts.join("\n"), media_items)
+        }
         _ => return None,
+    };
+    let warning = crate::code_mode::pyrepl::DISPATCH_UNCERTAIN;
+    let prefix = if failed
+        && whole.starts_with(warning)
+        && !crate::sim::mutated(crate::sim::Mutation::ClippedDispatchWarning)
+    {
+        warning.len()
+    } else {
+        0
     };
     if !media_items.is_empty() && !whole.is_empty() {
         let mut keep = whole.len();
@@ -890,7 +916,7 @@ fn cut_output(outgoing: &Outgoing, frame: &mut Frame) -> Option<String> {
                 break;
             }
             keep = keep.saturating_sub(size - limit);
-            let cut = format_cut(&whole, keep, 0, limit);
+            let cut = format_cut(&whole, keep, 0, limit, prefix);
             let mut output = Vec::with_capacity(1 + media_items.len());
             output.push(json!({"type": "input_text", "text": cut}));
             output.extend(media_items.iter().cloned());
@@ -899,7 +925,7 @@ fn cut_output(outgoing: &Outgoing, frame: &mut Frame) -> Option<String> {
     }
     let media = media_items.len();
     if media > 0 {
-        let cut = format_cut(&whole, whole.len(), media, limit);
+        let cut = format_cut(&whole, whole.len(), media, limit, prefix);
         set_execution_output(frame, Value::String(cut));
     }
     let mut keep = whole.len();
@@ -912,7 +938,7 @@ fn cut_output(outgoing: &Outgoing, frame: &mut Frame) -> Option<String> {
             return None;
         }
         keep = keep.saturating_sub(size - limit);
-        let cut = format_cut(&whole, keep, media, limit);
+        let cut = format_cut(&whole, keep, media, limit, prefix);
         set_execution_output(frame, Value::String(cut));
     }
 }
@@ -941,17 +967,21 @@ struct Observer {
 
 impl CodeModeObserver for Observer {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         self.catalog.touch(update_call_id(&update));
         self.calls.rebase(self.outgoing.epoch());
         let id = self.id;
         let sent = self.outgoing.send_or(
             &Frame::Update {
                 id,
-                update: self.calls.update(&update),
+                update: route.mark(self.calls.update(&update)),
             },
             |issue| Frame::Update {
                 id,
-                update: unsent_update(&update, issue),
+                update: route.mark(unsent_update(&update, issue)),
             },
         );
         if matches!(sent, Ok(true)) {
@@ -981,6 +1011,10 @@ struct DetachedObserver {
 
 impl CodeModeObserver for DetachedObserver {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         self.catalog.touch(&self.origin_call_id);
         self.calls.rebase(self.outgoing.epoch());
         let frame = |update| Frame::DetachedUpdate {
@@ -990,8 +1024,11 @@ impl CodeModeObserver for DetachedObserver {
         };
         let text = self
             .outgoing
-            .encode(&frame(self.calls.update(&update)))
-            .or_else(|issue| self.outgoing.encode(&frame(unsent_update(&update, &issue))));
+            .encode(&frame(route.mark(self.calls.update(&update))))
+            .or_else(|issue| {
+                self.outgoing
+                    .encode(&frame(route.mark(unsent_update(&update, &issue))))
+            });
         if let Ok(text) = text {
             self.outgoing.queue(text);
         }
@@ -1131,7 +1168,8 @@ async fn callback(
         None => rx.await,
     };
     let value = result.map_err(error)?.map_err(error)?;
-    let output = output_from_wire(value)?;
+    let output = output_from_wire(value)
+        .map_err(|_| error("brain callback reply could not be decoded; outcome unknown"))?;
     if let Some(recorded) = recorded {
         bus.answers.record(recorded, &output);
     }
@@ -1994,7 +2032,21 @@ impl State {
                 if standby {
                     self.standby = Some(link);
                 } else {
+                    let superseded = self.ended.take().is_some();
+                    if superseded {
+                        if !crate::sim::mutated(crate::sim::Mutation::SupersedeSkipsHold) {
+                            self.disconnected();
+                        }
+                        if !self.resumable
+                            && !crate::sim::mutated(crate::sim::Mutation::SupersedeSkipsReset)
+                        {
+                            self.reset().await;
+                        }
+                    }
                     self.attach(link);
+                    if superseded {
+                        self.publish();
+                    }
                 }
             }
             Event::Promote { connection } => {
@@ -2076,6 +2128,12 @@ impl State {
         let mut capabilities = self.capability_list().await;
         if self.options.moves {
             capabilities.push(super::move_capability());
+        }
+        if self.options.keeps_runtime {
+            capabilities.push(super::keeps_runtime_capability());
+        }
+        if self.host.forwards_mcp() && !self.tools_only() {
+            capabilities.push(super::mcp_forwarding_capability());
         }
         let frame = Frame::Catalog {
             definitions: if held.is_some() {

@@ -62,8 +62,13 @@ pub enum AuditParityMutation {
     PiBashFailedSpill,
     CodeModeWaitNulls,
     ArcQuietAndImageDetail,
+    OriginalByDefault,
+    AgyReadMediaAsText,
+    RawCommandOutput,
+    UncappedRead,
     AgyGemini2ThinkingBudget,
     AgyPlanMultimodalAndSchema,
+    AgyPlanDocumentAsImage,
     AgySessionIdAffinity,
     AgySignatureOnlyChunk,
     ClaudeNonObjectToolJsonAndCtxTrunc,
@@ -87,8 +92,13 @@ impl AuditParityMutation {
         Self::PiBashFailedSpill,
         Self::CodeModeWaitNulls,
         Self::ArcQuietAndImageDetail,
+        Self::OriginalByDefault,
+        Self::AgyReadMediaAsText,
+        Self::RawCommandOutput,
+        Self::UncappedRead,
         Self::AgyGemini2ThinkingBudget,
         Self::AgyPlanMultimodalAndSchema,
+        Self::AgyPlanDocumentAsImage,
         Self::AgySessionIdAffinity,
         Self::AgySignatureOnlyChunk,
         Self::ClaudeNonObjectToolJsonAndCtxTrunc,
@@ -113,7 +123,12 @@ impl AuditParityMutation {
             "pi_bash_failed_spill" => Some(Self::PiBashFailedSpill),
             "code_mode_wait_nulls" => Some(Self::CodeModeWaitNulls),
             "arc_quiet_and_image_detail" => Some(Self::ArcQuietAndImageDetail),
+            "original_by_default" => Some(Self::OriginalByDefault),
+            "agy_read_media_as_text" => Some(Self::AgyReadMediaAsText),
+            "raw_command_output" => Some(Self::RawCommandOutput),
+            "uncapped_read" => Some(Self::UncappedRead),
             "agy_gemini2_thinking_budget" => Some(Self::AgyGemini2ThinkingBudget),
+            "agy_plan_document_as_image" => Some(Self::AgyPlanDocumentAsImage),
             "agy_plan_multimodal_and_schema" => Some(Self::AgyPlanMultimodalAndSchema),
             "agy_session_id_affinity" => Some(Self::AgySessionIdAffinity),
             "agy_signature_only_chunk" => Some(Self::AgySignatureOnlyChunk),
@@ -143,7 +158,12 @@ impl AuditParityMutation {
             Self::PiBashFailedSpill => "pi_bash_failed_spill",
             Self::CodeModeWaitNulls => "code_mode_wait_nulls",
             Self::ArcQuietAndImageDetail => "arc_quiet_and_image_detail",
+            Self::OriginalByDefault => "original_by_default",
+            Self::AgyReadMediaAsText => "agy_read_media_as_text",
+            Self::RawCommandOutput => "raw_command_output",
+            Self::UncappedRead => "uncapped_read",
             Self::AgyGemini2ThinkingBudget => "agy_gemini2_thinking_budget",
+            Self::AgyPlanDocumentAsImage => "agy_plan_document_as_image",
             Self::AgyPlanMultimodalAndSchema => "agy_plan_multimodal_and_schema",
             Self::AgySessionIdAffinity => "agy_session_id_affinity",
             Self::AgySignatureOnlyChunk => "agy_signature_only_chunk",
@@ -240,6 +260,29 @@ impl Sender for ScriptedSender {
     }
 }
 
+const MEDIA: [(&str, &str, &str); 3] = [
+    (
+        "/screen",
+        "image/png",
+        concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNUb1vLwMAAAAZK",
+            "AVyZGpf/AAAAAElFTkSuQmCC",
+        ),
+    ),
+    (
+        "/photo.jpg",
+        "image/jpeg",
+        concat!(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRof",
+            "Hh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAAB",
+            "AAAAAAAAAAAAAAAAAAAAAf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AH//Z",
+        ),
+    ),
+    ("/document.pdf", "application/pdf", "JVBERi0xLjcKJSVFT0YK"),
+];
+
+pub(crate) mod images;
+
 struct ReadOnlyFiles;
 
 impl FileHost for ReadOnlyFiles {
@@ -269,9 +312,25 @@ impl FileHost for ReadOnlyFiles {
 
     fn read_bytes<'a>(
         &'a self,
-        _path: &'a Path,
+        path: &'a Path,
     ) -> ProcessFuture<'a, Result<Option<Vec<u8>>, String>> {
-        Box::pin(async { Err("read-only".to_owned()) })
+        Box::pin(async move {
+            match path.to_str() {
+                Some("/wide.png") => return Ok(Some(images::png(1600))),
+                Some("/wide") => return Ok(Some("é".repeat(30_000).into_bytes())),
+                Some("/tall") => return Ok(Some("x\n".repeat(2001).into_bytes())),
+                Some("/literal") => return Ok(Some(b"a\rb\x1b[0m".to_vec())),
+                _ => {}
+            }
+            let (_, _, encoded) = MEDIA
+                .iter()
+                .find(|(name, _, _)| path == Path::new(name))
+                .ok_or("read-only")?;
+            nanocode_sys::base64::STANDARD
+                .decode(encoded)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        })
     }
 
     fn write_bytes<'a>(
@@ -318,6 +377,222 @@ impl ShellExecutor for BigOutputShell {
     }
 }
 
+async fn check_output_limits(mutation: AuditParityMutation) -> Result<(), String> {
+    use nanocode_backend_antigravity_tools::{Engine, Outcome};
+    use nanocode_backend_pi_tools::{ReadOutput, read};
+
+    let context = Arc::new(nanocode_home::SessionContext::new(
+        "/app".into(),
+        nanocode_home::SessionSettings {
+            tool_output_max_chars: Some(200_000),
+            ..Default::default()
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ));
+    let engine = Engine::new(
+        Arc::new(BigOutputShell),
+        Arc::new(ReadOnlyFiles),
+        "/workspace".into(),
+        "/app".into(),
+        None,
+        Arc::clone(&context),
+    );
+    let page = async |args: Value| {
+        let Outcome::Output(text) = engine.call("sim", "read_file", &args).await else {
+            return Err("read_file failed".to_owned());
+        };
+        Ok(text)
+    };
+    let mut wide = page(json!({"Path":"/wide"})).await?;
+    if mutation == AuditParityMutation::UncappedRead {
+        wide = "é".repeat(30_000);
+    }
+    let rest = page(json!({"Path":"/wide", "ByteOffset":46079})).await?;
+    let tall = page(json!({"Path":"/tall"})).await?;
+    let literal = page(json!({"Path":"/literal"})).await?;
+    let pi = read::run(
+        &context,
+        &ReadOnlyFiles,
+        Path::new("/"),
+        &json!({"path":"/tall"}),
+    )
+    .await?;
+    let claude = nanocode::claude_tools::text_files::read_view(
+        "/large",
+        120_000,
+        &json!({}),
+        usize::MAX,
+        &context,
+        || Ok((0..1200).map(|_| Ok("x".repeat(99)))),
+    )?;
+    let mut failures = Vec::new();
+    if wide.matches('é').count() != 23_038 {
+        failures.push("read_file byte cap");
+    }
+    if !wide.contains("ByteOffset=46079") || rest.matches('é').count() != 6962 {
+        failures.push("read_file UTF-8 continuation notice");
+    }
+    if !tall.contains("800: x") || tall.contains("801: x") || !tall.contains("StartLine=801") {
+        failures.push("read_file line cap and continuation");
+    }
+    if !literal.contains("a\rb\x1b[0m") {
+        failures.push("literal file controls");
+    }
+    if !matches!(pi, ReadOutput::Text(text) if text.contains("offset=2001")) {
+        failures.push("Pi read page");
+    }
+    if claude.1 || !claude.0.contains("[Truncated:") || !claude.0.contains("offset=") {
+        failures.push("Claude Read token cap and partial flag");
+    }
+    check_command_output(mutation, &mut failures).await?;
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join(", "))
+    }
+}
+
+async fn check_command_output(
+    mutation: AuditParityMutation,
+    failures: &mut Vec<&'static str>,
+) -> Result<(), String> {
+    struct Chunks(std::vec::IntoIter<&'static str>);
+
+    impl nanocode_io::AsyncRead for Chunks {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut nanocode_io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(chunk) = self.0.next() {
+                buf.put_slice(chunk.as_bytes());
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    for (input, expected, failure) in [
+        (
+            vec![
+                "progress\x1b[",
+                "2K\r\x1b[32mdone\x1b[0m\r",
+                "\n\x1b]0;title\x07old\r",
+                "final\r",
+            ],
+            "done\nfinal",
+            "ANSI/CR redraws counted before cleanup",
+        ),
+        (
+            vec![
+                "ok\n\x1b]8;;x\x1b",
+                "[31mERROR\x1b[0m: failed\n",
+                "\x1bPdata\x18CAN\n\x1b]0;t\x1aSUB\n",
+                "\x1b]0;title\nvisible\r",
+            ],
+            "ok\nERROR: failed\nCAN\nSUB\n\nvisible",
+            "aborted control strings hid subsequent output",
+        ),
+    ] {
+        let output = if mutation == AuditParityMutation::RawCommandOutput {
+            input.concat()
+        } else {
+            nanocode_process::SpillOutput::new(
+                expected.len(),
+                &nanocode_process_contracts::Redactor::raw(1),
+            )
+            .read(Chunks(input.into_iter()), nanocode_io::empty())
+            .await
+            .map_err(|error| error.to_string())?
+        };
+        if output != expected {
+            failures.push(failure);
+        }
+    }
+    Ok(())
+}
+
+async fn check_read_media() -> Result<(), String> {
+    use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
+
+    let tools = nanocode::antigravity::host_tools(
+        "/workspace".into(),
+        "/app".into(),
+        Arc::new(ReadOnlyFiles),
+        Arc::new(BigOutputShell),
+        crate::context(),
+    )
+    .map_err(|error| error.to_string())?;
+    let read = tools
+        .registered_tools()
+        .find(|tool| tool.definition().name() == "read_file")
+        .ok_or("missing Antigravity read_file")?;
+    for (path, mime, data) in MEDIA {
+        let args = serde_json::value::to_raw_value(&json!({"Path": path}))
+            .map_err(|error| error.to_string())?;
+        let output = read
+            .execute(
+                ToolInput::Function(args),
+                ToolContext::new("gemini-4-neon", "session", path, &[], usize::MAX),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let expected = format!("data:{mime};base64,{data}");
+        let attached = matches!(&output.output, ToolOutputBody::Content(parts) if parts.iter().any(
+            |part| match part {
+                ToolOutputContent::InputImage { image_url, .. } => {
+                    mime.starts_with("image/") && image_url == &expected
+                }
+                ToolOutputContent::InputFile { file_data, .. } => {
+                    mime == "application/pdf" && file_data == &expected
+                }
+                _ => false,
+            }
+        ));
+        if !output.success || !attached {
+            return Err(format!(
+                "Antigravity read_file lost {mime} bytes for {path}"
+            ));
+        }
+        let summary = output
+            .event_text
+            .as_deref()
+            .ok_or("missing media event summary")?;
+        if summary.contains(data) || output.structured_result().as_str() != Some(summary) {
+            return Err(format!("Antigravity exposed {mime} bytes as Python text"));
+        }
+    }
+    Ok(())
+}
+
+fn check_plan_media(body: &str) -> Result<(), String> {
+    let request: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
+    if request
+        .pointer("/input/0/content/1/mime_type")
+        .and_then(Value::as_str)
+        != Some("image/png")
+    {
+        return Err("Google AI plan lost the user image".to_owned());
+    }
+    let step = request["input"]
+        .as_array()
+        .and_then(|steps| steps.last())
+        .ok_or("missing Interactions function result")?;
+    if step["type"] != "function_result"
+        || step["call_id"] != "read"
+        || step["result"]
+            != json!([
+                {"type":"text", "text":"read media"},
+                {"type":"image", "mime_type":"image/png", "data":MEDIA[0].2},
+                {"type":"document", "mime_type":"application/pdf", "data":MEDIA[2].2}
+            ])
+    {
+        return Err("Google AI plan lost typed tool media".to_owned());
+    }
+    Ok(())
+}
+
 struct ParallelImageHandler;
 
 impl FunctionHandler for ParallelImageHandler {
@@ -332,9 +607,11 @@ impl FunctionHandler for ParallelImageHandler {
                 "content": [
                     {
                         "type": "input_image",
-                        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                        "image_url": crate::steercarry::HELD_IMAGE,
                         "detail": "original"
-                    }
+                    },
+                    {"type":"input_text", "text":images::inline_text()},
+                    {"type":"input_image", "image_url":images::url(1600), "detail":"high"}
                 ]
             }))
         })
@@ -800,6 +1077,10 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
         }
         _ => nanocode_types_core::sim::Mutation::None,
     };
+    use nanocode_backend_antigravity_tools::sim::{self, Mutation};
+    if mutation == AuditParityMutation::AgyReadMediaAsText {
+        sim::mutate(Mutation::ReadMediaAsText);
+    }
     nanocode_types_core::sim::mutate(types_mutation);
     let result = host::entered(seed, &clock, || {
         let (mut digest, mut stats) = run_checks_inner(seed, &clock, mutation)?;
@@ -807,6 +1088,7 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
         check_assistant_text_reset(&mut stats, &mut digest)?;
         Ok((digest, stats))
     });
+    sim::mutate(Mutation::None);
     nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
     result
 }
@@ -884,6 +1166,7 @@ fn run_checks_inner(
         api_key: Some("k".to_owned()),
         subscription: false,
         model_prefix: None,
+        provider_routing: None,
     };
     let mut oai_a = serde_json::to_string(&openai::build_request_body(
         &ep,
@@ -1012,6 +1295,7 @@ fn run_checks_inner(
         api_key: Some("tok".to_owned()),
         subscription: true,
         model_prefix: None,
+        provider_routing: None,
     };
     let multi_seg_msgs = vec![
         PiMessage::user_text("hi"),
@@ -1118,7 +1402,7 @@ fn run_checks_inner(
                 .openai(ep.clone())
                 .sender(crlf_sender)
                 .workspace("/workspace");
-            let runtime = nanocode::Nanocode::builder()
+            let runtime = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store)
                 .pi(pi_harness)
@@ -1158,7 +1442,7 @@ fn run_checks_inner(
             let bad_sender = Arc::new(ScriptedSender::new(vec![bad_json_turn_1, bad_json_turn_2]));
             let kv2 = SimSql::open(seed + 100, clock);
             let store2 = nanocode::session_store(kv2.store()).map_err(|e| e.to_string())?;
-            let runtime2 = nanocode::Nanocode::builder()
+            let runtime2 = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store2)
                 .pi(PiHarness::new()
@@ -1199,7 +1483,7 @@ fn run_checks_inner(
             let ref_sender = Arc::new(ScriptedSender::new(vec![refusal_turn]));
             let kv3 = SimSql::open(seed + 200, clock);
             let store3 = nanocode::session_store(kv3.store()).map_err(|e| e.to_string())?;
-            let runtime3 = nanocode::Nanocode::builder()
+            let runtime3 = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store3)
                 .pi(PiHarness::new()
@@ -1240,7 +1524,7 @@ fn run_checks_inner(
                 ));
             }
 
-            let cells = Arc::new(LocalCells::new());
+            let cells = Arc::new(LocalCells::new(crate::context()));
             let host_arc: Arc<dyn CodeModeHost> = cells;
             let is_quiet = if mutation == AuditParityMutation::ArcQuietAndImageDetail {
                 false
@@ -1293,6 +1577,10 @@ fn run_checks_inner(
             }
 
 
+            images::check_nested(tool).await?;
+            images::check(seed, mutation == AuditParityMutation::OriginalByDefault).await?;
+            check_read_media().await?;
+            check_output_limits(mutation).await?;
             let g2_profile = AgyProfile::for_model("gemini-2.5-pro");
             let g2_debug = if mutation == AuditParityMutation::AgyGemini2ThinkingBudget {
                 "Level(\"HIGH\")".to_owned()
@@ -1326,7 +1614,17 @@ fn run_checks_inner(
                             {"text": "describe image"},
                             {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
                         ]
-                    }
+                    },
+                    {"role": "model", "parts": [{"functionCall": {
+                        "id": "read", "name": "demo", "args": {"q": "media"}
+                    }}]},
+                    {"role": "user", "parts": [{"functionResponse": {
+                        "id": "read", "name": "demo", "response": {"output": "read media"},
+                        "parts": [
+                            {"inlineData": {"mimeType": "image/png", "data": MEDIA[0].2}},
+                            {"inlineData": {"mimeType": "application/pdf", "data": MEDIA[2].2}}
+                        ]
+                    }}]}
                 ],
                 "tools": [
                     {
@@ -1354,6 +1652,10 @@ fn run_checks_inner(
                 .into_iter()
                 .next()
                 .unwrap_or_default();
+            if mutation == AuditParityMutation::AgyPlanDocumentAsImage {
+                captured_plan = captured_plan.replace("\"document\"", "\"image\"");
+            }
+            check_plan_media(&captured_plan)?;
             if mutation == AuditParityMutation::AgyPlanMultimodalAndSchema {
                 captured_plan = captured_plan.replace("\"minLength\":3", "\"minLength\":\"3\"");
             }
@@ -1534,7 +1836,7 @@ fn run_checks_inner(
         .ok_or_else(|| format!("audit_parity async task did not finish (ended={ended:?})"))??;
 
     stats.wire_checks += 3;
-    stats.tool_checks += 2;
+    stats.tool_checks += 3;
     stats.runtime_checks += 3;
     digest = fnv(digest, b"audit_parity_v1");
 

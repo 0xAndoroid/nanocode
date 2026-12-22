@@ -41,6 +41,7 @@ struct Child {
     host_context: Option<Arc<str>>,
     minted: bool,
     parent_template: Option<crate::fold::PinnedTemplate>,
+    transient: Option<crate::harness::Transient>,
 }
 
 impl AntigravityFactory {
@@ -66,6 +67,11 @@ impl AntigravityFactory {
     }
 
     async fn durable(&self, child: &Child) -> Result<Option<DurableSession>> {
+        if child.transient.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::TransientForkPersists)
+        {
+            return Ok(None);
+        }
         if let Some(store) = &self.recipe.facts {
             return self.facts_child(store, child).await;
         }
@@ -146,6 +152,7 @@ impl AntigravityFactory {
                 Some(child.lineage),
                 child.parent_template,
                 inherited_fast,
+                child.transient,
             )
             .await
     }
@@ -237,6 +244,7 @@ impl AgentFactory for AntigravityFactory {
                 host_context,
                 minted,
                 parent_template: None,
+                transient: None,
             };
             this.build(parent, child).await
         })
@@ -255,6 +263,7 @@ impl AgentFactory for AntigravityFactory {
         Box::pin(async move {
             let inner = owner?;
             let requested = request.requested_session_id().map(str::to_owned);
+            let transient = request.is_transient();
             let (point, origin) = request.into_parts();
             if !matches!(origin, Origin::Fork | Origin::SideConversation) {
                 return Err(NanocodeError::InvalidRequest(
@@ -262,7 +271,11 @@ impl AgentFactory for AntigravityFactory {
                 ));
             }
             let mut payload = Self::fork_payload(&inner, point)?;
+            let inherit = !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges);
             if let Some(map) = payload.as_object_mut() {
+                if !inherit {
+                    map.remove("pinned_template");
+                }
                 map.insert("operation".to_owned(), Value::Null);
                 map.insert("progress".to_owned(), Value::Null);
             }
@@ -282,8 +295,17 @@ impl AgentFactory for AntigravityFactory {
                 true,
                 payload,
             );
-            let parent_template = (!crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges))
-                .then(|| inner.config.pinned_template.clone());
+            let parent_template = inherit.then(|| inner.pinned.get().template.clone());
+            let transient = transient.then(|| crate::harness::Transient {
+                cascade: match crate::sim::mutated(
+                    crate::sim::Mutation::TransientForkChangesCacheKey,
+                ) {
+                    true => session.clone(),
+                    false => inner.config.ids.cascade.clone(),
+                },
+                live: inner.config.live.clone(),
+                notice: inner.pending_system_notice.get().as_ref().clone(),
+            });
             let child = Child {
                 model: inner.config.model.clone(),
                 thinking,
@@ -293,6 +315,7 @@ impl AgentFactory for AntigravityFactory {
                 host_context: None,
                 minted: true,
                 parent_template,
+                transient,
             };
             this.build(parent, child).await
         })
@@ -322,6 +345,7 @@ impl AgentFactory for AntigravityFactory {
                 host_context,
                 minted: false,
                 parent_template: None,
+                transient: None,
             };
             this.build(parent, child).await
         })

@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::value::RawValue;
 
 use crate::{
-    Digest, DurableFold, FactSink, FoldError, Folded, InputKind, OwnedFact, Snapshot, StoreError,
-    StoreFuture, StoredFact, Values,
+    Digest, DurableFold, Fact, FactSink, FoldError, Folded, InputKind, Marker, Outcome, OwnedFact,
+    Snapshot, StoreError, StoreFuture, StoredFact, TurnStatus, Values,
 };
 
 pub struct Replay {
@@ -73,6 +73,221 @@ pub struct FactHistory {
 }
 
 pub type Append = Box<dyn FnOnce(Replay, &mut dyn FactSink) -> Result<u64, FoldError> + Send>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptTurn {
+    pub request_id: String,
+    pub finished: bool,
+}
+
+pub type Resolved<'a> = Fact<&'a RawValue, &'a RawValue>;
+
+pub struct Rewinding<'a, F> {
+    pub current: &'a F,
+    pub boundary: &'a F,
+    pub requested: &'a F,
+    pub dropped: &'a [(u64, StoredFact)],
+    pub turn: &'a str,
+}
+
+impl<F> Rewinding<'_, F> {
+    #[must_use]
+    pub fn decides(&self, tags: &[&str]) -> bool {
+        let tagged = |json: &str| {
+            serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(json)
+                .is_ok_and(|tagged| tags.iter().any(|tag| tagged.contains_key(*tag)))
+        };
+        let mut rewinding: Option<&str> = None;
+        self.dropped.iter().any(|(_, fact)| match fact {
+            Fact::Input(input) if rewound(&input.turn).is_some() => {
+                rewinding = Some(&input.turn);
+                false
+            }
+            Fact::Marker(Marker::Status { turn, .. }) => {
+                if rewinding == Some(turn.as_str()) {
+                    rewinding = None;
+                }
+                false
+            }
+            _ if rewinding.is_some() => false,
+            Fact::Input(input) if input.kind == InputKind::Harness => match &input.value {
+                crate::Value::Inline(json) => tagged(json.get()),
+                crate::Value::Blob(_) => false,
+            },
+            Fact::Decision(crate::Decision::Backend(decision)) => tagged(decision.get()),
+            _ => false,
+        })
+    }
+}
+
+const REWIND: &str = "rewind/";
+
+fn rewind_turn(before: &str) -> String {
+    format!("{REWIND}{}/{before}", nanocode_platform::uuid_v7())
+}
+
+fn rewound(turn: &str) -> Option<&str> {
+    turn.strip_prefix(REWIND)?
+        .split_once('/')
+        .map(|(_, before)| before)
+}
+
+struct Prompted {
+    request_id: String,
+    prompt: usize,
+    finished: Option<usize>,
+}
+
+struct Live {
+    turns: Vec<Prompted>,
+    dead: Vec<std::ops::Range<usize>>,
+}
+
+impl Replay {
+    #[must_use]
+    pub fn prompt_turns(&self) -> Vec<PromptTurn> {
+        self.live()
+            .turns
+            .into_iter()
+            .map(|prompted| PromptTurn {
+                request_id: prompted.request_id,
+                finished: prompted.finished.is_some(),
+            })
+            .collect()
+    }
+
+    fn live(&self) -> Live {
+        let mut live = Live {
+            turns: Vec::new(),
+            dead: Vec::new(),
+        };
+        for (index, (_, fact)) in self.facts.iter().enumerate() {
+            let turn = match fact {
+                Fact::Input(input) => Some(&input.turn),
+                Fact::Marker(Marker::Status { turn, .. }) => Some(turn),
+                _ => None,
+            };
+            if let Some(before) = turn.and_then(|turn| rewound(turn)) {
+                if let Some(at) = live.turns.iter().position(|held| held.request_id == before) {
+                    if !crate::sim::mutated(crate::sim::Mutation::RewindLiveKeepsDead) {
+                        live.dead.push(live.turns[at].prompt..index);
+                    }
+                    live.turns.truncate(at);
+                }
+                continue;
+            }
+            match fact {
+                Fact::Input(input)
+                    if input.kind == InputKind::Prompt
+                        && !live.turns.iter().any(|held| held.request_id == input.turn) =>
+                {
+                    live.turns.push(Prompted {
+                        request_id: input.turn.clone(),
+                        prompt: index,
+                        finished: None,
+                    });
+                }
+                Fact::Marker(Marker::Status {
+                    turn,
+                    status: TurnStatus::Finished { .. },
+                }) => {
+                    if let Some(held) = live.turns.iter_mut().find(|held| held.request_id == *turn)
+                    {
+                        held.finished.get_or_insert(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        live
+    }
+
+    pub fn visit(&self, mut visit: impl FnMut(u64, Resolved<'_>)) -> Result<(), FoldError> {
+        if self.snapshot.is_some() {
+            return Err(FoldError::Decode {
+                seq: 0,
+                reason: "a visit resolves blobs from a replay's facts, and this replay starts at a snapshot".to_owned(),
+            });
+        }
+        let dead = self.live().dead;
+        let mut values = Values::default();
+        for (index, (seq, fact)) in self.facts.iter().enumerate() {
+            values.observe(*seq, fact)?;
+            if matches!(fact, Fact::Marker(Marker::Blob { .. }))
+                || dead.iter().any(|range| range.contains(&index))
+            {
+                continue;
+            }
+            let resolved = fact.try_map(
+                |value| match value {
+                    crate::Value::Inline(json) => Ok(&**json),
+                    crate::Value::Blob(reference) => {
+                        let digest = values.digest(*reference).ok_or(FoldError::UnknownBlob {
+                            seq: *seq,
+                            blob: *reference,
+                        })?;
+                        self.blobs
+                            .get(digest)
+                            .map(|json| &**json)
+                            .ok_or(FoldError::MissingBlob { digest: *digest })
+                    }
+                },
+                |decision| Ok::<_, FoldError>(&**decision),
+            )?;
+            visit(*seq, resolved);
+        }
+        Ok(())
+    }
+
+    fn before(&self, index: usize) -> Self {
+        Self {
+            snapshot: None,
+            facts: self.facts[..index].to_vec(),
+            blobs: self.blobs.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum RewindError {
+    Store(StoreError),
+    Fold(FoldError),
+    UnknownTurn(String),
+    Unfinished(String),
+    Refused(String),
+}
+
+impl std::fmt::Display for RewindError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(error) => error.fmt(formatter),
+            Self::Fold(error) => error.fmt(formatter),
+            Self::UnknownTurn(turn) => write!(
+                formatter,
+                "turn {turn} is not in the session's live context: it never ran, a rewind removed it, or a compaction replaced it"
+            ),
+            Self::Unfinished(turn) => write!(
+                formatter,
+                "turn {turn} had not finished where the rewind would cut, so that point is no turn boundary"
+            ),
+            Self::Refused(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for RewindError {}
+
+impl From<StoreError> for RewindError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<FoldError> for RewindError {
+    fn from(error: FoldError) -> Self {
+        Self::Fold(error)
+    }
+}
 
 pub trait FactLogs: Send + Sync {
     fn scoped(&self, state: &str, turns: bool) -> std::sync::Arc<dyn FactLog>;
@@ -153,6 +368,10 @@ pub trait FactLog: Send + Sync {
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>>;
+
+    fn acknowledge_input(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        self.pin()
+    }
 
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
@@ -376,6 +595,215 @@ where
     D: FnOnce(&F) -> Result<Option<P>, FoldError> + Send + 'static,
     P: std::borrow::Borrow<OwnedFact<F::Decision>>,
 {
+    append(log, folded, move |folded, sink| {
+        let Some(fact) = decide(folded.state())? else {
+            return Ok((folded, None));
+        };
+        let (folded, seq) = folded.commit(sink, fact.borrow())?;
+        Ok((folded, Some(seq)))
+    })
+    .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkPolicy {
+    Ordinary,
+    Compactable,
+}
+
+impl ForkPolicy {
+    #[must_use]
+    pub fn compactable() -> Self {
+        if crate::sim::mutated(crate::sim::Mutation::CompactableForkOrdinary) {
+            Self::Ordinary
+        } else {
+            Self::Compactable
+        }
+    }
+
+    fn closes(self, outcome: Outcome) -> bool {
+        match outcome {
+            Outcome::Completed => true,
+            Outcome::Cancelled => {
+                self == Self::Ordinary
+                    && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable)
+            }
+            Outcome::Failed => {
+                self == Self::Ordinary
+                    && crate::sim::mutated(crate::sim::Mutation::FailedTurnForkable)
+            }
+        }
+    }
+}
+
+pub fn incomplete_turn<'a, V: 'a, D: 'a>(
+    facts: impl IntoIterator<Item = &'a Fact<V, D>>,
+) -> Option<usize> {
+    incomplete_turn_by(facts, ForkPolicy::Compactable)
+}
+
+pub fn incomplete_turn_by<'a, V: 'a, D: 'a>(
+    facts: impl IntoIterator<Item = &'a Fact<V, D>>,
+    policy: ForkPolicy,
+) -> Option<usize> {
+    let mut pending = None;
+    for (index, fact) in facts.into_iter().enumerate() {
+        match fact {
+            Fact::Input(input) if input.kind == InputKind::Prompt => {
+                pending.get_or_insert(index);
+            }
+            Fact::Marker(Marker::Status {
+                status: TurnStatus::Finished { outcome, .. },
+                ..
+            }) if policy.closes(*outcome) => pending = None,
+            _ => {}
+        }
+    }
+    pending
+}
+
+impl<F: DurableFold + Send + 'static> Folded<F>
+where
+    F::Decision: Send + 'static,
+{
+    pub async fn before_incomplete_turn(log: &dyn FactLog) -> Result<Option<Self>, StoreError> {
+        Self::before_incomplete_turn_by(log, ForkPolicy::Compactable).await
+    }
+
+    pub async fn before_incomplete_turn_by(
+        log: &dyn FactLog,
+        policy: ForkPolicy,
+    ) -> Result<Option<Self>, StoreError> {
+        let mut replay = log.replay().await?;
+        let Some(index) = incomplete_turn_by(replay.facts.iter().map(|(_, fact)| fact), policy)
+        else {
+            return Ok(None);
+        };
+        replay.facts.truncate(index);
+        Ok(Some(folded(replay)?))
+    }
+
+    pub async fn rewind<R>(
+        log: &dyn FactLog,
+        before: &str,
+        rewound: R,
+    ) -> Result<(Self, Vec<String>), RewindError>
+    where
+        R: FnOnce(Rewinding<'_, F>) -> Result<Vec<OwnedFact<F::Decision>>, RewindError>,
+    {
+        let replay = log.replay().await?;
+        if replay.snapshot.is_some() {
+            return Err(RewindError::Store(StoreError::NotCommitted(
+                "a rewind folds the log's facts, and this log replays from a snapshot".to_owned(),
+            )));
+        }
+        let turns = replay.live().turns;
+        let Some(start) = turns.iter().position(|turn| turn.request_id == before) else {
+            return Err(RewindError::UnknownTurn(before.to_owned()));
+        };
+        let cut = turns[start].prompt;
+        if let Some(open) = turns[..start]
+            .iter()
+            .find(|turn| turn.finished.is_none_or(|finished| finished > cut))
+        {
+            return Err(RewindError::Unfinished(open.request_id.clone()));
+        }
+        let dropped = turns[start..]
+            .iter()
+            .map(|turn| turn.request_id.clone())
+            .collect();
+        let boundary = folded::<F>(replay.before(cut))?;
+        let tail = replay.facts[cut..].to_vec();
+        let answered = tail
+            .iter()
+            .position(|(_, fact)| matches!(fact, Fact::ModelOut(_)))
+            .map_or(replay.facts.len(), |at| cut + at);
+        let requested = folded::<F>(replay.before(answered))?;
+        let current = folded::<F>(replay)?;
+        let turn = rewind_turn(before);
+        let facts = rewound(Rewinding {
+            current: current.state(),
+            boundary: boundary.state(),
+            requested: requested.state(),
+            dropped: &tail,
+            turn: &turn,
+        })?;
+        let folded = current.commit_batch(log, facts, Some(turn)).await?;
+        Ok((folded, dropped))
+    }
+
+    pub async fn commit_cut(
+        self,
+        log: &dyn FactLog,
+        facts: Vec<OwnedFact<F::Decision>>,
+    ) -> Result<Self, StoreError>
+    where
+        F::Decision: Sync,
+    {
+        let at = self.seq();
+        let facts = std::sync::Arc::new(facts);
+        let write = move |mut folded: Self, sink: &mut Forward<'_>| {
+            for fact in facts.iter() {
+                folded = folded.commit(sink, fact)?.0;
+            }
+            let seq = folded.seq();
+            Ok((folded, Some(seq)))
+        };
+        let (admit, mut admitted) = nanocode_sync::oneshot::channel();
+        let first = write.clone();
+        let result = append(log, self, move |folded, sink| {
+            let _ = admit.send(());
+            first(folded, sink)
+        })
+        .await;
+        match result {
+            Err(error @ StoreError::NotCommitted(_)) if admitted.try_recv().is_err() => {
+                let current = fold_facts::<F>(log).await?;
+                if current.seq() == at {
+                    return Err(error);
+                }
+                append(log, current, write).await.map(|(folded, _)| folded)
+            }
+            result => result.map(|(folded, _)| folded),
+        }
+    }
+
+    pub async fn commit_batch(
+        self,
+        log: &dyn FactLog,
+        facts: Vec<OwnedFact<F::Decision>>,
+        finish: Option<String>,
+    ) -> Result<Self, StoreError> {
+        let (folded, _) = append(log, self, move |mut folded, sink| {
+            for fact in facts {
+                folded = folded.commit(sink, &fact)?.0;
+            }
+            if let Some(turn) = finish {
+                let status = TurnStatus::Finished {
+                    last: folded.seq(),
+                    outcome: Outcome::Completed,
+                    result: RawValue::NULL.to_owned(),
+                    cost_usd: None,
+                };
+                folded = folded
+                    .commit(sink, &Fact::Marker(Marker::Status { turn, status }))?
+                    .0;
+            }
+            let seq = folded.seq();
+            Ok((folded, Some(seq)))
+        })
+        .await?;
+        Ok(folded)
+    }
+}
+
+async fn append<F: DurableFold + Send + 'static>(
+    log: &dyn FactLog,
+    folded: Folded<F>,
+    write: impl FnOnce(Folded<F>, &mut Forward<'_>) -> Result<(Folded<F>, Option<u64>), FoldError>
+    + Send
+    + 'static,
+) -> Result<(Folded<F>, Option<u64>), StoreError> {
     let (slot, mut committed) = nanocode_sync::oneshot::channel();
     let after = folded.seq();
     log.append(
@@ -385,17 +813,13 @@ where
             if let Some(values) = sink.values() {
                 folded = folded.indexed_through(sink.next() - 1, values)?;
             }
-            let Some(fact) = decide(folded.state())? else {
-                let seq = folded.seq();
-                drop(slot.send((folded, None)));
-                return Ok(seq);
-            };
             let mut forward = Forward(sink);
-            let (mut folded, seq) = folded.commit(&mut forward, fact.borrow())?;
-            if forward.cache_due() {
+            let (mut folded, written) = write(folded, &mut forward)?;
+            let seq = folded.seq();
+            if written.is_some() && forward.cache_due() {
                 folded = folded.cache(&mut forward)?;
             }
-            drop(slot.send((folded, Some(seq))));
+            drop(slot.send((folded, written)));
             Ok(seq)
         }),
     )

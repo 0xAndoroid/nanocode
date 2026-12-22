@@ -471,6 +471,17 @@ impl LifecycleBackend for Owned {
     ) -> BackendFuture<Result<()>> {
         self.0.backend().steer_with_id(key, id, prompt)
     }
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
+        self.0
+            .backend()
+            .steer_with_priority(key, id, prompt, priority)
+    }
     fn withdraw_steer(&self, key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
         self.0.backend().withdraw_steer(key, id)
     }
@@ -521,11 +532,23 @@ impl LifecycleBackend for Owned {
     fn set_compaction_thinking(&self, thinking: Option<Thinking>) -> BackendFuture<Result<()>> {
         self.0.backend().set_compaction_thinking(thinking)
     }
+    fn context_budget(&self) -> BackendFuture<Result<backend::ContextBudget>> {
+        self.0.backend().context_budget()
+    }
     fn set_service_tier(&self, service_tier: ServiceTier) -> BackendFuture<Result<()>> {
         self.0.backend().set_service_tier(service_tier)
     }
     fn compact(&self) -> BackendFuture<Result<()>> {
         self.0.backend().compact()
+    }
+    fn compact_with_result(
+        &self,
+        instructions: Option<&str>,
+    ) -> BackendFuture<Result<Option<backend::CompactionResult>>> {
+        self.0.backend().compact_with_result(instructions)
+    }
+    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
+        self.0.backend().compact_with_usage()
     }
     fn preconnect(&self) -> BackendFuture<Result<()>> {
         self.0.backend().preconnect()

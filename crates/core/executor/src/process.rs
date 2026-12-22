@@ -94,6 +94,19 @@ pub fn survivors(group: Option<u32>, mark: (&str, &str)) -> io::Result<Vec<(u32,
 pub fn survivors(group: Option<u32>, mark: (&str, &str)) -> io::Result<Vec<(u32, String)>> {
     use nanocode_sys::unix as host;
 
+    fn read_arguments(id: i32, buffer: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+        loop {
+            let size = host::process_arguments(id, buffer)?;
+            if size < buffer.len() || buffer.len() == limit {
+                return Ok(size);
+            }
+            let estimate = host::process_argument_size(id)?;
+            let next = estimate.max(size).saturating_add(1).min(limit);
+            buffer.reserve_exact(next - buffer.len());
+            buffer.resize(next, 0);
+        }
+    }
+
     fn arguments(buffer: &[u8]) -> Option<(Vec<&[u8]>, &[u8])> {
         let (count, rest) = buffer.split_first_chunk::<4>()?;
         let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
@@ -110,7 +123,8 @@ pub fn survivors(group: Option<u32>, mark: (&str, &str)) -> io::Result<Vec<(u32,
     }
 
     let needle = [mark.0.as_bytes(), b"=", mark.1.as_bytes()].concat();
-    let mut buffer = vec![0_u8; host::argument_bytes_limit()?];
+    let limit = host::argument_bytes_limit()?;
+    let mut buffer = vec![0; size_of::<i32>() + 1];
     let mut found = Vec::new();
     for id in host::process_ids()? {
         let Ok(number) = u32::try_from(id) else {
@@ -125,7 +139,7 @@ pub fn survivors(group: Option<u32>, mark: (&str, &str)) -> io::Result<Vec<(u32,
         if !grouped && host::session_of(id).ok() != Some(id) {
             continue;
         }
-        let Ok(size) = host::process_arguments(id, &mut buffer) else {
+        let Ok(size) = read_arguments(id, &mut buffer, limit) else {
             continue;
         };
         let Some((words, environment)) = arguments(&buffer[..size]) else {

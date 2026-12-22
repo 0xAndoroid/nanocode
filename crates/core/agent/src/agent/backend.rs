@@ -462,6 +462,9 @@ pub mod sim {
         ResumedOrderLost,
         CancelMarkUnread,
         ResumedBeforeClose,
+        TriggerOverWindowAccepted,
+        FingerprintMapOrder,
+        RepinWithoutSettings,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -487,6 +490,93 @@ pub enum SteerReceiptStatus {
     Different,
     Withdrawn,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContextBudget {
+    pub window: u64,
+    pub trigger: Option<u64>,
+    pub estimated_input: u64,
+}
+
+impl ContextBudget {
+    pub fn check_trigger(trigger: u64, window: u64) -> Result<()> {
+        if (trigger == 0 || trigger > window)
+            && !sim::mutated(sim::Mutation::TriggerOverWindowAccepted)
+        {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "a compaction trigger of {trigger} tokens is outside the {window}-token context window"
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub use nanocode_types::StagedToolDescription;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStatus {
+    Completed,
+    Failed,
+    Unresolved,
+}
+
+impl CompactionStatus {
+    pub fn failure(error: &NanocodeError) -> Self {
+        if error.execution_policy_disposition() == Some(crate::ExecutionPolicyDisposition::Reopen) {
+            Self::Unresolved
+        } else {
+            Self::Failed
+        }
+    }
+
+    pub fn settlement_error(error: NanocodeError, usage: TurnUsage) -> NanocodeError {
+        if Self::failure(&error) == Self::Unresolved {
+            NanocodeError::UnresolvedCompaction {
+                usage: Box::new(usage),
+                source: Box::new(error),
+            }
+        } else {
+            error
+        }
+    }
+}
+
+pub struct CompactionResult {
+    pub status: CompactionStatus,
+    pub host_binding: Option<StagedToolDescription>,
+    pub usage: TurnUsage,
+    pub content: CompactionContent,
+}
+
+impl CompactionResult {
+    pub const fn plaintext(
+        usage: TurnUsage,
+        summary: String,
+        host_binding: Option<StagedToolDescription>,
+    ) -> Self {
+        Self {
+            status: CompactionStatus::Completed,
+            host_binding,
+            usage,
+            content: CompactionContent::Summary(Some(summary)),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionContent {
+    Summary(Option<String>),
+    EncryptedCompaction(EncryptedCompaction),
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename = "encrypted_compaction")]
+pub struct EncryptedCompaction {
+    pub provider: &'static str,
+    pub byte_len: usize,
 }
 
 #[doc(hidden)]
@@ -522,6 +612,19 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         _prompt: Prompt,
     ) -> BackendFuture<Result<()>> {
         unsupported("identified_steering")
+    }
+
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
+        match priority {
+            SteerPriority::Next => self.steer_with_id(key, id, prompt),
+            SteerPriority::Now | SteerPriority::NextWithin(_) => unsupported("steer_priority"),
+        }
     }
 
     fn withdraw_steer(&self, _key: BackendTurnKey, _id: String) -> BackendFuture<Result<bool>> {
@@ -588,6 +691,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         unsupported("compaction_thinking")
     }
 
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        unsupported("context_budget")
+    }
+
     fn set_service_tier(&self, service_tier: ServiceTier) -> BackendFuture<Result<()>> {
         match service_tier {
             ServiceTier::Standard => self.set_fast_mode(false),
@@ -597,6 +704,19 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>>;
+
+    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
+        let task = self.compact_with_result(None);
+        Box::pin(async move { Ok(task.await?.map(|result| result.usage)) })
+    }
+
+    fn compact_with_result(
+        &self,
+        _instructions: Option<&str>,
+    ) -> BackendFuture<Result<Option<CompactionResult>>> {
+        let task = self.compact();
+        Box::pin(async move { task.await.map(|()| None) })
+    }
 
     fn preconnect(&self) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })

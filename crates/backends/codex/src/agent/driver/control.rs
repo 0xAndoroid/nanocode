@@ -295,6 +295,9 @@ pub(super) async fn begin_shutdown(
             Command::Context { result } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
+            Command::ContextBudget { result } => {
+                drop(result.send(Err(NanocodeError::AgentStopped)));
+            }
             Command::SideQuestion { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
@@ -310,8 +313,10 @@ pub(super) async fn begin_shutdown(
             | Command::SetAutoCompactTokenLimit { result, .. }
             | Command::SetCompactionThinking { result, .. }
             | Command::SetServiceTier { result, .. }
-            | Command::Preconnect { result }
-            | Command::Compact { result, .. } => {
+            | Command::Preconnect { result } => {
+                drop(result.send(Err(NanocodeError::AgentStopped)));
+            }
+            Command::Compact { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
             Command::Shutdown => {}
@@ -341,19 +346,41 @@ fn spawn_facts_fork(
     session_id: SessionId,
     workspace: Arc<str>,
     initial: InitialResume,
-    origin: crate::Origin,
+    latest_from: Option<String>,
     result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
 ) {
     let task = async move {
         drop(
             result.send(
-                fork.spawn_facts_fork(store, session_id, workspace, initial, origin)
+                fork.spawn_facts_fork(store, session_id, workspace, initial, latest_from)
                     .await,
             ),
         );
     };
     if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
         nanocode_trace::warn!(target: "nanocode", %error, "facts-only fork could not start");
+    }
+}
+
+fn spawn_transient_fork(
+    fork: BranchSpawner,
+    store: Option<nanocode_durability::SharedStore>,
+    session_id: SessionId,
+    workspace: Arc<str>,
+    initial: InitialResume,
+    latest_from: Option<String>,
+    result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
+) {
+    let task = async move {
+        drop(
+            result.send(
+                fork.spawn_transient_fork(store, session_id, workspace, initial, latest_from)
+                    .await,
+            ),
+        );
+    };
+    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
+        nanocode_trace::warn!(target: "nanocode", %error, "transient fork could not start");
     }
 }
 
@@ -480,9 +507,37 @@ pub(super) fn handle_idle_command(
             origin,
             point,
             session_id: child_session_id,
-            policy,
+            keep,
             result,
         } => {
+            let latest_from = matches!(point, ForkFrom::Latest).then(|| session_id.to_owned());
+            let policy = match keep {
+                ForkKeep::Transient => {
+                    match spawner.facts_fork(
+                        point,
+                        latest,
+                        session_id,
+                        defaults.model,
+                        defaults.thinking,
+                        defaults.service_tier,
+                        spawner.host_context.as_ref().map(Arc::clone),
+                        origin,
+                    ) {
+                        Ok((fork, workspace, initial)) => spawn_transient_fork(
+                            fork,
+                            execution.facts_store(),
+                            child_session_id,
+                            workspace,
+                            initial,
+                            latest_from,
+                            result,
+                        ),
+                        Err(error) => drop(result.send(Err(error))),
+                    }
+                    return;
+                }
+                ForkKeep::Stored(policy) => policy,
+            };
             if let Some(store) = execution.facts_store().filter(|_| policy.is_none()) {
                 match spawner.facts_fork(
                     point,
@@ -500,7 +555,7 @@ pub(super) fn handle_idle_command(
                         child_session_id,
                         workspace,
                         initial,
-                        origin,
+                        latest_from,
                         result,
                     ),
                     Err(error) => drop(result.send(Err(error))),
@@ -697,6 +752,14 @@ pub(super) fn handle_idle_command(
                 workspace.as_deref(),
                 &spawner.context_source,
             )));
+        }
+        Command::ContextBudget { result } => {
+            drop(result.send(Ok(crate::model::run::context_budget(
+                &spawner.config,
+                defaults.model,
+                &spawner.context_source.session_context().settings,
+                latest.map_or(0, |checkpoint| checkpoint.model().active_context_tokens()),
+            ))));
         }
         Command::Prompt { .. } => {}
     }

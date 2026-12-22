@@ -48,8 +48,10 @@ pub(crate) fn pin_code_mode(
     }
     for spec in specs {
         let contract = match spec.name() {
-            "exec" if prefer_direct => digest(&(contract(spec), inputs, "direct-fallback")),
-            "exec" => digest(&(contract(spec), inputs)),
+            "exec" | "python" if prefer_direct => {
+                digest(&(contract(spec), inputs, "direct-fallback"))
+            }
+            "exec" | "python" => digest(&(contract(spec), inputs)),
             "wait" => contract(spec),
             _ => continue,
         };

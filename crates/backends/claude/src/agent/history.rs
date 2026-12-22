@@ -247,7 +247,6 @@ impl History {
         self.record_edit_at(at);
     }
 
-    #[cfg(not(nanocode_gates_only))]
     pub(super) fn replace_at(&mut self, index: usize, message: HistoryMessage) {
         self.messages.as_mut_slice()[index] = message;
         self.record_edit_at(index);
@@ -435,12 +434,6 @@ enum Content {
     Stored(Box<Stored>),
 }
 
-fn read_external(chunk: &crate::ExternalChunk, start: u32, end: u32) -> String {
-    chunk
-        .read_range(start as usize..end as usize)
-        .expect("an external wire chunk is readable")
-}
-
 fn compress_wire(bytes: &[u8]) -> Arc<[u8]> {
     Arc::from(
         nanocode_zstd::compress(bytes, nanocode_gatelog::LEVEL_MIN)
@@ -508,6 +501,8 @@ const WORDS_KNOWN: u32 = 1 << 16;
 const PAGED_MARK: u32 = 1 << 17;
 const STORED_MARK: u32 = 1 << 18;
 const HAS_OUTPUT_MARK: u32 = 1 << 19;
+const SYNTHETIC_USER_KNOWN: u32 = 1 << 20;
+const SYNTHETIC_USER: u32 = 1 << 21;
 
 const RESIDENT_BITS: u32 =
     (1 << 0) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
@@ -1070,6 +1065,21 @@ impl Stored {
 }
 
 impl Content {
+    fn typed(&self) -> Arc<Message> {
+        if let Some(stored) = self.stored() {
+            return Arc::new(
+                serde_json::from_str(&stored.owner()).expect("a stored message parses"),
+            );
+        }
+        if let Self::Zstd(bytes) = self {
+            return Arc::new(
+                serde_json::from_str(&decompress_wire(bytes)).expect("a zstd message parses"),
+            );
+        }
+        let json = self.json().expect("a message's bytes are resolved");
+        Arc::new(serde_json::from_str(json).expect("a recorded message parses"))
+    }
+
     fn payload(&self) -> Option<&EncodedPayload> {
         match self {
             Self::Full(full) => Some(&full.0),
@@ -1205,11 +1215,20 @@ impl HotEntry {
     }
 }
 
+struct ExternalLocation {
+    chunk: Arc<crate::ExternalChunk>,
+    range: std::ops::Range<u32>,
+}
+
+impl ExternalLocation {
+    const fn byte_range(&self) -> std::ops::Range<usize> {
+        self.range.start as usize..self.range.end as usize
+    }
+}
+
 struct Entry {
     hot: SwapOption<HotEntry>,
-    external_chunk: SwapOption<crate::ExternalChunk>,
-    external_start: AtomicU32,
-    external_end: AtomicU32,
+    external: SwapOption<ExternalLocation>,
     flags: AtomicU32,
     marks: AtomicU32,
 }
@@ -1230,9 +1249,7 @@ impl Entry {
         });
         Self {
             hot: SwapOption::new(Some(hot)),
-            external_chunk: SwapOption::empty(),
-            external_start: AtomicU32::new(0),
-            external_end: AtomicU32::new(0),
+            external: SwapOption::empty(),
             flags: AtomicU32::new(encode_role(message.role)),
             marks: AtomicU32::new(if has_output { HAS_OUTPUT_MARK } else { 0 }),
         }
@@ -1352,11 +1369,19 @@ impl Entry {
         }
     }
 
+    fn publish_external(&self, chunk: Arc<crate::ExternalChunk>, range: std::ops::Range<u32>) {
+        self.external
+            .store(Some(Arc::new(ExternalLocation { chunk, range })));
+    }
+
     fn external_json(&self) -> Option<String> {
-        let chunk = self.external_chunk.load_full()?;
-        let start = self.external_start.load(Ordering::Acquire);
-        let end = self.external_end.load(Ordering::Acquire);
-        Some(read_external(&chunk, start, end))
+        let location = self.external.load_full()?;
+        Some(
+            location
+                .chunk
+                .read_range(location.byte_range())
+                .expect("an external wire chunk is readable"),
+        )
     }
 
     fn capture_metadata(&self, typed: &Message, json: &str) {
@@ -1369,6 +1394,14 @@ impl Entry {
         self.flag(COMPACTED_KNOWN, COMPACTED, || {
             <Message as WireMessage>::compacted(typed)
         });
+        let synthetic_bit = if typed.role == Role::User && is_mid_turn_synthetic_user_message(typed)
+        {
+            SYNTHETIC_USER
+        } else {
+            0
+        };
+        self.marks
+            .fetch_or(SYNTHETIC_USER_KNOWN | synthetic_bit, Ordering::AcqRel);
         if MessageLayout::from_json(self.role(), json).is_some() {
             self.flags.fetch_or(LAYOUT_PLAIN, Ordering::AcqRel);
         }
@@ -1469,6 +1502,14 @@ impl Entry {
             })),
             None => OnceLock::new(),
         };
+        let synthetic_bit = if typed.role == Role::User && is_mid_turn_synthetic_user_message(typed)
+        {
+            SYNTHETIC_USER
+        } else {
+            0
+        };
+        self.marks
+            .fetch_or(SYNTHETIC_USER_KNOWN | synthetic_bit, Ordering::AcqRel);
         Some(Stored {
             key,
             length: OnceLock::from(length),
@@ -1553,18 +1594,7 @@ impl Entry {
         let content = self
             .content()
             .expect("a message keeps its typed form or its bytes");
-        if let Some(stored) = content.stored() {
-            return Arc::new(
-                serde_json::from_str(&stored.owner()).expect("a stored message parses"),
-            );
-        }
-        if let Content::Zstd(bytes) = &*content {
-            return Arc::new(
-                serde_json::from_str(&decompress_wire(bytes)).expect("a zstd message parses"),
-            );
-        }
-        let json = content.json().expect("a message's bytes are resolved");
-        Arc::new(serde_json::from_str(json).expect("a recorded message parses"))
+        content.typed()
     }
 
     fn stored<R>(&self, read: impl FnOnce(&Stored) -> R) -> Option<R> {
@@ -2107,9 +2137,7 @@ impl HistoryMessage {
                 }
                 if let Ok(end) = u32::try_from(json.len()) {
                     let chunk = Arc::new(crate::ExternalChunk::from_blob(blob));
-                    self.0.external_start.store(0, Ordering::Release);
-                    self.0.external_end.store(end, Ordering::Release);
-                    self.0.external_chunk.store(Some(chunk));
+                    self.0.publish_external(chunk, 0..end);
                     if let Some(hot) = self.0.hot() {
                         let previous = hot.content.compare_and_swap(&content, None);
                         if previous
@@ -2419,6 +2447,53 @@ impl HistoryMessage {
             .flatten()
     }
 
+    pub(super) fn snapshot(&self) -> Self {
+        let hot = self.0.hot();
+        let typed = hot.as_ref().and_then(|hot| hot.typed.load_full());
+        let content = hot.as_ref().and_then(|hot| hot.content.load_full());
+        let external = if typed.is_none() && content.is_none() {
+            self.0.external.load_full()
+        } else {
+            None
+        };
+        let flags = self.0.flags.load(Ordering::Acquire);
+        let marks = self.0.marks.load(Ordering::Acquire);
+        let isolated = hot.map(|hot| {
+            Arc::new(HotEntry {
+                typed: SwapOption::new(typed),
+                content: SwapOption::new(content),
+                results: hot.results.clone(),
+                images: AtomicU32::new(hot.images.load(Ordering::Acquire)),
+                output: hot.output.clone(),
+                ..HotEntry::empty()
+            })
+        });
+        let entry = Entry {
+            hot: SwapOption::new(isolated),
+            external: SwapOption::new(external),
+            flags: AtomicU32::new(flags),
+            marks: AtomicU32::new(marks),
+        };
+        Self(Arc::new(entry), self.1)
+    }
+
+    pub(super) fn subscription_message(
+        &self,
+        client: &crate::ClaudeClient,
+    ) -> Result<Self, ClaudeError> {
+        let view = self.view();
+        let wire = client.encode_message(&view)?;
+        let entry = Entry::new(&view, None, None);
+        entry
+            .ensure_hot()
+            .content
+            .store(Some(Arc::new(Content::Wire(SharedStr::new(wire.into())))));
+        entry
+            .flags
+            .fetch_or(SAME_WIRE_KNOWN | SAME_WIRE, Ordering::AcqRel);
+        Ok(Self(Arc::new(entry), self.1))
+    }
+
     pub(super) fn load(&self, owner: Option<Arc<str>>) {
         let Some(content) = self.0.content() else {
             return;
@@ -2563,9 +2638,7 @@ impl HistoryMessage {
         });
         let entry = Entry {
             hot: SwapOption::new(Some(hot)),
-            external_chunk: SwapOption::empty(),
-            external_start: AtomicU32::new(0),
-            external_end: AtomicU32::new(0),
+            external: SwapOption::empty(),
             flags: AtomicU32::new(encode_role(role)),
             marks: AtomicU32::new(if has_output { HAS_OUTPUT_MARK } else { 0 }),
         };
@@ -2988,19 +3061,23 @@ impl WireMessage for HistoryMessage {
         if !self.is_cleared() && self.0.flags.load(Ordering::Acquire) & LAYOUT_PLAIN != 0 {
             return MessageLayout::plain_eligible();
         }
-        if let Some(layout) = self.0.stored(|stored| stored.layout) {
-            return layout;
+        if let Some(typed) = self.0.typed_loaded() {
+            return <Message as WireMessage>::layout(&typed);
+        }
+        let Some(content) = self.0.content() else {
+            return <Message as WireMessage>::layout(&self.typed());
+        };
+        if let Some(stored) = content.stored() {
+            return stored.layout;
         }
         if !self.is_cleared()
-            && !self.0.has_typed()
-            && let Some(content) = self.0.content()
             && let Some(json) = content.json()
             && let Some(layout) = MessageLayout::from_json(self.0.role(), json)
         {
             self.0.flags.fetch_or(LAYOUT_PLAIN, Ordering::AcqRel);
             return layout;
         }
-        <Message as WireMessage>::layout(&self.typed())
+        <Message as WireMessage>::layout(&content.typed())
     }
 
     fn digests(
@@ -3080,10 +3157,8 @@ impl WireMessage for HistoryMessage {
         if self.is_cleared() || self.0.content().is_some() {
             return None;
         }
-        let chunk = self.0.external_chunk.load_full()?;
-        let start = self.0.external_start.load(Ordering::Acquire) as usize;
-        let end = self.0.external_end.load(Ordering::Acquire) as usize;
-        Some((chunk, start..end))
+        let location = self.0.external.load_full()?;
+        Some((Arc::clone(&location.chunk), location.byte_range()))
     }
 
     fn adopt_wire(&self, slice: SharedStr) {
@@ -3153,10 +3228,10 @@ impl WireMessage for HistoryMessage {
         let Ok(end) = u32::try_from(range.end) else {
             return;
         };
-        if let Some(existing) = self.0.external_chunk.load_full()
-            && existing.id() == chunk.id()
-            && self.0.external_start.load(Ordering::Acquire) == start
-            && self.0.external_end.load(Ordering::Acquire) == end
+        let range = start..end;
+        if let Some(existing) = self.0.external.load_full()
+            && existing.chunk.id() == chunk.id()
+            && existing.range == range
         {
             self.0.try_drop_hot();
             return;
@@ -3230,9 +3305,7 @@ impl WireMessage for HistoryMessage {
                 self.0.flags.fetch_or(COMPACTED_KNOWN, Ordering::AcqRel);
             }
         }
-        self.0.external_start.store(start, Ordering::Release);
-        self.0.external_end.store(end, Ordering::Release);
-        self.0.external_chunk.store(Some(chunk));
+        self.0.publish_external(chunk, range);
         if let Some(hot) = self.0.hot() {
             let previous = hot.content.compare_and_swap(&current, None);
             let matched = match (previous.as_ref(), current.as_ref()) {
@@ -3718,22 +3791,261 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
     }
 }
 
-fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
-    let view = message.view();
-    !view.content.is_empty()
-        && view.content.iter().all(|block| match block {
+fn is_synthetic_continuation_text(text: &str) -> bool {
+    text == super::REFUSAL_CONTINUATION
+        || text == super::OUTPUT_LIMIT_CONTINUATION
+        || text == super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+}
+
+fn may_hold_synthetic_user_marker(bytes: &[u8]) -> bool {
+    memchr::memmem::find(bytes, b"<system-reminder>").is_some()
+        || memchr::memmem::find(bytes, b"stopped by a safety classifier").is_some()
+        || memchr::memmem::find(bytes, b"Output token limit hit").is_some()
+}
+
+fn is_mid_turn_synthetic_user_json(json: &str) -> bool {
+    may_hold_synthetic_user_marker(json.as_bytes())
+        && serde_json::from_str::<Message>(json)
+            .is_ok_and(|message| is_mid_turn_synthetic_user_message(&message))
+}
+
+pub(crate) fn is_mid_turn_synthetic_user_message(message: &Message) -> bool {
+    synthetic_user(message, true)
+}
+
+fn synthetic_user(message: &Message, include_recovery: bool) -> bool {
+    !message.content.is_empty()
+        && message.content.iter().all(|block| match block {
             ContentBlock::Text { text, .. } => {
                 (text.starts_with(super::DEVELOPER_NOTICE_OPEN)
                     && text.ends_with(super::DEVELOPER_NOTICE_CLOSE))
-                    || text == super::REFUSAL_CONTINUATION
-                    || text == super::OUTPUT_LIMIT_CONTINUATION
-                    || text == super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+                    || is_synthetic_continuation_text(text)
+                    || (include_recovery && text == super::REFUSAL_RECOVERY)
             }
             _ => false,
         })
 }
 
-pub(super) fn strip_closed_thinking(messages: &mut History) {
+fn oldest_recovery_round(
+    history: &[HistoryMessage],
+    cursor: &super::Cursor,
+) -> Option<std::ops::Range<usize>> {
+    let mut replies = history
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role() == Role::Assistant)
+        .peekable();
+    let model_round =
+        |message: &HistoryMessage| cursor.steers == 0 || !tool_use_ids(message).is_empty();
+    let last_prior = replies
+        .clone()
+        .filter(|(_, message)| model_round(message))
+        .nth_back(cursor.index as usize)
+        .map(|(at, _)| at);
+    while let Some((first, call)) = replies.next() {
+        let calls = tool_use_ids(call);
+        if calls.is_empty() {
+            if last_prior.is_some() {
+                return Some(0..first + 1);
+            }
+            continue;
+        }
+        if last_prior == Some(first) {
+            return None;
+        }
+        let &(next, _) = replies.peek()?;
+        let results = &history[first + 1..next];
+        let answered = calls.iter().all(|id| {
+            results.iter().any(|message| {
+                message.any_block(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id
+                    )
+                })
+            })
+        });
+        if !answered {
+            return None;
+        }
+        if last_prior.is_none() {
+            if !replies.any(|(_, message)| model_round(message)) {
+                return None;
+            }
+            if crate::sim::mutated(crate::sim::Mutation::SplitRecoveryAtUser)
+                && let Some((next_user, _)) = history
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.user_turn_start())
+                    .nth(1)
+            {
+                return Some(0..next_user);
+            }
+            return Some(first..next);
+        }
+    }
+    None
+}
+
+pub(super) fn trim_recovery_summary(messages: &mut History, cursor: &super::Cursor) -> bool {
+    let Some((_instructions, history)) = messages.split_last() else {
+        return false;
+    };
+    let Some(round) = oldest_recovery_round(history, cursor) else {
+        return false;
+    };
+    messages.vec_mut().drain(round);
+    true
+}
+
+fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
+    let marks = message.0.marks.load(Ordering::Acquire);
+    if marks & SYNTHETIC_USER_KNOWN != 0 {
+        return marks & SYNTHETIC_USER != 0;
+    }
+    assert!(
+        !message.is_unloaded(),
+        "an unloaded stored message records synthetic-user status before unloading"
+    );
+    let synthetic = if message.role() != Role::User {
+        false
+    } else if let Some(typed) = message.0.typed_loaded() {
+        is_mid_turn_synthetic_user_message(&typed)
+    } else {
+        message
+            .with_json(is_mid_turn_synthetic_user_json)
+            .unwrap_or_else(|_| is_mid_turn_synthetic_user_message(&message.view()))
+    };
+    let bit = if synthetic { SYNTHETIC_USER } else { 0 };
+    message
+        .0
+        .marks
+        .fetch_or(SYNTHETIC_USER_KNOWN | bit, Ordering::AcqRel);
+    synthetic
+}
+
+pub(crate) fn classify_elision_kind(
+    role: Role,
+    has_tool_use: bool,
+    is_turn_start: bool,
+    is_mid_turn_user: bool,
+) -> nanocode_image::ElisionMessageKind {
+    use nanocode_image::ElisionMessageKind;
+    match role {
+        Role::System => ElisionMessageKind::System,
+        Role::Assistant if has_tool_use => ElisionMessageKind::ToolUseReply,
+        Role::Assistant => ElisionMessageKind::FinalReply,
+        Role::User if !is_turn_start => {
+            if crate::sim::mutated(crate::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary) {
+                ElisionMessageKind::FinalReply
+            } else {
+                ElisionMessageKind::ToolResults
+            }
+        }
+        Role::User if is_mid_turn_user => {
+            if crate::sim::mutated(crate::sim::Mutation::ImageElisionBlocksNoticeTurnStart) {
+                ElisionMessageKind::ToolResults
+            } else {
+                ElisionMessageKind::MidTurnUser
+            }
+        }
+        Role::User => ElisionMessageKind::TurnStart,
+    }
+}
+
+pub(crate) fn classify_packed_index_for_elision(
+    index: &[u8],
+    json_len: usize,
+) -> Option<nanocode_image::ElisionMessageKind> {
+    let mut reader = IndexReader(index);
+    let head = reader.head(u32::try_from(json_len).ok())?;
+    if head.role == Role::User && head.turn_start {
+        return None;
+    }
+    let words = u32::from(head.stored_words);
+    let has_tool_use = head.role == Role::Assistant
+        && (words & (1 << 6)) != 0
+        && reader.results().is_some()
+        && reader.tool_uses().is_some_and(|uses| !uses.is_empty());
+    Some(classify_elision_kind(
+        head.role,
+        has_tool_use,
+        head.turn_start,
+        false,
+    ))
+}
+
+pub(crate) fn classify_json_for_elision(
+    json: &str,
+    words: u32,
+) -> nanocode_image::ElisionMessageKind {
+    let bytes = json.as_bytes();
+    let role = if memchr::memmem::find(bytes, br#""role":"assistant""#).is_some() {
+        Role::Assistant
+    } else if memchr::memmem::find(bytes, br#""role":"system""#).is_some() {
+        Role::System
+    } else {
+        Role::User
+    };
+    match role {
+        Role::System => classify_elision_kind(Role::System, false, false, false),
+        Role::Assistant => {
+            let has_tool_use = (words & (1 << 6)) != 0
+                && memchr::memmem::find(bytes, br#""type":"tool_use""#).is_some();
+            classify_elision_kind(Role::Assistant, has_tool_use, false, false)
+        }
+        Role::User => {
+            let has_tool_result = (words & (1 << 5)) != 0
+                && memchr::memmem::find(bytes, br#""type":"tool_result""#).is_some();
+            if has_tool_result {
+                if let Ok(message) = serde_json::from_str::<Message>(json) {
+                    let is_turn_start = crate::is_user_turn_start(&message);
+                    let is_mid_turn = is_turn_start && is_mid_turn_synthetic_user_message(&message);
+                    return classify_elision_kind(Role::User, false, is_turn_start, is_mid_turn);
+                }
+                return classify_elision_kind(Role::User, false, false, false);
+            }
+            let is_mid_turn = is_mid_turn_synthetic_user_json(json);
+            classify_elision_kind(Role::User, false, true, is_mid_turn)
+        }
+    }
+}
+
+pub(super) fn classify_message_for_elision(
+    message: &HistoryMessage,
+) -> nanocode_image::ElisionMessageKind {
+    let role = message.role();
+    match role {
+        Role::System => classify_elision_kind(Role::System, false, false, false),
+        Role::Assistant => {
+            let has_tool_use = message.mentions("tool_use")
+                && match message.stored_tool_uses() {
+                    Some(ids) => !ids.is_empty(),
+                    None => {
+                        assert!(
+                            !message.is_unloaded(),
+                            "an unloaded assistant carries stored_tool_uses"
+                        );
+                        message.any_block(|block| matches!(block, ContentBlock::ToolUse { .. }))
+                    }
+                };
+            classify_elision_kind(Role::Assistant, has_tool_use, false, false)
+        }
+        Role::User => {
+            let is_turn_start = message.user_turn_start();
+            let is_mid_turn = is_turn_start && is_mid_turn_synthetic_user(message);
+            classify_elision_kind(Role::User, false, is_turn_start, is_mid_turn)
+        }
+    }
+}
+
+pub(super) fn finished_turns_end(messages: &[HistoryMessage]) -> usize {
+    let kinds: Vec<nanocode_image::ElisionMessageKind> =
+        messages.iter().map(classify_message_for_elision).collect();
+    nanocode_image::finished_turns_end(&kinds)
+}
+
+pub(super) fn closed_turns_end(messages: &[HistoryMessage]) -> usize {
     let old_heuristic = |message: &HistoryMessage| {
         message.role() == Role::User
             && message.any_block(|block| !matches!(block, ContentBlock::ToolResult { .. }))
@@ -3743,58 +4055,117 @@ pub(super) fn strip_closed_thinking(messages: &mut History) {
     } else {
         messages
             .iter()
-            .rposition(|message| message.user_turn_start() && !is_mid_turn_synthetic_user(message))
+            .rposition(|message| {
+                message.user_turn_start()
+                    && (!is_mid_turn_synthetic_user(message)
+                        || !synthetic_user(&message.view(), false))
+            })
             .or_else(|| messages.iter().rposition(HistoryMessage::user_turn_start))
             .or_else(|| messages.iter().rposition(old_heuristic))
     };
-    let Some(open) = open else {
-        return;
-    };
-    strip_thinking_before(messages, open);
+    open.unwrap_or(0)
 }
 
 pub(super) fn strip_thinking(messages: &mut History) {
-    strip_thinking_before(messages, messages.len());
+    strip_thinking_before(messages, messages.len(), None);
 }
 
-fn holds_thinking(message: &HistoryMessage) -> bool {
-    message.mentions("thinking")
-        && message.any_block(|block| {
+fn thinking_candidates(
+    messages: &[HistoryMessage],
+) -> impl Iterator<Item = (usize, &HistoryMessage)> {
+    messages.iter().enumerate().filter(|(_, message)| {
+        message.mentions("thinking")
+            || (!message.is_effort_update() && !message.layout().has_cacheable_block())
+    })
+}
+
+#[derive(Default)]
+struct ThinkingEdits {
+    replacements: Vec<(usize, HistoryMessage)>,
+    removed: Vec<usize>,
+}
+
+fn remove_indices<T>(items: &mut Vec<T>, indices: &[usize]) {
+    let mut removed = indices.iter().copied().peekable();
+    let mut index = 0;
+    items.retain(|_| {
+        let keep = removed.next_if_eq(&index).is_none();
+        index += 1;
+        keep
+    });
+    assert!(removed.next().is_none());
+}
+
+impl ThinkingEdits {
+    fn inspect(&mut self, index: usize, message: &HistoryMessage) {
+        let view = message.view();
+        let thinking = |block: &ContentBlock| {
             matches!(
                 block,
                 ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
             )
-        })
+        };
+        if view.content.iter().all(thinking) && !message.is_effort_update() {
+            self.removed.push(index);
+        } else if view.content.iter().any(thinking) {
+            let cleaned = Message {
+                role: view.role,
+                content: view
+                    .content
+                    .iter()
+                    .filter(|block| !thinking(block))
+                    .cloned()
+                    .collect(),
+                output_config: view.output_config.clone(),
+            };
+            self.replacements.push((index, cleaned.into()));
+        }
+    }
+
+    fn apply(self, messages: &mut History, sources: Option<&mut Vec<u64>>) {
+        for (index, replacement) in self.replacements {
+            messages.replace_at(index, replacement);
+        }
+        if self.removed.is_empty() {
+            return;
+        }
+        remove_indices(messages.vec_mut(), &self.removed);
+        if let Some(sources) = sources {
+            remove_indices(sources, &self.removed);
+            assert_eq!(sources.len(), messages.len());
+        }
+    }
 }
 
-fn strip_thinking_before(messages: &mut History, end: usize) {
-    if !messages[..end].iter().any(|message| {
-        holds_thinking(message)
-            || (message.view().content.is_empty() && !message.is_effort_update())
-    }) {
-        return;
+pub(super) fn strip_thinking_before(
+    messages: &mut History,
+    end: usize,
+    sources: Option<&mut Vec<u64>>,
+) {
+    let mut edits = ThinkingEdits::default();
+    for (index, message) in thinking_candidates(&messages[..end]) {
+        edits.inspect(index, message);
     }
-    let messages = messages.vec_mut();
-    let mut current = messages.split_off(end);
-    messages.retain_mut(|message| {
-        if message.mentions("thinking")
-            && message.any_block(|block| {
-                matches!(
-                    block,
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-                )
-            })
-        {
-            message.make_mut().content.retain(|block| {
-                !matches!(
-                    block,
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-                )
-            });
+    edits.apply(messages, sources);
+}
+
+impl super::State {
+    pub(super) async fn strip_stored_thinking(
+        &self,
+        messages: &mut History,
+        end: usize,
+        sources: Option<&mut Vec<u64>>,
+    ) -> super::Result<()> {
+        let mut edits = ThinkingEdits::default();
+        for (index, message) in thinking_candidates(&messages[..end]) {
+            let read = message.snapshot();
+            let loaded = self.load_stored(std::slice::from_ref(&read)).await?;
+            edits.inspect(index, &read);
+            Self::unload_stored(loaded);
         }
-        !message.view().content.is_empty() || message.is_effort_update()
-    });
-    messages.append(&mut current);
+        edits.apply(messages, sources);
+        Ok(())
+    }
 }
 
 struct IndexReader<'a>(&'a [u8]);
@@ -4047,6 +4418,18 @@ impl HistoryMessage {
         if json.is_none() && cold.is_none() {
             return None;
         }
+        let synthetic_marks = if role != Role::User || !turn_start {
+            SYNTHETIC_USER_KNOWN
+        } else if let Some(json) = &json {
+            SYNTHETIC_USER_KNOWN
+                | if is_mid_turn_synthetic_user_json(json) {
+                    SYNTHETIC_USER
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
         let stored = Stored {
             key: key.map_or_else(OnceLock::new, OnceLock::from),
             length: known_length.map_or_else(OnceLock::new, OnceLock::from),
@@ -4088,11 +4471,9 @@ impl HistoryMessage {
         });
         let entry = Entry {
             hot: SwapOption::new(Some(Arc::clone(&hot))),
-            external_chunk: SwapOption::empty(),
-            external_start: AtomicU32::new(0),
-            external_end: AtomicU32::new(0),
+            external: SwapOption::empty(),
             flags: AtomicU32::new(flags),
-            marks: AtomicU32::new(words | STORED_MARK),
+            marks: AtomicU32::new(words | STORED_MARK | synthetic_marks),
         };
         if let Some(res) = hot.results.get() {
             entry.record_results_meta(res);

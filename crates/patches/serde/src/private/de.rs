@@ -3105,6 +3105,9 @@ where
     where
         V: Visitor<'de>,
     {
+        if fields.is_empty() {
+            return self.deserialize_map(visitor);
+        }
         visitor.visit_map(FlatStructAccess {
             iter: self.0.iter_mut(),
             pending_content: None,

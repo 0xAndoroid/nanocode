@@ -1,18 +1,23 @@
 use crate::__private::model_contract as model_tool_contract;
 use crate::__private::try_model_contract as try_model_tool_contract;
+mod audio;
 mod continuation;
 pub(crate) mod facts;
 mod images;
 mod lifecycle;
+mod pdf;
 pub(crate) mod responses;
 mod side;
 mod state;
 mod tool_calls;
 mod turn;
 
+use audio::*;
 use continuation::ExecutionPhase;
 use images::*;
 use lifecycle::*;
+pub(crate) use lifecycle::{context_budget, set_compaction_trigger};
+use pdf::*;
 use responses::*;
 pub(crate) use state::ContinuationPolicy;
 use state::*;
@@ -54,7 +59,7 @@ use super::{
     ModelCallFailed, ModelCallStarted, ModelCallTiming, RunError, RunStarted, RunStats, RunSteered,
     ToolCallArguments, ToolCallEvent, ToolNotificationEvent, ToolResultEvent, WarmupCompleted,
     WarmupFailed, WarmupStarted,
-    context::{ContextBaseline, ContextSnapshot, ContextState},
+    context::{ContextBaseline, ContextState},
     display_endpoint, elapsed_ns,
     input::{
         BudgetPhase, context_notice, custom_tool_notification, custom_tool_output,
@@ -70,6 +75,10 @@ use crate::{
     prompt_cache::ModelPromptCache,
     usage::TurnUsage,
 };
+use nanocode_agent_core::backend::{
+    CompactionContent, CompactionResult, CompactionStatus, ContextBudget, EncryptedCompaction,
+    StagedToolDescription,
+};
 use nanocode_code_mode::contract::{HistorySource, SharedHistory};
 use nanocode_tool_host::{
     ToolContext, Tools,
@@ -79,7 +88,18 @@ use nanocode_tool_host::{
     runtime::{OwnedToolContext, ToolRuntime, ToolRuntimeControl},
 };
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Interrupt {
+    #[default]
+    Enabled,
+    Settling,
+    Latched,
+}
+
 pub(crate) struct ModelRun {
+    pub(crate) transient: bool,
+    pub(crate) compact_instructions: Option<String>,
+    interrupt: Arc<nanocode_sync::Atom<Interrupt>>,
     events: EventSink,
     provider_session_id: Arc<str>,
     config: Arc<ModelConfig>,
@@ -123,7 +143,6 @@ pub(crate) struct ModelRun {
 
 pub(crate) struct TurnSteering {
     pub(crate) preempt: watch::Receiver<u64>,
-    pub(crate) instant_tool_steering: bool,
     pub(crate) receiver: crate::agent::execution::SteerQueue,
     pub(crate) retained: Vec<QueuedSteer>,
     pub(crate) model_call_index: Arc<std::sync::atomic::AtomicU32>,
@@ -151,7 +170,7 @@ pub(crate) enum ModelTurnOutcome {
 }
 
 pub(crate) enum ModelCompactOutcome {
-    Completed(ModelCheckpoint),
+    Completed(ModelCheckpoint, PendingCompact),
     Cancelled(ModelCheckpoint),
     Failed {
         error: NanocodeError,
@@ -167,10 +186,12 @@ pub(crate) struct CompletedModelTurn {
 
 #[derive(Clone)]
 pub(crate) struct ModelCheckpoint {
+    pub(crate) host_binding: Option<StagedToolDescription>,
     workspace: String,
     provider_session_id: Arc<str>,
     conversation: ConversationState,
     request_prefix: Arc<[ResponseItem]>,
+    prefix_settings: Option<Arc<str>>,
     prompt_cache_key: Arc<str>,
     preserve_inherited_delta: bool,
     global_instructions: Option<Arc<str>>,
@@ -193,11 +214,16 @@ pub(crate) struct HistoryCheckpoint {
     pub(crate) prompt_cache_key: Arc<str>,
     pub(crate) context_baseline: Option<ContextBaseline>,
     pub(crate) reasoning: crate::reasoning::ReasoningState,
+    pub(crate) context_step: u8,
 }
 
 impl ModelCheckpoint {
     pub(crate) fn adopt_provider_session(&mut self, provider_session_id: Arc<str>) {
         self.provider_session_id = provider_session_id;
+    }
+
+    pub(crate) fn rekey(&mut self, prompt_cache_key: Arc<str>) {
+        self.prompt_cache_key = prompt_cache_key;
     }
 
     pub(crate) fn workspace(&self) -> &str {
@@ -209,6 +235,14 @@ impl ModelCheckpoint {
 
     pub(crate) const fn shared_request_prefix(&self) -> &Arc<[ResponseItem]> {
         &self.request_prefix
+    }
+
+    pub(crate) fn prefix_settings(&self) -> Option<&str> {
+        self.prefix_settings.as_deref()
+    }
+
+    pub(crate) fn restore_prefix_settings(&mut self, settings: Option<Arc<str>>) {
+        self.prefix_settings = settings;
     }
 
     pub(crate) fn prompt_cache_key(&self) -> &str {
@@ -223,12 +257,20 @@ impl ModelCheckpoint {
         self.conversation.managed.client_authored()
     }
 
+    pub(crate) const fn context_step(&self) -> u8 {
+        self.conversation.context_step
+    }
+
     pub(crate) const fn reasoning(&self) -> &crate::reasoning::ReasoningState {
         &self.conversation.reasoning
     }
 
     pub(crate) fn restore_reasoning(&mut self, reasoning: crate::reasoning::ReasoningState) {
         self.conversation.reasoning = reasoning;
+    }
+
+    pub(crate) fn active_context_tokens(&self) -> u64 {
+        self.conversation.active_context_tokens()
     }
 
     pub(crate) fn context_usage(&self) -> crate::session::ContextUsage {
@@ -273,6 +315,7 @@ impl ModelCheckpoint {
         context_baseline: Option<ContextBaseline>,
         continuation: Option<(&str, usize)>,
         continuation_policy: Option<ContinuationPolicy>,
+        context_step: u8,
     ) -> Result<Self> {
         let context_baseline =
             context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct(&history));
@@ -282,6 +325,7 @@ impl ModelCheckpoint {
             loaded,
             continuation,
             continuation_policy,
+            context_step,
         )?;
         conversation
             .managed
@@ -291,6 +335,8 @@ impl ModelCheckpoint {
             provider_session_id,
             conversation,
             request_prefix,
+            host_binding: None,
+            prefix_settings: None,
             prompt_cache_key,
             preserve_inherited_delta: false,
             global_instructions,
@@ -305,7 +351,7 @@ impl ModelCheckpoint {
     pub(crate) fn resume_history(
         workspace: String,
         provider_session_id: Arc<str>,
-        request_prefix: Arc<[ResponseItem]>,
+        mut request_prefix: Arc<[ResponseItem]>,
         prompt_cache_key: Arc<str>,
         canonical_context: ResponseItem,
         loaded: ResponseHistory,
@@ -314,6 +360,7 @@ impl ModelCheckpoint {
         context_baseline: Option<ContextBaseline>,
         continuation: Option<(&str, usize)>,
         continuation_policy: Option<ContinuationPolicy>,
+        context_step: u8,
     ) -> Result<Self> {
         let context_baseline =
             context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct_iter(&loaded));
@@ -322,7 +369,9 @@ impl ModelCheckpoint {
             loaded,
             continuation,
             continuation_policy,
+            context_step,
         )?;
+        conversation.restore_tool_prefix(Arc::make_mut(&mut request_prefix));
         conversation
             .managed
             .restore_client_authored(client_authored);
@@ -331,6 +380,8 @@ impl ModelCheckpoint {
             provider_session_id,
             conversation,
             request_prefix,
+            host_binding: None,
+            prefix_settings: None,
             prompt_cache_key,
             preserve_inherited_delta: false,
             global_instructions,
@@ -395,6 +446,9 @@ impl ModelRun {
             deadline: None,
             finish_check: false,
             root: false,
+            transient: false,
+            compact_instructions: None,
+            interrupt: Arc::default(),
             images: ImageHistory::default(),
             compaction_thinking: None,
             defaults: None,
@@ -460,8 +514,10 @@ impl ModelRun {
             transport_baseline: TransportStatsSnapshot::default(),
             session: Some(ModelSessionState {
                 workspace: checkpoint.workspace,
-                tools: runtime,
+                tools: Arc::new(runtime),
+                host_binding: checkpoint.host_binding,
                 factory,
+                prefix_settings: checkpoint.prefix_settings,
                 conversation: checkpoint.conversation,
                 context,
                 preserve_inherited_delta: checkpoint.preserve_inherited_delta,
@@ -486,6 +542,9 @@ impl ModelRun {
             deadline: None,
             finish_check: false,
             root: false,
+            transient: false,
+            compact_instructions: None,
+            interrupt: Arc::default(),
             images: ImageHistory::default(),
             compaction_thinking: None,
             defaults: None,
@@ -518,6 +577,12 @@ impl ModelRun {
 
     pub(crate) const fn set_compaction_thinking(&mut self, thinking: Option<Thinking>) {
         self.compaction_thinking = thinking;
+    }
+
+    pub(crate) fn set_compaction_trigger(&mut self, trigger: Option<u64>) {
+        if self.config.auto_compact_token_limit != trigger {
+            Arc::make_mut(&mut self.config).auto_compact_token_limit = trigger;
+        }
     }
 
     pub(crate) const fn set_defaults(&mut self, defaults: crate::durability::Settings) {
@@ -562,6 +627,17 @@ impl ModelRun {
         if let Some(tools) = &self.active_tools {
             tools.cancel().await;
         }
+    }
+
+    pub(crate) fn instructions_drift(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let changed = nanocode_agent_core::instructions_changed(
+            prefix_instructions(session.factory.profile().prefix())?,
+            &self.config.base_system_prompt(),
+        )?;
+        (crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
+            || !self.developer_notice_current(nanocode_agent_core::INSTRUCTIONS_CHANGED, &changed))
+        .then_some(changed)
     }
 
     pub(crate) fn developer_notice_current(&self, prefix: &str, text: &str) -> bool {
@@ -641,6 +717,8 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            host_binding: session.host_binding.clone(),
+            prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
             global_instructions: self.global_instructions.clone(),
@@ -679,6 +757,7 @@ impl ModelRun {
                 .unwrap_or(&workspace),
             &self.config,
             &self.tools,
+            Arc::clone(self.context_source.session_context()),
         );
         let Ok(factory) = self.attempt_factory(&tools) else {
             return;
@@ -713,6 +792,7 @@ impl ModelRun {
             self.context_source.working_directory().unwrap_or(workspace),
             &self.config,
             &self.tools,
+            Arc::clone(self.context_source.session_context()),
         );
         let factory = self.attempt_factory(&tools)?;
         Ok((tools, factory))
@@ -741,6 +821,8 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            host_binding: session.host_binding.clone(),
+            prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
             global_instructions: self.global_instructions.clone(),
@@ -763,6 +845,7 @@ impl ModelRun {
                 .unwrap_or(&workspace),
             &self.config,
             &self.tools,
+            Arc::clone(self.context_source.session_context()),
         );
         let factory = self.attempt_factory(&tools)?;
         let context = ContextState::new(selected_agents_md, ContextBaseline::Missing);
@@ -775,8 +858,13 @@ impl ModelRun {
             .full_item();
         Ok(ModelSessionState {
             workspace,
-            tools,
+            host_binding: tools.current_host_binding(self.events.request_id()),
+            tools: Arc::new(tools),
             factory,
+            prefix_settings: live_prefix_settings(
+                &self.config,
+                &self.context_source.session_context().settings,
+            ),
             conversation: ConversationState::empty(canonical_context),
             context,
             preserve_inherited_delta: false,
@@ -791,7 +879,10 @@ impl ModelRun {
             &self.prompt_cache,
             self.model,
             tools,
-            &self.config,
+            (
+                &self.config,
+                &self.context_source.session_context().settings,
+            ),
         )
         .map(|factory| factory.with_transport_fallback(&self.transport_fallback))
     }
@@ -804,8 +895,25 @@ impl ModelRun {
     }
 }
 
-pub(crate) const fn spawned_tool_output_tokens(model: Model) -> usize {
-    history_tool_output_tokens(model, tool_output_tokens(model, None))
+pub(super) fn live_prefix_settings(
+    config: &ModelConfig,
+    settings: &nanocode_home::SessionSettings,
+) -> Option<Arc<str>> {
+    use crate::builtin_tools::codex_web_mode;
+    let pinned = nanocode_agent_core::pinned_settings(settings)?;
+    if settings.python_only != Some(true) {
+        return Some(pinned.into());
+    }
+    let web = codex_web_mode(true, config, config.model, settings);
+    Some(
+        serde_json::to_string(&(pinned, web))
+            .expect("settings and web mode serialize")
+            .into(),
+    )
+}
+
+pub(crate) fn spawned_tool_output_tokens(model: Model) -> usize {
+    history_tool_output_tokens(model, tool_output_tokens(model, None), None)
 }
 
 fn code_only_checkpoint(mut checkpoint: ModelCheckpoint, runtime: &ToolRuntime) -> ModelCheckpoint {
@@ -863,6 +971,7 @@ pub(crate) fn prepare_checkpoint(
             .unwrap_or_else(|| checkpoint.workspace()),
         config,
         tools,
+        Arc::clone(context_source.session_context()),
     );
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
@@ -887,7 +996,20 @@ pub(crate) fn prepare_resumed_checkpoint(
         checkpoint.preserve_inherited_delta = false;
     }
 
-    if !config.store_responses {
+    let replaced = tools.replacement_workspace().is_some();
+    if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
+        snapshot.environment = None;
+    }
+    let live_settings = live_prefix_settings(config, &context_source.session_context().settings);
+    let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+        && nanocode_agent_core::settings_repin(
+            checkpoint.prefix_settings.as_deref(),
+            live_settings.as_deref(),
+        );
+    let refresh = repin
+        || (crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+            && (replaced || context_source.session_context().settings.overrides_prefix()));
+    if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
         checkpoint.preserve_inherited_delta = false;
     }
@@ -900,18 +1022,29 @@ pub(crate) fn prepare_resumed_checkpoint(
                 .is_some()
             && checkpoint.conversation.managed.delta_start()
                 < checkpoint.conversation.managed.history().len();
-    checkpoint.global_instructions = context_source
-        .global_instructions()
-        .or(checkpoint.global_instructions);
+    checkpoint.global_instructions = context_source.global_instructions().or({
+        if replaced {
+            None
+        } else {
+            checkpoint.global_instructions
+        }
+    });
     let runtime = tool_runtime(
         context_source
             .working_directory()
             .unwrap_or_else(|| checkpoint.workspace()),
         config,
         tools,
+        Arc::clone(context_source.session_context()),
     );
-    if checkpoint.request_prefix.is_empty() {
-        let tool_specs = model_tools(&runtime, config, config.model, session_id);
+    if refresh || checkpoint.request_prefix.is_empty() {
+        let tool_specs = model_tools(
+            &runtime,
+            config,
+            config.model,
+            session_id,
+            &context_source.session_context().settings,
+        );
         checkpoint.request_prefix = request_profile(
             session_id,
             checkpoint.prompt_cache_key(),
@@ -922,6 +1055,7 @@ pub(crate) fn prepare_resumed_checkpoint(
             config.headless_tuning(),
         )?
         .shared_prefix();
+        checkpoint.prefix_settings = live_settings;
     }
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
@@ -932,6 +1066,20 @@ pub(crate) fn prepare_resumed_checkpoint(
         runtime,
         context_source,
         selected_agents_md,
+    })
+}
+
+fn prefix_instructions(prefix: &[ResponseItem]) -> Option<&str> {
+    prefix.iter().find_map(|item| match item {
+        ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+            ..
+        } => match content.as_slice() {
+            [ContentItem::InputText { text }] => Some(&**text),
+            _ => None,
+        },
+        _ => None,
     })
 }
 
@@ -951,6 +1099,7 @@ pub(crate) fn prepare_history_checkpoint(
         prompt_cache_key,
         context_baseline,
         reasoning,
+        context_step,
     } = resume;
     let selected_agents_md = context_source
         .project_instructions(&workspace)
@@ -959,8 +1108,15 @@ pub(crate) fn prepare_history_checkpoint(
         context_source.working_directory().unwrap_or(&workspace),
         config,
         tools,
+        Arc::clone(context_source.session_context()),
     );
-    let tool_specs = model_tools(&runtime, config, config.model, session_id);
+    let tool_specs = model_tools(
+        &runtime,
+        config,
+        config.model,
+        session_id,
+        &context_source.session_context().settings,
+    );
     let request_prefix = request_profile(
         session_id,
         prompt_cache_key.as_ref(),
@@ -984,7 +1140,12 @@ pub(crate) fn prepare_history_checkpoint(
         context_baseline,
         None,
         None,
+        context_step,
     )?;
+    checkpoint.restore_prefix_settings(live_prefix_settings(
+        config,
+        &context_source.session_context().settings,
+    ));
     checkpoint.restore_reasoning(reasoning);
     let checkpoint = code_only_checkpoint(checkpoint, &runtime);
     Ok(PreparedCheckpoint {

@@ -22,6 +22,9 @@ pub(super) fn exec(
         .reduce(|prompt, piped| format!("{prompt}\n{piped}"))
         .ok_or("exec requires a prompt, as an argument or on stdin")?;
         if let Some(count) = args.attempts {
+            if args.remote.replaces_workspace() {
+                return Err("--attempts cannot copy a replacement workspace".into());
+            }
             let piped = piped.filter(|piped| !piped.trim().is_empty());
             return attempts::run(&args, count, piped)
                 .boxed()
@@ -127,6 +130,9 @@ fn run(
                 (agent, events, Vec::new())
             }
         };
+        if args.json {
+            stream::write_session_started(std::io::stdout().lock(), agent.session_id())?;
+        }
         if let Some(reason) = host.runtime.computer_use_unavailable() {
             eprintln!("nanocode: computer use unavailable, continuing without it: {reason}");
         }

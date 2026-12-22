@@ -8,6 +8,9 @@ use serde_json::Value;
 
 use crate::embedded::{HostFuture, NestedToolCall};
 
+#[path = "code_mode/images.rs"]
+mod images;
+
 pub struct CodeModeToolObservation<'a> {
     pub call: &'a NestedToolCall,
     pub process_trace: Option<&'a ToolProcessTraceWire>,
@@ -89,8 +92,7 @@ fn live_entry(entries: &Entries, digest: u64, tool: &Value) -> Option<Arc<Value>
 
 pub fn shared_tool_metadata(tools: impl IntoIterator<Item = Value>) -> Arc<[Arc<Value>]> {
     let (state, entries) = &*ENTRIES;
-    let tools = tools
-        .into_iter()
+    let tools = images::with_reader(tools)
         .map(|tool| (state.hash_one(&tool), tool))
         .collect::<Vec<_>>();
     let found = entries.read(|entries| {

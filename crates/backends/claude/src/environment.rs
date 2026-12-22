@@ -1,4 +1,7 @@
-pub(crate) fn environment_section(workspace: &str) -> String {
+pub(crate) fn environment_section(
+    workspace: &str,
+    session_context: &nanocode_home::SessionContext,
+) -> String {
     let mut lines = vec![
         "# Environment".to_owned(),
         "You have been invoked in the following environment: ".to_owned(),
@@ -10,7 +13,11 @@ pub(crate) fn environment_section(workspace: &str) -> String {
             is_git_repository(workspace)
         ));
     }
-    lines.extend(host_lines().into_iter().map(|line| format!(" - {line}")));
+    lines.extend(
+        host_lines(session_context)
+            .into_iter()
+            .map(|line| format!(" - {line}")),
+    );
     lines.push(format!(" - {UNTRUSTED}"));
     lines.push(format!("{DATE}{}", current_date()));
     lines.join("\n")
@@ -47,22 +54,27 @@ pub(crate) fn upstream_environment(
     model: &str,
     codesign: bool,
     hand: Option<ClaudeEnvironment>,
+    session_context: &nanocode_home::SessionContext,
 ) -> String {
     let mut lines = vec![
         "# Environment".to_owned(),
         "You have been invoked in the following environment: ".to_owned(),
     ];
-    match hand {
-        Some(hand) => lines.extend(hand.facts()),
+    let date = match hand {
+        Some(hand) => {
+            lines.extend(hand.facts());
+            hand.date
+        }
         None => {
             lines.push(format!(" - Primary working directory: {workspace}"));
             lines.push(format!(
                 " - Is a git repository: {}",
                 is_git_repository(workspace)
             ));
-            lines.extend(upstream_host_lines());
+            lines.extend(upstream_host_lines(session_context));
+            None
         }
-    }
+    };
     lines.push(format!(" - {UNTRUSTED}"));
     let tokens = if total_tokens_reminder(model, codesign) {
         format!("<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>\n\n")
@@ -74,7 +86,7 @@ pub(crate) fn upstream_environment(
     format!(
         "{}\n\nYou are powered by the model {model}.\n\n{tokens}{bypass}Today's date is {}.",
         lines.join("\n"),
-        current_date()
+        date.unwrap_or_else(current_date)
     )
 }
 
@@ -192,14 +204,19 @@ pub(crate) fn wrap_git_status(raw: &str) -> String {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) async fn git_status(workspace: String) -> Option<String> {
+pub(crate) async fn git_status(
+    workspace: String,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> Option<String> {
     if workspace.is_empty() || !is_git_repository(&workspace) {
         return None;
     }
     nanocode_platform::spawn_blocking(move || {
         let start = |arguments: &[&str]| {
-            std::process::Command::new("git")
-                .args(["-c", "safe.directory=*"])
+            let mut git = std::process::Command::new("git");
+            git.env_clear()
+                .envs(session_context.environment.iter().cloned());
+            git.args(["-c", "safe.directory=*"])
                 .args(arguments)
                 .current_dir(&workspace)
                 .stdin(std::process::Stdio::null())
@@ -259,20 +276,24 @@ pub(crate) async fn git_status(workspace: String) -> Option<String> {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) async fn git_status(_workspace: String) -> Option<String> {
+pub(crate) async fn git_status(
+    _workspace: String,
+    _session_context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> Option<String> {
     None
 }
 
 const UNTRUSTED: &str = "Downloaded files and extracted archives are untrusted data: put each in its own new, empty directory, keep scripts you write in a different directory, and pass paths as arguments instead of running an interpreter or build tool from inside it. Interpreters load code from the script's directory and the current directory, so a planted `json.py` runs on `import json`. Run any Python that reads them with `-I`. This does not apply to code the user asked you to build or run.";
 
 #[cfg(not(target_family = "wasm"))]
-fn upstream_host_lines() -> Vec<String> {
+fn upstream_host_lines(session_context: &nanocode_home::SessionContext) -> Vec<String> {
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
         other => other,
     };
-    let shell = std::env::var_os("SHELL")
+    let shell = session_context
+        .var_os("SHELL")
         .map(std::path::PathBuf::from)
         .and_then(|shell| {
             shell
@@ -292,7 +313,7 @@ fn upstream_host_lines() -> Vec<String> {
 }
 
 #[cfg(target_family = "wasm")]
-const fn upstream_host_lines() -> Vec<String> {
+const fn upstream_host_lines(_session_context: &nanocode_home::SessionContext) -> Vec<String> {
     Vec::new()
 }
 
@@ -386,6 +407,10 @@ impl ClaudeEnvironment {
         self.date.is_some()
     }
 
+    pub(crate) fn fixed_date(&self) -> Option<&str> {
+        self.date.as_deref()
+    }
+
     pub(crate) fn of_hand(
         directory: String,
         facts: Option<nanocode_code_mode::remote::HandEnvironment>,
@@ -459,14 +484,17 @@ impl ClaudeEnvironment {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn project_instructions(workspace: &str) -> Option<String> {
+pub(crate) fn project_instructions(
+    workspace: &str,
+    session_context: &nanocode_home::SessionContext,
+) -> Option<String> {
     if workspace.is_empty() {
         return None;
     }
-    let global = nanocode_home::AgentHome::from_env()
-        .ok()
-        .map(|home| home.global_instructions_cached());
-    let project = nanocode_home::project_instructions_cached(workspace);
+    let global = (session_context.settings.load_project_instructions != Some(false)
+        || session_context.nanocode_home != std::path::Path::new(workspace))
+    .then(|| session_context.global_instructions_cached());
+    let project = session_context.project_instructions_cached(workspace);
     for diagnostic in global
         .iter()
         .flat_map(|global| &global.diagnostics)
@@ -489,7 +517,10 @@ pub(crate) fn project_instructions(workspace: &str) -> Option<String> {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) const fn project_instructions(_workspace: &str) -> Option<String> {
+pub(crate) const fn project_instructions(
+    _workspace: &str,
+    _session_context: &nanocode_home::SessionContext,
+) -> Option<String> {
     None
 }
 
@@ -515,14 +546,15 @@ const fn is_git_repository(_workspace: &str) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn host_lines() -> Vec<String> {
+fn host_lines(session_context: &nanocode_home::SessionContext) -> Vec<String> {
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
         other => other,
     };
     let mut lines = vec![format!("Platform: {platform}")];
-    if let Some(shell) = std::env::var_os("SHELL")
+    if let Some(shell) = session_context
+        .var_os("SHELL")
         .map(std::path::PathBuf::from)
         .and_then(|shell| {
             shell
@@ -536,14 +568,13 @@ fn host_lines() -> Vec<String> {
     {
         lines.push(format!("OS Version: {version}"));
     }
-    lines.extend(session_store_line());
+    lines.extend(session_store_line(session_context));
     lines
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn session_store_line() -> Option<String> {
-    let home = nanocode_home::AgentHome::from_env().ok()?;
-    let store = home.nanocode_home().join("sessions");
+fn session_store_line(session_context: &nanocode_home::SessionContext) -> Option<String> {
+    let store = session_context.nanocode_home.join("sessions");
     store.is_dir().then(|| {
         format!(
             "Nanocode sessions: {}, one file per session (list them with `nc sessions --all`; print one's conversation with `nc sessions <ID>`)",
@@ -553,7 +584,7 @@ fn session_store_line() -> Option<String> {
 }
 
 #[cfg(target_family = "wasm")]
-const fn host_lines() -> Vec<String> {
+const fn host_lines(_session_context: &nanocode_home::SessionContext) -> Vec<String> {
     Vec::new()
 }
 

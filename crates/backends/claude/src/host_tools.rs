@@ -13,11 +13,9 @@ use crate::tools::{
     host::{HostTool, MAX_TASK_OUTPUT_TIMEOUT_MS},
     text_files,
 };
-use nanocode_agent_core::input::ImageDetail;
 use nanocode_process_contracts::{FileHost, ForegroundCommand, ForegroundExecutor};
 use nanocode_sync::future::{AbortHandle, abortable};
 use nanocode_sync::{Atom, Signal};
-use nanocode_sys::base64::STANDARD;
 use nanocode_tool_host::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult, Tools, ToolsBuildError,
     contract::ToolOutputContent, embedded::HostFuture,
@@ -42,20 +40,27 @@ pub fn host_tools(
     workspace: PathBuf,
     files: Arc<dyn FileHost>,
     shell: Arc<dyn ForegroundExecutor>,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
     let workspace: Arc<Path> = workspace.into();
     let jobs = Arc::new(HostJobs::default());
-    let mut tools = file_tools(Arc::clone(&workspace), files);
-    tools = tools.tool(HostBashTool(ClaudeBash::new(HostBash {
-        workspace,
-        shell,
-        jobs: Arc::clone(&jobs),
-    })));
-    for tool in [HostTool::TaskOutput, HostTool::TaskStop] {
-        tools = tools.tool(HostTaskTool {
-            tool,
+    let mut tools = file_tools(Arc::clone(&workspace), files, Arc::clone(&context));
+    let disabled = context.settings.disable_background_tasks_tool == Some(true);
+    tools = tools.tool(HostBashTool(ClaudeBash::new(
+        HostBash {
+            workspace,
+            shell,
             jobs: Arc::clone(&jobs),
-        });
+        },
+        context,
+    )));
+    if !disabled {
+        for tool in [HostTool::TaskOutput, HostTool::TaskStop] {
+            tools = tools.tool(HostTaskTool {
+                tool,
+                jobs: Arc::clone(&jobs),
+            });
+        }
     }
     tools
         .build()
@@ -65,27 +70,29 @@ pub fn host_tools(
 pub fn host_file_tools(
     workspace: PathBuf,
     files: Arc<dyn FileHost>,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
-    file_tools(workspace.into(), files)
+    file_tools(workspace.into(), files, context)
         .build()
         .map(|tools| tools.with_code_mode_policy(crate::code_mode_policy::claude_tool_policy()))
 }
 
-fn file_tools(workspace: Arc<Path>, files: Arc<dyn FileHost>) -> nanocode_tool_host::ToolsBuilder {
+fn file_tools(
+    workspace: Arc<Path>,
+    files: Arc<dyn FileHost>,
+    context: Arc<nanocode_home::SessionContext>,
+) -> nanocode_tool_host::ToolsBuilder {
     let mut tools = Tools::builder().without_defaults();
     for name in ["Read", "Edit", "Write"] {
-        let upstream = nanocode_backend_claude_tools::upstream::tool(name);
+        let (description, schema) = text_files::definition(name);
         let name = name.to_owned();
         tools = tools.tool(HostFileTool {
-            definition: ToolDefinition::function(
-                name.clone(),
-                upstream.description.clone(),
-                upstream.input_schema(),
-            )
-            .with_output_schema(crate::claude_output::host_schema(&name)),
+            definition: ToolDefinition::function(name.clone(), description, schema)
+                .with_output_schema(crate::claude_output::host_schema(&name)),
             name,
             workspace: Arc::clone(&workspace),
             files: Arc::clone(&files),
+            context: Arc::clone(&context),
         });
     }
     tools
@@ -96,6 +103,7 @@ struct HostFileTool {
     definition: ToolDefinition,
     workspace: Arc<Path>,
     files: Arc<dyn FileHost>,
+    context: Arc<nanocode_home::SessionContext>,
 }
 
 impl HostFileTool {
@@ -115,12 +123,22 @@ impl HostFileTool {
                 if input.get("pages").is_some() {
                     return Err("pages is only applicable to PDF files".into());
                 }
+                if input.get("detail").is_some() {
+                    return Err("detail is only applicable to image files".into());
+                }
                 let content = self.existing(&path).await?;
-                text_files::read(file_path, content.len() as u64, input, budget, || {
-                    Ok(content
-                        .split('\n')
-                        .map(|line| Ok(line.trim_end_matches('\r').to_owned())))
-                })
+                text_files::read(
+                    file_path,
+                    content.len() as u64,
+                    input,
+                    budget,
+                    &self.context,
+                    || {
+                        Ok(content
+                            .split('\n')
+                            .map(|line| Ok(line.trim_end_matches('\r').to_owned())))
+                    },
+                )
             }
             "Write" => {
                 let content = input
@@ -176,6 +194,9 @@ impl HostFileTool {
 
     async fn read_pdf(&self, input: &Value, path: &Path) -> Result<ToolOutput, String> {
         text_files::check(&self.name, input)?;
+        if input.get("detail").is_some() {
+            return Err("detail is only applicable to image files".into());
+        }
         if input.get("pages").is_some() {
             return Err(
                 "pages needs PDF page rendering, which this host does not provide; omit pages to read the whole PDF"
@@ -199,8 +220,12 @@ impl HostFileTool {
             false => vec![
                 ToolOutputContent::InputText { text },
                 ToolOutputContent::InputFile {
-                    file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
+                    file_data: format!(
+                        "data:application/pdf;base64,{}",
+                        nanocode_sys::base64::STANDARD.encode(&bytes)
+                    ),
                     filename: None,
+                    detail: None,
                 },
             ],
         };
@@ -224,30 +249,21 @@ impl HostFileTool {
             .read_bytes(path)
             .await?
             .ok_or_else(|| self.missing())?;
-        let format = nanocode_image::guess_format(&bytes).ok_or_else(|| {
-            format!(
-                "invalid image: {}",
-                nanocode_image::DecodeError::UnknownFormat
-            )
-        })?;
-        let (media_type, encoded) = match crate::tools::image::media_type(format)? {
-            Some(media_type) => (media_type, STANDARD.encode(&bytes)),
-            #[cfg(nanocode_gates_only)]
-            None => return Err("unsupported image format; use PNG, JPEG, GIF or WebP".into()),
-            #[cfg(not(nanocode_gates_only))]
-            None => (
-                "image/png",
-                STANDARD.encode(nanocode_image::encode_png(&crate::tools::image::decode(
-                    &bytes, format,
-                )?)),
-            ),
-        };
+        let detail = text_files::image_detail(input)?;
+        let size = bytes.len();
+        let image = nanocode_image::prepare_file(
+            path,
+            bytes,
+            detail,
+            Some(crate::tools::image::READ_BOUNDS),
+        )
+        .await?;
         Ok(
             crate::claude_output::media(vec![ToolOutputContent::InputImage {
-                image_url: format!("data:{media_type};base64,{encoded}"),
-                detail: ImageDetail::Auto,
+                image_url: image.into_data_url(),
+                detail,
             }])
-            .with_metadata(json!({"kind": "image", "bytes": bytes.len()})),
+            .with_metadata(json!({"kind": "image", "bytes": size})),
         )
     }
 

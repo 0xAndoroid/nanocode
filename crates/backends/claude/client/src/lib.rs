@@ -28,6 +28,7 @@ mod federation;
 mod home;
 pub mod openai_responses;
 mod pool;
+pub mod rate_limit;
 mod root_region;
 pub mod sim;
 mod subscription_identity;
@@ -46,9 +47,10 @@ pub use auth::{
 #[cfg(not(target_family = "wasm"))]
 pub use federation::{ClaudeIdentityTokenSource, ClaudeTokenCache, ClaudeWorkloadIdentity};
 #[cfg(not(target_family = "wasm"))]
-pub use home::ClaudeHomeLogin;
+pub use home::{ClaudeHomeLogin, claude_home_access_token_at, claude_home_accounts};
 pub use openai_responses::is_openai_model;
 pub use pool::ClaudeAuthPool;
+pub use rate_limit::{parse_unified_rate_limit, unified_reset_unix_secs};
 pub use root_region::{RegionError, RootRegion, checksum as root_region_checksum};
 pub use thread::{
     CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
@@ -101,6 +103,7 @@ pub enum ClaudeError {
         body: String,
 
         retry_after: Option<Duration>,
+        reset_at: Option<u64>,
 
         should_retry: Option<bool>,
     },
@@ -1420,6 +1423,16 @@ impl MessageLayout {
     }
 
     #[must_use]
+    pub const fn has_cacheable_block(self) -> bool {
+        self.cache.last_eligible().is_some()
+    }
+
+    #[must_use]
+    pub const fn last_cacheable_unmarked(self) -> bool {
+        matches!(self.cache.last_eligible(), Some(None))
+    }
+
+    #[must_use]
     pub fn from_json(role: Role, json: &str) -> Option<Self> {
         let prefix_ok = match role {
             Role::User => json.starts_with("{\"role\":\"user\",\"content\":[{"),
@@ -1464,7 +1477,7 @@ impl MessageLayout {
         if self.cache.invalid_message().is_some() {
             return None;
         }
-        let breakpoints = u32::try_from(self.cache.breakpoints).ok()?;
+        let breakpoints = u32::from(self.cache.breakpoints);
         let last = match self.cache.last_eligible() {
             None => 0,
             Some(None) => 1,
@@ -1805,6 +1818,9 @@ pub fn cache_tail<M: WireMessage>(messages: &[M]) -> Option<(usize, usize)> {
         .enumerate()
         .rev()
         .find_map(|(index, message)| {
+            if !message.layout().has_cacheable_block() {
+                return None;
+            }
             message
                 .message()
                 .content
@@ -2079,7 +2095,7 @@ impl MessagesRequest {
         &mut self,
         layout: MessageLayout,
         messages: &mut [M],
-        floors: [Option<usize>; 2],
+        floors: impl IntoIterator<Item = Option<usize>>,
         subscription: bool,
         owned: impl Fn(&mut M) -> &mut Message,
     ) -> Result<(), ClaudeError> {
@@ -2093,7 +2109,7 @@ impl MessagesRequest {
         &mut self,
         layout: MessageLayout,
         messages: &mut [M],
-        floors: [Option<usize>; 2],
+        floors: impl IntoIterator<Item = Option<usize>>,
         subscription: bool,
         edit: impl Fn(
             &mut M,
@@ -2105,14 +2121,21 @@ impl MessagesRequest {
         };
         let mut blocks = Vec::new();
         for floor in floors.into_iter().flatten() {
-            if let Some(at) = cache_tail(&messages[..floor])
-                && !blocks.contains(&at)
-                && messages[at.0].message().content[at.1]
-                    .cache_slot()
-                    .0
-                    .is_none()
-            {
-                blocks.push(at);
+            let Some(landing) = messages[..floor]
+                .iter()
+                .rposition(|message| message.layout().has_cacheable_block())
+            else {
+                continue;
+            };
+            if !messages[landing].layout().last_cacheable_unmarked() {
+                continue;
+            }
+            let view = messages[landing].message();
+            if let Some(block) = view.content.iter().rposition(|block| block.cache_slot().1) {
+                let at = (landing, block);
+                if !blocks.contains(&at) && view.content[block].cache_slot().0.is_none() {
+                    blocks.push(at);
+                }
             }
         }
         let room = |request: &Self| {
@@ -2945,6 +2968,10 @@ pub struct ClaudeClient {
     gzip_rejected: Arc<std::sync::atomic::AtomicBool>,
     http_layer: Option<Arc<dyn transport::Layer>>,
     root: Option<Arc<Root>>,
+    account: Option<Arc<str>>,
+    rate_limit:
+        Arc<nanocode_sync::Atom<Option<(u64, nanocode_types_core::events::RateLimitObserved)>>>,
+    rate_limit_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct Root {
@@ -3003,6 +3030,9 @@ impl ClaudeClient {
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
+            account: None,
+            rate_limit: Arc::default(),
+            rate_limit_seq: Arc::default(),
         }
     }
 
@@ -3061,6 +3091,9 @@ impl ClaudeClient {
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
+            account: None,
+            rate_limit: Arc::default(),
+            rate_limit_seq: Arc::default(),
         }
     }
 
@@ -3083,6 +3116,9 @@ impl ClaudeClient {
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
+            account: None,
+            rate_limit: Arc::default(),
+            rate_limit_seq: Arc::default(),
         }
     }
 
@@ -3266,7 +3302,46 @@ impl ClaudeClient {
     #[doc(hidden)]
     pub fn bind_subscription_session(mut self, session: &str) -> Self {
         self.subscription_session = Arc::from(session);
+        self.rate_limit = Arc::default();
+        self.rate_limit_seq = Arc::default();
         self
+    }
+
+    #[must_use]
+    pub fn with_account(mut self, account: impl Into<String>) -> Self {
+        let name = account.into();
+        self.account = (!name.trim().is_empty()).then(|| Arc::from(name));
+        self
+    }
+
+    #[must_use]
+    pub fn rate_limit_seq(&self) -> u64 {
+        self.rate_limit_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn rate_limit_since(
+        &self,
+        since_seq: u64,
+    ) -> Option<nanocode_types_core::events::RateLimitObserved> {
+        self.rate_limit.read(|slot| {
+            slot.as_ref()
+                .filter(|(seq, _)| *seq > since_seq)
+                .map(|(_, observed)| observed.clone())
+        })
+    }
+
+    fn record_response_headers(&self, headers: &nanocode_http::types::header::HeaderMap) {
+        if let Some(observed) =
+            rate_limit::parse_unified_rate_limit(headers, self.account.as_deref())
+        {
+            let seq = self
+                .rate_limit_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .saturating_add(1);
+            self.rate_limit.set(Some((seq, observed)));
+        }
     }
 
     #[doc(hidden)]
@@ -3657,6 +3732,8 @@ impl ClaudeClient {
                 },
             };
 
+            self.record_response_headers(response.headers());
+
             if response.status() == nanocode_http::types::StatusCode::UNAUTHORIZED
                 && !retried
                 && let (ClientAuth::Provider(provider), Some(headers)) =
@@ -3682,6 +3759,9 @@ impl ClaudeClient {
             if !response.status().is_success() {
                 let status = response.status().as_u16();
                 let retry_after = retry_after(response.headers());
+                let reset_at = (status == 429)
+                    .then(|| rate_limit::unified_reset_unix_secs(response.headers()))
+                    .flatten();
                 let should_retry = retry::should_retry(response.headers());
                 let from_anthropic = response
                     .headers()
@@ -3706,6 +3786,7 @@ impl ClaudeClient {
                     body = body.replace(credential, "[redacted]");
                 }
                 return Err(ClaudeError::Http {
+                    reset_at,
                     status,
                     body,
                     retry_after,
@@ -4216,7 +4297,7 @@ struct Joined {
 }
 
 impl Joined {
-    fn len(&self) -> usize {
+    const fn len(&self) -> usize {
         self.head.len() + self.messages_len + self.tail.len()
     }
 
@@ -4348,7 +4429,7 @@ struct JoinedParts {
 type PartPoll =
     std::task::Poll<Option<Result<transport::layer::BodyPart, transport::layer::Error>>>;
 
-fn ready_part(bytes: nanocode_bytes::Bytes, cache_id: Option<u64>) -> PartPoll {
+const fn ready_part(bytes: nanocode_bytes::Bytes, cache_id: Option<u64>) -> PartPoll {
     std::task::Poll::Ready(Some(Ok(transport::layer::BodyPart { bytes, cache_id })))
 }
 
@@ -4511,8 +4592,7 @@ fn spawn_joined_pipeline(
             let workers = std::thread::available_parallelism()
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1)
-                .min(12)
-                .max(1);
+                .clamp(1, 12);
             let batch_limit = 64_usize;
             let (batch_tx, mut batch_rx) = nanocode_sync::mpsc::channel::<PrefetchItem>(1);
             let reader_joined = Arc::clone(&joined);
@@ -5280,7 +5360,8 @@ fn api_body<M: WireMessage>(
     }
     let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
     let Some(cache) = cache else {
-        let mut whole = String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
+        let mut whole =
+            String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
         opening.iter().for_each(|part| whole.push_str(part));
         whole.push_str(OPEN);
         let mut read_hash = nanocode_digest::Blake3::new();
@@ -6082,6 +6163,12 @@ impl MessageAccumulator {
         })
     }
 
+    #[must_use]
+    pub fn has_text(&self, index: usize) -> bool {
+        !sim::mutated(sim::Mutation::MissingTextBlockEnd)
+            && matches!(self.active.get(&index), Some(BlockAccumulator::Text { text, .. }) if !text.is_empty())
+    }
+
     pub fn push(&mut self, event: StreamEvent) -> Result<bool, ClaudeError> {
         match event {
             StreamEvent::ContentBlockStart {
@@ -6514,6 +6601,7 @@ mod transient_auth_tests {
             status,
             body: body.to_owned(),
             retry_after: None,
+            reset_at: None,
             should_retry: None,
         }
     }

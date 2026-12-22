@@ -67,10 +67,9 @@ async fn codex_tools_on_wire(kv: &SimSql, direct: bool) -> Result<Vec<Value>, St
         .build()
         .map_err(|error| error.to_string())?;
     let store = nanocode::session_store(kv.store()).map_err(|error| format!("store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .durability(store)
         .workspace(std::env::temp_dir())
-        .without_cua()
         .runner_management(false)
         .openai(nanocode::CodexHarness::new(openai).direct_tools_for(move |_| direct))
         .build()
@@ -138,12 +137,12 @@ async fn check_codex_direct_tools(
     }
     let code_tools = codex_tools_on_wire(kv, false).await?;
     if !codex_wire_definitions(&code_tools).any(|tool| {
-        tool["name"] == "exec"
+        tool["name"] == "python"
             && tool["description"]
                 .as_str()
-                .is_some_and(|desc| desc.contains("### `web__run`"))
+                .is_some_and(|desc| desc.contains("web__run"))
     }) {
-        return Err("Codex Code Mode did not advertise web search inside exec".to_owned());
+        return Err("Codex Code Mode did not advertise web search inside python".to_owned());
     }
     Ok(())
 }

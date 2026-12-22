@@ -553,11 +553,15 @@ impl Harness {
             .resume_turn((!interrupted).then_some(call), capacity)
             .await;
         if let Err(error) = &resumed {
-            self.publish_turn_result(Ok(Err(NanocodeError::InvalidRequest(format!(
-                "agent {} could not wake: {error}",
-                self.id
-            )))))
-            .await;
+            if let Some(registry) = self.registry.upgrade() {
+                let error = NanocodeError::InvalidRequest(format!(
+                    "agent {} could not wake: {error}",
+                    self.id
+                ));
+                registry
+                    .harness_turn_finished(&self.root_session_id, self.id, Err(error))
+                    .await;
+            }
             self.start_pending(None).await;
             return resumed;
         }
@@ -1057,14 +1061,16 @@ impl Harness {
         let Some(mut active) = self.take_active() else {
             return;
         };
-        let result = nanocode_platform::timeout(
-            crate::runtime::AGENT_STOP_TIMEOUT,
-            &mut active.result,
-        )
-        .await
-        .unwrap_or(Ok(Err(NanocodeError::TurnStopped)));
-        self.log_finished(active.request.as_deref(), &result).await;
-        self.publish_turn_result(result).await;
+        let result =
+            nanocode_platform::timeout(crate::runtime::AGENT_STOP_TIMEOUT, &mut active.result)
+                .await
+                .unwrap_or(Ok(Err(NanocodeError::TurnStopped)));
+        let logged = self.log_finished(active.request.as_deref(), &result).await;
+        if let Some(registry) = self.registry.upgrade() {
+            registry
+                .publish_harness_turn(&self.root_session_id, self.id, result, logged)
+                .await;
+        }
     }
 
     async fn end_submitted_turn(&mut self) {
@@ -1088,19 +1094,24 @@ impl Harness {
     async fn turn_finished(&mut self, result: Result<AgentResult<TurnResult>, TaskError>) {
         self.submitted = None;
         let active = self.take_active();
-        self.log_finished(
-            active.as_ref().and_then(|active| active.request.as_deref()),
-            &result,
-        )
-        .await;
-        if let (Some(active), Ok(Ok(finished))) = (active, &result)
+        let logged = self
+            .log_finished(
+                active.as_ref().and_then(|active| active.request.as_deref()),
+                &result,
+            )
+            .await;
+        if let (Some(active), Ok(Ok(finished)), Ok(())) = (active, &result, &logged)
             && self
                 .remind(active, finished.usage.clone(), &finished.final_message)
                 .await
         {
             return;
         }
-        self.publish_turn_result(result).await;
+        if let Some(registry) = self.registry.upgrade() {
+            registry
+                .publish_harness_turn(&self.root_session_id, self.id, result, logged)
+                .await;
+        }
 
         self.start_pending(None).await;
     }
@@ -1192,14 +1203,14 @@ impl Harness {
         &self,
         request: Option<&str>,
         result: &Result<AgentResult<TurnResult>, TaskError>,
-    ) {
+    ) -> std::io::Result<()> {
         let (Some(request), Some(registry), Some(agent)) =
             (request, self.registry.upgrade(), self.agent.as_ref())
         else {
-            return;
+            return Ok(());
         };
         let Some(host) = registry.facts_host(&self.root_session_id) else {
-            return;
+            return Ok(());
         };
         let outcome = match result {
             Ok(Ok(_)) => nanocode_durability_core::Outcome::Completed,
@@ -1211,32 +1222,21 @@ impl Harness {
             Ok(fact) => self.log_fact(&host, agent.session_id(), fact).await,
             Err(error) => Err(std::io::Error::other(error)),
         };
-        if let Err(error) = logged {
+        if let Err(error) = &logged {
             nanocode_trace::warn!(id = %self.id, %error, "a subagent turn's close was not logged");
         }
-    }
-
-    async fn publish_turn_result(&self, result: Result<AgentResult<TurnResult>, TaskError>) {
-        let result = result.unwrap_or_else(|error| {
-            Err(NanocodeError::InvalidRequest(format!(
-                "subagent turn task failed: {error}"
-            )))
-        });
-        if let Some(registry) = self.registry.upgrade() {
-            registry
-                .harness_turn_finished(&self.root_session_id, self.id, result)
-                .await;
-        }
+        logged
     }
 
     async fn close(&mut self) -> std::io::Result<()> {
-        let shutdown_result = match self.agent.take() {
+        let shutdown_result = match self.agent.as_ref() {
             Some(agent) => agent.shutdown().await.map_err(|error| {
                 std::io::Error::other(format!("could not close agent {}: {error}", self.id))
             }),
             None => Ok(()),
         };
         self.finish_active().await;
+        self.agent = None;
         if let Some(registry) = self.registry.upgrade() {
             registry
                 .harness_closed(&self.root_session_id, self.id)
@@ -1257,3 +1257,6 @@ fn from_peers(messages: &[AgentMessage]) -> bool {
             && message.purpose != MessagePurpose::Delegate
     })
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;

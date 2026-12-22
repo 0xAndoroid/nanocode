@@ -14,8 +14,8 @@ use crate::formats::FAMILY;
 #[cfg(not(nanocode_gates_only))]
 use crate::formats::LOG_FAMILY;
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, OpenedLive, Session,
-    SnapshotRows, SnapshotSink, Tip, cells_key,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, OpenedLive, PruneOutcome,
+    Session, SnapshotRows, SnapshotSink, Tip, cells_key, record_key,
 };
 use crate::wire::{Encoded, Hash};
 
@@ -351,6 +351,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
         }
         migrate_format(host.as_ref(), FAMILY, &LAZY_MIGRATIONS).await?;
         crate::sqlite::carry_roots(host.as_ref()).await?;
+        crate::sqlite::sole_indexes(host.as_ref()).await?;
         let rows = if host.binary_rows() {
             Rows::Binary
         } else {
@@ -471,6 +472,16 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         matches!(self.layout, Layout::Sole(_))
     }
 
+    fn require_records(&self) -> Result<(), StoreError> {
+        if self.sole_writer() {
+            Ok(())
+        } else {
+            Err(invalid(
+                "session records live only in the sole writer's gate layout",
+            ))
+        }
+    }
+
     pub(crate) const fn sqlite_rows(&self) -> Rows {
         match self.layout {
             #[cfg(not(nanocode_gates_only))]
@@ -535,7 +546,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 
 impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     fn keeps_records(&self) -> bool {
-        matches!(self.layout, Layout::Sole(_))
+        self.sole_writer()
     }
 
     fn put_record<'a>(
@@ -544,23 +555,60 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            match self.layout {
-                Layout::Sole(_) => self.put_record_sqlite(session, body).await,
-                _ => Err(invalid(
-                    "session records live only in the sole writer's gate layout",
-                )),
-            }
+            self.require_records()?;
+            self.put_keyed_sqlite(session, &record_key(session), body, "mws_put_record")
+                .await
+        })
+    }
+
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            self.require_records()?;
+            self.compare_record_sqlite(session, expected, body).await
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            self.require_records()?;
+            self.keyed_sqlite(session, &record_key(session), "mws_record")
+                .await
+        })
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async move {
+            self.require_records()?;
+            self.newest_facing_sqlite().await
         })
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async move {
-            match self.layout {
-                Layout::Sole(_) => self.records_sqlite().await,
-                _ => Err(invalid(
-                    "session records live only in the sole writer's gate layout",
-                )),
+            self.require_records()?;
+            self.records_sqlite().await
+        })
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<PruneOutcome, StoreError>> {
+        Box::pin(async move {
+            if !self.sole_writer() {
+                return Err(invalid(
+                    "pruning a session runs only in the sole writer's gate layout",
+                ));
             }
+            self.prune_session_sqlite(session).await
         })
     }
 
@@ -670,7 +718,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    self.put_keyed_sqlite(&cells_key(session), body, "mws_put_cells")
+                    self.put_keyed_sqlite(session, &cells_key(session), body, "mws_put_cells")
                         .await
                 }
                 _ => Err(invalid(
@@ -687,9 +735,9 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    let keyed: Vec<(Vec<u8>, &[u8])> = entries
+                    let keyed: Vec<_> = entries
                         .iter()
-                        .map(|(session, body)| (cells_key(session), *body))
+                        .map(|(session, body)| (session.key(), cells_key(session), *body))
                         .collect();
                     self.put_keyed_many_sqlite(&keyed, "mws_put_cells_many")
                         .await
@@ -707,7 +755,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) => self.keyed_sqlite(&cells_key(session), "mws_cells").await,
+                Layout::Sole(_) => {
+                    self.keyed_sqlite(session, &cells_key(session), "mws_cells")
+                        .await
+                }
                 _ => Ok(None),
             }
         })
@@ -720,7 +771,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    let keys: Vec<Vec<u8>> = sessions.iter().map(cells_key).collect();
+                    let keys: Vec<_> = sessions
+                        .iter()
+                        .map(|session| (session.key(), cells_key(session)))
+                        .collect();
                     self.keyed_many_sqlite(&keys, "mws_cells_many").await
                 }
                 _ => Ok(vec![None; sessions.len()]),
@@ -871,7 +925,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
                     Ok(committed)
                 }
                 Layout::Sqlite(_) => {
-                    let claimed = self.claim_sqlite(session).await.map_err(GateError::Backend)?;
+                    let claimed = self
+                        .claim_sqlite(session)
+                        .await
+                        .map_err(GateError::Backend)?;
                     if claimed.last != expected.last || claimed.root != expected.root {
                         return Err(GateError::Fenced { head: claimed });
                     }

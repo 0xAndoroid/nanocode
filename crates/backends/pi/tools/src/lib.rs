@@ -2,6 +2,7 @@ pub mod bash;
 pub mod edit;
 pub mod engine;
 pub mod files;
+mod host;
 pub mod path;
 pub mod read;
 pub mod schema;
@@ -11,6 +12,7 @@ pub mod write;
 pub use edit::{EditItem, apply_edits, normalize_for_fuzzy_match, prepare_edit_arguments};
 pub use engine::{Engine, ToolRunOutput};
 pub use files::LocalFiles;
+pub use host::{HAND_TOOLS, host_tools, local_tools};
 pub use path::{expand_path, normalize_path, resolve_to_cwd};
 pub use read::ReadOutput;
 pub use schema::{

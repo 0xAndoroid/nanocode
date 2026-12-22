@@ -6,11 +6,12 @@ const CRC_TABLE: [u32; 256] = crc_table();
 
 struct Stream {
     sample_rate: u32,
+    channels: u16,
     duration: Option<u64>,
     ended: bool,
 }
 
-pub fn duration_seconds(data: &[u8]) -> Option<f64> {
+pub fn metadata(data: &[u8]) -> Option<crate::AudioMetadata> {
     let mut reader = Reader::new(data);
     let mut streams = BTreeMap::new();
     let mut headers = true;
@@ -62,11 +63,20 @@ pub fn duration_seconds(data: &[u8]) -> Option<f64> {
         }
     }
     let stream = streams.first_key_value()?.1;
-    crate::ticks_to_seconds(stream.duration?, 1, u64::from(stream.sample_rate))
+    Some(crate::AudioMetadata {
+        duration_seconds: crate::ticks_to_seconds(
+            stream.duration?,
+            1,
+            u64::from(stream.sample_rate),
+        )?,
+        sample_rate: Some(stream.sample_rate),
+        channels: Some(stream.channels),
+        wav_decoded_bytes: None,
+    })
 }
 
 fn identify(packet: &[u8]) -> Option<Stream> {
-    let (sample_rate, duration) = if packet.starts_with(b"OpusHead") {
+    let (sample_rate, channels, duration) = if packet.starts_with(b"OpusHead") {
         if packet.len() < 19 || packet[8] > 15 || packet[9] == 0 {
             return None;
         }
@@ -75,11 +85,15 @@ fn identify(packet: &[u8]) -> Option<Stream> {
             1 if packet[9] <= 8 && packet.len() >= 21 + usize::from(packet[9]) => (),
             _ => return None,
         }
-        (48_000, None)
+        (48_000, u16::from(packet[9]), None)
     } else if packet.starts_with(b"\x01vorbis") {
         let mut reader = Reader::new(packet);
         reader.skip(7)?;
-        if reader.u32_le()? != 0 || reader.u8()? == 0 {
+        if reader.u32_le()? != 0 {
+            return None;
+        }
+        let channels = reader.u8()?;
+        if channels == 0 {
             return None;
         }
         let rate = reader.u32_le()?;
@@ -92,7 +106,7 @@ fn identify(packet: &[u8]) -> Option<Stream> {
         {
             return None;
         }
-        (rate, None)
+        (rate, u16::from(channels), None)
     } else if packet.starts_with(b"\x7fFLAC\x01\x00") {
         let mut reader = Reader::new(packet);
         reader.skip(9)?;
@@ -103,8 +117,10 @@ fn identify(packet: &[u8]) -> Option<Stream> {
         let info = reader.u64_be()?;
         reader.skip(16)?;
         let samples = info & 0x0000_000f_ffff_ffff;
+        let channels = u16::try_from(((info >> 41) & 0x7) + 1).ok()?;
         (
             u32::try_from(info >> 44).ok()?,
+            channels,
             (samples != 0).then_some(samples),
         )
     } else {
@@ -112,6 +128,7 @@ fn identify(packet: &[u8]) -> Option<Stream> {
     };
     (sample_rate != 0).then_some(Stream {
         sample_rate,
+        channels,
         duration,
         ended: false,
     })

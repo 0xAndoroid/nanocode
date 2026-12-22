@@ -63,6 +63,26 @@ pub trait EffectGate: Send + Sync + 'static {
     ) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
         Box::pin(async { Ok(None) })
     }
+
+    fn abandon_with_reason<'a>(
+        &'a self,
+        call_id: &'a str,
+        _reason: String,
+    ) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
+        self.abandon(call_id)
+    }
+}
+
+pub(crate) async fn abandon(
+    gate: Option<&dyn EffectGate>,
+    call_id: &str,
+    reason: Option<String>,
+) -> Result<Option<ToolOutput>, String> {
+    match (gate, reason) {
+        (Some(gate), Some(reason)) => gate.abandon_with_reason(call_id, reason).await,
+        (Some(gate), None) => gate.abandon(call_id).await,
+        (None, _) => Ok(None),
+    }
 }
 
 pub(crate) async fn gated<'c, E, F>(
@@ -193,7 +213,7 @@ impl CellGate for Deferred {
                         .await
                 })
                 .await
-                .map(|()| ())
+                .copied()
         })
     }
 }

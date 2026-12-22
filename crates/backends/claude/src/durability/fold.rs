@@ -17,6 +17,7 @@ use serde_json::{Value, value::RawValue};
 use super::Referenced;
 
 mod cold_section;
+mod continuation;
 mod wire_text;
 use crate::agent::RenderPolicy;
 use crate::{
@@ -117,14 +118,26 @@ fn check_wire_chunk_roles(
 #[serde(rename_all = "snake_case")]
 pub enum ClaudeDecision {
     Template {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
         request: MessagesRequest,
         tool_result_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_output_max_chars: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<String>,
     },
     Rendering {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
         request: MessagesRequest,
         tool_result_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_output_max_chars: Option<usize>,
         policy: RenderPolicy,
         wire_profile: FrozenWireProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<String>,
     },
     Message(Message),
     Admitted {
@@ -136,6 +149,10 @@ pub enum ClaudeDecision {
         after: Vec<ContentBlock>,
     },
     Rendered(ContentBlock),
+    ContextPrefix {
+        call_id: String,
+        header: nanocode_tool_host::context_steps::ContextStepHeader,
+    },
     Compacting {
         retained: u32,
     },
@@ -162,6 +179,14 @@ pub enum ClaudeDecision {
         total: u64,
         omitted: u64,
         rounds: Vec<Value>,
+    },
+    Rewound {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answered: Option<Answered>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continuing: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        rounds: u8,
     },
 }
 
@@ -1975,18 +2000,101 @@ impl Kept {
         write(index)
     }
 
-    fn units(&self) -> Option<u64> {
-        let (message, memo) = match self {
-            Self::Message(boxed) => (&boxed.0, &boxed.1),
-            Self::Raw(raw) => return Some(units(raw.json.as_bytes())),
-            Self::Cold(block, slot) => return Some(u64::from(block.units[usize::from(*slot)])),
+    fn may_have_media(&self) -> bool {
+        match self {
+            Self::Message(boxed) => boxed
+                .1
+                .words
+                .is_none_or(crate::agent::images::may_have_media),
+            Self::Raw(raw) => crate::agent::images::may_have_media(raw.words),
+            Self::Cold(block, slot) => {
+                crate::agent::images::may_have_media(cold_raw(block, *slot).words())
+            }
+            Self::Indexed(_) => false,
+        }
+    }
+
+    fn elision_kind(&self) -> Option<nanocode_image::ElisionMessageKind> {
+        match self {
+            Self::Message(boxed) => {
+                let message = &boxed.0;
+                let has_tool_use = message.role == Role::Assistant
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
+                let is_turn_start =
+                    message.role == Role::User && crate::is_user_turn_start(message);
+                let is_mid_turn =
+                    is_turn_start && crate::agent::is_mid_turn_synthetic_user_message(message);
+                Some(crate::agent::classify_elision_kind(
+                    message.role,
+                    has_tool_use,
+                    is_turn_start,
+                    is_mid_turn,
+                ))
+            }
+            Self::Raw(raw) => {
+                if let Some(index) = raw.index.as_deref().filter(|idx| !idx.is_empty())
+                    && let Some(kind) =
+                        crate::agent::classify_packed_index_for_elision(index, raw.json.len())
+                {
+                    return Some(kind);
+                }
+                Some(crate::agent::classify_json_for_elision(
+                    &raw.json, raw.words,
+                ))
+            }
+            Self::Cold(block, slot) => {
+                if let Some(index) = block.known_index(*slot)
+                    && let Some(kind) =
+                        crate::agent::classify_packed_index_for_elision(index, block.len_at(*slot))
+                {
+                    return Some(kind);
+                }
+                let words = cold_raw(block, *slot).words();
+                Some(block.with_json_at(*slot, |json| {
+                    crate::agent::classify_json_for_elision(json, words)
+                }))
+            }
+            Self::Indexed(_) => None,
+        }
+    }
+
+    fn units(&self, model: &str, elide_tool_images: bool) -> Option<u64> {
+        let (units, words) = match self {
+            Self::Message(boxed) => {
+                let (message, memo) = &**boxed;
+                let units = *memo.units.get_or_init(|| {
+                    let mut counted = Units(0);
+                    serde_json::to_writer(&mut counted, message)
+                        .expect("a Claude message serializes");
+                    counted.0
+                });
+                return Some(crate::agent::images::media_units(
+                    model,
+                    message,
+                    units,
+                    elide_tool_images,
+                ));
+            }
+            Self::Raw(raw) => (units(raw.json.as_bytes()), raw.words),
+            Self::Cold(block, slot) => (
+                u64::from(block.units[usize::from(*slot)]),
+                cold_raw(block, *slot).words(),
+            ),
             Self::Indexed(_) => return None,
         };
-        Some(*memo.units.get_or_init(|| {
-            let mut counted = Units(0);
-            serde_json::to_writer(&mut counted, message).expect("a Claude message serializes");
-            counted.0
-        }))
+        if crate::agent::images::may_have_media(words) {
+            Some(crate::agent::images::media_units(
+                model,
+                self.message()?.as_ref(),
+                units,
+                elide_tool_images,
+            ))
+        } else {
+            Some(units)
+        }
     }
 }
 
@@ -2443,8 +2551,8 @@ const fn usage_is_empty(usage: &Usage) -> bool {
         && usage.hedge_input_tokens == 0
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Answered {
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Answered {
     at: usize,
     tools: bool,
     tokens: u64,
@@ -2509,6 +2617,7 @@ pub(crate) struct Restored {
     pub(crate) open: Option<(String, u32)>,
     pub(crate) steers: Vec<(String, PendingSteer)>,
     pub(crate) model: Option<String>,
+    pub(crate) main: Option<String>,
     pub(crate) effort: Option<crate::Effort>,
     pub(crate) summary: Option<String>,
     pub(crate) tokens: u64,
@@ -2518,11 +2627,13 @@ pub(crate) struct Restored {
     pub(crate) answer: Option<(StopReason, Option<Value>)>,
     pub(crate) wire_seed: Option<Arc<[u8]>>,
     pub(crate) wire_body: Option<nanocode_sync::SectionBytes>,
+    pub(crate) image_elision: crate::ImageElision,
     pub(crate) system: Option<Arc<Value>>,
     pub(crate) cache_one_hour: bool,
     pub(crate) automatic_cache: bool,
     pub(crate) requested_at: u64,
     pub(crate) prefix: Option<Arc<crate::durability::Prefix>>,
+    pub(crate) settings: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2533,12 +2644,18 @@ struct Queued {
     steer: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Template {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     request: MessagesRequest,
     tool_result_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_output_max_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     rendering: Option<Rendering>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -2603,6 +2720,8 @@ struct LegacySnapshot {
 
 #[derive(Deserialize)]
 struct LegacyConversation {
+    #[serde(default)]
+    context_step: u8,
     #[serde(default, deserialize_with = "crate::agent::stored_messages")]
     messages: Vec<Message>,
     #[serde(default)]
@@ -3307,6 +3426,69 @@ impl ClaudeFold {
         self.open.is_none() && matches!(self.phase, Phase::Ready)
     }
 
+    pub(crate) fn message_at(&self, index: usize) -> Option<Message> {
+        self.messages
+            .iter()
+            .nth(index)
+            .and_then(|kept| kept.owned())
+    }
+
+    pub(crate) fn template_since(&self, other: &Self) -> Option<ClaudeDecision> {
+        let template = self.template.as_ref()?;
+        if other.template.as_ref() == Some(template) {
+            return None;
+        }
+        let request = template.request.clone();
+        let tool_result_tokens = template.tool_result_tokens;
+        let tool_output_max_chars = template.tool_output_max_chars;
+        let settings = template.settings.clone();
+        Some(match template.rendering.clone() {
+            Some(Rendering {
+                policy,
+                wire_profile,
+            }) => ClaudeDecision::Rendering {
+                host_binding: template.host_binding.clone(),
+                request,
+                tool_result_tokens,
+                tool_output_max_chars,
+                policy,
+                wire_profile,
+                settings,
+            },
+            None => ClaudeDecision::Template {
+                host_binding: template.host_binding.clone(),
+                request,
+                tool_result_tokens,
+                tool_output_max_chars,
+                settings,
+            },
+        })
+    }
+
+    pub(crate) fn rewound_since(&self, other: &Self) -> Option<ClaudeDecision> {
+        if self.answered == other.answered
+            && self.continuing == other.continuing
+            && self.rounds == other.rounds
+        {
+            return None;
+        }
+        Some(ClaudeDecision::Rewound {
+            answered: self.answered.clone(),
+            continuing: self.continuing,
+            rounds: self.rounds,
+        })
+    }
+
+    pub(crate) fn rests_after_cut(&self, from: usize) -> bool {
+        self.open.is_none()
+            && self.inputs.is_empty()
+            && match &self.phase {
+                Phase::Ready => true,
+                Phase::Tools { assistant, .. } => from <= *assistant,
+                Phase::Compacting { .. } | Phase::Replacing { .. } => false,
+            }
+    }
+
     pub(crate) fn index(&mut self) {
         if self.settled.is_empty()
             && let Some(results) = self
@@ -3356,14 +3538,26 @@ impl ClaudeFold {
         );
     }
 
-    pub(crate) fn template(&self) -> Option<(&MessagesRequest, u64)> {
-        self.template
-            .as_ref()
-            .map(|template| (&template.request, template.tool_result_tokens))
+    pub(crate) fn template(&self) -> Option<(&MessagesRequest, u64, Option<usize>)> {
+        self.template.as_ref().map(|template| {
+            (
+                &template.request,
+                template.tool_result_tokens,
+                template.tool_output_max_chars,
+            )
+        })
     }
 
     pub(crate) fn rendering(&self) -> Option<&Rendering> {
         self.template.as_ref()?.rendering.as_ref()
+    }
+
+    pub fn host_binding(&self) -> Option<&nanocode_agent_core::backend::StagedToolDescription> {
+        self.template.as_ref()?.host_binding.as_ref()
+    }
+
+    pub(crate) fn prefix_settings(&self) -> Option<&str> {
+        self.template.as_ref()?.settings.as_deref()
     }
 
     pub(crate) fn previous_message_id(&self) -> Option<&str> {
@@ -3417,7 +3611,6 @@ impl ClaudeFold {
         Ok(fold.messages.iter().filter_map(|k| k.owned()).collect())
     }
 
-    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Vec<ClaudeDecision>, FoldError> {
         let mut fold = Self::default();
         fold.base(
@@ -3435,6 +3628,9 @@ impl ClaudeFold {
             "a based fold keeps whole messages"
         );
         let mut seeded = Vec::new();
+        if !fold.course.is_initial() {
+            seeded.push(ClaudeDecision::Course(fold.course));
+        }
         if !messages.is_empty() {
             seeded.push(ClaudeDecision::Splice {
                 from: 0,
@@ -4050,6 +4246,13 @@ impl ClaudeFold {
                 .and_then(|template| template.request.system.clone()),
             wire_seed: self.wire_seed.clone(),
             wire_body: self.wire_body.clone(),
+            image_elision: self
+                .template
+                .as_ref()
+                .and_then(|template| template.rendering.as_ref())
+                .map_or(crate::ImageElision::Off, |rendering| {
+                    rendering.policy.image_elision
+                }),
             messages,
             words,
             records,
@@ -4074,6 +4277,12 @@ impl ClaudeFold {
                 .template
                 .as_ref()
                 .map(|template| template.request.model.clone()),
+            main: self.template.as_ref().map(|template| {
+                template.rendering.as_ref().map_or_else(
+                    || template.request.model.clone(),
+                    |rendering| rendering.policy.model.clone(),
+                )
+            }),
             effort: self
                 .messages
                 .iter()
@@ -4133,11 +4342,16 @@ impl ClaudeFold {
             } else {
                 self.template.as_ref().map(|template| {
                     Arc::new(crate::durability::Prefix {
+                        host_binding: template.host_binding.clone(),
                         system: template.request.system.clone(),
                         tools: template.request.tools.clone(),
                     })
                 })
             },
+            settings: self
+                .template
+                .as_ref()
+                .and_then(|template| template.settings.clone()),
         }
     }
 
@@ -4241,6 +4455,7 @@ impl ClaudeFold {
         self.open = open;
         self.prepared_usage = prepared_usage;
         self.course = course;
+        self.course.context_step = 0;
         self.tasks = tasks;
         self.code_calls = code_calls;
         self.continuing = true;
@@ -4265,13 +4480,43 @@ impl ClaudeFold {
         self.pending.retain(|id, _| self.unplaced.contains_key(id));
     }
 
+    pub(crate) fn has_tool_result_image_or_cold(&self) -> bool {
+        self.messages.iter().any(|kept| {
+            kept.message()
+                .is_none_or(|message| crate::agent::images::has_tool_result_image(message.as_ref()))
+        })
+    }
+
     fn estimate(&self, kept: &FoldMessages) -> u64 {
         self.template.as_ref().map_or(0, |template| {
+            let elide_end = if template.rendering.as_ref().is_some_and(|rendering| {
+                rendering.policy.image_elision == crate::ImageElision::FinishedTurns
+            }) && kept.iter().any(|k| k.may_have_media())
+            {
+                let mut indexed = Vec::with_capacity(kept.len());
+                let mut kinds = Vec::with_capacity(kept.len());
+                for (index, k) in kept.iter().enumerate() {
+                    if let Some(kind) = k.elision_kind() {
+                        indexed.push(index);
+                        kinds.push(kind);
+                    }
+                }
+                let end_pos = nanocode_image::finished_turns_end(&kinds);
+                if end_pos == 0 {
+                    0
+                } else {
+                    indexed[end_pos - 1] + 1
+                }
+            } else {
+                0
+            };
             let mut sum = 0_u64;
             let mut count = 0_usize;
-            for u in kept.iter().filter_map(|k| k.units()) {
-                sum += u;
-                count += 1;
+            for (index, k) in kept.iter().enumerate() {
+                if let Some(u) = k.units(&template.request.model, index < elide_end) {
+                    sum += u;
+                    count += 1;
+                }
             }
             let mut counted = Units(units(br#"{"messages":[],"system":,"tools":}"#));
             counted.0 += sum;
@@ -4287,15 +4532,16 @@ impl ClaudeFold {
     fn context(&self) -> u64 {
         match &self.answered {
             Some(answered) if answered.tools && self.messages.len() > answered.at + 1 => {
-                let tokens = match self.messages.last() {
-                    Some(Kept::Raw(raw)) => crate::agent::estimate_text_tokens(&raw.json),
-                    Some(Kept::Cold(block, slot)) => {
-                        crate::agent::estimate_text_tokens(&cold_raw(&block, slot).json())
-                    }
-                    Some(Kept::Message(boxed)) => serde_json::to_string(&boxed.0)
-                        .map_or(0, |json| crate::agent::estimate_text_tokens(&json)),
-                    Some(Kept::Indexed(_)) | None => 0,
-                };
+                let model = self
+                    .template
+                    .as_ref()
+                    .map_or("", |t| t.request.model.as_str());
+                let tokens = self
+                    .messages
+                    .last()
+                    .and_then(|message| message.units(model, false))
+                    .unwrap_or_default()
+                    .div_ceil(4);
                 answered.tokens.saturating_add(tokens)
             }
             Some(answered) => answered.tokens,
@@ -4419,12 +4665,16 @@ impl ClaudeFold {
         self.reset_cold();
         self.previous_message_id = conversation.previous_message_id;
         self.container = conversation.container;
+        self.course.context_step = conversation.context_step;
         self.template = legacy.template.map(|mut request| {
             request.messages.clear();
             Template {
+                host_binding: None,
                 request,
                 tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+                tool_output_max_chars: None,
                 rendering: None,
+                settings: None,
             }
         });
         Ok(())
@@ -4553,9 +4803,8 @@ impl ClaudeFold {
                 .parse::<nanocode_agent_core::ClaudeModel>()
                 .ok()
                 .or_else(|| template_model.and_then(|model| model.parse().ok()));
-            usage.estimated_cost = model.and_then(|model| {
-                model.estimate_cost(usage.tokens(ttl), usage.served_fast(speed))
-            });
+            usage.estimated_cost = model
+                .and_then(|model| model.estimate_cost(usage.tokens(ttl), usage.served_fast(speed)));
         }
         usage
     }
@@ -4792,6 +5041,7 @@ impl ClaudeFold {
         self.continuing = true;
         self.answered = None;
         self.rounds = 0;
+        self.course.context_step = 0;
         if !self.indexed {
             self.messages = FoldMessages::from_vec(
                 summarized(
@@ -4879,11 +5129,11 @@ impl ClaudeFold {
             return Ok(());
         }
         let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
-        let tokens = self
+        let limits = self
             .template
             .as_ref()
-            .map_or(crate::agent::TOOL_RESULT_TOKEN_LIMIT, |template| {
-                template.tool_result_tokens
+            .map_or((crate::agent::TOOL_RESULT_TOKEN_LIMIT, None), |template| {
+                (template.tool_result_tokens, template.tool_output_max_chars)
             });
         let (_, call) = self.call(seq, &result.call_id)?;
         if !call.intended {
@@ -4897,7 +5147,7 @@ impl ClaudeFold {
         }
         call.output = true;
         call.result =
-            rendered(&call.id, &call.name, wire, tokens).map_err(|reason| rejected(seq, reason))?;
+            rendered(&call.id, &call.name, wire, limits).map_err(|reason| rejected(seq, reason))?;
         self.settle();
         Ok(())
     }
@@ -4932,6 +5182,15 @@ impl ClaudeFold {
                 self.last_requested_at = unix_millis / 1000;
                 Ok(())
             }
+            Decision::Id { id } if nanocode_gates::continuation_id(&id).is_some() => {
+                self.container = None;
+                self.previous_message_id = None;
+                let tokens = self.estimate(&self.messages);
+                if let Some(answered) = &mut self.answered {
+                    answered.tokens = tokens;
+                }
+                Ok(())
+            }
             Decision::Id { .. } | Decision::Host { .. } => Ok(()),
             Decision::Route { model } => {
                 let template = self.template.as_mut().ok_or_else(|| {
@@ -4949,8 +5208,11 @@ impl ClaudeFold {
         match (decision, &self.phase) {
             (
                 ClaudeDecision::Template {
+                    host_binding,
                     request,
                     tool_result_tokens,
+                    tool_output_max_chars,
+                    settings,
                 },
                 _,
             ) => {
@@ -4958,18 +5220,24 @@ impl ClaudeFold {
                     return Err(rejected(seq, "a Claude template carries messages"));
                 }
                 self.template = Some(Template {
+                    host_binding: host_binding.clone(),
                     request: request.clone(),
                     tool_result_tokens: *tool_result_tokens,
+                    tool_output_max_chars: *tool_output_max_chars,
                     rendering: None,
+                    settings: settings.clone(),
                 });
                 Ok(())
             }
             (
                 ClaudeDecision::Rendering {
+                    host_binding,
                     request,
                     tool_result_tokens,
+                    tool_output_max_chars,
                     policy,
                     wire_profile,
+                    settings,
                 },
                 _,
             ) => {
@@ -4987,12 +5255,15 @@ impl ClaudeFold {
                     }
                 }
                 self.template = Some(Template {
+                    host_binding: host_binding.clone(),
                     request,
                     tool_result_tokens: *tool_result_tokens,
+                    tool_output_max_chars: *tool_output_max_chars,
                     rendering: Some(Rendering {
                         policy: policy.clone(),
                         wire_profile: wire_profile.clone(),
                     }),
+                    settings: settings.clone(),
                 });
                 Ok(())
             }
@@ -5073,9 +5344,13 @@ impl ClaudeFold {
                 };
                 Ok(())
             }
+            (ClaudeDecision::ContextPrefix { call_id, header }, Phase::Ready) => {
+                self.context_prefix(seq, call_id, header)
+            }
             (ClaudeDecision::Rendered(block), Phase::Tools { .. }) => self.rendered(seq, block),
             (
                 ClaudeDecision::Message(_)
+                | ClaudeDecision::ContextPrefix { .. }
                 | ClaudeDecision::Admitted { .. }
                 | ClaudeDecision::Admit { .. }
                 | ClaudeDecision::Compacting { .. }
@@ -5090,7 +5365,20 @@ impl ClaudeFold {
                 "a rendered Claude tool result arrived outside a tool round",
             )),
             (ClaudeDecision::Course(course), _) => {
-                if let Some(answered) = &mut self.answered {
+                let returned =
+                    !crate::sim::mutated(crate::sim::Mutation::ServedFallbackCourseMarksAnswered)
+                        && matches!(
+                            (&self.course.fallback_latch, &course.fallback_latch),
+                            (
+                                crate::agent::FallbackLatch::Serving { .. },
+                                crate::agent::FallbackLatch::Returned
+                            )
+                        )
+                        && self.course.escalated == course.escalated
+                        && self.course.tool_error_streak == course.tool_error_streak
+                        && self.course.context_step == course.context_step
+                        && self.course.summary_refused == course.summary_refused;
+                if !returned && let Some(answered) = &mut self.answered {
                     answered.coursed = true;
                 }
                 self.course = course.clone();
@@ -5108,6 +5396,28 @@ impl ClaudeFold {
                 },
                 _,
             ) => self.code_calls.extend(seq, *total, *omitted, rounds),
+            (
+                ClaudeDecision::Rewound {
+                    answered,
+                    continuing,
+                    rounds,
+                },
+                _,
+            ) => {
+                if let Some(answered) = answered
+                    && answered.at >= self.messages.len()
+                {
+                    return Err(rejected(
+                        seq,
+                        "a rewound Claude answer falls outside the conversation",
+                    ));
+                }
+                self.answered.clone_from(answered);
+                self.continuing = *continuing;
+                self.rounds = *rounds;
+                self.settled.clear();
+                Ok(())
+            }
         }
     }
 
@@ -5148,6 +5458,41 @@ impl ClaudeFold {
         Ok(())
     }
 
+    fn context_prefix(
+        &mut self,
+        seq: u64,
+        id: &str,
+        header: &nanocode_tool_host::context_steps::ContextStepHeader,
+    ) -> Result<(), FoldError> {
+        if header.step <= self.course.context_step || header.step > 100 {
+            return Err(rejected(seq, "a Claude context step must advance"));
+        }
+        let mut message = if self.indexed {
+            Message::tool_results(self.settled.clone())
+        } else {
+            self.messages
+                .last()
+                .and_then(Kept::into_message)
+                .ok_or_else(|| rejected(seq, "a Claude context prefix needs a settled round"))?
+        };
+        let block = message
+            .content
+            .iter_mut()
+            .find(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id == id,
+                _ => false,
+            })
+            .ok_or_else(|| rejected(seq, "a Claude context prefix names no result"))?;
+        crate::agent::prepend_context(block, header);
+        if self.indexed {
+            self.settled.clone_from(&message.content);
+        }
+        self.messages.pop();
+        self.push_kept(self.kept(message));
+        self.course.context_step = header.step;
+        Ok(())
+    }
+
     fn rendered(&mut self, seq: u64, block: &ContentBlock) -> Result<(), FoldError> {
         let ContentBlock::ToolResult { tool_use_id, .. } = block else {
             return Err(rejected(
@@ -5176,7 +5521,7 @@ fn rendered(
     id: &str,
     name: &str,
     wire: ToolOutputWire,
-    tokens: u64,
+    (tokens, output_max_chars): (u64, Option<usize>),
 ) -> Result<Option<ContentBlock>, String> {
     let output = ToolOutput::from_wire(wire).map_err(|error| error.to_string())?;
     let reply = crate::claude_tools::tool_reply(output)?;
@@ -5185,16 +5530,9 @@ fn rendered(
     {
         return Ok(None);
     }
-    let content = match name {
-        "Read" => reply.content,
-        "exec" | "wait" => crate::agent::bound_tool_result(reply.content, tokens).0,
-        _ => {
-            crate::agent::bound_tool_result(
-                reply.content,
-                crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT,
-            )
-            .0
-        }
+    let content = match crate::agent::tool_result_limit(name, tokens, output_max_chars) {
+        None => reply.content,
+        Some(limit) => crate::agent::bound_tool_result(reply.content, limit).0,
     };
     if crate::agent::detached(reply.metadata.as_ref()) {
         return Ok(Some(ContentBlock::tool_result_with_status(
@@ -5270,6 +5608,7 @@ fn tool_output_block(block: &Value) -> ToolOutputContent {
                     (Some(media_type), Some(data)) => ToolOutputContent::InputFile {
                         file_data: format!("data:{media_type};base64,{data}"),
                         filename: None,
+                        detail: None,
                     },
                     _ => ToolOutputContent::InputText {
                         text: Value::to_string(block),
@@ -5279,6 +5618,7 @@ fn tool_output_block(block: &Value) -> ToolOutputContent {
                     Some(url) => ToolOutputContent::InputFile {
                         file_data: url.to_owned(),
                         filename: None,
+                        detail: None,
                     },
                     None => ToolOutputContent::InputText {
                         text: Value::to_string(block),
@@ -5340,7 +5680,7 @@ pub fn check_multimodal_tool_output_for_sim() -> Result<(), String> {
     }
     let wire_for_rendered =
         tool_output(&content, false, None).map_err(|error| error.to_string())?;
-    if rendered("call_mm", "Read", wire_for_rendered, 25_000)?.is_some() {
+    if rendered("call_mm", "Read", wire_for_rendered, (25_000, None))?.is_some() {
         return Err("rendered() must return Ok(None) for multimodal tool results".to_owned());
     }
     Ok(())
@@ -5376,6 +5716,8 @@ pub(crate) fn tool_output_raw(
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct ClaudeCourse {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) context_step: u8,
     #[serde(default, skip_serializing_if = "crate::agent::FallbackLatch::is_main")]
     pub(crate) fallback_latch: crate::agent::FallbackLatch,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -5466,6 +5808,7 @@ impl ClaudeFold {
             ),
             _ => crate::agent::EffortPin::Unpinned,
         };
+        let context = self.context();
         Standing {
             course: self.course.clone(),
             effort_pin,
@@ -5474,12 +5817,9 @@ impl ClaudeFold {
                 &self.open,
             ) {
                 (true, _) => Some(self.context_tokens(&self.messages)),
-                (false, _) => Some(self.context()),
+                (false, _) => Some(context),
             },
-            tokens_anchor: self
-                .open
-                .as_ref()
-                .map_or_else(|| self.context(), |open| open.anchor),
+            tokens_anchor: self.open.as_ref().map_or(context, |open| open.anchor),
             suppressed: self.continuing,
             rapid_compactions: self.rapid,
             rounds_since_compaction: self.rounds.saturating_sub(u8::from(self.replays())),
@@ -5700,6 +6040,43 @@ pub fn fold_cold_reading_for_sim(fixture: &[u8]) -> Result<String, String> {
     ))
 }
 
+pub fn media_fold_for_sim(mut request: MessagesRequest) -> Result<(u64, u64), String> {
+    let mut fold = ClaudeFold::default();
+    let messages = std::mem::take(&mut request.messages);
+    let decision = ClaudeDecision::Template {
+        host_binding: None,
+        request,
+        tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+        tool_output_max_chars: None,
+        settings: None,
+    };
+    fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
+        .map_err(|e| e.to_string())?;
+    for message in messages {
+        fold.push_kept(Kept::of(message));
+    }
+    fold.continuing = true;
+    let resumed = fold
+        .standing()
+        .active_context_tokens
+        .ok_or("missing resumed context")?;
+    fold.continuing = false;
+    fold.answered = Some(Answered {
+        at: fold
+            .messages
+            .len()
+            .checked_sub(2)
+            .ok_or("missing tool exchange")?,
+        tools: true,
+        tokens: 0,
+        usage: None,
+        coursed: false,
+        stop: Some(StopReason::ToolUse),
+        stop_details: None,
+    });
+    Ok((resumed, fold.context()))
+}
+
 #[doc(hidden)]
 pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bool, u32), String> {
     let mut fold = ClaudeFold::default();
@@ -5723,8 +6100,11 @@ pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bo
         effort_updates: false,
     };
     let decision = ClaudeDecision::Template {
+        host_binding: None,
         request: template,
         tool_result_tokens: 10_000,
+        tool_output_max_chars: None,
+        settings: None,
     };
     fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
         .map_err(|error| error.to_string())?;
@@ -5828,5 +6208,114 @@ mod fold_messages_iter_tests {
         assert_eq!(it.nth(7).as_ref().map(tag), expected.get(7).copied());
         assert_eq!(it.nth_back(3).as_ref().map(tag), expected.get(15).copied());
         assert_eq!(it.nth(0).as_ref().map(tag), expected.get(8).copied());
+    }
+}
+
+#[cfg(test)]
+mod output_limit_tests {
+    use super::*;
+
+    fn raw(value: &Value) -> Box<RawValue> {
+        serde_json::value::to_raw_value(value).expect("a raw fact value")
+    }
+
+    #[test]
+    fn a_bash_result_folded_from_facts_keeps_the_recorded_output_limit() {
+        let request = MessagesRequest {
+            model: "claude-opus-5-5".to_owned(),
+            max_tokens: 4096,
+            cache_control: None,
+            output_config: None,
+            speed: None,
+            tool_choice: None,
+            thinking: None,
+            context_management: None,
+            compaction: None,
+            diagnostics: None,
+            system: None,
+            messages: Vec::new(),
+            container: None,
+            tools: Vec::new(),
+            effort_updates: false,
+        };
+        let template: ClaudeDecision = serde_json::from_value(serde_json::json!({"template": {
+            "request": request,
+            "tool_result_tokens": crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+            "tool_output_max_chars": 200_000,
+        }}))
+        .expect("a template decision");
+        let prompt = raw(&serde_json::json!({"instruction": "count"}));
+        let metadata = raw(&serde_json::json!({}));
+        let response = raw(&serde_json::json!({
+            "id": "msg_bash",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_bash",
+                "name": "Bash",
+                "input": {"command": "seq 1 30000"},
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }));
+        let text: String = (1..=30_000).map(|n| format!("{n}\n")).collect();
+        let wire = tool_output(&ToolResultContent::Text(text), false, None).expect("a tool output");
+        let output = serde_json::value::to_raw_value(&wire).expect("a raw tool output");
+        let facts: [Seen<'_, ClaudeDecision>; 5] = [
+            Fact::Decision(Decision::Backend(&template)),
+            Fact::Input(Input {
+                turn: "t1".to_owned(),
+                kind: InputKind::Prompt,
+                value: &prompt,
+                metadata: &metadata,
+                hand: None,
+                first: Some(1),
+                session_id: None,
+                item_id: None,
+            }),
+            Fact::ModelOut(ModelOut {
+                turn: "t1".to_owned(),
+                response: &response,
+                content: None,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
+            }),
+            Fact::Intent(Intent {
+                turn: Some("t1".to_owned()),
+                call_id: "toolu_bash".to_owned(),
+                tool: "Bash".to_owned(),
+                target: IntentTarget::ToolUse(BlockRef {
+                    model_out: 3,
+                    block: 0,
+                }),
+                cell: false,
+            }),
+            Fact::EffectResult(EffectResult {
+                call_id: "toolu_bash".to_owned(),
+                output: &output,
+                duration_ns: None,
+                status: None,
+                tool: None,
+                structured_result: None,
+            }),
+        ];
+        let mut fold = ClaudeFold::default();
+        for (seq, fact) in (1..).zip(facts) {
+            fold.apply(seq, fact).expect("the fact folds");
+        }
+        let messages = fold
+            .messages
+            .iter()
+            .filter_map(|kept| kept.owned())
+            .collect::<Vec<_>>();
+        let rendered = serde_json::to_string(&messages).expect("the folded messages");
+        assert!(
+            rendered.contains("\\n15000\\n"),
+            "the fold bounded a Bash result the live turn sent whole"
+        );
     }
 }

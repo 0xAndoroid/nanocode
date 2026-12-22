@@ -1,4 +1,5 @@
 use crate::tools::{ImageSource, SessionEnvironment, ToolOutput, ToolResultBlock};
+use nanocode_image::ImageDetail;
 use nanocode_sys::base64::STANDARD;
 #[cfg(unix)]
 use nanocode_sys::libc;
@@ -13,8 +14,6 @@ use std::{
 
 const MAX_SOURCE: usize = 16 * 1024 * 1024;
 const MAX_IMAGE: usize = 5 * 1024 * 1024;
-const MAX_IMAGE_EDGE: u32 = 2576;
-const TARGET_RAW_IMAGE: usize = MAX_IMAGE / 4 * 3;
 const MAX_MEDIA: usize = 20 * 1024 * 1024;
 const PDF_PAGES_AT_ONCE: u32 = 10;
 const PDF_PAGES_PER_READ: u32 = 20;
@@ -58,6 +57,9 @@ pub(crate) fn read(
     let pdf = prefix[..count].starts_with(b"%PDF-") || extension == "pdf";
     let is_image = signature.is_some()
         || matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
+    if (pdf || !is_image) && input.get("detail").is_some() {
+        return Err("detail is only applicable to image files".into());
+    }
     if !pdf && !is_image && extension != "ipynb" {
         return Ok(None);
     }
@@ -78,10 +80,10 @@ pub(crate) fn read(
         return read_pdf(&bytes, input, options, session).map(Some);
     }
     if is_image {
-        let block = image_block(&bytes)?;
+        let size = bytes.len();
+        let block = image_block(bytes, super::text_files::image_detail(input)?)?;
         return Ok(Some(
-            ToolOutput::content(vec![block])
-                .with_metadata(json!({"kind":"image","bytes":bytes.len()})),
+            ToolOutput::content(vec![block]).with_metadata(json!({"kind":"image","bytes":size})),
         ));
     }
     read_notebook(&bytes, input).map(Some)
@@ -100,88 +102,17 @@ fn read_bytes(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn image_block(bytes: &[u8]) -> Result<ToolResultBlock, String> {
+fn image_block(bytes: Vec<u8>, detail: ImageDetail) -> Result<ToolResultBlock, String> {
     if bytes.len() > MAX_SOURCE {
         return Err("image source exceeds 16 MiB limit".into());
     }
-    let format = nanocode_image::guess_format(bytes).ok_or_else(|| {
-        format!(
-            "invalid image: {}",
-            nanocode_image::DecodeError::UnknownFormat
-        )
-    })?;
-    let source = super::image::media_type(format)?;
-    let mut mime = source.unwrap_or("image/png");
-    let decoded = super::image::decode(bytes, format)?;
-
-    let (width, height) = fit_within(decoded.width(), decoded.height());
-    let scaled = (width, height) != (decoded.width(), decoded.height());
-    let resized = if scaled {
-        nanocode_image::lanczos3(&decoded, width, height)
-    } else {
-        decoded
-    };
-    let mut encoded = bytes.to_vec();
-    if scaled || source.is_none() {
-        encoded = nanocode_image::encode_png(&resized);
-        mime = "image/png";
-    }
-    if encoded.len() > TARGET_RAW_IMAGE {
-        let rgb: Vec<u8> = resized
-            .to_rgba8()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| {
-                let alpha = u16::from(p[3]);
-                [0, 1, 2]
-                    .map(|i| ((u16::from(p[i]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8)
-            })
-            .collect();
-        let flattened = nanocode_image::Image::new(
-            resized.width(),
-            resized.height(),
-            nanocode_image::Pixels::Rgb8(rgb),
-        )
-        .ok_or("image compression: inconsistent dimensions")?;
-        for quality in [80, 60, 40, 20] {
-            encoded = nanocode_image::encode(nanocode_image::Encoding {
-                exif: None,
-                format: nanocode_image::Format::Jpeg,
-                icc_profile: None,
-                image: &flattened,
-                quality,
-            })
-            .map_err(|e| format!("image compression: {e}"))?;
-            if encoded.len() <= TARGET_RAW_IMAGE {
-                break;
-            }
-        }
-        mime = "image/jpeg";
-    }
-    if encoded.len() > MAX_IMAGE {
-        return Err("normalized image exceeds 5 MiB".into());
-    }
-    nanocode_image::remember(&encoded, resized.width(), resized.height());
+    let image = super::image::READ_BOUNDS.load(Path::new("<Read>"), bytes, detail)?;
     Ok(ToolResultBlock::Image {
         source: ImageSource::Base64 {
-            media_type: mime.into(),
-            data: STANDARD.encode(&encoded),
+            media_type: image.mime.into(),
+            data: STANDARD.encode(image.bytes),
         },
     })
-}
-
-fn fit_within(width: u32, height: u32) -> (u32, u32) {
-    let (mut width, mut height) = (f64::from(width), f64::from(height));
-    if width > f64::from(MAX_IMAGE_EDGE) {
-        height = (height * f64::from(MAX_IMAGE_EDGE) / width).round();
-        width = f64::from(MAX_IMAGE_EDGE);
-    }
-    if height > f64::from(MAX_IMAGE_EDGE) {
-        width = (width * f64::from(MAX_IMAGE_EDGE) / height).round();
-        height = f64::from(MAX_IMAGE_EDGE);
-    }
-    (width.max(1.0) as u32, height.max(1.0) as u32)
 }
 
 fn page_range(input: &Value, total: u32) -> Result<(u32, u32), String> {
@@ -317,7 +248,7 @@ fn read_pdf(
         blocks.push(ToolResultBlock::Text {
             text: format!("PDF page {page} of {pages}\n"),
         });
-        blocks.push(image_block(&raster)?);
+        blocks.push(image_block(raster, ImageDetail::High)?);
     }
     Ok(ToolOutput::content(blocks).with_metadata(
         json!({"kind":"pdf","total_pages":pages,"first_page":first,"last_page":last}),
@@ -560,7 +491,7 @@ fn read_notebook(bytes: &[u8], input: &Value) -> Result<ToolOutput, String> {
                                     "notebook image MIME type does not match its bytes".into()
                                 );
                             }
-                            let block = image_block(&bytes)?;
+                            let block = image_block(bytes, ImageDetail::High)?;
                             blocks.push(block);
                             image = true;
                             break;

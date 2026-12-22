@@ -1,25 +1,12 @@
-use crate::truncate::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_tail,
-};
+use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncate_tail};
 use nanocode_process_contracts::{
     ExecCommand, FileHost, OutputUnit, SessionEnvironment, ShellExecutor, WriteStdin,
 };
 use serde_json::Value;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::time::Duration;
 
 const POLL_WINDOW_MS: u64 = 10_000;
-const UNLIMITED: usize = 64 * 1024 * 1024;
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn temp_output_path() -> PathBuf {
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = nanocode_platform::system_time()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let hash = (nanos as u64) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    PathBuf::from(format!("/tmp/pi-bash-{hash:016x}.log"))
-}
 
 fn timeout_seconds(args: &Value) -> Option<f64> {
     args.get("timeout")
@@ -51,7 +38,7 @@ pub async fn run(
         Some(false),
         false,
         Some(initial_wait),
-        Some(UNLIMITED),
+        None,
     )
     .with_output_unit(OutputUnit::Chars)
     .from_caller(caller.to_owned());
@@ -60,8 +47,16 @@ pub async fn run(
         request = request.with_session(env.clone());
     }
 
-    let mut result = shell.execute(request, cwd).await;
-    let mut full_output = result.output.clone();
+    let mut result = shell
+        .execute_with_tail(
+            request,
+            cwd,
+            timeout_ms.map(Duration::from_millis),
+            DEFAULT_MAX_BYTES,
+            DEFAULT_MAX_LINES,
+        )
+        .await;
+    let mut full_output = std::mem::take(&mut result.output);
     let mut timed_out = false;
 
     loop {
@@ -91,7 +86,7 @@ pub async fn run(
                     i32::try_from(shell_session).unwrap_or_default(),
                     String::new(),
                     Some(next_wait),
-                    Some(UNLIMITED),
+                    None,
                 )
                 .with_output_unit(OutputUnit::Chars)
                 .from_caller(caller.to_owned()),
@@ -100,43 +95,27 @@ pub async fn run(
         full_output.push_str(&result.output);
     }
 
-    let truncation = truncate_tail(&full_output, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
-    let mut output_text = if truncation.content.is_empty() {
-        "(no output)".to_owned()
-    } else {
-        truncation.content.clone()
-    };
-
-    if truncation.truncated {
-        let temp_path = temp_output_path();
-        let full_output_note = match files.write(&temp_path, &full_output).await {
-            Ok(()) => format!("Full output: {}", temp_path.display()),
-            Err(_) => "Full output could not be saved to disk".to_owned(),
-        };
-        let start_line = truncation.total_lines - truncation.output_lines + 1;
-        let end_line = truncation.total_lines;
-
-        if truncation.last_line_partial {
-            let last_line_size =
-                format_size(full_output.split('\n').next_back().map_or(0, str::len));
-            output_text.push_str(&format!(
-                "\n\n[Showing last {} of line {start_line} (line is {last_line_size}). {full_output_note}]",
-                format_size(truncation.output_bytes)
-            ));
-        } else if truncation.truncated_by == Some(TruncatedBy::Lines) {
-            output_text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {}. {full_output_note}]",
-                truncation.total_lines
-            ));
-        } else {
-            output_text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). {full_output_note}]",
-                truncation.total_lines,
-                format_size(DEFAULT_MAX_BYTES)
-            ));
+    if !shell.streams_tail() {
+        let tail = truncate_tail(&full_output, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+        if tail.truncated {
+            let saved = match files.spill_output(&full_output) {
+                Some(spill) => spill.await,
+                None => {
+                    let path = Path::new("/tmp")
+                        .join(format!("pi-bash-{}.log", nanocode_platform::uuid_v4()));
+                    files.write(&path, &full_output).await.map(|()| path)
+                }
+            };
+            let note = match saved {
+                Ok(path) => format!("Full output: {}", path.display()),
+                Err(_) => "Full output could not be saved to disk".to_owned(),
+            };
+            full_output = format!(
+                "{}\n\n[Showing last {} of {} bytes. {note}]",
+                tail.content, tail.output_bytes, tail.total_bytes
+            );
         }
     }
-
     if timed_out {
         let secs = timeout_secs.unwrap_or(0.0);
         let secs_display = if (secs.fract()).abs() < f64::EPSILON {
@@ -147,23 +126,120 @@ pub async fn run(
         let message = if full_output.is_empty() {
             format!("Command timed out after {secs_display} seconds")
         } else {
-            format!("{output_text}\n\nCommand timed out after {secs_display} seconds")
+            format!("{full_output}\n\nCommand timed out after {secs_display} seconds")
         };
         return Err(message);
     }
 
     match result.exit_code {
-        Some(0) => Ok(output_text),
+        Some(0) => Ok(if full_output.is_empty() {
+            "(no output)".to_owned()
+        } else {
+            full_output
+        }),
         Some(code) => {
             let message = if full_output.is_empty() {
                 format!("Command exited with code {code}")
             } else {
-                format!("{output_text}\n\nCommand exited with code {code}")
+                format!("{full_output}\n\nCommand exited with code {code}")
             };
             Err(message)
         }
         None => Err(result
             .error
             .unwrap_or_else(|| "Command failed to execute".to_owned())),
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use nanocode_process_contracts::{ExecCommandResult, ProcessFuture};
+    use std::{path::PathBuf, sync::OnceLock};
+
+    struct Output(String);
+
+    impl ShellExecutor for Output {
+        fn execute<'a>(
+            &'a self,
+            _: ExecCommand,
+            _: &'a Path,
+        ) -> ProcessFuture<'a, ExecCommandResult> {
+            Box::pin(async {
+                ExecCommandResult {
+                    error: None,
+                    chunk_id: None,
+                    wall_time_seconds: 0.0,
+                    exit_code: Some(0),
+                    session_id: None,
+                    original_token_count: None,
+                    output: self.0.clone(),
+                    time_left_seconds: None,
+                }
+            })
+        }
+
+        fn write_stdin(&self, _: WriteStdin) -> ProcessFuture<'_, ExecCommandResult> {
+            unreachable!()
+        }
+
+        fn terminate_all(&self) -> ProcessFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct Files(Option<OnceLock<(PathBuf, String)>>);
+
+    impl FileHost for Files {
+        fn read<'a>(&'a self, _: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>> {
+            unreachable!()
+        }
+
+        fn write<'a>(
+            &'a self,
+            path: &'a Path,
+            text: &'a str,
+        ) -> ProcessFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                let file = self.0.as_ref().ok_or("read-only")?;
+                file.set((path.to_owned(), text.to_owned()))
+                    .map_err(|_| "already exists".to_owned())
+            })
+        }
+
+        fn remove<'a>(&'a self, _: &'a Path) -> ProcessFuture<'a, Result<(), String>> {
+            unreachable!()
+        }
+    }
+
+    fn preview(files: &Files, text: &str) -> String {
+        nanocode_platform::block_on(run(
+            &Output(text.to_owned()),
+            files,
+            Path::new("/workspace"),
+            None,
+            "pi",
+            &serde_json::json!({"command": "print"}),
+        ))
+        .expect("successful shell")
+    }
+
+    #[test]
+    fn writable_host_saves_full_output_behind_tail() {
+        let files = Files(Some(OnceLock::new()));
+        let text = "first\n".to_owned() + &"last\n".repeat(DEFAULT_MAX_LINES);
+        let result = preview(&files, &text);
+        let (path, stored) = files.0.expect("writable").into_inner().expect("full file");
+        assert_eq!(stored, text);
+        assert!(path.is_absolute());
+        assert!(result.contains(&format!("Full output: {}", path.display())));
+        assert!(!result.contains("first"));
+    }
+
+    #[test]
+    fn read_only_host_reports_failed_spill_without_a_path() {
+        let result = preview(&Files(None), &"x".repeat(DEFAULT_MAX_BYTES + 1));
+        assert!(result.contains("Full output could not be saved"));
+        assert!(!result.contains("Full output:"));
     }
 }

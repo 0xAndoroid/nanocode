@@ -1,5 +1,5 @@
 #[cfg(not(nanocode_gates_only))]
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(not(nanocode_gates_only))]
 use std::sync::Arc;
 
@@ -23,12 +23,6 @@ use serde_json::value::RawValue;
 #[cfg(not(nanocode_gates_only))]
 mod pages;
 
-pub const CELL_TOOLS: [&str; 2] = ["exec", "wait"];
-
-#[must_use]
-pub fn replayed(tool: &str) -> bool {
-    CELL_TOOLS.contains(&tool) && !crate::sim::mutated(crate::sim::Mutation::CellsRedispatched)
-}
 #[cfg(not(nanocode_gates_only))]
 #[derive(Default)]
 pub struct Cells {
@@ -439,10 +433,6 @@ impl Cells {
         .await
     }
 
-    pub(crate) fn calls(&self) -> HashSet<String> {
-        self.pages.calls()
-    }
-
     fn journals(&self) -> Vec<CellJournal> {
         self.cells
             .values()
@@ -682,7 +672,12 @@ async fn cells_many<S: GateStore + ?Sized>(
     if crate::sim::mutated(crate::sim::Mutation::CellSlotsReadEach) {
         let mut bodies = Vec::with_capacity(sessions.len());
         for session in sessions {
-            bodies.push(store.cells(session).await.map_err(|error| error.to_string())?);
+            bodies.push(
+                store
+                    .cells(session)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
         }
         return Ok(bodies);
     }

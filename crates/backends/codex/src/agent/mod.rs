@@ -12,6 +12,7 @@ use crate::client::{
 };
 use crate::client::{Model, Prompt, Thinking, events::AgentEvents, pricing::ServiceTier};
 
+use nanocode_agent_core::SteerPriority;
 use nanocode_tool_host::Tools;
 use nanocode_tool_host::image::ImageHistory;
 
@@ -69,6 +70,7 @@ impl InitialResume {
             client_authored,
             context_baseline,
             reasoning,
+            context_step,
             checkpoint,
             ..
         } = resume;
@@ -83,10 +85,24 @@ impl InitialResume {
                     prompt_cache_key,
                     context_baseline,
                     reasoning,
+                    context_step,
                 }))
             },
             |checkpoint| Self::Exact(Box::new(checkpoint)),
         )
+    }
+
+    fn rekeyed(self, prompt_cache_key: Arc<str>) -> Self {
+        match self {
+            Self::Exact(mut checkpoint) => {
+                checkpoint.rekey(prompt_cache_key);
+                Self::Exact(checkpoint)
+            }
+            Self::History(mut resume) => {
+                resume.prompt_cache_key = prompt_cache_key;
+                Self::History(resume)
+            }
+        }
     }
 
     fn provided_by(self, provider_session_id: Arc<str>) -> Self {
@@ -125,12 +141,16 @@ enum ToolsConfiguration {
 }
 
 impl ToolsConfiguration {
-    fn materialize(&self, agent_handle: AgentHandle) -> Result<Tools> {
+    fn materialize(
+        &self,
+        agent_handle: AgentHandle,
+        settings: &nanocode_home::SessionSettings,
+    ) -> Result<Tools> {
         let tools = match self {
             Self::Shared(tools) => Ok(tools.clone()),
             Self::PerAgent(factory) => factory(agent_handle).map_err(NanocodeError::from),
         }?;
-        crate::builtin_tools::validate_tool_selection(tools).map_err(Into::into)
+        crate::builtin_tools::validate_tool_selection(tools, settings).map_err(Into::into)
     }
 }
 
@@ -190,4 +210,4 @@ use handle::request_command;
 
 use spawn::{build_agent, spawn_agent_driver, validate};
 
-use turn::{Command, ExecutionOperation, ForkFrom, PromptRouteKind, QueuedTurn, TurnKey};
+use turn::{Command, ExecutionOperation, ForkFrom, ForkKeep, PromptRouteKind, QueuedTurn, TurnKey};

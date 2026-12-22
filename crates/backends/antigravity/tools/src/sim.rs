@@ -13,6 +13,12 @@ pub enum Mutation {
     LogRewritten,
     StepsRepeat,
     EnvironmentDropped,
+    NoticesDropped,
+    ReadMediaAsText,
+    ReadPdfDropped,
+    NestedPdfHidden,
+    ReadImageDropped,
+    ReadImageStructuredDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

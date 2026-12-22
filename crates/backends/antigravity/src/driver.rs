@@ -4,12 +4,12 @@ use crate::request::{Ids, Prefix};
 use nanocode_agent_core::{
     Agent, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     ModelTransport, NanocodeError, Persistence, Result, ServiceTier, SessionCheckpoint, SideAnswer,
-    SpawnOptions, SteerReceiptStatus, Thinking,
+    SpawnOptions, SteerPriority, SteerReceiptStatus, Thinking,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        LifecycleBackend, ParkedCall, TurnBoundary,
+        CompactionResult, ContextBudget, LifecycleBackend, ParkedCall, TurnBoundary,
     },
-    events::{AgentEventKind, AgentEventPublisher, AgentEvents},
+    events::{AgentEventKind, AgentEventPublisher, AgentEvents, AgentOutput, EventPayload},
     input::{Prompt, PromptInput},
 };
 use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part, Route};
@@ -25,9 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 pub const USAGE_LOG: &str = "usage.jsonl";
 
 pub struct Config {
+    pub transient: bool,
     pub client: Client,
     pub profile: Profile,
-    pub prefix: Prefix,
     pub ids: Ids,
     pub nano: NanoTools,
     pub model: ModelSelection,
@@ -46,10 +46,23 @@ pub struct Config {
     pub facts: Option<crate::facts::AntigravityFacts>,
     pub host_reinvokes_root: bool,
     pub steer_preempts_model: bool,
-    pub tool_result_clearing: Option<(u32, u64)>,
     pub images: nanocode_tool_host::image::ImageHistory,
     pub pinned_template: crate::fold::PinnedTemplate,
+    pub live: crate::fold::PinnedTemplate,
     pub pending_system_notice: Option<String>,
+    pub session_context: Arc<nanocode_home::SessionContext>,
+}
+
+pub(crate) struct Pinned {
+    pub(crate) template: crate::fold::PinnedTemplate,
+    pub(crate) prefix: Prefix,
+}
+
+impl Pinned {
+    pub(crate) fn new(template: crate::fold::PinnedTemplate) -> Self {
+        let prefix = Prefix::new(&template);
+        Self { template, prefix }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -81,6 +94,7 @@ pub(crate) struct Progress {
 
 #[derive(Clone, Default)]
 pub struct State {
+    pub(crate) pinned_template: Option<crate::fold::PinnedTemplate>,
     pub(crate) contents: Arc<Vec<Content>>,
     pub(crate) step: u64,
     pub(crate) calls: u64,
@@ -88,6 +102,7 @@ pub struct State {
     pub(crate) requests: Vec<String>,
     pub(crate) settings_sent: bool,
     pub(crate) prompt_tokens: u64,
+    pub(crate) context_step: u8,
     pub(crate) last_execution: Option<String>,
     pub(crate) executions: u64,
     pub(crate) operation: Option<String>,
@@ -108,9 +123,12 @@ pub(crate) struct Steer {
     pub(crate) bound: Option<u32>,
     pub(crate) id: Option<String>,
     pub(crate) prompt: Prompt,
+    pub(crate) due: Option<nanocode_platform::Instant>,
+    pub(crate) cuts: bool,
 }
 
 pub(crate) struct Turn {
+    pub(crate) settling_compaction: AtomicBool,
     pub(crate) key: u64,
     pub(crate) id: String,
     pub(crate) host_context: Arc<str>,
@@ -120,10 +138,12 @@ pub(crate) struct Turn {
     pub(crate) stop: Signal,
     pub(crate) started: AtomicBool,
     pub(crate) accepting: AtomicBool,
+    pub(crate) ending: AtomicBool,
     pub(crate) calls: AtomicU32,
     pub(crate) steered: AtomicU32,
     pub(crate) steers: Atom<Vec<Steer>>,
     pub(crate) preempt: watch::Sender<u64>,
+    pub(crate) cut: watch::Sender<u64>,
     pub(crate) carried: Vec<(String, Prompt)>,
     pub(crate) settled: Signal,
     pub(crate) events: AgentEventPublisher,
@@ -143,6 +163,7 @@ pub(crate) struct Inner {
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
     pub(crate) pending_system_notice: Atom<Option<String>>,
+    pub(crate) pinned: Atom<Pinned>,
     pub(crate) initialized: AtomicBool,
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
@@ -153,7 +174,16 @@ pub struct Driver {
     pub(crate) inner: Arc<Inner>,
 }
 
-pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, mut value: Value) {
+pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, value: Value) {
+    emit_with_outputs(events, kind, value, Vec::new());
+}
+
+pub(crate) fn emit_with_outputs(
+    events: &AgentEventPublisher,
+    kind: AgentEventKind,
+    mut value: Value,
+    outputs: Vec<AgentOutput>,
+) {
     if let Some(map) = value.as_object_mut()
         && !map.contains_key("turn_id")
     {
@@ -163,7 +193,7 @@ pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, mut value
         );
     }
     if let Ok(raw) = RawValue::from_string(value.to_string()) {
-        drop(events.publish_next(kind, raw.into()));
+        drop(events.publish_next(kind, EventPayload::with_agent_outputs(raw, outputs)));
     }
 }
 
@@ -206,6 +236,22 @@ impl State {
     pub(crate) fn settle(&mut self) {
         self.operation = None;
         self.progress = Progress::default();
+    }
+
+    pub(crate) fn restored_in(
+        payload: &Value,
+        settings: &nanocode_home::SessionSettings,
+        workspace: &str,
+    ) -> Result<Self> {
+        let mut state = Self::restored(payload)?;
+        if let Some(prior) = payload.get("workspace").and_then(Value::as_str)
+            && prior != workspace
+            && !settings.exact_instructions
+            && let Some(template) = &mut state.pinned_template
+        {
+            crate::prompts::relocate(&mut template.system, prior, workspace);
+        }
+        Ok(state)
     }
 
     pub(crate) fn restored(payload: &Value) -> Result<Self> {
@@ -252,6 +298,12 @@ impl State {
             .and_then(Value::as_bool)
             .unwrap_or(!contents.is_empty());
         Ok(Self {
+            pinned_template: payload
+                .get("pinned_template")
+                .map(Option::deserialize)
+                .transpose()
+                .map_err(invalid)?
+                .flatten(),
             settings_sent,
             transcript: None,
             contents: Arc::new(contents),
@@ -260,6 +312,12 @@ impl State {
             streak,
             requests,
             prompt_tokens: number("prompt_tokens"),
+            context_step: payload
+                .get("context_step")
+                .map(u8::deserialize)
+                .transpose()
+                .map_err(invalid)?
+                .unwrap_or_default(),
             last_execution: text("last_execution"),
             executions: number("executions"),
             operation: text("operation"),
@@ -278,6 +336,23 @@ pub(crate) fn payload_model(payload: &Value) -> Option<ModelSelection> {
     }
 }
 
+impl crate::fold::PinnedTemplate {
+    pub(crate) fn matches_settings(
+        &self,
+        live: &Self,
+        settings: &nanocode_home::SessionSettings,
+    ) -> bool {
+        !(crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+            && settings.overrides_prefix())
+            && (crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+                || crate::sim::mutated(crate::sim::Mutation::PythonOnlyStaleTools)
+                || !nanocode_agent_core::settings_repin(
+                    self.settings.as_deref(),
+                    live.settings.as_deref(),
+                ))
+    }
+}
+
 impl Inner {
     pub(crate) fn now() -> std::time::SystemTime {
         nanocode_platform::system_time()
@@ -285,6 +360,26 @@ impl Inner {
 
     pub(crate) fn load(&self) -> State {
         State::clone(&self.state.get())
+    }
+
+    pub(crate) fn restore_state(&self, payload: &Value) -> Result<State> {
+        let settings = &self.config.session_context.settings;
+        let mut state = State::restored_in(payload, settings, &self.config.workspace)?;
+        if let Some(template) = &mut state.pinned_template
+            && !template.matches_settings(&self.config.live, settings)
+        {
+            template.clone_from(&self.config.live);
+        }
+        self.restore_pin(&mut state);
+        Ok(state)
+    }
+
+    pub(crate) fn restore_pin(&self, state: &mut State) {
+        if let Some(template) = &state.pinned_template {
+            self.pinned.set(Pinned::new(template.clone()));
+        } else {
+            state.pinned_template = Some(self.pinned.get().template.clone());
+        }
     }
 
     pub(crate) fn save(&self, state: &State) {
@@ -299,9 +394,18 @@ impl Inner {
         self.life.store(STOPPED, Ordering::SeqCst);
     }
 
-    pub(crate) fn compaction_limit(&self) -> u64 {
+    pub(crate) fn compaction_trigger(&self) -> Option<u64> {
+        if self.config.session_context.settings.auto_compact == Some(false) {
+            return None;
+        }
         let limit = self.profile.get().compaction_limit;
-        self.auto_compact.get().map_or(limit, |set| set.min(limit))
+        Some(match *self.auto_compact.get() {
+            Some(trigger) if crate::sim::mutated(crate::sim::Mutation::TriggerClamped) => {
+                trigger.min(limit)
+            }
+            Some(trigger) => trigger,
+            None => limit,
+        })
     }
 
     pub(crate) fn thinking(&self) -> Thinking {
@@ -357,6 +461,7 @@ impl Inner {
             "model": self.config.model,
             "thinking": self.thinking(),
             "workspace": self.config.workspace,
+            "pinned_template": state.pinned_template.as_ref().unwrap_or(&self.pinned.get().template),
             "step": state.step,
             "settings_sent": state.settings_sent,
             "calls": state.calls,
@@ -372,6 +477,9 @@ impl Inner {
         };
         if self.fast_mode() {
             head.insert("fast_mode".to_owned(), Value::Bool(true));
+        }
+        if state.context_step != 0 {
+            head.insert("context_step".into(), state.context_step.into());
         }
         head
     }
@@ -487,7 +595,9 @@ impl Driver {
         let profile = config.profile.clone();
         let thinking = config.thinking;
         let pending_system_notice = config.pending_system_notice.clone();
+        let pinned = Pinned::new(config.pinned_template.clone());
         let fresh = State {
+            pinned_template: Some(config.pinned_template.clone()),
             transcript: config.logs.is_some().then(Vec::new),
             ..State::default()
         };
@@ -504,6 +614,7 @@ impl Driver {
                 steer_jobs,
                 life: AtomicU8::new(OPEN),
                 pending_system_notice: Atom::new(pending_system_notice),
+                pinned: Atom::new(pinned),
                 noticed: AtomicBool::new(false),
                 notices: Atom::default(),
                 initialized: AtomicBool::new(false),
@@ -514,8 +625,8 @@ impl Driver {
         }
     }
 
-    pub fn restore_payload(self, payload: &Value) -> Result<Self> {
-        let mut state = State::restored(payload)?;
+    pub(crate) fn restore_payload(self, payload: &Value, mut state: State) -> Result<Self> {
+        state.pinned_template = Some(self.inner.pinned.get().template.clone());
         state.settle();
         state.transcript = self
             .inner
@@ -571,6 +682,11 @@ impl Driver {
             return Ok(());
         }
         let settled = self.inner.settled.get();
+        if self.inner.facts_only() {
+            let turn = crate::control::candidate_id("fork");
+            self.inner.sync_inherited(&turn, &settled).await?;
+            return self.inner.sync_facts(&turn, &settled.contents).await;
+        }
         self.inner
             .write(&settled, |payload| owner.commit_checkpoint(payload))
             .await?
@@ -645,7 +761,7 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
-            inner.steer(key.0, None, prompt).await
+            inner.steer(key.0, None, prompt, SteerPriority::Next).await
         })
     }
 
@@ -658,7 +774,23 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
-            inner.steer(key.0, Some(id), prompt).await
+            inner
+                .steer(key.0, Some(id), prompt, SteerPriority::Next)
+                .await
+        })
+    }
+
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        mut prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
+            inner.steer(key.0, Some(id), prompt, priority).await
         })
     }
 
@@ -710,6 +842,14 @@ impl LifecycleBackend for Driver {
         Box::pin(async move { inner.cancel(key.0).await })
     }
 
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            inner.end_after_tools(key.0);
+            Ok(())
+        })
+    }
+
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.cancel_active().await })
@@ -757,6 +897,9 @@ impl LifecycleBackend for Driver {
             if inner.life() != OPEN {
                 return Err(NanocodeError::AgentStopped);
             }
+            if let Some(trigger) = limit {
+                ContextBudget::check_trigger(trigger, inner.profile.get().context_window)?;
+            }
             inner.auto_compact.set(limit);
             Ok(())
         })
@@ -789,13 +932,36 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
+        let task = self.compact_with_result(None);
+        Box::pin(async move { task.await.map(drop) })
+    }
+
+    fn compact_with_result(
+        &self,
+        instructions: Option<&str>,
+    ) -> BackendFuture<Result<Option<CompactionResult>>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.queue_compaction().await })
+        let instructions = instructions.map(str::to_owned);
+        Box::pin(async move { inner.queue_compaction(instructions).await })
     }
 
     fn side_question(&self, question: String) -> BackendFuture<Result<SideAnswer>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.side_question(question).await })
+    }
+
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            if inner.life() != OPEN {
+                return Err(NanocodeError::AgentStopped);
+            }
+            Ok(ContextBudget {
+                window: inner.profile.get().context_window,
+                trigger: inner.compaction_trigger(),
+                estimated_input: inner.settled.get().prompt_tokens,
+            })
+        })
     }
 
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {

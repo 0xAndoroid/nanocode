@@ -3857,12 +3857,7 @@ fn control_of(turn: &TurnState) -> Option<TurnControl> {
     }
 }
 
-pub async fn apply_tier(agent: &Agent, model: &ModelSelection, tier: ServiceTier) -> Result<()> {
-    if tier != ServiceTier::Standard || model.supports_fast_mode() {
-        agent.set_service_tier(tier).await?;
-    }
-    Ok(())
-}
+pub use nanocode_embed::apply_tier;
 
 pub async fn open_session(
     host: &Host,

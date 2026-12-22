@@ -1,8 +1,12 @@
+mod admission;
 mod lazy;
+mod receipts;
 mod restart;
+mod resume;
 
 use std::{
     collections::{HashMap, HashSet},
+    io::Write as _,
     ops::Range,
     process::ExitCode,
     sync::{
@@ -15,10 +19,7 @@ use std::{
 
 use nanocode_code_mode::{
     CodeModeToolset, ToolContext, ToolDefinition, ToolOutput, ToolOutputBody,
-    code_mode::{
-        CELL_JOURNAL_VERSION, CellJournal, CellJournalSink, CellJournalUpdate, CellJournals,
-        CodeModeRuntime,
-    },
+    code_mode::{CELL_JOURNAL_VERSION, CellJournal, CellJournals},
     embedded::{
         CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeNotification, CodeModeObserver,
         CodeModeUpdate, HostFuture, NestedToolCall, OwnedToolContext,
@@ -34,8 +35,7 @@ use nanocode_code_mode_engine::{
     sim::{Mutation as EngineMutation, mutate as mutate_engine},
 };
 use nanocode_sync::mpsc;
-use nanocode_sync::watch;
-use nanocode_tool_runtime::{SessionEnvironment, Tools, runtime::ToolRuntime};
+use nanocode_tool_runtime::{Tools, runtime::ToolRuntime};
 use serde_json::{Value, json};
 
 use crate::{
@@ -60,44 +60,52 @@ const CATALOG_FIELDS: Range<u64> = 1..12;
 pub enum CellCallsMutation {
     None,
     CrossResults,
-    RootRecoveryUnbound,
-    AdmissionHeld,
-    AdmitsStale,
-    ObserverSaveHeld,
     NestedEndsFirst,
     NestedStartsFirst,
     ImageNotInflated,
-    FinishedKeepsCell,
-    TurnKeepsCatalog,
     TurnKeepsMetadata,
     HeldSkipsTools,
     UnsharedToolMetadata,
     FailureDropsDelivered,
+    LostDispatchWarning,
+    ClippedDispatchWarning,
+    CellDropsReceipts,
+    ExposeDispatch,
     ForceRemote10sYield,
     RestartClosesLink,
     CellsUngated,
+    PythonTimeoutNoAdvice,
+    RedialFailsUnsent,
+    RedialForgetsRuntime,
+    DeadlineCountsOffline,
+    SupersedeSkipsHold,
+    SupersedeSkipsReset,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::CrossResults,
-        Self::RootRecoveryUnbound,
-        Self::AdmissionHeld,
-        Self::AdmitsStale,
-        Self::ObserverSaveHeld,
         Self::NestedEndsFirst,
         Self::NestedStartsFirst,
         Self::ImageNotInflated,
-        Self::FinishedKeepsCell,
-        Self::TurnKeepsCatalog,
         Self::TurnKeepsMetadata,
         Self::HeldSkipsTools,
         Self::UnsharedToolMetadata,
         Self::FailureDropsDelivered,
+        Self::LostDispatchWarning,
+        Self::ClippedDispatchWarning,
+        Self::CellDropsReceipts,
+        Self::ExposeDispatch,
         Self::ForceRemote10sYield,
         Self::RestartClosesLink,
         Self::CellsUngated,
+        Self::PythonTimeoutNoAdvice,
+        Self::RedialFailsUnsent,
+        Self::RedialForgetsRuntime,
+        Self::DeadlineCountsOffline,
+        Self::SupersedeSkipsHold,
+        Self::SupersedeSkipsReset,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -110,22 +118,26 @@ impl CellCallsMutation {
         match self {
             Self::None => "none",
             Self::CrossResults => "cross_results",
-            Self::RootRecoveryUnbound => "root_recovery_unbound",
-            Self::AdmissionHeld => "admission_held",
-            Self::AdmitsStale => "admits_stale",
-            Self::ObserverSaveHeld => "observer_save_held",
             Self::NestedEndsFirst => "nested_ends_first",
             Self::NestedStartsFirst => "nested_starts_first",
             Self::ImageNotInflated => "image_not_inflated",
-            Self::FinishedKeepsCell => "finished_keeps_cell",
-            Self::TurnKeepsCatalog => "turn_keeps_catalog",
             Self::TurnKeepsMetadata => "turn_keeps_metadata",
             Self::HeldSkipsTools => "held_skips_tools",
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
             Self::FailureDropsDelivered => "failure_drops_delivered",
+            Self::LostDispatchWarning => "lost_dispatch_warning",
+            Self::ClippedDispatchWarning => "clipped_dispatch_warning",
+            Self::CellDropsReceipts => "cell_drops_receipts",
+            Self::ExposeDispatch => "expose_dispatch",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::RestartClosesLink => "restart_closes_link",
             Self::CellsUngated => "cells_ungated",
+            Self::PythonTimeoutNoAdvice => "python_timeout_no_advice",
+            Self::RedialFailsUnsent => "redial_fails_unsent",
+            Self::RedialForgetsRuntime => "redial_forgets_runtime",
+            Self::DeadlineCountsOffline => "deadline_counts_offline",
+            Self::SupersedeSkipsHold => "supersede_skips_hold",
+            Self::SupersedeSkipsReset => "supersede_skips_reset",
         }
     }
 
@@ -239,135 +251,18 @@ fn drive(
     }
 }
 
-fn root_recovery(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
-    let root = format!("cell-calls-{seed}");
-    let child = format!("{root}.child");
-
-    for session in [&root, &child] {
-        let journals = CellJournals::new();
-        let tools = Tools::builder()
-            .without_defaults()
-            .cell_journals(journals.clone())
-            .build()
-            .map_err(|error| format!("tools: {error}"))?;
-        let tools = if mutation == CellCallsMutation::RootRecoveryUnbound {
-            tools
-        } else {
-            tools.for_session(&SessionEnvironment::new(session, &root))
-        };
-        drop(ToolRuntime::new_with_tools(
-            std::env::temp_dir(),
-            Vec::new(),
-            &tools,
-        ));
-
-        let preempts = journals.preempts_recovery(session);
-        if preempts != (*session == root) {
-            return Err(format!(
-                "root_recovery_preemptible: session {session} of root {root} lets a steer cut its recovered observation short: {preempts}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-struct StalledJournals {
-    gate: watch::Sender<bool>,
-    saves: Arc<AtomicU64>,
-}
-
-impl CellJournalSink for StalledJournals {
-    fn save(&self, _update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
-        self.saves.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
-    }
-
-    fn forget(&self, _session_id: &str, _cell_id: u64) -> HostFuture<'static, ()> {
-        Box::pin(async {})
-    }
-
-    fn load(
-        &self,
-        _session_id: &str,
-    ) -> HostFuture<'static, Result<Vec<nanocode_code_mode::code_mode::CellJournal>, String>> {
-        let mut gate = self.gate.subscribe();
-        Box::pin(async move {
-            gate.wait_for(|open| *open)
-                .await
-                .map_err(|_| "the journal gate closed".to_owned())?;
-            Ok(Vec::new())
-        })
-    }
-}
-
-struct NoTools;
-
-impl CodeModeToolset for NoTools {
-    fn nested_tool_metadata(&self) -> Vec<Value> {
-        Vec::new()
-    }
-
-    fn execute_nested<'a>(
-        &'a self,
-        name: &'a str,
-        _input: Value,
-        _context: ToolContext<'a>,
-    ) -> HostFuture<'a, ToolOutput> {
-        panic!("the admission check's cell has no tool {name}")
-    }
-}
-
 const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
     match mutation {
-        CellCallsMutation::AdmissionHeld => CodeModeMutation::AdmissionHeld,
-        CellCallsMutation::AdmitsStale => CodeModeMutation::AdmitsStale,
-        CellCallsMutation::ObserverSaveHeld => CodeModeMutation::ObserverSaveHeld,
         CellCallsMutation::NestedEndsFirst => CodeModeMutation::NestedEndsFirst,
         CellCallsMutation::NestedStartsFirst => CodeModeMutation::NestedStartsFirst,
-        CellCallsMutation::FinishedKeepsCell => CodeModeMutation::FinishedKeepsCell,
-        CellCallsMutation::TurnKeepsCatalog => CodeModeMutation::TurnKeepsCatalog,
         CellCallsMutation::HeldSkipsTools => CodeModeMutation::HeldSkipsTools,
         CellCallsMutation::UnsharedToolMetadata => CodeModeMutation::UnsharedToolMetadata,
         CellCallsMutation::FailureDropsDelivered => CodeModeMutation::FailureDropsDelivered,
+        CellCallsMutation::LostDispatchWarning => CodeModeMutation::LostDispatchWarning,
+        CellCallsMutation::ClippedDispatchWarning => CodeModeMutation::ClippedDispatchWarning,
         CellCallsMutation::ForceRemote10sYield => CodeModeMutation::ForceRemote10sYield,
+        CellCallsMutation::PythonTimeoutNoAdvice => CodeModeMutation::PythonTimeoutNoAdvice,
         _ => CodeModeMutation::None,
-    }
-}
-
-struct GatedSaves {
-    gate: watch::Sender<bool>,
-}
-
-impl CellJournalSink for GatedSaves {
-    fn save(&self, _update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
-        let mut gate = self.gate.subscribe();
-        Box::pin(async move {
-            gate.wait_for(|open| *open)
-                .await
-                .map_err(|_| "the journal gate closed".to_owned())?;
-            Ok(())
-        })
-    }
-
-    fn forget(&self, _session_id: &str, _cell_id: u64) -> HostFuture<'static, ()> {
-        Box::pin(async {})
-    }
-}
-
-struct PendingTool;
-
-impl CodeModeToolset for PendingTool {
-    fn nested_tool_metadata(&self) -> Vec<Value> {
-        vec![json!({ "kind": "function", "name": "t", "tool_name": "t" })]
-    }
-
-    fn execute_nested<'a>(
-        &'a self,
-        _name: &'a str,
-        _input: Value,
-        _context: ToolContext<'a>,
-    ) -> HostFuture<'a, ToolOutput> {
-        Box::pin(std::future::pending())
     }
 }
 
@@ -407,89 +302,6 @@ fn spin<T>(
     None
 }
 
-fn observer_save(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
-    mutate_code_mode(code_mode_mutation(mutation));
-    let session = format!("cell-observer-{seed}");
-    let gate = watch::channel(true).0;
-    let mut runtime = CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)));
-    runtime.set_journals(CellJournals::with_sink(Arc::new(GatedSaves {
-        gate: gate.clone(),
-    })));
-    let mut spawned = Vec::new();
-    let source =
-        format!("// @exec: {{\"yield_time_ms\": {OBSERVER_YIELD_MS}}}\nawait tools.t({{}});");
-    let exec = runtime.execute(
-        &source,
-        Arc::new(PendingTool),
-        cell_context(&session, &format!("{session}-exec")),
-    );
-    let mut exec = std::pin::pin!(exec);
-    let execution = spin(&mut exec, &mut spawned, clock)
-        .ok_or_else(|| "observer_save: the exec never yielded".to_owned())?;
-    if !execution.cell.is_some_and(|cell| cell.running) {
-        return Err(
-            "observer_save: a cell waiting on a tool that never answers stopped".to_owned(),
-        );
-    }
-    gate.send_replace(false);
-    let wait = format!("{{\"cell_id\": \"1\", \"yield_time_ms\": {OBSERVER_YIELD_MS}}}");
-    let first_context = cell_context(&session, &format!("{session}-wait-1"));
-    let mut first = std::pin::pin!(runtime.wait(&wait, first_context.as_context()));
-    let first_done = spin(&mut first, &mut spawned, clock);
-    if let Some(execution) = first_done {
-        return Err(format!(
-            "observer_save: a wait answered while its journal saves were stalled (running {:?})",
-            execution.cell.map(|cell| cell.running)
-        ));
-    }
-    let second_context = cell_context(&session, &format!("{session}-wait-2"));
-    let mut second = std::pin::pin!(runtime.wait(&wait, second_context.as_context()));
-    let refused = spin(&mut second, &mut spawned, clock)
-        .is_some_and(|execution| !execution.success && execution.cell.is_none());
-    gate.send_replace(true);
-    if refused {
-        return Err(
-            "observer_unheld: a wait was refused as busy because a wait that had passed its yield kept the cell's observer claim while its journal save was stalled"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
-struct Forgets(Arc<AtomicU64>);
-
-impl CellJournalSink for Forgets {
-    fn save(&self, _update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn forget(&self, _session_id: &str, _cell_id: u64) -> HostFuture<'static, ()> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {})
-    }
-}
-
-struct Catalog(Arc<[Arc<Value>]>);
-
-impl CodeModeToolset for Catalog {
-    fn nested_tool_metadata(&self) -> Vec<Value> {
-        self.0.iter().map(|tool| Value::clone(tool)).collect()
-    }
-
-    fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
-        Arc::clone(&self.0)
-    }
-
-    fn execute_nested<'a>(
-        &'a self,
-        name: &'a str,
-        _input: Value,
-        _context: ToolContext<'a>,
-    ) -> HostFuture<'a, ToolOutput> {
-        panic!("the idle catalog check's cell calls no tool, yet it called {name}")
-    }
-}
-
 fn catalog(rng: &mut Rng, seed: u64, session: u64) -> Arc<[Value]> {
     let tools = rng.range(CATALOG_TOOLS.start, CATALOG_TOOLS.end);
     (0..tools)
@@ -508,203 +320,7 @@ fn catalog(rng: &mut Rng, seed: u64, session: u64) -> Arc<[Value]> {
         .collect()
 }
 
-fn idle_catalog(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
-    mutate_code_mode(code_mode_mutation(mutation));
-    let mut rng = Rng::derive(seed, "cell_calls_idle_catalog");
-    let forgets = Arc::new(AtomicU64::new(0));
-    let mut runtime = CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)));
-    runtime.set_journals(CellJournals::with_sink(Arc::new(Forgets(Arc::clone(
-        &forgets,
-    )))));
-    let control = runtime.control();
-    let mut spawned = Vec::new();
-    let sessions = rng.range(IDLE_SESSIONS.start, IDLE_SESSIONS.end);
-    let mut catalogs = Vec::new();
-    for index in 0..sessions {
-        let session = format!("cell-idle-{seed}-{index}");
-        let metadata: Arc<[Arc<Value>]> = catalog(&mut rng, seed, index)
-            .iter()
-            .cloned()
-            .map(Arc::new)
-            .collect();
-        catalogs.push((Arc::downgrade(&metadata), metadata.len()));
-        let exec = runtime.execute(
-            "text('idle')",
-            Arc::new(Catalog(metadata)),
-            cell_context(&session, &format!("{session}-exec")),
-        );
-        let mut exec = std::pin::pin!(exec);
-        let execution = spin(&mut exec, &mut spawned, clock)
-            .ok_or_else(|| format!("idle_catalog: session {index}'s exec never finished"))?;
-        if !execution.success || execution.cell.as_ref().is_some_and(|cell| cell.running) {
-            return Err(format!(
-                "idle_catalog: session {index}'s cell did not finish (success {}, running {:?})",
-                execution.success,
-                execution.cell.map(|cell| cell.running)
-            ));
-        }
-    }
-    let kept = |catalogs: &[(std::sync::Weak<[Arc<Value>]>, usize)]| {
-        catalogs
-            .iter()
-            .filter(|(catalog, _)| catalog.strong_count() > 0)
-            .map(|(_, tools)| *tools)
-            .collect::<Vec<_>>()
-    };
-    let (earlier, latest) = catalogs.split_at(catalogs.len() - 1);
-    let finished = kept(earlier);
-    if !finished.is_empty() {
-        return Err(format!(
-            "finished_cell_catalog: {} of {sessions} idle sessions keep their finished cell's tool catalog ({finished:?} tools)",
-            finished.len()
-        ));
-    }
-    if kept(latest).is_empty() {
-        return Err(
-            "idle_catalog: the runtime dropped the catalog of the turn's latest cell".to_owned(),
-        );
-    }
-    control.begin_turn();
-    let turned = kept(&catalogs);
-    if !turned.is_empty() {
-        return Err(format!(
-            "turn_catalog: the runtime keeps a {turned:?}-tool catalog after the next turn began"
-        ));
-    }
-    let mut forgotten = std::pin::pin!(async {
-        while forgets.load(Ordering::SeqCst) < sessions {
-            nanocode_platform::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    });
-    if spin(&mut forgotten, &mut spawned, clock).is_none() {
-        return Err(format!(
-            "finished_cell_forgotten: the next turn forgot {} of {sessions} finished cells' journals",
-            forgets.load(Ordering::SeqCst)
-        ));
-    }
-    Ok(())
-}
-
-struct CountedTool(Arc<AtomicU64>);
-
-impl CodeModeToolset for CountedTool {
-    fn nested_tool_metadata(&self) -> Vec<Value> {
-        vec![json!({ "kind": "function", "name": "t", "tool_name": "t" })]
-    }
-
-    fn execute_nested<'a>(
-        &'a self,
-        _name: &'a str,
-        _input: Value,
-        _context: ToolContext<'a>,
-    ) -> HostFuture<'a, ToolOutput> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { ToolOutput::text("ran") })
-    }
-}
-
-fn gate_journals(
-    store: &Arc<nanocode_gatelog::MemoryGates>,
-) -> Arc<nanocode_gates::cells::GateCells> {
-    nanocode_gates::cells::GateCells::new_sync(
-        Arc::clone(store) as Arc<dyn nanocode_gatelog::GateStore + Send + Sync>
-    )
-}
-
-fn stored_cells(
-    store: &Arc<nanocode_gatelog::MemoryGates>,
-    session: &str,
-    spawned: &mut Vec<nanocode_platform::HostFuture>,
-    clock: &Clock,
-) -> Result<Vec<(String, bool)>, String> {
-    let sink = gate_journals(store);
-    let mut load = std::pin::pin!(sink.load(session));
-    let journals = spin(&mut load, spawned, clock)
-        .ok_or_else(|| "finished_reopen: a journals load never finished".to_owned())??;
-    Ok(journals
-        .into_iter()
-        .map(|journal| (journal.script, journal.finished))
-        .collect())
-}
-
-fn finished_reopen(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
-    mutate_code_mode(code_mode_mutation(mutation));
-    let session = format!("cell-reopen-{seed}");
-    let store = Arc::new(nanocode_gatelog::MemoryGates::new());
-    let calls = Arc::new(AtomicU64::new(0));
-    let opened = || {
-        let mut runtime = CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)));
-        runtime.set_journals(CellJournals::with_sink(gate_journals(&store)));
-        runtime
-    };
-    let mut spawned = Vec::new();
-    {
-        let first = opened();
-        let exec = first.execute(
-            "await tools.t({}); text('first')",
-            Arc::new(CountedTool(Arc::clone(&calls))),
-            cell_context(&session, &format!("{session}-exec-1")),
-        );
-        let mut exec = std::pin::pin!(exec);
-        let execution = spin(&mut exec, &mut spawned, clock)
-            .ok_or_else(|| "finished_reopen: the first exec never finished".to_owned())?;
-        if !execution.success || execution.cell.as_ref().is_some_and(|cell| cell.running) {
-            return Err(format!(
-                "finished_reopen: the first cell did not finish (success {})",
-                execution.success
-            ));
-        }
-        first.control().begin_turn();
-        let mut settled = std::pin::pin!(nanocode_platform::sleep(
-            std::time::Duration::from_millis(5)
-        ));
-        spin(&mut settled, &mut spawned, clock)
-            .ok_or_else(|| "finished_reopen: the next turn's forgets never settled".to_owned())?;
-        let kept = stored_cells(&store, &session, &mut spawned, clock)?;
-        let [(script, true)] = &kept[..] else {
-            return Err(format!(
-                "finished_reopen: before the crash the store holds {kept:?}, not the first cell finished"
-            ));
-        };
-        if !script.contains("'first'") {
-            return Err(format!(
-                "finished_reopen: before the crash the store holds {kept:?}, not the first cell"
-            ));
-        }
-    }
-    spawned.clear();
-    let second = opened();
-    let exec = second.execute(
-        "await tools.t({}); text('second')",
-        Arc::new(CountedTool(Arc::clone(&calls))),
-        cell_context(&session, &format!("{session}-exec-2")),
-    );
-    let mut exec = std::pin::pin!(exec);
-    let execution = spin(&mut exec, &mut spawned, clock)
-        .ok_or_else(|| "finished_reopen: the reopened exec never finished".to_owned())?;
-    let output = format!("{:?}", execution.output);
-    if !execution.success || !output.contains("second") || output.contains("first") {
-        return Err(format!(
-            "finished_reopen: the reopened exec answered {output} (success {})",
-            execution.success
-        ));
-    }
-    let ran = calls.load(Ordering::SeqCst);
-    if ran != 2 {
-        return Err(format!(
-            "finished_reopen: two cells ran their one tool call {ran} times across the crash"
-        ));
-    }
-    let left = stored_cells(&store, &session, &mut spawned, clock)?;
-    match left[..] {
-        [(ref script, true)] if script.contains("'second'") => Ok(()),
-        _ => Err(format!(
-            "finished_reopen: after the reopened cell the store holds {left:?}, not only that cell finished"
-        )),
-    }
-}
-
-fn held_journal(rng: &mut Rng, seed: u64, index: u64, session: &str) -> CellJournal {
+fn held_journal(tools: Arc<[Value]>, index: u64, session: &str) -> CellJournal {
     CellJournal {
         version: CELL_JOURNAL_VERSION,
         cell_id: index,
@@ -713,8 +329,8 @@ fn held_journal(rng: &mut Rng, seed: u64, index: u64, session: &str) -> CellJour
         observer_call_id: None,
         observer_yield_ms: None,
         observer_since_ms: None,
-        script: "text('held')".to_owned(),
-        tools: catalog(rng, seed, index),
+        script: "print('held')".to_owned(),
+        tools,
         stored: std::collections::BTreeMap::new(),
         started_at_ms: None,
         prelude: false,
@@ -744,7 +360,7 @@ fn held_journals(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     let mut tools = 0;
     for index in 0..sessions {
         let session = format!("cell-held-{seed}-{index}");
-        let journal = held_journal(&mut rng, seed, index, &session);
+        let journal = held_journal(catalog(&mut rng, seed, index), index, &session);
         let whole = serde_json::to_vec(&journal)
             .map_err(|error| format!("held_journals: a journal does not serialize: {error}"))?;
         let catalog = serde_json::to_vec(&journal.tools)
@@ -788,14 +404,13 @@ fn registry_tool(name: &str, fields: u64) -> nanocode_tool_runtime::FunctionTool
     )
 }
 
-fn shared_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+fn shared_registry(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     mutate_code_mode(code_mode_mutation(mutation));
     let mut rng = Rng::derive(seed, "cell_calls_shared_registry");
     let fields = (0..rng.range(CATALOG_TOOLS.start, CATALOG_TOOLS.end))
         .map(|_| rng.range(CATALOG_FIELDS.start, CATALOG_FIELDS.end))
         .collect::<Vec<_>>();
     let runs = rng.range(IDLE_SESSIONS.start, IDLE_SESSIONS.end);
-    let mut spawned = Vec::new();
     let mut runtimes = Vec::new();
     for run in 0..runs {
         let mut builder = Tools::builder().without_defaults();
@@ -807,21 +422,8 @@ fn shared_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Res
         }
         builder = builder.tool(registry_tool(&format!("seed{seed}_shared_r{run}"), 1));
         let tools = builder.build().map_err(|error| format!("tools: {error}"))?;
-        let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
-        let session = format!("cell-shared-registry-{seed}-{run}");
-        let execution = {
-            let exec = runtime.execute_code_owned(
-                "text('live')",
-                cell_context(&session, &format!("{session}-exec")),
-            );
-            let mut exec = std::pin::pin!(exec);
-            spin(&mut exec, &mut spawned, clock)
-        }
-        .ok_or_else(|| format!("shared_registry: run {run}'s exec never finished"))?
-        .map_err(|error| format!("shared_registry: run {run}'s exec failed: {error}"))?;
-        if !execution.success {
-            return Err(format!("shared_registry: run {run}'s exec did not succeed"));
-        }
+        let runtime =
+            ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools, crate::context());
         runtimes.push(runtime);
     }
     let held = runtimes
@@ -867,20 +469,12 @@ struct TimedBashToolset {
 
 impl CodeModeToolset for TimedBashToolset {
     fn nested_tool_metadata(&self) -> Vec<Value> {
-        vec![
-            json!({
-                "kind": "function",
-                "name": "Bash",
-                "tool_name": "Bash",
-                "description": "Timed Bash tool for remote yield DST"
-            }),
-            json!({
-                "kind": "function",
-                "name": "SlowOther",
-                "tool_name": "SlowOther",
-                "description": "Unbounded tool without returns_within"
-            }),
-        ]
+        vec![json!({
+            "kind": "function",
+            "name": "Bash",
+            "tool_name": "Bash",
+            "description": "Timed Bash tool for remote yield DST"
+        })]
     }
 
     fn returns_within(&self, name: &str, input: &Value) -> Option<Duration> {
@@ -909,9 +503,6 @@ impl CodeModeToolset for TimedBashToolset {
         _context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
         self.started.fetch_add(1, Ordering::SeqCst);
-        if name == "SlowOther" {
-            return Box::pin(std::future::pending());
-        }
         let sleep_ms = input
             .get("sleep_ms")
             .and_then(Value::as_u64)
@@ -927,7 +518,6 @@ impl CodeModeToolset for TimedBashToolset {
 }
 
 struct RemoteYieldSession {
-    runtime: Arc<CodeModeRuntime>,
     tools: Arc<TimedBashToolset>,
 }
 
@@ -939,30 +529,37 @@ impl HandSession for RemoteYieldSession {
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
-            Ok(self
-                .runtime
-                .execute_with_updates(
-                    source,
-                    Arc::clone(&self.tools) as Arc<dyn CodeModeToolset>,
-                    context,
-                    observer,
-                )
-                .await)
+            let body = source
+                .strip_prefix("// @exec:")
+                .and_then(|rest| rest.split_once('\n').map(|(_, tail)| tail))
+                .unwrap_or(source);
+            let input: Value = serde_json::from_str(body)
+                .map_err(|error| CodeModeHostError::new(format!("bad payload: {error}")))?;
+            if let Some(within) = self.tools.returns_within("Bash", &input) {
+                observer.yield_extended(within);
+            }
+            let out = self
+                .tools
+                .execute_nested("Bash", input, context.as_context())
+                .await;
+            Ok(CodeModeExecution {
+                cell: None,
+                output: out.output,
+                success: out.success,
+                nested_calls: Vec::new(),
+                notifications: Vec::new(),
+                truncated: false,
+            })
         })
     }
 
     fn wait<'a>(
         &'a self,
-        input: &'a str,
-        context: OwnedToolContext,
-        observer: &'a mut dyn CodeModeObserver,
+        _input: &'a str,
+        _context: OwnedToolContext,
+        _observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
-        Box::pin(async move {
-            Ok(self
-                .runtime
-                .wait_with_updates(input, context.as_context(), observer)
-                .await)
-        })
+        Box::pin(async { Err(CodeModeHostError::new("wait unsupported in python")) })
     }
 
     fn call<'a>(
@@ -974,13 +571,11 @@ impl HandSession for RemoteYieldSession {
         Box::pin(async { ToolOutput::text("unused") })
     }
 
-    fn cancel<'a>(&'a self, observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        let _ = observer;
+    fn cancel<'a>(&'a self, _observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn cancel_turn<'a>(&'a self, observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        let _ = observer;
+    fn cancel_turn<'a>(&'a self, _observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
         Box::pin(async {})
     }
 
@@ -1011,25 +606,18 @@ struct RemoteYieldHandHost {
 impl HandHost for RemoteYieldHandHost {
     fn definitions(&self) -> HostFuture<'_, Vec<ToolDefinition>> {
         Box::pin(async {
-            vec![
-                ToolDefinition::function(
-                    "Bash",
-                    "Timed Bash",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "command": { "type": "string" },
-                            "timeout": { "type": "number" },
-                            "sleep_ms": { "type": "number" }
-                        }
-                    }),
-                ),
-                ToolDefinition::function(
-                    "SlowOther",
-                    "Unbounded tool",
-                    json!({ "type": "object", "properties": {} }),
-                ),
-            ]
+            vec![ToolDefinition::function(
+                "Bash",
+                "Timed Bash",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" },
+                        "timeout": { "type": "number" },
+                        "sleep_ms": { "type": "number" }
+                    }
+                }),
+            )]
         })
     }
 
@@ -1048,7 +636,6 @@ impl HandHost for RemoteYieldHandHost {
         _brain: HandBrain,
     ) -> Result<Arc<dyn HandSession>, CodeModeHostError> {
         Ok(Arc::new(RemoteYieldSession {
-            runtime: Arc::new(CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)))),
             tools: Arc::clone(&self.tools),
         }))
     }
@@ -1227,11 +814,9 @@ fn remote_default_yield(
     let run_result = (|| -> Result<(), String> {
         let exec1 = {
             let mut obs = NullObserver;
-            let code = format!(
-                "const r = await tools.Bash({{ command: 'pytest', sleep_ms: {bash_ms} }}); text(r);"
-            );
+            let payload = json!({ "command": "pytest", "sleep_ms": bash_ms }).to_string();
             let ctx = cell_context(&session, "call-fg-default");
-            let mut f = remote_host.execute_with_updates(&code, ctx.as_context(), &mut obs);
+            let mut f = remote_host.execute_with_updates(&payload, ctx.as_context(), &mut obs);
             spin_remote(
                 &mut f,
                 &mut spawned,
@@ -1257,11 +842,14 @@ fn remote_default_yield(
 
         let exec2 = {
             let mut obs = NullObserver;
-            let code = format!(
-                "const r = await tools.Bash({{ command: 'cargo test', timeout: 240000.0, sleep_ms: {long_bash_ms} }}); text(r);"
-            );
+            let payload = json!({
+                "command": "cargo test",
+                "timeout": 240_000.0,
+                "sleep_ms": long_bash_ms,
+            })
+            .to_string();
             let ctx = cell_context(&session, "call-fg-float");
-            let mut f = remote_host.execute_with_updates(&code, ctx.as_context(), &mut obs);
+            let mut f = remote_host.execute_with_updates(&payload, ctx.as_context(), &mut obs);
             spin_remote(
                 &mut f,
                 &mut spawned,
@@ -1279,73 +867,12 @@ fn remote_default_yield(
             ));
         }
 
-        let exec3 = {
-            let mut obs = NullObserver;
-            let code = format!(
-                "// @exec: {{\"yield_time_ms\": 5000}}\nconst r = await tools.Bash({{ command: 'slow', sleep_ms: {bash_ms} }}); text(r);"
-            );
-            let ctx = cell_context(&session, "call-explicit-5s");
-            let mut f = remote_host.execute_with_updates(&code, ctx.as_context(), &mut obs);
-            spin_remote(&mut f, &mut spawned, clock, Some((&started, 3)), None)
-                .ok_or_else(|| "explicit 5s yield did not settle".to_owned())?
-                .map_err(|e| format!("explicit 5s yield failed: {e}"))?
-        };
-        if !exec3.cell.as_ref().is_some_and(|c| c.running) {
-            return Err(format!(
-                "explicit 5s pragma did not yield: {:?}",
-                exec3.cell
-            ));
-        }
-        let exec3_text = format!("{:?}", exec3.output);
-        let cell_id = exec3_text
-            .split("cell ID ")
-            .nth(1)
-            .and_then(|rest| rest.split(|ch: char| !ch.is_ascii_alphanumeric()).next())
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| format!("explicit 5s yield missing cell ID in {:?}", exec3.output))?
-            .to_owned();
-
-        let wait_input = json!({ "cell_id": cell_id }).to_string();
-        let waited = {
-            let mut obs = NullObserver;
-            let ctx = cell_context(&session, "call-wait-default");
-            let mut f = remote_host.wait_with_updates(&wait_input, ctx.as_context(), &mut obs);
-            spin_remote(&mut f, &mut spawned, clock, None, Some((&finished, 3)))
-                .ok_or_else(|| "default wait did not settle".to_owned())?
-                .map_err(|e| format!("default wait failed: {e}"))?
-        };
-        if waited.cell.as_ref().is_some_and(|c| c.running) || !waited.success {
-            return Err(format!(
-                "default wait yielded prematurely instead of awaiting foreground Bash: {:?}",
-                waited.cell
-            ));
-        }
-        if injected_pragma_seen.load(Ordering::SeqCst) {
-            return Err("RemoteClient injected yield_time_ms:10000 on default Wait".to_owned());
-        }
-
-        let exec4 = {
-            let mut obs = NullObserver;
-            let ctx = cell_context(&session, "call-unbounded");
-            let mut f = remote_host.execute_with_updates(
-                "await tools.SlowOther({}); text('late');",
-                ctx.as_context(),
-                &mut obs,
-            );
-            spin_remote(&mut f, &mut spawned, clock, Some((&started, 4)), None)
-                .ok_or_else(|| "unbounded SlowOther did not settle".to_owned())?
-                .map_err(|e| format!("unbounded SlowOther failed: {e}"))?
-        };
-        if !exec4.cell.as_ref().is_some_and(|c| c.running) {
-            return Err("unbounded SlowOther script did not yield at default 10s".to_owned());
-        }
-
         blackhole.store(true, Ordering::SeqCst);
         let stalled = {
             let mut obs = NullObserver;
+            let payload = json!({ "command": "stalled", "sleep_ms": 10 }).to_string();
             let ctx = cell_context(&session, "call-stalled");
-            let mut f =
-                remote_host.execute_with_updates("text('stalled');", ctx.as_context(), &mut obs);
+            let mut f = remote_host.execute_with_updates(&payload, ctx.as_context(), &mut obs);
             spin_remote(&mut f, &mut spawned, clock, None, None)
                 .ok_or_else(|| "stalled hand did not time out".to_owned())?
         };
@@ -1366,14 +893,13 @@ fn remote_default_yield(
     run_result
 }
 
-fn idle_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+fn idle_registry(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     nanocode_tool_runtime::sim::mutate(if mutation == CellCallsMutation::TurnKeepsMetadata {
         nanocode_tool_runtime::sim::Mutation::TurnKeepsMetadata
     } else {
         nanocode_tool_runtime::sim::Mutation::None
     });
     let mut rng = Rng::derive(seed, "cell_calls_idle_registry");
-    let session = format!("cell-idle-registry-{seed}");
     let mut builder = Tools::builder().without_defaults();
     for tool in 0..rng.range(CATALOG_TOOLS.start, CATALOG_TOOLS.end) {
         let fields = rng.range(CATALOG_FIELDS.start, CATALOG_FIELDS.end);
@@ -1383,19 +909,9 @@ fn idle_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Resul
         ));
     }
     let tools = builder.build().map_err(|error| format!("tools: {error}"))?;
-    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
-    let mut spawned = Vec::new();
-    let exec = runtime.execute_code_owned(
-        "text('idle')",
-        cell_context(&session, &format!("{session}-exec")),
-    );
-    let mut exec = std::pin::pin!(exec);
-    let execution = spin(&mut exec, &mut spawned, clock)
-        .ok_or_else(|| "idle_registry: the exec never finished".to_owned())?
-        .map_err(|error| format!("idle_registry: the exec failed: {error}"))?;
-    if !execution.success {
-        return Err("idle_registry: the exec did not succeed".to_owned());
-    }
+    let runtime =
+        ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools, crate::context());
+    drop(runtime.nested_tool_metadata());
     if !runtime.holds_nested_metadata() {
         return Err("idle_registry: the turn's registry built no nested tool metadata".to_owned());
     }
@@ -1466,70 +982,6 @@ fn nested_concurrency(seed: u64, mutation: CellCallsMutation) -> Result<(), Stri
     Ok(())
 }
 
-fn admission(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
-    mutate_code_mode(code_mode_mutation(mutation));
-    let session = format!("cell-admission-{seed}");
-    let gate = watch::channel(false).0;
-    let saves = Arc::new(AtomicU64::new(0));
-    let mut runtime = CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)));
-    runtime.set_journals(CellJournals::with_sink(Arc::new(StalledJournals {
-        gate: gate.clone(),
-        saves: Arc::clone(&saves),
-    })));
-    let control = runtime.control();
-    let context = OwnedToolContext {
-        instruction_revision: None,
-        model: String::new(),
-        session_id: session.clone(),
-        root_session_id: None,
-        call_id: format!("{session}-exec"),
-        turn_id: None,
-        history: Arc::default(),
-        output_token_budget: nanocode_code_mode::contract::DEFAULT_TOOL_OUTPUT_TOKENS,
-        host_context: None,
-        tool_settings: Default::default(),
-        cell_gate: None,
-        deferred_output: false,
-    };
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut exec = std::pin::pin!(runtime.execute("store('x', 1)", Arc::new(NoTools), context));
-    if exec.as_mut().poll(&mut cx).is_ready() {
-        return Err("admission: the exec finished while its journal load was stalled".to_owned());
-    }
-    let mut terminate = std::pin::pin!(control.terminate_turn(1, None));
-    if terminate.as_mut().poll(&mut cx).is_pending() {
-        return Err(
-            "admission_unblocked: a terminate waited on another exec's stalled journal load"
-                .to_owned(),
-        );
-    }
-    gate.send_replace(true);
-    let mut spawned = Vec::new();
-    let execution = loop {
-        if let Poll::Ready(execution) = exec.as_mut().poll(&mut cx) {
-            break execution;
-        }
-        spawned.extend(crate::host::spawned().into_iter().map(|(future, _)| future));
-        spawned.retain_mut(|future| future.as_mut().poll(&mut cx).is_pending());
-        if saves.load(Ordering::SeqCst) != 0 || !control.quiet() {
-            return Err(
-                "admission_fenced: an exec admitted before a terminate moved the epoch started a cell"
-                    .to_owned(),
-            );
-        }
-        std::thread::yield_now();
-    };
-    let saved = saves.load(Ordering::SeqCst);
-    if execution.cell.is_some() || saved != 0 || !control.quiet() {
-        return Err(format!(
-            "admission_fenced: an exec admitted before a terminate moved the epoch left a cell (cell {:?}, {saved} journal saves, quiet {})",
-            execution.cell.map(|cell| cell.running),
-            control.quiet()
-        ));
-    }
-    Ok(())
-}
-
 const SEVERED_CALLS_MAX: u64 = 4;
 const SEVERED_ERRORS: [&str; 2] = [
     "runner disconnected; the dispatched operation has an unknown outcome and was not retried",
@@ -1559,36 +1011,33 @@ impl CodeModeHost for Severed {
         Box::pin(async { Err(CodeModeHostError::new(self.error)) })
     }
 
-    fn execute_with_local_tools<'a>(
+    fn execute_with_updates<'a>(
         &'a self,
         _source: &'a str,
         context: ToolContext<'a>,
-        _tools: Vec<Arc<dyn nanocode_code_mode::Tool>>,
-        observer: Option<&'a mut dyn CodeModeObserver>,
+        observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
-            if let Some(observer) = observer {
-                if let Some(printed) = &self.printed {
-                    observer.update(CodeModeUpdate::Notification(&CodeModeNotification::new(
-                        context.call_id(),
-                        printed.clone(),
-                    )));
-                }
-                for call in &self.returned {
-                    observer.update(CodeModeUpdate::NestedCallStarted {
-                        call_id: &call.call_id,
-                        name: &call.name,
-                        input: &call.input,
-                    });
-                    observer.update(CodeModeUpdate::NestedCallCompleted(call));
-                }
-                for (index, name) in self.running.iter().enumerate() {
-                    observer.update(CodeModeUpdate::NestedCallStarted {
-                        call_id: &format!("running-{index}"),
-                        name,
-                        input: &Value::Null,
-                    });
-                }
+            if let Some(printed) = &self.printed {
+                observer.update(CodeModeUpdate::Notification(&CodeModeNotification::new(
+                    context.call_id(),
+                    printed.clone(),
+                )));
+            }
+            for call in &self.returned {
+                observer.update(CodeModeUpdate::NestedCallStarted {
+                    call_id: &call.call_id,
+                    name: &call.name,
+                    input: &call.input,
+                });
+                observer.update(CodeModeUpdate::NestedCallCompleted(call));
+            }
+            for (index, name) in self.running.iter().enumerate() {
+                observer.update(CodeModeUpdate::NestedCallStarted {
+                    call_id: &format!("running-{index}"),
+                    name,
+                    input: &Value::Null,
+                });
             }
             Err(CodeModeHostError::new(self.error))
         })
@@ -1643,6 +1092,7 @@ fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
         printed,
         error,
     });
+    let dispatch = seed.is_multiple_of(2);
     let context = cell_context(&format!("cell-severed-{seed}"), "severed-exec");
     let mut counted = Counted(0);
     let execution = block(CodeModeExecutors::new().execute_on(
@@ -1650,19 +1100,32 @@ fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
             name: Arc::from("severed"),
             host: Some(host),
         },
-        Vec::new(),
-        "text(1)",
+        if dispatch {
+            vec![Arc::new(registry_tool(
+                nanocode_code_mode::MCP_DISPATCH_TOOL,
+                0,
+            ))]
+        } else {
+            Vec::new()
+        },
+        "print(1)",
         context.as_context(),
         Some(&mut counted),
     ));
     let ToolOutputBody::Text(text) = &execution.output else {
         return Err("severed_cell: a failed cell answered content instead of text".to_owned());
     };
-    if execution.success || !text.contains(error) {
+    if execution.success
+        || !text.contains(error)
+        || text.starts_with("Tool outcome unknown") != dispatch
+    {
         return Err(format!(
             "severed_cell: the cell lost to {error:?} answered success={} {text:?}",
             execution.success
         ));
+    }
+    if dispatch {
+        crate::silent_failures::check_dispatch_cuts()?;
     }
     if counted.0 != updates {
         return Err(format!(
@@ -1697,28 +1160,9 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     });
     let embedded = embedded_snapshot_loads()
         .map_err(|error| format!("the embedded Code Mode image does not load: {error}"));
-    let admitted = crate::host::entered(seed, &Clock::new(), || admission(seed, mutation));
-    let observed = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || observer_save(seed, mutation, &clock))
-    };
     let overlapped = nested_concurrency(seed, mutation);
-    let idle = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || idle_catalog(seed, mutation, &clock))
-    };
-    let reopened = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || finished_reopen(seed, mutation, &clock))
-    };
-    let registry = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || idle_registry(seed, mutation, &clock))
-    };
-    let shared = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || shared_registry(seed, mutation, &clock))
-    };
+    let registry = idle_registry(seed, mutation);
+    let shared = shared_registry(seed, mutation);
     let lazy = {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || {
@@ -1739,18 +1183,19 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
 
     let wrong = embedded
-        .and_then(|()| admitted)
-        .and_then(|()| observed)
-        .and_then(|()| overlapped)
-        .and_then(|()| idle)
-        .and_then(|()| reopened)
-        .and_then(|()| registry)
-        .and_then(|()| shared)
-        .and_then(|()| remote_yield)
-        .and_then(|()| remote_restart)
-        .and_then(|()| lazy)
-        .and_then(|()| root_recovery(seed, mutation))
+        .and(overlapped)
+        .and(registry)
+        .and(shared)
+        .and(remote_yield)
+        .and(remote_restart)
+        .and(lazy)
         .and_then(|()| held_journals(seed, mutation))
+        .and_then(|()| {
+            let python = crate::simpython::SimPythonHost::new()
+                .with_receipt_loss(mutation == CellCallsMutation::CellDropsReceipts)
+                .with_exposed_dispatch(mutation == CellCallsMutation::ExposeDispatch);
+            receipts::check(seed, &python)
+        })
         .and_then(|()| severed_cell(seed, mutation))
         .and_then(|()| {
             host.start_cell(
@@ -1767,6 +1212,23 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| drive(&mut host, calls, &pad, mutation, &mut digest))
         .err();
 
+    let wrong = if matches!(
+        mutation,
+        CellCallsMutation::None | CellCallsMutation::PythonTimeoutNoAdvice
+    ) {
+        let hand = resume::control(seed);
+        let clock = Clock::new();
+        mutate_code_mode(code_mode_mutation(mutation));
+        let admission = crate::host::entered(seed, &clock, || admission::check(seed, &clock));
+        mutate_code_mode(CodeModeMutation::None);
+        let errors = [wrong, hand.err(), admission.err()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        (!errors.is_empty()).then(|| errors.join(" | "))
+    } else {
+        wrong
+    };
     CellCallsOutcome {
         digest,
         shape,
@@ -1786,6 +1248,24 @@ pub fn judge(
     verbose: bool,
     totals: &mut CellCallsStats,
 ) -> Option<String> {
+    if let Some(target) = resume::target(mutation) {
+        totals.seeds += 1;
+        for _ in 0..=u8::from(twice) {
+            match resume::canary(seed, mutation, target) {
+                Ok(None) => {}
+                Ok(Some(message)) => return Some(message),
+                Err(issue) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "FAIL seed={seed} {} not credited: {issue}",
+                        mutation.name()
+                    );
+                    return None;
+                }
+            }
+        }
+        return None;
+    }
     let first = simulate(seed, mutation);
     totals.add(&first.stats);
     if verbose {

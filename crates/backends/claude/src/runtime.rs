@@ -155,13 +155,6 @@ impl From<ClaudeClient> for ClaudeHarness {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl Default for ClaudeHarness {
-    fn default() -> Self {
-        Self::new(ClaudeClient::default())
-    }
-}
-
 impl RuntimeBackend for ClaudeHarness {
     fn is_harness(&self) -> bool {
         true
@@ -197,10 +190,12 @@ impl RuntimeBackend for ClaudeHarness {
             .unwrap_or_else(|| self.client.clone());
         let settings = settings.or(&self.settings.clone().or(&defaults));
         let configure = self.configure.clone();
+        let python_only = services.session_context().settings.python_only == Some(true)
+            && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyOffersDirect);
         let surface = self
             .direct_tools_for
             .as_ref()
-            .filter(|(route, _)| route(&spec))
+            .filter(|(route, _)| !python_only && route(&spec))
             .map_or(ToolSurface::CodeMode, |(_, surface)| *surface);
         let direct = surface == ToolSurface::Direct;
         let direct_subagents = self.direct_subagents;
@@ -231,7 +226,6 @@ impl RuntimeBackend for ClaudeHarness {
                 && !matches!(settings.tools, Some(AgentTools::PerAgent(_)));
             #[cfg(not(nanocode_gates_only))]
             let host = services.clone();
-            let mixed = !services.direct_code_tools().is_empty();
             let shared = services.shared_tools(remote).await?;
             if spec.model.family() != HarnessFamily::Claude {
                 return Err(NanocodeError::InvalidRequest(
@@ -242,11 +236,15 @@ impl RuntimeBackend for ClaudeHarness {
             let mut builder = nanocode_agent_core::Agent::builder(crate::Claude::new(
                 client,
                 spec.model.as_str(),
+                services.session_context(),
             ))
             .thinking(spec.thinking)?
             .spawn_factory(Arc::clone(&spec.spawn_factory))
             .host_context(spec.host_context.clone())
             .workspace(workspace.to_string_lossy().into_owned());
+            if spec.parent.is_none() && spec.checkpoint.is_none() {
+                builder = builder.model_requested();
+            }
             if let Some(instructions) = settings.instructions {
                 builder = builder.system(instructions.to_string());
             }
@@ -266,11 +264,61 @@ impl RuntimeBackend for ClaudeHarness {
                 builder = builder.deadline(deadline);
             }
             builder = builder.headless(headless).codesign(codesign);
-            if surface != ToolSurface::CodeMode {
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    builder = builder.upstream_web();
+            #[cfg(not(target_family = "wasm"))]
+            let mut builder = match services.runner_routing().and_then(|pool| {
+                let executors = pool.code_mode_executors()?;
+                Some((executors.default_executor()?, executors.clone()))
+            }) {
+                Some((name, executors)) => {
+                    let advertised = executors.get(&name).and_then(|hand| hand.describe());
+                    if let Some((directory, _)) = executors.required_workspace() {
+                        let facts = advertised
+                            .as_ref()
+                            .and_then(|hand| hand.environment.clone());
+                        builder = builder.hand_environment(move |_| {
+                            Some(crate::ClaudeEnvironment::of_hand(
+                                directory.clone(),
+                                facts.clone(),
+                            ))
+                        });
+                    }
+                    let context = services.session_context();
+                    for (tool, command) in [
+                        ("WebFetch", &context.settings.web_fetch_command),
+                        ("WebSearch", &context.settings.web_search_command),
+                    ] {
+                        if !context.settings.is_tool_hidden(tool)
+                            && (!python_only
+                                || command.as_ref().is_some_and(|argv| !argv.is_empty()))
+                            && advertised
+                                .as_ref()
+                                .is_some_and(|hand| hand.tools.iter().any(|t| t == tool))
+                            && let Some(definition) = crate::upstream::tool_definition(tool)
+                        {
+                            let name = name.clone();
+                            let executors = executors.clone();
+                            builder = builder.tool_with_context(
+                                definition.clone(),
+                                move |input, invocation| {
+                                    let name = name.clone();
+                                    let executors = executors.clone();
+                                    async move {
+                                        let context =
+                                            crate::claude_tools::tool_context(&invocation);
+                                        crate::claude_tools::prepared_tool_reply(
+                                            executors.call_on(&name, tool, input, context).await,
+                                        )
+                                        .await
+                                    }
+                                },
+                            );
+                        }
+                    }
+                    builder
                 }
+                None => builder.web_tools(surface != ToolSurface::CodeMode),
+            };
+            if surface != ToolSurface::CodeMode {
                 builder = builder.upstream_context();
             }
             if remote && let Some(AgentTools::Shared(hand)) = settings.tools.clone() {
@@ -291,6 +339,8 @@ impl RuntimeBackend for ClaudeHarness {
                         .unwrap_or_else(|| fallback.clone())
                 });
             }
+            #[cfg(not(target_family = "wasm"))]
+            let native_web = python_only.then(|| builder.native_web_tools());
             let tools = settings.tools;
             #[cfg(not(target_family = "wasm"))]
             let providers = settings.providers;
@@ -330,6 +380,9 @@ impl RuntimeBackend for ClaudeHarness {
                 }
                 #[cfg(not(target_family = "wasm"))]
                 {
+                    if let Some(web) = &native_web {
+                        additive.extend(web.iter().cloned());
+                    }
                     crate::defaults::install_default_tools_with_providers(
                         root.clone(),
                         &handle,
@@ -344,6 +397,7 @@ impl RuntimeBackend for ClaudeHarness {
                         &providers,
                         mode,
                         surface,
+                        services.session_context(),
                     )
                 }
                 #[cfg(target_family = "wasm")]
@@ -355,14 +409,11 @@ impl RuntimeBackend for ClaudeHarness {
                         additive,
                         surface,
                         mode,
+                        services.session_context(),
                     )
                 }
             });
-            builder = builder.code_only(
-                surface == ToolSurface::CodeMode
-                    && !mixed
-                    && (cfg!(not(target_family = "wasm")) || remote),
-            );
+            builder = builder.code_only(python_only);
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }
@@ -424,6 +475,7 @@ fn claude_tools(
     additive: Vec<Arc<dyn nanocode_tool_contracts::Tool>>,
     surface: ToolSurface,
     mode: crate::claude_tools::InstallMode,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<crate::ClaudeTools> {
     use nanocode_tool_contracts::ToolCollection as _;
     if let Some(selected) = selected {
@@ -432,7 +484,7 @@ fn claude_tools(
             .configure_tools(selected)
             .build()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-        return crate::claude_tools::install(&selected, workspace, handle, mode);
+        return crate::claude_tools::install(&selected, workspace, handle, mode, context);
     }
     crate::ClaudeTools::new().add_shared_tools(additive)
 }
@@ -441,13 +493,14 @@ impl nanocode_agent_config::configuration::DefaultRuntimeBackend for ClaudeHarne
     fn backend_id() -> BackendId {
         BackendId::new("claude")
     }
-    fn native_default() -> Option<Self> {
+    fn native_default(context: &Arc<nanocode_home::SessionContext>) -> Option<Self> {
         #[cfg(not(target_family = "wasm"))]
         {
-            Some(Self::default())
+            Some(Self::new(ClaudeClient::signed_in(Arc::clone(context))))
         }
         #[cfg(target_family = "wasm")]
         {
+            let _ = context;
             None
         }
     }

@@ -47,7 +47,7 @@ enum Run {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Open,
-    Finished,
+    Flushing(Flush),
     Done,
 }
 
@@ -62,7 +62,7 @@ struct Pending {
 pub(super) struct Progress {
     pub(super) consumed: usize,
     pub(super) written: usize,
-    pub(super) stream_end: bool,
+    pub(super) completed: Flush,
 }
 
 pub(super) struct Sink<'a> {
@@ -125,13 +125,13 @@ impl Compressor {
         let mut progress = Progress {
             consumed: 0,
             written: 0,
-            stream_end: false,
+            completed: Flush::None,
         };
         if sink.space == 0 {
             return progress;
         }
         if self.stage == Stage::Done {
-            progress.stream_end = flush == Flush::Finish;
+            progress.completed = Flush::Finish;
             return progress;
         }
         loop {
@@ -139,14 +139,21 @@ impl Compressor {
             let consumed = self.compress(&input[progress.consumed..], sink, flush);
             progress.consumed += consumed;
             progress.written += space - sink.space;
-            if self.stage == Stage::Done {
-                progress.stream_end = true;
+            if let Stage::Flushing(kind) = self.stage
+                && self.remaining() == 0
+            {
+                progress.completed = kind;
+                self.stage = if kind == Flush::Finish {
+                    Stage::Done
+                } else {
+                    Stage::Open
+                };
                 return progress;
             }
             if sink.space == 0 {
                 return progress;
             }
-            if progress.consumed == input.len() && flush != Flush::Finish {
+            if progress.consumed == input.len() && flush == Flush::None {
                 return progress;
             }
         }
@@ -160,7 +167,7 @@ impl Compressor {
         assert!(self.stage != Stage::Done);
         assert!(self.flush != Flush::Finish || flush == Flush::Finish);
         self.flush = flush;
-        if self.remaining() != 0 || self.stage == Stage::Finished {
+        if self.remaining() != 0 {
             self.drain(sink);
             return 0;
         }
@@ -177,9 +184,7 @@ impl Compressor {
         assert!(run == Run::Complete || remaining);
         if flush != Flush::None && self.dictionary.lookahead_size == 0 && !remaining {
             self.flush_block(flush, sink);
-            if flush == Flush::Finish {
-                self.stage = Stage::Finished;
-            }
+            self.stage = Stage::Flushing(flush);
         }
         self.drain(sink);
         source
@@ -188,9 +193,6 @@ impl Compressor {
     fn drain(&mut self, sink: &mut Sink) {
         let copied = sink.take(&self.writer.bytes[self.staged..]);
         self.staged += copied;
-        if self.stage == Stage::Finished && self.remaining() == 0 {
-            self.stage = Stage::Done;
-        }
     }
 
     fn load_limit(&self, input: &[u8], source: usize, lookahead_max: usize) -> usize {

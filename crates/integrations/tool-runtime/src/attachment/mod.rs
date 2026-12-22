@@ -10,6 +10,8 @@ pub use pool::{
 };
 pub(crate) mod process_routes;
 mod protocol;
+#[cfg(test)]
+mod resume_tests;
 pub(crate) use driver::{INITIAL_TRANSPORT_BACKOFF, MAX_TRANSPORT_BACKOFF};
 pub(crate) use protocol::HEARTBEAT_INTERVAL;
 pub use protocol::{
@@ -52,7 +54,7 @@ pub use host::{RemoteRunner, RemoteTool, RemoteTools, RunnerConnection, RunnerHo
 
 use nanocode_sync::{mpsc, watch};
 use nanocode_url::{Host, Url};
-use std::{collections::HashSet, fmt, sync::Arc};
+use std::{collections::HashSet, fmt, path::Path, sync::Arc};
 
 use crate::{
     Tools,
@@ -250,6 +252,55 @@ impl AttachmentMetadata {
     pub const fn attached_machine(&self) -> Option<&AttachmentMachine> {
         self.machine.as_ref()
     }
+}
+
+#[must_use]
+pub fn is_absolute_remote_workspace(path: &Path) -> bool {
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    if path.chars().any(char::is_control) {
+        return false;
+    }
+    if path.starts_with('/') {
+        return true;
+    }
+    if let Some(verbatim) = path.strip_prefix(r"\\?\") {
+        if verbatim.contains('/') {
+            return false;
+        }
+        if let Some((prefix, rest)) = verbatim.split_once('\\')
+            && prefix.eq_ignore_ascii_case("UNC")
+        {
+            return is_valid_unc_tail(rest, false);
+        }
+        return matches!(
+            verbatim.as_bytes(),
+            [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()
+        );
+    }
+    if let Some(unc) = path.strip_prefix(r"\\") {
+        return is_valid_unc_tail(unc, true);
+    }
+    matches!(
+        path.as_bytes(),
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+    )
+}
+
+fn is_valid_unc_tail(rest: &str, allow_slash_after_share: bool) -> bool {
+    let Some((server, after_server)) = rest.split_once('\\') else {
+        return false;
+    };
+    if server.is_empty() || matches!(server, "." | "?") || server.contains('/') {
+        return false;
+    }
+    let share = if allow_slash_after_share {
+        after_server.split(['\\', '/']).next().unwrap_or("")
+    } else {
+        after_server.split('\\').next().unwrap_or("")
+    };
+    !share.is_empty()
 }
 
 fn valid_safe_identifier(value: &str, max_bytes: usize) -> bool {
@@ -630,5 +681,95 @@ pub enum AttachmentEvent {
 impl From<PreparedToolError> for AttachmentError {
     fn from(error: PreparedToolError) -> Self {
         Self::Catalog(error.to_string().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_absolute_remote_workspace;
+    use std::path::Path;
+
+    #[test]
+    fn absolute_workspace_grammar() {
+        for path in [
+            "/",
+            "//",
+            "//server/path",
+            "/foo/bar",
+            "/remote/work space",
+            "/Δ/../工作",
+            r"C:\",
+            r"C:\Users\user\work space",
+            "C:/work",
+            r"z:\work/mixed",
+            r"\\server\share",
+            r"\\server\share\work",
+            r"\\server\share/work",
+            r"\\?\b:\",
+            r"\\?\C:\Users\user\work space",
+            r"\\?\UNC\server\share",
+            r"\\?\UNC\server\share\work",
+            r"\\?\unc\server\share\work",
+        ] {
+            assert!(is_absolute_remote_workspace(Path::new(path)), "{path:?}");
+        }
+        for path in [
+            "",
+            " ",
+            "foo",
+            "./foo",
+            "../foo",
+            " /foo",
+            "C:foo",
+            "C:",
+            r"\foo",
+            r"1:\work",
+            r"é:\work",
+            r"\\",
+            r"\\server",
+            r"\\server\",
+            r"\\\share",
+            r"\\server\\work",
+            r"\\server\/work",
+            r"\\.\C:\work",
+            r"\\./C:\work",
+            r"\\?\foo",
+            r"\\?\C:foo",
+            r"\\?\C:/foo",
+            r"\\?\C:\foo/bar",
+            r"\\?\1:\work",
+            r"\\?\UNC",
+            r"\\?\UNC\",
+            r"\\?\UNC\server",
+            r"\\?\UNC\server\",
+            r"\\?\UNC\\share",
+            r"\\?\UNC\server\share/work",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\work",
+            "/foo\0bar",
+            "C:\\x\n",
+            "/x\t",
+            "/x\u{7f}",
+            "/x\u{85}",
+        ] {
+            assert!(!is_absolute_remote_workspace(Path::new(path)), "{path:?}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn non_utf8_workspace_is_invalid() {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/invalid-\xff"))
+        };
+        #[cfg(windows)]
+        let path = {
+            use std::os::windows::ffi::OsStringExt;
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&[67, 58, 92, 0xd800]))
+        };
+        assert!(path.is_absolute());
+        assert!(path.to_str().is_none());
+        assert!(!is_absolute_remote_workspace(&path));
     }
 }

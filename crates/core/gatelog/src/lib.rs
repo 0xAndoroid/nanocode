@@ -16,7 +16,10 @@ mod shard;
 mod spill;
 mod sql;
 mod sqlite;
-pub use sqlite::RETIRED_GATE_BYTES;
+pub use sqlite::{
+    ADD_ROOT, HAS_SESSION as SQLITE_HAS_SESSION, RETIRED_GATE_BYTES, SCHEMA as SQLITE_SCHEMA,
+    SESSION_IDS as SQLITE_SESSION_IDS, SPAN as SQLITE_SPAN,
+};
 mod store;
 pub use spill::install_native_external_store;
 mod wire;
@@ -42,10 +45,10 @@ pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::SqlGates;
 pub use store::{
-    CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink,
-    NotifyingGates, Opened, OpenedLive, RECORD_PREFIX, Resolution, Session, SnapshotBytes, SnapshotRows,
-    SnapshotSink, Tip, cells_key, check, record_key, resolve, snapshot_chunks_range, snapshot_key,
-    snapshot_rows_range,
+    CELLS_PREFIX, ChunkKey, ChunkSink, FORK_CUT_PREFIX, GateError, GateStore, Head, LiveSink,
+    NotifyingGates, Opened, OpenedLive, PruneOutcome, RECORD_PREFIX, Resolution, Session,
+    SnapshotBytes, SnapshotRows, SnapshotSink, Tip, cells_key, check, fork_cut_key, record_key,
+    resolve, snapshot_chunks_range, snapshot_key, snapshot_rows_range,
 };
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,

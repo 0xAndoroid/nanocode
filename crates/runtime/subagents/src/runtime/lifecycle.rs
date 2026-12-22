@@ -109,12 +109,39 @@ pub(super) fn attach_started<'a>(
     })
 }
 
-#[inline(never)]
 pub(super) fn harness_turn_finished<'a>(
     reg: &'a Arc<Registry>,
     root_session_id: &'a str,
     id: AgentId,
     result: AgentResult<TurnResult>,
+) -> RegistryFuture<'a, ()> {
+    settle_turn(reg, root_session_id, id, result, Ok(()))
+}
+
+impl Registry {
+    pub(crate) fn publish_harness_turn<'a>(
+        self: &'a Arc<Self>,
+        root_session_id: &'a str,
+        id: AgentId,
+        result: Result<AgentResult<TurnResult>, platform::TaskError>,
+        logged: std::io::Result<()>,
+    ) -> RegistryFuture<'a, ()> {
+        let result = result.unwrap_or_else(|error| {
+            Err(NanocodeError::InvalidRequest(format!(
+                "subagent turn task failed: {error}"
+            )))
+        });
+        settle_turn(self, root_session_id, id, result, logged)
+    }
+}
+
+#[inline(never)]
+fn settle_turn<'a>(
+    reg: &'a Arc<Registry>,
+    root_session_id: &'a str,
+    id: AgentId,
+    result: AgentResult<TurnResult>,
+    logged: std::io::Result<()>,
 ) -> RegistryFuture<'a, ()> {
     Box::pin(async move {
         let registry = Arc::clone(reg);
@@ -129,9 +156,22 @@ pub(super) fn harness_turn_finished<'a>(
                     .and_then(|scope| scope.sessions.get_mut(&id))?;
                 let turn = session.turn.take()?;
                 let settled = turn.revision;
-                let submitted_output = match turn.stage {
-                    TurnStage::Submitted(output) => Some(output),
-                    TurnStage::Working | TurnStage::Steering => None,
+                if let Ok(TurnResult {
+                    usage: Some(usage), ..
+                }) = &result
+                {
+                    session.usage.record(usage);
+                }
+                let (result, submitted_output) = match (logged, turn.stage) {
+                    (Ok(()), TurnStage::Submitted(output)) => (result, Some(output)),
+                    (Ok(()), TurnStage::Working | TurnStage::Steering) => (result, None),
+                    (Err(error), _) => (
+                        Err(NanocodeError::backend(
+                            "subagent turn completion log",
+                            error,
+                        )),
+                        None,
+                    ),
                 };
                 if matches!(result, Err(NanocodeError::TurnStopped))
                     && submitted_output.is_none()
@@ -150,47 +190,42 @@ pub(super) fn harness_turn_finished<'a>(
                 session.in_flight_calls = Vec::new();
                 session.in_flight_omitted = 0;
                 session.in_flight_progress = durable::OmittedProgress::default();
-                if let Ok(TurnResult {
-                    usage: Some(usage), ..
-                }) = &result
-                {
-                    session.usage.record(usage);
-                }
-                let follow_up_output = session.follow_up_output.take();
-                let kept =
-                    result.is_ok() && submitted_output.is_none() && follow_up_output.is_some();
-
-                if let Some(output) = &submitted_output {
-                    session.last_output = Some(output.clone());
-                }
+                let follow_up_output = session.follow_up_output.take().filter(|_| {
+                    !matches!(result, Err(NanocodeError::TurnCancelled))
+                        && (result.is_ok()
+                            || !crate::sim::mutated(
+                                crate::sim::Mutation::FailedFollowUpDropsResult,
+                            ))
+                });
+                let kept = submitted_output.is_none() && follow_up_output.is_some();
+                let output = submitted_output.or(follow_up_output);
                 if matches!(session.status, AgentStatus::Closing | AgentStatus::Closed) {
-                    session.status.clone()
+                    if output.is_some() {
+                        session.last_output = output;
+                    }
+                } else if let Some(output) = output {
+                    if kept && let Err(error) = result {
+                        nanocode_trace::warn!(%id, %error, "subagent follow-up failed");
+                    }
+                    session.status = complete_session(session, Some(output));
                 } else {
-                    match result {
+                    session.status = match result {
                         Ok(turn_result) => {
-                            let output = submitted_output.or(follow_up_output).or_else(|| {
-                                super::accept_final_message(
-                                    &session.output_validator,
-                                    &session.output_schema,
-                                    &turn_result.final_message,
-                                )
-                            });
+                            let output = super::accept_final_message(
+                                &session.output_validator,
+                                &session.output_schema,
+                                &turn_result.final_message,
+                            );
                             complete_session(session, output)
                         }
-                        Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped)
-                            if submitted_output.is_none() =>
-                        {
+                        Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped) => {
                             AgentStatus::Interrupted
                         }
-                        Err(error) => match submitted_output {
-                            Some(output) => complete_session(session, Some(output)),
-                            None => AgentStatus::Failed {
-                                error: error.to_string(),
-                            },
+                        Err(error) => AgentStatus::Failed {
+                            error: error.to_string(),
                         },
-                    }
+                    };
                 }
-                .clone_into(&mut session.status);
 
                 let harness = session
                     .harness()

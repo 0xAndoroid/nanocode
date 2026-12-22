@@ -13,9 +13,11 @@ struct Track {
     timescale: u64,
     media_duration: u64,
     sample_table_duration: u64,
+    sample_rate: Option<u32>,
+    channels: Option<u16>,
 }
 
-pub fn duration_seconds(data: &[u8]) -> Option<f64> {
+pub fn metadata(data: &[u8]) -> Option<crate::AudioMetadata> {
     let top = atoms(data)?;
     find(&top, b"ftyp")?;
     let moov = atoms(find(&top, b"moov")?)?;
@@ -27,27 +29,36 @@ pub fn duration_seconds(data: &[u8]) -> Option<f64> {
         }
     }
     let track = track?;
-    let Some(_) = find(&moov, b"mvex") else {
-        return crate::ticks_to_seconds(track.sample_table_duration, 1, track.timescale);
-    };
-    let mut indexed: Option<(u64, u64)> = None;
-    for (_, sidx) in top.iter().filter(|(kind, _)| kind == b"sidx") {
-        if let Some((timescale, duration)) = sidx_duration(sidx, track.id)? {
-            let total = match indexed {
-                Some((indexed_timescale, _)) if indexed_timescale != timescale => return None,
-                Some((_, total)) => total.checked_add(duration)?,
-                None => duration,
-            };
-            indexed = Some((timescale, total));
+    let duration_seconds = if find(&moov, b"mvex").is_none() {
+        crate::ticks_to_seconds(track.sample_table_duration, 1, track.timescale)?
+    } else {
+        let mut indexed: Option<(u64, u64)> = None;
+        for (_, sidx) in top.iter().filter(|(kind, _)| kind == b"sidx") {
+            if let Some((timescale, duration)) = sidx_duration(sidx, track.id)? {
+                let total = match indexed {
+                    Some((indexed_timescale, _)) if indexed_timescale != timescale => return None,
+                    Some((_, total)) => total.checked_add(duration)?,
+                    None => duration,
+                };
+                indexed = Some((timescale, total));
+            }
         }
-    }
-    if let Some((timescale, ticks)) = indexed {
-        return crate::ticks_to_seconds(ticks, 1, timescale);
-    }
-    if track.media_duration == MDHD_UNKNOWN_DURATION_V0 || track.media_duration == u64::MAX {
-        return None;
-    }
-    crate::ticks_to_seconds(track.media_duration, 1, track.timescale)
+        if let Some((timescale, ticks)) = indexed {
+            crate::ticks_to_seconds(ticks, 1, timescale)?
+        } else {
+            if track.media_duration == MDHD_UNKNOWN_DURATION_V0 || track.media_duration == u64::MAX
+            {
+                return None;
+            }
+            crate::ticks_to_seconds(track.media_duration, 1, track.timescale)?
+        }
+    };
+    Some(crate::AudioMetadata {
+        duration_seconds,
+        sample_rate: track.sample_rate,
+        channels: track.channels,
+        wav_decoded_bytes: None,
+    })
 }
 
 fn atoms(data: &[u8]) -> Option<Vec<Atom<'_>>> {
@@ -110,6 +121,27 @@ fn audio_track(trak: &[u8]) -> Option<Option<Track>> {
         _ => return None,
     };
     atoms(sample.get(extension..)?)?;
+    let (sample_rate, channels) = match version {
+        0 | 1 => {
+            let channels = u16::from_be_bytes(sample[16..18].try_into().ok()?);
+            let rate = u32::from(u16::from_be_bytes(sample[24..26].try_into().ok()?));
+            (
+                (rate > 0).then_some(rate),
+                (channels > 0).then_some(channels),
+            )
+        }
+        2 => {
+            let rate = f64::from_be_bytes(sample[32..40].try_into().ok()?);
+            let rate = (rate.is_finite() && rate > 0.0 && rate <= u32::MAX as f64)
+                .then(|| rate.round() as u32)
+                .filter(|&r| r > 0);
+            let channels = u16::try_from(u32::from_be_bytes(sample[40..44].try_into().ok()?))
+                .ok()
+                .filter(|&c| c > 0);
+            (rate, channels)
+        }
+        _ => (None, None),
+    };
 
     let (version, _, mut tkhd) = full_atom(find(&trak, b"tkhd")?)?;
     tkhd.skip(if version == 1 { 16 } else { 8 })?;
@@ -139,6 +171,8 @@ fn audio_track(trak: &[u8]) -> Option<Option<Track>> {
         timescale: u64::from(timescale),
         media_duration,
         sample_table_duration,
+        sample_rate,
+        channels,
     }))
 }
 

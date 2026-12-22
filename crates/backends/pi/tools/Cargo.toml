@@ -11,14 +11,21 @@ publish.workspace = true
 description = "Pi 1.8.0 coding tools: read, bash, edit, and write with exact Pi schemas, truncation, and error formatting"
 
 [dependencies]
+nanocode-image.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true
+nanocode-tool-contracts.workspace = true
+nanocode-tool-host.workspace = true
+nanocode-sys.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+nanocode-process.workspace = true
 
 [lints]
 workspace = true
 
 [lib]
-test = false
+test = true
 doctest = false
 bench = false

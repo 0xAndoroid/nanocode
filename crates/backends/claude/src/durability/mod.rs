@@ -35,6 +35,7 @@ mod prefetch;
 mod prefix;
 mod referenced;
 mod resume;
+mod rewind;
 mod spliced;
 mod steers;
 pub(crate) mod v7;
@@ -45,11 +46,12 @@ pub use fold::check_spliced_wire_body_literal;
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
 pub(crate) use fold::{ColdBlock, Rendering, Restored, RestoredMessage, Standing};
 pub(crate) use fold::{tool_output, tool_output_raw};
-pub(crate) use prefix::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
+pub(crate) use prefix::{Prefix, keep_prefix, prefix};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
+pub use rewind::{Refusal, Trigger, refusal};
 pub use spliced::{spliced, spliced_resumable, spliced_session};
 
 pub use format::ClaudeCheckpointFormat;
@@ -88,12 +90,6 @@ impl DurableBackendRegistration for Claude {
 
 impl DurableAgentExt for ClaudeBuilder {
     async fn durability(self, state: DurableSession) -> AgentResult<Self> {
-        #[cfg(nanocode_gates_only)]
-        {
-            return self.folded(state).await;
-        }
-        #[cfg(not(nanocode_gates_only))]
-        {
         if state.facts_only() {
             return self.folded(state).await;
         }
@@ -219,8 +215,13 @@ impl DurableAgentExt for ClaudeBuilder {
                     "claude.open.hydrate",
                     preloaded = false
                 );
-                let decoded: Value = span.in_scope(|| value.decode()).map_err(agent_error)?;
                 let reader = PayloadReader::from(&owner);
+                let value = if crate::sim::mutated(crate::sim::Mutation::DecodeColdCheckpoint) {
+                    value
+                } else {
+                    reader.load_payload(value).await.map_err(agent_error)?
+                };
+                let decoded: Value = span.in_scope(|| value.decode()).map_err(agent_error)?;
                 match format::deferrable(&decoded).map_err(agent_error)? {
                     Some(messages) if defers => {
                         let head = format::hydrate_head(reader, &decoded, &mut read)
@@ -300,7 +301,6 @@ impl DurableAgentExt for ClaudeBuilder {
                 builder.deferred_execution_policy(policy, head, messages)
             }
             (checkpoint, _) => builder.paged_execution_policy(policy, checkpoint, pages),
-        }
         }
     }
 }
@@ -754,121 +754,121 @@ impl LazyClaudeExecution {
                 }
                 #[cfg(not(nanocode_gates_only))]
                 {
-                if self.facts_only {
-                    let folded = self.folded.take().ok_or_else(|| {
-                        agent_error(nanocode_durability::Error::InvalidState(
-                            "a facts-only deferred session opens its scratch journal once"
-                                .to_owned(),
-                        ))
-                    })?;
-                    return self.folded_acquired(folded, initial, &committed).await;
-                }
-                let mut record = self.record.clone();
-                if let Some(model) = Option::clone(&self.model.get()) {
-                    record.model = model;
-                }
-                let state = DurableSession::prepare_shared_described(
-                    self.store.clone(),
-                    record.session_id.clone(),
-                    None,
-                    Some(record),
-                )
-                .await
-                .map_err(agent_error)?;
-                let seeded = initial.clone();
-                let (owner, checkpoint) = match (
-                    initial,
-                    self.deferred.as_ref().map(|deferred| deferred.initial),
-                ) {
-                    (Some(payload), settings) => {
-                        match match self.deferred.as_ref().map(|deferred| &deferred.journal) {
-                            Some(journal) => {
-                                state
-                                    .acquire_agent_with_initial_checkpoint_and_journal(
-                                        settings, payload, journal,
-                                    )
-                                    .await
-                            }
-                            None => {
-                                state
-                                    .acquire_agent_with_initial_checkpoint(settings, payload)
-                                    .await
-                            }
-                        }
-                        .map_err(agent_error)?
-                        {
-                            (owner, InitialAcquisition::Committed) => {
-                                committed.store(true, Ordering::SeqCst);
-                                (owner, None)
-                            }
-                            (owner, InitialAcquisition::Existing(checkpoint)) => {
-                                (owner, checkpoint)
-                            }
-                        }
+                    if self.facts_only {
+                        let folded = self.folded.take().ok_or_else(|| {
+                            agent_error(nanocode_durability::Error::InvalidState(
+                                "a facts-only deferred session opens its scratch journal once"
+                                    .to_owned(),
+                            ))
+                        })?;
+                        return self.folded_acquired(folded, initial, &committed).await;
                     }
-                    (None, Some(settings)) => state
-                        .acquire_agent_with_initial(settings)
-                        .await
-                        .map_err(agent_error)?,
-                    (None, None) => state.acquire_agent().await.map_err(agent_error)?,
-                };
-                owner
-                    .abandon_stale_kinds(MAINTENANCE_KINDS)
+                    let mut record = self.record.clone();
+                    if let Some(model) = Option::clone(&self.model.get()) {
+                        record.model = model;
+                    }
+                    let state = DurableSession::prepare_shared_described(
+                        self.store.clone(),
+                        record.session_id.clone(),
+                        None,
+                        Some(record),
+                    )
                     .await
                     .map_err(agent_error)?;
-                let record = state.record().await.map_err(agent_error)?.ok_or_else(|| {
-                    agent_error(nanocode_durability::Error::InvalidState(
-                        "described durable session has no record".to_owned(),
-                    ))
-                })?;
-                let reopened = checkpoint.is_some()
-                    || !state
-                        .state()
-                        .await
-                        .map_err(agent_error)?
-                        .pending_operations()
-                        .is_empty();
-                let based = checkpoint
-                    .clone()
-                    .or_else(|| seeded.filter(|_| committed.load(Ordering::SeqCst)));
-                let facts = match state.facts() {
-                    Some(log) => {
-                        let logged = log
-                            .logs_facts()
-                            .await
-                            .map_err(nanocode_durability::agent_store_error)?;
-                        let facts = ClaudeFacts::opened(log, state.facts_only())?;
-                        if let Some(payload) = based.as_ref().filter(|_| !logged) {
-                            import_payload(&facts, &owner, &record.session_id, payload).await?;
+                    let seeded = initial.clone();
+                    let (owner, checkpoint) = match (
+                        initial,
+                        self.deferred.as_ref().map(|deferred| deferred.initial),
+                    ) {
+                        (Some(payload), settings) => {
+                            match match self.deferred.as_ref().map(|deferred| &deferred.journal) {
+                                Some(journal) => {
+                                    state
+                                        .acquire_agent_with_initial_checkpoint_and_journal(
+                                            settings, payload, journal,
+                                        )
+                                        .await
+                                }
+                                None => {
+                                    state
+                                        .acquire_agent_with_initial_checkpoint(settings, payload)
+                                        .await
+                                }
+                            }
+                            .map_err(agent_error)?
+                            {
+                                (owner, InitialAcquisition::Committed) => {
+                                    committed.store(true, Ordering::SeqCst);
+                                    (owner, None)
+                                }
+                                (owner, InitialAcquisition::Existing(checkpoint)) => {
+                                    (owner, checkpoint)
+                                }
+                            }
                         }
-                        Some(facts)
+                        (None, Some(settings)) => state
+                            .acquire_agent_with_initial(settings)
+                            .await
+                            .map_err(agent_error)?,
+                        (None, None) => state.acquire_agent().await.map_err(agent_error)?,
+                    };
+                    owner
+                        .abandon_stale_kinds(MAINTENANCE_KINDS)
+                        .await
+                        .map_err(agent_error)?;
+                    let record = state.record().await.map_err(agent_error)?.ok_or_else(|| {
+                        agent_error(nanocode_durability::Error::InvalidState(
+                            "described durable session has no record".to_owned(),
+                        ))
+                    })?;
+                    let reopened = checkpoint.is_some()
+                        || !state
+                            .state()
+                            .await
+                            .map_err(agent_error)?
+                            .pending_operations()
+                            .is_empty();
+                    let based = checkpoint
+                        .clone()
+                        .or_else(|| seeded.filter(|_| committed.load(Ordering::SeqCst)));
+                    let facts = match state.facts() {
+                        Some(log) => {
+                            let logged = log
+                                .logs_facts()
+                                .await
+                                .map_err(nanocode_durability::agent_store_error)?;
+                            let facts = ClaudeFacts::opened(log, state.facts_only())?;
+                            if let Some(payload) = based.as_ref().filter(|_| !logged) {
+                                import_payload(&facts, &owner, &record.session_id, payload).await?;
+                            }
+                            Some(facts)
+                        }
+                        None => None,
+                    };
+                    let hydrated = nanocode_sync::Slot::default();
+                    if let Some((key, cursor)) = self.ahead.take() {
+                        hydrated.put((key, ClaudeContinuation::whole(cursor), true));
                     }
-                    None => None,
-                };
-                let hydrated = nanocode_sync::Slot::default();
-                if let Some((key, cursor)) = self.ahead.take() {
-                    hydrated.put((key, ClaudeContinuation::whole(cursor), true));
-                }
-                Ok::<_, nanocode_agent_core::NanocodeError>(Acquired {
-                    execution: ClaudeExecution {
-                        state_id: record.session_id.clone(),
-                        durable: Durable::Ready(Box::new((state, owner))),
-                        branches: Branches {
-                            store: self.store.clone(),
-                            record: Some(record),
+                    Ok::<_, nanocode_agent_core::NanocodeError>(Acquired {
+                        execution: ClaudeExecution {
+                            state_id: record.session_id.clone(),
+                            durable: Durable::Ready(Box::new((state, owner))),
+                            branches: Branches {
+                                store: self.store.clone(),
+                                record: Some(record),
+                            },
+                            hydrated,
+                            prefetching: Prefetches::default(),
+                            stored: nanocode_sync::Slot::default(),
+                            facts,
+                            deferred: None,
+                            pages: true,
+                            resumes: nanocode_sync::Slot::default(),
+                            pending: nanocode_sync::Slot::default(),
+                            kept: nanocode_sync::AtomMap::default(),
                         },
-                        hydrated,
-                        prefetching: Prefetches::default(),
-                        stored: nanocode_sync::Slot::default(),
-                        facts,
-                        deferred: None,
-                        pages: true,
-                        resumes: nanocode_sync::Slot::default(),
-                        pending: nanocode_sync::Slot::default(),
-                        kept: nanocode_sync::AtomMap::default(),
-                    },
-                    reopened,
-                })
+                        reopened,
+                    })
                 }
             })
             .await?;
@@ -1980,7 +1980,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         #[cfg(nanocode_gates_only)]
         {
             let _ = input;
-            Box::pin(std::future::ready(self.begin_kept(&id, step_id, &kind, None)))
+            Box::pin(std::future::ready(
+                self.begin_kept(&id, step_id, &kind, None),
+            ))
         }
         #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
@@ -2122,9 +2124,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                             .complete_step_deferred_encoded(id.clone(), step_id, output)
                             .await
                     }
-                    OwnerWrite::BeginStep { .. } => Err(nanocode_durability::Error::InvalidState(
-                        "a deferred journal write cannot begin a step".to_owned(),
-                    )),
+                    OwnerWrite::ReplacePendingContinuation { .. }
+                    | OwnerWrite::BeginStep { .. } => {
+                        Err(nanocode_durability::Error::InvalidState(
+                            "a deferred journal write cannot begin a step".to_owned(),
+                        ))
+                    }
                 }
                 .map_err(agent_error)?;
             }
@@ -2151,9 +2156,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     ) -> PolicyFuture<'_, Step> {
         #[cfg(nanocode_gates_only)]
         {
-            Box::pin(std::future::ready(
-                self.begin_kept(&id, step_id, &kind, Some(input)),
-            ))
+            Box::pin(std::future::ready(self.begin_kept(
+                &id,
+                step_id,
+                &kind,
+                Some(input),
+            )))
         }
         #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {

@@ -3,6 +3,7 @@ mod api_error;
 pub(crate) mod chat;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod connector;
+pub(crate) use api_error::api_error_status;
 #[cfg(not(target_family = "wasm"))]
 pub use connector::connect_async;
 #[cfg(not(target_family = "wasm"))]
@@ -20,6 +21,7 @@ mod retry_after;
 pub(crate) use host::socket;
 pub(crate) mod http;
 pub(crate) mod platform;
+pub mod rate_limit;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod socket;
 pub(crate) mod telemetry;

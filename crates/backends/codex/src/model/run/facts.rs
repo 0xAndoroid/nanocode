@@ -4,6 +4,7 @@ use nanocode_durability::facts::{
     Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, ModelOut,
     OwnedFact,
 };
+use nanocode_tool_host::context_steps::ContextStepHeader;
 use nanocode_tool_host::contract::ToolOutputWire;
 
 fn raw(value: &impl Serialize) -> Result<Box<RawValue>> {
@@ -93,6 +94,8 @@ struct Synced {
     history: Result<Option<CodexDecision>>,
     template: bool,
     prefix: bool,
+    held: bool,
+    pinned: bool,
     render: (bool, bool),
     context: bool,
     settings: bool,
@@ -101,9 +104,11 @@ struct Synced {
 }
 
 pub(super) struct FactRequest {
+    pub(super) host_binding: Option<StagedToolDescription>,
     pub(super) template: serde_json::Map<String, Value>,
     pub(super) tool_output_tokens: usize,
     pub(super) prefix: Arc<[ResponseItem]>,
+    pub(super) prefix_settings: Option<Arc<str>>,
     pub(super) sent: ResponseHistory,
     pub(super) render: Option<(RenderTemplate, u64)>,
     pub(super) context: Option<(String, ResponseItem)>,
@@ -115,9 +120,11 @@ pub(super) struct FactRequest {
 
 pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Result<()> {
     let FactRequest {
+        host_binding,
         template,
         tool_output_tokens,
         prefix,
+        prefix_settings,
         sent,
         render,
         context,
@@ -129,46 +136,69 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
     let render = render
         .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
         .transpose()?;
-    let (synced, template, prefix, sent, render, context, reasoning, continued) = facts
-        .read(move |fold| {
-            let items = sent.iter().collect::<Vec<_>>();
-            let synced = Synced {
-                history: synced_history(fold, &items),
-                template: fold.template() != Some((&template, tool_output_tokens)),
-                prefix: !same_all(fold.prefix(), &prefix),
-                render: render
-                    .as_ref()
-                    .map_or((false, false), |(_, encoded, turn)| {
-                        let held = fold.rendered_template();
-                        (
-                            held.is_none_or(|(held, _)| {
-                                serde_json::to_string(held).ok().as_deref() != Some(encoded.get())
-                            }),
-                            held.is_none_or(|(_, held)| held != *turn),
-                        )
+    let checked_binding = host_binding.clone();
+    let (synced, template, prefix, prefix_settings, sent, render, context, reasoning, continued) =
+        facts
+            .read(move |fold| {
+                let items = sent.iter().collect::<Vec<_>>();
+                let synced = Synced {
+                    history: synced_history(fold, &items),
+                    template: fold.template() != Some((&template, tool_output_tokens)),
+                    prefix: !same_all(fold.prefix(), &prefix),
+                    held: !fold.prefix().is_empty(),
+                    pinned: fold.prefix_settings() != prefix_settings.as_deref()
+                        || fold.host_binding() != checked_binding.as_ref(),
+                    render: render
+                        .as_ref()
+                        .map_or((false, false), |(_, encoded, turn)| {
+                            let held = fold.rendered_template();
+                            (
+                                held.is_none_or(|(held, _)| {
+                                    serde_json::to_string(held).ok().as_deref()
+                                        != Some(encoded.get())
+                                }),
+                                held.is_none_or(|(_, held)| held != *turn),
+                            )
+                        }),
+                    context: context.as_ref().is_some_and(|(workspace, item)| {
+                        fold.context()
+                            .is_none_or(|(held, context)| held != workspace || !same(context, item))
                     }),
-                context: context.as_ref().is_some_and(|(workspace, item)| {
-                    fold.context()
-                        .is_none_or(|(held, context)| held != workspace || !same(context, item))
-                }),
-                settings: settings.is_some() && fold.settings() != settings,
-                reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
-                continued: continued.as_ref().is_some_and(|continued| {
-                    fold.continued() != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
-                }),
-            };
-            drop(items);
-            (
-                synced, template, prefix, sent, render, context, reasoning, continued,
-            )
-        })
-        .await?;
-    if synced.template {
-        let decision = CodexDecision::Template {
+                    settings: settings.is_some() && fold.settings() != settings,
+                    reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
+                    continued: continued.as_ref().is_some_and(|continued| {
+                        fold.continued()
+                            != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
+                    }),
+                };
+                drop(items);
+                (
+                    synced,
+                    template,
+                    prefix,
+                    prefix_settings,
+                    sent,
+                    render,
+                    context,
+                    reasoning,
+                    continued,
+                )
+            })
+            .await?;
+    let pinned_template = |settings: Option<&str>| -> Result<CodexDecision> {
+        Ok(CodexDecision::Template {
+            host_binding: host_binding.clone(),
             request: raw(&template)?,
             tool_output_tokens,
-        };
-        facts.commit(decided(facts, &turn, decision)?).await?;
+            settings: settings.map(str::to_owned),
+        })
+    };
+    let repinned = synced.pinned && synced.prefix && synced.held;
+    if synced.template {
+        let settings = prefix_settings.as_deref().filter(|_| !repinned);
+        facts
+            .commit(decided(facts, &turn, pinned_template(settings)?)?)
+            .await?;
     }
     if synced.prefix {
         facts
@@ -176,6 +206,15 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 facts,
                 &turn,
                 CodexDecision::Prefix(prefix.to_vec()),
+            )?)
+            .await?;
+    }
+    if synced.pinned && (repinned || !synced.template) {
+        facts
+            .commit(decided(
+                facts,
+                &turn,
+                pinned_template(prefix_settings.as_deref())?,
             )?)
             .await?;
     }
@@ -261,24 +300,20 @@ pub(super) async fn fact_compaction(
     settings: Option<Settings>,
     history: &RequestHistory,
     pre_turn: bool,
+    candidate: crate::durability::CutTemplate,
 ) -> Result<()> {
     let Some(steps) = steps else {
         return Ok(());
     };
-    let Some(facts) = steps.facts().filter(|facts| facts.keeps_only_facts()) else {
+    let Some(facts) = steps.facts() else {
         return Ok(());
     };
     let turn = steps.operation_id().to_owned();
     let compacting = facts
         .read({
             let turn = turn.clone();
-            move |fold| fold.compaction(logical_turn, &turn, settings, pre_turn)
+            move |fold| fold.staged_cut(candidate, logical_turn, turn, settings, pre_turn)
         })
-        .await?;
-    facts
-        .commit(Fact::Decision(Decision::Backend(
-            CodexDecision::Compacting(Box::new(compacting)),
-        )))
         .await?;
     let output = history.full().iter().collect::<Vec<_>>();
     let fact = Fact::ModelOut(ModelOut {
@@ -291,7 +326,9 @@ pub(super) async fn fact_compaction(
         time_to_first_output_ns: None,
         replayed: false,
     });
-    facts.commit(fact).await.map(drop)
+    facts
+        .compaction(CodexDecision::Compacting(Box::new(compacting)), fact)
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,6 +508,51 @@ pub(super) async fn fact_result(
     facts.commit(fact).await.map(drop)
 }
 
+pub(crate) fn primary_output_mut<'a>(
+    items: &'a mut [ResponseItem],
+    id: &str,
+) -> Option<&'a mut FunctionOutputBody> {
+    items.iter_mut().rev().find_map(|item| match item {
+        ResponseItem::FunctionCallOutput {
+            call_id, output, ..
+        }
+        | ResponseItem::CustomToolCallOutput {
+            call_id,
+            name: None,
+            output,
+            ..
+        } if call_id.as_ref() == id => Some(output),
+        _ => None,
+    })
+}
+
+pub(crate) fn prepend(body: &mut FunctionOutputBody, header: &ContextStepHeader) {
+    match body {
+        FunctionOutputBody::Text(text) => *text = header.prefixed(text).into(),
+        FunctionOutputBody::Content(parts) => parts.insert(
+            0,
+            crate::client::responses::FunctionOutputContent::InputText {
+                text: header.line.clone().into(),
+            },
+        ),
+    }
+}
+
+pub(super) async fn fact_context_prefix(
+    steps: &ExecutionSteps,
+    call_id: String,
+    header: ContextStepHeader,
+) -> Result<()> {
+    let Some(facts) = steps.facts() else {
+        return Ok(());
+    };
+    let decision = CodexDecision::ContextPrefix { call_id, header };
+    facts
+        .commit(decided(facts, steps.operation_id(), decision)?)
+        .await
+        .map(drop)
+}
+
 pub(super) async fn fact_rendered(
     steps: &ExecutionSteps,
     call_id: &str,
@@ -510,22 +592,23 @@ pub(super) async fn settled_aborts(
     let Some(facts) = steps.facts() else {
         return Ok(HashMap::new());
     };
-    let intended = facts
+    let reconciles = facts.reconciles();
+    let unanswered = facts
         .read(move |fold| {
             open.into_iter()
                 .filter(|id| {
                     fold.open_call(id)
-                        .is_some_and(|call| call.intended && !call.output)
+                        .is_some_and(|call| (call.intended || reconciles) && !call.output)
                 })
                 .collect::<Vec<_>>()
         })
         .await?;
-    if intended.is_empty() {
+    if unanswered.is_empty() {
         return Ok(HashMap::new());
     }
     let mut abandoned = Vec::new();
     if let Some(tools) = tools {
-        for id in &intended {
+        for id in &unanswered {
             if tools
                 .abandon(id)
                 .await
@@ -539,7 +622,7 @@ pub(super) async fn settled_aborts(
     facts.refresh().await?;
     let settled = facts
         .read(move |fold| {
-            intended
+            unanswered
                 .iter()
                 .filter_map(|id| Some((id.clone(), fold.settled_output(id).cloned()?)))
                 .collect::<HashMap<_, _>>()

@@ -3,6 +3,8 @@ use std::sync::Arc;
 use nanocode_code_mode::CodeModeToolObservation;
 use nanocode_tools::{ToolDefinition, ToolOutputContent};
 
+use crate::ToolExposure;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileAccess {
     Read(String),
@@ -48,6 +50,14 @@ impl WorkspaceToolRouting {
 }
 
 pub trait CodeModeToolPolicy: Send + Sync {
+    fn code_mode_only_tools(&self) -> &[&str] {
+        &[]
+    }
+
+    fn code_mode_only(&self, name: &str) -> bool {
+        self.code_mode_only_tools().contains(&name)
+    }
+
     fn direct_host_tool(&self, _name: &str) -> bool {
         false
     }
@@ -107,6 +117,38 @@ pub trait CodeModeToolPolicy: Send + Sync {
     }
 }
 
+pub(crate) fn code_mode_only(policies: &[Arc<dyn CodeModeToolPolicy>], name: &str) -> bool {
+    policies.iter().any(|policy| policy.code_mode_only(name))
+}
+
+pub(crate) struct PythonOnly;
+
+impl CodeModeToolPolicy for PythonOnly {
+    fn code_mode_only(&self, name: &str) -> bool {
+        name != crate::code_mode::PYTHON_TOOL_NAME
+    }
+}
+
+pub(crate) fn effective_exposure(
+    policies: &[Arc<dyn CodeModeToolPolicy>],
+    also_direct: &[String],
+    name: &str,
+    exposure: ToolExposure,
+) -> ToolExposure {
+    if code_mode_only(policies, name) {
+        if exposure.is_available_in_code_mode() {
+            ToolExposure::CodeModeOnly
+        } else {
+            ToolExposure::Hidden
+        }
+    } else if exposure == ToolExposure::CodeModeOnly && also_direct.iter().any(|tool| tool == name)
+    {
+        ToolExposure::DirectAndCodeMode
+    } else {
+        exposure
+    }
+}
+
 pub(crate) fn code_mode_definition(
     policies: &[Arc<dyn CodeModeToolPolicy>],
     definition: ToolDefinition,
@@ -138,27 +180,4 @@ pub(crate) fn augment_direct_definition(
         | ToolDefinition::WebSearch { .. } => {}
     }
     definition
-}
-
-pub fn append_nested_files(
-    calls: &[CodeModeToolObservation<'_>],
-    tool: &str,
-    content: &mut Vec<ToolOutputContent>,
-) {
-    for observed in calls.iter().filter(|observed| observed.call.name == tool) {
-        let nanocode_tools::ToolOutputBody::Content(items) = &observed.call.output else {
-            continue;
-        };
-        for item in items {
-            let ToolOutputContent::InputFile { file_data, .. } = item else {
-                continue;
-            };
-            let shown = content.iter().any(|shown| {
-                matches!(shown, ToolOutputContent::InputFile { file_data: shown, .. } if shown == file_data)
-            });
-            if !shown {
-                content.push(item.clone());
-            }
-        }
-    }
 }

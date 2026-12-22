@@ -1,10 +1,13 @@
 mod history;
-pub(crate) mod schema;
 pub(crate) mod wire;
 
 use std::time::Duration;
 
 use crate::client::auth::{OpenAiAuth, OpenAiAuthError, OpenAiAuthMode, OpenAiAuthSnapshot};
+pub use nanocode_backend_codex_tools::web_search::command_tool;
+use nanocode_backend_codex_tools::web_search::{
+    DESCRIPTION, SearchCommands, command_web, commands_schema,
+};
 use nanocode_http::header::{AUTHORIZATION, USER_AGENT};
 use nanocode_platform::{sleep, timeout};
 use nanocode_tools::ToolDefinition;
@@ -12,12 +15,10 @@ use serde_json::json;
 
 use self::{
     history::recent_input,
-    schema::commands_schema,
-    wire::{SearchCommands, SearchRequest, SearchResponse, SearchSettings},
+    wire::{SearchRequest, SearchResponse, SearchSettings},
 };
 use super::{Tool, ToolContext, ToolInput, ToolOutput, ToolResult, WebSearchConfig};
 
-const DESCRIPTION: &str = include_str!("web_run_description.md");
 const ERROR_BODY_LIMIT: usize = 4_096;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_ATTEMPTS: usize = 2;
@@ -29,15 +30,21 @@ pub struct WebSearchHandler {
     endpoint: String,
     auth: OpenAiAuth,
     http_layer: Option<std::sync::Arc<dyn nanocode_http::layer::Layer>>,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
 }
 
 impl WebSearchHandler {
-    pub fn with_client(config: WebSearchConfig, client: nanocode_http::Client) -> Self {
+    pub fn with_client(
+        config: WebSearchConfig,
+        client: nanocode_http::Client,
+        session_context: std::sync::Arc<nanocode_home::SessionContext>,
+    ) -> Self {
         Self {
             client,
             endpoint: config.endpoint,
             auth: config.auth,
             http_layer: config.http_layer,
+            session_context,
         }
     }
 
@@ -64,6 +71,39 @@ impl WebSearchHandler {
                 }
             }
         };
+        let settings = &self.session_context.settings;
+        if settings.python_only == Some(true) {
+            if settings.web_search_command.is_some()
+                && (commands.search_query.is_some() || commands.image_query.is_some())
+            {
+                return ToolOutput::error(
+                    "web__run search_query and image_query are disabled for this session",
+                );
+            }
+            if settings.web_fetch_command.is_some()
+                && (commands.open.is_some()
+                    || commands.click.is_some()
+                    || commands.find.is_some()
+                    || commands.screenshot.is_some())
+            {
+                return ToolOutput::error(
+                    "web__run open, click, find and screenshot are disabled for this session",
+                );
+            }
+        } else if let Some(result) = command_web(
+            &self.session_context,
+            context
+                .directory()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+            &commands,
+        )
+        .await
+        {
+            return match result {
+                Ok(text) => ToolOutput::text(text),
+                Err(error) => ToolOutput::error(error),
+            };
+        }
         let input = recent_input(context.history());
         let request = SearchRequest {
             id: context.session_id(),
@@ -220,6 +260,10 @@ fn auth_failure(error: &OpenAiAuthError) -> RequestFailure {
 }
 
 impl Tool for WebSearchHandler {
+    fn brain_owned(&self) -> bool {
+        self.session_context.settings.python_only == Some(true)
+    }
+
     fn definition(&self) -> ToolDefinition {
         static DEFINITION: std::sync::LazyLock<ToolDefinition> = std::sync::LazyLock::new(|| {
             ToolDefinition::function("web__run", DESCRIPTION, commands_schema())

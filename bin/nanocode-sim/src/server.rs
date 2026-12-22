@@ -5,20 +5,17 @@ use serde_json::{Value, json};
 use crate::{
     httpd::WireMutation,
     rng::{FNV_OFFSET, Rng, fnv},
-    world::World,
+    world::{Stop, World},
 };
 
 pub const ROOT_MARK: &str = "SIMROOT";
 pub const CHILD_MARK: &str = "SIMCHILD";
 pub const EFFECT_TOOL: &str = "sim_effect";
 const REWRITTEN_TEXT: &str = "rewritten";
-const DURABLE_MARK: &str = "\"durable\":true";
-const RECEIPT_MARK: &str = "\"accepted\":true";
 const REMINDER_LEAD: &str = "Before finishing, call `submit_result`";
-const RUNNING_MARK: &str = "Script running with cell ID ";
 pub const EFFECTS_MAX: u64 = 2;
 pub const CHILDREN_MAX: u64 = 3;
-pub const WAIT_YIELD_MS: u64 = 30_000;
+pub(crate) const MESSAGE_PEERS: usize = 2;
 pub const WAIT_AGENT_TIMEOUT_MS: u64 = 300_000;
 const SPAWN_PPM: u64 = 600_000;
 const EFFECT_PPM: u64 = 700_000;
@@ -28,7 +25,8 @@ const MESSAGE_PPM: u64 = 400_000;
 enum Action {
     Effects(Vec<String>),
     Spawn(Vec<String>),
-    Message,
+    List,
+    Message(Vec<u64>),
     Submit,
 }
 
@@ -120,8 +118,7 @@ pub fn message_digest(label: &str, message: &Value) -> u64 {
 
 struct Conversation {
     agent: Agent,
-    steps: u64,
-    running_cell: Option<String>,
+    results: Vec<Value>,
     reminded: bool,
     prefix: u64,
 }
@@ -159,31 +156,14 @@ fn read(messages: &[Value]) -> Option<Conversation> {
         }
         Agent::Child { .. } => 0,
     };
-    let steps = messages[opened..]
+    let results = messages[opened..]
         .iter()
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
-        .filter(|message| {
-            message
-                .get("content")
-                .and_then(Value::as_array)
-                .is_some_and(|blocks| {
-                    blocks.iter().any(|block| {
-                        block.get("type").and_then(Value::as_str) == Some("tool_use")
-                            && block.get("name").and_then(Value::as_str) == Some("exec")
-                    })
-                })
-        })
-        .count();
+        .filter(|message| role(message) == Some("user"))
+        .flat_map(blocks)
+        .filter(|block| block["type"] == "tool_result")
+        .cloned()
+        .collect();
     let last = messages.last()?;
-    let running_cell = (last.get("role").and_then(Value::as_str) == Some("user"))
-        .then(|| text_of(last.get("content").unwrap_or(&Value::Null)))
-        .and_then(|text| {
-            let at = text.find(RUNNING_MARK)? + RUNNING_MARK.len();
-            text[at..]
-                .split(|character: char| !character.is_ascii_alphanumeric())
-                .next()
-                .map(str::to_owned)
-        });
     let reminded = (last.get("role").and_then(Value::as_str) == Some("user"))
         && text_of(last.get("content").unwrap_or(&Value::Null))
             .trim_start()
@@ -193,8 +173,7 @@ fn read(messages: &[Value]) -> Option<Conversation> {
     });
     Some(Conversation {
         agent,
-        steps: u64::try_from(steps).expect("a step count fits in u64"),
-        running_cell,
+        results,
         reminded,
         prefix,
     })
@@ -231,30 +210,53 @@ fn plan(seed: u64, agent: &Agent, forced_spawn: bool) -> Vec<Action> {
     }
     if matches!(agent, Agent::Child { .. }) {
         if rng.chance(MESSAGE_PPM) {
-            actions.push(Action::Message);
+            actions.push(Action::List);
         }
         actions.push(Action::Submit);
     }
     actions
 }
 
-fn code(action: &Action, label: &str) -> String {
-    match action {
-        Action::Effects(keys) => format!(
-            "for (const key of {}) {{ await tools.{EFFECT_TOOL}({{ key }}); }}\ntext(\"effects done\");",
-            json!(keys)
-        ),
-        Action::Spawn(tasks) => format!(
-            "const settled = await Promise.allSettled({}.map((task) => tools.spawn_agent({{ role: \"worker\", task, harness: null, model: null, thinking: null, reasoning_mode: null, output_contract: {{ kind: \"string\" }} }})));\nconst ids = settled.filter((r) => r.status === \"fulfilled\").map((r) => r.value.agent_id);\nconst waited = await Promise.allSettled(ids.map((id) => tools.wait_agent({{ agent_ids: [id], timeout_ms: {WAIT_AGENT_TIMEOUT_MS} }})));\ntext(\"spawned \" + ids.length + \" waited \" + waited.filter((r) => r.status === \"fulfilled\").length);",
-            json!(tasks)
-        ),
-        Action::Message => format!(
-            "const listed = await tools.list_agents({{}});\nconst peers = (listed.agents ?? []).map((agent) => agent.agent_id);\nlet sent = 0;\nfor (const id of peers.slice(0, 2)) {{ try {{ await tools.send_agent_message({{ agent_id: id, message: \"hello from {label}\" }}); sent += 1; }} catch (error) {{}} }}\ntext(\"sent \" + sent);"
-        ),
-        Action::Submit => format!(
-            "const result = await tools.submit_result({{ output: \"{label} done\" }});\ntext(JSON.stringify(result));"
-        ),
-    }
+fn tool(action: &Action, label: &str) -> (&'static str, Value) {
+    let mut source = String::new();
+    let output = match action {
+        Action::Effects(keys) => {
+            if let [key] = keys.as_slice() {
+                return (EFFECT_TOOL, json!({"key":key}));
+            }
+            let calls = keys
+                .iter()
+                .map(|key| format!("tools.{EFFECT_TOOL}(key={key:?})"));
+            format!("[{}]", calls.collect::<Vec<_>>().join(", "))
+        }
+        Action::Spawn(tasks) => {
+            let mut waits = Vec::new();
+            for (index, task) in tasks.iter().enumerate() {
+                source.push_str(&format!(
+                    "a{index} = tools.spawn_agent(role=\"worker\", task={task:?}, harness=None, \
+                     model=None, thinking=None, reasoning_mode=None, \
+                     output_contract={{\"kind\": \"string\"}})\n"
+                ));
+                waits.push(format!(
+                    "tools.wait_agent(agent_ids=[a{index}[\"agent_id\"]], \
+                     timeout_ms={WAIT_AGENT_TIMEOUT_MS})"
+                ));
+            }
+            format!("[{}]", waits.join(", "))
+        }
+        Action::List => format!("tools.list_agents(limit={MESSAGE_PEERS})"),
+        Action::Message(peers) => {
+            let sends = peers.iter().map(|id| {
+                format!("tools.send_agent_message(agent_id={id}, message=\"hello from {label}\")")
+            });
+            format!("[{}]", sends.collect::<Vec<_>>().join(", "))
+        }
+        Action::Submit => format!("tools.submit_result(output=\"{label} done\")"),
+    };
+    (
+        "python",
+        json!({"code":format!("{source}print(json.dumps({output}))")}),
+    )
 }
 
 pub(crate) fn events(
@@ -369,26 +371,6 @@ fn answers_only(message: &Value) -> bool {
             .all(|block| block.get("type").and_then(Value::as_str) == Some("text"))
 }
 
-fn accepted_receipt(messages: &[Value]) -> bool {
-    receipt_with(messages, &[RECEIPT_MARK])
-}
-
-fn durable_receipt(messages: &[Value]) -> bool {
-    receipt_with(messages, &[RECEIPT_MARK, DURABLE_MARK])
-}
-
-fn receipt_with(messages: &[Value], marks: &[&str]) -> bool {
-    messages
-        .iter()
-        .filter(|message| role(message) == Some("user"))
-        .flat_map(|message| blocks(message).iter())
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
-        .any(|block| {
-            let text = text_of(block.get("content").unwrap_or(&Value::Null)).replace('\\', "");
-            marks.iter().all(|mark| text.contains(mark))
-        })
-}
-
 fn duplicate_first_tool_result(messages: &mut [Value]) {
     for message in messages {
         let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
@@ -403,6 +385,31 @@ fn duplicate_first_tool_result(messages: &mut [Value]) {
             return;
         }
     }
+}
+
+fn positive_integer(text: &str) -> bool {
+    matches!(text.as_bytes(), [b'1'..=b'9', ..]) && text.parse::<u64>().is_ok()
+}
+
+fn closed_before_start(text: &str) -> bool {
+    text.strip_prefix("ToolCallError: agent ")
+        .and_then(|id| id.strip_suffix(" closed before its turn started"))
+        .is_some_and(positive_integer)
+}
+
+fn session_stopped(text: &str) -> bool {
+    const REASON: &str = "s because nanocode stopped this session (the user quit nanocode or \
+        the agent was closed); the call and the commands it started were stopped then. It may \
+        have partly run: check its effects before relying on it, and do not automatically \
+        repeat it.";
+    let Some((seconds, tenths)) = text
+        .strip_prefix("Tool execution stopped after ")
+        .and_then(|time| time.strip_suffix(REASON))
+        .and_then(|time| time.split_once('.'))
+    else {
+        return false;
+    };
+    (seconds == "0" || positive_integer(seconds)) && matches!(tenths.as_bytes(), [b'0'..=b'9'])
 }
 
 impl ModelServer {
@@ -548,37 +555,39 @@ impl ModelServer {
         self.world.count(|counts| counts.requests += 1);
         self.check(&label, &messages);
         self.check_tool_results(&label, &messages);
-        let receipted =
-            matches!(conversation.agent, Agent::Child { .. }) && accepted_receipt(&messages);
-        if receipted {
-            self.world.receipt(&label);
-            if durable_receipt(&messages) {
-                self.world.durable_receipt(&label);
-            }
-        } else if matches!(conversation.agent, Agent::Child { .. })
-            && let Some(epoch) = self.world.durable_receipt_epoch(&label)
-            && epoch < self.world.epoch()
-        {
-            self.world.wrong(format!(
-                "durable_receipt_rewound: the model saw {label}'s submit_result receipt marked durable in epoch {epoch}, then after a restart got a request for {label} without it"
-            ));
-        }
         if let Agent::Root { turn, .. } = conversation.agent {
             self.world.see(&label, turn);
             self.check_root(&label, turn, &messages);
         }
         let id = format!("{:016x}", fnv(conversation.prefix, label.as_bytes()));
         if request.get("max_tokens").and_then(Value::as_u64) != Some(0) {
+            if matches!(conversation.agent, Agent::Child { .. }) {
+                self.world.child_call(&label);
+            }
             self.world.requested(
                 format!("msg_{id}"),
                 crate::claudefacts::normalized(request.clone()),
             );
         }
-        let (block, delta, stop, message) = self.decide(&conversation, &id);
+        let call = self
+            .next_action(&conversation)
+            .map(|action| tool(&action, &label));
+        if let Some((name, _)) = &call
+            && !request["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == *name))
+        {
+            self.world.wrong(format!("{label} was not offered {name}"));
+        }
+        let (block, delta, stop, message) = decide(&conversation, &id, call);
         self.world.sent(&label, message_digest(&label, &message));
         self.world.trace(&format!(
-            "model {label} steps {} -> {}",
-            conversation.steps,
+            "model {label} successful results {} -> {}",
+            conversation
+                .results
+                .iter()
+                .filter(|result| result["is_error"] != true)
+                .count(),
             canonical(&message)
         ));
         Ok(Reply {
@@ -587,53 +596,197 @@ impl ModelServer {
         })
     }
 
-    fn decide(
-        &self,
-        conversation: &Conversation,
-        id: &str,
-    ) -> (Value, Option<Value>, &'static str, Value) {
-        let tool_id = format!("toolu_{id}");
-        if let Some(cell) = &conversation.running_cell {
-            self.world.count(|counts| counts.waits += 1);
-            let input = json!({"cell_id": cell, "yield_time_ms": WAIT_YIELD_MS});
-            return tool_use(&tool_id, "wait", &input);
+    fn interrupted(&self, agent: &Agent, action: Option<&Action>, text: &str) -> bool {
+        const STOPPED: &str = "Tool execution stopped by the user. The cell was terminated and \
+            no nested tool call was left running.";
+        const UNKNOWN: &str = "Tool execution stopped by the user. The cell was terminated while a \
+            nested tool call was still running; that call's outcome is unknown. Do not assume it \
+            did not run or automatically repeat it.";
+        const CLOSING: &str = "ToolCallError: subagent scope is closing and cannot spawn children";
+        if self.world.epoch() > 0 && text == nanocode_gates::UNKNOWN_OUTCOME {
+            return true;
         }
+        if matches!(action, Some(Action::Spawn(_)))
+            && crate::sqlstore::journal_losses() > 0
+            && text.ends_with(crate::sqlstore::LOST_BATCH)
+        {
+            return true;
+        }
+        let Some(action) = action else {
+            return false;
+        };
+        if matches!(action, Action::Effects(keys) if keys.len() == 1) {
+            return false;
+        }
+        let stop = self.world.stop_of(agent.label());
+        if matches!(text, STOPPED | UNKNOWN) {
+            return match agent {
+                Agent::Root { label, turn } => self.world.cancelled_turns(label).contains(turn),
+                Agent::Child { .. } => stop != Stop::Never,
+            };
+        }
+        if stop == Stop::Close && matches!(agent, Agent::Child { .. }) && session_stopped(text) {
+            return true;
+        }
+        matches!(action, Action::Spawn(_))
+            && (text == "Python execution cancelled"
+                || stop == Stop::Close && (closed_before_start(text) || text == CLOSING))
+    }
+
+    fn next_action(&self, conversation: &Conversation) -> Option<Action> {
         let label = conversation.agent.label();
-        if conversation.reminded && matches!(conversation.agent, Agent::Child { .. }) {
-            self.world.count(|counts| counts.submitted += 1);
-            let input = json!({"code": code(&Action::Submit, label)});
-            return tool_use(&tool_id, "exec", &input);
-        }
         let forced = match &conversation.agent {
-            Agent::Root { label, turn } => {
+            Agent::Root { turn, .. } => {
                 self.world.cancel_target() == Some(format!("{label}.t{turn}."))
             }
             Agent::Child { .. } => false,
         };
-        let actions = plan(self.seed, &conversation.agent, forced);
-        let step = usize::try_from(conversation.steps).expect("a step count fits in usize");
-        if let Some(action) = actions.get(step) {
-            match action {
-                Action::Spawn(tasks) => self.world.count(|counts| {
-                    counts.spawned += u64::try_from(tasks.len()).expect("a count fits in u64");
-                }),
-                Action::Submit => self.world.count(|counts| counts.submitted += 1),
-                _ => {}
+        let mut actions =
+            std::collections::VecDeque::from(plan(self.seed, &conversation.agent, forced));
+        let mut next = actions.pop_front();
+        let mut durable = false;
+        for block in &conversation.results {
+            let Some(id) = block["tool_use_id"].as_str() else {
+                self.world
+                    .wrong(format!("{label} received a result without a call id"));
+                return None;
+            };
+            let text = text_of(&block["content"]);
+            if block["is_error"] == true {
+                if self.interrupted(&conversation.agent, next.as_ref(), &text) {
+                    self.world
+                        .trace(&format!("{label} {id} interrupted: {text}"));
+                } else {
+                    self.world
+                        .wrong(format!("{label} {id} {next:?} failed: {text}"));
+                }
+                next = None;
+                actions.clear();
+                continue;
             }
-            let input = json!({"code": code(action, label)});
-            return tool_use(&tool_id, "exec", &input);
+            let Ok(output) = serde_json::from_str::<Value>(&text) else {
+                self.world
+                    .wrong(format!("{label} {id} invalid tool output: {text}"));
+                return None;
+            };
+            let follow = match next.as_ref() {
+                Some(Action::Submit) | None
+                    if matches!(conversation.agent, Agent::Child { .. })
+                        && output["accepted"].is_boolean() =>
+                {
+                    if output["accepted"] == true {
+                        self.world.receipt(label);
+                        if output["durable"] == true {
+                            self.world.durable_receipt(label);
+                            durable = true;
+                        }
+                    }
+                    Ok(None)
+                }
+                Some(action) => action.follow(&self.world, id, &output),
+                None => Err("unexpected result"),
+            };
+            next = match follow {
+                Ok(action) => action.or_else(|| actions.pop_front()),
+                Err(error) => {
+                    self.world
+                        .wrong(format!("{label} {id} {next:?}: {error}: {text}"));
+                    return None;
+                }
+            };
         }
-        let text = match &conversation.agent {
-            Agent::Root { label, turn } => final_text(label, *turn),
-            Agent::Child { label, .. } => format!("finished {label}"),
-        };
-        (
-            json!({"type": "text", "text": ""}),
-            Some(json!({"type": "text_delta", "text": text})),
-            "end_turn",
-            json!({"role": "assistant", "content": [{"type": "text", "text": text}]}),
-        )
+        if !durable
+            && let Some(epoch) = self.world.durable_receipt_epoch(label)
+            && epoch < self.world.epoch()
+        {
+            self.world.wrong(format!(
+                "durable_receipt_rewound: the model saw {label}'s submit_result receipt marked durable in epoch {epoch}, then after a restart got a request for {label} without it"
+            ));
+        }
+        if conversation.reminded && matches!(conversation.agent, Agent::Child { .. }) {
+            return Some(Action::Submit);
+        }
+        next
     }
+}
+
+impl Action {
+    fn follow(
+        &self,
+        world: &World,
+        id: &str,
+        output: &Value,
+    ) -> Result<Option<Self>, &'static str> {
+        match self {
+            Self::Spawn(tasks) => {
+                let waits = output.as_array().ok_or("missing waits")?;
+                if waits.len() != tasks.len() || waits.iter().any(|wait| !wait["agents"].is_array())
+                {
+                    return Err("invalid waits");
+                }
+                world.waited(id, waits.len());
+            }
+            Self::List => {
+                let peers = output["agents"]
+                    .as_array()
+                    .ok_or("missing peers")?
+                    .iter()
+                    .map(|agent| agent["agent_id"].as_u64())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("invalid peer id")?;
+                if !peers.is_empty() {
+                    return Ok(Some(Self::Message(peers)));
+                }
+            }
+            Self::Effects(keys) => {
+                let rows = match keys.as_slice() {
+                    [_] => std::slice::from_ref(output),
+                    _ => output.as_array().ok_or("missing effects")?.as_slice(),
+                };
+                if rows.len() != keys.len()
+                    || rows
+                        .iter()
+                        .zip(keys)
+                        .any(|(row, key)| row["applied"] != *key)
+                {
+                    return Err("wrong effect keys");
+                }
+            }
+            Self::Message(peers) => {
+                let sends = output.as_array().ok_or("missing sends")?;
+                if sends.len() != peers.len()
+                    || sends
+                        .iter()
+                        .zip(peers)
+                        .any(|(send, id)| send["to_agent_id"] != *id)
+                {
+                    return Err("wrong message recipients");
+                }
+            }
+            Self::Submit => return Err("missing submission receipt"),
+        }
+        Ok(None)
+    }
+}
+
+fn decide(
+    conversation: &Conversation,
+    id: &str,
+    call: Option<(&str, Value)>,
+) -> (Value, Option<Value>, &'static str, Value) {
+    if let Some((name, input)) = call {
+        return tool_use(&format!("toolu_{id}"), name, &input);
+    }
+    let text = match &conversation.agent {
+        Agent::Root { label, turn } => final_text(label, *turn),
+        Agent::Child { label, .. } => format!("finished {label}"),
+    };
+    (
+        json!({"type": "text", "text": ""}),
+        Some(json!({"type": "text_delta", "text": text})),
+        "end_turn",
+        json!({"role": "assistant", "content": [{"type": "text", "text": text}]}),
+    )
 }
 
 fn tool_use(id: &str, name: &str, input: &Value) -> (Value, Option<Value>, &'static str, Value) {

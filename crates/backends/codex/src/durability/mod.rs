@@ -41,8 +41,8 @@ mod steers;
 pub use extract::CodexExtract;
 pub use facts::CodexFacts;
 pub(crate) use facts_only::open_child;
-pub(crate) use fold::SteerReceipt;
 pub use fold::{CodexDecision, CodexFold, Settings};
+pub(crate) use fold::{CutTemplate, SteerReceipt};
 pub use format::CodexCheckpointFormat;
 pub use session::DurableSessionExt;
 
@@ -765,6 +765,7 @@ impl ExecutionPolicy for DurableExecution {
         history: ResponseHistory,
         prefix: Arc<[ResponseItem]>,
         next_step: Option<(String, String, String)>,
+        rejected_model: Option<String>,
     ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionStepAdmission>>> {
         Box::pin(async move {
             let mut cache = self.continuation_cache.take().unwrap_or_default();
@@ -778,7 +779,14 @@ impl ExecutionPolicy for DurableExecution {
                     return Err(agent_error(error));
                 }
             };
-            let writes = vec![OwnerWrite::Advance { continuation }];
+            let mut writes = Vec::new();
+            if let Some(step_id) = rejected_model {
+                let output =
+                    EncodedPayload::encode(&serde_json::json!({"refused": "context overflow"}))
+                        .map_err(agent_error)?;
+                writes.push(OwnerWrite::CompleteStep { step_id, output });
+            }
+            writes.push(OwnerWrite::Advance { continuation });
             let Some((step_id, kind, input_json)) = next_step else {
                 let committed = self.owner.commit_writes(operation_id, writes).await;
                 if committed.is_ok() {
@@ -1009,7 +1017,7 @@ impl LazyExecution {
                 }
                 let mut record = self.record.clone();
                 let mut initial_settings = None;
-                if let Some(settings) = self.created_with.load_full().map(|settings| *settings) {
+                if let Some(settings) = self.created_with.load_full() {
                     record.model = nanocode_agent_core::ModelSelection::new(
                         nanocode_agent_core::BackendId::Codex,
                         settings.model.as_str(),
@@ -1492,11 +1500,19 @@ impl ExecutionPolicy for LazyExecution {
         history: ResponseHistory,
         prefix: Arc<[ResponseItem]>,
         next_step: Option<(String, String, String)>,
+        rejected_model: Option<String>,
     ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionStepAdmission>>> {
         Box::pin(async move {
             self.get()
                 .await?
-                .advance_history(operation_id, state_json, history, prefix, next_step)
+                .advance_history(
+                    operation_id,
+                    state_json,
+                    history,
+                    prefix,
+                    next_step,
+                    rejected_model,
+                )
                 .await
         })
     }

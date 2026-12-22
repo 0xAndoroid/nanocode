@@ -57,8 +57,15 @@ struct PdfData {
     read: String,
 }
 
-fn read_call_sse(kind: ProviderKind, model: &str) -> String {
-    let arguments = json!({ "path": READ_FILE });
+fn read_call_sse(kind: ProviderKind, model: &str, python_only: bool) -> String {
+    let (name, arguments) = if python_only {
+        (
+            "python",
+            json!({"code": format!("print(tools.read(path='{READ_FILE}'))")}),
+        )
+    } else {
+        ("read", json!({ "path": READ_FILE }))
+    };
     match kind {
         ProviderKind::Anthropic => {
             let events = [
@@ -73,7 +80,7 @@ fn read_call_sse(kind: ProviderKind, model: &str) -> String {
                 json!({
                     "type": "content_block_start",
                     "index": 0,
-                    "content_block": { "type": "tool_use", "id": "toolu_pdf", "name": "read", "input": {} }
+                    "content_block": { "type": "tool_use", "id": "toolu_pdf", "name": name, "input": {} }
                 }),
                 json!({
                     "type": "content_block_delta",
@@ -100,7 +107,7 @@ fn read_call_sse(kind: ProviderKind, model: &str) -> String {
                     "type": "function_call",
                     "id": "fc_pdf",
                     "call_id": "call_pdf",
-                    "name": "read",
+                    "name": name,
                     "arguments": arguments.to_string()
                 }
             });
@@ -124,7 +131,7 @@ fn read_call_sse(kind: ProviderKind, model: &str) -> String {
                 "candidates": [{
                     "content": {
                         "role": "model",
-                        "parts": [{ "functionCall": { "name": "read", "args": arguments } }]
+                        "parts": [{ "functionCall": { "name": name, "args": arguments } }]
                     },
                     "finishReason": "STOP"
                 }],
@@ -272,6 +279,7 @@ fn run_case(
     case: &PdfCase,
     data: &PdfData,
     workspace: &str,
+    python_only: bool,
 ) -> Result<Vec<Value>, String> {
     let kind = ProviderKind::for_model(case.model);
     let clock = Clock::new();
@@ -284,19 +292,30 @@ fn run_case(
     let workspace = PathBuf::from(workspace);
     run_sim(seed, &clock, "pi_pdf", async move {
         let sender = Arc::new(ScriptedSseSender::new(vec![
-            read_call_sse(kind, case.model),
+            read_call_sse(kind, case.model, python_only),
             reply_sse(kind, case.model, "pdf-done"),
         ]));
         let files = Arc::new(MemFiles::new());
         files
             .write_bytes(&workspace.join(READ_FILE), &pdf_bytes)
             .await?;
-        let tools = host_tools(workspace.clone(), files, Arc::new(MockShell))
-            .map_err(|error| format!("pi pdf tools: {error}"))?;
+        let context = super::super::runtime::python_context(python_only.then_some(true));
+        let tools = host_tools(
+            workspace.clone(),
+            files,
+            Arc::new(MockShell),
+            Arc::clone(&context),
+        )
+        .map_err(|error| format!("pi pdf tools: {error}"))?;
+        let tools = if python_only {
+            tools.code_mode_host(crate::simpython::SimPythonHost::code_only())
+        } else {
+            tools
+        };
         let harness = harness(kind, Arc::clone(&sender) as Arc<dyn Sender>)
             .workspace(workspace.clone())
             .tools(tools);
-        let runtime = Nanocode::builder()
+        let runtime = Nanocode::builder(context)
             .runner_management(false)
             .thinking(Thinking::Low)
             .workspace(workspace)
@@ -348,9 +367,12 @@ pub(super) fn check_pdf_reaches_wire(
         prompt: STANDARD.encode(format!("%PDF-1.7\n% prompt {:016x}\n", rng.draw())),
         read: STANDARD.encode(format!("%PDF-1.7\n% read {:016x}\n", rng.draw())),
     };
-    for case in &CASES {
+    for (case, python_only) in CASES
+        .iter()
+        .flat_map(|case| [true, false].map(|python_only| (case, python_only)))
+    {
         let workspace = format!("/workspace/pi-pdf-{seed}");
-        let bodies = run_case(seed, case, &data, &workspace)?;
+        let bodies = run_case(seed, case, &data, &workspace, python_only)?;
         let [first, second] = bodies.as_slice() else {
             return Err(format!(
                 "pi pdf {}: expected 2 requests, got {}",

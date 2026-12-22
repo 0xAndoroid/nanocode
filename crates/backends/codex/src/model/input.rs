@@ -10,20 +10,23 @@ use nanocode_code_mode::contract::{ToolOutputBody, ToolOutputContent};
 use nanocode_tool_host::Tools;
 use serde_json::Value;
 
-use super::context::{ContextSnapshot, HOST_INSTRUCTIONS_ID_PREFIX, permissions_instructions};
+use super::context::{HOST_INSTRUCTIONS_ID_PREFIX, permissions_instructions};
 
 pub(in crate::model) fn task_input(
     config: &ModelConfig,
     thinking: Thinking,
     prompt: &Prompt,
     user_content: Vec<ContentItem>,
-    context: &ContextSnapshot,
+    context: Option<&ResponseItem>,
     has_subagents: bool,
+    pending: Vec<ResponseItem>,
 ) -> Vec<ResponseItem> {
-    let mut input = vec![
-        developer_context(config, thinking, has_subagents),
-        context.full_item(),
-    ];
+    let mut input = Vec::new();
+    if let Some(context) = context {
+        input.push(developer_context(config, thinking, has_subagents));
+        input.push(context.clone());
+    }
+    input.extend(pending);
     input.extend(prompt_messages(prompt, user_content));
     input
 }
@@ -44,20 +47,6 @@ pub(crate) fn prompt_messages(
         };
         ResponseItem::message(role, [content])
     }));
-    let user_content = if crate::formats::input_files_written() {
-        user_content
-    } else {
-        user_content
-            .into_iter()
-            .map(|item| match item {
-                ContentItem::InputFile { filename, .. } => ContentItem::input_text(format!(
-                    "Codex does not support inline document input yet; document {} was not sent to the model.",
-                    filename.as_deref().unwrap_or("attachment")
-                )),
-                item => item,
-            })
-            .collect()
-    };
     input.push(ResponseItem::message(MessageRole::User, user_content));
     input
 }
@@ -82,8 +71,8 @@ pub(in crate::model) const fn empty_response(tools: &Tools) -> &'static str {
     if tools.exposure().is_available_in_code_mode() {
         concat!(
             "<empty_response>\n",
-            "Your last response had no message and no exec call, so nothing happened. ",
-            "Continue the task: call exec, or reply with your final message.\n",
+            "Your last response had no message and no tool call, so nothing happened. ",
+            "Continue the task: call `python` or another tool, or reply with your final message.\n",
             "</empty_response>"
         )
     } else {
@@ -452,16 +441,10 @@ pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
                             detail: Some(detail),
                         }
                     }
-                    ToolOutputContent::InputAudio { .. } => FunctionOutputContent::InputText {
-                        text: "[audio omitted: Codex function call outputs carry text and images]"
-                            .into(),
-                    },
-                    ToolOutputContent::InputFile { .. }
-                        if !crate::formats::input_files_written() =>
-                    {
-                        FunctionOutputContent::InputText {
-                            text: "[document omitted: Codex function call outputs carry text and images]"
-                                .into(),
+                    ToolOutputContent::InputAudio { audio_url, format } => {
+                        FunctionOutputContent::InputAudio {
+                            audio_url: audio_url.into_boxed_str(),
+                            format,
                         }
                     }
                     ToolOutputContent::InputFile { .. }
@@ -474,9 +457,11 @@ pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
                     ToolOutputContent::InputFile {
                         file_data,
                         filename,
+                        detail,
                     } => FunctionOutputContent::InputFile {
                         file_data: file_data.into_boxed_str(),
                         filename: filename.map(String::into_boxed_str),
+                        detail,
                     },
                     ToolOutputContent::EncryptedContent { encrypted_content } => {
                         FunctionOutputContent::EncryptedContent {

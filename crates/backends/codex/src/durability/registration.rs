@@ -71,6 +71,7 @@ where
         request: BackendRequest,
         state: DurableSession,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Agent::builder(self.clone()).build_durable(request, state)
+        crate::CodexBuilder::new(self.clone(), Arc::clone(&request.session_context))
+            .build_durable(request, state)
     }
 }

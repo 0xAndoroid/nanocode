@@ -1,13 +1,22 @@
 use std::sync::Arc;
 
 use crate::Result;
+use nanocode_home::SessionContext;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct ContextSourceConfig {
     execution_environment: Option<super::ExecutionEnvironment>,
+    session_context: Arc<SessionContext>,
 }
 
 impl ContextSourceConfig {
+    pub(crate) const fn new(session_context: Arc<SessionContext>) -> Self {
+        Self {
+            execution_environment: None,
+            session_context,
+        }
+    }
+
     pub(crate) fn set_execution_environment(&mut self, environment: super::ExecutionEnvironment) {
         self.execution_environment = Some(environment);
     }
@@ -16,10 +25,15 @@ impl ContextSourceConfig {
         self.execution_environment.as_ref()
     }
 
+    pub(crate) const fn session_context(&self) -> &Arc<SessionContext> {
+        &self.session_context
+    }
+
     pub(crate) fn build(&self) -> ContextSource {
         ContextSource {
             execution_environment: self.execution_environment.clone(),
             working_directory: None,
+            session_context: Arc::clone(&self.session_context),
         }
     }
 }
@@ -28,9 +42,13 @@ impl ContextSourceConfig {
 pub(crate) struct ContextSource {
     working_directory: Option<Arc<str>>,
     execution_environment: Option<super::ExecutionEnvironment>,
+    session_context: Arc<SessionContext>,
 }
 
 impl ContextSource {
+    pub(crate) const fn session_context(&self) -> &Arc<SessionContext> {
+        &self.session_context
+    }
     pub(crate) fn place(&mut self, directory: Arc<str>) {
         let environment = self
             .execution_environment

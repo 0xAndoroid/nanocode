@@ -1,3 +1,4 @@
+use crate::retry::{Call, read_stream};
 use crate::types::{
     PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     file_notice,
@@ -6,19 +7,12 @@ use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
-use nanocode_http::layer::retry;
 use nanocode_http::layer::{Request, RequestBody, Sender};
-use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 pub const DEFAULT_GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-
-const MAX_RETRIES: u32 = 6;
-const RETRY_BASE_MS: u64 = 500;
-const RETRY_CAP_MS: u64 = 30_000;
 
 #[derive(Clone, Debug)]
 pub struct GoogleEndpoint {
@@ -688,8 +682,11 @@ fn same_google_provider_and_model(
     rec == req || rec.starts_with(&format!("{req}-")) || req.starts_with(&format!("{rec}-"))
 }
 
+const CUT_STREAM: &str = "Pi Google stream ended without finishReason";
+
 #[derive(Default)]
 struct StreamAccumulator {
+    candidate_index: Option<u64>,
     content: Vec<PiContent>,
     current_text: String,
     current_text_sig: Option<String>,
@@ -700,15 +697,17 @@ struct StreamAccumulator {
     reported_model: Option<String>,
     round: usize,
     tool_call_seq: u64,
-    model_call_index: u32,
 }
 
 impl StreamAccumulator {
-    fn flush_text(&mut self) {
+    fn flush_text(&mut self, call: Option<&mut Call<'_>>) {
         if !self.current_text.is_empty() || self.current_text_sig.is_some() {
             let text = std::mem::take(&mut self.current_text);
             let sig = self.current_text_sig.take();
             if !text.is_empty() {
+                if let Some(call) = call {
+                    call.end_text();
+                }
                 self.content.push(PiContent::Text { text });
             }
             if let Some(signature) = sig {
@@ -731,15 +730,36 @@ impl StreamAccumulator {
         }
     }
 
-    fn handle_chunk(&mut self, data: &str, events: Option<&AgentEventPublisher>) -> Result<()> {
-        let model_call_index = self.model_call_index;
+    fn handle_chunk(
+        &mut self,
+        data: &str,
+        mut call: Option<&mut Call<'_>>,
+        trailing: bool,
+    ) -> Result<()> {
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
         }
-        let val: Value = serde_json::from_str(trimmed).map_err(|error| {
-            NanocodeError::InvalidRequest(format!("Pi Google SSE parse failed: {error}"))
-        })?;
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(error) if trailing && self.stop_reason.is_none() && error.is_eof() => return Ok(()),
+            Err(error) => {
+                return Err(NanocodeError::InvalidRequest(format!(
+                    "Pi Google SSE parse failed: {error}"
+                )));
+            }
+        };
+        if let Some(reason) = val
+            .pointer("/promptFeedback/blockReason")
+            .or_else(|| val.pointer("/prompt_feedback/block_reason"))
+            .and_then(Value::as_str)
+            && !reason.is_empty()
+            && !reason.eq_ignore_ascii_case("BLOCK_REASON_UNSPECIFIED")
+        {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "Pi Google prompt blocked: {reason}"
+            )));
+        }
         if let Some(err) = val.get("error") {
             let msg = err
                 .get("message")
@@ -775,17 +795,33 @@ impl StreamAccumulator {
             self.usage.reasoning_output_tokens = thoughts;
         }
 
-        if let Some(candidate) = val
-            .get("candidates")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
+        if let Some(candidates) = val.get("candidates").and_then(Value::as_array)
+            && let Some(candidate) = candidates.first()
         {
+            let index = candidate.get("index").map_or(Some(0), Value::as_u64);
+            if candidates.len() != 1
+                || index.is_none()
+                || self.candidate_index.is_some() && self.candidate_index != index
+            {
+                return Err(NanocodeError::InvalidRequest(
+                    "Pi Google expected one consistent candidate index".into(),
+                ));
+            }
+            self.candidate_index = index;
+            if self.stop_reason.is_some() {
+                return Err(NanocodeError::InvalidRequest(
+                    "Pi Google returned another candidate after finishReason".into(),
+                ));
+            }
             if let Some(parts) = candidate
                 .pointer("/content/parts")
                 .and_then(Value::as_array)
             {
                 for part in parts {
                     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                    if is_thought && let Some(call) = call.as_deref_mut() {
+                        call.start_reasoning();
+                    }
                     let sig = part
                         .get("thoughtSignature")
                         .and_then(Value::as_str)
@@ -794,18 +830,18 @@ impl StreamAccumulator {
 
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                         if is_thought {
-                            self.flush_text();
+                            self.flush_text(call.as_deref_mut());
                             self.current_thinking.push_str(text);
                             if sig.is_some() {
                                 self.current_thinking_sig = sig;
                             }
                             if !text.is_empty()
-                                && let Some(pub_events) = events
+                                && let Some(call) = call.as_deref()
                             {
                                 publish_json(
-                                    pub_events,
+                                    call.events,
                                     AgentEventKind::ReasoningSummaryDelta,
-                                    crate::types::delta_payload(model_call_index, &text),
+                                    crate::types::delta_payload(call.index, text),
                                 );
                             }
                         } else {
@@ -815,18 +851,14 @@ impl StreamAccumulator {
                                 self.current_text_sig = sig;
                             }
                             if !text.is_empty()
-                                && let Some(pub_events) = events
+                                && let Some(call) = call.as_deref_mut()
                             {
-                                publish_json(
-                                    pub_events,
-                                    AgentEventKind::AssistantDelta,
-                                    crate::types::delta_payload(model_call_index, &text),
-                                );
+                                call.text_delta(text);
                             }
                         }
                     } else if let Some(fc) = part.get("functionCall") {
                         self.flush_thinking();
-                        self.flush_text();
+                        self.flush_text(call.as_deref_mut());
                         let name = fc
                             .get("name")
                             .and_then(Value::as_str)
@@ -857,34 +889,39 @@ impl StreamAccumulator {
                 }
             }
 
-            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
-                self.stop_reason = Some(match reason {
-                    "STOP" => "stop".to_owned(),
-                    "MAX_TOKENS" => "max_tokens".to_owned(),
-                    other => other.to_ascii_lowercase(),
-                });
+            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str)
+                && !reason.trim().is_empty()
+                && reason != "FINISH_REASON_UNSPECIFIED"
+            {
+                let stop = match (reason, self.tool_call_seq) {
+                    ("STOP" | "stop", 0) => "stop",
+                    ("MAX_TOKENS" | "max_tokens", 0) => "max_tokens",
+                    ("STOP", _) => "tool_use",
+                    _ => {
+                        return Err(NanocodeError::InvalidRequest(format!(
+                            "Pi Google generation failed with finishReason {reason}"
+                        )));
+                    }
+                };
+                self.flush_thinking();
+                self.flush_text(call);
+                self.stop_reason = Some(stop.to_owned());
             }
         }
         Ok(())
     }
 
-    fn finish(mut self) -> PiModelResponse {
-        self.flush_thinking();
-        self.flush_text();
-        let has_tools = self
-            .content
-            .iter()
-            .any(|b| matches!(b, PiContent::ToolCall { .. }));
-        if has_tools && self.stop_reason.as_deref() == Some("stop") {
-            self.stop_reason = Some("tool_use".to_owned());
+    fn finish(self) -> Result<PiModelResponse> {
+        if self.stop_reason.is_none() {
+            return Err(NanocodeError::InvalidRequest(CUT_STREAM.into()));
         }
-        PiModelResponse {
+        Ok(PiModelResponse {
             content: self.content,
             usage: self.usage,
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
             provider: Some(ProviderKind::Google),
-        }
+        })
     }
 }
 
@@ -899,23 +936,12 @@ pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelRes
         ..StreamAccumulator::default()
     };
     for frame in decoder.push(sse.as_bytes()) {
-        state.handle_chunk(&frame, None)?;
+        state.handle_chunk(&frame, None, false)?;
     }
     for frame in decoder.finish() {
-        state.handle_chunk(&frame, None)?;
+        state.handle_chunk(&frame, None, false)?;
     }
-    Ok(state.finish())
-}
-
-fn is_retryable_response(status: u16, body: &str) -> bool {
-    retry::retryable_status_with_body(status, body)
-}
-
-fn retry_delay(attempt: u32, server_delay: Option<Duration>) -> Duration {
-    let backoff = retry::jittered_backoff(RETRY_BASE_MS, attempt, RETRY_CAP_MS);
-    server_delay.map_or(backoff, |delay| {
-        delay.max(backoff).min(Duration::from_secs(60))
-    })
+    state.finish()
 }
 
 pub async fn run_stream(
@@ -948,12 +974,33 @@ pub async fn run_stream_round_call(
     model_call_index: u32,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
+    stream(
+        sender,
+        endpoint,
+        model,
+        body,
+        round,
+        &mut Call::new(model_call_index, events),
+    )
+    .await
+}
+
+pub(crate) async fn stream(
+    sender: &dyn Sender,
+    endpoint: &GoogleEndpoint,
+    model: &str,
+    body: &Value,
+    round: usize,
+    call: &mut Call<'_>,
+) -> Result<PiModelResponse> {
+    let model_call_index = call.index;
+    let events = call.events;
     let url = endpoint.stream_url(model);
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize Google body: {error}"))
     })?;
 
-    let mut attempt = 0u32;
+    let started = nanocode_platform::now();
     loop {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -977,66 +1024,120 @@ pub async fn run_stream_round_call(
             body: RequestBody::from(payload.clone()),
         };
 
-        let response = match sender.send(request).await {
-            Ok(resp) => resp,
-            Err(error) => {
-                if attempt < MAX_RETRIES {
-                    attempt += 1;
-                    nanocode_platform::sleep(retry_delay(attempt, None)).await;
-                    continue;
-                }
-                return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi Google request failed: {error}"
-                )));
-            }
+        let Some(body_stream) = call
+            .send(
+                sender,
+                request,
+                ProviderKind::Google,
+                endpoint.api_key.as_deref(),
+            )
+            .await?
+        else {
+            continue;
         };
-
-        let status = response.status.as_u16();
-        if status >= 400 {
-            let server_delay = retry::retry_after(&response.headers);
-            let should_retry = retry::should_retry(&response.headers);
-            let mut err_bytes = Vec::new();
-            let mut body_stream = response.body;
-            while let Some(chunk) = body_stream.next().await {
-                if let Ok(bytes) = chunk {
-                    err_bytes.extend_from_slice(&bytes);
-                }
-            }
-            let mut err_text = String::from_utf8_lossy(&err_bytes).into_owned();
-            if let Some(secret) = endpoint.api_key.as_deref().filter(|s| !s.is_empty()) {
-                err_text = err_text.replace(secret, "[REDACTED]");
-            }
-            let retryable =
-                should_retry.unwrap_or_else(|| is_retryable_response(status, &err_text));
-            if retryable && attempt < MAX_RETRIES {
-                attempt += 1;
-                nanocode_platform::sleep(retry_delay(attempt, server_delay)).await;
-                continue;
-            }
-            return Err(NanocodeError::InvalidRequest(format!(
-                "Pi Google generateContent answered {status}: {}",
-                err_text.chars().take(500).collect::<String>()
-            )));
-        }
-
         let mut decoder = SseDecoder::default();
-        let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             round,
-            model_call_index,
             ..StreamAccumulator::default()
         };
-        while let Some(chunk) = body_stream.next().await {
-            let bytes = chunk.map_err(|error| {
-                NanocodeError::InvalidRequest(format!("Pi Google stream read failed: {error}"))
-            })?;
-            for frame in decoder.push(&bytes) {
-                state.handle_chunk(&frame, Some(events))?;
+        let stream_err = read_stream(body_stream, |bytes| {
+            for data in decoder.push(bytes) {
+                call.stream_event(started);
+                state.handle_chunk(&data, Some(call), false)?;
             }
+            Ok(())
+        })
+        .await?;
+        for data in decoder.finish() {
+            call.stream_event(started);
+            state.handle_chunk(&data, Some(call), true)?;
         }
-        for frame in decoder.finish() {
-            state.handle_chunk(&frame, Some(events))?;
+        if state.stop_reason.is_none() {
+            call.retry_cut(CUT_STREAM, stream_err).await?;
+            continue;
         }
-        return Ok(state.finish());
+        let result = state.finish()?;
+        result.emit_completed(
+            events,
+            model_call_index,
+            Some(model),
+            call.attempt(),
+            started,
+            call.first_event,
+        );
+        return Ok(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(candidate: Value) -> String {
+        format!("data: {}\n\n", json!({"candidates":[candidate]}))
+    }
+
+    fn call() -> String {
+        let part = json!({"functionCall":{"name":"probe","args":{}}});
+        frame(json!({"content":{"parts":[part]}}))
+    }
+
+    #[test]
+    fn stop_completes_calls_and_token_limit_preserves_text() -> Result<()> {
+        let stop = frame(json!({"finishReason":"STOP"}));
+        let response = parse_sse_stream(&(call() + &stop))?;
+        assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(response.tool_calls().len(), 1);
+        let text = frame(json!({"content":{"parts":[{"text":"partial"}]}}));
+        assert_eq!(
+            parse_sse_stream(&format!("{text}{stop}"))?.text(),
+            "partial"
+        );
+        let limit = frame(json!({"finishReason":"MAX_TOKENS"}));
+        let response = parse_sse_stream(&(text + &limit))?;
+        assert_eq!(response.text(), "partial");
+        assert_eq!(response.stop_reason.as_deref(), Some("max_tokens"));
+        Ok(())
+    }
+
+    #[test]
+    fn eof_and_failed_generation_reject_calls_and_partial_text() {
+        let text = frame(json!({"content":{"parts":[{"text":"partial"}]}}));
+        for end in [
+            String::new(),
+            frame(json!({"finishReason":"FINISH_REASON_UNSPECIFIED"})),
+            frame(json!({"finishReason":"SAFETY"})),
+        ] {
+            assert!(parse_sse_stream(&(call() + &end)).is_err(), "call: {end:?}");
+            assert!(
+                parse_sse_stream(&format!("{text}{end}")).is_err(),
+                "text: {end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn calls_must_precede_a_successful_stop() {
+        let limit = frame(json!({"finishReason":"MAX_TOKENS"}));
+        let stop = frame(json!({"finishReason":"STOP"}));
+        assert!(parse_sse_stream(&(call() + &limit)).is_err());
+        assert!(parse_sse_stream(&(stop + &call())).is_err());
+    }
+
+    #[test]
+    fn only_the_calling_candidate_can_finish_a_call() -> Result<()> {
+        let part = json!({"functionCall":{"name":"read","args":{"path":"one"}}});
+        let start = frame(json!({"index":0,"content":{"parts":[part]}}));
+        let stop = frame(json!({"index":0,"finishReason":"STOP"}));
+        let other = frame(json!({"index":1,"finishReason":"STOP"}));
+        assert_eq!(
+            parse_sse_stream(&format!("{start}{stop}"))?
+                .tool_calls()
+                .len(),
+            1
+        );
+        assert!(parse_sse_stream(&format!("{start}{other}")).is_err());
+        assert!(parse_sse_stream(&(call() + &other)).is_err());
+        Ok(())
     }
 }

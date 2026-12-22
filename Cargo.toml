@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/nanocode",
+    "crates/embed",
     "crates/runtime/agent",
     "crates/runtime/agent-config",
     "crates/core/agent",
@@ -49,6 +50,7 @@ members = [
     "crates/backends/claude/tools",
     "crates/backends/codex",
     "crates/backends/codex/client",
+    "crates/backends/codex/tools",
     "crates/core/home",
     "crates/core/http",
     "crates/core/google-auth",
@@ -94,6 +96,7 @@ members = [
     "crates/core/macro-support",
     "crates/core/serde-derive",
     "crates/core/types",
+    "crates/integrations/hand",
     "crates/integrations/tool-runtime",
     "crates/integrations/process",
     "crates/integrations/psh",
@@ -107,6 +110,7 @@ members = [
     "crates/integrations/telemetry",
     "crates/integrations/store-sql",
     "crates/integrations/store-sqlite",
+    "crates/integrations/store-sqlite/vfs",
     "crates/integrations/mpp",
     "crates/integrations/s3",
     "crates/integrations/kube",
@@ -154,6 +158,7 @@ nanocode-agent = { version = "1.0.0", path = "crates/runtime/agent", default-fea
 nanocode-agent-host = { version = "1.0.0", path = "crates/integrations/agent-host" }
 nanocode-backend-codex = { version = "1.0.0", path = "crates/backends/codex" }
 nanocode-backend-codex-client = { version = "1.0.0", path = "crates/backends/codex/client" }
+nanocode-backend-codex-tools = { version = "1.0.0", path = "crates/backends/codex/tools" }
 nanocode-agent-core = { version = "1.0.0", path = "crates/core/agent" }
 nanocode-tool-host = { version = "1.0.0", path = "crates/runtime/tool-host" }
 nanocode-image = { version = "1.0.0", path = "crates/core/image" }
@@ -165,6 +170,8 @@ nanocode-computer = { version = "1.0.0", path = "crates/integrations/computer" }
 nanocode-computer-repl = { version = "1.0.0", path = "crates/integrations/computer-repl" }
 nanocode-tools = { version = "1.0.0", path = "crates/core/tools" }
 nanocode-tool-contracts = { version = "1.0.0", path = "crates/core/tool-contracts" }
+rusqlite = { version = "0.40.2", features = ["bundled", "hooks", "limits"] }
+nanocode-sqlite-vfs = { version = "1.0.0", path = "crates/integrations/store-sqlite/vfs" }
 nanocode-store-sqlite = { version = "1.0.0", path = "crates/integrations/store-sqlite" }
 memchr = "2.8.3"
 nanocode-backend-claude = { version = "1.0.0", path = "crates/backends/claude" }
@@ -175,6 +182,7 @@ nanocode-backend-pi = { version = "1.0.0", path = "crates/backends/pi" }
 nanocode-backend-pi-tools = { version = "1.0.0", path = "crates/backends/pi/tools" }
 nanocode-backend-claude-client = { version = "1.0.0", path = "crates/backends/claude/client" }
 nanocode-arguments = { version = "1.0.0", path = "crates/core/arguments" }
+nanocode-embed = { version = "1.0.0", path = "crates/embed" }
 nanocode-home = { version = "1.0.0", path = "crates/core/home" }
 nanocode-http = { version = "1.0.0", path = "crates/core/http" }
 nanocode-google-auth = { version = "1.0.0", path = "crates/core/google-auth" }
@@ -216,6 +224,7 @@ nanocode-scope = { version = "1.0.0", path = "crates/runtime/scope" }
 nanocode-hands = { version = "1.0.0", path = "crates/runtime/hands" }
 nanocode-code-mode = { version = "1.0.0", path = "crates/runtime/code-mode"  }
 nanocode-workspace = { version = "1.0.0", path = "crates/runtime/workspace" }
+nanocode-hand = { version = "1.0.0", path = "crates/integrations/hand" }
 nanocode-tool-runtime = { version = "1.0.0", path = "crates/integrations/tool-runtime" }
 nanocode-tool-provider = { version = "1.0.0", path = "crates/core/tool-provider" }
 nanocode-process = { version = "1.0.0", path = "crates/integrations/process" }
@@ -230,6 +239,7 @@ nanocode-code-mode-engine = { version = "1.0.0", path = "crates/runtime/code-mod
 nanocode-tools-macros = { version = "1.0.0", path = "crates/core/tools-macros" }
 nanocode-macro-support = { version = "1.0.0", path = "crates/core/macro-support" }
 graviola = "0.4.1"
+signal-hook-registry = "1.4.8"
 rustls = { version = "0.23.45", default-features = false, features = ["std"] }
 djs-embed = { package = "nanocode-djs-embed", version = "1.0.0", path = "crates/patches/djs/crates/djs-embed" }
 psh-engine = { package = "nanocode-psh-engine", version = "1.0.0", path = "crates/patches/psh/crates/psh-engine" }

@@ -1,14 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::{Future, poll_fn},
+    future::Future,
     ops::Range,
-    pin::{Pin, pin},
+    pin::Pin,
     process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::Poll,
     time::Duration,
 };
 
@@ -17,7 +16,6 @@ use nanocode::{
     turnlog::session_log_sim,
 };
 use nanocode_durability_core::{Sql, SqlRow, SqlStatement, StoreError, StoreFuture};
-use nanocode_platform::HostFuture;
 use nanocode_sync::{
     Atom, Slot, block_on,
     future::{Either, select},
@@ -27,6 +25,7 @@ use serde_json::value::RawValue;
 
 use crate::{
     executor::Clock,
+    host::drive,
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
@@ -410,18 +409,6 @@ impl Sql for Store {
     fn call_bound(&self) -> Option<Duration> {
         None
     }
-}
-
-fn drive<T>(tasks: &mut Vec<HostFuture>, call: impl Future<Output = T>) -> T {
-    let mut call = pin!(call);
-    block_on(poll_fn(|context| {
-        if let Poll::Ready(output) = call.as_mut().poll(context) {
-            return Poll::Ready(output);
-        }
-        tasks.extend(crate::host::spawned().into_iter().map(|(task, _)| task));
-        tasks.retain_mut(|task| task.as_mut().poll(context).is_pending());
-        Poll::Pending
-    }))
 }
 
 fn lines(rng: &mut Rng, next: &mut u64) -> (Vec<u64>, Vec<LogEntry>) {

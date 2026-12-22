@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+use writer::Writer;
+
 use nanocode_durability_core::{
     Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
     StoreFuture,
@@ -17,16 +19,19 @@ use nanocode_durability_core::{
 use nanocode_gatelog::{GateStore, SqlGates};
 use nanocode_sync::{StreamExt, block_on, oneshot, unbounded};
 use rusqlite::{
-    Connection,
+    Connection, Transaction, TransactionBehavior,
     hooks::Wal,
     limits::Limit,
     params_from_iter,
     types::{Value, ValueRef},
 };
 
+mod fork;
 mod log_dump;
 pub mod sim;
+mod writer;
 
+pub use fork::ForkWrite;
 pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
 
 pub const GATES: &str = "gates.sqlite";
@@ -36,6 +41,8 @@ const HOME_BUSY: Duration = Duration::from_secs(10);
 const PAGE_SIZE: &str = "PRAGMA page_size = 512";
 
 const LARGE_PAGE_SIZE: &str = "PRAGMA page_size = 4096";
+
+const AUTO_VACUUM_INCREMENTAL: &str = "PRAGMA auto_vacuum = INCREMENTAL";
 
 const CACHE_LIMIT: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0;";
 
@@ -77,6 +84,13 @@ const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
 const COMMIT: &str = "COMMIT";
 
 const ROLLBACK: &str = "ROLLBACK";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VacuumOutcome {
+    pub auto_vacuum_enabled: bool,
+    pub pages_freed: u64,
+    pub remaining_freelist: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Synchronous {
@@ -120,10 +134,20 @@ pub async fn open(path: &Path, synchronous: Synchronous) -> Result<SqlGates<Sqli
     SqlGates::sole(Arc::new(Sqlite::open(path, synchronous)?)).await
 }
 
+pub async fn home_sqlite(home: &Path) -> Result<Sqlite, StoreError> {
+    let home = home.to_owned();
+    nanocode_platform::spawn_blocking(move || {
+        std::fs::create_dir_all(&home).map_err(io)?;
+        Sqlite::waiting(&home.join(GATES), Synchronous::Full, HOME_BUSY)
+    })
+    .await
+    .map_err(|error| StoreError::Backend(error.to_string()))?
+}
+
 pub async fn home_gates(home: &Path) -> Result<Arc<dyn GateStore + Send + Sync>, StoreError> {
-    std::fs::create_dir_all(home).map_err(|error| StoreError::Backend(error.to_string()))?;
-    let host = Sqlite::waiting(&home.join(GATES), Synchronous::Full, HOME_BUSY)?;
-    Ok(Arc::new(SqlGates::sole(Arc::new(host)).await?))
+    Ok(Arc::new(
+        SqlGates::sole(Arc::new(home_sqlite(home).await?)).await?,
+    ))
 }
 
 const READ_BATCH_BYTES: usize = 64 * 1024;
@@ -199,6 +223,10 @@ struct Job {
 
 enum Request {
     Run(Job),
+    IncrementalVacuum {
+        max_pages: u32,
+        reply: oneshot::Sender<Result<VacuumOutcome, StoreError>>,
+    },
     Close(oneshot::Sender<Result<(), StoreError>>),
 }
 
@@ -238,6 +266,21 @@ impl Sqlite {
         let fresh = !path.try_exists().map_err(io)?;
         let connection = Connection::open(path).map_err(backend)?;
         let current = configure_connection(&connection, fresh, synchronous, busy, exclusive)?;
+        let path = connection.path().map(Path::new).unwrap_or(path).to_owned();
+        if fresh && synchronous == Synchronous::Full && !path.as_os_str().is_empty() {
+            sync_header(&path)?;
+        }
+        Self::worker(&path, connection, synchronous, current, busy)
+    }
+
+    fn worker(
+        path: &Path,
+        connection: Connection,
+        synchronous: Synchronous,
+        current: Level,
+        busy: Duration,
+    ) -> Result<Self, StoreError> {
+        let writer = Writer::new(path, busy)?;
         let length = connection
             .limit(Limit::SQLITE_LIMIT_LENGTH)
             .map_err(backend)?;
@@ -247,24 +290,9 @@ impl Sqlite {
         assert!(row_bytes_max > 0);
         let (jobs, receiver) = unbounded::channel();
         let db_path = path.to_path_buf();
-        let unsynced_header = if fresh && synchronous == Synchronous::Full {
-            sync_header(path)?;
-            false
-        } else {
-            false
-        };
         std::thread::Builder::new()
             .name("nanocode-sqlite".to_owned())
-            .spawn(move || {
-                serve(
-                    connection,
-                    db_path,
-                    synchronous,
-                    current,
-                    unsynced_header,
-                    receiver,
-                )
-            })
+            .spawn(move || serve(connection, db_path, synchronous, current, writer, receiver))
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(Self {
             jobs,
@@ -332,6 +360,14 @@ impl Sqlite {
         })
     }
 
+    pub async fn incremental_vacuum(&self, max_pages: u32) -> Result<VacuumOutcome, StoreError> {
+        let (reply, done) = oneshot::channel();
+        self.jobs
+            .send(Request::IncrementalVacuum { max_pages, reply })
+            .map_err(|_| stopped())?;
+        done.await.map_err(|_| stopped())?
+    }
+
     pub async fn close(&self) -> Result<(), StoreError> {
         let (reply, closed) = oneshot::channel();
         self.jobs
@@ -386,6 +422,9 @@ fn configure_connection(
                 PAGE_SIZE
             };
             connection.execute_batch(page_size).map_err(backend)?;
+            connection
+                .execute_batch(AUTO_VACUUM_INCREMENTAL)
+                .map_err(backend)?;
         }
         connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
         connection
@@ -439,6 +478,65 @@ fn checkpoint_passive(connection: &Connection) -> Result<(i64, i64, i64), StoreE
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .map_err(backend)
+}
+
+fn run_incremental_vacuum(
+    connection: &Connection,
+    path: &Path,
+    max_pages: u32,
+    synchronous: Synchronous,
+    current: &mut Level,
+    writer: &Writer,
+    unsynced_header: &mut bool,
+) -> Result<VacuumOutcome, StoreError> {
+    if !connection.is_autocommit() {
+        return Err(StoreError::Backend(
+            "incremental_vacuum cannot run inside an active transaction".to_owned(),
+        ));
+    }
+    let auto_vacuum: i64 = connection
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .map_err(backend)?;
+    let free = || {
+        connection
+            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, u32>(0))
+            .map(u64::from)
+            .map_err(backend)
+    };
+    let freelist_before = free()?;
+    if auto_vacuum != 2 || max_pages == 0 || freelist_before == 0 {
+        return Ok(VacuumOutcome {
+            auto_vacuum_enabled: auto_vacuum == 2,
+            pages_freed: 0,
+            remaining_freelist: freelist_before,
+        });
+    }
+    if synchronous == Synchronous::Full && *unsynced_header {
+        sync_header(path)?;
+        *unsynced_header = false;
+    }
+    settled(connection, current, synchronous.committed())?;
+    let transaction =
+        Transaction::new_unchecked(connection, TransactionBehavior::Immediate).map_err(backend)?;
+    let pragma = format!("PRAGMA incremental_vacuum({max_pages})");
+    let mut statement = transaction.prepare(&pragma).map_err(backend)?;
+    let mut rows = statement.raw_query();
+    let mut pages_freed = 0;
+    while rows.next().map_err(backend)?.is_some() {
+        pages_freed += 1;
+        if writer.waiting() {
+            break;
+        }
+    }
+    drop(rows);
+    drop(statement);
+    transaction.commit().map_err(backend)?;
+    let remaining_freelist = free()?;
+    Ok(VacuumOutcome {
+        auto_vacuum_enabled: true,
+        pages_freed,
+        remaining_freelist,
+    })
 }
 
 fn sync_data(path: &Path) -> Result<(), StoreError> {
@@ -526,12 +624,13 @@ fn serve(
     path: PathBuf,
     synchronous: Synchronous,
     mut current: Level,
-    mut unsynced_header: bool,
+    mut writer: Writer,
     mut requests: unbounded::Receiver<Request>,
 ) {
     WAL_FRAMES.set(0);
     WAL_COMMITS.set(0);
     let mut wal_unsynced = false;
+    let mut unsynced_header = false;
     while let Some(request) = block_on(requests.next()) {
         match request {
             Request::Run(job) => {
@@ -539,8 +638,9 @@ fn serve(
                     && job.access != SqlAccess::Read
                     && (sim::mutated(sim::Mutation::OrderedSynced)
                         || (job.access != SqlAccess::Schema && job.settle == Settle::Durable));
-                let wanted = if job.access == SqlAccess::Read
-                    && !sim::mutated(sim::Mutation::ReadSwitchesSync)
+                let wanted = if !connection.is_autocommit()
+                    || (job.access == SqlAccess::Read
+                        && !sim::mutated(sim::Mutation::ReadSwitchesSync))
                 {
                     current
                 } else {
@@ -570,6 +670,7 @@ fn serve(
                     reply,
                 } = job;
                 let outcome = if access == SqlAccess::Read
+                    && connection.is_autocommit()
                     && operation == "mws_row_read_many"
                     && statements.len() >= 4
                     && !path.as_os_str().is_empty()
@@ -579,7 +680,11 @@ fn serve(
                         .and_then(|()| run_parallel_reads(&path, &statements, &reply))
                 } else {
                     pre.and_then(|()| settled(&connection, &mut current, wanted))
-                        .and_then(|()| run(&connection, access, &statements, &reply))
+                        .and_then(|()| {
+                            writer.run(&connection, access, |_| {
+                                run(&connection, access, &statements, &reply)
+                            })
+                        })
                 };
                 drop(statements);
                 if access != SqlAccess::Read {
@@ -591,6 +696,7 @@ fn serve(
                         wal_unsynced = true;
                     }
                     if outcome.is_ok()
+                        && connection.is_autocommit()
                         && WAL_FRAMES.get() >= WAL_INDEX_FIRST_BLOCK_FRAMES
                         && matches!(
                             passive_checkpoint(
@@ -619,6 +725,36 @@ fn serve(
                     }
                 }
             }
+            Request::IncrementalVacuum { max_pages, reply } => {
+                let commits = WAL_COMMITS.get();
+                let outcome = writer.run(&connection, SqlAccess::Autocommit, |writer| {
+                    run_incremental_vacuum(
+                        &connection,
+                        &path,
+                        max_pages,
+                        synchronous,
+                        &mut current,
+                        writer,
+                        &mut unsynced_header,
+                    )
+                });
+                if WAL_COMMITS.get() != commits {
+                    wal_unsynced = synchronous != Synchronous::Full;
+                    if matches!(
+                        passive_checkpoint(
+                            &connection,
+                            &path,
+                            &mut current,
+                            synchronous,
+                            wal_unsynced
+                        ),
+                        Ok(true)
+                    ) {
+                        WAL_FRAMES.set(0);
+                    }
+                }
+                let _ = reply.send(outcome);
+            }
             Request::Close(reply) => {
                 let closed = close(
                     connection,
@@ -628,11 +764,13 @@ fn serve(
                     wal_unsynced,
                     unsynced_header,
                 );
+                drop(writer);
                 let _ = reply.send(closed);
                 return;
             }
         }
     }
+    drop(connection);
 }
 
 fn io(error: std::io::Error) -> StoreError {
@@ -659,6 +797,7 @@ fn run(
     let mut batch = RowBatch::default();
     let streamed = access == SqlAccess::Read;
     let begin = match access {
+        _ if !connection.is_autocommit() => None,
         SqlAccess::Read if statements.len() == 1 => None,
         SqlAccess::Read => Some(BEGIN_READ),
         SqlAccess::Write if statements.len() == 1 => None,
@@ -718,7 +857,9 @@ fn run_parallel_reads(
         )
         .map_err(backend)?;
         connection
-            .execute_batch("PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA query_only = ON;")
+            .execute_batch(
+                "PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA query_only = ON;",
+            )
             .map_err(backend)?;
         return run(&connection, SqlAccess::Read, statements, reply);
     }
@@ -767,7 +908,9 @@ fn run_parallel_reads(
                                 }
                                 batch.cells.push(Some(start..batch.data.len()));
                             }
-                            batch.rows.push((base + offset, cell_start..batch.cells.len()));
+                            batch
+                                .rows
+                                .push((base + offset, cell_start..batch.cells.len()));
                         }
                     }
                     Ok(batch)
@@ -777,8 +920,9 @@ fn run_parallel_reads(
         handles
             .into_iter()
             .map(|h| {
-                h.join()
-                    .map_err(|_| StoreError::Backend("parallel SQLite reader panicked".to_owned()))?
+                h.join().map_err(|_| {
+                    StoreError::Backend("parallel SQLite reader panicked".to_owned())
+                })?
             })
             .collect()
     });
@@ -794,7 +938,6 @@ fn run_parallel_reads(
     }
     Ok(last)
 }
-
 
 fn push_int(out: &mut Vec<u8>, value: i64) {
     let mut buf = [0u8; 20];

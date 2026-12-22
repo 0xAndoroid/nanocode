@@ -28,6 +28,7 @@ nanocode-code-mode.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 nanocode-bytes.workspace = true
 nanocode-executor.workspace = true
+nanocode-store-sqlite.workspace = true
 serde.workspace = true
 
 [lints]
@@ -43,3 +44,6 @@ name = "cells_forget"
 
 [[test]]
 name = "cells_parity"
+
+[[test]]
+name = "newest_facing_parity"

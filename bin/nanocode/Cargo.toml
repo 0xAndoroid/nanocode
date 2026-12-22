@@ -14,7 +14,7 @@ description = "Interactive terminal coding agent built on the Nanocode Rust crat
 [lib]
 name = "nanocode_cli"
 path = "src/lib.rs"
-test = false
+test = true
 bench = false
 doctest = false
 
@@ -30,11 +30,22 @@ path = "src/exec_main.rs"
 test = false
 bench = false
 
+[[example]]
+name = "embedded-scenario"
+path = "../nanocode-sim/embedded/session.rs"
+
+[[example]]
+name = "renewal-scenario"
+path = "../nanocode-sim/embedded/renewal.rs"
+
+[[test]]
+name = "mcp_hand"
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
 nanocode-agent.workspace = true
 nanocode-sys.workspace = true
-nanocode = { path = "../../crates/nanocode", version = "1.0.0", default-features = false, features = ["antigravity", "codex", "local-cells", "pi", "subagents"] }
+nanocode = { path = "../../crates/nanocode", version = "1.0.0", default-features = false, features = ["antigravity", "code-mode", "codex", "pi", "subagents"] }
 nanocode-agent-host = { path = "../../crates/integrations/agent-host", version = "1.0.0", features = ["cua"] }
 nanocode-store-sqlite.workspace = true
 nanocode-arguments.workspace = true
@@ -44,6 +55,7 @@ psh.workspace = true
 psh-engine.workspace = true
 nanocode-computer = { path = "../../crates/integrations/computer", version = "1.0.0" }
 nanocode-computer-repl = { path = "../../crates/integrations/computer-repl", version = "1.0.0" }
+nanocode-embed.workspace = true
 nanocode-home = { path = "../../crates/core/home", version = "1.0.0" }
 nanocode-mpp.workspace = true
 nanocode-observability = { path = "../../crates/integrations/observability", version = "1.0.0" }
@@ -62,6 +74,9 @@ nanocode-compression.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nanocode-psh-embedded.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-websocket.workspace = true
 
 [lints]
 workspace = true

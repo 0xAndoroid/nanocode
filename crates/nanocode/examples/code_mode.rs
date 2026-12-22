@@ -1,5 +1,8 @@
 #[cfg(not(target_family = "wasm"))]
 mod support;
+#[cfg(not(target_family = "wasm"))]
+#[path = "support/tools.rs"]
+mod tools;
 
 #[cfg(not(target_family = "wasm"))]
 async fn run() -> support::Result<()> {
@@ -18,7 +21,7 @@ async fn run() -> support::Result<()> {
         );
         return Ok(());
     }
-    let mut tools = support::tools()?;
+    let mut tools = tools::tools()?;
     match mode.as_str() {
         "embedded" => {}
         "connect" | "accept" => {
@@ -41,7 +44,12 @@ async fn run() -> support::Result<()> {
         }
         _ => return Err("expected embedded, connect or accept; use --help".into()),
     }
-    let runtime = ToolRuntime::new_with_tools(std::env::current_dir()?, Vec::new(), &tools);
+    let runtime = ToolRuntime::new_with_tools(
+        std::env::current_dir()?,
+        Vec::new(),
+        &tools,
+        support::context()?,
+    );
     let mut sources: Vec<String> = args.collect();
     if sources.is_empty() {
         sources = vec![

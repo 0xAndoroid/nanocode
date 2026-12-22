@@ -107,6 +107,24 @@ pub fn listen(signal: libc::c_int) -> io::Result<()> {
         )));
     }
     wakeups()?;
+    if signal == SIGCHLD {
+        static CHILD: OnceLock<io::Result<signal_hook_registry::SigId>> = OnceLock::new();
+        CHILD
+            .get_or_init(|| {
+                // SAFETY: share the host's registry; handle uses only atomics and a nonblocking write.
+                unsafe {
+                    signal_hook_registry::register(SIGCHLD, move || {
+                        if INSTALLED[index].load(Ordering::SeqCst) {
+                            handle(SIGCHLD);
+                        }
+                    })
+                }
+            })
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+        INSTALLED[index].store(true, Ordering::SeqCst);
+        return Ok(());
+    }
     if INSTALLED[index].swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -130,6 +148,9 @@ pub fn listen(signal: libc::c_int) -> io::Result<()> {
 
 pub fn unlisten(signal: libc::c_int) -> io::Result<bool> {
     let index = index(signal)?;
+    if signal == SIGCHLD {
+        return Ok(INSTALLED[index].swap(false, Ordering::SeqCst));
+    }
     let Some(original) = ORIGINAL[index].get() else {
         return Ok(false);
     };
@@ -164,7 +185,7 @@ pub const fn signal_count() -> usize {
     SIGNALS
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     let pid =
         libc::pid_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -177,4 +198,85 @@ pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set_close_on_exec(&fd, true)?;
     Ok(fd)
+}
+
+#[cfg(target_vendor = "apple")]
+pub fn proc_exit_fd(pid: u32) -> io::Result<OwnedFd> {
+    let pid =
+        libc::uintptr_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+    set_close_on_exec(&kq, true)?;
+    let change = libc::kevent {
+        ident: pid,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let registered = unsafe {
+        libc::kevent(
+            super::raw(&kq),
+            &raw const change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    };
+    if registered < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(kq)
+}
+
+pub fn peer_pid(socket: impl std::os::fd::AsFd) -> io::Result<u32> {
+    #[cfg(target_vendor = "apple")]
+    let (level, option, mut credentials) = {
+        const LOCAL_PEERPID: i32 = 2;
+        (0, LOCAL_PEERPID, [0_i32; 1])
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    let (level, option, mut credentials) = {
+        const SO_PEERCRED: i32 = 17;
+        (libc::SOL_SOCKET, SO_PEERCRED, [0_i32; 3])
+    };
+    let mut length =
+        libc::socklen_t::try_from(size_of_val(&credentials)).map_err(io::Error::other)?;
+    // SAFETY: LOCAL_PEERPID returns a pid_t and SO_PEERCRED returns pid, uid and gid, all 32-bit.
+    checked(unsafe {
+        libc::getsockopt(
+            super::raw(&socket),
+            level,
+            option,
+            credentials.as_mut_ptr().cast(),
+            &raw mut length,
+        )
+    })?;
+    u32::try_from(credentials[0])
+        .ok()
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| io::Error::other("missing peer PID"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn pidfd_signal(fd: &OwnedFd, signal: i32) -> io::Result<()> {
+    // SAFETY: The borrowed pidfd stays open and a null siginfo selects kernel-provided data.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            super::raw(fd),
+            signal,
+            std::ptr::null::<()>(),
+            0_u32,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

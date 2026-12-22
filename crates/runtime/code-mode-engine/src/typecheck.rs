@@ -830,9 +830,7 @@ impl<'a> Lexer<'a> {
                             in_class = true;
                         } else if c == b']' {
                             in_class = false;
-                        } else if c == b'/' && !in_class {
-                            break;
-                        } else if c == b'\n' {
+                        } else if (c == b'/' && !in_class) || c == b'\n' {
                             break;
                         }
                     }
@@ -1959,9 +1957,9 @@ impl<'a> Checker<'a> {
         let Some(narrowed) = narrow_typeof(tag, existing) else {
             return (Vec::new(), Vec::new());
         };
-        let mut then_g = vec![(Box::<str>::from(name.as_ref()), narrowed)];
+        let mut then_g = vec![(Box::<str>::from(name), narrowed)];
         let mut else_g = exclude_typeof(tag, existing)
-            .map(|t| vec![(Box::<str>::from(name.as_ref()), t)])
+            .map(|t| vec![(Box::<str>::from(name), t)])
             .unwrap_or_default();
         if negated {
             std::mem::swap(&mut then_g, &mut else_g);

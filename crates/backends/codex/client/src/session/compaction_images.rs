@@ -1,7 +1,6 @@
 use super::{
     ContentItem, ImageDetail, RESIZED_IMAGE_BYTES_ESTIMATE, ResponseItem, approx_tokens,
-    estimate_item_tokens, file_bytes_estimate, original_image_bytes_estimate,
-    truncate_middle_with_token_budget,
+    estimate_item_tokens, original_image_bytes_estimate, truncate_middle_with_token_budget,
 };
 
 pub(super) fn content_tokens(item: &ContentItem) -> usize {
@@ -17,8 +16,12 @@ pub(super) fn content_tokens(item: &ContentItem) -> usize {
             })
         }
         ContentItem::InputImageFile { .. } => approx_tokens(RESIZED_IMAGE_BYTES_ESTIMATE),
-        ContentItem::InputAudio { .. } => 0,
-        ContentItem::InputFile { file_data, .. } => approx_tokens(file_bytes_estimate(file_data)),
+        ContentItem::InputAudio { audio_url, format } => {
+            approx_tokens(super::estimate::audio_bytes(audio_url, format.as_ref()))
+        }
+        ContentItem::InputFile {
+            file_data, detail, ..
+        } => approx_tokens(super::estimate::file_bytes(file_data, *detail)),
     }
 }
 
@@ -85,16 +88,18 @@ pub(super) fn truncate_message(mut item: ResponseItem, max_tokens: usize) -> Opt
                     retained.push(part);
                 }
             }
-            ContentItem::InputAudio { .. } => retained.push(part),
-            ContentItem::InputFile { file_data, .. } => {
-                if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
-                    retained.push(part);
-                    continue;
-                }
-                let tokens = approx_tokens(file_bytes_estimate(file_data));
+            ContentItem::InputFile { .. }
+                if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) =>
+            {
+                retained.push(part)
+            }
+            ContentItem::InputAudio { .. } | ContentItem::InputFile { .. } => {
+                let tokens = content_tokens(&part);
                 if tokens <= remaining {
                     remaining -= tokens;
                     retained.push(part);
+                } else if matches!(part, ContentItem::InputAudio { .. }) {
+                    remaining = 0;
                 }
             }
             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {

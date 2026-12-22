@@ -51,31 +51,24 @@ impl DefaultSender {
         };
         let parts = match wire.calls.fetch_add(1, Ordering::AcqRel) {
             0 => {
-                if declared(body) != ["exec", "wait"] {
-                    return Err(format!(
-                        "a session given no tools declared {:?}, not exec and wait",
-                        declared(body)
-                    ));
-                }
-                let description = declarations(body)
-                    .find(|declaration| declaration["name"].as_str() == Some("exec"))
-                    .and_then(|declaration| declaration["description"].as_str())
-                    .unwrap_or_default();
+                let declared = declared(body);
                 let missing = nanocode_backend_antigravity_tools::NAMES
                     .iter()
-                    .filter(|name| !description.contains(&format!("### `{name}`")))
+                    .filter(|name| !declared.contains(name))
                     .collect::<Vec<_>>();
                 if !missing.is_empty() {
                     return Err(format!(
                         "antigravity_default_tools_missing: a session given no tools lacks {missing:?}"
                     ));
                 }
-                vec![json!({"functionCall": {"name": "exec", "args": {
-                    "code": concat!(
-                        "await tools.search_web({query: 'Find a simulated result'});",
-                        "await tools.search_web({query: 'Find another result'});",
-                    )
-                }}})]
+                vec![
+                    json!({"functionCall": {"name": "search_web", "args": {
+                        "query": "Find a simulated result"
+                    }}}),
+                    json!({"functionCall": {"name": "search_web", "args": {
+                        "query": "Find another result"
+                    }}}),
+                ]
             }
             _ => vec![json!({"text": DONE})],
         };
@@ -131,7 +124,7 @@ impl nanocode_http::layer::Sender for DefaultSender {
 async fn run(wire: Arc<DefaultWire>, media: &Media) -> Result<(), String> {
     let (store, _facts) = media.open(Store::Kv).await?;
     let sender = Arc::new(DefaultSender(Arc::clone(&wire)));
-    let mut harness = harness(sender.clone(), false);
+    let mut harness = harness(sender.clone(), true);
     if wire.subscription {
         let auth = SubscriptionAuth::new(
             SubscriptionCredentials {
@@ -152,7 +145,7 @@ async fn run(wire: Arc<DefaultWire>, media: &Media) -> Result<(), String> {
             notice: None,
         });
     }
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .runner_management(false)
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())

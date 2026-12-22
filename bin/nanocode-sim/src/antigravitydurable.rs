@@ -1,3 +1,4 @@
+mod budget;
 mod cancel;
 mod clearing;
 mod close;
@@ -112,7 +113,7 @@ pub enum AntigravityMutation {
     CostDropped,
     PriorityOmitted,
     TranscriptRewritten,
-    ToolSteerWaits,
+    SteerPreemptsCell,
     ModelSteerWaits,
     SteerBoundaryRaces,
     SteerRetainDuplicates,
@@ -142,10 +143,16 @@ pub enum AntigravityMutation {
     ReadImageStructuredDropped,
     ReadPdfDropped,
     NestedPdfHidden,
+    CompactionUsageRaw,
+    CompactionCallPublished,
+    CompactionUsageUncounted,
+    CompactionRejectedUsageDropped,
+    RequestBudgetIgnored,
+    BudgetExhaustedRetryable,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 69] = [
+    const ALL: [Self; 75] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -185,7 +192,7 @@ impl AntigravityMutation {
         Self::CostDropped,
         Self::PriorityOmitted,
         Self::TranscriptRewritten,
-        Self::ToolSteerWaits,
+        Self::SteerPreemptsCell,
         Self::ModelSteerWaits,
         Self::SteerBoundaryRaces,
         Self::SteerRetainDuplicates,
@@ -215,6 +222,12 @@ impl AntigravityMutation {
         Self::ReadImageStructuredDropped,
         Self::ReadPdfDropped,
         Self::NestedPdfHidden,
+        Self::CompactionUsageRaw,
+        Self::CompactionCallPublished,
+        Self::CompactionUsageUncounted,
+        Self::CompactionRejectedUsageDropped,
+        Self::RequestBudgetIgnored,
+        Self::BudgetExhaustedRetryable,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -264,7 +277,7 @@ impl AntigravityMutation {
             Self::CostDropped => "antigravity_cost_dropped",
             Self::PriorityOmitted => "antigravity_priority_omitted",
             Self::TranscriptRewritten => "antigravity_transcript_rewritten",
-            Self::ToolSteerWaits => "antigravity_tool_steer_waits",
+            Self::SteerPreemptsCell => "antigravity_steer_preempts_cell",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
             Self::SteerBoundaryRaces => "antigravity_steer_boundary_races",
             Self::SteerRetainDuplicates => "antigravity_steer_retain_duplicates",
@@ -294,6 +307,12 @@ impl AntigravityMutation {
             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
             Self::ReadPdfDropped => "antigravity_read_pdf_dropped",
             Self::NestedPdfHidden => "antigravity_nested_pdf_hidden",
+            Self::CompactionUsageRaw => "antigravity_compaction_usage_raw",
+            Self::CompactionCallPublished => "antigravity_compaction_call_published",
+            Self::CompactionUsageUncounted => "antigravity_compaction_usage_uncounted",
+            Self::CompactionRejectedUsageDropped => "antigravity_compaction_rejected_usage_dropped",
+            Self::RequestBudgetIgnored => "antigravity_request_budget_ignored",
+            Self::BudgetExhaustedRetryable => "antigravity_budget_exhausted_retryable",
         }
     }
 
@@ -310,11 +329,16 @@ impl AntigravityMutation {
             Self::OriginMissing => Production::OriginMissing,
             Self::CompactionOriginMissing => Production::CompactionOriginMissing,
             Self::CompactionStreamed => Production::CompactionStreamed,
+            Self::CompactionUsageRaw => Production::CompactionUsageRaw,
+            Self::CompactionCallPublished => Production::CompactionCallPublished,
+            Self::CompactionUsageUncounted => Production::CompactionUsageUncounted,
+            Self::CompactionRejectedUsageDropped => Production::CompactionRejectedUsageDropped,
+            Self::RequestBudgetIgnored => Production::RequestBudgetIgnored,
+            Self::BudgetExhaustedRetryable => Production::BudgetExhaustedRetryable,
             Self::XhighAsHigh => Production::XhighAsHigh,
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
             Self::DirectToolsIgnored => Production::DirectToolsIgnored,
-            Self::NoticesDropped => Production::NoticesDropped,
             Self::NestedResultUnparented => Production::NestedResultUnparented,
             Self::IgnoreWorkspaceOverride => Production::IgnoreWorkspaceOverride,
             Self::BusyIgnored => Production::BusyIgnored,
@@ -326,7 +350,7 @@ impl AntigravityMutation {
             Self::CostDropped => Production::CostDropped,
             Self::PriorityOmitted => Production::PriorityOmitted,
             Self::TranscriptRewritten => Production::TranscriptRewritten,
-            Self::ToolSteerWaits => Production::ToolSteerWaits,
+            Self::SteerPreemptsCell => Production::SteerPreemptsCell,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
             Self::SteerBoundaryRaces => Production::SteerBoundaryRaces,
             Self::SteerRetainDuplicates => Production::SteerRetainDuplicates,
@@ -345,10 +369,10 @@ impl AntigravityMutation {
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::UserRulesDropped => Production::UserRulesDropped,
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
-            Self::ReadImageDropped => Production::ReadImageDropped,
-            Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
-            Self::ReadPdfDropped => Production::ReadPdfDropped,
-            Self::NestedPdfHidden => Production::NestedPdfHidden,
+            Self::ReadImageDropped
+            | Self::ReadImageStructuredDropped
+            | Self::ReadPdfDropped
+            | Self::NestedPdfHidden => Production::None,
             Self::RoutedSessionIdDropped
             | Self::NeonAliasUnresolved
             | Self::RetryHintKept
@@ -365,6 +389,7 @@ impl AntigravityMutation {
             | Self::LogRewritten
             | Self::StepsRepeat
             | Self::EnvironmentDropped
+            | Self::NoticesDropped
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
             | Self::WebSearchUsesAgent => Production::None,
@@ -451,7 +476,7 @@ impl AntigravityMutation {
             | Self::CostDropped
             | Self::PriorityOmitted
             | Self::TranscriptRewritten
-            | Self::ToolSteerWaits
+            | Self::SteerPreemptsCell
             | Self::ModelSteerWaits
             | Self::SteerBoundaryRaces
             | Self::SteerRetainDuplicates
@@ -480,7 +505,13 @@ impl AntigravityMutation {
             | Self::ReadImageDropped
             | Self::ReadImageStructuredDropped
             | Self::ReadPdfDropped
-            | Self::NestedPdfHidden => Types::None,
+            | Self::NestedPdfHidden
+            | Self::CompactionUsageRaw
+            | Self::CompactionCallPublished
+            | Self::CompactionUsageUncounted
+            | Self::CompactionRejectedUsageDropped
+            | Self::RequestBudgetIgnored
+            | Self::BudgetExhaustedRetryable => Types::None,
         }
     }
 
@@ -495,6 +526,11 @@ impl AntigravityMutation {
             Self::LogRewritten => ToolsMutation::LogRewritten,
             Self::StepsRepeat => ToolsMutation::StepsRepeat,
             Self::EnvironmentDropped => ToolsMutation::EnvironmentDropped,
+            Self::ReadPdfDropped => ToolsMutation::ReadPdfDropped,
+            Self::NestedPdfHidden => ToolsMutation::NestedPdfHidden,
+            Self::ReadImageDropped => ToolsMutation::ReadImageDropped,
+            Self::ReadImageStructuredDropped => ToolsMutation::ReadImageStructuredDropped,
+            Self::NoticesDropped => ToolsMutation::NoticesDropped,
             _ => ToolsMutation::None,
         }
     }
@@ -634,7 +670,8 @@ fn direct_declarations(body: &str) -> Option<String> {
         QUICK[0],
         QUICK[1],
     ];
-    let direct = expected.iter().all(|name| declared.contains(name)) && !declared.contains(&"exec");
+    let direct =
+        expected.iter().all(|name| declared.contains(name)) && !declared.contains(&"python");
     (!direct).then(|| {
         format!(
             "antigravity_direct_tools_ignored: a direct session declared {declared:?}, not its tools and agy's built-ins"
@@ -748,9 +785,31 @@ fn model_response_for(
     streaming: bool,
     subscription: bool,
 ) -> nanocode_http::layer::Response {
+    model_response_usage_for(
+        parts,
+        streaming,
+        subscription,
+        json!({"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}),
+    )
+}
+
+fn model_response_usage(
+    parts: Vec<Value>,
+    streaming: bool,
+    usage: Value,
+) -> nanocode_http::layer::Response {
+    model_response_usage_for(parts, streaming, false, usage)
+}
+
+fn model_response_usage_for(
+    parts: Vec<Value>,
+    streaming: bool,
+    subscription: bool,
+    usage: Value,
+) -> nanocode_http::layer::Response {
     let chunk = json!({
         "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
-        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        "usageMetadata": usage,
         "modelVersion": MODEL,
     });
     let chunk = if subscription {
@@ -933,6 +992,7 @@ pub(crate) fn agy_tools() -> Tools {
         std::env::temp_dir().join("nanocode-sim-antigravity"),
         Arc::new(NoFiles),
         Arc::new(NoShell),
+        crate::context(),
     )
     .expect("the antigravity host tools build")
 }
@@ -977,7 +1037,12 @@ fn runtime(
     tools: Tools,
     direct: bool,
 ) -> Result<Nanocode, String> {
-    let builder = Nanocode::builder()
+    let tools = if direct {
+        tools
+    } else {
+        tools.code_mode_host(crate::simpython::SimPythonHost::code_only())
+    };
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
@@ -1002,7 +1067,7 @@ async fn level_sent(
     let wire = Arc::new(Wire::default());
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools(&wire, None))
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -1605,6 +1670,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, errors) = budget::simulate(seed);
+    stats.cases += 3;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     let (calls, errors) = prefix::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
@@ -1630,8 +1701,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = compact_overflow::simulate(seed);
-    stats.cases += 3;
-    stats.epochs += 3;
+    stats.cases += 4;
+    stats.epochs += 4;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);

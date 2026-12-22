@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 scripts=${0%/*}
 [ -x "$scripts/.buildcache" ] && exec "$scripts/.buildcache" "$scripts" "$@"
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/nanocode/build

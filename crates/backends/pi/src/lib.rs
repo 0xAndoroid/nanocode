@@ -7,6 +7,7 @@ pub mod google;
 pub mod harness;
 pub mod openai;
 pub mod prompts;
+mod retry;
 pub mod sim;
 pub mod tools;
 pub mod types;

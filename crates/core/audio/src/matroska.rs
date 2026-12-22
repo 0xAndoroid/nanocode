@@ -8,7 +8,7 @@ const CLUSTER: u64 = 0x1f43_b675;
 const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 
-pub fn duration_seconds(data: &[u8]) -> Option<f64> {
+pub fn metadata(data: &[u8]) -> Option<crate::AudioMetadata> {
     let mut reader = Reader::new(data);
     let (id, header) = element(&mut reader)?;
     if id != u64::from(u32::from_be_bytes(EBML_MAGIC)) {
@@ -33,21 +33,24 @@ pub fn duration_seconds(data: &[u8]) -> Option<f64> {
     };
     let mut reader = Reader::new(segment);
     let mut timing = None;
-    let mut audio = false;
+    let mut audio = None;
     while reader.remaining() > 0 {
         let (id, body) = element(&mut reader)?;
         match id {
             INFO => timing = Some(info(body)?),
-            TRACKS => audio = has_audio(body)?,
+            TRACKS => audio = audio_track_info(body)?,
             CLUSTER => break,
             _ => validate_master(id, body)?,
         }
     }
-    if !audio {
-        return None;
-    }
+    let (sample_rate, channels) = audio?;
     let (ticks, scale) = timing?;
-    crate::ticks_to_seconds(ticks, scale, NANOSECONDS_PER_SECOND)
+    Some(crate::AudioMetadata {
+        duration_seconds: crate::ticks_to_seconds(ticks, scale, NANOSECONDS_PER_SECOND)?,
+        sample_rate,
+        channels,
+        wav_decoded_bytes: None,
+    })
 }
 
 fn vint(reader: &mut Reader<'_>, keep_marker: bool) -> Option<(u64, bool)> {
@@ -110,9 +113,9 @@ fn info(data: &[u8]) -> Option<(u64, u64)> {
     Some((duration.round() as u64, scale))
 }
 
-fn has_audio(data: &[u8]) -> Option<bool> {
+fn audio_track_info(data: &[u8]) -> Option<Option<(Option<u32>, Option<u16>)>> {
     let mut reader = Reader::new(data);
-    let mut audio = false;
+    let mut audio = None;
     while reader.remaining() > 0 {
         let (id, body) = element(&mut reader)?;
         if id != 0xae {
@@ -122,7 +125,7 @@ fn has_audio(data: &[u8]) -> Option<bool> {
         let mut number = None;
         let mut uid = None;
         let mut codec = None;
-        let mut has_audio = false;
+        let mut parsed_audio = None;
         while entry.remaining() > 0 {
             let (id, body) = element(&mut entry)?;
             match id {
@@ -130,8 +133,7 @@ fn has_audio(data: &[u8]) -> Option<bool> {
                 0x73c5 => uid = Some(uint(body)?),
                 0x86 => codec = Some(std::str::from_utf8(body).ok()?),
                 0xe1 => {
-                    validate_audio(body)?;
-                    has_audio = true;
+                    parsed_audio = Some(parse_audio(body)?);
                 }
                 _ => (),
             }
@@ -179,7 +181,9 @@ fn has_audio(data: &[u8]) -> Option<bool> {
                 | "A_AAC/MPEG4/SSR"
                 | "A_AAC/MPEG4/LTP"
         );
-        audio |= has_audio && supported;
+        if supported && audio.is_none() {
+            audio = parsed_audio;
+        }
     }
     Some(audio)
 }
@@ -204,15 +208,43 @@ fn validate_master(id: u64, data: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn validate_audio(data: &[u8]) -> Option<()> {
+fn parse_audio(data: &[u8]) -> Option<(Option<u32>, Option<u16>)> {
     let mut reader = Reader::new(data);
+    let mut sampling_freq = None;
+    let mut output_sampling_freq = None;
+    let mut channels = None;
     while reader.remaining() > 0 {
         let (id, body) = element(&mut reader)?;
         match id {
-            0xb5 | 0x78b5 if !body.is_empty() && float(body)? <= 0.0 => return None,
-            0x9f | 0x6264 if !body.is_empty() && uint(body)? == 0 => return None,
+            0xb5 if !body.is_empty() => {
+                let value = float(body)?;
+                if !value.is_finite() || value <= 0.0 {
+                    return None;
+                }
+                sampling_freq = Some(value);
+            }
+            0x78b5 if !body.is_empty() => {
+                let value = float(body)?;
+                if !value.is_finite() || value <= 0.0 {
+                    return None;
+                }
+                output_sampling_freq = Some(value);
+            }
+            0x9f if !body.is_empty() => {
+                let value = uint(body)?;
+                if value == 0 {
+                    return None;
+                }
+                channels = u16::try_from(value).ok();
+            }
+            0x6264 if !body.is_empty() && uint(body)? == 0 => return None,
             _ => (),
         }
     }
-    Some(())
+    let sample_rate = output_sampling_freq
+        .or(sampling_freq)
+        .filter(|&value| value <= u32::MAX as f64)
+        .map(|value| value.round() as u32)
+        .filter(|&rate| rate > 0);
+    Some((sample_rate, channels))
 }

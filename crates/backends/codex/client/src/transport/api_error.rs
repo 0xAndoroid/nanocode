@@ -68,7 +68,7 @@ pub(super) fn retryable_api_error_received(
     Some((class, server_delay))
 }
 
-pub(super) fn api_error_status(event: &str) -> Option<u16> {
+pub(crate) fn api_error_status(event: &str) -> Option<u16> {
     serde_json::from_str::<ApiErrorEnvelope>(event).ok()?.status
 }
 

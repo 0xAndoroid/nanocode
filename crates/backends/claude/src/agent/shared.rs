@@ -53,12 +53,13 @@ async fn execute<T: Tool + ?Sized>(
     .with_turn_id(Some(&invocation.turn_id))
     .with_host_context(invocation.host_context.as_deref())
     .with_instruction_revision(invocation.instruction_revision);
-    let output = tool
+    let mut output = tool
         .execute(ToolInput::Function(raw), context)
         .await
         .map_err(|error| error.to_string())?
         .into_wire()
         .map_err(|error| error.to_string())?;
+    nanocode_image::prepare_output_images(&mut output.output).await;
     let decode = |value: Option<Box<serde_json::value::RawValue>>| {
         value
             .map(|value| serde_json::from_str(value.get()))

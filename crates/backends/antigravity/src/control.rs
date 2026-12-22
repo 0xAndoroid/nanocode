@@ -1,8 +1,8 @@
 use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_text};
-use crate::turn::{INTERRUPTED, effort};
+use crate::turn::{effort, is_rate_limited};
 use nanocode_agent_core::{
-    ExecutionPolicyDisposition, NanocodeError, Result, TurnResult, TurnUsage,
-    backend::{BackendPrompt, BackendPromptRoute, BackendTurn},
+    ExecutionPolicyDisposition, NanocodeError, Result, SteerPriority, TurnResult, TurnUsage,
+    backend::{BackendPrompt, BackendPromptRoute, BackendTurn, CompactionResult},
     events::{AgentEventKind, AgentEventPublisher},
     input::Prompt,
 };
@@ -108,27 +108,27 @@ impl Inner {
         let (model, effort) = self.labels();
         let usage = result.as_ref().ok().and_then(TurnResult::usage);
         let cost = usage.and_then(TurnUsage::estimated_cost);
-        emit(
-            events,
-            kind,
-            json!({
-                "status": status,
-                "model": model,
-                "reasoning_mode": "standard",
-                "effort": effort,
-                "transport": TRANSPORT,
-                "orchestration": ORCHESTRATION,
-                "replayed": replayed,
-                "duration_ms": nanos / 1_000_000,
-                "duration_ns": nanos,
-                "final_message": result.as_ref().ok().map(TurnResult::final_message),
-                "usage": usage,
-                "error": result.as_ref().err().map(ToString::to_string),
-                "estimated_cost": cost,
-                "cost_usd": cost.map(|cost| cost.amount().as_f64()),
-                "cost_status": usage.map_or(nanocode_agent_core::CostStatus::Other, TurnUsage::cost_status),
-            }),
-        );
+        let mut payload = json!({
+            "status": status,
+            "model": model,
+            "reasoning_mode": "standard",
+            "effort": effort,
+            "transport": TRANSPORT,
+            "orchestration": ORCHESTRATION,
+            "replayed": replayed,
+            "duration_ms": nanos / 1_000_000,
+            "duration_ns": nanos,
+            "final_message": result.as_ref().ok().map(TurnResult::final_message),
+            "usage": usage,
+            "error": result.as_ref().err().map(ToString::to_string),
+            "estimated_cost": cost,
+            "cost_usd": cost.map(|cost| cost.amount().as_f64()),
+            "cost_status": usage.map_or(nanocode_agent_core::CostStatus::Other, TurnUsage::cost_status),
+        });
+        if result.as_ref().is_err_and(is_rate_limited) {
+            payload["rate_limited"] = json!(true);
+        }
+        emit(events, kind, payload);
     }
 
     async fn replay(
@@ -300,6 +300,7 @@ impl Inner {
             cancel.fire();
         }
         let turn = Arc::new(Turn {
+            settling_compaction: AtomicBool::new(false),
             key: request.key.0,
             id: id.clone(),
             host_context: self
@@ -313,10 +314,12 @@ impl Inner {
             stop: Signal::new(),
             started: AtomicBool::new(false),
             accepting: AtomicBool::new(!request.cancel_on_admission),
+            ending: AtomicBool::new(false),
             calls: AtomicU32::new(0),
             steered: AtomicU32::new(0),
             steers: Atom::default(),
             preempt: nanocode_sync::watch::Sender::new(0),
+            cut: nanocode_sync::watch::Sender::new(0),
             carried,
             settled: Signal::new(),
             events: events.clone(),
@@ -511,7 +514,7 @@ impl Inner {
                 )
                 .await
                 .map_err(agent_error)?;
-                let state = State::restored(&payload)?;
+                let state = self.restore_state(&payload)?;
                 self.keep_pages(pages);
                 Ok(state)
             }
@@ -545,9 +548,28 @@ impl Inner {
             Box::pin(turn.stop.wait()),
         ));
         match select(work, signals).await {
+            Either::Left((Err(NanocodeError::TurnCancelled), _))
+                if turn.stop.is_fired() || self.life() != OPEN =>
+            {
+                Ended::Stopped
+            }
+            Either::Left((Err(NanocodeError::TurnCancelled), _)) if turn.cancel.is_fired() => {
+                Ended::Cancelled
+            }
             Either::Left((result, _)) => Ended::Finished(result),
-            Either::Right((Either::Left(_), _)) if self.life() == OPEN => Ended::Cancelled,
-            Either::Right(_) => Ended::Stopped,
+            Either::Right((signal, work)) => {
+                if turn.settling_compaction.load(Ordering::Acquire)
+                    && let Err(error) = work.await
+                    && !matches!(error, NanocodeError::TurnCancelled)
+                {
+                    return Ended::Finished(Err(error));
+                }
+                if matches!(signal, Either::Left(_)) && self.life() == OPEN {
+                    Ended::Cancelled
+                } else {
+                    Ended::Stopped
+                }
+            }
         }
     }
 
@@ -564,7 +586,7 @@ impl Inner {
                 })
             }
             Ended::Finished(Err(error)) => {
-                state.close_calls(INTERRUPTED);
+                state.close_calls([]);
                 state.settle();
                 self.save(&state);
                 self.settled.set(state);
@@ -574,7 +596,7 @@ impl Inner {
                 if matches!(ended, Ended::Cancelled) {
                     self.config.nano.cancel_turn().await;
                 }
-                state.close_calls(INTERRUPTED);
+                state.close_calls([]);
                 state.settle();
                 self.save(&state);
                 self.settled.set(state);
@@ -584,6 +606,19 @@ impl Inner {
                 })
             }
         }
+    }
+
+    async fn interrupt_calls(&self, state: &mut State, id: &str) -> Result<()> {
+        let results = self
+            .abandon_calls(state.open_ids(id))
+            .await
+            .map_err(|error| {
+                self.stop();
+                recovery_error(error)
+            })?;
+        state.close_calls(results);
+        state.settle();
+        Ok(())
     }
 
     async fn settle(&self, owner: &DurableOwner, turn: &Turn, ended: Ended) -> Result<TurnResult> {
@@ -628,25 +663,14 @@ impl Inner {
             }
             Ended::Cancelled => {
                 self.config.nano.cancel_turn().await;
-                if let Err(error) = self.abandon_calls(&state.open_ids(&id), INTERRUPTED).await {
-                    self.stop();
-                    return Err(recovery_error(error));
-                }
-                state.close_calls(INTERRUPTED);
-                state.settle();
+                self.interrupt_calls(&mut state, &id).await?;
                 let written = self
                     .write(&state, |payload| owner.cancel(id.clone(), Some(payload)))
                     .await?;
                 (written.map(|()| Err(NanocodeError::TurnCancelled)), true)
             }
             Ended::Finished(Err(error)) => {
-                if let Err(abandoned) = self.abandon_calls(&state.open_ids(&id), INTERRUPTED).await
-                {
-                    self.stop();
-                    return Err(recovery_error(abandoned));
-                }
-                state.close_calls(INTERRUPTED);
-                state.settle();
+                self.interrupt_calls(&mut state, &id).await?;
                 let message = error.to_string();
                 let written = self
                     .write(&state, |payload| owner.fail(id.clone(), payload, message))
@@ -734,7 +758,12 @@ impl Inner {
             .map(|turn| turn.key);
         if !unfinished && let Some(key) = running {
             match self
-                .steer(key, request.request_id.clone(), request.prompt.clone())
+                .steer(
+                    key,
+                    request.request_id.clone(),
+                    request.prompt.clone(),
+                    SteerPriority::Next,
+                )
                 .await
             {
                 Ok(()) => return Ok(BackendPromptRoute::Steered),
@@ -766,15 +795,16 @@ impl Inner {
         key: u64,
         id: Option<String>,
         prompt: Prompt,
+        priority: SteerPriority,
     ) -> Result<()> {
         if crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken) {
-            return self.steer_now(key, id, prompt).await;
+            return self.steer_now(key, id, prompt, priority).await;
         }
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let inner = Arc::clone(self);
         let job: crate::driver::Job = Box::new(move || {
             Box::pin(async move {
-                drop(sender.send(inner.steer_now(key, id, prompt).await));
+                drop(sender.send(inner.steer_now(key, id, prompt, priority).await));
             })
         });
         if self.steer_jobs.send(job).is_err() {
@@ -785,8 +815,33 @@ impl Inner {
             .unwrap_or(Err(NanocodeError::TurnNotSteerable))
     }
 
-    async fn steer_now(&self, key: u64, id: Option<String>, prompt: Prompt) -> Result<()> {
+    async fn steer_now(
+        &self,
+        key: u64,
+        id: Option<String>,
+        prompt: Prompt,
+        priority: SteerPriority,
+    ) -> Result<()> {
         let turn = self.running(key)?;
+        let priority = match priority {
+            SteerPriority::Now if crate::sim::mutated(crate::sim::Mutation::NowWaits) => {
+                SteerPriority::Next
+            }
+            priority => priority,
+        };
+        let accepted = nanocode_platform::now();
+        let (due, cuts) = match priority {
+            SteerPriority::Now => (
+                Some(accepted),
+                !crate::sim::mutated(crate::sim::Mutation::NowKeepsOutput),
+            ),
+            SteerPriority::NextWithin(after)
+                if !crate::sim::mutated(crate::sim::Mutation::SteerDeadlineIgnored) =>
+            {
+                (accepted.checked_add(after), false)
+            }
+            SteerPriority::NextWithin(_) | SteerPriority::Next => (None, false),
+        };
         let (index, after) = match &self.config.durable {
             Some(owner) => {
                 let after = turn.calls.load(Ordering::SeqCst);
@@ -847,6 +902,8 @@ impl Inner {
             bound: None,
             id: id.clone(),
             prompt: prompt.clone(),
+            due,
+            cuts,
         };
         if crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken) && index == Some(1) {
             nanocode_platform::sleep(std::time::Duration::from_millis(20)).await;
@@ -864,6 +921,10 @@ impl Inner {
         }
         turn.preempt
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+        if cuts {
+            turn.cut
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         let item = id
             .clone()
             .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
@@ -913,11 +974,17 @@ impl Inner {
         let Some(turn) = self.turns.get().get(&key).cloned() else {
             return Ok(false);
         };
-        let removed = turn.steers.update(|steers| {
-            let found = steers
+        let removed = turn.steers.try_update(|steers| {
+            let position = steers
                 .iter()
-                .position(|steer| steer.id.as_deref() == Some(id));
-            found.map(|position| steers.remove(position))
+                .position(|steer| steer.id.as_deref() == Some(id))?;
+            let steer = &steers[position];
+            if steer.bound.is_some()
+                || (steer.index.is_some() && steers.iter().any(|other| other.index > steer.index))
+            {
+                return None;
+            }
+            Some(steers.remove(position))
         });
         let Some(steer) = removed else {
             return Ok(false);
@@ -943,6 +1010,8 @@ impl Inner {
                         bound: None,
                         id: Some(id.clone()),
                         prompt: prompt.clone(),
+                        due: None,
+                        cuts: false,
                     });
                 });
             }
@@ -968,6 +1037,8 @@ impl Inner {
                     bound: None,
                     id: Some(id.clone()),
                     prompt: prompt.clone(),
+                    due: None,
+                    cuts: false,
                 });
             });
         }
@@ -1033,6 +1104,8 @@ impl Inner {
                     bound: steer.state.model_call_index,
                     id: steer.state.message_id.clone(),
                     prompt: prompt.clone(),
+                    due: None,
+                    cuts: false,
                 });
             });
         }
@@ -1227,6 +1300,57 @@ impl Inner {
         Ok(())
     }
 
+    pub(crate) fn end_after_tools(&self, key: u64) {
+        if let Some(turn) = self.turns.get().get(&key) {
+            turn.accepting.store(false, Ordering::SeqCst);
+            turn.ending.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn ends_after_tools(state: &State, turn: &Turn) -> bool {
+        state.progress.calls != 0
+            && turn.ending.load(Ordering::SeqCst)
+            && !crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored)
+            && !(crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers)
+                && !turn.steers.get().is_empty())
+    }
+
+    pub(crate) async fn close_after_tools(
+        &self,
+        state: &mut State,
+        turn: &Turn,
+        batched: bool,
+    ) -> Result<()> {
+        let active = self
+            .turns
+            .get()
+            .get(&turn.key)
+            .cloned()
+            .ok_or_else(stopped)?;
+        let (sender, receiver) = nanocode_sync::oneshot::channel();
+        let job: crate::driver::Job = Box::new(move || {
+            Box::pin(async move {
+                drop(sender.send(active.steers.set(Vec::new())));
+            })
+        });
+        self.steer_jobs.send(job).map_err(|_| stopped())?;
+        let pending = receiver.await.map_err(|_| stopped())?;
+        if let Some(owner) = &self.config.durable {
+            let mut indices: Vec<_> = pending.iter().filter_map(|steer| steer.index).collect();
+            indices.sort_unstable();
+            for index in indices.into_iter().rev() {
+                owner
+                    .withdraw_steer(turn.id.clone(), index)
+                    .await
+                    .map_err(agent_error)?;
+            }
+        }
+        if batched {
+            state.progress.message.clear();
+        }
+        Ok(())
+    }
+
     pub(crate) async fn cancel_active(&self) -> Result<()> {
         let active = self
             .turns
@@ -1297,33 +1421,47 @@ impl Inner {
         owner.discard_unused().await.map_err(agent_error)
     }
 
-    pub(crate) async fn queue_compaction(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn queue_compaction(
+        self: &Arc<Self>,
+        instructions: Option<String>,
+    ) -> Result<Option<CompactionResult>> {
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let inner = Arc::clone(self);
-        let job: crate::driver::Job =
-            Box::new(move || Box::pin(async move { drop(sender.send(inner.compaction().await)) }));
+        let job: crate::driver::Job = Box::new(move || {
+            Box::pin(
+                async move { drop(sender.send(inner.compaction(instructions.as_deref()).await)) },
+            )
+        });
         if self.jobs.send(job).is_err() {
             return Err(stopped());
         }
         receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
     }
 
-    async fn compaction(&self) -> Result<()> {
+    async fn compaction(&self, instructions: Option<&str>) -> Result<Option<CompactionResult>> {
         if self.life() != OPEN {
             return Err(stopped());
         }
         let mut state = self.settled_state();
         if state.contents.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let events = self.config.events.clone();
         let Some(owner) = &self.config.durable else {
-            self.compaction_origin(None)
-                .scope(self.compact(&mut state, &events))
+            let result = self
+                .compaction_origin(None)
+                .scope(self.compact(
+                    &mut state,
+                    &events,
+                    crate::turn::Cut::Manual {
+                        id: None,
+                        instructions,
+                    },
+                ))
                 .await?;
             self.save(&state);
             self.settled.set(state);
-            return Ok(());
+            return Ok(Some(result));
         };
         let (id, admission) = owner
             .admit_automatic_typed::<_, Value, Value>(
@@ -1334,7 +1472,7 @@ impl Inner {
             .map_err(agent_error)?
             .into_parts();
         match admission {
-            Admission::Completed { .. } => return Ok(()),
+            Admission::Completed { .. } => return Ok(None),
             Admission::Failed { error, .. } => {
                 return Err(NanocodeError::ReplayedExecutionFailed(error));
             }
@@ -1347,40 +1485,30 @@ impl Inner {
         }
         let result = self
             .compaction_origin(Some(Arc::from(id.as_str())))
-            .scope(self.compact(&mut state, &events))
+            .scope(self.compact(
+                &mut state,
+                &events,
+                crate::turn::Cut::Manual {
+                    id: Some(&id),
+                    instructions,
+                },
+            ))
             .await;
-        if result.is_ok()
-            && let Err(error) = self.fact_compacted(&id, &state, false).await
-        {
-            self.stop();
-            return Err(recovery_error(error));
-        }
-        let written = match &result {
-            Err(error) if error.execution_policy_disposition().is_some() => {
+        if let Err(error) = &result {
+            if error.execution_policy_disposition().is_some() {
                 self.stop();
-                return result.map_err(reopen);
+                return result.map(Some);
             }
-            Ok(()) => {
-                self.write(&state, |payload| {
-                    owner.complete(id.clone(), payload, &Value::Null)
-                })
+            let message = error.to_string();
+            let settled = self.settled_state();
+            if let Err(error) = self
+                .write(&settled, |payload| owner.fail(id.clone(), payload, message))
                 .await?
+            {
+                return Err(self.recover_failure(owner, id, agent_error(error)).await);
             }
-            Err(error) => {
-                let message = error.to_string();
-                let settled = self.settled_state();
-                self.write(&settled, |payload| owner.fail(id.clone(), payload, message))
-                    .await?
-            }
-        };
-        if let Err(error) = written {
-            return Err(self.recover_failure(owner, id, agent_error(error)).await);
         }
-        if result.is_ok() {
-            self.save(&state);
-            self.settled.set(state);
-        }
-        result
+        result.map(Some)
     }
 
     pub(crate) async fn append_notice(

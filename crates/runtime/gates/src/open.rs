@@ -423,13 +423,7 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         self.reconcile_settled(extract).await?;
-        let unresolved = self.unresolved()?;
-        let replayable = if unresolved.is_empty() {
-            std::collections::HashSet::new()
-        } else {
-            self.replayable().await?
-        };
-        for open in unresolved {
+        for open in self.unresolved()? {
             let unknown = extract
                 .failed(UNKNOWN_OUTCOME)
                 .and_then(|json| extract.result(&json))
@@ -444,20 +438,18 @@ impl GateSession {
             };
             let recovery = if crate::sim::mutated(crate::sim::Mutation::RecoverSkipped) {
                 unknown
-            } else if crate::cells::CELL_TOOLS.contains(&tool.as_str())
-                && replayable.contains(&id)
-                && !crate::sim::mutated(crate::sim::Mutation::CellsUnreplayed)
-            {
-                Recovery::NotDispatched
             } else if tools.effect(&tool).needs_row() {
                 match tools.recover(&tool, &open.key).await {
-                    Ok(Recovered::Output(output)) => extract
-                        .recovered(&output)
-                        .and_then(|json| extract.result(&json).ok())
-                        .map_or(unknown, |(status, bytes)| Recovery::Recovered {
-                            status,
-                            bytes,
-                        }),
+                    Ok(Recovered::Output(mut output)) => {
+                        nanocode_tool_host::image::prepare_output_images(&mut output.output).await;
+                        extract
+                            .recovered(&output)
+                            .and_then(|json| extract.result(&json).ok())
+                            .map_or(unknown, |(status, bytes)| Recovery::Recovered {
+                                status,
+                                bytes,
+                            })
+                    }
                     Ok(Recovered::NotDispatched) => Recovery::NotDispatched,
                     Ok(Recovered::Unknown) | Err(_) => unknown,
                 }
@@ -1021,7 +1013,8 @@ impl GateSession {
                 } else {
                     walk.seq()
                 };
-                walk.state.output(call, blocks, extract, tools, keep_reads);
+                walk.state
+                    .output(call, None, blocks, extract, tools, keep_reads);
                 let effect = live && gated_at(writer.live(), index, &mut walk.ahead);
                 for block in 0..blocks.len() {
                     let Some(used) = used(extract, blocks, block) else {
@@ -1192,6 +1185,7 @@ impl GateSession {
                 let last = walk.seq();
                 let cost = walk.pending_cost.take();
                 walk.push(out, closed(turn, *outcome, last, cost));
+                walk.ungated.clear();
                 walk.state.closed();
                 return Ok(true);
             }

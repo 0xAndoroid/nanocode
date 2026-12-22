@@ -30,6 +30,7 @@ nanocode-backend-antigravity-tools.workspace = true
 nanocode-backend-pi.workspace = true
 nanocode-backend-pi-tools.workspace = true
 nanocode-backend-codex.workspace = true
+nanocode-backend-codex-tools.workspace = true
 nanocode-code-mode.workspace = true
 nanocode-code-mode-engine.workspace = true
 nanocode-computer.workspace = true
@@ -42,7 +43,7 @@ nanocode-durability.workspace = true
 nanocode-agent-host.workspace = true
 nanocode-store-sql = { path = "../../crates/integrations/store-sql" }
 nanocode-store-sqlite.workspace = true
-rusqlite = { version = "0.38", features = ["bundled", "limits"] }
+rusqlite.workspace = true
 nanocode-executor.workspace = true
 graviola.workspace = true
 nanocode-home.workspace = true
@@ -75,6 +76,7 @@ nanocode-board.workspace = true
 nanocode-cost-fold.workspace = true
 nanocode-credential-pool.workspace = true
 nanocode-backend-claude-client.workspace = true
+nanocode-backend-claude-tools.workspace = true
 nanocode-hands.workspace = true
 nanocode-workspace.workspace = true
 nanocode-python.workspace = true

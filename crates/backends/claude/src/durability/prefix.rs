@@ -1,8 +1,10 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, serde::Serialize, Deserialize)]
 pub(crate) struct Prefix {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     #[serde(default)]
     pub(crate) system: Option<std::sync::Arc<Value>>,
     #[serde(default)]

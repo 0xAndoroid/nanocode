@@ -170,11 +170,12 @@ impl<E: SandboxBashExecutor> BashExecutor for E {
 
 pub struct ClaudeBash<E: BashExecutor> {
     executor: E,
+    context: std::sync::Arc<nanocode_home::SessionContext>,
 }
 
 impl<E: BashExecutor> ClaudeBash<E> {
-    pub const fn new(executor: E) -> Self {
-        Self { executor }
+    pub const fn new(executor: E, context: std::sync::Arc<nanocode_home::SessionContext>) -> Self {
+        Self { executor, context }
     }
 
     #[must_use]
@@ -281,16 +282,11 @@ impl<E: BashExecutor> ClaudeBash<E> {
         } else {
             (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
         };
+        let limit = self.context.bash_timeout_ms().map(|ms| ms.min(maximum));
+        let maximum = limit.unwrap_or(maximum);
         let requested = fields
             .get("timeout")
-            .map_or(Some(default), |value| {
-                value.as_u64().or_else(|| {
-                    value
-                        .as_f64()
-                        .filter(|number| number.is_finite() && *number >= 0.0)
-                        .map(|number| number.round().min(u64::MAX as f64) as u64)
-                })
-            })
+            .map_or(Some(limit.unwrap_or(default)), timeout_ms)
             .ok_or("invalid timeout")?;
         if requested == 0 {
             return Err("timeout must be at least 1 millisecond".into());
@@ -358,6 +354,9 @@ impl<E: BashExecutor> ClaudeBash<E> {
         };
         let kept = kept.as_ref().map(|(file, bytes)| (file.as_str(), *bytes));
         let (stdout, stderr, truncated) = match kept.filter(|_| !nested) {
+            None if self.context.settings.tool_output_max_chars.is_some() => {
+                (result.stdout, result.stderr, result.truncated)
+            }
             Some((file, bytes)) if result.exit_code == 0 => (
                 persisted(&result.stdout, file, bytes),
                 result.stderr.clone(),
@@ -495,7 +494,10 @@ fn cap_head_tail(value: &str, max: usize) -> (Cow<'_, str>, bool) {
     }
     let marker_reserve = format!("\n...[truncated {} bytes]...\n", value.len()).len();
     if max <= marker_reserve + 8 {
-        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
+        return (
+            Cow::Borrowed(&value[..value.floor_char_boundary(max)]),
+            true,
+        );
     }
     let budget = max - marker_reserve;
     let head_budget = budget / 4;
@@ -503,7 +505,10 @@ fn cap_head_tail(value: &str, max: usize) -> (Cow<'_, str>, bool) {
     let head_end = value.floor_char_boundary(head_budget);
     let tail_start = value.ceil_char_boundary(value.len().saturating_sub(tail_budget));
     if head_end >= tail_start {
-        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
+        return (
+            Cow::Borrowed(&value[..value.floor_char_boundary(max)]),
+            true,
+        );
     }
     let omitted = tail_start - head_end;
     let mut out = String::with_capacity(head_end + (value.len() - tail_start) + marker_reserve);

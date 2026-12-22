@@ -239,7 +239,7 @@ fn runtime(
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .claude(nanocode::ClaudeHarness::new(client))
         .tools(tools)
         .runner_management(false)

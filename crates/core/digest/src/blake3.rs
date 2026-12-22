@@ -210,7 +210,7 @@ impl Blake3 {
         for (slot, value) in hasher
             .stack
             .iter_mut()
-            .zip(stack.chunks_exact(CHAINING_BYTES))
+            .zip(stack.as_chunks::<CHAINING_BYTES>().0)
         {
             *slot = words_of(value);
         }
@@ -668,9 +668,9 @@ fn words_of(bytes: &[u8]) -> [u32; CHAINING_WORDS] {
     let mut words = [0; CHAINING_WORDS];
     for (word, chunk) in words
         .iter_mut()
-        .zip(bytes.chunks_exact(std::mem::size_of::<u32>()))
+        .zip(bytes.as_chunks::<{ std::mem::size_of::<u32>() }>().0)
     {
-        *word = u32::from_le_bytes(chunk.try_into().expect("a word is four bytes"));
+        *word = u32::from_le_bytes(*chunk);
     }
     words
 }

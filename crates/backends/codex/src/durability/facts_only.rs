@@ -3,7 +3,9 @@ use std::{collections::BTreeMap, sync::Arc};
 use nanocode_agent_core::backend::ChildJournal;
 use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStatus};
 use nanocode_durability::{
-    DurableSession, EncodedPayload, SharedStore, StepRecovery, agent_error, facts::FactLog,
+    DurableSession, EncodedPayload, SharedStore, StateStore, StepRecovery, agent_error,
+    agent_store_error,
+    facts::{FactLog, Folded, ForkPolicy},
 };
 use nanocode_sync::SwapOption;
 use serde_json::Value;
@@ -188,12 +190,15 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             prompt_cache_key.to_owned(),
             workspace.to_owned(),
             prefix,
+            fold.prefix_settings().map(str::to_owned),
             context.clone(),
             ResponseHistory::new(history),
             fold.client_authored().clone(),
             fold.settings(),
             fold.reasoning().cloned().unwrap_or_default(),
+            fold.context_step,
         )
+        .with_cut(fold.host_binding().cloned(), fold.baseline.clone())
         .continuing(
             continuation
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ContinuationUnrestored)),
@@ -211,6 +216,28 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
     }))
 }
 
+impl SessionSnapshot {
+    pub(crate) async fn fork_boundary(
+        store: &SharedStore,
+        parent: &str,
+    ) -> AgentResult<Option<Self>> {
+        let logs = store
+            .facts()
+            .ok_or_else(|| invalid("has no parent fact log"))?;
+        let log = logs.scoped(parent, true);
+        let Some(folded) =
+            Folded::<CodexFold>::before_incomplete_turn_by(&*log, ForkPolicy::Ordinary)
+                .await
+                .map_err(agent_store_error)?
+        else {
+            return Ok(None);
+        };
+        let committed =
+            resumed(folded.state(), parent)?.ok_or(NanocodeError::ForkBeforeCompletedTurn)?;
+        Ok(Some(committed.snapshot))
+    }
+}
+
 pub(crate) struct FactsOpened {
     pub(crate) policy: Arc<dyn ExecutionPolicy>,
     pub(crate) snapshot: Option<SessionSnapshot>,
@@ -223,6 +250,7 @@ async fn opened(
     state: &DurableSession,
     log: Arc<dyn FactLog>,
     explicit_prompt_cache_key: Option<String>,
+    pinned_settings: Option<String>,
 ) -> AgentResult<FactsOpened> {
     let state_id = state.state_id().to_owned();
     let facts = CodexFacts::open(log)?.keeping_only_facts(true);
@@ -276,6 +304,7 @@ async fn opened(
         round: SwapOption::from_pointee(steps),
         pending: nanocode_sync::Slot::new(Some(steers)),
         explicit_prompt_cache_key,
+        pinned_settings,
     };
     if let Some(open) = open {
         policy.open.store(Some(Arc::new(open)));
@@ -294,6 +323,7 @@ pub(crate) async fn open_child(
     child: String,
     record: Option<nanocode_durability::SessionRecord>,
     explicit_prompt_cache_key: Option<String>,
+    settings: &nanocode_home::SessionSettings,
 ) -> AgentResult<(FactsOpened, ChildJournal)> {
     let state = DurableSession::open_shared_described(store, child, None, record)
         .await
@@ -302,7 +332,13 @@ pub(crate) async fn open_child(
         .facts()
         .ok_or_else(|| invalid("spawned a child on a store that keeps no facts"))?;
     Ok((
-        opened(&state, log, explicit_prompt_cache_key).await?,
+        opened(
+            &state,
+            log,
+            explicit_prompt_cache_key,
+            nanocode_agent_core::pinned_settings(settings),
+        )
+        .await?,
         state.child_journal(),
     ))
 }
@@ -314,6 +350,7 @@ pub(super) async fn keep_only_facts<F>(
 ) -> AgentResult<CodexBuilder<F>> {
     let state_id = state.state_id().to_owned();
     let explicit_prompt_cache_key = builder.explicit_prompt_cache_key().map(str::to_owned);
+    let pinned_settings = nanocode_agent_core::pinned_settings(&builder.session_context().settings);
     builder = builder
         .child_journal(state.child_journal())
         .inlined_images();
@@ -323,7 +360,7 @@ pub(super) async fn keep_only_facts<F>(
         builder = builder.session_id(session_id);
     }
     builder = builder.default_prompt_cache_key(state_id);
-    let opened = opened(state, log, explicit_prompt_cache_key).await?;
+    let opened = opened(state, log, explicit_prompt_cache_key, pinned_settings).await?;
     if !builder.prompt_cache_retention_explicit
         && let Some(retention) = opened.prompt_cache_retention
     {
@@ -353,6 +390,7 @@ struct FactsExecution {
     journal: DurableExecution,
     pending: nanocode_sync::Slot<Vec<(String, String, u32)>>,
     explicit_prompt_cache_key: Option<String>,
+    pinned_settings: Option<String>,
 }
 
 impl FactsExecution {
@@ -384,16 +422,15 @@ impl FactsExecution {
                 })
                 .to_string(),
             ),
-            Some(RoundStep::Intended)
-                if self.facts.reconciles()
-                    && !(call.namespace.is_none()
-                        && nanocode_gates::cells::replayed(&call.name))
-                    && !crate::sim::mutated(crate::sim::Mutation::UndispatchedUnknown) =>
+            Some(RoundStep::Undispatched)
+                if call.namespace.is_none()
+                    && call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME =>
             {
-                ExecutionStepAdmission::Execute
+                ExecutionStepAdmission::Interrupted
             }
             Some(RoundStep::Intended)
-                if !crate::sim::mutated(crate::sim::Mutation::FactsRedispatches) =>
+                if !self.facts.reconciles()
+                    || crate::sim::mutated(crate::sim::Mutation::UndispatchedUnknown) =>
             {
                 ExecutionStepAdmission::Interrupted
             }
@@ -474,12 +511,15 @@ impl ExecutionPolicy for FactsExecution {
 
     fn commit_initial_checkpoint<'a>(
         &'a self,
-        _snapshot: Option<SessionSnapshot>,
+        snapshot: Option<SessionSnapshot>,
         settings: crate::execution::InitialSettings,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
         Box::pin(async move {
             if self.facts.read(|fold| fold.template().is_some()).await? {
                 return Ok(());
+            }
+            if let Some(snapshot) = snapshot {
+                return self.facts.seed(snapshot).await;
             }
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(settings.model.as_str()));
@@ -491,12 +531,14 @@ impl ExecutionPolicy for FactsExecution {
                 template.insert("prompt_cache_key".into(), Value::from(prompt_cache_key));
             }
             let decision = super::CodexDecision::Template {
+                host_binding: settings.host_binding,
                 request: serde_json::value::to_raw_value(&template).map_err(|error| {
                     invalid(&format!(
                         "holds a request template that does not encode: {error}"
                     ))
                 })?,
                 tool_output_tokens: crate::model::run::spawned_tool_output_tokens(settings.model),
+                settings: self.pinned_settings.clone(),
             };
             let fact = crate::model::run::facts::decided_by(true, &self.state_id, decision)?;
             self.facts.commit(fact).await.map(drop)
@@ -711,6 +753,7 @@ impl ExecutionPolicy for FactsExecution {
         _history: ResponseHistory,
         _prefix: Arc<[ResponseItem]>,
         _next_step: Option<(String, String, String)>,
+        _rejected_model: Option<String>,
     ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionStepAdmission>>> {
         Box::pin(async { Ok(None) })
     }

@@ -118,7 +118,7 @@ fn runtime(gates: &Arc<MemoryGates>, model: &Arc<Model>) -> Result<Nanocode, Str
     )
     .map_err(|error| format!("client: {error}"))?
     .with_transport(SenderTransport(Wire(Arc::clone(model))));
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .workspace(std::env::temp_dir())

@@ -28,6 +28,6 @@ nanocode-digest.workspace = true
 workspace = true
 
 [lib]
-test = false
+test = true
 doctest = false
 bench = false

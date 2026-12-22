@@ -2,19 +2,20 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use crate::durability::facts::{
+    Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind,
+    Intent as FactIntent, IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact,
+    TurnStatus, Value,
+};
+use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
 use nanocode_agent_core::{
     ClaudeModel, ClaudeTokens, EstimatedUsdCost, GeminiTokens, Model, NanocodeError, ReportedCost,
     ServiceTier, UsdAmount, estimate_gemini_cost, estimate_tokens,
 };
-use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
-use crate::durability::facts::{
-    Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Intent as FactIntent,
-    IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
-};
 use nanocode_gatelog::Block;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_gates::cells::GateCells;
-use nanocode_gates::{Extract, GateFactLog, GatesError, TurnIndex, prompt_id};
+use nanocode_gates::{AppendReceipt, Extract, GateFactLog, GatesError, TurnIndex, prompt_id};
 use nanocode_sync::{Actor, OnceCell, Stopped};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
@@ -35,12 +36,13 @@ use crate::{
     turn_log::{EventLog, Guarded, Logged, Recording, TurnLog},
 };
 
-
-
 use nanocode_sync::Slot;
 
 pub trait TurnFacts: Send + Sync + 'static {
     fn put<'a>(&'a self, fact: StoredFact) -> HostFuture<'a, Result<u64, StoreError>>;
+    fn put_input(&self, fact: StoredFact) -> HostFuture<'_, Result<AppendReceipt, StoreError>> {
+        Box::pin(async move { self.put(fact).await.map(AppendReceipt::settled) })
+    }
     fn seen(&self, id: [u8; 16]) -> HostFuture<'_, Result<bool, StoreError>>;
     fn resend_turns(&self) -> Option<u64>;
     fn running<'a>(&'a self, _turn: &'a str) -> HostFuture<'a, Result<bool, StoreError>> {
@@ -61,9 +63,22 @@ impl TurnFacts for GateFactBridge {
         })
     }
 
+    fn put_input(&self, fact: StoredFact) -> HostFuture<'_, Result<AppendReceipt, StoreError>> {
+        Box::pin(
+            self.0
+                .append_at_tip_receipt(Box::new(move |_, sink| sink.append(fact))),
+        )
+    }
+
     fn seen(&self, id: [u8; 16]) -> HostFuture<'_, Result<bool, StoreError>> {
         Box::pin(async move {
-            self.0.task().await.map_err(refused)?.seen(id).await.map_err(|e| StoreError::NotCommitted(e.to_string()))
+            self.0
+                .task()
+                .await
+                .map_err(refused)?
+                .seen(id)
+                .await
+                .map_err(refused)
         })
     }
 
@@ -105,7 +120,9 @@ impl SyncTurnFacts {
 impl TurnFacts for SyncTurnFacts {
     fn put<'a>(&'a self, fact: StoredFact) -> HostFuture<'a, Result<u64, StoreError>> {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut held = self.facts.read(Clone::clone); held.push(fact); self.facts.set(held);
+        let mut held = self.facts.read(Clone::clone);
+        held.push(fact);
+        self.facts.set(held);
         Box::pin(async move { Ok(seq) })
     }
 
@@ -184,6 +201,16 @@ struct Finished<'a> {
     fields: &'a Map<String, Json>,
 }
 
+enum StartMode {
+    Deferred,
+    Committed(Arc<GateFactLog>),
+}
+
+struct Start {
+    started: Started,
+    receipt: Option<AppendReceipt>,
+}
+
 struct State {
     store: Arc<dyn TurnFacts>,
     turns: Vec<TurnRecord>,
@@ -215,6 +242,7 @@ struct Replacement<'a> {
 enum LogMode {
     Async,
     Sync,
+    SyncDurable,
 }
 
 pub struct GateLog {
@@ -233,12 +261,13 @@ fn refused(error: GatesError) -> StoreError {
     match error {
         GatesError::Store(error) => error,
         GatesError::Fenced(_) => StoreError::Fenced,
+        GatesError::Stopped => stopped(Stopped),
         error => StoreError::NotCommitted(error.to_string()),
     }
 }
 
 fn stopped(_: Stopped) -> StoreError {
-    StoreError::NotCommitted("the session's turn log task stopped".to_owned())
+    StoreError::Backend("the session's turn log task stopped; reopen to verify the outcome".into())
 }
 
 fn invalid(what: &str, error: &serde_json::Error) -> StoreError {
@@ -286,6 +315,26 @@ fn queued(
     })
 }
 
+fn prompt_input<V>(
+    record: &TurnRecord,
+    encode: fn(Box<RawValue>) -> V,
+) -> Result<Input<V>, StoreError> {
+    let prompt = record
+        .prompt
+        .as_ref()
+        .ok_or_else(|| StoreError::NotCommitted("a queued turn has no prompt".to_owned()))?;
+    Ok(Input {
+        turn: record.request_id.clone(),
+        kind: InputKind::Prompt,
+        value: encode(raw(prompt)?),
+        metadata: encode(record.metadata.clone()),
+        hand: record.hand.clone(),
+        first: Some(record.first_seq),
+        session_id: None,
+        item_id: None,
+    })
+}
+
 fn result_body(
     record: &TurnRecord,
     state: TurnState,
@@ -308,8 +357,6 @@ fn close(record: &mut TurnRecord, state: TurnState, body: Box<RawValue>, seq: u6
     logged(seq, Some(&record.request_id), now(), body)
 }
 
-
-
 fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> bool) {
     let Some(window) = window else {
         return;
@@ -325,19 +372,17 @@ fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> b
 
 fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
     let TurnIndex { turns, seq, steers } = index;
-    let steered = steers
-        .into_iter()
-        .map(|steer| {
-            let prompt: Prompt = serde_json::from_str(steer.prompt.get())
-                .map_err(|error| invalid("decode a steered turn's prompt", &error))?;
-            queued(
-                steer.request_id,
-                prompt,
-                None,
-                raw(&Map::new())?,
-                steer.first_seq,
-            )
-        });
+    let steered = steers.into_iter().map(|steer| {
+        let prompt: Prompt = serde_json::from_str(steer.prompt.get())
+            .map_err(|error| invalid("decode a steered turn's prompt", &error))?;
+        queued(
+            steer.request_id,
+            prompt,
+            None,
+            raw(&Map::new())?,
+            steer.first_seq,
+        )
+    });
     let turns = turns
         .into_iter()
         .map(|held| {
@@ -390,22 +435,28 @@ impl State {
             .position(|record| record.request_id == request_id)
     }
 
-    async fn submitted(&mut self, submission: &Submission) -> Result<Submitted, StoreError> {
-        let digest = submission_digest(&submission.prompt, submission.hand.as_deref())?;
+    async fn submitted(
+        &mut self,
+        submission: Submission,
+        original_digest: Option<String>,
+    ) -> Result<Submitted, StoreError> {
         if let Some(index) = self.position(&submission.request_id) {
             let record = self.turns[index].clone();
-            return Ok(if record.digest == digest {
-                Submitted::Existing(record)
-            } else {
-                Submitted::Conflict(record)
-            });
+            let digest = submission_digest(&submission.prompt, submission.hand.as_deref())?;
+            return Ok(
+                if record.digest == digest || original_digest.as_ref() == Some(&record.digest) {
+                    Submitted::Existing(record)
+                } else {
+                    Submitted::Conflict(record)
+                },
+            );
         }
         let seq = self.next();
         let mut record = queued(
             submission.request_id.clone(),
-            submission.prompt.clone(),
-            submission.hand.clone(),
-            submission.metadata.clone(),
+            submission.prompt,
+            submission.hand,
+            submission.metadata,
             seq,
         )?;
         if self.store.seen(prompt_id(&submission.request_id)).await? {
@@ -490,46 +541,93 @@ impl State {
         )))))
     }
 
-    async fn started(&mut self, request_id: &str) -> Result<Option<Started>, StoreError> {
+    async fn settle_rejected(
+        &mut self,
+        facts: &GateFactLog,
+        retry: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if let Some(previous) = facts.rejected_input()
+            && Some(previous.as_str()) != retry
+        {
+            let fields = Map::from_iter([(
+                "error".to_owned(),
+                Json::String("turn was not committed".into()),
+            )]);
+            self.finished(&previous, TurnState::Failed, &fields).await?;
+        }
+        Ok(())
+    }
+
+    async fn confirm(&self, facts: &GateFactLog, request_id: &str) -> Result<(), StoreError> {
+        if self
+            .position(request_id)
+            .is_none_or(|i| self.turns[i].state != TurnState::Running)
+        {
+            return Err(StoreError::NotCommitted("the turn is not running".into()));
+        }
+        facts.acknowledge_prompt(request_id).await?;
+        facts.note_acked(request_id);
+        Ok(())
+    }
+
+    async fn started(
+        &mut self,
+        request_id: &str,
+        mode: StartMode,
+    ) -> Result<Option<Start>, StoreError> {
+        if let StartMode::Committed(facts) = &mode
+            && facts.rejected_input().is_some()
+            && self
+                .position(request_id)
+                .is_some_and(|i| self.turns[i].state == TurnState::Queued)
+        {
+            self.settle_rejected(facts, Some(request_id)).await?;
+        }
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
-        let previous = self.turns[index].state;
+        let record = &self.turns[index];
+        let previous = record.state;
         if previous.is_terminal() {
             return Ok(None);
         }
-        if previous == TurnState::Queued {
-            let record = &self.turns[index];
-            let prompt = record.prompt.as_ref().ok_or_else(|| {
-                StoreError::NotCommitted("a queued turn has no prompt".to_owned())
-            })?;
-            let fact = Fact::Input(Input {
-                turn: record.request_id.clone(),
-                kind: InputKind::Prompt,
-                value: Value::Inline(raw(prompt)?),
-                metadata: Value::Inline(record.metadata.clone()),
-                hand: record.hand.clone(),
-                first: Some(record.first_seq),
-                session_id: None,
-                item_id: None,
-            });
-            self.store.put(fact).await?;
-        }
+        let body = raw(&Lifecycle {
+            kind: "running",
+            request_id,
+        })?;
+        let receipt = match (previous, mode) {
+            (TurnState::Queued, StartMode::Deferred) => {
+                let input = prompt_input(record, Value::Inline)?;
+                Some(self.store.put_input(Fact::Input(input)).await?)
+            }
+            (TurnState::Queued, StartMode::Committed(facts)) => {
+                let input = prompt_input(record, std::convert::identity)?;
+                let receipt = facts.commit_prompt(input).await.inspect_err(|error| {
+                    if matches!(error, StoreError::NotCommitted(_)) {
+                        facts.note_rejected(request_id.to_owned());
+                    }
+                })?;
+                facts.note_acked(request_id);
+                Some(receipt)
+            }
+            (TurnState::Running, StartMode::Committed(facts)) => {
+                self.confirm(&facts, request_id).await?;
+                None
+            }
+            _ => None,
+        };
         let seq = self.next();
         self.store.started(request_id);
         let record = &mut self.turns[index];
         record.state = TurnState::Running;
         record.note = None;
         record.retry = None;
-        let body = raw(&Lifecycle {
-            kind: "running",
-            request_id,
-        })?;
-        Ok(Some(Started {
+        let started = Started {
             previous,
             record: record.clone(),
             event: logged(seq, Some(request_id), now(), body),
-        }))
+        };
+        Ok(Some(Start { started, receipt }))
     }
 
     async fn closed(
@@ -647,6 +745,26 @@ impl State {
 }
 
 impl GateLog {
+    pub(crate) async fn settle_rejected_input(
+        &self,
+        retry: Option<&str>,
+    ) -> nanocode_agent_core::Result<()> {
+        if self.facts.rejected_input().is_none() {
+            return Ok(());
+        }
+        let facts = Arc::clone(&self.facts);
+        let retry = retry.map(str::to_owned);
+        self.state()
+            .await
+            .map_err(turn_error)?
+            .run_to_completion(move |state| {
+                Box::pin(async move { state.settle_rejected(&facts, retry.as_deref()).await })
+            })
+            .await
+            .map_err(|error| turn_error(stopped(error)))?
+            .map_err(turn_error)
+    }
+
     pub async fn open(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
         Ok(Self {
             mode: LogMode::Async,
@@ -710,33 +828,17 @@ impl GateLog {
         }
     }
 
-
     /// Create a durable sync GateLog that writes through to the GateFactLog
     /// and rebuilds its turn state from the store on open, so a reopen on
     /// the same store recovers every committed turn.
-    pub async fn new_sync_durable(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
-        let (turns, seq) = rebuilt(facts.turn_index().await?)?;
-        let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&facts)));
-        for turn in turns.iter().filter(|turn| turn.state == TurnState::Running) {
-            store.started(&turn.request_id);
-        }
-        let state = State {
-            store,
-            turns,
-            seq,
-            edits: HashMap::new(),
-        };
-        Ok(Self {
-            mode: LogMode::Sync,
-            state: OnceCell::new(),
-            sync_state: Some(Arc::new(Slot::new(Some(state)))),
-            facts,
-            session_id: Arc::from(session_id),
-            resumed: false,
-            acknowledges: false,
-            #[cfg(not(nanocode_gates_only))]
-            cells: None,
-        })
+    pub async fn new_sync_durable(
+        facts: Arc<GateFactLog>,
+        session_id: &str,
+    ) -> Result<Self, StoreError> {
+        let mut log = Self::open(facts, session_id).await?;
+        log.mode = LogMode::SyncDurable;
+        log.state().await?;
+        Ok(log)
     }
 
     async fn state(&self) -> Result<&Actor<State>, StoreError> {
@@ -757,8 +859,7 @@ impl GateLog {
                     seq,
                     edits: HashMap::new(),
                 };
-                Actor::spawn(state)
-                    .map_err(|error| StoreError::NotCommitted(error.to_string()))
+                Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))
             })
             .await
     }
@@ -787,29 +888,41 @@ impl GateLog {
         self
     }
 
-    async fn acknowledge_started(
-        &self,
-        started: &Result<Option<Started>, StoreError>,
-    ) -> Result<(), StoreError> {
-        match started {
-            Ok(Some(started)) => self.acknowledged(&started.record.request_id).await,
-            _ => Ok(()),
+    fn start_mode(&self) -> StartMode {
+        if self.acknowledges && !sim::mutated(sim::Mutation::PromptUnacked) {
+            StartMode::Committed(Arc::clone(&self.facts))
+        } else {
+            StartMode::Deferred
         }
     }
 
     async fn acknowledged(&self, request_id: &str) -> Result<(), StoreError> {
-        if !self.acknowledges {
-            return Ok(());
+        if let StartMode::Committed(facts) = self.start_mode() {
+            if self.mode == LogMode::Sync {
+                facts.ack().await.map_err(refused)?;
+                facts.note_acked(request_id);
+            } else {
+                let id = request_id.to_owned();
+                self.state()
+                    .await?
+                    .run_to_completion(move |state| {
+                        Box::pin(async move { state.confirm(&facts, &id).await })
+                    })
+                    .await
+                    .map_err(stopped)??;
+            }
         }
-        if !sim::mutated(sim::Mutation::PromptUnacked) {
-            self.facts.ack().await.map_err(refused)?;
-            self.facts.note_acked(request_id);
+        if self.acknowledges {
+            Self::crash_window().await;
         }
+        Ok(())
+    }
+
+    async fn crash_window() {
         let window = sim::crash_window_ms();
         if window > 0 {
             nanocode_platform::sleep(std::time::Duration::from_millis(window)).await;
         }
-        Ok(())
     }
 
     /// Attach cell journal support backed by the gate store.
@@ -824,7 +937,9 @@ impl GateLog {
     #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
-        self.cells.as_ref().map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
+        self.cells
+            .as_ref()
+            .map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
     }
 
     /// CellJournals backed by the gate store, when the session keeps cells.
@@ -834,50 +949,79 @@ impl GateLog {
         self.sink().map(CellJournals::with_sink)
     }
 
-
     async fn with_sync<R>(&self, op: impl FnOnce(&mut State) -> R) -> R {
-        let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+        let slot = self
+            .sync_state
+            .as_ref()
+            .expect("sync mode has a sync_state");
         let mut state = slot.take().expect("the sync state is available");
         let result = op(&mut state);
         slot.put(state);
         result
     }
 
-    async fn started_unacked(&self, request_id: &str) -> Result<Option<Started>, StoreError> {
+    async fn start_turn(
+        &self,
+        request_id: &str,
+        mode: StartMode,
+    ) -> Result<Option<Started>, StoreError> {
         let id = request_id.to_owned();
+        let start = if let Some(slot) = &self.sync_state {
+            let mut state = slot.take().expect("the sync state is available");
+            let result = state.started(&id, StartMode::Deferred).await;
+            slot.put(state);
+            result?
+        } else {
+            self.state()
+                .await?
+                .run_to_completion(move |state| {
+                    Box::pin(async move { state.started(&id, mode).await })
+                })
+                .await
+                .map_err(stopped)??
+        };
+        let Some(Start { started, receipt }) = start else {
+            return Ok(None);
+        };
+        if let Some(receipt) = receipt {
+            receipt.settle().await?;
+        }
+        Ok(Some(started))
+    }
+
+    pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
+        let mut prepared = submission.clone();
+        let had_inline_images =
+            nanocode_tool_host::image::prepare_prompt_images(&mut prepared.prompt.instruction)
+                .await;
+        let original_digest = had_inline_images
+            .then(|| submission_digest(&submission.prompt, submission.hand.as_deref()))
+            .transpose()?;
         if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-            let mut sh = slot.take().expect("the sync state is available");
-            let result = sh.started(&id).await;
-            slot.put(sh);
+            let slot = self
+                .sync_state
+                .as_ref()
+                .expect("sync mode has a sync_state");
+            let mut state = slot.take().expect("the sync state is available");
+            let result = state.submitted(prepared, original_digest).await;
+            slot.put(state);
             return result;
         }
         self.state()
             .await?
-            .run(move |state| Box::pin(async move { state.started(&id).await }))
-            .await
-            .map_err(stopped)?
-    }
-
-    pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
-        if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-            let mut state = slot.take().expect("the sync state is available");
-            let submission = submission.clone();
-            let result = state.submitted(&submission).await;
-            slot.put(state);
-            return result;
-        }
-        let submission = submission.clone();
-        self.state().await?
-            .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
+            .run(move |state| {
+                Box::pin(async move { state.submitted(prepared, original_digest).await })
+            })
             .await
             .map_err(stopped)?
     }
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
         if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+            let slot = self
+                .sync_state
+                .as_ref()
+                .expect("sync mode has a sync_state");
             let mut state = slot.take().expect("the sync state is available");
             let id = request_id.to_owned();
             let note = note.to_owned();
@@ -887,8 +1031,11 @@ impl GateLog {
         }
         let id = request_id.to_owned();
         let note = note.to_owned();
-        self.state().await?
-            .run(move |state| Box::pin(async move { state.interrupted(&id, &note).await }))
+        self.state()
+            .await?
+            .run_to_completion(move |state| {
+                Box::pin(async move { state.interrupted(&id, &note).await })
+            })
             .await
             .map_err(stopped)?
     }
@@ -973,7 +1120,6 @@ impl EventLog for GateLog {
         Box::pin(async { Ok(()) })
     }
 }
-
 
 // ----- Event page derivation from gate entries -----
 // Produces the Stored<SessionEvent> wire shape:
@@ -1380,7 +1526,10 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
 
         let model_str = model_str?;
         if let Ok(claude_model) = model_str.parse::<ClaudeModel>() {
-            let input_tokens = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+            let input_tokens = usage
+                .get("input_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
             let cache_read_input_tokens = usage
                 .get("cache_read_input_tokens")
                 .or_else(|| usage.get("cached_input_tokens"))
@@ -1428,10 +1577,16 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
         }
 
         if let Some(codex_model) = Model::known(model_str) {
-            if matches!(codex_model, Model::Custom(_) | Model::DaybreakBlue) {
+            if matches!(
+                codex_model,
+                Model::Custom(_) | Model::DaybreakBlue | Model::Sol60
+            ) {
                 return None;
             }
-            let raw_input = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+            let raw_input = usage
+                .get("input_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
             let output_tokens = usage
                 .get("output_tokens")
                 .and_then(Json::as_u64)
@@ -1480,7 +1635,10 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             model_str,
             GeminiTokens {
                 input_tokens: {
-                    let raw_input = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+                    let raw_input = usage
+                        .get("input_tokens")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0);
                     let cached = usage
                         .get("cached_input_tokens")
                         .and_then(Json::as_u64)
@@ -1651,11 +1809,13 @@ fn derive_events(
     let at = now();
     let base = seq.saturating_mul(SUB);
     match fact {
-        Fact::Input(input @ Input {
-            turn,
-            kind: InputKind::Prompt,
-            ..
-        }) => {
+        Fact::Input(
+            input @ Input {
+                turn,
+                kind: InputKind::Prompt,
+                ..
+            },
+        ) => {
             let cursor0 = seq.saturating_mul(SUB);
             let cursor1 = cursor0.saturating_add(1);
             let mut events = Vec::with_capacity(2);
@@ -1709,9 +1869,7 @@ fn derive_events(
             );
             vec![body.map(|body| logged(base, Some(turn), at, body))]
         }
-        Fact::ModelOut(model_out @ ModelOut {
-            turn, response, ..
-        }) => {
+        Fact::ModelOut(model_out @ ModelOut { turn, response, .. }) => {
             let response_json = match response {
                 Value::Inline(v) => v,
                 _ => return Vec::new(),
@@ -1784,7 +1942,12 @@ fn derive_events(
             vec![body.map(|body| logged(base, turn.as_deref(), at, body))]
         }
         Fact::EffectResult(FactEffectResult {
-            call_id, output, duration_ns, status, tool, structured_result,
+            call_id,
+            output,
+            duration_ns,
+            status,
+            tool,
+            structured_result,
         }) => {
             let output_value = match output {
                 Value::Inline(v) => v,
@@ -1815,8 +1978,7 @@ fn derive_events(
                         },
                     );
                     events.push(
-                        call_body
-                            .map(|body| logged(base.saturating_add(offset), turn, at, body)),
+                        call_body.map(|body| logged(base.saturating_add(offset), turn, at, body)),
                     );
                     let result_body = raw(&TextResult {
                         text: nested.output.as_deref(),
@@ -1863,14 +2025,18 @@ fn derive_events(
                     parent_call_id: None,
                 },
             );
-            events.push(
-                body.map(|body| logged(base.saturating_add(offset), turn, at, body)),
-            );
+            events.push(body.map(|body| logged(base.saturating_add(offset), turn, at, body)));
             events
         }
         Fact::Marker(Marker::Status {
             turn,
-            status: TurnStatus::Finished { last, outcome, result, cost_usd },
+            status:
+                TurnStatus::Finished {
+                    last,
+                    outcome,
+                    result,
+                    cost_usd,
+                },
         }) => {
             let status_str = match outcome {
                 FactOutcome::Completed => "completed",
@@ -1894,7 +2060,10 @@ fn derive_events(
             vec![body.map(|body| logged(event_cursor, Some(turn), at, body))]
         }
         Fact::Marker(Marker::ContextNotice {
-            turn, role, text, after_model_call_index,
+            turn,
+            role,
+            text,
+            after_model_call_index,
         }) => {
             let mapped_after = after_model_call_index.map(|index| {
                 if paging.answering.as_deref() == Some(turn.as_str()) {
@@ -1910,14 +2079,20 @@ fn derive_events(
             let body = event_body(
                 "context.notice",
                 &ContextNoticePayload {
-                    role, text,
+                    role,
+                    text,
                     after_model_call_index: mapped_after,
                 },
             );
             vec![body.map(|body| logged(base, Some(turn), at, body))]
         }
         Fact::Marker(Marker::RunConfig {
-            turn, model, orchestration, transport, effort, websocket_url,
+            turn,
+            model,
+            orchestration,
+            transport,
+            effort,
+            websocket_url,
         }) => {
             let body = event_body(
                 "run.started",
@@ -1995,11 +2170,18 @@ impl GateLog {
         let wanted = request_id.to_owned();
         let found = self
             .facts
-            .visit_from(0, Some(request_id), Archived::default(), move |held, _, fact| {
-                held.visited(&wanted, fact)
-            })
+            .visit_from(
+                0,
+                Some(request_id),
+                Archived::default(),
+                move |held, _, fact| held.visited(&wanted, fact),
+            )
             .await?;
-        if found.prompt.as_ref().is_some_and(|prompt| prompt.first.is_none()) {
+        if found
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.first.is_none())
+        {
             let wanted = request_id.to_owned();
             let index = self
                 .facts
@@ -2083,7 +2265,12 @@ impl Archived {
                 if turn == wanted && self.prompt.is_some() =>
             {
                 match status {
-                    TurnStatus::Finished { outcome, last, result, .. } => {
+                    TurnStatus::Finished {
+                        outcome,
+                        last,
+                        result,
+                        ..
+                    } => {
                         self.state = Some(state_of(outcome));
                         self.note = None;
                         self.last = Some(*last);
@@ -2294,8 +2481,7 @@ impl Paging {
 
     fn estimated_cost(&self, turn: &str) -> Option<f64> {
         let cost = self.costs.get(turn)?;
-        (cost.calls > 0 && !cost.unpriced)
-            .then(|| UsdAmount::from_nano_usd(cost.nano_usd).as_f64())
+        (cost.calls > 0 && !cost.unpriced).then(|| UsdAmount::from_nano_usd(cost.nano_usd).as_f64())
     }
 
     fn settle(&mut self, fact: &StoredFact) {
@@ -2351,9 +2537,11 @@ impl TurnLog for GateLog {
         let id = request_id.to_owned();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    Ok(state.position(&id).map(|index| state.turns[index].clone()))
-                }).await;
+                return self
+                    .with_sync(|state| {
+                        Ok(state.position(&id).map(|index| state.turns[index].clone()))
+                    })
+                    .await;
             }
             let held = self
                 .state()
@@ -2367,6 +2555,7 @@ impl TurnLog for GateLog {
                 .map_err(stopped)?;
             match held {
                 Some(record) => Ok(Some(record)),
+                None if self.mode == LogMode::SyncDurable => Ok(None),
                 None if sim::mutated(sim::Mutation::ArchivedTurnUnread) => Ok(None),
                 None => match self.archived(request_id).await? {
                     Some(record) => Ok(Some(record)),
@@ -2379,11 +2568,19 @@ impl TurnLog for GateLog {
     fn pending(&self) -> Logged<'_, Vec<TurnRecord>> {
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    Ok(state.turns.iter().filter(|r| !r.state.is_terminal()).cloned().collect())
-                }).await;
+                return self
+                    .with_sync(|state| {
+                        Ok(state
+                            .turns
+                            .iter()
+                            .filter(|r| !r.state.is_terminal())
+                            .cloned()
+                            .collect())
+                    })
+                    .await;
             }
-            self.state().await?
+            self.state()
+                .await?
                 .run(|state| {
                     Box::pin(async move {
                         state
@@ -2401,14 +2598,20 @@ impl TurnLog for GateLog {
 
     fn start<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
         Box::pin(async move {
-            let result = self.started_unacked(request_id).await;
-            self.acknowledge_started(&result).await?;
-            result
+            let started = self.start_turn(request_id, self.start_mode()).await?;
+            if self.acknowledges && started.is_some() {
+                if self.mode == LogMode::Sync {
+                    self.acknowledged(request_id).await?;
+                } else {
+                    Self::crash_window().await;
+                }
+            }
+            Ok(started)
         })
     }
 
     fn start_unacked<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
-        Box::pin(self.started_unacked(request_id))
+        Box::pin(self.start_turn(request_id, StartMode::Deferred))
     }
 
     fn acknowledge(&self) -> Logged<'_, ()> {
@@ -2434,14 +2637,20 @@ impl TurnLog for GateLog {
         let fields = fields.clone();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let slot = self
+                    .sync_state
+                    .as_ref()
+                    .expect("sync mode has a sync_state");
                 let mut sh = slot.take().expect("the sync state is available");
                 let result = sh.finished(&id, state, &fields).await;
                 slot.put(sh);
                 return result;
             }
-            self.state().await?
-                .run(move |held| Box::pin(async move { held.finished(&id, state, &fields).await }))
+            self.state()
+                .await?
+                .run_to_completion(move |held| {
+                    Box::pin(async move { held.finished(&id, state, &fields).await })
+                })
                 .await
                 .map_err(stopped)?
         })
@@ -2456,13 +2665,17 @@ impl TurnLog for GateLog {
         let fields = fields.clone();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let slot = self
+                    .sync_state
+                    .as_ref()
+                    .expect("sync mode has a sync_state");
                 let mut sh = slot.take().expect("the sync state is available");
                 let result = sh.cancelled(&id, &fields).await;
                 slot.put(sh);
                 return result;
             }
-            self.state().await?
+            self.state()
+                .await?
                 .run(move |state| Box::pin(async move { state.cancelled(&id, &fields).await }))
                 .await
                 .map_err(stopped)?
@@ -2502,13 +2715,17 @@ impl TurnLog for GateLog {
         let digest = digest.to_owned();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let slot = self
+                    .sync_state
+                    .as_ref()
+                    .expect("sync mode has a sync_state");
                 let mut sh = slot.take().expect("the sync state is available");
                 let result = sh.withdrawn(&id, &digest).await;
                 slot.put(sh);
                 return result;
             }
-            self.state().await?
+            self.state()
+                .await?
                 .run(move |state| Box::pin(async move { state.withdrawn(&id, &digest).await }))
                 .await
                 .map_err(stopped)?
@@ -2587,6 +2804,7 @@ async fn admitted(
     prompt: Prompt,
     start: bool,
 ) -> nanocode_agent_core::Result<TurnAdmission> {
+    log.settle_rejected_input(Some(&request_id)).await?;
     let submission = Submission {
         request_id,
         prompt,
@@ -2616,7 +2834,12 @@ async fn admitted(
     if start {
         TurnLog::start(log, &submission.request_id)
             .await
-            .map_err(turn_error)?;
+            .map_err(turn_error)?
+            .ok_or_else(|| {
+                turn_error(StoreError::NotCommitted(
+                    "the turn is no longer pending".into(),
+                ))
+            })?;
     }
     Ok(TurnAdmission::Run)
 }
@@ -2669,7 +2892,10 @@ impl DurableTurns for GateTurns {
         let log = Arc::clone(&self.log);
         Box::pin(async move {
             let (state, fields) = match ending {
-                TurnEnding::Completed { final_message, usage } => {
+                TurnEnding::Completed {
+                    final_message,
+                    usage,
+                } => {
                     let mut fields = Map::new();
                     fields.insert("final_message".to_owned(), Json::String(final_message));
                     if let Some(usage) = usage {
@@ -2690,6 +2916,7 @@ impl DurableTurns for GateTurns {
             };
             TurnLog::finish(&*log, &request_id, state, &fields)
                 .await
+                .inspect_err(|_| log.facts.note_rejected(request_id))
                 .map(drop)
                 .map_err(turn_error)
         })
@@ -2707,8 +2934,6 @@ impl DurableTurns for GateTurns {
     }
 }
 
-
-
 fn finished_error(result: &RawValue) -> Option<String> {
     #[derive(Deserialize)]
     struct ErrorField {
@@ -2721,17 +2946,14 @@ fn finished_error(result: &RawValue) -> Option<String> {
 }
 
 fn finished_cost_usd(fields: &Map<String, Json>) -> Option<f64> {
-    fields
-        .get("cost_usd")
-        .and_then(Json::as_f64)
-        .or_else(|| {
-            fields
-                .get("ok")
-                .and_then(|ok| ok.get("usage"))
-                .and_then(|usage| usage.get("estimated_cost"))
-                .and_then(|cost| cost.get("usd"))
-                .and_then(|usd| usd.as_f64().or_else(|| usd.as_str()?.parse::<f64>().ok()))
-        })
+    fields.get("cost_usd").and_then(Json::as_f64).or_else(|| {
+        fields
+            .get("ok")
+            .and_then(|ok| ok.get("usage"))
+            .and_then(|usage| usage.get("estimated_cost"))
+            .and_then(|cost| cost.get("usd"))
+            .and_then(|usd| usd.as_f64().or_else(|| usd.as_str()?.parse::<f64>().ok()))
+    })
 }
 
 #[cfg(test)]

@@ -816,6 +816,8 @@ pub struct Registry {
     pub(super) spawn_policy: Atom<crate::SpawnPolicy>,
 }
 
+type DeliveredFacts = std::collections::BTreeSet<(String, String, String)>;
+
 #[derive(Clone, Default)]
 struct JournalClaims {
     restored: nanocode_sync::Map<String, RestorationOutcome>,
@@ -825,7 +827,7 @@ struct JournalClaims {
     hosts: nanocode_sync::Map<String, Arc<crate::facts::Host>>,
     sends: nanocode_sync::Map<(String, MessageId), (String, String)>,
     open: nanocode_sync::Map<String, (String, serde_json::Value)>,
-    delivered: nanocode_sync::Map<String, Arc<std::collections::BTreeSet<(String, String, String)>>>,
+    delivered: nanocode_sync::Map<String, Arc<DeliveredFacts>>,
     spawn_ops: nanocode_sync::Map<String, u64>,
 }
 
@@ -1172,13 +1174,15 @@ impl NoticeOutcome {
                 }
                 AgentEventKind::ModelCallCompleted if carrying_call.is_some() => {
                     if let Ok(call) = event.decode_payload::<ModelCallCompleted>()
-                        && carrying_call
-                            .as_ref()
-                            .is_some_and(|(idx, tid)| *idx == call.call_index && tid == &call.turn_id)
+                        && carrying_call.as_ref().is_some_and(|(idx, tid)| {
+                            *idx == call.call_index && tid == &call.turn_id
+                        })
                     {
                         let received = carried.iter().any(|(cid, tid)| {
                             tid == &call.turn_id && call.tool_results.iter().any(|id| id == cid)
-                        }) || crate::sim::mutated(crate::sim::Mutation::WaitReadsOmittedCarrier);
+                        }) || crate::sim::mutated(
+                            crate::sim::Mutation::WaitReadsOmittedCarrier,
+                        );
                         if received {
                             return Self::Read;
                         }
@@ -2967,9 +2971,10 @@ impl RegistryState {
         })?;
         self.next_access = self.next_access.wrapping_add(1);
         target.last_used = self.next_access;
-        let message = scope
-            .messages
-            .prepare(from, to, priority, purpose, in_reply_to, body, minted)?;
+        let message =
+            scope
+                .messages
+                .prepare(from, to, priority, purpose, in_reply_to, body, minted)?;
         Ok(PreparedMessage {
             root_session_id,
             message,
@@ -3495,7 +3500,11 @@ pub fn completion_coalesce_delay_for_sim(elapsed: Duration) -> Duration {
 
 const IDLE_WAIT_LIMIT: u32 = 2;
 
-fn board_status(board: &crate::coordination::BoardAgents, id: AgentId, status: &mut AgentStatus) -> bool {
+fn board_status(
+    board: &crate::coordination::BoardAgents,
+    id: AgentId,
+    status: &mut AgentStatus,
+) -> bool {
     if matches!(
         status,
         AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
@@ -3642,7 +3651,10 @@ impl Registry {
         }
     }
 
-    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::coordination::Coordination>>) {
+    pub fn set_coordination(
+        &self,
+        coordination: Option<Arc<dyn crate::coordination::Coordination>>,
+    ) {
         if let (Some(next), Some(this)) = (&coordination, self.this.get()) {
             next.attach(Weak::clone(this));
         }
@@ -3901,7 +3913,7 @@ impl Registry {
             revision,
         )
         .await
-            .map_err(std::io::Error::other)
+        .map_err(std::io::Error::other)
     }
 
     fn facts_remote(&self, session_id: &str) {
@@ -5696,17 +5708,11 @@ impl Registry {
                 error.push_str("\n\n");
                 error.push_str(&evidence);
             }
-            session.status = AgentStatus::Failed { error };
             session.resume_attempts = 0;
             session.in_flight_calls = Vec::new();
             session.in_flight_omitted = 0;
             session.in_flight_progress = durable::OmittedProgress::default();
-            let settled = session.next_instruction_revision;
-            session.settled_revision = Some(settled);
-            let completion = session.descriptor.parent.is_none().then_some(settled);
-            if let Some(revision) = completion {
-                session.settle_completion(revision);
-            }
+            let completion = session.fail_to_start(session.next_instruction_revision, error);
             Some((
                 session.status.clone(),
                 completion,
@@ -6977,9 +6983,7 @@ impl Registry {
         }
         match self.store_for(root) {
             Some(store) => store.pending_turn(session_id).await,
-            None => Ok(self
-                .claims
-                .update(|claims| claims.open.remove(session_id))),
+            None => Ok(self.claims.update(|claims| claims.open.remove(session_id))),
         }
     }
 
@@ -7023,7 +7027,6 @@ impl Registry {
         recovered: Option<u64>,
         context: Option<&AgentContext>,
     ) -> Option<StartedTurn> {
-        let recovering = recovered.is_some();
         let root = root_session_id.to_owned();
         let context = context.cloned();
         let (started, descriptor) = self
@@ -7050,12 +7053,14 @@ impl Registry {
                         next
                     };
 
-                    let delegated = std::mem::take(&mut session.delegated_turn);
-                    let completed =
-                        !delegated && matches!(session.status, AgentStatus::Completed { .. });
-                    if completed || !recovering {
-                        session.follow_up_output =
-                            completed.then(|| session.last_output.clone()).flatten();
+                    if std::mem::take(&mut session.delegated_turn) {
+                        session.follow_up_output = None;
+                    } else if let AgentStatus::Completed { output } = &session.status {
+                        session.follow_up_output = Some(output.clone());
+                    } else if recovered.is_none()
+                        && crate::sim::mutated(crate::sim::Mutation::MessageResumeDropsResult)
+                    {
+                        session.follow_up_output = None;
                     }
                     if !matches!(session.status, AgentStatus::Interrupted) {
                         session.in_flight_calls = Vec::new();
@@ -7122,22 +7127,17 @@ impl Registry {
                     .get_mut(&root)
                     .and_then(|scope| scope.sessions.get_mut(&id))?;
                 let turn_revision = session.turn.take().map(|turn| turn.revision);
-                if !matches!(session.status, AgentStatus::Closing | AgentStatus::Closed) {
-                    session.status = AgentStatus::Failed { error };
-                }
                 let settled = turn_revision.unwrap_or_else(|| {
                     let next = session.next_instruction_revision.saturating_add(1);
                     session.next_instruction_revision = next;
                     next
                 });
-                session.settled_revision = Some(settled);
-                let completion = (session.status.wakes_parent()
-                    && session.descriptor.parent.is_none())
-                .then_some(settled);
-                if let Some(revision) = completion {
-                    session.settle_completion(revision);
-                }
-                Some((session.status.clone(), completion, Arc::clone(&session.marks)))
+                let completion = session.fail_to_start(settled, error);
+                Some((
+                    session.status.clone(),
+                    completion,
+                    Arc::clone(&session.marks),
+                ))
             })
             .await;
         let Some((status, completion, lane)) = settled else {
@@ -8671,8 +8671,7 @@ impl Registry {
             && let Some(host) = self
                 .claims
                 .read(|claims| claims.hosts.get(root_session_id).cloned())
-            && let Err(error) =
-                crate::facts::record_dropped(&*host.logs, to, id.value()).await
+            && let Err(error) = crate::facts::record_dropped(&*host.logs, to, id.value()).await
         {
             nanocode_trace::warn!(%error, root_session_id, %id, "could not record a dropped subagent message");
         }
@@ -9848,6 +9847,26 @@ impl ChildSession {
         }
     }
 
+    fn fail_to_start(&mut self, revision: u64, error: String) -> Option<u64> {
+        let follow_up = self.follow_up_output.take();
+        if !matches!(self.status, AgentStatus::Closing | AgentStatus::Closed) {
+            if let Some(output) = follow_up
+                && !crate::sim::mutated(crate::sim::Mutation::FailedStartDropsResult)
+            {
+                self.status = AgentStatus::Completed { output };
+                return self.completion.revision();
+            }
+            self.status = AgentStatus::Failed { error };
+        }
+        self.settled_revision = Some(revision);
+        let completion =
+            (self.status.wakes_parent() && self.descriptor.parent.is_none()).then_some(revision);
+        if let Some(revision) = completion {
+            self.settle_completion(revision);
+        }
+        completion
+    }
+
     pub(super) fn settle_completion(&mut self, revision: u64) {
         let parked = self
             .cancelled_revision
@@ -9917,7 +9936,10 @@ impl SubagentControl {
         self.registry.set_queued_spawns(queued);
     }
 
-    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::coordination::Coordination>>) {
+    pub fn set_coordination(
+        &self,
+        coordination: Option<Arc<dyn crate::coordination::Coordination>>,
+    ) {
         self.registry.set_coordination(coordination);
     }
 
@@ -9951,7 +9973,11 @@ impl SubagentControl {
         self.registry.keep_facts(root_session_id, host);
     }
 
-    pub async fn reopen_facts(&self, root_session_id: &str, resume: bool) -> std::io::Result<usize> {
+    pub async fn reopen_facts(
+        &self,
+        root_session_id: &str,
+        resume: bool,
+    ) -> std::io::Result<usize> {
         let parent = self.facts_parent(root_session_id)?;
         let tree = if resume {
             crate::tools::reopen_facts(&parent, &self.registry, root_session_id).await
