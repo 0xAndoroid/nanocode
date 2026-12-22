@@ -1399,7 +1399,7 @@ impl State {
         let context = cursor.snapshot.context.take();
         self.restore_snapshot(&mut conversation, std::mem::take(&mut cursor.snapshot))
             .await
-            .map_err(recovery_error)?;
+            .map_err(reopen)?;
         self.merge_developer_notices(policy, operation, &mut cursor.developer_notice_ids)
             .await?;
         if let Some(kept) = &context
@@ -2178,7 +2178,7 @@ impl State {
                 Some(&self.blob_sizes),
             )
             .await?;
-            self.restore_tasks(receipt.tasks).map_err(recovery_error)?;
+            self.restore_tasks(receipt.tasks).map_err(reopen)?;
             self.discovered
                 .update(|discovered| discovered.extend(receipt.discovered.iter().cloned()));
             return Ok((receipt.result, None));
@@ -3997,11 +3997,22 @@ pub(super) fn candidate_id(kind: &str) -> String {
     format!("claude-{kind}-{}", nanocode_platform::uuid_v4())
 }
 
+pub(super) fn reopen_on_retry(error: NanocodeError) -> NanocodeError {
+    match error.execution_policy_disposition() {
+        Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry) => reopen(error),
+        _ => error,
+    }
+}
+
 pub(super) fn recovery_error(error: impl std::fmt::Display) -> NanocodeError {
+    reopen(provider_error(error))
+}
+
+fn reopen(error: NanocodeError) -> NanocodeError {
     NanocodeError::execution_policy_with_disposition(
         "Claude recovery",
         nanocode_agent_core::ExecutionPolicyDisposition::Reopen,
-        provider_error(error),
+        error,
     )
 }
 
@@ -4373,6 +4384,21 @@ impl State {
             .task_snapshot()?
             .map(|tasks| (fresh_tasks(&tasks), tasks)))
     }
+}
+
+#[test]
+fn turn_end_reopens_without_losing_the_durability_reason() {
+    use crate::durability_rt::{StoreError, agent_store_error};
+    let error = agent_store_error(StoreError::NotCommitted("storage detail".into()));
+    let error = reopen_on_retry(error);
+    assert_eq!(
+        error.execution_policy_disposition(),
+        Some(nanocode_agent_core::ExecutionPolicyDisposition::Reopen)
+    );
+    assert_eq!(
+        error.failure_reason(),
+        nanocode_types::events::RunFailureReason::Durability
+    );
 }
 
 #[cfg(test)]

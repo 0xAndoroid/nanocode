@@ -16,9 +16,9 @@ pub use data::{
     ContextNotice, EventUsage, ModelCallCompleted, ModelCallFailed, ModelCallPipeline,
     ModelCallStarted, ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed,
     ModelWarmupStarted, RateLimitBucket, RateLimitObserved, ReasoningEvent, ReasoningSummaryDelta,
-    RefusalFallback, RunError, RunEvent, RunMetrics, RunNotice, RunStarted, RunStatus, RunSteered,
-    RunTerminal, StreamStart, TextDeltaRef, ToolCall, ToolEvent, ToolInputDelta, ToolNotification,
-    ToolResultEvent, ToolStatus, TransportEvent,
+    RefusalFallback, RunError, RunEvent, RunFailureReason, RunMetrics, RunNotice, RunStarted,
+    RunStatus, RunSteered, RunTerminal, StreamStart, TextDeltaRef, ToolCall, ToolEvent,
+    ToolInputDelta, ToolNotification, ToolResultEvent, ToolStatus, TransportEvent,
 };
 pub use observed::{MessagePhases, ModelRetries, Retry, Shown, Streaming};
 pub use payload::{AgentOutput, EventPayload, exact_json, exact_raw_value};

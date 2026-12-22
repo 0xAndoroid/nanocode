@@ -1,3 +1,4 @@
+use nanocode_types_core::events::RunFailureReason;
 use std::sync::Arc;
 use std::{io, path::PathBuf};
 
@@ -305,6 +306,59 @@ impl From<nanocode_tool_contracts::ToolsBuildError> for NanocodeError {
 }
 
 impl NanocodeError {
+    #[must_use]
+    pub fn failure_reason(&self) -> RunFailureReason {
+        match self {
+            Self::Shutdown(source) => source.failure_reason(),
+            Self::ExecutionPolicy {
+                layer: "durability",
+                ..
+            } => RunFailureReason::Durability,
+            Self::ExecutionPolicy {
+                layer: "tool host interrupted",
+                ..
+            }
+            | Self::Tools(_) => RunFailureReason::Tools,
+            Self::ExecutionPolicy { source, .. } => source
+                .downcast_ref::<Self>()
+                .map_or(RunFailureReason::ExecutionPolicy, Self::failure_reason),
+            Self::ExecutionPolicyNotConfigured
+            | Self::ExecutionPolicyOwnerStopped
+            | Self::InvalidExecutionPolicy(_)
+            | Self::ExecutionPolicyCapabilityUnsupported { .. }
+            | Self::ExecutionPolicyBranchUnsupported { .. }
+            | Self::ExecutionPayload(_) => RunFailureReason::ExecutionPolicy,
+            Self::UnresolvedCompaction { .. }
+            | Self::CompactionFailed { .. }
+            | Self::BeforeCompactionFailed(_) => RunFailureReason::Compaction,
+            Self::Response(_) | Self::MalformedResponse { .. } => RunFailureReason::Provider,
+            Self::AgentStopped => RunFailureReason::AgentStopped,
+            Self::TurnCancelled => RunFailureReason::Cancelled,
+            Self::TurnStopped => RunFailureReason::TurnStopped,
+            Self::Event(_) => RunFailureReason::Event,
+            Self::Backend { .. } | Self::BackendContract { .. } => RunFailureReason::Backend,
+            Self::ReplayedExecutionFailed(_) | Self::ReplayedCheckpointUnavailable => {
+                RunFailureReason::Replay
+            }
+            Self::InvalidRequest(_)
+            | Self::ResolveWorkspace { .. }
+            | Self::WorkspaceNotDirectory { .. }
+            | Self::WorkspaceNotUtf8 { .. }
+            | Self::WorkspaceChanged { .. }
+            | Self::InvalidAttemptState { .. }
+            | Self::SerializePromptPrefix(_)
+            | Self::TurnNotSteerable
+            | Self::SteerQueueFull
+            | Self::TurnNotCancellable
+            | Self::ForkBeforeCompletedTurn
+            | Self::CheckpointLineageMismatch
+            | Self::InvalidCheckpoint(_)
+            | Self::CheckpointFamilyMismatch { .. }
+            | Self::UnsupportedCapability { .. }
+            | Self::TokioRuntimeUnavailable => RunFailureReason::Other,
+        }
+    }
+
     #[doc(hidden)]
     pub fn backend<E>(backend: &'static str, source: E) -> Self
     where

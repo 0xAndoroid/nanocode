@@ -197,16 +197,25 @@ impl ModelRun {
             .emit(AgentEventKind::RunError, RunError { message: &message })?;
         let usage = self.stats.turn_usage();
         record_turn_usage(&nanocode_trace::Span::current(), &usage);
+        self.emit_prestart_failure("cancelled", error, &usage)
+    }
+
+    fn emit_prestart_failure(
+        &self,
+        status: &'static str,
+        error: &NanocodeError,
+        usage: &crate::usage::TurnUsage,
+    ) -> Result<()> {
         self.events.emit(
             AgentEventKind::RunFailed,
             terminal_payload(
-                "cancelled",
+                (status, Some(error)),
                 self.started_at.elapsed(),
                 &self.config,
                 self.model,
                 self.thinking,
                 &self.stats,
-                &usage,
+                usage,
             ),
         )?;
         Ok(())
@@ -251,7 +260,7 @@ impl ModelRun {
         let message = error.to_string();
         self.events
             .emit(AgentEventKind::RunError, RunError { message: &message })?;
-        self.emit_terminal("failed")
+        self.emit_prestart_failure("failed", error, &self.stats.turn_usage())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -447,10 +456,6 @@ impl ModelRun {
         Ok(())
     }
 
-    pub(crate) fn emit_terminal(&self, status: &'static str) -> Result<()> {
-        self.emit_terminal_with_error(status, None)
-    }
-
     pub(crate) fn emit_terminal_with_error(
         &self,
         status: &'static str,
@@ -463,7 +468,7 @@ impl ModelRun {
             AgentEventKind::RunFailed
         };
         let mut payload = terminal_payload(
-            status,
+            (status, error),
             self.elapsed_before_attempt
                 .saturating_add(self.started_at.elapsed()),
             &self.config,
@@ -1657,6 +1662,35 @@ async fn withdraw_unread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_terminal_identifies_durability_without_its_source()
+    -> std::result::Result<(), serde_json::Error> {
+        let config = ModelConfig::for_sim(Model::default());
+        let stats = RunStats::default();
+        let error = NanocodeError::execution_policy_with_disposition(
+            "durability",
+            crate::ExecutionPolicyDisposition::Reopen,
+            std::io::Error::other("private storage detail"),
+        );
+        let payload = serde_json::to_value(terminal_payload(
+            ("failed", Some(&error)),
+            Duration::ZERO,
+            &config,
+            config.model,
+            config.thinking,
+            &stats,
+            &stats.turn_usage(),
+        ))?;
+        assert_eq!(payload["reason_code"], "durability");
+        assert!(!payload.to_string().contains("private storage detail"));
+        let decoded: nanocode_types::events::RunTerminal = serde_json::from_value(payload)?;
+        assert_eq!(
+            decoded.reason_code,
+            nanocode_types::events::RunFailureReason::Durability
+        );
+        Ok(())
+    }
 
     #[test]
     fn commentary_only_loop_is_capped_at_four_and_resets_on_progress() {

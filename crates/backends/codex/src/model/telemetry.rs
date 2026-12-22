@@ -454,7 +454,7 @@ impl RunStats {
 }
 
 pub(super) fn terminal_payload<'a>(
-    terminal_status: &'static str,
+    (status, error): (&'static str, Option<&crate::NanocodeError>),
     elapsed: Duration,
     config: &'a ModelConfig,
     model: crate::client::Model,
@@ -463,7 +463,8 @@ pub(super) fn terminal_payload<'a>(
     usage: &'a TurnUsage,
 ) -> TerminalPayload<'a> {
     TerminalPayload {
-        status: terminal_status,
+        status,
+        reason_code: error.map(crate::NanocodeError::failure_reason),
         model: model.as_str(),
         reasoning_mode: config.reasoning_mode.as_str(),
         effort: thinking.as_str(),
@@ -508,6 +509,8 @@ pub(super) struct RunError<'a> {
 
 #[derive(Serialize)]
 pub(super) struct TerminalPayload<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<nanocode_types::events::RunFailureReason>,
     status: &'static str,
     model: &'a str,
     reasoning_mode: &'static str,

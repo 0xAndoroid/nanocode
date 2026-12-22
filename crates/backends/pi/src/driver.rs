@@ -2272,6 +2272,7 @@ impl Inner {
                 AgentEventKind::RunFailed,
                 json!({
                     "status": "cancelled",
+                    "reason_code": NanocodeError::TurnCancelled.failure_reason(),
                     "model": self.model_name(),
                     "transport": provider.transport_label(),
                     "orchestration": FAMILY,
@@ -3088,6 +3089,7 @@ impl Inner {
                     &events,
                     AgentEventKind::RunFailed,
                     json!({
+                        "reason_code": error.failure_reason(),
                         "status": match error {
                             NanocodeError::TurnCancelled | NanocodeError::TurnStopped => "cancelled",
                             _ => "failed",
@@ -3234,6 +3236,7 @@ impl Inner {
                             AgentEventKind::RunFailed,
                             json!({
                                 "status": "cancelled",
+                                "reason_code": NanocodeError::TurnCancelled.failure_reason(),
                                 "model": model,
                                 "transport": transport,
                                 "orchestration": FAMILY,

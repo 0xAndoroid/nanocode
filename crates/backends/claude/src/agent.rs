@@ -5321,6 +5321,7 @@ async fn abandon_deferred(
         AgentEventKind::RunFailed,
         json!({
             "status": if cancelled || stopped { "cancelled" } else { "failed" },
+            "reason_code": error.failure_reason(),
             "model": state.model(),
             "effort": state.thinking().as_str(),
             "transport": "messages_sse",
@@ -7235,6 +7236,7 @@ impl State {
             kind,
             event::RunFinished {
                 status,
+                reason_code: result.as_ref().err().map(NanocodeError::failure_reason),
                 model: &self.model,
                 reasoning_mode,
                 effort,
@@ -8072,12 +8074,7 @@ impl State {
             .is_some_and(|error| error.execution_policy_disposition().is_some())
         {
             self.life.stop();
-            result = result.map_err(|error| match error.execution_policy_disposition() {
-                Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry) => {
-                    durable::recovery_error(error)
-                }
-                _ => error,
-            });
+            result = result.map_err(durable::reopen_on_retry);
         }
 
         if let Some(snapshot) = self.publish_round_boundary(conversation).await {

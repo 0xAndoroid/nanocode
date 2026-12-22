@@ -95,6 +95,11 @@ pub(super) fn emit_replayed_terminal(
         ReplayedTerminal {
             replayed: true,
             status,
+            reason_code: match status {
+                "cancelled" => Some(nanocode_types::events::RunFailureReason::Cancelled),
+                "failed" => Some(nanocode_types::events::RunFailureReason::Replay),
+                _ => None,
+            },
             model: config.model.as_str(),
             reasoning_mode: config.reasoning_mode.as_str(),
             effort: thinking.as_str(),
@@ -129,6 +134,8 @@ pub(super) fn emit_replayed_terminal(
 
 #[derive(Serialize)]
 struct ReplayedTerminal<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<nanocode_types::events::RunFailureReason>,
     replayed: bool,
     status: &'static str,
     model: &'a str,

@@ -266,6 +266,48 @@ pub enum RunStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunFailureReason {
+    Durability,
+    ExecutionPolicy,
+    Provider,
+    Tools,
+    Compaction,
+    Cancelled,
+    TurnStopped,
+    AgentStopped,
+    Replay,
+    Event,
+    Backend,
+    Other,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl RunFailureReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Durability => "durability",
+            Self::ExecutionPolicy => "execution_policy",
+            Self::Provider => "provider",
+            Self::Tools => "tools",
+            Self::Compaction => "compaction",
+            Self::Cancelled => "cancelled",
+            Self::TurnStopped => "turn_stopped",
+            Self::AgentStopped => "agent_stopped",
+            Self::Replay => "replay",
+            Self::Event => "event",
+            Self::Backend => "backend",
+            Self::Other => "other",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct EventUsage {
     pub input_tokens: u64,
@@ -324,6 +366,7 @@ pub struct RunMetrics {
 #[derive(Deserialize)]
 struct RawRunTerminal {
     status: RunStatus,
+    reason_code: Option<RunFailureReason>,
     model: String,
     #[serde(default)]
     reasoning_mode: String,
@@ -350,6 +393,8 @@ struct RawRunTerminal {
 #[serde(from = "RawRunTerminal")]
 pub struct RunTerminal {
     pub status: RunStatus,
+
+    pub reason_code: RunFailureReason,
 
     pub model: String,
 
@@ -387,6 +432,7 @@ impl From<RawRunTerminal> for RunTerminal {
         };
         Self {
             status: raw.status,
+            reason_code: raw.reason_code.unwrap_or_default(),
             model: raw.model,
             reasoning_mode: raw.reasoning_mode,
             effort: raw.effort,

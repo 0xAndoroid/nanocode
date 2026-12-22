@@ -191,23 +191,23 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
 
         let usage = result.as_ref().ok().and_then(TurnResult::usage);
         let cost = usage.and_then(TurnUsage::estimated_cost);
-        state.emit(
-            &request.events,
-            kind,
-            json!({
-                "status":status,"model":state.model(),
-                "effort":state.thinking().as_str(),
-                "transport":"messages_sse","orchestration":"claude",
-                "replayed":true,"model_calls":0,"tool_calls":0,
-                "duration_ms":0,"duration_ns":0,
-                "final_message":result.as_ref().ok().map(TurnResult::final_message),
-                "usage":event::RunUsage::from(usage),
-                "error":result.as_ref().err().map(ToString::to_string),
-                "estimated_cost":cost,
-                "cost_usd":cost.map(|cost| cost.amount().as_f64()),
-                "cost_status":usage.map_or(CostStatus::Other, TurnUsage::cost_status)
-            }),
-        );
+        let mut payload = json!({
+            "status":status,"model":state.model(),
+            "effort":state.thinking().as_str(),
+            "transport":"messages_sse","orchestration":"claude",
+            "replayed":true,"model_calls":0,"tool_calls":0,
+            "duration_ms":0,"duration_ns":0,
+            "final_message":result.as_ref().ok().map(TurnResult::final_message),
+            "usage":event::RunUsage::from(usage),
+            "error":result.as_ref().err().map(ToString::to_string),
+            "estimated_cost":cost,
+            "cost_usd":cost.map(|cost| cost.amount().as_f64()),
+            "cost_status":usage.map_or(CostStatus::Other, TurnUsage::cost_status)
+        });
+        if let Err(error) = &result {
+            payload["reason_code"] = json!(error.failure_reason());
+        }
+        state.emit(&request.events, kind, payload);
         return Ok(AdmittedTurn {
             request_id: Some(id),
             result: TurnSettled::Ready(result),
@@ -465,12 +465,7 @@ fn compact_held(
                 if settled.is_err() {
                     state.life.stop();
                 }
-                settled.map_err(|error| match error.execution_policy_disposition() {
-                    Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry) => {
-                        durable::recovery_error(error)
-                    }
-                    _ => error,
-                })?;
+                settled.map_err(durable::reopen_on_retry)?;
             }
         }
         result
@@ -482,12 +477,7 @@ fn compact_held(
                 ))
             })
             .map_err(|error| CompactionStatus::settlement_error(error, turn_usage(&usage)))
-            .map_err(|error| match error.execution_policy_disposition() {
-                Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry) => {
-                    durable::recovery_error(error)
-                }
-                _ => error,
-            })
+            .map_err(durable::reopen_on_retry)
     })
 }
 

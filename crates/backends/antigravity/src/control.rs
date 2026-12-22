@@ -43,11 +43,15 @@ pub(crate) fn candidate_id(kind: &str) -> String {
     format!("antigravity-{kind}-{}", nanocode_platform::uuid_v4())
 }
 
-pub(crate) fn recovery_error(error: impl std::fmt::Display) -> NanocodeError {
+fn invalid_checkpoint(error: serde_json::Error) -> NanocodeError {
+    recovery_error(NanocodeError::InvalidCheckpoint(error.to_string()))
+}
+
+fn recovery_error(error: NanocodeError) -> NanocodeError {
     NanocodeError::execution_policy_with_disposition(
         "antigravity recovery",
         ExecutionPolicyDisposition::Reopen,
-        NanocodeError::InvalidCheckpoint(error.to_string()),
+        error,
     )
 }
 
@@ -56,6 +60,21 @@ fn reopen(error: NanocodeError) -> NanocodeError {
         Some(ExecutionPolicyDisposition::Retry) => recovery_error(error),
         _ => error,
     }
+}
+
+#[test]
+fn resume_reopens_without_losing_the_durability_reason() {
+    use nanocode_durability::{StoreError, agent_store_error};
+    let error = agent_store_error(StoreError::NotCommitted("storage detail".into()));
+    let error = reopen(error);
+    assert_eq!(
+        error.execution_policy_disposition(),
+        Some(ExecutionPolicyDisposition::Reopen)
+    );
+    assert_eq!(
+        error.failure_reason(),
+        nanocode_types::events::RunFailureReason::Durability
+    );
 }
 
 fn stopped() -> NanocodeError {
@@ -125,6 +144,9 @@ impl Inner {
             "cost_usd": cost.map(|cost| cost.amount().as_f64()),
             "cost_status": usage.map_or(nanocode_agent_core::CostStatus::Other, TurnUsage::cost_status),
         });
+        if let Err(error) = result {
+            payload["reason_code"] = json!(error.failure_reason());
+        }
         if result.as_ref().is_err_and(is_rate_limited) {
             payload["rate_limited"] = json!(true);
         }
@@ -138,7 +160,7 @@ impl Inner {
         output: Value,
         checkpoint: Option<Value>,
     ) -> Result<TurnResult> {
-        let output: Output = serde_json::from_value(output).map_err(recovery_error)?;
+        let output: Output = serde_json::from_value(output).map_err(invalid_checkpoint)?;
         let boundary = match checkpoint {
             Some(payload) => {
                 let (payload, _) = crate::pages::hydrate(
@@ -147,6 +169,7 @@ impl Inner {
                     &mut std::collections::HashSet::new(),
                 )
                 .await
+                .map_err(agent_error)
                 .map_err(recovery_error)?;
                 let mut state = State::restored(&payload).map_err(recovery_error)?;
                 state.settle();
@@ -1002,7 +1025,7 @@ impl Inner {
         let unplaced = self.unplaced.take().unwrap_or_default();
         let Some(owner) = &self.config.durable else {
             for (id, input) in unplaced {
-                let prompt: Prompt = serde_json::from_str(&input).map_err(recovery_error)?;
+                let prompt: Prompt = serde_json::from_str(&input).map_err(invalid_checkpoint)?;
                 turn.steers.update(|steers| {
                     steers.push(Steer {
                         index: None,
@@ -1029,7 +1052,7 @@ impl Inner {
             if retained_ids.contains(id.as_str()) {
                 continue;
             }
-            let prompt: Prompt = serde_json::from_str(input).map_err(recovery_error)?;
+            let prompt: Prompt = serde_json::from_str(input).map_err(invalid_checkpoint)?;
             turn.steers.update(|steers| {
                 steers.push(Steer {
                     index: None,
@@ -1082,6 +1105,7 @@ impl Inner {
                 .await
                 .map_err(agent_error)?
                 .decode()
+                .map_err(agent_error)
                 .map_err(recovery_error)?;
             if steer.state.model_call_index.is_some()
                 && steer.state.message_id.is_none()

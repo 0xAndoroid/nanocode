@@ -66,6 +66,8 @@ impl From<Option<&TurnUsage>> for RunUsage {
 
 #[derive(Serialize)]
 pub(super) struct RunFinished<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reason_code: Option<nanocode_types::events::RunFailureReason>,
     pub(super) status: &'static str,
     pub(super) model: &'a str,
     pub(super) reasoning_mode: &'a str,
@@ -628,6 +630,7 @@ mod tests {
         });
         let finished = RunFinished {
             status: "completed",
+            reason_code: None,
             model: "claude-opus-4-6",
             reasoning_mode: "adaptive",
             effort: "high",
@@ -643,6 +646,7 @@ mod tests {
             reset_at: None,
         };
         let encoded = serde_json::to_value(&finished).expect("serialize RunFinished");
+        assert!(encoded.get("reason_code").is_none());
         assert_eq!(encoded["usage"]["input_tokens"], 1200);
         assert_eq!(encoded["usage"]["cached_input_tokens"], 300);
         assert_eq!(encoded["usage"]["cache_write_input_tokens"], 400);
@@ -663,5 +667,26 @@ mod tests {
         assert_eq!(decoded.metrics.usage.output_tokens, 250);
         assert_eq!(decoded.metrics.usage.total_tokens, 2150);
         assert_eq!(decoded.cost_usd, Some(0.01234));
+        assert_eq!(
+            decoded.reason_code,
+            nanocode_types::events::RunFailureReason::Unknown
+        );
+    }
+
+    #[test]
+    fn terminal_reason_distinguishes_other_from_an_unknown_wire_code()
+    -> Result<(), serde_json::Error> {
+        use nanocode_types::events::{RunFailureReason, RunTerminal};
+        for (code, expected) in [
+            ("other", RunFailureReason::Other),
+            ("future_code", RunFailureReason::Unknown),
+        ] {
+            let terminal: RunTerminal = serde_json::from_value(serde_json::json!({
+                "status": "failed", "model": "claude", "transport": "messages_sse",
+                "orchestration": "claude", "duration_ns": 0, "reason_code": code
+            }))?;
+            assert_eq!(terminal.reason_code, expected);
+        }
+        Ok(())
     }
 }
