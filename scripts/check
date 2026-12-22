@@ -13,6 +13,7 @@
 #   --no-sim, --plan (print the scope only).
 # The engine is 'nc-build check' (bin/nc-build, crates/runtime/build-opt), built from this worktree
 # in the fast profile, so a change to the gate checks itself. Logs: output/check/<check>.log.
+# A [profile.*.package.<spec>] selector in Cargo.toml that matches no package is red: cargo only warns and applies none of its settings.
 # Target dir: cargo's (CARGO_TARGET_DIR, else the box cargo shim's <worktree>/target, else ./target),
 # one per worktree: its .owner file names the worktree, and one owned by another worktree is refused.
 # RUSTC_WRAPPER is left as the caller has it: blank would turn the configured compiler cache off.
@@ -24,7 +25,7 @@
 set -uo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
-case " $* " in *" -h "* | *" --help "*) sed -n '2,23p' "$0"; exit 0 ;; esac
+case " $* " in *" -h "* | *" --help "*) sed -n '2,24p' "$0"; exit 0 ;; esac
 bash -n bin/nanocode-sim/cfo.sh || exit 1
 export SHIPPY_REMOTE_BUILD=0 CARGO_TERM_COLOR=never
 # python-capi's wasm32 libc++ needs clang 22 (as scripts/pin-rebuild.sh sets); an explicit NANOCODE_CC wins, else the clang-22 on PATH.
@@ -68,6 +69,14 @@ if ! ${prefix[@]+"${prefix[@]}"} cargo build --locked --profile fast -p nc-build
   printf 'FAIL engine     building nc-build failed (output/check-engine.log)\n'
   { grep -E '^error' -A5 output/check-engine.log | head -20; tail -3 output/check-engine.log; } | sed 's/^/     | /'
   printf 'RED   nanocode (engine)\n'
+  exit 1
+fi
+if dead=$(grep '^warning: profile package spec ' output/check-engine.log); then
+  count=$(grep -c '' <<<"$dead") noun=selectors
+  [ "$count" != 1 ] || noun=selector
+  printf 'FAIL profiles   %s profile package %s in Cargo.toml that cargo matched to no package and ignored\n' "$count" "$noun"
+  sed 's/^warning: /     | /' <<<"$dead"
+  printf 'RED   nanocode (profiles)\n'
   exit 1
 fi
 target=$(cargo metadata --format-version 1 --no-deps --offline 2>/dev/null | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])') || target=${CARGO_TARGET_DIR:-$root/target}
