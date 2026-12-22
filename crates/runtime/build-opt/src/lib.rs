@@ -6,3 +6,4 @@ pub mod idle;
 pub mod plan;
 pub mod schedule;
 pub mod slots;
+pub mod starved;

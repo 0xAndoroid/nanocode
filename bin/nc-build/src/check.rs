@@ -13,11 +13,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::downstream::{self, Verdict};
+use crate::{
+    downstream::{self, Verdict},
+    procfs::Processes,
+};
 use nanocode_build_opt::{
     check::{self as gate, Finished, Kind, Modules, Outcome, SimJob, Simulator, Unit},
     graph::Graph,
     plan::{self, Rules, Scope},
+    starved::Starved,
 };
 
 #[path = "../../nanocode-sim/src/main/scenarios.rs"]
@@ -30,7 +34,9 @@ const USAGE: &str = "usage: nc-build check [--full] [--base REF] [-j N] [--seeds
   cargo test --lib --bins of the crates in FULL_TESTS
   -j N: parallel jobs (default: CARGO_BUILD_JOBS, else the cores this process may run on); --seeds N: seeds per pass job (default 8, 64 with --full; a pass:M job runs at least M, a pass:M:U job in units of U seeds, a pass:M:U:S job's units get at least S seconds)
   a canary passes once a seed catches it, trying seeds 0, then 1..8, then the rest of its budget in units of 16 seeds (U seeds, 1..8 too, for a canary:N:F:U job, and at least S seconds for canary:N:F:U:S);
-  a unit that gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120, at least S for a pass:M:U:S or canary:N:F:U:S job) past its last measured time fails; logs: output/check/<check>.log
+  a unit is hung, and fails, when it gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120, at least S for a pass:M:U:S or canary:N:F:U:S job) past its last measured time,
+  counted in the unit's own time: wall time less the time it was runnable with none of its threads or child processes on a CPU (from /proc schedstat; nothing where the system reports none),
+  so a unit that blocks or spins still fails and one that waits for a CPU does not; logs: output/check/<check>.log
   --plan: print the crates line, the scenarios line and the simulator jobs, and run nothing
   --full and --downstream (that step alone): with NANOCODE_DOWNSTREAM naming a consumer list, one line per
   consumer built against this worktree, each `name source cargo [dir...]`, `name source run command` or
@@ -79,6 +85,11 @@ const FULL_TESTS: [&str; 8] = [
     "serde_core",
 ];
 const UNIT_TIMEOUT_SECS: u64 = 120;
+/// How often a running unit's scheduler accounting is read. A reading costs about 40 µs of CPU
+/// for each thread of the unit (measured: 79 µs for one thread, 431 µs for 11, 2.3 ms for 64),
+/// under 3% of a CPU at this period for a unit of 64 threads. Each time a unit's waiting passes
+/// from one task to another, up to two periods of it go uncredited.
+const UNIT_READ_PERIOD: Duration = Duration::from_millis(100);
 const HUNG_EXIT: i32 = 124;
 const SPAWN_EXIT: i32 = 127;
 const SIGNAL_EXIT: i32 = 128;
@@ -505,16 +516,29 @@ fn scope_of(full: bool, changed: &[String], graph: &Graph) -> Result<Planned, St
     }
 }
 
-fn run_unit(bin: &Path, job: &SimJob, unit: &Unit, timeout: Duration) -> (i32, String) {
+struct Ran {
+    exit: i32,
+    output: String,
+    own: Duration,
+    wall: Duration,
+}
+
+/// Runs a unit until it gives its result or has used `budget` of its own time: wall time less
+/// the time it was starved of a CPU.
+fn run(mut command: Command, budget: Duration) -> Ran {
+    let started = Instant::now();
+    let failed = |output| Ran {
+        exit: SPAWN_EXIT,
+        output,
+        own: started.elapsed(),
+        wall: started.elapsed(),
+    };
     let (mut reader, writer) = match io::pipe() {
         Ok(pipe) => pipe,
-        Err(error) => return (SPAWN_EXIT, format!("FAIL pipe: {error}")),
+        Err(error) => return failed(format!("FAIL pipe: {error}")),
     };
     let spawned = writer.try_clone().and_then(|out| {
-        Command::new(bin)
-            .arg("--seeds")
-            .arg(format!("{}..{}", unit.from, unit.upto))
-            .args(&job.flags)
+        command
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(writer)
@@ -523,37 +547,76 @@ fn run_unit(bin: &Path, job: &SimJob, unit: &Unit, timeout: Duration) -> (i32, S
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
-            return (
-                SPAWN_EXIT,
-                format!("FAIL could not start {}: {error}", bin.display()),
-            );
+            return failed(format!(
+                "FAIL could not start {}: {error}",
+                Path::new(command.get_program()).display()
+            ));
         }
     };
+    // The command holds the pipe's write end, which must close for the output to end.
+    drop(command);
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut output = Vec::new();
         let _ = reader.read_to_end(&mut output);
         let _ = sender.send(output);
     });
-    let (hung, output) = match receiver.recv_timeout(timeout) {
-        Ok(output) => (false, output),
-        Err(_) => {
-            let _ = child.kill();
-            (true, receiver.recv().unwrap_or_default())
+    let mut processes = Processes::of(child.id());
+    let mut starved = Starved::default();
+    // The wall clock is read after the scheduler's, whose answer is never more than the unit
+    // had starved by then, so the unit's own time is never understated.
+    let mut clock = || {
+        let starved = starved.read(&processes.reading());
+        let wall = started.elapsed();
+        (wall.saturating_sub(starved), wall)
+    };
+    let (result, own, wall) = loop {
+        let (own, wall) = clock();
+        let wait = budget.saturating_sub(own).min(UNIT_READ_PERIOD);
+        match receiver.recv_timeout(wait) {
+            Ok(output) => {
+                let (own, wall) = clock();
+                break (Some(output), own, wall);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if !wait.is_zero() => {}
+            Err(_) => break (None, own, wall),
         }
     };
+    let hung = result.is_none();
+    let output = result.unwrap_or_else(|| {
+        let _ = child.kill();
+        receiver.recv().unwrap_or_default()
+    });
     let exit = child.wait().map_or(SPAWN_EXIT, code);
     let output = String::from_utf8_lossy(&output).into_owned();
     if hung {
-        return (
-            HUNG_EXIT,
-            format!(
-                "FAIL hung: no result after {} s\n{output}",
-                timeout.as_secs()
+        return Ran {
+            exit: HUNG_EXIT,
+            output: format!(
+                "FAIL hung: no result after {} s of its own time ({} s of wall time, {} s of it waiting for a CPU)\n{output}",
+                budget.as_secs(),
+                wall.as_secs(),
+                (wall - own).as_secs()
             ),
-        );
+            own,
+            wall,
+        };
     }
-    (exit, output)
+    Ran {
+        exit,
+        output,
+        own,
+        wall,
+    }
+}
+
+fn run_unit(bin: &Path, job: &SimJob, unit: &Unit, budget: Duration) -> Ran {
+    let mut command = Command::new(bin);
+    command
+        .arg("--seeds")
+        .arg(format!("{}..{}", unit.from, unit.upto))
+        .args(&job.flags);
+    run(command, budget)
 }
 
 fn measured(jobs: &[SimJob], times: &str, unit: &Unit) -> Duration {
@@ -591,21 +654,21 @@ fn run_units(
                     if job.kind == Kind::Canary && caught[unit.job].load(Ordering::Acquire) {
                         continue;
                     }
-                    let started = Instant::now();
                     let cap = job
                         .unit_secs
                         .map_or(timeout, |secs| timeout.max(Duration::from_secs(secs)));
                     let budget = cap + measured(jobs, times, unit);
-                    let (exit, output) = run_unit(bin, job, unit, budget);
-                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    let outcome = gate::classify(job.kind, exit, &output);
+                    let ran = run_unit(bin, job, unit, budget);
+                    let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+                    let outcome = gate::classify(job.kind, ran.exit, &ran.output);
                     if outcome == Outcome::Caught {
                         caught[unit.job].store(true, Ordering::Release);
                     }
                     let _ = sender.send(Finished {
                         unit: *unit,
                         outcome,
-                        ms,
+                        ms: ms(ran.own),
+                        wall_ms: ms(ran.wall),
                     });
                 }
             });
@@ -1154,4 +1217,151 @@ pub fn main(args: &[String]) -> u8 {
         ),
     }
     ui.verdict(started)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use std::process::{Child, Stdio};
+    use std::{process::Command, time::Duration};
+
+    use nanocode_build_opt::starved::{Reading, Starved, Task};
+
+    use super::{HUNG_EXIT, Processes, Ran, run};
+
+    const BUDGET: Duration = Duration::from_secs(1);
+    /// Uses a CPU until the process that started it is gone, so that none outlives its test.
+    #[cfg(target_os = "linux")]
+    const SPIN: &str = "while kill -0 $PPID 2>/dev/null; do :; done";
+
+    #[cfg(target_os = "linux")]
+    struct Killed(Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Runs `unit` given a spinning command that shares one CPU with another spinner of the
+    /// same weight, and so waits for that CPU at least as long as it runs.
+    #[cfg(target_os = "linux")]
+    fn contended(unit: impl Fn(&str) -> String) -> Ran {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let allowed = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            .unwrap();
+        let cpu = allowed.trim().split([',', '-']).next().unwrap();
+        let mut rival = Command::new("taskset");
+        let _rival = Killed(rival.args(["-c", cpu, "sh", "-c", SPIN]).spawn().unwrap());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(unit(&format!("taskset -c {cpu} sh -c '{SPIN}'")));
+        run(command, BUDGET)
+    }
+
+    fn starved_ms(starved: &mut Starved, cpu_ms: (u64, u64), tasks: &[(u32, u64, bool)]) -> u128 {
+        const MS: u64 = 1_000_000;
+        let reading = Reading {
+            cpu_before_ns: cpu_ms.0 * MS,
+            tasks: tasks
+                .iter()
+                .map(|&(id, active_ms, parked)| Task {
+                    id,
+                    active_ns: active_ms * MS,
+                    parked,
+                })
+                .collect(),
+            cpu_after_ns: cpu_ms.1 * MS,
+        };
+        starved.read(&reading).as_millis()
+    }
+
+    #[test]
+    fn a_unit_that_blocks_is_hung_once_its_budget_of_wall_time_is_up() {
+        let mut unit = Command::new("sleep");
+        unit.arg("600");
+        let Ran {
+            exit, wall, own, ..
+        } = run(unit, BUDGET);
+        assert_eq!(exit, HUNG_EXIT);
+        assert!(wall - own < BUDGET / 2, "{:?}", wall - own);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_unit_that_spins_is_hung_once_it_has_run_for_its_budget_not_while_it_waits_for_a_cpu() {
+        let ran = contended(|spin| format!("exec {spin}"));
+        assert_eq!(ran.exit, HUNG_EXIT);
+        assert!(ran.own >= BUDGET, "{:?}", ran.own);
+        assert!(ran.wall - ran.own >= BUDGET / 2, "{:?}", ran.wall - ran.own);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_process_that_waits_for_a_cpu_is_not_charged_to_the_unit_either() {
+        let ran = contended(|spin| format!("{spin} >/dev/null 2>&1 & wait"));
+        assert_eq!(ran.exit, HUNG_EXIT);
+        assert!(ran.wall - ran.own >= BUDGET / 2, "{:?}", ran.wall - ran.own);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cpu_time_of_a_process_nobody_waited_for_stays_in_the_total_when_it_exits() {
+        let mut unit = Command::new("sh");
+        unit.arg("-c")
+            .arg(format!("sh -c '{SPIN}' & read line"))
+            .stdin(Stdio::piped());
+        let mut unit = Killed(unit.spawn().unwrap());
+        let mut processes = Processes::of(unit.0.id());
+        let mut seen = processes.reading();
+        while seen.cpu_before_ns == 0 {
+            assert!(!seen.tasks.is_empty());
+            seen = processes.reading();
+        }
+        drop(unit.0.stdin.take());
+        while unit.0.try_wait().unwrap().is_none() {
+            processes.reading();
+        }
+        while !processes.reading().tasks.is_empty() {}
+        assert!(processes.reading().cpu_before_ns >= seen.cpu_before_ns);
+    }
+
+    #[test]
+    fn a_unit_the_system_does_not_account_is_never_starved() {
+        let reading = Processes::of(0).reading();
+        assert_eq!(reading, Reading::default());
+        assert_eq!(Starved::default().read(&reading), Duration::ZERO);
+    }
+
+    #[test]
+    fn tasks_that_wait_together_are_starved_once_and_not_while_another_task_runs() {
+        let mut together = Starved::default();
+        assert_eq!(
+            starved_ms(&mut together, (0, 0), &[(1, 10, false), (2, 10, false)]),
+            10
+        );
+        let mut running = Starved::default();
+        assert_eq!(
+            starved_ms(&mut running, (10, 10), &[(1, 10, false), (2, 10, false)]),
+            0
+        );
+    }
+
+    #[test]
+    fn a_child_starves_on_top_of_its_parent_and_what_it_starved_outlives_it() {
+        let mut starved = Starved::default();
+        assert_eq!(starved_ms(&mut starved, (0, 0), &[(1, 5, false)]), 5);
+        assert_eq!(starved_ms(&mut starved, (0, 0), &[(1, 5, true)]), 5);
+        assert_eq!(
+            starved_ms(&mut starved, (0, 0), &[(1, 5, true), (2, 4, false)]),
+            9
+        );
+        assert_eq!(starved_ms(&mut starved, (1, 1), &[(1, 5, true)]), 9);
+        assert_eq!(starved_ms(&mut starved, (1, 1), &[(1, 8, false)]), 12);
+    }
 }

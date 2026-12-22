@@ -68,7 +68,9 @@ pub enum Outcome {
 pub struct Finished {
     pub unit: Unit,
     pub outcome: Outcome,
+    /// The unit's own time: wall time less the time it was starved of a CPU.
     pub ms: u64,
+    pub wall_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,8 +496,8 @@ pub fn report(sim: &Simulator, jobs: &[SimJob], finished: &[Finished], units: us
         .iter()
         .map(|done| {
             format!(
-                "{} {} {} {}",
-                jobs[done.unit.job].name, done.unit.from, done.unit.upto, done.ms
+                "{} {} {} {} {}",
+                jobs[done.unit.job].name, done.unit.from, done.unit.upto, done.ms, done.wall_ms
             )
         })
         .collect();

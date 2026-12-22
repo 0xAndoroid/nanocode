@@ -6,6 +6,8 @@ mod check;
 mod cli;
 #[cfg(not(target_family = "wasm"))]
 mod downstream;
+#[cfg(not(target_family = "wasm"))]
+mod procfs;
 
 #[cfg(not(target_family = "wasm"))]
 fn main() -> std::process::ExitCode {
