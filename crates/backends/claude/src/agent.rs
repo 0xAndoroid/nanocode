@@ -4725,7 +4725,7 @@ struct LiveNestedCalls<'a> {
     events: &'a AgentEventPublisher,
     model_call_index: u32,
     fallback_parent: &'a str,
-    open: Vec<(String, String, Instant)>,
+    open: Vec<(String, String, Instant, NestedToolRoute)>,
     completed: HashSet<String>,
 
     unknown: Vec<Value>,
@@ -4766,7 +4766,8 @@ impl LiveNestedCalls<'_> {
                         route,
                     ),
                 );
-                self.open.push((call_id, name, nanocode_platform::now()));
+                self.open
+                    .push((call_id, name, nanocode_platform::now(), route));
             }
             ClaudeNestedToolUpdate::Completed(call) => {
                 let Some(call_id) = call.get("call_id").and_then(Value::as_str) else {
@@ -4782,7 +4783,7 @@ impl LiveNestedCalls<'_> {
                     &call,
                     &parent,
                 );
-                self.open.retain(|(open, _, _)| open != call_id);
+                self.open.retain(|(open, ..)| open != call_id);
                 self.completed.insert(call_id.to_owned());
             }
             ClaudeNestedToolUpdate::Notification { call_id, text } => {
@@ -4801,7 +4802,7 @@ impl LiveNestedCalls<'_> {
     }
 
     fn settle_unknown(&mut self) {
-        for (call_id, tool, began) in std::mem::take(&mut self.open) {
+        for (call_id, tool, began, route) in std::mem::take(&mut self.open) {
             let parent = self.parent(&call_id);
             self.state.emit(
                 self.events,
@@ -4813,9 +4814,11 @@ impl LiveNestedCalls<'_> {
                     "outcome_unknown": true, "parent_call_id": parent,
                 }),
             );
-            self.unknown.push(json!({
-                "call_id": call_id, "parent_call_id": parent, "name": tool, "status": "unknown",
-            }));
+            if route == NestedToolRoute::Direct {
+                self.unknown.push(json!({
+                    "call_id": call_id, "parent_call_id": parent, "name": tool, "status": "unknown",
+                }));
+            }
         }
     }
 }

@@ -1496,9 +1496,6 @@ pub fn describe_tool(cell: &mut ToolCell, name: &str, arguments: &Value) {
     match name {
         "python" => {
             cell.name = "python".into();
-            if let Some(desc) = field("description") {
-                cell.title = desc;
-            }
             cell.input = match arguments {
                 Value::String(code) => code.clone(),
                 Value::Null => String::new(),

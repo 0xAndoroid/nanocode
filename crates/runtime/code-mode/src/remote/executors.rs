@@ -404,15 +404,21 @@ impl<'o> Delivered<'o> {
     }
 
     fn returned(call: &NestedToolCall) -> String {
-        let outcome = match call
-            .structured_result
-            .get("exit_code")
-            .and_then(Value::as_i64)
-        {
-            Some(code) => format!("exit code {code}"),
-            None if call.success => "returned".to_owned(),
-            None => "failed".to_owned(),
-        };
+        let result = &call.structured_result;
+        let outcome =
+            if result["outcome_unknown"] == true && call.route() == NestedToolRoute::McpDispatch {
+                "outcome unknown; do not retry".to_owned()
+            } else if result["outcome"] == "committed_result_unavailable"
+                && call.route() == NestedToolRoute::McpDispatch
+            {
+                "committed; result unavailable; do not retry".to_owned()
+            } else {
+                match result.get("exit_code").and_then(Value::as_i64) {
+                    Some(code) => format!("exit code {code}"),
+                    None if call.success => "returned".to_owned(),
+                    None => "failed".to_owned(),
+                }
+            };
         let output = match &call.output {
             crate::ToolOutputBody::Text(text) => text.clone(),
             crate::ToolOutputBody::Content(content) => content
@@ -1927,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_fails_for_disconnected_pinned_hand_and_recovers_on_attach() {
+    fn disconnected_pinned_hand_preserves_dispositions_and_recovers_on_attach() {
         let executors = CodeModeExecutors::new();
         executors.select_prompt_hand("sess-1", Some("sandbox"));
         assert!(executors.requires_hand("sess-1"));
@@ -1941,6 +1947,51 @@ mod tests {
                 .contains("hand `sandbox` selected for this session is not connected"),
             "unexpected error: {err}"
         );
+
+        let route = NestedToolRoute::McpDispatch;
+        for (structured_result, expected) in [
+            (
+                json!({"outcome_unknown":true}),
+                "outcome unknown; do not retry",
+            ),
+            (
+                json!({"outcome":"committed_result_unavailable"}),
+                "committed; result unavailable; do not retry",
+            ),
+        ] {
+            let call = NestedToolCall {
+                call_id: "py/code-m1".into(),
+                name: "mcp__alpha__echo".into(),
+                input: Value::Null,
+                output: crate::ToolOutputBody::Text(String::new()),
+                structured_result,
+                metadata: Some(
+                    serde_json::value::to_raw_value(&route.receipt(Value::Null)).unwrap(),
+                ),
+                success: false,
+                started_after_ns: 0,
+                duration_ns: 0,
+                settled_after_script: false,
+            };
+            let mut delivered = Delivered::new(None);
+            delivered.update_routed(
+                CodeModeUpdate::NestedCallStarted {
+                    call_id: &call.call_id,
+                    name: &call.name,
+                    input: &call.input,
+                },
+                route,
+            );
+            assert!(delivered.summary().contains("unknown outcome"));
+            delivered.update(CodeModeUpdate::NestedCallCompleted(&call));
+            let failure = CodeModeExecutors::failed_after(&err, &delivered);
+            let crate::ToolOutputBody::Text(summary) = failure.output else {
+                panic!()
+            };
+            assert!(summary.contains(expected));
+            assert_eq!(summary.matches(&call.name).count(), 1);
+            assert!(failure.nested_calls.is_empty());
+        }
 
         // Unpinned local session still returns Ok(vec![]).
         assert!(executors.tool_definitions("sess-local").unwrap().is_empty());

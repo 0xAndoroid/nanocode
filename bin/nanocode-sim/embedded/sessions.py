@@ -863,16 +863,20 @@ for line in sys.stdin:
                 with self.subTest(harness=harness, case=case, assign=assign), self.session(harness, mcp=args):
                     name = "mcp__sample__mixed"
                     code = f"{'r = ' if assign else ''}tools.{name}()"
-                    expected = [("tool.call", "python"), ("tool.result", "python")]
+                    expected = [("tool.call", "python"), ("tool.call", name),
+                                ("tool.result", name), ("tool.result", "python")]
                     if case == "mixed":
                         path = self.home / "native.png"
                         path.write_bytes(png_bytes(2))
                         tool, arg = ("Read", "file_path") if harness == "claude" else ("view_image", "path")
                         code += f"\nnative = tools.{tool}({arg}={str(path)!r})"
-                        expected[1:1] = [("tool.call", tool), ("tool.result", tool)]
+                        expected[-1:-1] = [("tool.call", tool), ("tool.result", tool)]
                     model = self.tool_round(harness, "python", dict(code=code))
                     self.assertEqual([(e["type"], e["payload"]["tool"]) for e in self.events
                                       if e.get("type") in ("tool.call", "tool.result")], expected)
+                    self.assertTrue(self.event_payload("tool.call", name)["mcp_dispatch"])
+                    self.assertEqual(self.tool_result(name, None), "")
+                    self.assertIsNone(self.event_payload("tool.result", name).get("structured_result"))
                     outer = self.event_payload("tool.result", "python")
                     self.assertEqual(outer["status"], "completed", str(outer)[:400])
                     if not assign:
@@ -935,12 +939,18 @@ except ToolCallError:
                     output = self.tool_round('pi', 'python', dict(code=code))
                     self.assertEqual(calls.read_text(), 'x')
                     self.assertIn('caught', output)
-                    self.assertNotIn('/code-m', json.dumps(self.events))
-                    self.assertEqual([e['payload']['tool'] for e in self.events
-                                      if e['type'] in ('tool.call', 'tool.result')], ['python', 'python'])
+                    name = 'mcp__sample__probe'
+                    self.assertEqual([(e['type'], e['payload']['tool']) for e in self.events
+                                      if e['type'] in ('tool.call', 'tool.result')],
+                                     [('tool.call', 'python'), ('tool.call', name),
+                                      ('tool.result', name), ('tool.result', 'python')])
+                    self.assertTrue(self.event_payload('tool.call', name)['mcp_dispatch'])
+                    self.assertEqual(self.tool_result(name, None, 'failed'), '')
+                    self.assertEqual(self.event_payload('tool.result', name).get('structured_result'),
+                                     {'outcome_unknown': True} if mode == 'disconnect' else None)
                     self.assertEqual(output.startswith('Tool outcome unknown. Check effects; do not automatically repeat.'),
                                      mode == 'disconnect', output[:220])
-                    self.assertEqual(self.event_payload('tool.result')['status'],
+                    self.assertEqual(self.event_payload('tool.result', 'python')['status'],
                                      'failed' if mode == 'disconnect' else 'completed')
 
     def test_python_read_document_and_image(self):
@@ -991,8 +1001,11 @@ print('x' * 9000)
                 self.assertTrue(output.startswith('Tool outcome unknown.'), output[:300])
                 self.assertIn('do not automatically repeat', output)
                 self.assertIn('xxxxxxxx', output)
-                self.assertEqual(self.event_payload('tool.result')['status'], 'failed')
-                self.assertEqual(self.event_payload('tool.call')['tool'], 'python')
+                self.assertEqual(self.event_payload('tool.result', 'python')['status'], 'failed')
+                self.assertEqual(self.event_payload('tool.call', 'python')['tool'], 'python')
+                name = 'mcp__sample__hold'
+                self.assertTrue(self.event_payload('tool.call', name)['mcp_dispatch'])
+                self.assertIn('outcome is unknown', self.tool_result(name, None, 'cancelled'))
 
     def test_shell_event_single_body(self):
         output = "a" * 60000 + "MIDDLE" + "b" * 60000

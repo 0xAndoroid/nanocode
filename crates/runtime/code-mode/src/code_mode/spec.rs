@@ -28,8 +28,6 @@ pub const PYTHON_TOOL_NAME: &str = "python";
 pub struct PythonInput {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
@@ -46,7 +44,6 @@ impl PythonInput {
         } else {
             Ok(Self {
                 code: input.to_owned(),
-                description: None,
                 timeout: None,
                 restart: false,
             })
@@ -87,10 +84,6 @@ pub fn python_parameters() -> Value {
             "code": {
                 "type": "string",
                 "description": "Python code to execute in the persistent session. The value of a final expression is printed automatically."
-            },
-            "description": {
-                "type": "string",
-                "description": "Optional short description of what this Python call does."
             },
             "timeout": {
                 "type": "number",
@@ -646,7 +639,14 @@ pub fn json_wrapper_key(source: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     #[test]
-    fn python_timeout_must_fit_the_watchdog() {
+    fn python_inputs_accept_legacy_fields_but_enforce_watchdog_limits() {
+        assert!(
+            python_parameters()["properties"]
+                .get("description")
+                .is_none()
+        );
+        let legacy = PythonInput::parse_str(r#"{"code":"pass","description":"legacy"}"#).unwrap();
+        assert_eq!(json!(legacy), json!({"code": "pass"}));
         assert!(PythonInput::parse_str(r#"{"code":"pass","timeout":1e100}"#).is_err());
         assert!(PythonInput::parse_value(&json!({"code":"pass","timeout":1e100})).is_err());
     }

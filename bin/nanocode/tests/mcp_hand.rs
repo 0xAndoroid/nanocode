@@ -301,18 +301,33 @@ impl Fixture {
                 if payload["parent_call_id"] == "py0" {
                     match event["type"].as_str() {
                         Some("tool.call") => calls.push(payload.clone()),
-                        Some("tool.result") => results.push(payload["call_id"].clone()),
+                        Some("tool.result") => results.push(payload.clone()),
                         _ => {}
                     }
                 }
             }
 
-            assert_eq!(calls.len(), 2, "{calls:?}");
-            assert_eq!(results, ["py0/code-1", "py0/code-2"]);
-            for (call, id) in calls.iter().zip(results) {
-                assert_eq!(call["tool"], "bash");
+            let expected = [
+                ("py0/code-1", "bash"),
+                ("py0/code-m2", "mcp__loopback__echo"),
+                ("py0/code-2", "bash"),
+            ];
+            assert_eq!(calls.len(), expected.len(), "{calls:?}");
+            assert_eq!(results.len(), expected.len(), "{results:?}");
+            for ((call, result), (id, name)) in calls.iter().zip(results).zip(expected) {
+                assert_eq!(call["tool"], name);
                 assert_eq!(call["call_id"], id);
-                assert!(call.get("mcp_dispatch").is_none());
+                assert_eq!(result["call_id"], id);
+                assert_eq!(result["tool"], name);
+                assert_eq!(result["status"], "completed");
+                if name == "bash" {
+                    assert!(call.get("mcp_dispatch").is_none());
+                } else {
+                    assert_eq!(call["mcp_dispatch"], true);
+                    assert_eq!(call.get("arguments"), Some(&Value::Null));
+                    assert_eq!(result["result"], "");
+                    assert!(result.get("structured_result").is_none());
+                }
             }
             assert_eq!(dispatch.running(), ["loopback"]);
             fs::write(

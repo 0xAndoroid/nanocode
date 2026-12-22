@@ -510,7 +510,10 @@ mod tests {
     }
 
     #[test]
-    fn top_level_and_nested_tool_results_redact_large_input_image_without_mutating_inputs() {
+    fn tool_results_redact_large_images_and_exclude_interrupted_mcp_from_history() {
+        #[cfg(not(target_family = "wasm"))]
+        interrupted_mcp_stays_live_only();
+
         let payload = "B".repeat(765_000);
         let data_url = format!("data:image/png;base64,{payload}");
 
@@ -606,6 +609,73 @@ mod tests {
         };
         assert_eq!(orig_blocks[0]["image_url"], data_url);
         assert_eq!(nested_call["output"][0]["image_url"], data_url);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn interrupted_mcp_stays_live_only() {
+        use super::super::{
+            AgentEventKind, AgentEventPublisher, Claude, ClaudeNestedToolUpdate, LiveNestedCalls,
+            NestedToolRoute, assemble,
+        };
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let client = crate::ClaudeClient::new(
+            nanocode_http::Client::new(),
+            "http://127.0.0.1:0",
+            "fixture",
+        );
+        let context = nanocode_home::SessionContext::new(
+            std::env::temp_dir(),
+            Default::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        );
+        let builder = Claude::builder(client, "claude-sonnet-4-6", context.into()).headless(true);
+        let (state, _agent, _) = assemble::build_inner(builder).unwrap();
+        let (events, mut stream) = AgentEventPublisher::channel("turn");
+        let mut live = LiveNestedCalls {
+            state: &state,
+            events: &events,
+            model_call_index: 0,
+            fallback_parent: "py",
+            open: Vec::new(),
+            completed: Default::default(),
+            unknown: Vec::new(),
+        };
+        let calls = [
+            ("py/code-m1", NestedToolRoute::McpDispatch),
+            ("py/code-1", NestedToolRoute::Direct),
+        ];
+        for (id, route) in calls {
+            live.publish((
+                ClaudeNestedToolUpdate::Started {
+                    call_id: id.into(),
+                    name: "mcp__alpha__echo".into(),
+                    input: Value::Null,
+                },
+                route,
+            ));
+            assert_eq!(stream.try_recv().unwrap().kind, AgentEventKind::ToolCall);
+        }
+        live.settle_unknown();
+        for (id, _) in calls {
+            let event = stream.try_recv().unwrap();
+            assert_eq!(event.kind, AgentEventKind::ToolResult);
+            let payload: Value = event.decode_payload().unwrap();
+            assert_eq!(payload["call_id"], id);
+            assert_eq!(payload["status"], "unknown");
+            assert_eq!(payload["outcome_unknown"], true);
+        }
+        assert_eq!(
+            live.unknown,
+            [json!({
+                "call_id": "py/code-1", "parent_call_id": "py", "name": "mcp__alpha__echo", "status": "unknown"
+            })]
+        );
     }
 
     #[test]
