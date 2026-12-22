@@ -419,7 +419,7 @@ impl AntigravityHarness {
             Some(state) => Some(acquire(state, spec.thinking, inherited_fast).await?),
             None => None,
         };
-        let stored = durable.as_ref().and_then(|durable| durable.stored.clone());
+        let stored = durable.as_mut().and_then(|durable| durable.stored.take());
         let pages = durable.as_mut().and_then(|durable| durable.pages.take());
         let imported = match (&stored, &spec.checkpoint) {
             (None, Some(checkpoint)) => Some(
