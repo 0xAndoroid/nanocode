@@ -37,9 +37,8 @@ def tui_once(mock):
 
 def session(mock):
     home, env = environment(mock)
-    Run(exec_argv("turn 0"), env, home).finish()
-    sessions = os.path.join(home, "sessions")
-    name = next(f for f in os.listdir(sessions) if f.endswith(".jsonl"))[: -len(".jsonl")]
+    events = map(json.loads, Run(exec_argv("--json", "turn 0"), env, home).finish().seen.splitlines())
+    name = next(event["payload"]["session_id"] for event in events if event["type"] == "session.started")
     for turn in range(1, RESUME_TURNS):
         Run(exec_argv("--resume", name, f"turn {turn}"), env, home).finish()
     return home, env, name
