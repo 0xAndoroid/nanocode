@@ -60,6 +60,7 @@ pub struct McpServer {
     pub(crate) task_inline_wait: Option<Duration>,
     pub(crate) event_sink: Option<Arc<dyn McpEventSink>>,
     pub(crate) state_store: Option<Arc<dyn McpStateStore>>,
+    pub(crate) notifications: Option<Arc<dyn McpNotificationObserver>>,
     pub(crate) secrets: Vec<(SecretUse, String)>,
     pub(crate) environment: StdioEnvironment,
 }
@@ -80,6 +81,10 @@ pub(crate) enum StdioEnvironment {
 
 pub trait McpStderrSink: Send + Sync {
     fn line(&self, server: &str, text: &str);
+}
+
+pub trait McpNotificationObserver: Send + Sync {
+    fn opened(&self) -> Arc<dyn nanocode_mcp::NotificationObserver>;
 }
 
 pub trait McpSecrets: Send + Sync {
@@ -192,6 +197,7 @@ impl McpServer {
             task_inline_wait: None,
             event_sink: None,
             state_store: None,
+            notifications: None,
             secrets: Vec::new(),
             environment: StdioEnvironment::Inherited,
         }
@@ -321,6 +327,26 @@ impl McpServer {
     #[must_use]
     pub fn event_sink(mut self, sink: Arc<dyn McpEventSink>) -> Self {
         self.event_sink = Some(sink);
+        self
+    }
+
+    pub(crate) fn session(
+        &self,
+    ) -> (
+        nanocode_mcp::Session,
+        nanocode_mcp::Outgoing,
+        nanocode_mcp::Inbound,
+    ) {
+        nanocode_mcp::Session::observed(
+            self.notifications
+                .as_ref()
+                .map(|observer| observer.opened()),
+        )
+    }
+
+    #[must_use]
+    pub fn notification_observer(mut self, observer: Arc<dyn McpNotificationObserver>) -> Self {
+        self.notifications = Some(observer);
         self
     }
 

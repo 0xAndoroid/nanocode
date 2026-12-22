@@ -168,6 +168,11 @@ pub struct ServerNotification {
     pub params: Option<Value>,
 }
 
+pub trait NotificationObserver: Send + Sync {
+    fn notified(&self, notification: &ServerNotification);
+    fn closed(&self, cause: Option<&str>);
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamFrame {
     Notification(ServerNotification),
@@ -215,9 +220,25 @@ struct Shared {
     retired: AtomicBool,
     cause: OnceLock<String>,
     server: SwapOption<InitializeResult>,
+    observer: Option<Arc<dyn NotificationObserver>>,
+    observer_closed: AtomicBool,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.close_observer();
+    }
 }
 
 impl Shared {
+    fn close_observer(&self) {
+        if let Some(observer) = &self.observer
+            && !self.observer_closed.swap(true, Ordering::AcqRel)
+        {
+            observer.closed(self.cause.get().map(String::as_str));
+        }
+    }
+
     fn take_pending(&self, id: &RequestId) -> Option<Reply> {
         let numeric = id.numeric_equivalent();
         let mut taken = None;
@@ -270,6 +291,7 @@ impl Shared {
         }
         drop(self.listeners.swap(Arc::default()));
         self.outbound.close();
+        self.close_observer();
     }
 }
 
@@ -307,6 +329,11 @@ impl Drop for PendingGuard<'_> {
 impl Session {
     #[must_use]
     pub fn new() -> (Self, Outgoing, Inbound) {
+        Self::observed(None)
+    }
+
+    #[must_use]
+    pub fn observed(observer: Option<Arc<dyn NotificationObserver>>) -> (Self, Outgoing, Inbound) {
         let (outbound, receiver) = unbounded::channel();
         let shared = Arc::new(Shared {
             outbound,
@@ -319,6 +346,8 @@ impl Session {
             retired: AtomicBool::new(false),
             cause: OnceLock::new(),
             server: SwapOption::empty(),
+            observer,
+            observer_closed: AtomicBool::new(false),
         });
         let inbound = Inbound {
             shared: Arc::downgrade(&shared),
@@ -826,6 +855,11 @@ fn dispatch_notification(shared: &Shared, method: String, params: Option<Value>)
         .cloned()
         .and_then(|value| serde_json::from_value::<RequestId>(value).ok());
     let notification = ServerNotification { method, params };
+    if let Some(observer) = &shared.observer
+        && !shared.observer_closed.load(Ordering::Acquire)
+    {
+        observer.notified(&notification);
+    }
     if let Some(id) = subscription_id
         && let Some(stream) = shared.find_stream(&id)
     {

@@ -56,12 +56,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub use config::{
-    McpPaymentManagement, McpPaymentProvider, McpPendingPayment, McpSecrets, McpServer,
-    McpStderrSink, McpToolExposure,
+    McpNotificationObserver, McpPaymentManagement, McpPaymentProvider, McpPendingPayment,
+    McpSecrets, McpServer, McpStderrSink, McpToolExposure,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use dispatch::{CommitDescriptionFn, CompactionDescriptionFn, McpCatalogObserver, McpDispatch};
 pub use embedded::McpEmbeddedTransport;
+pub use nanocode_mcp::{NotificationObserver, ServerNotification};
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_mcp_http::oauth::{McpOAuthCredentials, McpOAuthRefreshGuard, McpOAuthStore};
 pub use nanocode_mcp_http::streamable_http::{BearerConnection, BearerError, BearerSource};

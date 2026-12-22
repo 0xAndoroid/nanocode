@@ -423,7 +423,7 @@ pub(crate) async fn connect(
         (None, Some(source)) => HttpAuth::Source(source.connect().await?),
         (None, None) => HttpAuth::None,
     };
-    let (session, outgoing, inbound): (Session, Outgoing, Inbound) = Session::new();
+    let (session, outgoing, inbound) = server.session();
     streamable_http::spawn_with_sender_options(
         url.clone(),
         Arc::clone(sender),
@@ -521,7 +521,7 @@ pub(crate) async fn connect(
             if let Some(cwd) = cwd {
                 command.current_dir(cwd);
             }
-            let (session, outgoing, inbound) = Session::new();
+            let (session, outgoing, inbound) = server.session();
             let stderr = stdio::spawn(command, outgoing, inbound)
                 .map_err(|error| format!("failed to launch stdio transport: {error}"))?;
             if let Some(stderr) = stderr {
@@ -639,7 +639,7 @@ async fn connect_http_session(
     auth: HttpAuth,
     parent: &Span,
 ) -> Result<Session, McpServerError> {
-    let (session, outgoing, inbound): (Session, Outgoing, Inbound) = Session::new();
+    let (session, outgoing, inbound) = server.session();
     streamable_http::spawn_with_options(
         url.to_owned(),
         http_client,

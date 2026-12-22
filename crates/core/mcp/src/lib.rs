@@ -28,8 +28,8 @@ pub use protocol::{
     ToolAnnotations,
 };
 pub use session::{
-    Error, Inbound, Outgoing, ServerNotification, Session, StreamFrame, StreamHandle,
-    TransportError, decode_event_stream_message, decode_subscription_acknowledged,
+    Error, Inbound, NotificationObserver, Outgoing, ServerNotification, Session, StreamFrame,
+    StreamHandle, TransportError, decode_event_stream_message, decode_subscription_acknowledged,
     decode_task_notification,
 };
 pub use tasks::{
