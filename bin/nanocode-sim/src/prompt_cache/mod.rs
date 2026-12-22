@@ -63,6 +63,7 @@ pub enum PromptCacheMutation {
     ClaudeImageElisionCountsElidedMedia,
     ClaudeImageElisionUsesIndexLookup,
     ClaudeImageElisionPlanLoadsAll,
+    ClaudeImageElisionClaimsSeen,
     CodexPromptCacheRetentionDropped,
     CodexPromptCacheTtlDropped,
     CodexUnsortedToolSchemaKeys,
@@ -166,6 +167,7 @@ impl PromptCacheMutation {
         Self::ClaudeImageElisionCountsElidedMedia,
         Self::ClaudeImageElisionUsesIndexLookup,
         Self::ClaudeImageElisionPlanLoadsAll,
+        Self::ClaudeImageElisionClaimsSeen,
         Self::CodexPromptCacheRetentionDropped,
         Self::CodexPromptCacheTtlDropped,
         Self::CodexUnsortedToolSchemaKeys,
@@ -297,6 +299,7 @@ impl PromptCacheMutation {
             Self::ClaudeImageElisionCountsElidedMedia => "claude_image_elision_counts_elided_media",
             Self::ClaudeImageElisionUsesIndexLookup => "claude_image_elision_uses_index_lookup",
             Self::ClaudeImageElisionPlanLoadsAll => "claude_image_elision_plan_loads_all",
+            Self::ClaudeImageElisionClaimsSeen => "claude_image_elision_claims_seen",
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
             Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
@@ -597,6 +600,11 @@ impl PromptCacheMutation {
             Self::ClaudeImageElisionPlanLoadsAll => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::ImageElisionPlanLoadsAll,
+                );
+            }
+            Self::ClaudeImageElisionClaimsSeen => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionClaimsSeen,
                 );
             }
             Self::CodexPromptCacheRetentionDropped => {

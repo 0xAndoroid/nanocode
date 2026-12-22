@@ -1245,6 +1245,7 @@ default_table='
 1 canary_prompt_cache_claude_image_elision_counts_elided_media canary:8 --scenario prompt_cache --mutation claude_image_elision_counts_elided_media
 1 canary_prompt_cache_claude_image_elision_uses_index_lookup canary:8 --scenario prompt_cache --mutation claude_image_elision_uses_index_lookup
 1 canary_prompt_cache_claude_image_elision_plan_loads_all canary:8 --scenario prompt_cache --mutation claude_image_elision_plan_loads_all
+1 canary_prompt_cache_claude_image_elision_claims_seen canary:8 --scenario prompt_cache --mutation claude_image_elision_claims_seen
 # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and ThreadJournals in the OneLog thread scope; GateCells keeps no shared catalog.
 # model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # journal_loads_finished: OneLog-only: loading ThreadJournals in the OneLog thread scope; GateCells loads the whole cells row per session.

@@ -171,6 +171,7 @@ pub enum Mutation {
     ImageElisionCountsElidedMedia,
     ImageElisionUsesIndexLookup,
     ImageElisionPlanLoadsAll,
+    ImageElisionClaimsSeen,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -69,12 +69,17 @@ pub fn finished_turns_end(kinds: &[ElisionMessageKind]) -> usize {
 
 #[must_use]
 pub fn elision_placeholder(source: &ToolImageSource<'_>, tool_use_id: &str) -> String {
+    let history = "if you saw it then, its absence here is no reason to doubt what you said then";
     let text = match source {
         ToolImageSource::Path(path) => format!(
-            "[image omitted after its turn ended: {path} (tool call {tool_use_id}); read the file again for its current contents]"
+            "[image no longer attached now that its turn has ended: {path} \
+             (tool call {tool_use_id}); {history}; read the file again before saying \
+             anything new about it]"
         ),
         ToolImageSource::Tool(name) => format!(
-            "[image from {name} omitted after its turn ended (tool call {tool_use_id}); if it came from a file, read the file again, otherwise recapture it]"
+            "[image from {name} no longer attached now that its turn has ended \
+             (tool call {tool_use_id}); {history}; to look again, read the file it \
+             came from or recapture it]"
         ),
     };
     assert!(text.starts_with('['));

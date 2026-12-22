@@ -289,6 +289,22 @@ fn count_wire_media(wire: &Value) -> (usize, usize, usize) {
     (user_direct_images, tool_images, tool_documents)
 }
 
+fn read_placeholder(path: &str, id: &str) -> String {
+    format!(
+        "[image no longer attached now that its turn has ended: {path} (tool call {id}); \
+         if you saw it then, its absence here is no reason to doubt what you said then; \
+         read the file again before saying anything new about it]"
+    )
+}
+
+fn tool_placeholder(name: &str, id: &str) -> String {
+    format!(
+        "[image from {name} no longer attached now that its turn has ended (tool call {id}); \
+         if you saw it then, its absence here is no reason to doubt what you said then; \
+         to look again, read the file it came from or recapture it]"
+    )
+}
+
 fn check_boundary_steers_and_notices(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -501,12 +517,12 @@ fn check_boundary_steers_and_notices(
         ));
     }
     let expected_placeholders = [
-        "[image omitted after its turn ended: /tmp/diagram.png (tool call tu_read_1); read the file again for its current contents]",
-        "[image from screenshot omitted after its turn ended (tool call tu_shot_1); if it came from a file, read the file again, otherwise recapture it]",
-        "[image from fail_img omitted after its turn ended (tool call tu_err_1); if it came from a file, read the file again, otherwise recapture it]",
+        read_placeholder("/tmp/diagram.png", "tu_read_1"),
+        tool_placeholder("screenshot", "tu_shot_1"),
+        tool_placeholder("fail_img", "tu_err_1"),
     ];
     for expected in expected_placeholders {
-        if !messages_contain_text(&w_turn2, expected) {
+        if !messages_contain_text(&w_turn2, &expected) {
             return Err(format!(
                 "image_elision_boundary_a: Turn 2 missing verbatim placeholder {expected:?}"
             ));
@@ -619,10 +635,7 @@ fn check_boundary_steers_and_notices(
         return Err("image_elision_steer_after_reply: Round 2 must still carry live image".into());
     }
     if count_wire_media(&w_sar_3).1 != 0
-        || !messages_contain_text(
-            &w_sar_3,
-            "[image omitted after its turn ended: /tmp/sar.png (tool call tu_sar_1); read the file again for its current contents]",
-        )
+        || !messages_contain_text(&w_sar_3, &read_placeholder("/tmp/sar.png", "tu_sar_1"))
     {
         return Err(
             "image_elision_steer_after_reply: steer after FinalReply did not elide earlier image one round early"
@@ -734,7 +747,9 @@ fn check_boundary_steers_and_notices(
             message_floor_indices(&w_t2)
         ));
     }
-    if count_wire_media(&w_t3).1 != 0 {
+    if count_wire_media(&w_t3).1 != 0
+        || !messages_contain_text(&w_t3, &read_placeholder("/tmp/cancel.png", "tu_can_1"))
+    {
         return Err(
             "image_elision_cancelled_multiturn: Turn 3 after Turn 2 FinalReply must elide cancelled turn image"
                 .into(),
@@ -1469,7 +1484,7 @@ fn check_policy_off_parity(
     }
     let w_t2 = parse_wire(&wires_default[2].body, "off_t2")?;
     if count_wire_media(&w_t2).1 != 1
-        || messages_contain_text(&w_t2, "omitted after its turn ended")
+        || messages_contain_text(&w_t2, "no longer attached now that its turn has ended")
     {
         return Err(
             "claude_image_elision_off_still_elides: policy Off elided Turn 1 tool image".into(),
@@ -1818,10 +1833,7 @@ pub(crate) fn check_image_elision_spliced(seed: u64, digest: &mut u64) -> Result
     let w_resumed = parse_wire(&resumed_body, "spliced_resumed")?;
     let w_live = parse_wire(&live_body, "spliced_live")?;
     if count_wire_media(&w_resumed).1 != 0
-        || !messages_contain_text(
-            &w_resumed,
-            "[image omitted after its turn ended: /tmp/spliced.png (tool call tu_sp_1); read the file again for its current contents]",
-        )
+        || !messages_contain_text(&w_resumed, &read_placeholder("/tmp/spliced.png", "tu_sp_1"))
     {
         return Err("image_elision_spliced: resumed wire did not elide Turn 1 tool image".into());
     }
@@ -2156,8 +2168,8 @@ fn check_identity_mapping_with_dropped_effort_update(
         ));
     }
     let (_, tool_imgs_t4, _) = count_wire_media(&w_t4);
-    let placeholder = "[image omitted after its turn ended: /tmp/shifted.png (tool call tu_id_1); read the file again for its current contents]";
-    if tool_imgs_t4 != 0 || !messages_contain_text(&w_t4, placeholder) {
+    let placeholder = read_placeholder("/tmp/shifted.png", "tu_id_1");
+    if tool_imgs_t4 != 0 || !messages_contain_text(&w_t4, &placeholder) {
         return Err(format!(
             "claude_image_elision_uses_index_lookup: Turn 4 after dropped effort update did not elide tool image by identity (tool_imgs={tool_imgs_t4})"
         ));
@@ -2311,8 +2323,8 @@ fn check_refusal_recovery_keeps_images(
                 .into(),
         );
     }
-    let placeholder = "[image omitted after its turn ended: /tmp/refusal.png (tool call tu_ref_1); read the file again for its current contents]";
-    if count_wire_media(&w_t2).1 != 0 || !messages_contain_text(&w_t2, placeholder) {
+    let placeholder = read_placeholder("/tmp/refusal.png", "tu_ref_1");
+    if count_wire_media(&w_t2).1 != 0 || !messages_contain_text(&w_t2, &placeholder) {
         return Err(
             "image_elision_refusal_recovery: Turn 2 after recovered refusal did not elide Turn 1 image"
                 .into(),
@@ -2487,8 +2499,8 @@ fn check_index_only_non_resident_elision(
         ));
     }
     let w_t4 = parse_wire(&wires[4].body, "io_t4")?;
-    let placeholder = "[image omitted after its turn ended: /tmp/index_only.png (tool call tu_io_1); read the file again for its current contents]";
-    if count_wire_media(&w_t4).1 != 0 || !messages_contain_text(&w_t4, placeholder) {
+    let placeholder = read_placeholder("/tmp/index_only.png", "tu_io_1");
+    if count_wire_media(&w_t4).1 != 0 || !messages_contain_text(&w_t4, &placeholder) {
         return Err(
             "image_elision_index_only: cold index-only restore with FinishedTurns failed to elide Turn 1 image"
                 .into(),
@@ -2718,28 +2730,28 @@ fn check_bounded_reopen_elision_loads(
     let w_r1 = parse_wire(&wires[turns * 2].body, "bl_r1")?;
     let w_r2 = parse_wire(&wires[turns * 2 + 1].body, "bl_r2")?;
     let w_r3 = parse_wire(&wires[turns * 2 + 2].body, "bl_r3")?;
-    let early_ph = "[image omitted after its turn ended: /tmp/early_img.png (tool call tu_bl_0); read the file again for its current contents]";
-    let recent_ph = "[image omitted after its turn ended: /tmp/recent_img.png (tool call tu_bl_19); read the file again for its current contents]";
-    let reopen_ph = "[image omitted after its turn ended: /tmp/reopen_img.png (tool call tu_bl_20); read the file again for its current contents]";
+    let early_ph = read_placeholder("/tmp/early_img.png", "tu_bl_0");
+    let recent_ph = read_placeholder("/tmp/recent_img.png", "tu_bl_19");
+    let reopen_ph = read_placeholder("/tmp/reopen_img.png", "tu_bl_20");
     if count_wire_media(&w_r1).1 != 0
-        || !messages_contain_text(&w_r1, early_ph)
-        || !messages_contain_text(&w_r1, recent_ph)
+        || !messages_contain_text(&w_r1, &early_ph)
+        || !messages_contain_text(&w_r1, &recent_ph)
     {
         return Err(
             "image_elision_bounded_loads: req1 after bounded reopen lost path placeholders for non-resident paired assistants"
                 .into(),
         );
     }
-    if count_wire_media(&w_r2).1 != 1 || !messages_contain_text(&w_r2, early_ph) {
+    if count_wire_media(&w_r2).1 != 1 || !messages_contain_text(&w_r2, &early_ph) {
         return Err(
             "image_elision_bounded_loads: req2 after bounded reopen dropped open-turn image or finished placeholder"
                 .into(),
         );
     }
     if count_wire_media(&w_r3).1 != 0
-        || !messages_contain_text(&w_r3, early_ph)
-        || !messages_contain_text(&w_r3, recent_ph)
-        || !messages_contain_text(&w_r3, reopen_ph)
+        || !messages_contain_text(&w_r3, &early_ph)
+        || !messages_contain_text(&w_r3, &recent_ph)
+        || !messages_contain_text(&w_r3, &reopen_ph)
     {
         return Err(
             "image_elision_bounded_loads: req3 after bounded reopen did not elide newly finished image"

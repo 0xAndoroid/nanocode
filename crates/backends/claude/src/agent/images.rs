@@ -734,11 +734,19 @@ pub(super) fn elide_tool_result_images(
         match block {
             ContentBlock::ToolResult {
                 content: ToolResultContent::Blocks(blocks),
+                is_error,
                 ..
             } => {
                 for item in blocks.iter_mut().filter(|item| item["type"] == "image") {
                     if let Some(placeholder) = next.next() {
                         let mut text = json!({"type": "text", "text": placeholder});
+                        if *is_error == Some(true)
+                            && crate::sim::mutated(crate::sim::Mutation::ImageElisionClaimsSeen)
+                        {
+                            text["text"] = Value::String(
+                                placeholder.replace("if you saw it then,", "you saw it then, so"),
+                            );
+                        }
                         if let Some(control) = item.get("cache_control") {
                             text["cache_control"] = control.clone();
                         }
