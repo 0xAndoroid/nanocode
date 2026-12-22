@@ -6,7 +6,7 @@ use std::{
     fs::File,
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -35,6 +35,13 @@ pub use fork::ForkWrite;
 pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
 
 pub const GATES: &str = "gates.sqlite";
+
+type WriteFailureObserver = fn(&str, &StoreError);
+static WRITE_FAILURE: OnceLock<WriteFailureObserver> = OnceLock::new();
+
+pub fn set_write_failure_observer(observer: WriteFailureObserver) -> bool {
+    WRITE_FAILURE.set(observer).is_ok()
+}
 
 const HOME_BUSY: Duration = Duration::from_secs(10);
 
@@ -681,12 +688,18 @@ fn serve(
                 } else {
                     pre.and_then(|()| settled(&connection, &mut current, wanted))
                         .and_then(|()| {
-                            writer.run(&connection, access, |_| {
+                            writer.run(&connection, access, writer::Kind::Write, |_| {
                                 run(&connection, access, &statements, &reply)
                             })
                         })
                 };
                 drop(statements);
+                if access != SqlAccess::Read
+                    && let Err(error) = &outcome
+                    && let Some(report) = WRITE_FAILURE.get()
+                {
+                    report(operation, error);
+                }
                 if access != SqlAccess::Read {
                     if durable_write {
                         if outcome.is_ok() && WAL_COMMITS.get() != commits {
@@ -727,17 +740,22 @@ fn serve(
             }
             Request::IncrementalVacuum { max_pages, reply } => {
                 let commits = WAL_COMMITS.get();
-                let outcome = writer.run(&connection, SqlAccess::Autocommit, |writer| {
-                    run_incremental_vacuum(
-                        &connection,
-                        &path,
-                        max_pages,
-                        synchronous,
-                        &mut current,
-                        writer,
-                        &mut unsynced_header,
-                    )
-                });
+                let outcome = writer.run(
+                    &connection,
+                    SqlAccess::Autocommit,
+                    writer::Kind::Vacuum,
+                    |writer| {
+                        run_incremental_vacuum(
+                            &connection,
+                            &path,
+                            max_pages,
+                            synchronous,
+                            &mut current,
+                            writer,
+                            &mut unsynced_header,
+                        )
+                    },
+                );
                 if WAL_COMMITS.get() != commits {
                     wal_unsynced = synchronous != Synchronous::Full;
                     if matches!(

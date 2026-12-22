@@ -39,9 +39,10 @@ pub enum Mutation {
     ReadSwitchesSync,
     AtRiskRoundsIgnored,
     UnboundedPrune,
+    VacuumCharged,
 }
 
-pub const ALL: [Mutation; 13] = [
+pub const ALL: [Mutation; 14] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
@@ -55,6 +56,7 @@ pub const ALL: [Mutation; 13] = [
     Mutation::ReadSwitchesSync,
     Mutation::AtRiskRoundsIgnored,
     Mutation::UnboundedPrune,
+    Mutation::VacuumCharged,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -100,6 +102,7 @@ impl Mutation {
             Self::ReadSwitchesSync => "native_read_switches_sync",
             Self::AtRiskRoundsIgnored => "native_at_risk_rounds_ignored",
             Self::UnboundedPrune => "native_unbounded_prune",
+            Self::VacuumCharged => "native_vacuum_charged",
         }
     }
 
@@ -121,7 +124,8 @@ impl Mutation {
             | Self::ExclusiveLocking
             | Self::ReadSwitchesSync
             | Self::AtRiskRoundsIgnored
-            | Self::UnboundedPrune => Invariant::D6,
+            | Self::UnboundedPrune
+            | Self::VacuumCharged => Invariant::D6,
         }
     }
 
@@ -753,9 +757,18 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         run.fail(Invariant::D1, format!("create {}: {error}", dir.display()));
         return;
     }
-    if matches!(mutation, None | Some(Mutation::UnboundedPrune)) {
+    if matches!(
+        mutation,
+        None | Some(Mutation::UnboundedPrune | Mutation::VacuumCharged)
+    ) {
+        if mutation == Some(Mutation::VacuumCharged) {
+            sqlite_sim::mutate(sqlite_sim::Mutation::VacuumCharged);
+        }
         run.checked(Invariant::D6);
-        if let Err(error) = block_on(archival::check(&dir, mutation.is_some())) {
+        if let Err(error) = block_on(archival::check(
+            &dir,
+            mutation == Some(Mutation::UnboundedPrune),
+        )) {
             run.fail(Invariant::D6, error.to_string());
         }
     }

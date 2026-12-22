@@ -781,6 +781,7 @@ default_table='
 1 canary_write_set_sqlite_at_risk_rounds_ignored canary:16 --scenario write_set --subject sqlite --mutation at_risk_rounds_ignored
 1 canary_write_set_sqlite_at_risk_cancel_drops_cost canary:16 --scenario write_set --subject sqlite --mutation at_risk_cancel_drops_cost
 1 write_set_native pass:128 --scenario write_set --subject native
+1 canary_write_set_native_vacuum_charged canary:1 --scenario write_set --subject native --mutation native_vacuum_charged
 1 canary_write_set_native_unbounded_prune canary:1 --scenario write_set --subject native --mutation native_unbounded_prune
 1 canary_write_set_native_ordered_acknowledged canary:64 --scenario write_set --subject native --mutation native_ordered_acknowledged
 1 canary_write_set_native_wal_discarded canary:16 --scenario write_set --subject native --mutation native_wal_discarded

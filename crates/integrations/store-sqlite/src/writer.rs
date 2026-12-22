@@ -14,9 +14,46 @@ use crate::{backend, io};
 
 static FILES: LazyLock<AtomMap<PathBuf, Weak<Queue>>> = LazyLock::new(AtomMap::new);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Write,
+    Vacuum,
+}
+
+#[derive(Clone, Copy)]
+struct Waiting {
+    worker: ThreadId,
+    kind: Kind,
+}
+
+#[derive(Clone, Default)]
+struct Line {
+    writers: VecDeque<Waiting>,
+    charged: Duration,
+    running_since: Option<nanocode_platform::Instant>,
+}
+
+impl Line {
+    fn clock(&self, now: nanocode_platform::Instant) -> Duration {
+        self.charged
+            + self
+                .running_since
+                .map_or(Duration::ZERO, |start| now.saturating_duration_since(start))
+    }
+
+    // Watch notifications can coalesce, so only the queue can time each owner.
+    fn change_owner(&mut self, now: nanocode_platform::Instant) {
+        self.charged = self.clock(now);
+        self.running_since = self.writers.front().and_then(|front| {
+            (front.kind == Kind::Write || crate::sim::mutated(crate::sim::Mutation::VacuumCharged))
+                .then_some(now)
+        });
+    }
+}
+
 struct Queue {
     path: PathBuf,
-    writers: watch::Sender<VecDeque<ThreadId>>,
+    line: watch::Sender<Line>,
 }
 
 impl Drop for Queue {
@@ -33,8 +70,8 @@ pub async fn writer_depth(path: &Path, depth: usize) -> bool {
     let Some(queue) = FILES.get(path).and_then(|entry| entry.upgrade()) else {
         return false;
     };
-    let mut receiver = queue.writers.subscribe();
-    let arrived = receiver.wait_for(|writers| writers.len() >= depth);
+    let mut receiver = queue.line.subscribe();
+    let arrived = receiver.wait_for(|line| line.writers.len() >= depth);
     matches!(
         nanocode_platform::timeout(crate::DEFAULT_BUSY, arrived).await,
         Ok(Ok(_))
@@ -47,23 +84,50 @@ struct Turn {
 }
 
 impl Turn {
-    fn enter(queue: &Arc<Queue>, busy: Duration) -> Result<Self, StoreError> {
+    fn enter(queue: &Arc<Queue>, busy: Duration, kind: Kind) -> Result<Self, StoreError> {
         let worker = thread::current().id();
         let turn = Self {
             queue: Arc::clone(queue),
             worker,
         };
-        queue
-            .writers
-            .send_modify(|writers| writers.push_back(worker));
-        if queue.writers.borrow().front() != Some(&worker) {
-            let mut receiver = queue.writers.subscribe();
-            let ready = receiver.wait_for(|writers| writers.front() == Some(&worker));
-            if !matches!(block_on(nanocode_platform::timeout(busy, ready)), Ok(Ok(_))) {
+        let mut joined = Duration::ZERO;
+        queue.line.send_modify(|line| {
+            let now = nanocode_platform::now();
+            joined = line.clock(now);
+            line.writers.push_back(Waiting { worker, kind });
+            if line.writers.len() == 1 {
+                line.change_owner(now);
+            }
+        });
+        let mut receiver = queue.line.subscribe();
+        loop {
+            let now = nanocode_platform::now();
+            let line = queue.line.borrow();
+            let Some(front) = line.writers.front() else {
+                return Err(StoreError::Backend(
+                    "SQLite writer queue lost its owner".into(),
+                ));
+            };
+            if front.worker == worker {
+                break;
+            }
+            let elapsed = line.clock(now).saturating_sub(joined);
+            if elapsed > busy || (elapsed == busy && line.running_since.is_some()) {
                 return Err(backend(rusqlite::Error::SqliteFailure(
                     ffi::Error::new(ffi::SQLITE_BUSY),
                     Some("database is locked".into()),
                 )));
+            }
+            let changed = receiver.wait_for(|next| {
+                next.writers
+                    .front()
+                    .is_none_or(|owner| owner.worker != front.worker)
+            });
+            if line.running_since.is_none() {
+                block_on(changed).map_err(|_| crate::stopped())?;
+            } else if let Ok(result) = block_on(nanocode_platform::timeout(busy - elapsed, changed))
+            {
+                result.map_err(|_| crate::stopped())?;
             }
         }
         Ok(turn)
@@ -72,9 +136,16 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.queue
-            .writers
-            .send_modify(|writers| writers.retain(|id| *id != self.worker));
+        self.queue.line.send_modify(|line| {
+            let owner = line
+                .writers
+                .front()
+                .is_some_and(|entry| entry.worker == self.worker);
+            line.writers.retain(|entry| entry.worker != self.worker);
+            if owner {
+                line.change_owner(nanocode_platform::now());
+            }
+        });
     }
 }
 
@@ -96,7 +167,7 @@ impl Writer {
                 }
                 let queue = Arc::new(Queue {
                     path: path.clone(),
-                    writers: watch::Sender::default(),
+                    line: watch::Sender::default(),
                 });
                 files.insert(path.clone(), Arc::downgrade(&queue));
                 queue
@@ -112,20 +183,21 @@ impl Writer {
     pub(super) fn waiting(&self) -> bool {
         self.queue
             .as_ref()
-            .is_some_and(|queue| queue.writers.borrow().len() > 1)
+            .is_some_and(|queue| queue.line.borrow().writers.len() > 1)
     }
 
     pub(super) fn run<T>(
         &mut self,
         connection: &Connection,
         access: SqlAccess,
+        kind: Kind,
         work: impl FnOnce(&Self) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         if access != SqlAccess::Read
             && self.turn.is_none()
             && let Some(queue) = &self.queue
         {
-            self.turn = Some(Turn::enter(queue, self.busy)?);
+            self.turn = Some(Turn::enter(queue, self.busy, kind)?);
         }
         let result = work(self);
         if connection.is_autocommit() {

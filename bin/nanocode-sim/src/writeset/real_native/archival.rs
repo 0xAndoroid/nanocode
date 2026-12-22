@@ -1,4 +1,11 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_gatelog::{GateStore, Session, SqlGates, snapshot_key};
@@ -208,6 +215,38 @@ async fn interrupted_prune(path: &Path, phase: &str) -> Result<(), StoreError> {
     reopened.close().await
 }
 
+async fn vacuum_contention(
+    path: &Path,
+    db: &Sqlite,
+    inspect: &Connection,
+) -> Result<(), StoreError> {
+    let live = Sqlite::waiting(path, Synchronous::Full, Duration::ZERO)?;
+    inspect.execute_batch("CREATE TABLE waste(data BLOB); INSERT INTO waste VALUES(zeroblob(4096)); DROP TABLE waste; BEGIN IMMEDIATE").map_err(error)?;
+    let release = async {
+        if !sqlite_sim::writer_depth(path, 1).await {
+            return Err(error("vacuum did not take its turn"));
+        }
+        let update = [statement("UPDATE progress SET live = live + 1")];
+        let pending = live.run(SqlAccess::Write, "live", &update);
+        let queued = sqlite_sim::writer_depth(path, 2).await;
+        inspect.execute_batch("COMMIT").map_err(error)?;
+        pending.await?;
+        if !queued
+            || inspect
+                .query_row("SELECT live FROM progress", [], |row| row.get::<_, i64>(0))
+                .map_err(error)?
+                != 1
+        {
+            return Err(error("live commit lost behind vacuum"));
+        }
+        live.close().await
+    };
+    let (vacuum, resumed) = join(db.incremental_vacuum(1), release).await;
+    resumed?;
+    vacuum?;
+    Ok(())
+}
+
 pub(super) async fn check(dir: &Path, unbounded: bool) -> Result<(), StoreError> {
     let home = dir.join("archival");
     std::fs::create_dir_all(&home).map_err(error)?;
@@ -234,6 +273,7 @@ pub(super) async fn check(dir: &Path, unbounded: bool) -> Result<(), StoreError>
             "CREATE TABLE progress(live INTEGER, done INTEGER); INSERT INTO progress VALUES(0,0);",
         )
         .map_err(error)?;
+    vacuum_contention(&path, &db, &inspect).await?;
     let session = Session::new("retiring");
     seed(&store, &inspect, &session).await?;
     interleave(&path, &db, &store, &session, &inspect, unbounded).await?;
@@ -266,6 +306,15 @@ pub(super) async fn check(dir: &Path, unbounded: bool) -> Result<(), StoreError>
     if !sqlite_sim::writer_depth(&path, 1).await {
         return Err(error("fork released its turn before commit"));
     }
+    static REJECTIONS: AtomicU64 = AtomicU64::new(0);
+    nanocode_store_sqlite::set_write_failure_observer(|operation, error| {
+        if operation == "contender"
+            && matches!(error, StoreError::Backend(message) if message == "database is locked")
+        {
+            REJECTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let before = REJECTIONS.load(Ordering::Relaxed);
     let busy = impatient
         .run(
             SqlAccess::Write,
@@ -275,6 +324,9 @@ pub(super) async fn check(dir: &Path, unbounded: bool) -> Result<(), StoreError>
         .await;
     if !matches!(busy, Err(StoreError::Backend(ref message)) if message == "database is locked") {
         return Err(error(format!("wrong writer expiry: {busy:?}")));
+    }
+    if REJECTIONS.load(Ordering::Relaxed) == before {
+        return Err(error("lost SQLite writer failure"));
     }
     fork.commit(session.id(), "cut").await?;
     execute(&impatient, "UPDATE progress SET live = 0").await?;
