@@ -54,7 +54,7 @@ pub(crate) fn calling_session(
     fixed: Option<&SessionEnvironment>,
     context: ToolContext<'_>,
 ) -> Option<SessionEnvironment> {
-    nanocode_backend_claude_tools::calling_session(fixed, context)
+    nanocode_backend_claude_host::calling_session(fixed, context)
 }
 
 pub fn install_shared_tools(

@@ -22,7 +22,7 @@ nanocode-types-core.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-backend-antigravity-tools.workspace = true
-nanocode-backend-claude-tools.workspace = true
+nanocode-backend-claude-host.workspace = true
 nanocode-backend-codex-tools.workspace = true
 nanocode-backend-pi-tools.workspace = true
 nanocode-process.workspace = true

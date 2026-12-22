@@ -397,6 +397,7 @@ dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
  "nanocode-backend-claude-client",
+ "nanocode-backend-claude-host",
  "nanocode-backend-claude-tools",
  "nanocode-code-mode",
  "nanocode-durability",
@@ -451,21 +452,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "nanocode-backend-claude-tools"
+name = "nanocode-backend-claude-host"
 version = "1.0.0"
 dependencies = [
+ "nanocode-backend-claude-tools",
  "nanocode-executor",
  "nanocode-home",
- "nanocode-image",
  "nanocode-io",
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-sync",
- "nanocode-sys",
  "nanocode-tool-host",
  "nanocode-tools",
  "nanocode-trace",
+ "nanocode-types",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-claude-tools"
+version = "1.0.0"
+dependencies = [
+ "nanocode-home",
+ "nanocode-image",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tools",
  "nanocode-types",
  "nanocode-types-core",
  "serde",
@@ -1021,7 +1036,7 @@ name = "nanocode-hand"
 version = "1.0.0"
 dependencies = [
  "nanocode-backend-antigravity-tools",
- "nanocode-backend-claude-tools",
+ "nanocode-backend-claude-host",
  "nanocode-backend-codex-tools",
  "nanocode-backend-pi-tools",
  "nanocode-code-mode",
@@ -1588,7 +1603,7 @@ dependencies = [
  "nanocode-backend-antigravity-client",
  "nanocode-backend-antigravity-tools",
  "nanocode-backend-claude-client",
- "nanocode-backend-claude-tools",
+ "nanocode-backend-claude-host",
  "nanocode-backend-codex",
  "nanocode-backend-codex-tools",
  "nanocode-backend-pi",

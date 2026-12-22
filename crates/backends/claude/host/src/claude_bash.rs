@@ -1,4 +1,4 @@
-use crate::tools::{
+use nanocode_backend_claude_tools::tools::{
     BashExecution, BashExecutor, BashRequest, BashResult, ClaudeBash,
     bash::{
         DEFAULT_BACKGROUND_TIMEOUT_MS, KILLED_LINE, MAX_BACKGROUND_TIMEOUT_MS, MAX_TIMEOUT_MS,
@@ -627,7 +627,9 @@ impl Jobs {
                         for notice in notices {
                             if !binding
                                 .sink
-                                .steer(crate::notification::reminder(&notice))
+                                .steer(nanocode_backend_claude_tools::notification::reminder(
+                                    &notice,
+                                ))
                                 .await
                             {
                                 nanocode_trace::debug!(
@@ -664,7 +666,7 @@ impl Jobs {
             Delivery::Held => {
                 binding
                     .sink
-                    .steer(crate::notification::reminder(&text))
+                    .steer(nanocode_backend_claude_tools::notification::reminder(&text))
                     .await
             }
             Delivery::Merged => {
@@ -1249,7 +1251,7 @@ struct BashTool {
 }
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
-        let upstream = crate::upstream::tool("Bash");
+        let upstream = nanocode_backend_claude_tools::upstream::tool("Bash");
         if background_disabled(&self.session_context) {
             let mut input = upstream.input_schema().as_value().clone();
             if let Some(fields) = input["properties"].as_object_mut() {
@@ -1447,7 +1449,7 @@ struct TaskStopTool {
 }
 impl Tool for TaskStopTool {
     fn definition(&self) -> ToolDefinition {
-        let upstream = crate::upstream::tool("TaskStop");
+        let upstream = nanocode_backend_claude_tools::upstream::tool("TaskStop");
         ToolDefinition::function(
             "TaskStop",
             upstream.description.clone(),

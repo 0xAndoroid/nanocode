@@ -3,7 +3,7 @@ use std::sync::{Arc, LazyLock};
 use nanocode_tool_host::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting};
 use serde_json::Value;
 
-use crate::tools::bash::{MAX_TIMEOUT_MS, timeout_ms};
+use nanocode_backend_claude_tools::tools::bash::{MAX_TIMEOUT_MS, timeout_ms};
 
 pub const HAND_TOOLS: [&str; 6] = ["Bash", "Edit", "Read", "TaskOutput", "TaskStop", "Write"];
 

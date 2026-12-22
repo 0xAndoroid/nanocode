@@ -1,6 +1,8 @@
 use std::{path::PathBuf, sync::Arc};
 
-use crate::tools::{ClaudeWorkspaceFiles, ImageSource, ToolContent, ToolResultBlock};
+use nanocode_backend_claude_tools::tools::{
+    ClaudeWorkspaceFiles, ImageSource, ToolContent, ToolResultBlock,
+};
 use nanocode_tool_host::{
     SessionEnvironment, Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     Tools, ToolsBuildError, contract::ToolOutputContent,
@@ -19,7 +21,8 @@ pub fn selection(
 ) -> Result<Tools, ToolsBuildError> {
     let mut tools = Tools::builder().without_defaults();
     for name in ["Read", "Edit", "Write"] {
-        let (description, schema) = crate::tools::text_files::definition(name);
+        let (description, schema) =
+            nanocode_backend_claude_tools::tools::text_files::definition(name);
         let name = name.to_owned();
         tools = tools.tool(ClaudeFileTool {
             definition: ToolDefinition::function(name.clone(), description, schema)
@@ -72,10 +75,11 @@ impl Tool for ClaudeFileTool {
         Box::pin(async move {
             let output: ToolResult = {
                 let input: Value = input.decode_json()?;
-                let detail = match crate::tools::text_files::image_detail(&input) {
-                    Ok(detail) => detail,
-                    Err(error) => return Ok(ToolOutput::error(error)),
-                };
+                let detail =
+                    match nanocode_backend_claude_tools::tools::text_files::image_detail(&input) {
+                        Ok(detail) => detail,
+                        Err(error) => return Ok(ToolOutput::error(error)),
+                    };
                 let output = match self
                     .files
                     .as_ref()

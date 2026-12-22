@@ -2501,7 +2501,7 @@ pub(crate) async fn command_web(
     input: &Value,
     session_context: &nanocode_home::SessionContext,
 ) -> std::result::Result<String, String> {
-    nanocode_backend_claude_tools::command_web(workspace, argv, name, input, session_context).await
+    nanocode_backend_claude_host::command_web(workspace, argv, name, input, session_context).await
 }
 
 #[must_use]

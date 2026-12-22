@@ -9,7 +9,7 @@ pub use configured::{
     CommandPolicy, HandConfig, HandWorkspace, PolicyCommand, configured_tools, listen_configured,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use nanocode_backend_claude_tools::HandFiles;
+pub use nanocode_backend_claude_host::HandFiles;
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_tool_runtime::remote::{
     Hand, HandCapabilities, HandEndpoint, HandEvent, HandPricing, PricedOperation, SocketPolicy,
@@ -57,7 +57,7 @@ pub fn tools_with(
         std::sync::Arc::clone(&context),
     )
     .map_err(HandError::invalid)?;
-    let base = nanocode_backend_claude_tools::hand_tools_with(
+    let base = nanocode_backend_claude_host::hand_tools_with(
         directory.clone(),
         files,
         std::sync::Arc::clone(&context),

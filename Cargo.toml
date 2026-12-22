@@ -47,6 +47,7 @@ members = [
     "crates/backends/pi/tools",
     "crates/backends/claude",
     "crates/backends/claude/client",
+    "crates/backends/claude/host",
     "crates/backends/claude/tools",
     "crates/backends/codex",
     "crates/backends/codex/client",
@@ -144,6 +145,7 @@ categories = ["api-bindings", "asynchronous", "development-tools"]
 publish = true
 
 [workspace.dependencies]
+nanocode-backend-claude-host = { version = "1.0.0", path = "crates/backends/claude/host" }
 nanocode-backend-claude-tools = { version = "1.0.0", path = "crates/backends/claude/tools" }
 nanocode-agent-types = { version = "1.0.0", path = "crates/core/agent-types" }
 nanocode-hedge = { version = "1.0.0", path = "crates/core/hedge" }
@@ -377,6 +379,9 @@ opt-level = "s"
 [profile.release.package.nanocode-backend-claude-client]
 opt-level = "s"
 
+[profile.release.package.nanocode-backend-claude-host]
+opt-level = "s"
+
 [profile.release.package.nanocode-backend-claude-tools]
 opt-level = "s"
 
@@ -555,6 +560,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.dist.package.nanocode-backend-claude-client]
+opt-level = "z"
+
+[profile.dist.package.nanocode-backend-claude-host]
 opt-level = "z"
 
 [profile.dist.package.nanocode-backend-claude-tools]

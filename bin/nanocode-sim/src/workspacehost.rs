@@ -108,12 +108,12 @@ impl WorkspaceHostMutation {
         }
     }
 
-    const fn claude_tools(self) -> nanocode_backend_claude_tools::sim::Mutation {
+    const fn claude_tools(self) -> nanocode_backend_claude_host::sim::Mutation {
         match self {
             Self::HandEnvironmentIgnored => {
-                nanocode_backend_claude_tools::sim::Mutation::HandEnvironmentIgnored
+                nanocode_backend_claude_host::sim::Mutation::HandEnvironmentIgnored
             }
-            _ => nanocode_backend_claude_tools::sim::Mutation::None,
+            _ => nanocode_backend_claude_host::sim::Mutation::None,
         }
     }
 
@@ -366,7 +366,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
             built.registered_tools().cloned(),
         );
         workspace_sim::mutate(mutation.rule());
-        nanocode_backend_claude_tools::sim::mutate(mutation.claude_tools());
+        nanocode_backend_claude_host::sim::mutate(mutation.claude_tools());
         nanocode::claude::sim::mutate(if mutation == WorkspaceHostMutation::ReadPdfDropped {nanocode::claude::sim::Mutation::HostReadPdfDropped} else {nanocode::claude::sim::Mutation::None});
         nanocode_backend_codex_tools::sim::mutate(mutation.codex());
         let calling = ToolContext::new("", SESSION, "environment", &[], usize::MAX)
@@ -595,7 +595,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
     })
     .err();
     workspace_sim::mutate(Rule::None);
-    nanocode_backend_claude_tools::sim::mutate(nanocode_backend_claude_tools::sim::Mutation::None);
+    nanocode_backend_claude_host::sim::mutate(nanocode_backend_claude_host::sim::Mutation::None);
     WorkspaceHostOutcome {
         digest,
         wrong,
@@ -607,8 +607,8 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
 fn run_seed(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome {
     std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
         workspace_sim::mutate(Rule::None);
-        nanocode_backend_claude_tools::sim::mutate(
-            nanocode_backend_claude_tools::sim::Mutation::None,
+        nanocode_backend_claude_host::sim::mutate(
+            nanocode_backend_claude_host::sim::Mutation::None,
         );
         let message = panic
             .downcast_ref::<String>()

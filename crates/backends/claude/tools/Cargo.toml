@@ -14,20 +14,15 @@ description = "Claude tool definitions and handlers independent of the Messages 
 nanocode-home.workspace = true
 nanocode-image.workspace = true
 nanocode-platform.workspace = true
-nanocode-process-contracts.workspace = true
 nanocode-sync.workspace = true
 nanocode-sys.workspace = true
-nanocode-tool-host.workspace = true
 nanocode-tools.workspace = true
-nanocode-trace.workspace = true
 nanocode-types.workspace = true
 nanocode-types-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-nanocode-executor.workspace = true
-nanocode-io.workspace = true
 nanocode-process.workspace = true
 
 [lints]

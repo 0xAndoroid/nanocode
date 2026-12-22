@@ -11,6 +11,7 @@ publish.workspace = true
 description = "Claude backend: agent driver, prompts, tools and durability over the Messages client"
 
 [dependencies]
+nanocode-backend-claude-host.workspace = true
 nanocode-backend-claude-tools.workspace = true
 nanocode-backend-claude-client.workspace = true
 nanocode-http.workspace = true

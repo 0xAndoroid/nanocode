@@ -68,7 +68,7 @@ fn image() -> Value {
 fn bash(cut: &str, output_file: Value) -> Value {
     let stdout = format!(
         "At most {} bytes of what the command printed: when it printed more, or is still running in the background, {cut}",
-        crate::tools::bash::NESTED_STREAM_BYTES
+        nanocode_backend_claude_tools::tools::bash::NESTED_STREAM_BYTES
     );
     json!({"type": "object", "properties": {
         "stdout": {"type": "string", "description": stdout},

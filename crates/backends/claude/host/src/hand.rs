@@ -53,14 +53,16 @@ pub fn runner_tools_with_executor(
     executor: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
-    let files = crate::tools::ClaudeWorkspaceFiles::new(&workspace, Arc::clone(&context)).map_err(
-        |error| {
-            ToolsBuildError::HostInitialization(format!(
-                "Claude file tools require the runner workspace {}: {error}",
-                workspace.display()
-            ))
-        },
-    )?;
+    let files = nanocode_backend_claude_tools::tools::ClaudeWorkspaceFiles::new(
+        &workspace,
+        Arc::clone(&context),
+    )
+    .map_err(|error| {
+        ToolsBuildError::HostInitialization(format!(
+            "Claude file tools require the runner workspace {}: {error}",
+            workspace.display()
+        ))
+    })?;
     crate::claude_files::selection(
         &Arc::new(files),
         workspace.clone(),
@@ -85,11 +87,15 @@ pub fn hand_tools_with(
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
     let files = match files {
-        HandFiles::Machine => {
-            crate::tools::ClaudeWorkspaceFiles::machine(&directory, Arc::clone(&context))
-        }
+        HandFiles::Machine => nanocode_backend_claude_tools::tools::ClaudeWorkspaceFiles::machine(
+            &directory,
+            Arc::clone(&context),
+        ),
         HandFiles::Confined => {
-            crate::tools::ClaudeWorkspaceFiles::confined(&directory, Arc::clone(&context))
+            nanocode_backend_claude_tools::tools::ClaudeWorkspaceFiles::confined(
+                &directory,
+                Arc::clone(&context),
+            )
         }
     }
     .map_err(|error| {
@@ -114,7 +120,7 @@ pub fn hand_tools_with(
         ("WebSearch", &settings.web_search_command),
     ] {
         if let Some(argv) = command.as_ref().filter(|argv| !argv.is_empty()) {
-            let upstream = crate::upstream::tool(name);
+            let upstream = nanocode_backend_claude_tools::upstream::tool(name);
             builder = builder.tool(nanocode_tool_host::FunctionTool::new(
                 name,
                 upstream.description.to_string(),

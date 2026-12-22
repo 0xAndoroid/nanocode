@@ -1,6 +1,6 @@
 use crate::claude_tools::ToolSurface;
 use nanocode_agent_core::{AgentHandle, NanocodeError, Origin, PromptRequest, Result, WeakAgent};
-pub use nanocode_backend_claude_tools::HandFiles;
+pub use nanocode_backend_claude_host::HandFiles;
 use nanocode_tool_host::{Tool, Tools, embedded::HostFuture};
 use nanocode_tools::ToolCollection as _;
 use std::{path::PathBuf, sync::Arc};
@@ -65,7 +65,7 @@ pub fn runner_tools(
     workspace: PathBuf,
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools> {
-    nanocode_backend_claude_tools::runner_tools(workspace, context)
+    nanocode_backend_claude_host::runner_tools(workspace, context)
         .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 
@@ -74,7 +74,7 @@ pub fn runner_tools_with_executor(
     executor: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools> {
-    nanocode_backend_claude_tools::runner_tools_with_executor(workspace, executor, context)
+    nanocode_backend_claude_host::runner_tools_with_executor(workspace, executor, context)
         .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 
@@ -90,7 +90,7 @@ pub fn hand_tools_with(
     files: HandFiles,
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools> {
-    nanocode_backend_claude_tools::hand_tools_with(directory, files, context)
+    nanocode_backend_claude_host::hand_tools_with(directory, files, context)
         .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 

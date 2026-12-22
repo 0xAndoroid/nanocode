@@ -5,7 +5,7 @@
 | `nanocode/` | The public facade: re-exports and builders |
 | `core/` | Values, contracts and plumbing every layer shares |
 | `runtime/` | Backend-generic orchestration: agents, subagents, Code Mode, durable sessions, tool selection |
-| `backends/<provider>/` | One tree per provider: `client` (wire protocol, authentication, transport), Claude's `tools`, and the driver crate (agent, prompts, tool assembly, durability format) |
+| `backends/<provider>/` | One tree per provider: `client` (wire protocol, authentication, transport), Claude's `tools` and `host`, and the driver crate (agent, prompts, tool assembly, durability format) |
 | `integrations/` | Native host adapters: shells and processes, computer use, browsers, sandboxing, MCP, remote hands and runners, stores, telemetry |
 | `tui/` | Terminal UI components |
 | `../bin/nanocode/` | The `nanocode` / `nc` executable |
@@ -68,6 +68,7 @@
 | `nanocode-backend-antigravity` | The Antigravity driver, its pinned prompts, reminders and compaction |
 | `nanocode-backend-claude-client` | The Messages wire format, authentication, credential pools, the subscription wire, streaming, message threads |
 | `nanocode-backend-claude-tools` | Claude's tool definitions and handlers |
+| `nanocode-backend-claude-host` | Claude's tool handlers bound to the tool host and process runner: Bash and background jobs, file tools, Code Mode policy, hand and runner tool sets |
 | `nanocode-backend-claude` | The Claude driver, its pinned upstream prompts and tools, durability format |
 | `nanocode-backend-codex-client` | The Responses protocol, ChatGPT and API authentication, credential pools, WebSocket and HTTPS transports, gateways, pricing |
 | `nanocode-backend-codex` | The Codex driver, built-in tools, compaction, durability format |
