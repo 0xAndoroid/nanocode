@@ -10566,12 +10566,17 @@ mod durable_prompt_tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn effort_matrix_emits_wire_parameters_for_all_five_models() {
-        let runtime = nanocode_executor::Builder::new_current_thread()
+    pub(super) fn test_runtime() -> nanocode_executor::Runtime {
+        nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("runtime");
+            .expect("runtime")
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn effort_matrix_emits_wire_parameters_for_all_five_models() {
+        let runtime = test_runtime();
         runtime.block_on(async {
             let client = crate::ClaudeClient::new(
                 nanocode_http::Client::new(),

@@ -615,12 +615,9 @@ mod tests {
     fn interrupted_mcp_stays_live_only() {
         use super::super::{
             AgentEventKind, AgentEventPublisher, Claude, ClaudeNestedToolUpdate, LiveNestedCalls,
-            NestedToolRoute, assemble,
+            NestedToolRoute, assemble, durable_prompt_tests::test_runtime,
         };
-        let runtime = nanocode_executor::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = test_runtime();
         let _guard = runtime.enter();
         let client = crate::ClaudeClient::new(
             nanocode_http::Client::new(),
