@@ -220,25 +220,21 @@ struct Shared {
     retired: AtomicBool,
     cause: OnceLock<String>,
     server: SwapOption<InitializeResult>,
-    observer: Option<Arc<dyn NotificationObserver>>,
-    observer_closed: AtomicBool,
+    observation: SwapOption<Observation>,
 }
 
-impl Drop for Shared {
+struct Observation {
+    observer: Arc<dyn NotificationObserver>,
+    cause: OnceLock<String>,
+}
+
+impl Drop for Observation {
     fn drop(&mut self) {
-        self.close_observer();
+        self.observer.closed(self.cause.get().map(String::as_str));
     }
 }
 
 impl Shared {
-    fn close_observer(&self) {
-        if let Some(observer) = &self.observer
-            && !self.observer_closed.swap(true, Ordering::AcqRel)
-        {
-            observer.closed(self.cause.get().map(String::as_str));
-        }
-    }
-
     fn take_pending(&self, id: &RequestId) -> Option<Reply> {
         let numeric = id.numeric_equivalent();
         let mut taken = None;
@@ -291,7 +287,11 @@ impl Shared {
         }
         drop(self.listeners.swap(Arc::default()));
         self.outbound.close();
-        self.close_observer();
+        if let Some(observation) = self.observation.swap(None)
+            && let Some(cause) = self.cause.get()
+        {
+            let _ = observation.cause.set(cause.clone());
+        }
     }
 }
 
@@ -346,8 +346,10 @@ impl Session {
             retired: AtomicBool::new(false),
             cause: OnceLock::new(),
             server: SwapOption::empty(),
-            observer,
-            observer_closed: AtomicBool::new(false),
+            observation: SwapOption::from_pointee(observer.map(|observer| Observation {
+                observer,
+                cause: OnceLock::new(),
+            })),
         });
         let inbound = Inbound {
             shared: Arc::downgrade(&shared),
@@ -861,10 +863,10 @@ fn dispatch_notification(shared: &Shared, method: String, params: Option<Value>)
         .cloned()
         .and_then(|value| serde_json::from_value::<RequestId>(value).ok());
     let notification = ServerNotification { method, params };
-    if let Some(observer) = &shared.observer
-        && !shared.observer_closed.load(Ordering::Acquire)
+    if let Some(observation) = shared.observation.load_full()
+        && !shared.is_closed()
     {
-        observer.notified(&notification);
+        observation.observer.notified(&notification);
     }
     if let Some(id) = subscription_id
         && let Some(stream) = shared.find_stream(&id)
