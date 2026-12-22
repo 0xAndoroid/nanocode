@@ -864,6 +864,7 @@ impl Shared {
         self.post(&Message::notification(INITIALIZED, None), &state)
             .await
             .map_err(|error| TransportError::from(error).to_string())?;
+        self.inbound.tools_changed();
         self.session.store(Arc::new(state));
         self.restart_listener();
         Ok(())

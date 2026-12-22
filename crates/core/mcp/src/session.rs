@@ -792,6 +792,12 @@ impl Inbound {
         }
     }
 
+    pub fn tools_changed(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.tools_revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub fn close_because(&self, cause: impl Into<String>) {
         if let Some(shared) = self.shared.upgrade() {
             let _ = shared.cause.set(cause.into());
