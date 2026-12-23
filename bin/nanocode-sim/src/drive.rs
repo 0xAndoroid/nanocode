@@ -42,6 +42,9 @@ const ROUNDS_MAX: u64 = 64;
 const SPREAD_WORKERS_MIN: u64 = 2;
 const SPREAD_WORKERS_MAX: u64 = 8;
 const SPREAD_SETTLE: Duration = Duration::from_millis(10);
+const STOP_WORKERS: usize = 2;
+const STOP_HELD: usize = 64;
+const STOP_SPAWNS: u64 = 256;
 const SHARD_WORKERS_MIN: u64 = 2;
 const SHARD_WORKERS_MAX: u64 = 8;
 const SHARD_NAP: Duration = Duration::from_millis(1);
@@ -214,6 +217,41 @@ impl Drop for Rescuing {
         if let Some(rescuer) = self.rescuer.take() {
             rescuer.join().ok();
         }
+    }
+}
+
+pub fn stopped_while_spawning() -> Result<(), String> {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(STOP_WORKERS)
+        .build()
+        .expect("a runtime builds");
+    let handle = runtime.handle().clone();
+    let stopped = AtomicBool::new(false);
+    let spawned = AtomicU64::new(0);
+    let stranded = std::thread::scope(|scope| {
+        let spawner = scope.spawn(|| {
+            let held: Vec<_> = (0..STOP_HELD)
+                .map(|_| handle.spawn(std::future::pending::<()>()))
+                .collect();
+            while !stopped.load(Ordering::SeqCst) {
+                handle.spawn(async {});
+                spawned.fetch_add(1, Ordering::SeqCst);
+            }
+            held.iter().filter(|held| !held.is_finished()).count()
+        });
+        while spawned.load(Ordering::SeqCst) < STOP_SPAWNS {
+            std::thread::yield_now();
+        }
+        drop(runtime);
+        stopped.store(true, Ordering::SeqCst);
+        spawner.join().expect("the spawner ends")
+    });
+    if stranded == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{stranded} of {STOP_HELD} tasks were never cancelled by a runtime that stopped while another thread spawned: their handles wait forever"
+        ))
     }
 }
 

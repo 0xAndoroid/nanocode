@@ -8,16 +8,15 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use nanocode_sys::AtomicWaker;
+use nanocode_sys::{AtomicWaker, mpmc::Queue};
 
 use crate::{
-    queue::Shared,
     runtime::Handle,
     task::{AbortHandle, Id, JoinError, JoinHandle},
 };
 
 struct Ready {
-    indices: Shared<usize>,
+    indices: Queue<usize>,
     waker: AtomicWaker,
 }
 
@@ -75,7 +74,7 @@ impl<T> JoinSet<T> {
             slots: Vec::new(),
             free: Vec::new(),
             ready: Arc::new(Ready {
-                indices: Shared::new(),
+                indices: Queue::new(),
                 waker: AtomicWaker::new(),
             }),
             len: 0,

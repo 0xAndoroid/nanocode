@@ -13,9 +13,9 @@ pub mod unix {
         task::{Context, Poll, Wake, Waker},
     };
 
-    use nanocode_sys::{AtomicWaker, unix::signal as sys};
+    use nanocode_sys::{AtomicWaker, mpmc::Queue, unix::signal as sys};
 
-    use crate::{net::Source, queue::Shared, reactor::Direction};
+    use crate::{net::Source, reactor::Direction};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct SignalKind(i32);
@@ -96,7 +96,7 @@ pub mod unix {
     struct Registry {
         source: Source<BorrowedFd<'static>>,
         generations: Box<[AtomicU64]>,
-        listeners: Box<[Shared<Weak<Listener>>]>,
+        listeners: Box<[Queue<Weak<Listener>>]>,
         pump: Arc<Pump>,
     }
 
@@ -126,7 +126,7 @@ pub mod unix {
                     Ok(Registry {
                         source: Source::new(sys::wakeups()?)?,
                         generations: (0..count).map(|_| AtomicU64::new(0)).collect(),
-                        listeners: (0..count).map(|_| Shared::new()).collect(),
+                        listeners: (0..count).map(|_| Queue::new()).collect(),
                         pump: Arc::new(Pump),
                     })
                 };
@@ -253,20 +253,18 @@ pub mod windows {
         task::{Context, Poll},
     };
 
-    use nanocode_sys::{AtomicWaker, console};
-
-    use crate::queue::Shared;
+    use nanocode_sys::{AtomicWaker, console, mpmc::Queue};
 
     struct Listener {
         seen: AtomicU64,
         waker: AtomicWaker,
     }
 
-    static LISTENERS: OnceLock<Shared<Weak<Listener>>> = OnceLock::new();
+    static LISTENERS: OnceLock<Queue<Weak<Listener>>> = OnceLock::new();
     static DELIVER: fn() = deliver;
 
-    fn listeners() -> &'static Shared<Weak<Listener>> {
-        LISTENERS.get_or_init(Shared::new)
+    fn listeners() -> &'static Queue<Weak<Listener>> {
+        LISTENERS.get_or_init(Queue::new)
     }
 
     fn deliver() {

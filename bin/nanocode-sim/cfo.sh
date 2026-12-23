@@ -252,6 +252,8 @@ default_table='
 1 canary_executor_foreign_drive canary:40 --scenario executor --mutation foreign_drive
 1 canary_executor_unroused canary:40 --scenario executor --mutation unroused
 1 canary_executor_strands_blocked canary:40 --scenario executor --mutation strands_blocked
+1 canary_executor_strands_compacted canary:40 --scenario executor --mutation strands_compacted
+1 canary_executor_loses_pop canary --scenario executor --mutation loses_pop
 8 board pass --scenario board
 2 board_twice pass --scenario board --twice
 1 board_pinned_squatted_ids pass --scenario board --seed 1795147396000000556

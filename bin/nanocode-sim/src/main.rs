@@ -76,6 +76,7 @@ mod plog;
 mod prompt_cache;
 mod promptpin;
 mod pythononly;
+mod queues;
 mod refusal_fallback;
 mod refusals;
 mod reopenmodel;

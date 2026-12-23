@@ -10,10 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nanocode_sys::{AtomicBox, AtomicWaker, SwapOption};
+use nanocode_sys::{AtomicBox, AtomicWaker, SwapOption, mpmc::Queue};
 
 use crate::{
-    queue::Shared,
     runtime::Handle,
     sim::{self, Mutation},
     task::{Abortable, Current, Id, JoinError, JoinHandle, Joinable},
@@ -36,8 +35,8 @@ struct Idle {
 }
 
 pub(crate) struct Pool {
-    jobs: Shared<Job>,
-    idle: Shared<Arc<Idle>>,
+    jobs: Queue<Job>,
+    idle: Queue<Arc<Idle>>,
     threads: AtomicUsize,
     max: usize,
     keep_alive: Duration,
@@ -49,8 +48,8 @@ pub(crate) struct Pool {
 impl Pool {
     pub(crate) fn new(max: usize, keep_alive: Duration, name: Option<String>) -> Self {
         Self {
-            jobs: Shared::new(),
-            idle: Shared::new(),
+            jobs: Queue::new(),
+            idle: Queue::new(),
             threads: AtomicUsize::new(0),
             max,
             keep_alive,
@@ -129,7 +128,7 @@ impl Pool {
         loop {
             self.serve();
             let left = self.threads.fetch_sub(1, Ordering::SeqCst) - 1;
-            if self.shutdown.load(Ordering::SeqCst) || self.jobs.len() == 0 || !self.add_thread() {
+            if self.shutdown.load(Ordering::SeqCst) || self.jobs.is_empty() || !self.add_thread() {
                 if left == 0
                     && let Some(waiter) = self.waiter.load_full()
                 {
@@ -153,7 +152,7 @@ impl Pool {
                 claimed: AtomicBool::new(false),
             });
             self.idle.push(idle.clone());
-            if (self.jobs.len() > 0 || self.shutdown.load(Ordering::SeqCst))
+            if (!self.jobs.is_empty() || self.shutdown.load(Ordering::SeqCst))
                 && idle
                     .claimed
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -176,7 +175,7 @@ impl Pool {
                 .claimed
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-                && self.jobs.len() == 0
+                && self.jobs.is_empty()
             {
                 break;
             }

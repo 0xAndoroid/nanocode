@@ -7,6 +7,7 @@ use nanocode_sync::{Slot, oneshot};
 
 use crate::{
     drive::{self, Busy, Shards, Sleepers, Spread, Threads},
+    queues::{self, Queues},
     refusals::{self, Refusals},
     rng::{FNV_OFFSET, Rng, fnv},
 };
@@ -43,10 +44,12 @@ pub enum TasksMutation {
     ForeignDrive,
     Unroused,
     StrandsBlocked,
+    StrandsCompacted,
+    LosesPop,
 }
 
 impl TasksMutation {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 21] = [
         Self::None,
         Self::SkipAbort,
         Self::LeakCancelled,
@@ -66,6 +69,8 @@ impl TasksMutation {
         Self::ForeignDrive,
         Self::Unroused,
         Self::StrandsBlocked,
+        Self::StrandsCompacted,
+        Self::LosesPop,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -95,6 +100,8 @@ impl TasksMutation {
             Self::ForeignDrive => "foreign_drive",
             Self::Unroused => "unroused",
             Self::StrandsBlocked => "strands_blocked",
+            Self::StrandsCompacted => "strands_compacted",
+            Self::LosesPop => "loses_pop",
         }
     }
 
@@ -110,6 +117,7 @@ impl TasksMutation {
             Self::ForeignDrive => sim::Mutation::ForeignDrive,
             Self::Unroused => sim::Mutation::Unroused,
             Self::StrandsBlocked => sim::Mutation::StrandsBlocked,
+            Self::StrandsCompacted => sim::Mutation::StrandsCompacted,
             _ => sim::Mutation::None,
         }
     }
@@ -184,6 +192,7 @@ struct Script {
     spread: Spread,
     shards: Shards,
     refusals: Refusals,
+    queues: Queues,
 }
 
 fn wide(value: usize) -> u64 {
@@ -233,6 +242,7 @@ impl Script {
             spread: drive::spread_of(&mut Rng::derive(seed, "spread")),
             shards: drive::shards_of(&mut Rng::derive(seed, "shards")),
             refusals: refusals::refusals_of(&mut Rng::derive(seed, "refusals")),
+            queues: queues::queues_of(&mut Rng::derive(seed, "queues")),
         }
     }
 
@@ -278,6 +288,7 @@ impl Script {
             Some(self.spread.describe()),
             Some(self.shards.describe()),
             Some(self.refusals.describe()),
+            Some(self.queues.describe()),
         ]
         .into_iter()
         .flatten()
@@ -614,9 +625,11 @@ fn simulate(seed: u64, mutation: TasksMutation) -> TasksOutcome {
     let slept = script.sleepers.as_ref().map(drive::sleepers);
     let spread = drive::spread(script.spread);
     let shards = drive::shards(script.shards);
+    let stopped = drive::stopped_while_spawning();
     let park_on = drive::park_on_wakes();
     let park_on_handoff = drive::park_on_driver_handoff();
     let refused = refusals::refusals(script.refusals);
+    let queued = queues::queues(script.queues, mutation == TasksMutation::LosesPop);
     let rescued = guard.finish();
     sim::mutate(sim::Mutation::None);
     let notes = notes.read();
@@ -629,6 +642,8 @@ fn simulate(seed: u64, mutation: TasksMutation) -> TasksOutcome {
     }
     digest = fnv(digest, format!("{busy:?}").as_bytes());
     digest = fnv(digest, format!("{refused:?}").as_bytes());
+    digest = fnv(digest, format!("{queued:?}").as_bytes());
+    digest = fnv(digest, format!("{stopped:?}").as_bytes());
     digest = fnv(digest, format!("{spread:?}").as_bytes());
     digest = fnv(digest, format!("{shards:?}").as_bytes());
     if let Some(threaded) = &threaded {
@@ -640,6 +655,8 @@ fn simulate(seed: u64, mutation: TasksMutation) -> TasksOutcome {
     let wrong = check(&script, &notes, &joined)
         .and(busy)
         .and(refused)
+        .and(queued)
+        .and(stopped)
         .and_then(|()| {
             match threaded
                 .as_ref()

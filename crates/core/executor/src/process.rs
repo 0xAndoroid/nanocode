@@ -10,18 +10,17 @@ use std::{
 };
 
 use nanocode_io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use nanocode_sys::mpmc::Queue;
 
-use crate::queue::Shared;
+static ORPHANS: OnceLock<Queue<std::process::Child>> = OnceLock::new();
 
-static ORPHANS: OnceLock<Shared<std::process::Child>> = OnceLock::new();
-
-fn orphans() -> &'static Shared<std::process::Child> {
-    ORPHANS.get_or_init(Shared::new)
+fn orphans() -> &'static Queue<std::process::Child> {
+    ORPHANS.get_or_init(Queue::new)
 }
 
 fn reap_orphans() {
     let orphans = orphans();
-    if orphans.len() == 0 {
+    if orphans.is_empty() {
         return;
     }
     for mut orphan in orphans.drain() {
