@@ -3,7 +3,7 @@ pub(crate) mod failure;
 use crate::types::{PiContent, PiModelResponse};
 pub(crate) use failure::{Cause, Problem, ProviderFailure};
 use nanocode_agent_core::events::{
-    AgentEventKind, AgentEventPublisher, AssistantTextBlockEnd, StreamStart,
+    AgentEventKind, AgentEventPublisher, AssistantTextBlockEnd, StreamStart, WithheldToolInput,
 };
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_http::layer::{Body, Request, Sender, retry};
@@ -38,6 +38,7 @@ pub(crate) struct Call<'a> {
     ordinal: usize,
     text: String,
     matching: Vec<usize>,
+    pub(crate) withheld_input: WithheldToolInput,
 }
 
 impl Drop for Call<'_> {
@@ -54,13 +55,14 @@ impl<'a> Call<'a> {
         reasoning_mode: &'a str,
         effort: &'a str,
     ) -> Self {
+        let request_started = nanocode_platform::now();
         Self {
             index,
             events,
             model,
             reasoning_mode,
             effort,
-            request_started: nanocode_platform::now(),
+            request_started,
             started: None,
             retries: 0,
             first_event: None,
@@ -70,7 +72,14 @@ impl<'a> Call<'a> {
             ordinal: 0,
             text: String::new(),
             matching: Vec::new(),
+            withheld_input: WithheldToolInput::since(request_started),
         }
+    }
+
+    pub(crate) fn tool_input(&mut self, id: &str, tool: &str) {
+        let _ = self
+            .withheld_input
+            .signal(self.events, self.index, id, tool);
     }
 
     fn publish(&self, kind: AgentEventKind, payload: Value) {
@@ -413,4 +422,17 @@ impl SseDecoder {
             self.has_data = true;
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_withheld_input(events: &mut nanocode_agent_core::AgentEvents, id: &str) {
+    let event = events
+        .try_recv()
+        .expect("the withheld argument is signalled");
+    assert_eq!(event.kind, AgentEventKind::ToolInputDelta);
+    let input: Value = event.decode_payload().unwrap();
+    assert_eq!(input["call_id"], id);
+    assert_eq!(input["tool"], "probe");
+    assert_eq!(input["text"], "");
+    assert!(events.try_recv().is_none(), "one signal per interval");
 }

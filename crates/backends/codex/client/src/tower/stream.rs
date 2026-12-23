@@ -12,7 +12,7 @@ use std::{
 use crate::client::{
     AgentEventKind, ContentItem, EventSink, MessagePhase, MessageRole, ResponseEvent, ResponseItem,
     ResponseItemId,
-    events::{AssistantTextBlockEnd, StreamStart, TextDeltaRef},
+    events::{AssistantTextBlockEnd, StreamStart, TextDeltaRef, WithheldToolInput},
     monotonic_now_ns,
     pricing::ServiceTier,
     responses::{ReasoningContent, ReasoningPart, ReasoningSummary, StreamedReasoning, Usage},
@@ -1158,7 +1158,7 @@ where
     let mut done_message = None::<DoneMessage>;
     let mut open_text = None::<(u32, AssistantTextBlockEnd)>;
     let item_namespace = nanocode_platform::uuid_v4();
-    let mut input_signalled_at = nanocode_platform::now();
+    let mut withheld_input = WithheldToolInput::since(nanocode_platform::now());
     let mut timing = StreamTiming::new(started_at, model_started_at);
     let context = EventContext {
         transport,
@@ -1420,13 +1420,10 @@ where
                 };
                 let text = if observer.tool_input_deltas {
                     delta
-                } else {
-                    let now = nanocode_platform::now();
-                    if now.saturating_duration_since(input_signalled_at) < MODEL_PROGRESS_DEADLINE {
-                        continue;
-                    }
-                    input_signalled_at = now;
+                } else if withheld_input.due() {
                     Cow::Borrowed("")
+                } else {
+                    continue;
                 };
                 emit_tool_input(
                     events,

@@ -30,7 +30,7 @@ use nanocode::{
     },
     tools::ToolContext,
 };
-use nanocode_agent_core::events::{AgentEvent, AgentEventKind, AgentEvents};
+use nanocode_agent_core::events::{AgentEvent, AgentEventKind, AgentEvents, WithheldToolInput};
 use nanocode_backend_claude_client::{
     ANTHROPIC_SUBSCRIPTION_MESSAGES_URL, ClaudeToolSpec, ContentBlock, ContentDelta, Effort,
     Message, MessagesRequest, OutputConfig, Role, ServerToolDefinition, StopReason, StreamEvent,
@@ -55,7 +55,7 @@ use crate::{
 };
 
 const TOOL_PROBE: &str = "probe";
-const RUN_LIMIT_NS: u64 = 60_000_000_000;
+const RUN_LIMIT_NS: u64 = 7_200_000_000_000;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CrossProviderParityMutation {
@@ -63,6 +63,7 @@ pub enum CrossProviderParityMutation {
     None,
     MissingTextBlockEnd,
     MissingReasoningStart,
+    WithheldInputSilent,
     LateTextBlockEnd,
     ClaudeOpenAiEffortDrift,
     ClaudeOpenAiRefusalDrift,
@@ -83,6 +84,7 @@ impl CrossProviderParityMutation {
             "none" => Some(Self::None),
             "missing_text_block_end" => Some(Self::MissingTextBlockEnd),
             "missing_reasoning_start" => Some(Self::MissingReasoningStart),
+            "withheld_input_silent" => Some(Self::WithheldInputSilent),
             "late_text_block_end" => Some(Self::LateTextBlockEnd),
             "claude_openai_effort_drift" => Some(Self::ClaudeOpenAiEffortDrift),
             "claude_openai_refusal_drift" => Some(Self::ClaudeOpenAiRefusalDrift),
@@ -104,6 +106,7 @@ impl CrossProviderParityMutation {
             Self::None => "none",
             Self::MissingTextBlockEnd => "missing_text_block_end",
             Self::MissingReasoningStart => "missing_reasoning_start",
+            Self::WithheldInputSilent => "withheld_input_silent",
             Self::LateTextBlockEnd => "late_text_block_end",
             Self::ClaudeOpenAiEffortDrift => "claude_openai_effort_drift",
             Self::ClaudeOpenAiRefusalDrift => "claude_openai_refusal_drift",
@@ -123,6 +126,7 @@ impl CrossProviderParityMutation {
         [
             "missing_text_block_end",
             "missing_reasoning_start",
+            "withheld_input_silent",
             "late_text_block_end",
             "claude_openai_effort_drift",
             "claude_openai_refusal_drift",
@@ -253,12 +257,18 @@ struct ScriptedClaudeTransport {
     responses: Vec<String>,
     index: AtomicU64,
     captured: Atom<Vec<CapturedCall>>,
+    frame_gap: Duration,
 }
 
 impl ScriptedClaudeTransport {
     fn new(responses: Vec<String>) -> Self {
+        Self::paced(responses, Duration::ZERO)
+    }
+
+    fn paced(responses: Vec<String>, frame_gap: Duration) -> Self {
         Self {
             responses,
+            frame_gap,
             index: AtomicU64::new(0),
             captured: Atom::new(Vec::new()),
         }
@@ -290,6 +300,7 @@ impl HttpTransport for ScriptedClaudeTransport {
             });
         });
         let body = self.responses.get(idx).cloned();
+        let frame_gap = self.frame_gap;
         Box::pin(async move {
             let sse = body.ok_or_else(|| HttpError::Transport {
                 detail: format!("unexpected Claude->OpenAI call index {idx}"),
@@ -300,9 +311,22 @@ impl HttpTransport for ScriptedClaudeTransport {
             Ok(HttpResponse::new(
                 StatusCode::OK,
                 event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
+                if frame_gap.is_zero() {
+                    Box::pin(nanocode_sync::stream::once(
+                        async move { Ok(sse.into_bytes()) },
+                    ))
+                } else {
+                    let frames: Vec<_> = sse
+                        .split_inclusive("\n\n")
+                        .map(|frame| Ok(frame.as_bytes().to_vec()))
+                        .collect();
+                    Box::pin(
+                        nanocode_sync::stream::iter(frames).then(move |frame| async move {
+                            nanocode_platform::sleep(frame_gap).await;
+                            frame
+                        }),
+                    )
+                },
             ))
         })
     }
@@ -2968,6 +2992,97 @@ async fn check_hidden_thinking(
         .map_err(|error| format!("headless Claude: {error}"))
 }
 
+async fn check_withheld_tool_input(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let model = "claude-opus-5-5";
+    let argument = |partial_json: &str| {
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta", "index":0,
+                "delta":{"type":"input_json_delta", "partial_json":partial_json}}),
+        )
+    };
+    let tool_turn = anthropic_sse(&[
+        (
+            "message_start",
+            json!({"type":"message_start", "message":{
+            "id":"msg_paced", "type":"message", "role":"assistant", "model":model,
+            "content":[], "usage":{"input_tokens":12, "output_tokens":0}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start", "index":0, "content_block":{
+                "type":"tool_use", "id":"toolu_paced", "name":TOOL_PROBE, "input":{}}}),
+        ),
+        argument("{\"tag\""),
+        argument(":"),
+        argument("\"pa"),
+        argument("ced\""),
+        argument("}"),
+        (
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":0}),
+        ),
+        (
+            "message_delta",
+            json!({"type":"message_delta", "delta":{"stop_reason":"tool_use"},
+            "usage":{"output_tokens":4}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let transport = Arc::new(ScriptedClaudeTransport::paced(
+        vec![tool_turn, make_anthropic_final_sse(model, "done")],
+        WithheldToolInput::INTERVAL * 2 / 3,
+    ));
+    let client = ClaudeClient::with_api_key("https://proxy.sim/v1/messages", "sk-sim")
+        .with_transport(TransportProxy(Arc::clone(&transport)));
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder(crate::context())
+        .tools(build_probe_tools("paced-probe")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .claude(ClaudeHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent
+        .prompt("Run probe tool and confirm")
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| format!("paced tool turn: {error}"))?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    let calls = transport.captured().len();
+    let mut signals = 0;
+    while let Some(event) = events.try_recv() {
+        if event.kind != AgentEventKind::ToolInputDelta {
+            continue;
+        }
+        let input: Value = event.decode_payload().map_err(|error| error.to_string())?;
+        if input["call_id"] != "toolu_paced" || input["tool"] != TOOL_PROBE || input["text"] != "" {
+            return Err(format!("wrong withheld tool input: {input:?}"));
+        }
+        signals += 1;
+    }
+    match (calls, signals) {
+        (2, 3) => Ok(()),
+        _ => Err(format!(
+            "withheld tool input: {calls} requests and {signals} signals, want 2 and 3"
+        )),
+    }
+}
+
 async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
     use nanocode_backend_codex::client::transport::ChatGateway;
 
@@ -3774,8 +3889,12 @@ fn run_checks(
     if mutation == CrossProviderParityMutation::CodexServedTierIgnored {
         sim::mutate(Mutation::ServedTierIgnored);
     }
+    if mutation == CrossProviderParityMutation::WithheldInputSilent {
+        nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::WithheldInputSilent);
+    }
     let checked = run_checks_mutated(seed, mutation);
     sim::mutate(Mutation::None);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     claude_client_sim::mutate(ClaudeClientRule::None);
     checked
 }
@@ -3804,6 +3923,7 @@ fn run_checks_mutated(
             let outcome = async {
                 let mut inner_digest = 0xcbf29ce484222325_u64;
                 check_hidden_thinking(seed, &clock, mutation).await?;
+                check_withheld_tool_input(seed, &clock).await?;
                 check_codex_pricing(seed, &clock).await?;
                 check_chat_tool_boundary(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
@@ -3894,6 +4014,13 @@ pub fn judge(
                     .starts_with("headless Claude: wrong stream starts before AssistantDelta:") =>
         {
             eprintln!("seed {seed} did not detect missing reasoning: {error}");
+            None
+        }
+        Err(error)
+            if mutation == CrossProviderParityMutation::WithheldInputSilent
+                && !error.starts_with("withheld tool input:") =>
+        {
+            eprintln!("seed {seed} did not detect silent tool input: {error}");
             None
         }
         Err(error)

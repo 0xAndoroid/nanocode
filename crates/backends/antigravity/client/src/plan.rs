@@ -7,7 +7,7 @@ pub use auth::{
 };
 pub use storage::{PLAN_STATE_FILE, PlanStorage, PlanStore};
 
-use crate::http::ClientError;
+use crate::http::{ClientError, StreamEvent};
 use crate::wire::{Content, FunctionCall, FunctionResponse, Part, Usage};
 use nanocode_sys::base64::STANDARD;
 use serde_json::{Map, Value, json};
@@ -458,7 +458,7 @@ impl Stream {
     pub(crate) fn event(
         &mut self,
         data: &str,
-        on_thought: impl FnOnce(),
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<Vec<Part>, ClientError> {
         let event: Value =
             serde_json::from_str(data).map_err(|error| decode(format!("{error}: {data}")))?;
@@ -472,11 +472,15 @@ impl Stream {
             Some("step.start") => {
                 let step = &event["step"];
                 if str_of(step, "type") == Some("thought") {
-                    on_thought();
+                    on_event(StreamEvent::ThoughtStarted);
                 }
                 self.start(index()?, step)
             }
-            Some("step.delta") => self.delta(index()?, event.get("delta").unwrap_or(&Value::Null)),
+            Some("step.delta") => self.delta(
+                index()?,
+                event.get("delta").unwrap_or(&Value::Null),
+                on_event,
+            ),
             Some("step.stop") => self.stop(index()?),
             Some("interaction.completed") => {
                 self.completed(event.get("interaction").unwrap_or(&Value::Null))?;
@@ -537,7 +541,12 @@ impl Stream {
         Ok(parts)
     }
 
-    fn delta(&mut self, index: u64, delta: &Value) -> Result<Vec<Part>, ClientError> {
+    fn delta(
+        &mut self,
+        index: u64,
+        delta: &Value,
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+    ) -> Result<Vec<Part>, ClientError> {
         let open = self.open.get_mut(&index).ok_or_else(|| {
             decode(format!(
                 "an Interactions delta names step {index}, which is not open"
@@ -560,7 +569,13 @@ impl Stream {
                 signature.push_str(str_of(delta, "signature").unwrap_or_default());
                 Ok(Vec::new())
             }
-            (Some("arguments_delta"), Open::Call { streamed, .. }) => {
+            (
+                Some("arguments_delta"),
+                Open::Call {
+                    id, name, streamed, ..
+                },
+            ) => {
+                on_event(StreamEvent::ToolInput { id, name });
                 streamed.push_str(str_of(delta, "arguments").unwrap_or_default());
                 Ok(Vec::new())
             }

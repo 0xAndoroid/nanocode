@@ -93,6 +93,17 @@ fn normalize_id_part(part: &str) -> String {
     }
 }
 
+fn tool_call_id(call_id: &str, item_id: Option<&str>) -> String {
+    match item_id {
+        Some(item_id) => format!("{call_id}|{item_id}"),
+        None => call_id.to_owned(),
+    }
+}
+
+fn output_item_id(item: &Value) -> Option<&str> {
+    item["id"].as_str().filter(|id| !id.is_empty())
+}
+
 fn split_call_and_item_id(id: &str) -> (String, String) {
     if let Some((call_id, item_id)) = id.split_once('|') {
         let call = normalize_id_part(call_id);
@@ -716,6 +727,7 @@ struct StreamAccumulator {
     model_call_index: u32,
     output: Vec<OutputItem>,
     positions: BTreeMap<OutputKey, usize>,
+    open_calls: BTreeMap<u64, (String, String)>,
     streamed_text: String,
     reasoning: StreamedReasoning,
     usage: PiUsage,
@@ -792,6 +804,25 @@ impl StreamAccumulator {
             }
             "response.output_item.added" if value["item"]["type"] == "reasoning" => {
                 call.start_reasoning();
+            }
+            "response.output_item.added" => {
+                let item = &value["item"];
+                if let (Some(index), Some(call_id), Some(name)) = (
+                    value["output_index"].as_u64(),
+                    item["call_id"].as_str(),
+                    item["name"].as_str(),
+                ) {
+                    let id = tool_call_id(call_id, output_item_id(item));
+                    self.open_calls.insert(index, (id, name.to_owned()));
+                }
+            }
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                if let Some((id, name)) = value["output_index"]
+                    .as_u64()
+                    .and_then(|index| self.open_calls.get(&index))
+                {
+                    call.tool_input(id, name);
+                }
             }
             "response.reasoning_summary_text.delta"
             | "response.reasoning_summary.delta"
@@ -919,11 +950,7 @@ impl StreamAccumulator {
             }
             _ => OutputContent::Untranslated(item_type.to_owned()),
         };
-        self.record_item(
-            index,
-            item["id"].as_str().filter(|id| !id.is_empty()),
-            content,
-        )
+        self.record_item(index, output_item_id(item), content)
     }
 
     fn record_item(
@@ -1063,11 +1090,8 @@ impl StreamAccumulator {
             if matches!(&block, PiContent::Text { text } if text.is_empty()) {
                 continue;
             }
-            if let PiContent::ToolCall { id, .. } = &mut block
-                && let Some(item_id) = item.id
-            {
-                id.push('|');
-                id.push_str(&item_id);
+            if let PiContent::ToolCall { id, .. } = &mut block {
+                *id = tool_call_id(id, item.id.as_deref());
             }
             content.push(block);
         }
@@ -1089,6 +1113,7 @@ impl StreamAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nanocode_agent_core::events::WithheldToolInput;
 
     fn parse(events: &[&Value]) -> Result<PiModelResponse> {
         let (publisher, _receiver) = AgentEventPublisher::channel("test");
@@ -1121,6 +1146,42 @@ mod tests {
         let mut item = message("completed");
         item["content"][0]["text"] = json!("");
         item
+    }
+
+    #[test]
+    fn withheld_arguments_signal_the_id_of_the_finished_call() -> Result<()> {
+        let (publisher, mut events) = AgentEventPublisher::channel("test");
+        let mut state = StreamAccumulator::default();
+        let mut call = Call::new(0, &publisher, "test", "disabled", "none");
+        let mut items = Vec::new();
+        for (index, (kind, item_id, id)) in [
+            ("function_call_arguments", "fc_0", "call_0|fc_0"),
+            ("custom_tool_call_input", "", "call_1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            call.withheld_input =
+                WithheldToolInput::since(nanocode_platform::now() - WithheldToolInput::INTERVAL);
+            let item = json!({"type":"function_call","id":item_id,
+                "call_id":format!("call_{index}"),"name":"probe","arguments":"{}"});
+            let delta = json!({"type":format!("response.{kind}.delta"),
+                "output_index":index,"delta":"{"});
+            for frame in [
+                json!({"type":"response.output_item.added","output_index":index,"item":item}),
+                delta.clone(),
+                delta,
+            ] {
+                state.handle_sse(&frame.to_string(), &mut call)?;
+            }
+            crate::retry::assert_withheld_input(&mut events, id);
+            items.push(item);
+        }
+        state.handle_sse(&completed(json!(items)).to_string(), &mut call)?;
+        let calls = state.finish()?.tool_calls();
+        assert_eq!(calls[0].id, "call_0|fc_0");
+        assert_eq!(calls[1].id, "call_1");
+        Ok(())
     }
 
     #[test]

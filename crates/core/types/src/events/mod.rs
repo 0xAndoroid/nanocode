@@ -2,6 +2,7 @@ pub use nanocode_types_core::events::*;
 
 mod attempt;
 pub mod stream;
+mod withheld;
 
 pub use attempt::{AttemptBoundary, AttemptDecision, AttemptGate, BeforeAttempt};
 
@@ -9,6 +10,7 @@ pub use stream::{
     AgentEventPublisher, AgentEventTiming, AgentEvents, EventError, SharedTextDelta,
     TimedAgentEvent, WeakAgentEventPublisher, monotonic_now_ns,
 };
+pub use withheld::WithheldToolInput;
 
 struct OpenToolCall {
     id: String,

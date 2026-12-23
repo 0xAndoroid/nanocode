@@ -7,7 +7,7 @@ use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
     Result, SideAnswer, TurnResult, TurnUsage,
     backend::{CompactionResult, CompactionStatus},
-    events::{AgentEventKind, AgentEventPublisher, AgentOutput, OpenToolCalls},
+    events::{AgentEventKind, AgentEventPublisher, AgentOutput, OpenToolCalls, WithheldToolInput},
     input::{Prompt, PromptMessageRole},
 };
 use nanocode_backend_antigravity_client::{
@@ -109,6 +109,7 @@ struct ModelStream<'a> {
     first_output: Option<u64>,
     text_open: bool,
     reasoning_started: bool,
+    withheld_input: WithheldToolInput,
 }
 
 fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
@@ -142,6 +143,12 @@ impl ModelStream<'_> {
                 }
             }
             StreamEvent::ThoughtStarted => self.start_reasoning(),
+            StreamEvent::ToolInput { id, name } => {
+                if self.output == Output::Published {
+                    let call = u32::try_from(self.call).unwrap_or(u32::MAX);
+                    let _ = self.withheld_input.signal(self.events, call, id, name);
+                }
+            }
             StreamEvent::Part(part) => self.part(part),
             StreamEvent::Retrying {
                 attempt,
@@ -731,6 +738,7 @@ impl Inner {
             first_output: None,
             text_open: false,
             reasoning_started: false,
+            withheld_input: WithheldToolInput::since(started),
         };
         let mut on_event = |event: StreamEvent<'_>| stream.observe(event);
         let reply = nanocode_sync::select! {
@@ -2253,7 +2261,7 @@ fn latest_drift_notice(contents: &[Content]) -> Option<&str> {
 
 #[cfg(test)]
 #[test]
-fn stream_starts_on_metadata_then_empty_thought() {
+fn stream_signals_its_start_empty_thought_and_withheld_arguments() {
     use nanocode_backend_antigravity_client::{
         Auth, BodyFacts, Client, ContentsBody, Endpoint, Route,
     };
@@ -2287,13 +2295,20 @@ fn stream_starts_on_metadata_then_empty_thought() {
         "data: {\"event_type\":\"interaction.start\"}\n\n",
         "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
         "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"call\",\"name\":\"probe\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"}\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
         "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
     );
     let gemini = concat!(
         "data: {\"modelVersion\":\"gemini\"}\n\n",
         "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true},{\"thought\":true}]},\"finishReason\":\"STOP\"}]}\n\n",
     );
-    for (route, body) in [(Route::GoogleAiPlan, plan), (Route::GeminiApi, gemini)] {
+    for (route, body, withheld_calls) in [
+        (Route::GoogleAiPlan, plan, 1),
+        (Route::GeminiApi, gemini, 0),
+    ] {
         let endpoint = Endpoint {
             base_url: "https://example.invalid".into(),
             auth: Auth::None,
@@ -2317,6 +2332,9 @@ fn stream_starts_on_metadata_then_empty_thought() {
             first_output: None,
             text_open: false,
             reasoning_started: false,
+            withheld_input: WithheldToolInput::since(
+                nanocode_platform::now() - WithheldToolInput::INTERVAL,
+            ),
         };
         let mut first = None;
         client
@@ -2352,6 +2370,14 @@ fn stream_starts_on_metadata_then_empty_thought() {
             rx.try_recv().unwrap().kind,
             AgentEventKind::ReasoningStarted
         );
+        for _ in 0..withheld_calls {
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event.kind, AgentEventKind::ToolInputDelta);
+            let input: Value = event.decode_payload().unwrap();
+            assert_eq!(input["call_id"], "call");
+            assert_eq!(input["tool"], "probe");
+            assert_eq!(input["text"], "");
+        }
         assert!(rx.try_recv().is_none());
     }
 }

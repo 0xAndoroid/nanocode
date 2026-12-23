@@ -835,7 +835,16 @@ impl StreamAccumulator {
                                 signature.push_str(sig);
                             }
                         }
-                        (InFlightBlock::ToolUse { partial_json, .. }, "input_json_delta") => {
+                        (
+                            InFlightBlock::ToolUse {
+                                id,
+                                name,
+                                partial_json,
+                                ..
+                            },
+                            "input_json_delta",
+                        ) => {
+                            call.tool_input(id, name);
                             if let Some(chunk) = delta.get("partial_json").and_then(Value::as_str) {
                                 partial_json.push_str(chunk);
                             }
@@ -1071,6 +1080,28 @@ pub(crate) async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nanocode_agent_core::events::WithheldToolInput;
+
+    #[test]
+    fn withheld_arguments_signal_their_call() -> Result<()> {
+        let (publisher, mut events) = AgentEventPublisher::channel("test");
+        let mut state = StreamAccumulator::default();
+        let mut call = Call::new(0, &publisher, "test", "disabled", "none");
+        call.withheld_input =
+            WithheldToolInput::since(nanocode_platform::now() - WithheldToolInput::INTERVAL);
+        let delta = json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":"{"}});
+        for frame in [
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":"call","name":"probe","input":{}}}),
+            delta.clone(),
+            delta,
+        ] {
+            state.handle_sse(&frame.to_string(), &[], false, &mut call)?;
+        }
+        crate::retry::assert_withheld_input(&mut events, "call");
+        Ok(())
+    }
 
     #[test]
     fn anthropic_effort_matrix_emits_adaptive_thinking_and_output_config() {

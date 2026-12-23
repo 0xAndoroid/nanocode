@@ -873,6 +873,10 @@ pub enum StreamEvent<'a> {
     },
     ResponseStarted,
     ThoughtStarted,
+    ToolInput {
+        id: &'a str,
+        name: &'a str,
+    },
     Part(&'a Part),
     Retrying {
         attempt: u32,
@@ -1748,9 +1752,7 @@ async fn plan_events(
             if std::mem::take(&mut first) {
                 on_event(StreamEvent::ResponseStarted);
             }
-            let parts = stream
-                .event(&event, || on_event(StreamEvent::ThoughtStarted))
-                .map_err(Attempt::Fatal)?;
+            let parts = stream.event(&event, on_event).map_err(Attempt::Fatal)?;
             for part in parts {
                 on_event(StreamEvent::Part(&part));
                 chunks.push(part);

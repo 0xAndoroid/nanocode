@@ -1,5 +1,5 @@
 use super::*;
-use nanocode_agent_core::events::StreamStart;
+use nanocode_agent_core::events::{StreamStart, WithheldToolInput};
 use serde_json::json;
 
 #[allow(clippy::too_many_arguments)]
@@ -88,6 +88,7 @@ fn process_stream_event(
     reasoning_started: &mut bool,
     thinking_item: &mut Option<(usize, String)>,
     tool_blocks: &mut HashMap<usize, (String, String)>,
+    withheld_input: &mut WithheldToolInput,
     accumulator: &mut Option<MessageAccumulator>,
 ) -> Option<std::result::Result<crate::MessageResponse, ClaudeError>> {
     let event = match next {
@@ -127,9 +128,19 @@ fn process_stream_event(
         index: block,
         content_block: ContentBlock::ToolUse { id, name, .. },
     } = &event
-        && state.tool_input_deltas
     {
         tool_blocks.insert(*block, (id.clone(), name.clone()));
+    }
+    if !state.tool_input_deltas
+        && let StreamEvent::ContentBlockDelta {
+            index: block,
+            delta: ContentDelta::InputJsonDelta { .. },
+        } = &event
+        && let Some((id, name)) = tool_blocks.get(block)
+        && let Some(events) = events
+        && !crate::sim::mutated(crate::sim::Mutation::WithheldInputSilent)
+    {
+        let _ = withheld_input.signal(events, index.saturating_add(1), id, name);
     }
     if let StreamEvent::ContentBlockStop { index: block } = &event
         && let Some(events) = events
@@ -171,7 +182,10 @@ fn process_stream_event(
         StreamEvent::ContentBlockDelta {
             index: block,
             delta: ContentDelta::InputJsonDelta { partial_json },
-        } if !partial_json.is_empty() && tool_blocks.contains_key(block) => {
+        } if state.tool_input_deltas
+            && !partial_json.is_empty()
+            && tool_blocks.contains_key(block) =>
+        {
             Some((AgentEventKind::ToolInputDelta, *block, partial_json))
         }
         _ => None,
@@ -857,6 +871,7 @@ pub(super) fn request_response<'a>(
                     let mut reasoning_started = false;
                     let mut thinking_item: Option<(usize, String)> = None;
                     let mut tool_blocks: HashMap<usize, (String, String)> = HashMap::new();
+                    let mut withheld_input = WithheldToolInput::since(nanocode_platform::now());
                     loop {
                         let receive_started = nanocode_platform::now();
                         let idle_limit = if first_output.is_some() {
@@ -908,6 +923,7 @@ pub(super) fn request_response<'a>(
                                 &mut reasoning_started,
                                 &mut thinking_item,
                                 &mut tool_blocks,
+                                &mut withheld_input,
                                 &mut accumulator,
                             ) {
                                 break Some(finished);
