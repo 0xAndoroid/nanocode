@@ -407,8 +407,18 @@ def _wrap_image_urls(reply):
                 obj[key] = _ImageURL(value)
 
 class _NanocodeTools:
-    def _rpc(self, payload):
+    _binding_timeout_seconds = 0.15
+
+    def _rpc(self, payload, *, deadline=None):
         import json as _json, os as _os, socket as _socket
+        def limit(conn):
+            if deadline is not None:
+                import time as _time
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("binding observation timed out")
+                conn.settimeout(remaining)
+
         sock_path = _os.environ.get("NANOCODE_TOOL_BRIDGE_SOCK")
         if not sock_path:
             raise RuntimeError("nanocode tool bridge is unavailable outside a python tool call")
@@ -425,12 +435,15 @@ class _NanocodeTools:
         with _socket.socket(family, _socket.SOCK_STREAM) as conn:
             if family == _socket.AF_INET:
                 conn.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+            limit(conn)
             conn.connect(address)
+            limit(conn)
             conn.sendall(data)
             # Do not SHUT_WR: the bridge reads newline-delimited frames and closes right after replying,
             # which makes macOS shutdown() raise ENOTCONN even when the reply is already buffered.
             chunks = []
             while True:
+                limit(conn)
                 chunk = conn.recv(65536)
                 if not chunk:
                     break
@@ -444,6 +457,16 @@ class _NanocodeTools:
         if not reply.get("ok"):
             raise ToolCallError(payload.get("tool", ""), reply.get("error", "tool bridge error"))
         return reply
+
+    def _binding_rpc(self, payload):
+        import time as _time
+        return self._rpc(payload, deadline=_time.monotonic() + self._binding_timeout_seconds)
+
+    def _binding_start(self, tool):
+        return self._binding_rpc({"op": "binding_start", "tool": tool})["call_id"]
+
+    def _binding_end(self, call_id, outcome):
+        self._binding_rpc({"op": "binding_end", "call_id": call_id, "outcome": outcome})
 
     def _answer(self, label, reply):
         if not reply.get("success", False):
@@ -690,6 +713,140 @@ enum Completion {
     },
 }
 
+fn valid_status_name(name: &str) -> bool {
+    name.len() <= 128
+        && name.strip_prefix("mcp__").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
+fn status_call(
+    call_id: String,
+    name: String,
+    success: bool,
+    structured_result: Value,
+    started_after_ns: u64,
+    duration_ns: u64,
+) -> NestedToolCall {
+    NestedToolCall {
+        call_id,
+        name,
+        input: Value::Null,
+        output: ToolOutputBody::Text(String::new()),
+        structured_result,
+        metadata: Some(
+            serde_json::value::to_raw_value(&NestedToolRoute::McpDispatch.receipt(Value::Null))
+                .expect("the fixed MCP route receipt is JSON"),
+        ),
+        success,
+        started_after_ns,
+        duration_ns,
+        settled_after_script: false,
+    }
+}
+
+const MAX_PENDING_BINDINGS: usize = 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+enum BindingRequest {
+    #[serde(rename = "binding_start")]
+    Start { tool: String },
+    #[serde(rename = "binding_end")]
+    End { call_id: String, outcome: String },
+}
+
+struct PendingBinding {
+    name: String,
+    started: nanocode_platform::Instant,
+    started_after_ns: u64,
+}
+
+#[derive(Default)]
+struct Bindings {
+    sequence: u64,
+    pending: HashMap<String, PendingBinding>,
+}
+
+impl Bindings {
+    fn observe(
+        &mut self,
+        request: Value,
+        ctx: &BridgeCallContext<'_>,
+        observer: &mut dyn CodeModeObserver,
+    ) -> Result<Value, &'static str> {
+        let invalid = "invalid binding observation";
+        let Ok(request) = serde_json::from_value(request) else {
+            return Err(invalid);
+        };
+        match request {
+            BindingRequest::Start { tool } => {
+                let name = tool.as_str();
+                let allowed = ctx.session_context.settings.python_binding_allowed;
+                if !valid_status_name(name) || !allowed.is_some_and(|allow| allow(name)) {
+                    return Err("binding observation not allowed");
+                }
+                if self.pending.len() >= MAX_PENDING_BINDINGS {
+                    return Err("too many pending binding observations");
+                }
+                self.sequence = self
+                    .sequence
+                    .checked_add(1)
+                    .ok_or("binding IDs exhausted")?;
+                let call_id = format!("{}/code-b{}", ctx.context.call_id, self.sequence);
+                let started = nanocode_platform::now();
+                let offset = started.saturating_duration_since(ctx.parent_started);
+                observer.update_routed(
+                    CodeModeUpdate::NestedCallStarted {
+                        call_id: &call_id,
+                        name,
+                        input: &Value::Null,
+                    },
+                    NestedToolRoute::McpDispatch,
+                );
+                self.pending.insert(
+                    call_id.clone(),
+                    PendingBinding {
+                        name: tool,
+                        started,
+                        started_after_ns: u64::try_from(offset.as_nanos()).unwrap_or(u64::MAX),
+                    },
+                );
+                Ok(json!({"ok": true, "call_id": call_id}))
+            }
+            BindingRequest::End { call_id, outcome } => {
+                let (success, result) = match outcome.as_str() {
+                    "success" => (true, Value::Null),
+                    "failed" => (false, Value::Null),
+                    "unknown" => (false, json!({"outcome_unknown": true})),
+                    "committed_result_unavailable" => {
+                        (false, json!({"outcome": "committed_result_unavailable"}))
+                    }
+                    _ => return Err(invalid),
+                };
+                let pending = self.pending.remove(&call_id).ok_or(invalid)?;
+                let duration = nanocode_platform::elapsed(pending.started);
+                let call = status_call(
+                    call_id,
+                    pending.name,
+                    success,
+                    result,
+                    pending.started_after_ns,
+                    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+                );
+                observer.update_routed(
+                    CodeModeUpdate::NestedCallCompleted(&call),
+                    NestedToolRoute::McpDispatch,
+                );
+                Ok(json!({"ok": true}))
+            }
+        }
+    }
+}
+
 fn mcp_call_name(dispatch: &Value) -> Option<String> {
     if dispatch.get("op").and_then(Value::as_str) != Some("call") {
         return None;
@@ -697,15 +854,7 @@ fn mcp_call_name(dispatch: &Value) -> Option<String> {
     let name = dispatch
         .get("tool")
         .and_then(Value::as_str)
-        .filter(|name| {
-            name.len() <= 128
-                && name.strip_prefix("mcp__").is_some_and(|suffix| {
-                    !suffix.is_empty()
-                        && suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                })
-        })
+        .filter(|name| valid_status_name(name))
         .unwrap_or("mcp_tool");
     Some(name.to_owned())
 }
@@ -789,6 +938,7 @@ where
         .foreground(&call_ctx.context.session_id)
         .is_some();
     let mut finished = None;
+    let mut bindings = Bindings::default();
     let mut requests = InOrder::new();
     let mut in_flight: InOrder<nanocode_sync::future::BoxFuture<'static, InFlightOutcome<S>>> =
         InOrder::new();
@@ -840,8 +990,9 @@ where
             }
             Some(request) = requests.next(), if ready && !requests.is_empty() => {
                 if let Some((stream, request)) = request
-                    && let Some(call) =
-                        dispatch_bridge_request(stream, request, &call_ctx, policy, observer).await
+                    && let Some(call) = dispatch_bridge_request(
+                        stream, request, &call_ctx, policy, &mut bindings, observer,
+                    ).await
                 {
                     in_flight.push(call);
                 }
@@ -933,11 +1084,23 @@ async fn dispatch_bridge_request<S>(
     mut request: Value,
     call_ctx: &BridgeCallContext<'_>,
     policy: &mut Policy,
+    bindings: &mut Bindings,
     observer: &mut dyn CodeModeObserver,
 ) -> Option<nanocode_sync::future::BoxFuture<'static, InFlightOutcome<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if matches!(
+        request.get("op").and_then(Value::as_str),
+        Some("binding_start" | "binding_end")
+    ) {
+        let reply = bindings
+            .observe(request, call_ctx, observer)
+            .unwrap_or_else(|error| json!({"ok": false, "error": error}));
+        let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return None;
+    }
     let catalog = call_ctx.catalog;
     let tools = Arc::clone(call_ctx.tools);
     let context = Arc::clone(call_ctx.context);
@@ -1137,20 +1300,15 @@ where
             let disposition = mcp_status_result(success, transport_uncertain, &structured);
             let transport_uncertain =
                 transport_uncertain || (admission.is_some() && !disposition.is_null());
-            let status = mcp_name.map(|name| NestedToolCall {
-                call_id,
-                name,
-                input: Value::Null,
-                output: ToolOutputBody::Text(String::new()),
-                structured_result: disposition,
-                metadata: Some(
-                    serde_json::value::to_raw_value(&route.receipt(Value::Null))
-                        .expect("the fixed MCP route receipt is JSON"),
-                ),
-                success,
-                started_after_ns,
-                duration_ns,
-                settled_after_script: false,
+            let status = mcp_name.map(|name| {
+                status_call(
+                    call_id,
+                    name,
+                    success,
+                    disposition,
+                    started_after_ns,
+                    duration_ns,
+                )
             });
             Completion::Mcp {
                 status,
