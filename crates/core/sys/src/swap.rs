@@ -33,10 +33,16 @@ impl Node {
     }
 }
 
-static NODES: AtomicStatic<Node> = AtomicStatic::empty();
+// A first-time reader and a writer race through a store-load pair, so both `NODES` operations must be SeqCst.
+// The reader registers its node (R1), stores its debt (R2) and rechecks the pointer (R3). The writer replaces the
+// pointer (W1), loads `NODES` (W2) and scans the slots (W3) before it frees the old value. A reader that keeps the
+// old value rechecked before the swap, so R1 < R3 < W1 < W2 in the one order of SeqCst operations: W2 finds the node
+// and W3 its debt. Weaker, W2 may pass W1, miss the node and free the value while it is read.
+static NODES: AtomicPtr<Node> = AtomicPtr::new(ptr::null_mut());
 
 fn nodes() -> impl Iterator<Item = &'static Node> {
-    std::iter::successors(NODES.load(), |node| node.next.load())
+    let first = unsafe { NODES.load(Ordering::SeqCst).as_ref() };
+    std::iter::successors(first, |node| node.next.load())
 }
 
 fn claim() -> &'static Node {
@@ -47,17 +53,18 @@ fn claim() -> &'static Node {
     }) {
         return node;
     }
-    let node: &'static Node = Box::leak(Box::new(Node {
+    let node = Box::into_raw(Box::new(Node {
         claimed: AtomicBool::new(true),
         next: AtomicStatic::empty(),
         guards: std::array::from_fn(|_| AtomicUsize::new(FREE)),
         transient: AtomicUsize::new(FREE),
     }));
-    let mut head = NODES.load();
+    let registered: &'static Node = unsafe { &*node };
+    let mut head = NODES.load(Ordering::SeqCst);
     loop {
-        node.next.store(head);
-        match NODES.compare_exchange(head, Some(node)) {
-            Ok(_) => return node,
+        registered.next.store(unsafe { head.as_ref() });
+        match NODES.compare_exchange(head, node, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return registered,
             Err(current) => head = current,
         }
     }
@@ -290,7 +297,9 @@ impl<T> Storage<T> {
             let Some(slot) = node
                 .guards
                 .iter()
-                .find(|slot| slot.load(Ordering::Relaxed) == FREE)
+                // Acquire: another thread may have freed the slot by dropping a guard. A writer that then finds this
+                // thread's next debt in the slot must also see that guard's reads done before it frees their value.
+                .find(|slot| slot.load(Ordering::Acquire) == FREE)
             else {
                 return Guard::owned(self.load_owned());
             };
