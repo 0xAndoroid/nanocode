@@ -12,27 +12,15 @@ pub(super) fn retryable_api_error_received(
     event: &str,
     received: RetryReceipt,
 ) -> Option<(&'static str, Option<RetryAfter>)> {
-    let raw_event = event;
     let event: ApiErrorEnvelope = serde_json::from_str(event).ok()?;
     let error = event.error();
     let code = event.code();
     let discriminator = code.or_else(|| error.and_then(|error| error.kind.as_deref()));
 
-    if event.is_terminal() {
+    if event.is_terminal() || event.is_incomplete() {
         return None;
     }
-    if event.event_type.as_deref() == Some("response.incomplete")
-        && event.incomplete_reason() == Some("max_output_tokens")
-    {
-        if super::error::is_empty_incomplete_event(raw_event)
-            || super::error::cut_output_event(raw_event).is_some()
-        {
-            return None;
-        }
-        return Some(("incomplete_max_output_tokens", None));
-    }
     let class = match (event.event_type.as_deref(), discriminator) {
-        (Some("response.incomplete"), _) => "api_incomplete",
         (_, Some("server_is_overloaded" | "slow_down" | "policy_capacity_unavailable")) => {
             "api_overload"
         }
@@ -83,6 +71,10 @@ pub(super) fn api_error_is_content_filter(event: &str) -> bool {
     serde_json::from_str::<ApiErrorEnvelope>(event)
         .ok()
         .is_some_and(|event| event.is_content_filter())
+}
+
+pub(super) fn api_error_is_incomplete(event: &str) -> bool {
+    serde_json::from_str::<ApiErrorEnvelope>(event).is_ok_and(|event| event.is_incomplete())
 }
 
 pub(super) fn api_error_throttle(event: &str) -> Option<Option<std::time::Duration>> {
@@ -311,6 +303,10 @@ impl ApiErrorEnvelope {
             .or_else(|| self.error().and_then(|error| error.code.as_deref()))
     }
 
+    fn is_incomplete(&self) -> bool {
+        self.event_type.as_deref() == Some("response.incomplete")
+    }
+
     fn incomplete_reason(&self) -> Option<&str> {
         self.response
             .as_ref()?
@@ -321,8 +317,7 @@ impl ApiErrorEnvelope {
     }
 
     fn is_content_filter(&self) -> bool {
-        self.event_type.as_deref() == Some("response.incomplete")
-            && self.incomplete_reason() == Some("content_filter")
+        self.is_incomplete() && self.incomplete_reason() == Some("content_filter")
     }
 }
 

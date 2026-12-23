@@ -2211,9 +2211,6 @@ fn normalize(
         return Err(invalid("normalize_refusal"));
     }
     let incomplete = matches!(finish, "length" | "content_filter");
-    if incomplete && !calls.is_empty() {
-        return Err(invalid("normalize_incomplete_tools"));
-    }
     let mut output = Vec::new();
     let reasoning = reasoning_text(message)?;
     let details = match message.get("reasoning_details") {
@@ -2256,6 +2253,21 @@ fn normalize(
     }
     let mut call_ids = HashSet::new();
     for call in calls {
+        if incomplete {
+            let function = &call["function"];
+            output.push(json!({
+                "type": "function_call",
+                "id": new_id("tool"),
+                "call_id": call["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map_or_else(|| new_id("call"), str::to_owned),
+                "status": "incomplete",
+                "name": function["name"].as_str().unwrap_or_default(),
+                "arguments": json_text(&function["arguments"]),
+            }));
+            continue;
+        }
         if call
             .get("type")
             .is_some_and(|kind| !kind.is_null() && kind != "function")

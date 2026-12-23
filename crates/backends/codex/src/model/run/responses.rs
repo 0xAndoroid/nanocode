@@ -311,13 +311,24 @@ impl ModelRun {
                 }
                 let mut cut = Vec::new();
                 let mut cuts = 0;
-                while cuts < STREAM_MAX_RETRIES
-                    && let Err(error) = &outcome
-                    && let Some(items) =
-                        error.responses_error().and_then(ResponsesError::cut_output)
+                let mut resent = false;
+                while let Err(error) = &outcome
+                    && let Some(error) = error.responses_error()
                 {
-                    cuts += 1;
-                    append_cut_output(&mut current, &mut cut, items);
+                    if cuts < STREAM_MAX_RETRIES
+                        && let Some(items) = error.cut_output()
+                    {
+                        cuts += 1;
+                        append_cut_output(&mut current, &mut cut, items);
+                    } else if error.is_unusable_incomplete()
+                        && (!resent
+                            || crate::sim::mutated(crate::sim::Mutation::CutCallKeepsResending))
+                    {
+                        resent = true;
+                        current.clear_continuation();
+                    } else {
+                        break;
+                    }
                     let request = build(&inline_images(&self.images, current.clone()).await?)
                         .with_input_trace(trace.clone());
                     outcome = self.client.execute(request).instrument(span.clone()).await;

@@ -17,7 +17,7 @@ use nanocode::{
         OpenAiAuth, ResponseItem, ToolDefinition as CodexToolDefinition,
         responses::CustomToolFormat,
         transport::{
-            ResponsesTransport, anthropic as codex_anthropic,
+            ChatGateway, ResponsesTransport, anthropic as codex_anthropic,
             host::{
                 ConnectedHost, HostConnectRequest, HostError, HostFuture as CodexHostFuture,
                 HostHttpResponse, HostTransport, send_http,
@@ -76,6 +76,7 @@ pub enum CrossProviderParityMutation {
     CodexServedTierIgnored,
     ClaudeServedSpeedIgnored,
     CacheWriteDetailsDropped,
+    CutCallKeepsResending,
 }
 
 impl CrossProviderParityMutation {
@@ -97,6 +98,7 @@ impl CrossProviderParityMutation {
             "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
             "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
             "cache_write_details_dropped" => Some(Self::CacheWriteDetailsDropped),
+            "cut_call_keeps_resending" => Some(Self::CutCallKeepsResending),
             _ => None,
         }
     }
@@ -119,6 +121,7 @@ impl CrossProviderParityMutation {
             Self::CodexServedTierIgnored => "codex_served_tier_ignored",
             Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
             Self::CacheWriteDetailsDropped => "cache_write_details_dropped",
+            Self::CutCallKeepsResending => "cut_call_keeps_resending",
         }
     }
 
@@ -139,6 +142,7 @@ impl CrossProviderParityMutation {
             "codex_served_tier_ignored",
             "claude_served_speed_ignored",
             "cache_write_details_dropped",
+            "cut_call_keeps_resending",
         ]
         .join("|")
     }
@@ -3084,8 +3088,6 @@ async fn check_withheld_tool_input(seed: u64, clock: &Arc<Clock>) -> Result<(), 
 }
 
 async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
-    use nanocode_backend_codex::client::transport::ChatGateway;
-
     let frame = |delta: Value, finish: Option<&str>| {
         let chunk = json!({"id":"chat","object":"chat.completion.chunk",
             "choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
@@ -3148,6 +3150,169 @@ async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), S
     .map_err(|error| format!("Chat: {error}"))?;
     agent.shutdown().await.map_err(|error| error.to_string())?;
     runtime.shutdown().await.map_err(|error| error.to_string())
+}
+
+fn chat_sse(delta: &Value, finish: &str) -> String {
+    let chunk = json!({"id":"chat", "object":"chat.completion.chunk",
+        "choices":[{"index":0, "delta":delta, "finish_reason":finish}]});
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+async fn check_cut_call_resend(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let call = json!({"type":"function_call", "id":"fc_cut", "call_id":"call_cut",
+        "name":TOOL_PROBE, "arguments":"{\"tag\":\"cu", "status":"incomplete"});
+    let responses_cut = openai_sse(&[
+        json!({"type":"response.created", "response":{"id":"resp_cut", "model":"gpt-6.3-astra"}}),
+        json!({"type":"response.output_item.added", "output_index":0, "item":call}),
+        json!({"type":"response.output_item.done", "output_index":0, "item":call}),
+        json!({"type":"response.incomplete", "response":{
+            "id":"resp_cut", "model":"gpt-6.3-astra", "status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"},
+            "usage":{"input_tokens":12, "output_tokens":128_000, "total_tokens":128_012},
+            "output":[call]}}),
+    ]);
+    let responses_done = codex_text_sse(
+        "resp_done",
+        "msg_done",
+        "done",
+        json!({"input_tokens":12, "output_tokens":4, "total_tokens":16}),
+    );
+    let claude = "claude-opus-5-5";
+    let anthropic_cut = anthropic_sse(&[
+        (
+            "message_start",
+            json!({"type":"message_start", "message":{
+                "id":"msg_cut", "type":"message", "role":"assistant", "model":claude,
+                "content":[], "usage":{"input_tokens":12, "output_tokens":0}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start", "index":0, "content_block":{
+                "type":"tool_use", "id":"toolu_cut", "name":TOOL_PROBE, "input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta", "index":0,
+                "delta":{"type":"input_json_delta", "partial_json":"{\"tag\":\"cu"}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":0}),
+        ),
+        (
+            "message_delta",
+            json!({"type":"message_delta", "delta":{"stop_reason":"max_tokens"},
+                "usage":{"output_tokens":128_000}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let chat_cut = chat_sse(
+        &json!({"role":"assistant", "tool_calls":[{"index":0, "id":"call_cut", "type":"function",
+            "function":{"name":TOOL_PROBE, "arguments":"{\"tag\":\"cu"}}]}),
+        "length",
+    );
+    let chat_done = chat_sse(&json!({"role":"assistant", "content":"done"}), "stop");
+    let builder = || OpenAi::builder(OpenAiAuth::api_key("sk-sim"));
+    let routes = [
+        (
+            "gpt-6.3-astra",
+            builder().api_base_url("https://cut.invalid/v1"),
+            responses_cut,
+            responses_done,
+        ),
+        (
+            claude,
+            builder().api_base_url("https://api.anthropic.com/v1"),
+            anthropic_cut,
+            make_anthropic_final_sse(claude, "done"),
+        ),
+        (
+            "glm-5.3",
+            builder().chat_gateway(ChatGateway::openrouter()),
+            chat_cut,
+            chat_done,
+        ),
+    ];
+    for (model, client, cut, done) in routes {
+        let sender = Arc::new(ScriptedCodexSender::new(vec![
+            cut.clone(),
+            done.clone(),
+            cut.clone(),
+            cut,
+            done,
+        ]));
+        let client = client
+            .model(
+                model
+                    .parse::<Model>()
+                    .map_err(|error| format!("parse model: {error}"))?,
+            )
+            .transport(ResponsesTransport::Https)
+            .host_transport(ScriptedCodexHostTransport(Arc::clone(&sender)))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let store = nanocode::session_store(SimSql::open(seed, clock).store())
+            .map_err(|error| error.to_string())?;
+        let runtime = Nanocode::builder(crate::context())
+            .tools(build_probe_tools("cut-probe")?)
+            .runner_management(false)
+            .workspace(std::env::temp_dir())
+            .openai(
+                CodexHarness::new(client)
+                    .headless(true)
+                    .direct_tools_for(|_| true),
+            )
+            .durability(store)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let (agent, events) = runtime
+            .spawn()
+            .harness_model(ModelSelection::new(HarnessFamily::Codex, model))
+            .build()
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(events);
+        let recovered = agent
+            .prompt("Run probe tool and confirm")
+            .await
+            .map_err(|error| error.to_string())?
+            .result()
+            .await
+            .map_err(|error| format!("cut call resend: {model} did not recover: {error}"))?;
+        let requests = sender.captured();
+        if recovered.final_message != "done"
+            || requests.len() != 2
+            || requests[0].body != requests[1].body
+        {
+            return Err(format!(
+                "cut call resend: {model} answered {:?} after {} requests",
+                recovered.final_message,
+                requests.len()
+            ));
+        }
+        let failed = agent
+            .prompt("Run probe tool again")
+            .await
+            .map_err(|error| error.to_string())?
+            .result()
+            .await;
+        let requests = sender.captured().len() - requests.len();
+        let failure = failed.map_or_else(|error| format!("{error:?}"), |_| "success".to_owned());
+        if requests != 2
+            || !failure.contains("response.incomplete")
+            || !failure.contains("max_output_tokens")
+        {
+            return Err(format!(
+                "cut call resend: {model} sent {requests} requests, then {failure}"
+            ));
+        }
+        agent.shutdown().await.map_err(|error| error.to_string())?;
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 async fn codex_pricing_turn(
@@ -3884,6 +4049,9 @@ fn run_checks(
         CrossProviderParityMutation::CacheWriteDetailsDropped => {
             sim::mutate(Mutation::CacheWriteDetailsDropped)
         }
+        CrossProviderParityMutation::CutCallKeepsResending => {
+            sim::mutate(Mutation::CutCallKeepsResending)
+        }
         _ => {}
     }
     if mutation == CrossProviderParityMutation::CodexServedTierIgnored {
@@ -3926,6 +4094,7 @@ fn run_checks_mutated(
                 check_withheld_tool_input(seed, &clock).await?;
                 check_codex_pricing(seed, &clock).await?;
                 check_chat_tool_boundary(seed, &clock).await?;
+                check_cut_call_resend(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
                 inner_digest = fnv(inner_digest, &d1.to_le_bytes());
 
@@ -4021,6 +4190,13 @@ pub fn judge(
                 && !error.starts_with("withheld tool input:") =>
         {
             eprintln!("seed {seed} did not detect silent tool input: {error}");
+            None
+        }
+        Err(error)
+            if mutation == CrossProviderParityMutation::CutCallKeepsResending
+                && !error.starts_with("cut call resend:") =>
+        {
+            eprintln!("seed {seed} did not detect a repeated resend: {error}");
             None
         }
         Err(error)

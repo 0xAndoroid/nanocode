@@ -166,11 +166,10 @@ impl ResponsesRetryPolicy {
             && request.previous_response_id().is_some()
             && !crate::sim::mutated(crate::sim::Mutation::CheckpointMissingNoFallback);
         let advice = failure.retry_advice;
-        if failure.responses_error().is_some_and(|error| {
-            error.is_terminal_provider_error()
-                || error.is_empty_incomplete()
-                || error.cut_output().is_some()
-        }) {
+        if failure
+            .responses_error()
+            .is_some_and(|error| error.is_terminal_provider_error() || error.is_incomplete())
+        {
             return None;
         }
         let server_deadline = failure
@@ -372,10 +371,7 @@ impl ResponsesRetryPolicy {
 pub const STREAM_MAX_RETRIES: u32 = 5;
 
 fn reconnectable(error: &ResponsesError) -> bool {
-    if error.is_terminal_provider_error()
-        || error.is_empty_incomplete()
-        || error.cut_output().is_some()
-    {
+    if error.is_terminal_provider_error() || error.is_incomplete() {
         return false;
     }
     match error {
@@ -438,6 +434,22 @@ mod tests {
 
     #[test]
     fn invalid_request_does_not_retry_or_reconnect() {
+        assert_no_retry_or_reconnect(
+            r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","param":"parallel_tool_calls","code":"unsupported_value"}}"#,
+        );
+    }
+
+    #[test]
+    fn incomplete_response_does_not_retry_or_reconnect() {
+        for event in [
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":128000},"output":[{"type":"function_call","call_id":"call_1","name":"exec","arguments":"{\"cmd\":\"echo"}]}}"#,
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}"#,
+        ] {
+            assert_no_retry_or_reconnect(event);
+        }
+    }
+
+    fn assert_no_retry_or_reconnect(event: &str) {
         let config = ModelConfig::for_sim(Model::Luna);
         let profile = RequestProfile::new("session", "key", Arc::default());
         let (events, _receiver) = EventSink::channel("session".to_owned());
@@ -448,9 +460,7 @@ mod tests {
             config.thinking,
             config.service_tier,
         );
-        let error = ResponsesError::api_event(
-            r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","param":"parallel_tool_calls","code":"unsupported_value"}}"#.to_owned(),
-        );
+        let error = ResponsesError::api_event(event.to_owned());
         let mut result = Err(ResponsesServiceError::responses(
             error,
             FailurePhase::Api,

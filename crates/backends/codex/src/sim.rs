@@ -70,6 +70,7 @@ pub enum Mutation {
     InterruptedResultDropped,
     SpliceKeepsRound,
     StoppedTurnInterrupted,
+    CutCallKeepsResending,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -6,8 +6,9 @@ use super::RetryAfter;
 
 use super::api_error::{
     api_error_has_code, api_error_is_checkpoint_missing, api_error_is_connection_expired,
-    api_error_is_content_filter, api_error_is_terminal, api_error_status, api_error_throttle,
-    invalid_tool_schema_path, retryable_api_error, retryable_api_error_received,
+    api_error_is_content_filter, api_error_is_incomplete, api_error_is_terminal, api_error_status,
+    api_error_throttle, invalid_tool_schema_path, retryable_api_error,
+    retryable_api_error_received,
 };
 
 #[derive(Debug)]
@@ -650,6 +651,18 @@ impl ResponsesError {
         cut_output_event(event)
     }
 
+    pub(crate) fn is_incomplete(&self) -> bool {
+        matches!(self, Self::Api { event, .. } if api_error_is_incomplete(event))
+    }
+
+    #[must_use]
+    pub fn is_unusable_incomplete(&self) -> bool {
+        self.is_incomplete()
+            && !self.is_terminal_provider_error()
+            && !self.is_empty_incomplete()
+            && self.cut_output().is_none()
+    }
+
     #[must_use]
     pub fn invalid_tool_schema(&self) -> Option<&serde_json::Value> {
         match self {
@@ -948,7 +961,7 @@ impl ResponsesError {
     }
 }
 
-pub(super) fn is_empty_incomplete_event(event: &str) -> bool {
+fn is_empty_incomplete_event(event: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(event).is_ok_and(|event| {
         let response = &event["response"];
         event["type"] == "response.incomplete"
@@ -963,7 +976,7 @@ pub(super) fn is_empty_incomplete_event(event: &str) -> bool {
     })
 }
 
-pub(super) fn cut_output_event(event: &str) -> Option<Vec<crate::client::ResponseItem>> {
+fn cut_output_event(event: &str) -> Option<Vec<crate::client::ResponseItem>> {
     if is_empty_incomplete_event(event) {
         return None;
     }
@@ -1064,27 +1077,21 @@ mod tests {
     }
 
     #[test]
-    fn truncated_tool_call_max_output_tokens_is_retryable() {
+    fn truncated_tool_call_max_output_tokens_is_not_retried_by_middleware() {
         let function_event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":42},"output":[{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"echo"}]}}"#;
         let function_error = ResponsesError::api_event(function_event.to_owned());
         assert!(!function_error.is_content_filter());
         assert!(!function_error.is_empty_incomplete());
         assert!(function_error.cut_output().is_none());
-        let advice = function_error
-            .retry_advice()
-            .expect("truncated function_call should be retryable");
-        assert_eq!(advice.class, "incomplete_max_output_tokens");
-        assert!(advice.server_delay.is_none());
+        assert!(function_error.is_unusable_incomplete());
+        assert!(function_error.retry_advice().is_none());
 
         let custom_event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":64},"output":[{"type":"custom_tool_call","call_id":"call_2","name":"exec","input":"const x ="}]}}"#;
         let custom_error = ResponsesError::api_event(custom_event.to_owned());
         assert!(!custom_error.is_empty_incomplete());
         assert!(custom_error.cut_output().is_none());
-        let advice = custom_error
-            .retry_advice()
-            .expect("truncated custom_tool_call should be retryable");
-        assert_eq!(advice.class, "incomplete_max_output_tokens");
-        assert!(advice.server_delay.is_none());
+        assert!(custom_error.is_unusable_incomplete());
+        assert!(custom_error.retry_advice().is_none());
     }
 
     #[test]
