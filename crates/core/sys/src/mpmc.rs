@@ -2,7 +2,7 @@ use std::{
     array,
     cell::UnsafeCell,
     iter,
-    mem::MaybeUninit,
+    mem::{self, MaybeUninit},
     ptr,
     sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering},
 };
@@ -90,8 +90,10 @@ impl<T> Block<T> {
 
 impl<T> Drop for Block<T> {
     fn drop(&mut self) {
-        for cell in &self.cells {
-            drop(cell.take());
+        for cell in &mut self.cells {
+            if *cell.state.get_mut() == FULL {
+                unsafe { cell.value.get_mut().assume_init_drop() };
+            }
         }
     }
 }
@@ -106,7 +108,7 @@ unsafe fn free<T>(from: *mut Block<T>, until: *mut Block<T>) {
 
 struct Passed<T> {
     oldest: *mut Block<T>,
-    marks: [*mut Block<T>; 2],
+    mark: *mut Block<T>,
 }
 
 struct Pin<'a> {
@@ -123,11 +125,15 @@ impl Drop for Pin<'_> {
 // Blocks are freed by epochs that count this queue's own operations, so no operation waits for another and none scans
 // the process's threads.
 //
-// An operation pins the epoch it reads and touches blocks only while pinned. The epoch moves from E - 1 to E only when
-// nobody is pinned at E - 2, so while an operation is pinned at P the epoch is at most P + 1. The operation that moves
-// it to E is pinned at E - 1 until it returns, which keeps the epoch at E and makes it the only user of `passed`. It
-// notes the head: blocks before that mark have left the queue, because the head moves on only once the tail has, so
-// only operations pinned at E or before can hold one. The move to E + 2 finds none of those pinned and frees them.
+// An operation counts itself in `active` under the parity of the epoch it read, and touches blocks only while counted.
+// The operation that moves the epoch from E to E + 1 first notes the head, and then finds nobody counted under the
+// parity of E - 1. It stays counted under E's own parity until it returns, which stops the next move, so it alone uses
+// `passed`. It frees the blocks before the head that the move to E noted, and leaves its own note for the next move.
+//
+// Those blocks are out of reach. Since their head was noted, the move to E found one count at zero and this move found
+// the other, so every operation counted before the note has ended, under whichever parity. An operation counted after
+// it starts from that head or a later one, or from the tail, which the head never passes.
+#[repr(align(128))]
 pub struct Queue<T> {
     head: AtomicPtr<Block<T>>,
     tail: AtomicPtr<Block<T>>,
@@ -158,21 +164,16 @@ impl<T> Queue<T> {
             active: [const { AtomicUsize::new(0) }; 2],
             passed: UnsafeCell::new(Passed {
                 oldest: block,
-                marks: [block; 2],
+                mark: block,
             }),
         }
     }
 
     fn pin(&self) -> Pin<'_> {
-        loop {
-            let epoch = self.epoch.load(Ordering::SeqCst);
-            let active = &self.active[epoch % 2];
-            active.fetch_add(1, Ordering::SeqCst);
-            let pin = Pin { epoch, active };
-            if self.epoch.load(Ordering::SeqCst) == epoch {
-                return pin;
-            }
-        }
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        let active = &self.active[epoch % 2];
+        active.fetch_add(1, Ordering::SeqCst);
+        Pin { epoch, active }
     }
 
     fn advance(end: &AtomicPtr<Block<T>>, from: *mut Block<T>, to: *mut Block<T>) -> bool {
@@ -181,6 +182,7 @@ impl<T> Queue<T> {
     }
 
     fn reclaim(&self, pin: &Pin<'_>) {
+        let head = self.head.load(Ordering::SeqCst);
         if self.active[(pin.epoch ^ 1) % 2].load(Ordering::SeqCst) != 0
             || self
                 .epoch
@@ -195,9 +197,8 @@ impl<T> Queue<T> {
             return;
         }
         let passed = unsafe { &mut *self.passed.get() };
-        let [until, mark] = passed.marks;
-        passed.marks = [mark, self.head.load(Ordering::SeqCst)];
-        let from = std::mem::replace(&mut passed.oldest, until);
+        let until = mem::replace(&mut passed.mark, head);
+        let from = mem::replace(&mut passed.oldest, until);
         unsafe { free(from, until) };
     }
 
