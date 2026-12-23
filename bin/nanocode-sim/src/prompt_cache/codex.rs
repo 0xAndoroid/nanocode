@@ -1,3 +1,5 @@
+mod interrupted;
+
 use std::{
     collections::VecDeque,
     future::Future,
@@ -82,6 +84,7 @@ pub fn run(
     check_anthropic_pdf_document(seed, digest, stats)?;
     check_code_mode_view_pdf(seed, digest, stats)?;
     check_pdf_compaction_budget(seed, digest, stats)?;
+    interrupted::check(seed, digest, stats)?;
     Ok(())
 }
 
@@ -219,6 +222,11 @@ enum HttpPlan {
         tool_name: String,
         arguments: String,
     },
+    ResponsesFunctionCalls {
+        response_id: String,
+        call_ids: Vec<String>,
+        tool_name: String,
+    },
     ChatText {
         id: String,
         text: String,
@@ -307,11 +315,12 @@ impl SimWire {
     }
 }
 
-fn responses_sse(response_id: &str, item: Value) -> Vec<u8> {
-    let events = [
-        json!({ "type": "response.created", "response": { "id": response_id } }),
-        json!({ "type": "response.output_item.done", "output_index": 0, "item": item }),
-        json!({
+fn responses_sse(response_id: &str, items: impl IntoIterator<Item = Value>) -> Vec<u8> {
+    let mut events = vec![json!({ "type": "response.created", "response": { "id": response_id } })];
+    events.extend(items.into_iter().enumerate().map(|(index, item)| {
+        json!({ "type": "response.output_item.done", "output_index": index, "item": item })
+    }));
+    events.push(json!({
             "type": "response.completed",
             "response": {
                 "id": response_id,
@@ -319,8 +328,7 @@ fn responses_sse(response_id: &str, item: Value) -> Vec<u8> {
                 "output": [],
                 "usage": { "input_tokens": 12, "output_tokens": 6, "total_tokens": 18 }
             }
-        }),
-    ];
+    }));
     let mut out = String::new();
     for event in events {
         let ty = event
@@ -509,7 +517,7 @@ impl HostTransport for ArcSimWire {
                         "role": "assistant",
                         "content": [{ "type": "output_text", "text": text }]
                     });
-                    responses_sse(&response_id, item)
+                    responses_sse(&response_id, [item])
                 }
                 Some(HttpPlan::ResponsesFunctionCall {
                     response_id,
@@ -524,8 +532,24 @@ impl HostTransport for ArcSimWire {
                         "name": tool_name,
                         "arguments": arguments
                     });
-                    responses_sse(&response_id, item)
+                    responses_sse(&response_id, [item])
                 }
+                Some(HttpPlan::ResponsesFunctionCalls {
+                    response_id,
+                    call_ids,
+                    tool_name,
+                }) => responses_sse(
+                    &response_id,
+                    call_ids.into_iter().map(|call_id| {
+                        json!({
+                            "type": "function_call",
+                            "id": format!("fc_{call_id}"),
+                            "call_id": call_id,
+                            "name": tool_name,
+                            "arguments": "{}"
+                        })
+                    }),
+                ),
                 Some(HttpPlan::ChatText { id, text }) => chat_sse(&id, &text),
                 Some(HttpPlan::ChatCompaction { id, summary }) => json!({
                     "id": id,

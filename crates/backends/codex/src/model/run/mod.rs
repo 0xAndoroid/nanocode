@@ -22,13 +22,9 @@ use responses::*;
 pub(crate) use state::ContinuationPolicy;
 use state::*;
 use tool_calls::*;
+pub(crate) use turn::attempt_retries;
 
-use std::{
-    any::Any,
-    collections::{HashMap, VecDeque},
-    panic::AssertUnwindSafe,
-    sync::Arc,
-};
+use std::{any::Any, collections::VecDeque, panic::AssertUnwindSafe, sync::Arc};
 
 use crate::client::{
     __private::{
@@ -158,6 +154,15 @@ impl TurnEnding {
     fn requested(&self) -> bool {
         self.requested.read(|key| *key == Some(self.key))
     }
+}
+
+pub(crate) enum ModelTurnEnd {
+    Completed(CompletedModelTurn),
+    Cancelled(Vec<facts::StoppedCall>),
+    Failed {
+        error: NanocodeError,
+        stopped: Vec<facts::StoppedCall>,
+    },
 }
 
 pub(crate) enum ModelTurnOutcome {

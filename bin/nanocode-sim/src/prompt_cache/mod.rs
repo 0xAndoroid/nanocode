@@ -85,6 +85,9 @@ pub enum PromptCacheMutation {
     CodexFileEstimatedByLength,
     CodexRetainedFileUncharged,
     CodexNestedPdfHidden,
+    CodexInterruptedResultDropped,
+    CodexSpliceKeepsRound,
+    CodexStoppedTurnInterrupted,
     AgyResumeRebuildsPrefix,
     AgyForkPrefixDiverges,
     AgySubscriptionSessionConstant,
@@ -189,6 +192,9 @@ impl PromptCacheMutation {
         Self::CodexFileEstimatedByLength,
         Self::CodexRetainedFileUncharged,
         Self::CodexNestedPdfHidden,
+        Self::CodexInterruptedResultDropped,
+        Self::CodexSpliceKeepsRound,
+        Self::CodexStoppedTurnInterrupted,
         Self::AgyResumeRebuildsPrefix,
         Self::AgyForkPrefixDiverges,
         Self::AgySubscriptionSessionConstant,
@@ -331,6 +337,9 @@ impl PromptCacheMutation {
             Self::CodexFileEstimatedByLength => "codex_file_estimated_by_length",
             Self::CodexRetainedFileUncharged => "codex_retained_file_uncharged",
             Self::CodexNestedPdfHidden => "codex_nested_pdf_hidden",
+            Self::CodexInterruptedResultDropped => "codex_interrupted_result_dropped",
+            Self::CodexSpliceKeepsRound => "codex_splice_keeps_round",
+            Self::CodexStoppedTurnInterrupted => "codex_stopped_turn_interrupted",
             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
@@ -705,6 +714,21 @@ impl PromptCacheMutation {
             Self::CodexRetainedFileUncharged => {
                 nanocode_backend_codex::client::sim::mutate(
                     nanocode_backend_codex::client::sim::Mutation::RetainedFileUncharged,
+                );
+            }
+            Self::CodexInterruptedResultDropped => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::InterruptedResultDropped,
+                );
+            }
+            Self::CodexSpliceKeepsRound => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::SpliceKeepsRound,
+                );
+            }
+            Self::CodexStoppedTurnInterrupted => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::StoppedTurnInterrupted,
                 );
             }
             Self::CodexNestedPdfHidden => {

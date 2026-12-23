@@ -575,7 +575,11 @@ fn deadline_cap(deadline: Deadline, call: &CodeCall) -> Cap<String> {
     }
 }
 
-fn tool_output(kind: CodeCallKind, call_id: String, output: &ToolOutputBody) -> ResponseItem {
+pub(super) fn tool_output(
+    kind: CodeCallKind,
+    call_id: String,
+    output: &ToolOutputBody,
+) -> ResponseItem {
     match kind {
         CodeCallKind::Custom => custom_tool_output(call_id, output.clone()),
         CodeCallKind::Function => function_tool_output(call_id, output.clone()),

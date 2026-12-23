@@ -1,3 +1,4 @@
+use super::facts::StoppedCall;
 use super::*;
 use crate::agent::execution::ExecutionFuture;
 use crate::client::transport::layer::origin;
@@ -35,6 +36,17 @@ async fn interruptible<T>(
         Some(Err(NanocodeError::TurnCancelled)) if *phase == Interrupt::Latched => None,
         other => other,
     }
+}
+
+pub(crate) fn attempt_retries(error: &NanocodeError) -> bool {
+    error
+        .responses_error()
+        .is_some_and(|source| source.retry_advice().is_some())
+        || matches!(error, NanocodeError::TurnStopped)
+        || matches!(
+            error.execution_policy_disposition(),
+            Some(crate::ExecutionPolicyDisposition::Retry)
+        )
 }
 
 impl ModelRun {
@@ -287,7 +299,7 @@ impl ModelRun {
         mut cancel: nanocode_sync::oneshot::Receiver<()>,
         fork_snapshots: watch::Sender<Option<ModelCheckpoint>>,
         execution_steps: Option<ExecutionSteps>,
-    ) -> Result<ModelTurnOutcome> {
+    ) -> Result<ModelTurnEnd> {
         self.execution_steps = execution_steps;
         self.instruction_revision = task.instruction_revision();
         self.thinking = thinking;
@@ -338,7 +350,7 @@ impl ModelRun {
                 let usage = self.stats.turn_usage();
                 record_turn_usage(&nanocode_trace::Span::current(), &usage);
                 let checkpoint = self.commit_checkpoint()?;
-                Ok(ModelTurnOutcome::Completed(CompletedModelTurn {
+                Ok(ModelTurnEnd::Completed(CompletedModelTurn {
                     final_message: message,
                     usage,
                     checkpoint,
@@ -346,7 +358,7 @@ impl ModelRun {
             }
             Ok(ModelTaskOutcome::Cancelled) => {
                 self.terminate_turn_cells().await;
-                let checkpoint = self.commit_cancelled_checkpoint().await?;
+                let stopped = self.stop_open_calls().await?;
                 let error = NanocodeError::TurnCancelled;
                 let message = error.to_string();
                 self.events
@@ -354,7 +366,7 @@ impl ModelRun {
                 self.record_transport();
                 let usage = self.stats.turn_usage();
                 record_turn_usage(&nanocode_trace::Span::current(), &usage);
-                Ok(ModelTurnOutcome::Cancelled(checkpoint))
+                Ok(ModelTurnEnd::Cancelled(stopped))
             }
             Err(error) => {
                 let error = if error
@@ -380,7 +392,7 @@ impl ModelRun {
                 {
                     self.force_compaction = true;
                 }
-                let checkpoint = if self.active_tool_calls.is_empty() {
+                let stopped = if self.active_tool_calls.is_empty() {
                     self.detach_turn_cells().await;
                     self.finish_active_tool_batch_wall();
 
@@ -392,17 +404,10 @@ impl ModelRun {
                         session.conversation.commit_interrupted();
                         session.preserve_inherited_delta = false;
                     }
-                    self.session.as_ref().map(|session| {
-                        Self::checkpoint_from_session(
-                            session,
-                            false,
-                            self.global_instructions.clone(),
-                        )
-                    })
+                    Vec::new()
                 } else {
                     self.terminate_turn_cells().await;
-                    let settled = self.settled_aborts().await?;
-                    Some(self.commit_interrupted_checkpoint(settled)?)
+                    self.stop_open_calls().await?
                 };
                 let message = error.to_string();
                 self.events
@@ -410,12 +415,39 @@ impl ModelRun {
                 self.record_transport();
                 let usage = self.stats.turn_usage();
                 record_turn_usage(&nanocode_trace::Span::current(), &usage);
-                match checkpoint {
-                    Some(checkpoint) => Ok(ModelTurnOutcome::Failed { error, checkpoint }),
-                    None => Err(error),
-                }
+                Ok(ModelTurnEnd::Failed { error, stopped })
             }
         }
+    }
+
+    pub(crate) async fn settle(
+        &mut self,
+        ended: ModelTurnEnd,
+        shutting_down: bool,
+    ) -> Result<ModelTurnOutcome> {
+        Ok(match ended {
+            ModelTurnEnd::Completed(completed) => ModelTurnOutcome::Completed(completed),
+            ModelTurnEnd::Cancelled(stopped) => {
+                ModelTurnOutcome::Cancelled(self.interrupt(stopped, shutting_down).await?)
+            }
+            ModelTurnEnd::Failed { error, stopped } if stopped.is_empty() => {
+                let Some(session) = &self.session else {
+                    return Err(error);
+                };
+                ModelTurnOutcome::Failed {
+                    error,
+                    checkpoint: Self::checkpoint_from_session(
+                        session,
+                        false,
+                        self.global_instructions.clone(),
+                    ),
+                }
+            }
+            ModelTurnEnd::Failed { error, stopped } => {
+                let checkpoint = self.interrupt(stopped, attempt_retries(&error)).await?;
+                ModelTurnOutcome::Failed { error, checkpoint }
+            }
+        })
     }
 
     async fn detach_turn_cells(&mut self) {
@@ -861,16 +893,17 @@ impl ModelRun {
         ))
     }
 
-    pub(super) fn commit_interrupted_checkpoint(
-        &mut self,
-        mut settled: HashMap<String, ResponseItem>,
-    ) -> Result<ModelCheckpoint> {
-        let mut aborted_outputs = Vec::with_capacity(self.active_tool_calls.len());
+    async fn stop_open_calls(&mut self) -> Result<Vec<StoppedCall>> {
+        self.abandon_open_calls().await?;
+        let mut stopped = Vec::with_capacity(self.active_tool_calls.len());
         let mut terminated = std::mem::take(&mut self.terminated_cell_output);
         for call in std::mem::take(&mut self.active_tool_calls) {
             let completed = call.completion.take();
             if let Some(completed) = completed {
-                aborted_outputs.extend(self.finish_completed_tool_call(completed, &call.progress)?);
+                stopped.push(StoppedCall::Completed {
+                    items: self.finish_completed_tool_call(completed, &call.progress)?,
+                    call_id: call.call_id,
+                });
                 continue;
             }
             let active_nested_tool_calls = self.finish_active_tool_progress(&call.progress);
@@ -906,26 +939,48 @@ impl ModelRun {
                 Some(&call.span),
                 partial.as_deref(),
             )?;
-            if let Some(item) = settled.remove(&call.call_id) {
-                aborted_outputs.push(item);
-                continue;
-            }
-            aborted_outputs.push(match call.kind {
-                CodeCallKind::Custom => custom_tool_output(call.call_id, output),
-                CodeCallKind::Function => function_tool_output(call.call_id, output),
-                CodeCallKind::ToolSearch => tool_search_output(call.call_id.clone(), Vec::new()),
+            stopped.push(StoppedCall::Aborted {
+                item: tool_output(call.kind, call.call_id.clone(), &output),
+                call_id: call.call_id,
             });
         }
         self.finish_active_tool_batch_wall();
+        Ok(stopped)
+    }
+
+    async fn interrupt(
+        &mut self,
+        stopped: Vec<StoppedCall>,
+        resumes: bool,
+    ) -> Result<ModelCheckpoint> {
+        let resumes = resumes && !crate::sim::mutated(crate::sim::Mutation::StoppedTurnInterrupted);
         let session = self
             .session
             .as_mut()
             .ok_or(NanocodeError::InvalidAttemptState {
                 detail: "interrupted turn did not have a model session",
             })?;
-        session.conversation.append(aborted_outputs);
-        session.conversation.append([turn_aborted()]);
-        session.conversation.commit_interrupted();
+        let conversation = &mut session.conversation;
+        let recording = self
+            .execution_steps
+            .as_ref()
+            .and_then(|steps| Some((steps.facts()?, steps.operation_id())))
+            .filter(|_| {
+                !resumes && !crate::sim::mutated(crate::sim::Mutation::InterruptedResultDropped)
+            });
+        match recording {
+            Some((facts, turn)) => {
+                let history = conversation.shared_history();
+                let recorded =
+                    super::facts::fact_interrupted(facts, turn, history, stopped).await?;
+                conversation.managed.append_rendered(recorded);
+            }
+            None => {
+                conversation.append(stopped.into_iter().flat_map(StoppedCall::into_items));
+                conversation.append([turn_aborted()]);
+            }
+        }
+        conversation.commit_interrupted();
         Ok(Self::checkpoint_from_session(
             session,
             false,
@@ -933,22 +988,17 @@ impl ModelRun {
         ))
     }
 
-    async fn commit_cancelled_checkpoint(&mut self) -> Result<ModelCheckpoint> {
-        let settled = self.settled_aborts().await?;
-        self.commit_interrupted_checkpoint(settled)
-    }
-
-    async fn settled_aborts(&mut self) -> Result<HashMap<String, ResponseItem>> {
+    async fn abandon_open_calls(&mut self) -> Result<()> {
         let open = self
             .active_tool_calls
             .iter()
             .map(|call| call.call_id.clone())
             .collect::<Vec<_>>();
-        let Some(steps) = self.execution_steps.clone() else {
-            return Ok(HashMap::new());
+        let Some(steps) = &self.execution_steps else {
+            return Ok(());
         };
         let tools = self.session.as_ref().map(|session| session.tools.as_ref());
-        super::facts::settled_aborts(&steps, tools, open).await
+        super::facts::abandon_open_calls(steps, tools, open).await
     }
 
     pub(super) fn checkpoint_from_session(

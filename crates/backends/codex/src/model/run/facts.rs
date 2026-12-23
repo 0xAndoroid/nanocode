@@ -584,13 +584,13 @@ pub(super) async fn settled_output(
         .await
 }
 
-pub(super) async fn settled_aborts(
+pub(super) async fn abandon_open_calls(
     steps: &ExecutionSteps,
     tools: Option<&ToolRuntime>,
     open: Vec<String>,
-) -> Result<HashMap<String, ResponseItem>> {
-    let Some(facts) = steps.facts() else {
-        return Ok(HashMap::new());
+) -> Result<()> {
+    let (Some(facts), Some(tools)) = (steps.facts(), tools) else {
+        return Ok(());
     };
     let reconciles = facts.reconciles();
     let unanswered = facts
@@ -603,37 +603,99 @@ pub(super) async fn settled_aborts(
                 .collect::<Vec<_>>()
         })
         .await?;
-    if unanswered.is_empty() {
-        return Ok(HashMap::new());
-    }
     let mut abandoned = Vec::new();
-    if let Some(tools) = tools {
-        for id in &unanswered {
-            if tools
-                .abandon(id)
-                .await
-                .map_err(NanocodeError::InvalidExecutionPolicy)?
-                .is_some()
-            {
-                abandoned.push(id.clone());
-            }
+    for id in unanswered {
+        if tools
+            .abandon(&id)
+            .await
+            .map_err(NanocodeError::InvalidExecutionPolicy)?
+            .is_some()
+        {
+            abandoned.push(id);
         }
+    }
+    if abandoned.is_empty() {
+        return Ok(());
     }
     facts.refresh().await?;
     let settled = facts
-        .read(move |fold| {
-            unanswered
-                .iter()
-                .filter_map(|id| Some((id.clone(), fold.settled_output(id).cloned()?)))
-                .collect::<HashMap<_, _>>()
-        })
+        .read(move |fold| abandoned.iter().all(|id| fold.settled_output(id).is_some()))
         .await?;
-    if abandoned.iter().any(|id| !settled.contains_key(id)) {
+    if !settled {
         return Err(NanocodeError::InvalidExecutionPolicy(
             "a Codex call the runtime abandoned has no result in its fact log".into(),
         ));
     }
-    Ok(settled)
+    Ok(())
+}
+
+pub(crate) enum StoppedCall {
+    Completed {
+        call_id: String,
+        items: Vec<ResponseItem>,
+    },
+    Aborted {
+        call_id: String,
+        item: ResponseItem,
+    },
+}
+
+impl StoppedCall {
+    pub(super) fn into_items(self) -> Vec<ResponseItem> {
+        match self {
+            Self::Completed { items, .. } => items,
+            Self::Aborted { item, .. } => vec![item],
+        }
+    }
+
+    fn settled(self, fold: &CodexFold) -> Vec<ResponseItem> {
+        let (call_id, items) = match self {
+            Self::Completed { call_id, items } => (call_id, items),
+            Self::Aborted { call_id, item } => {
+                let item = fold.settled_output(&call_id).cloned().unwrap_or(item);
+                (call_id, vec![item])
+            }
+        };
+        named_outputs(&call_id, fold.tool_output_tokens(), items)
+    }
+}
+
+pub(super) async fn fact_interrupted(
+    facts: &CodexFacts,
+    turn: &str,
+    history: ResponseHistory,
+    stopped: Vec<StoppedCall>,
+) -> Result<Vec<ResponseItem>> {
+    let kept = history.len();
+    let only = facts.keeps_only_facts();
+    let turn = turn.to_owned();
+    facts
+        .commit_with(move |fold| {
+            let mut marker = turn_aborted();
+            assign_missing_response_item_id(&mut marker);
+            let outputs = stopped
+                .into_iter()
+                .flat_map(|call| call.settled(fold))
+                .chain([marker])
+                .collect::<Vec<_>>();
+            let sent = history.iter().chain(&outputs).collect::<Vec<_>>();
+            synced_history(fold, &sent)
+                .and_then(|decision| {
+                    decision
+                        .map(|decision| decided_by(only, &turn, decision))
+                        .transpose()
+                })
+                .map_err(|error| FoldError::Encode(error.to_string()))
+        })
+        .await?;
+    facts
+        .read(move |fold| fold.history().get(kept..).map(<[ResponseItem]>::to_vec))
+        .await?
+        .ok_or_else(|| {
+            NanocodeError::InvalidExecutionPolicy(
+                "an interrupted Codex turn is missing from its fact log".into(),
+            )
+        })
 }
 
 pub(super) fn named_outputs(

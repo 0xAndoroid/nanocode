@@ -1480,7 +1480,7 @@ impl AgentDriver {
                 default_service_tier,
                 self.spawner.config.reasoning_mode,
             ));
-            let mut execution: ExecutionFuture<'_, Result<ModelTurnOutcome>> = Box::pin(
+            let mut execution: ExecutionFuture<'_, Result<ModelTurnEnd>> = Box::pin(
                 model
                     .execute(
                         prompt,
@@ -2024,6 +2024,15 @@ impl AgentDriver {
             if input_events.gated() {
                 self.shutdown.bind_gate(None);
             }
+            let completed = match completed {
+                Ok(ended) => {
+                    model
+                        .settle(ended, matches!(intake, Intake::Closed))
+                        .instrument(turn_span.clone())
+                        .await
+                }
+                Err(error) => Err(error),
+            };
             let mut terminal_failure_committed = false;
             let mut provider_requires_stop = false;
             let (outcome, was_cancelled, cancellation_persisted): (
@@ -2130,15 +2139,8 @@ impl AgentDriver {
                         Some(crate::ExecutionPolicyDisposition::Reopen) => {
                             (Err(error), false, None)
                         }
-                        disposition => {
-                            let retryable = error
-                                .responses_error()
-                                .is_some_and(|source| source.retry_advice().is_some())
-                                || matches!(error, NanocodeError::TurnStopped)
-                                || matches!(
-                                    disposition,
-                                    Some(crate::ExecutionPolicyDisposition::Retry)
-                                );
+                        _ => {
+                            let retryable = attempt_retries(&error);
                             let execution_turn =
                                 execution_turn.failed(error.to_string(), retryable);
                             let committed = Box::pin(

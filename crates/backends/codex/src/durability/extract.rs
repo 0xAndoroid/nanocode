@@ -45,6 +45,12 @@ struct Read {
     usage: Option<Box<RawValue>>,
 }
 
+#[derive(Deserialize)]
+struct Spliced {
+    #[serde(rename = "splice")]
+    _splice: serde::de::IgnoredAny,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Canonical {
     input_tokens: u64,
@@ -432,6 +438,11 @@ impl Extract for CodexExtract {
             }
             _ => Decided::Template,
         }
+    }
+
+    fn clears_round(&self, decision: &RawValue) -> bool {
+        !crate::sim::mutated(crate::sim::Mutation::SpliceKeepsRound)
+            && serde_json::from_str::<Spliced>(decision.get()).is_ok()
     }
 
     fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
