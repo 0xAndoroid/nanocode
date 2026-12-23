@@ -2,7 +2,7 @@ use std::path::Path;
 
 use nanocode::antigravity::{Client, SubscriptionStore, antigravity_account_file_in};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
 use crate::host::Result;
 
@@ -36,6 +36,12 @@ pub struct QuotaReport {
     pub provider: String,
     pub account: String,
     pub buckets: Vec<QuotaBucket>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaudeQuotaEvidence {
+    pub report: QuotaReport,
+    pub five_hour_explicit_zero_null_reset: bool,
 }
 
 pub async fn run(
@@ -113,27 +119,7 @@ pub async fn fetch(
                 .map_err(|_| "Antigravity quota request failed")?;
             Ok(parse_antigravity_quota(&payload, account_label))
         }
-        QuotaHarness::Claude => {
-            let token = nanocode::claude::claude_home_access_token_at(home, account)
-                .await
-                .map_err(|_| "Claude quota auth failed")?;
-            nanocode::codex::transport::install_default_rustls_crypto_provider();
-            let response = nanocode_http::client()
-                .get(CLAUDE_USAGE_URL)
-                .timeout(QUOTA_TIMEOUT)
-                .bearer_auth(token)
-                .header("anthropic-beta", "oauth-2025-04-20")
-                .header(
-                    nanocode_http::header::USER_AGENT,
-                    concat!("nanocode/", env!("CARGO_PKG_VERSION")),
-                )
-                .send()
-                .await
-                .map(nanocode_http::decode_flate_response)
-                .map_err(|_| "Claude quota request failed")?;
-            let payload = usage_body("Claude", response).await?;
-            Ok(parse_claude_usage_quota(&payload, account_label))
-        }
+        QuotaHarness::Claude => Ok(fetch_claude_quota(account_label, home).await?.report),
         QuotaHarness::Codex => {
             let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, account)
                 .map_err(|_| "Codex quota account is not signed in")?;
@@ -158,14 +144,44 @@ pub async fn fetch(
                 .await
                 .map(nanocode_http::decode_flate_response)
                 .map_err(|_| "Codex quota request failed")?;
-            let payload = usage_body("Codex", response).await?;
+            let body = usage_body("Codex", response).await?;
+            let payload = usage_json("Codex", &body)?;
             let now_secs = nanocode_platform::unix_millis() / 1000;
             Ok(parse_codex_usage_quota(&payload, account_label, now_secs))
         }
     }
 }
 
-async fn usage_body(provider: &str, response: nanocode_http::Response) -> Result<Value> {
+pub async fn fetch_claude_with_evidence(
+    account: Option<&str>,
+    home: &Path,
+) -> Result<ClaudeQuotaEvidence> {
+    fetch_claude_quota(account_label(account), home).await
+}
+
+async fn fetch_claude_quota(account: &str, home: &Path) -> Result<ClaudeQuotaEvidence> {
+    let token = nanocode::claude::claude_home_access_token_at(home, Some(account))
+        .await
+        .map_err(|_| "Claude quota auth failed")?;
+    nanocode::codex::transport::install_default_rustls_crypto_provider();
+    let response = nanocode_http::client()
+        .get(CLAUDE_USAGE_URL)
+        .timeout(QUOTA_TIMEOUT)
+        .bearer_auth(token)
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header(
+            nanocode_http::header::USER_AGENT,
+            concat!("nanocode/", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+        .map(nanocode_http::decode_flate_response)
+        .map_err(|_| "Claude quota request failed")?;
+    let body = usage_body("Claude", response).await?;
+    parse_claude_usage_quota_with_evidence(&body, account)
+}
+
+async fn usage_body(provider: &str, response: nanocode_http::Response) -> Result<String> {
     let status = response.status();
     if !status.is_success() {
         return Err(format!(
@@ -174,11 +190,14 @@ async fn usage_body(provider: &str, response: nanocode_http::Response) -> Result
         )
         .into());
     }
-    let body = response
+    response
         .text()
         .await
-        .map_err(|_| format!("{provider} quota response read failed"))?;
-    serde_json::from_str(&body).map_err(|_| format!("{provider} quota JSON decode failed").into())
+        .map_err(|_| format!("{provider} quota response read failed").into())
+}
+
+fn usage_json(provider: &str, body: &str) -> Result<Value> {
+    serde_json::from_str(body).map_err(|_| format!("{provider} quota JSON decode failed").into())
 }
 
 fn status_from_remaining(remaining: Option<f64>) -> Option<String> {
@@ -361,6 +380,39 @@ pub fn parse_antigravity_quota(payload: &Value, account: &str) -> QuotaReport {
         account: account.to_owned(),
         buckets,
     }
+}
+
+pub fn parse_claude_usage_quota_with_evidence(
+    body: &str,
+    account: &str,
+) -> Result<ClaudeQuotaEvidence> {
+    #[derive(Deserialize)]
+    struct Usage<'a> {
+        #[serde(borrow)]
+        five_hour: Window<'a>,
+    }
+
+    #[derive(Deserialize)]
+    struct Window<'a> {
+        #[serde(borrow)]
+        utilization: &'a RawValue,
+        #[serde(borrow)]
+        resets_at: &'a RawValue,
+    }
+
+    let payload = usage_json("Claude", body)?;
+    let five_hour_explicit_zero_null_reset = payload.get("five_hour").is_some_and(Value::is_object)
+        && serde_json::from_str::<Usage>(body).is_ok_and(|usage| {
+            let window = usage.five_hour;
+            let number = window.utilization.get();
+            let significand = number.split_once(['e', 'E']).map_or(number, |(s, _)| s);
+            window.resets_at.get() == "null"
+                && significand.bytes().all(|byte| matches!(byte, b'0' | b'.'))
+        });
+    Ok(ClaudeQuotaEvidence {
+        report: parse_claude_usage_quota(&payload, account),
+        five_hour_explicit_zero_null_reset,
+    })
 }
 
 pub fn parse_claude_usage_quota(payload: &Value, account: &str) -> QuotaReport {
