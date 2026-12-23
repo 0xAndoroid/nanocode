@@ -1,4 +1,5 @@
 use crate::tools::SessionEnvironment;
+use nanocode_process_contracts::Spill;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -128,6 +129,11 @@ pub enum BashExecution {
         result: BashResult,
         output_file: String,
         output_bytes: u64,
+    },
+
+    Spilled {
+        result: BashResult,
+        spill: Spill,
     },
 
     Background {
@@ -320,13 +326,19 @@ impl<E: BashExecutor> ClaudeBash<E> {
                 let (bounded, _) = cap_utf8(&e, MAX_STREAM_BYTES);
                 format!("command executor: {bounded}")
             })?;
-        let (result, kept) = match result {
-            BashExecution::Completed(result) => (result, None),
+        let (result, kept, unsaved) = match result {
+            BashExecution::Completed(result) => (result, None, None),
             BashExecution::Cut {
                 result,
                 output_file,
                 output_bytes,
-            } => (result, Some((output_file, output_bytes))),
+            } => (result, Some((output_file, output_bytes)), None),
+            BashExecution::Spilled { result, spill } => match spill {
+                Spill::Saved { path, bytes } => {
+                    (result, Some((path.display().to_string(), bytes)), None)
+                }
+                Spill::Failed(_) => (result, None, Some(spill.to_string())),
+            },
             BashExecution::Background {
                 task_id,
                 output_file,
@@ -354,7 +366,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
         };
         let kept = kept.as_ref().map(|(file, bytes)| (file.as_str(), *bytes));
         let (stdout, stderr, truncated) = match kept.filter(|_| !nested) {
-            None if self.context.settings.tool_output_max_chars.is_some() => {
+            _ if self.context.settings.tool_output_max_chars.is_some() => {
                 (result.stdout, result.stderr, result.truncated)
             }
             Some((file, bytes)) if result.exit_code == 0 => (
@@ -364,6 +376,10 @@ impl<E: BashExecutor> ClaudeBash<E> {
             ),
             Some(_) => (result.stdout.clone(), result.stderr.clone(), true),
             None => bounded_output(&result, stream_bytes, kept),
+        };
+        let message = match (reduced, unsaved) {
+            (Some(reduced), Some(unsaved)) => Some(format!("{reduced} {unsaved}")),
+            (reduced, unsaved) => reduced.or(unsaved),
         };
         Ok(json!({
             "stdout": stdout,
@@ -376,7 +392,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
             "task_id": null,
             "output_file": kept.map(|(file, _)| file),
             "output_bytes": kept.map(|(_, bytes)| bytes),
-            "message": reduced,
+            "message": message,
         })
         .to_string())
     }

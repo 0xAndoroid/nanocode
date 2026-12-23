@@ -1135,6 +1135,46 @@ print('x' * 9000)
                 self.assertEqual(event.count("é"), cap)
                 self.assertEqual(self.spilled(event), "é" * 600000 + "END\n")
 
+    def nested_claude_bash(self, **args):
+        path = self.home / "result.json"
+        self.tool_round("claude", "python", dict(
+            code=f"import json, pathlib; pathlib.Path({str(path)!r}).write_text(json.dumps(tools.Bash(**{args!r})))"))
+        return json.loads(path.read_text())
+
+    def assert_saved(self, result, full):
+        self.assertIs(result["truncated"], True)
+        self.assertEqual(result["output_bytes"], len(full.encode()))
+        file = Path(result["output_file"])
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(file.read_text() == full)
+
+    def test_nested_claude_shell_cut(self):
+        cap = 200000
+        failing = "import sys; print('é' * 300000, flush=True); sys.exit('END')"
+        full = "é" * 300000 + "\nEND\n"
+        exact = f"print('x' * {cap}, end='')"
+        with self.session("claude", tool_output_max_chars=cap, turns=3):
+            result = self.nested_claude_bash(command="python3 -c " + shlex.quote(failing))
+            self.assertEqual(result["exit_code"], 1)
+            self.assertTrue(result["stdout"] == full[:cap], result["stdout"][-300:])
+            self.assert_saved(result, full)
+            result = self.nested_claude_bash(command="python3 -c " + shlex.quote(exact))
+            self.assertTrue(result["stdout"] == "x" * cap, result["stdout"][-300:])
+            self.assertEqual([result[k] for k in ("truncated", "output_file", "output_bytes")], [False, None, None])
+            home = shlex.quote(str(self.home))
+            result = self.nested_claude_bash(
+                command=f"chmod 500 {home}; python3 -c {shlex.quote(failing)}; chmod 700 {home}")
+            self.assertTrue(result["stdout"] == full[:cap], result["stdout"][-300:])
+            self.assertEqual([result[k] for k in ("truncated", "output_file", "output_bytes")], [True, None, None])
+            self.assertIn("spill failed: Permission denied", result["message"])
+
+    def test_nested_claude_shell_timeout_cut(self):
+        code = "import time; print('x' * 100000, flush=True); time.sleep(30)"
+        with self.session("claude", tool_output_max_chars=200000, tool_timeout_max_ms=10000):
+            result = self.nested_claude_bash(command="python3 -c " + shlex.quote(code), timeout=1500)
+            self.assertIn("timed out", result["stdout"][:200])
+            self.assert_saved(result, "x" * 100000 + "\n")
+
     def test_pi_bounded_tail(self):
         with self.session(turns=2):
             code = "print('START' + 'a'*1048571)"

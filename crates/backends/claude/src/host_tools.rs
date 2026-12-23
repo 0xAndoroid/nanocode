@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -13,13 +13,16 @@ use crate::tools::{
     host::{HostTool, MAX_TASK_OUTPUT_TIMEOUT_MS},
     text_files,
 };
-use nanocode_process_contracts::{FileHost, ForegroundCommand, ForegroundExecutor};
+use nanocode_process_contracts::{
+    FileHost, ForegroundCommand, ForegroundExecutor, OutputSink, Spill,
+};
 use nanocode_sync::future::{AbortHandle, abortable};
 use nanocode_sync::{Atom, Signal};
 use nanocode_tool_host::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult, Tools, ToolsBuildError,
     contract::ToolOutputContent, embedded::HostFuture,
 };
+use nanocode_types::responses::JsonSchema;
 use serde_json::{Value, json};
 
 const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
@@ -46,14 +49,19 @@ pub fn host_tools(
     let jobs = Arc::new(HostJobs::default());
     let mut tools = file_tools(Arc::clone(&workspace), files, Arc::clone(&context));
     let disabled = context.settings.disable_background_tasks_tool == Some(true);
-    tools = tools.tool(HostBashTool(ClaudeBash::new(
-        HostBash {
-            workspace,
-            shell,
-            jobs: Arc::clone(&jobs),
-        },
-        context,
-    )));
+    let output_schema = match context.settings.tool_output_max_chars {
+        Some(_) => crate::claude_output::capped_bash_schema(),
+        None => crate::claude_output::host_schema("Bash"),
+    };
+    let executor = HostBash {
+        workspace,
+        shell,
+        jobs: Arc::clone(&jobs),
+    };
+    tools = tools.tool(HostBashTool {
+        bash: ClaudeBash::new(executor, context),
+        output_schema,
+    });
     if !disabled {
         for tool in [HostTool::TaskOutput, HostTool::TaskStop] {
             tools = tools.tool(HostTaskTool {
@@ -329,7 +337,7 @@ struct HostBash {
     jobs: Arc<HostJobs>,
 }
 
-type Outcome = Result<BashResult, String>;
+type Outcome = Result<(BashResult, Option<Spill>), String>;
 
 #[derive(Default)]
 struct HostJobs {
@@ -350,14 +358,25 @@ impl HostJob {
     fn status(&self) -> &'static str {
         match &*self.result.get() {
             _ if self.stopped.load(Ordering::SeqCst) => "killed",
-            Some(Ok(result)) if result.exit_code == 0 => "completed",
+            Some(Ok((result, _))) if result.exit_code == 0 => "completed",
             Some(_) => "failed",
             None => "running",
         }
     }
 }
 
+#[derive(Default)]
+struct SpillSink(OnceLock<Spill>);
+
+impl OutputSink for SpillSink {
+    fn spilled(&self, spill: Spill) {
+        let _ = self.0.set(spill);
+    }
+    fn write(&self, _: &[u8]) {}
+}
+
 async fn run(shell: &dyn ForegroundExecutor, workspace: &Path, request: &BashRequest) -> Outcome {
+    let sink = SpillSink::default();
     let output = shell
         .execute(ForegroundCommand {
             workspace,
@@ -366,20 +385,23 @@ async fn run(shell: &dyn ForegroundExecutor, workspace: &Path, request: &BashReq
             max_stdout: request.max_stdout_bytes,
             max_stderr: request.max_stderr_bytes,
             session: request.session.as_ref(),
-            output: None,
+            output: Some(&sink),
         })
         .await?;
-    Ok(BashResult {
+    let result = BashResult {
         stdout: output.stdout,
         stderr: output.stderr,
         exit_code: output.exit_code,
         truncated: output.truncated,
-    })
+    };
+    Ok((result, sink.0.into_inner()))
 }
 
 impl BashExecutor for HostBash {
-    async fn execute(&self, request: BashRequest) -> Outcome {
-        run(self.shell.as_ref(), &self.workspace, &request).await
+    async fn execute(&self, request: BashRequest) -> Result<BashResult, String> {
+        run(self.shell.as_ref(), &self.workspace, &request)
+            .await
+            .map(|(result, _)| result)
     }
 
     async fn execute_with_background(
@@ -388,7 +410,12 @@ impl BashExecutor for HostBash {
         background: bool,
     ) -> Result<BashExecution, String> {
         if !background {
-            return self.execute(request).await.map(BashExecution::Completed);
+            return run(self.shell.as_ref(), &self.workspace, &request)
+                .await
+                .map(|(result, spill)| match spill {
+                    Some(spill) => BashExecution::Spilled { result, spill },
+                    None => BashExecution::Completed(result),
+                });
         }
         let id = format!(
             "bash-{}",
@@ -503,9 +530,20 @@ impl HostTaskTool {
                 "truncated": false,
                 "error": error,
             }),
-            Some(Ok(result)) => {
-                let (stdout, stderr, truncated) =
-                    crate::tools::bash::bounded_output(result, job.stream_bytes, None);
+            Some(Ok((result, spill))) => {
+                let file = match spill {
+                    Some(Spill::Saved { path, bytes }) => Some((path.to_string_lossy(), *bytes)),
+                    _ => None,
+                };
+                let (stdout, stderr, truncated) = crate::tools::bash::bounded_output(
+                    result,
+                    job.stream_bytes,
+                    file.as_ref().map(|(path, bytes)| (path.as_ref(), *bytes)),
+                );
+                let error = spill
+                    .as_ref()
+                    .filter(|spill| matches!(spill, Spill::Failed(_)))
+                    .map(Spill::to_string);
                 json!({
                     "task_id": id,
                     "status": job.status(),
@@ -513,7 +551,7 @@ impl HostTaskTool {
                     "stderr": stderr,
                     "exit_code": result.exit_code,
                     "truncated": truncated,
-                    "error": null,
+                    "error": error,
                 })
             }
         })
@@ -561,7 +599,10 @@ impl Tool for HostTaskTool {
     }
 }
 
-struct HostBashTool(ClaudeBash<HostBash>);
+struct HostBashTool {
+    bash: ClaudeBash<HostBash>,
+    output_schema: JsonSchema,
+}
 
 impl Tool for HostBashTool {
     fn definition(&self) -> ToolDefinition {
@@ -571,7 +612,7 @@ impl Tool for HostBashTool {
             upstream.description.clone(),
             upstream.input_schema(),
         )
-        .with_output_schema(crate::claude_output::host_schema("Bash"))
+        .with_output_schema(self.output_schema.clone())
     }
 
     fn execute<'life0, 'life1, 'async_trait>(
@@ -588,7 +629,7 @@ impl Tool for HostBashTool {
             let input = input.decode_json::<Value>()?;
             Ok(
                 match self
-                    .0
+                    .bash
                     .execute_call(
                         "Bash",
                         input,

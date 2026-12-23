@@ -322,6 +322,7 @@ impl Default for LastActivity {
 
 pub trait OutputSink: Send + Sync {
     fn refused(&self) {}
+    fn spilled(&self, _spill: Spill) {}
     fn write(&self, bytes: &[u8]);
 }
 
@@ -504,6 +505,21 @@ fn cut_middle(output: &str, limit: usize, unit: OutputUnit) -> String {
         &output[..prefix_end],
         &output[suffix_start..],
     )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Spill {
+    Saved { path: PathBuf, bytes: u64 },
+    Failed(String),
+}
+
+impl std::fmt::Display for Spill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Saved { path, .. } => write!(f, "Full output: {}", path.display()),
+            Self::Failed(error) => write!(f, "Output truncated; spill failed: {error}"),
+        }
+    }
 }
 
 pub struct SpilledOutput {

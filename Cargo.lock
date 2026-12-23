@@ -478,6 +478,7 @@ dependencies = [
  "nanocode-image",
  "nanocode-platform",
  "nanocode-process",
+ "nanocode-process-contracts",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tools",

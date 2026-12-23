@@ -1,6 +1,6 @@
 use super::{CaptureText, command_output::CommandOutput};
 use nanocode_io::{AsyncRead, AsyncReadExt};
-use nanocode_process_contracts::{OutputCut, Redactor, SpilledOutput, format_size};
+use nanocode_process_contracts::{OutputCut, Redactor, Spill, SpilledOutput, format_size};
 use std::{
     fs::File,
     io::{self, Write},
@@ -165,15 +165,27 @@ impl Preview {
 
     fn note(&self, text: &mut String) {
         if let Some(spill) = &self.spill {
-            text.push_str(&Self::spill_note(spill));
+            text.push_str(&Self::record(spill).to_string());
         }
     }
 
-    fn spill_note(spill: &io::Result<(PathBuf, File)>) -> String {
-        match spill {
-            Ok((path, _)) => format!("Full output: {}", path.display()),
-            Err(error) => format!("Output truncated; spill failed: {error}"),
-        }
+    fn record(spill: &io::Result<(PathBuf, File)>) -> Spill {
+        spill
+            .as_ref()
+            .map_err(ToString::to_string)
+            .and_then(|(path, file)| {
+                let bytes = file.metadata().map_err(|error| error.to_string())?.len();
+                Ok(Spill::Saved {
+                    path: path.clone(),
+                    bytes,
+                })
+            })
+            .unwrap_or_else(Spill::Failed)
+    }
+
+    pub(super) fn finish(self) -> (String, Option<Spill>) {
+        let spill = self.spill.as_ref().map(Self::record);
+        (self.text, spill)
     }
 }
 
@@ -280,7 +292,7 @@ impl SpillOutput {
         };
         super::output_redactor(context, &[]).text(&mut text);
         let note = (offset == 0 && text.len() > limit)
-            .then(|| Preview::spill_note(&Preview::start_spill(&text)));
+            .then(|| Preview::record(&Preview::start_spill(&text)).to_string());
         (text, note)
     }
 

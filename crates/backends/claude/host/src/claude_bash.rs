@@ -6,7 +6,7 @@ use nanocode_backend_claude_tools::tools::{
     },
 };
 use nanocode_io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use nanocode_process_contracts::{ForegroundExecutor, LastActivity, OutputSink};
+use nanocode_process_contracts::{ForegroundExecutor, LastActivity, OutputSink, Spill};
 use nanocode_sync::{Atom, Signal, Slot};
 use nanocode_sync::{mpsc, oneshot, watch};
 use nanocode_tool_host::{
@@ -18,7 +18,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
@@ -73,7 +73,8 @@ impl AtomicPhase {
 }
 struct Job {
     refused: Option<Arc<AtomicBool>>,
-    foreground: std::sync::OnceLock<nanocode_home::foreground::Ticket>,
+    spill: Arc<OnceLock<Spill>>,
+    foreground: OnceLock<nanocode_home::foreground::Ticket>,
     result: watch::Receiver<Option<Outcome>>,
     finished: Arc<Signal>,
     abort: nanocode_executor::AbortHandle,
@@ -96,6 +97,15 @@ impl Job {
         self.foreground.get().is_none_or(|ticket| {
             ticket.consumed(self.refused() || matches!(&*self.result.borrow(), Some(Ok(_))))
         })
+    }
+    fn terminal_output(&self, result: &BashResult) -> String {
+        let mut output = result.stdout.clone() + &result.stderr;
+        if let Some(spill) = self.spill.get() {
+            output.push_str(&format!("\n\n{spill}"));
+        } else if result.truncated {
+            output.push_str("\n[command output truncated]");
+        }
+        output
     }
     fn refused(&self) -> bool {
         self.refused
@@ -297,6 +307,7 @@ impl Drop for Job {
 }
 struct TaskSink {
     refused: Option<Arc<AtomicBool>>,
+    spill: Arc<OnceLock<Spill>>,
     file: Option<mpsc::UnboundedSender<Vec<u8>>>,
     activity: Arc<LastActivity>,
 }
@@ -305,6 +316,9 @@ impl OutputSink for TaskSink {
         if let Some(flag) = &self.refused {
             flag.store(true, Ordering::Release);
         }
+    }
+    fn spilled(&self, spill: Spill) {
+        let _ = self.spill.set(spill);
     }
     fn write(&self, bytes: &[u8]) {
         self.activity.touch();
@@ -401,11 +415,12 @@ async fn stall(jobs: &Arc<Jobs>, job: &Job, binding: &Binding) {
         return;
     }
 }
-async fn head(path: &Path, bytes: usize) -> Option<String> {
+async fn head(path: &Path, bytes: usize) -> Option<(String, bool)> {
     let mut file = nanocode_executor::fs::File::open(path).await.ok()?;
+    let cut = file.metadata().await.ok()?.len() > bytes as u64;
     let mut read = Vec::new();
     file.take(bytes as u64).read_to_end(&mut read).await.ok()?;
-    Some(String::from_utf8_lossy(&read).into_owned())
+    Some((String::from_utf8_lossy(&read).into_owned(), cut))
 }
 fn timed_out_after(timeout: Duration) -> String {
     let milliseconds = timeout.as_millis();
@@ -1076,18 +1091,7 @@ impl BashExecutor for LocalBash {
         } else {
             self.workspace.clone()
         };
-        let capture_job = background
-            || !killed_on_timeout
-            || self
-                .session_context
-                .settings
-                .tool_output_max_chars
-                .is_none();
-        let file = if capture_job {
-            output_file(&session, &id, Arc::clone(&capped)).await
-        } else {
-            None
-        };
+        let file = output_file(&session, &id, Arc::clone(&capped)).await;
         let (output, file, written) = match file {
             Some((path, file, written)) => (Some(path), Some(file), written),
             None => {
@@ -1099,8 +1103,10 @@ impl BashExecutor for LocalBash {
         let refused = foreground
             .as_ref()
             .map(|_| Arc::new(AtomicBool::new(false)));
+        let spill = Arc::new(OnceLock::new());
         let sink = TaskSink {
             refused: refused.clone(),
+            spill: Arc::clone(&spill),
             file,
             activity: Arc::clone(&activity),
         };
@@ -1155,7 +1161,8 @@ impl BashExecutor for LocalBash {
             });
             let job = Arc::new(Job {
                 refused,
-                foreground: std::sync::OnceLock::new(),
+                spill,
+                foreground: OnceLock::new(),
                 abort: task.abort_handle(),
                 finished,
                 result: receiver,
@@ -1220,16 +1227,18 @@ impl BashExecutor for LocalBash {
                     }
                     if let Some(work) = foreground {
                         match &result {
-                            Ok(result) => work.command(result.exit_code, terminal_output(result)),
+                            Ok(result) => {
+                                work.command(result.exit_code, job.terminal_output(result))
+                            }
                             Err(_) if job.refused() => work.consumed(),
                             Err(_) => (),
                         }
                     }
                     return match result {
-                        Ok(result) if result.truncated => Ok(kept(&job, result).await),
-                        result => {
+                        Ok(result) => Ok(kept(&job, result).await),
+                        Err(error) => {
                             discard(&job);
-                            result.map(BashExecution::Completed)
+                            Err(error)
                         }
                     };
                 }
@@ -1242,22 +1251,24 @@ impl BashExecutor for LocalBash {
                         Some(path) => head(path, max_stdout).await,
                         None => None,
                     };
-                    discard(&job);
                     let message = self
                         .session_context
                         .bash_timeout_error(timeout)
                         .unwrap_or_else(|| {
                             format!("Command timed out after {}", timed_out_after(timeout))
                         });
-                    return Ok(BashExecution::Completed(BashResult {
-                        stdout: match output.filter(|output| !output.is_empty()) {
-                            Some(output) => format!("{message}\n{output}"),
-                            None => message,
+                    let (output, truncated) = output.unwrap_or_default();
+                    let result = BashResult {
+                        stdout: if output.is_empty() {
+                            message
+                        } else {
+                            format!("{message}\n{output}")
                         },
                         stderr: String::new(),
                         exit_code: TIMED_OUT_STATUS,
-                        truncated: false,
-                    }));
+                        truncated,
+                    };
+                    return Ok(kept(&job, result).await);
                 }
                 Err(_) => {
                     let _ = arm.send(Duration::from_millis(DEFAULT_BACKGROUND_TIMEOUT_MS));
@@ -1311,6 +1322,14 @@ fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 async fn kept(job: &Job, result: BashResult) -> BashExecution {
+    if let Some(spill) = job.spill.get().cloned() {
+        discard(job);
+        return BashExecution::Spilled { result, spill };
+    }
+    if !result.truncated {
+        discard(job);
+        return BashExecution::Completed(result);
+    }
     job.written.wait().await;
     let size = match &job.output {
         Some(path) => nanocode_executor::fs::metadata(path)
@@ -1327,13 +1346,6 @@ async fn kept(job: &Job, result: BashResult) -> BashExecution {
         },
         None => BashExecution::Completed(result),
     }
-}
-fn terminal_output(result: &BashResult) -> String {
-    let mut output = result.stdout.clone() + &result.stderr;
-    if result.truncated {
-        output.push_str("\n[command output truncated]");
-    }
-    output
 }
 impl nanocode_home::foreground::ForegroundHandle for Job {
     fn drain(
@@ -1352,7 +1364,7 @@ impl nanocode_home::foreground::ForegroundHandle for Job {
             self.phase.advance(Phase::Delivered);
             Ok(self
                 .claim()
-                .then(|| (result.exit_code, terminal_output(&result))))
+                .then(|| (result.exit_code, self.terminal_output(&result))))
         })
     }
 }
@@ -1414,6 +1426,10 @@ struct BashTool {
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         let upstream = nanocode_backend_claude_tools::upstream::tool("Bash");
+        let output_schema = match self.session_context.settings.tool_output_max_chars {
+            Some(_) => super::claude_output::capped_bash_schema(),
+            None => super::claude_output::schema("Bash"),
+        };
         if background_disabled(&self.session_context) {
             let mut input = upstream.input_schema().as_value().clone();
             if let Some(fields) = input["properties"].as_object_mut() {
@@ -1426,14 +1442,14 @@ impl Tool for BashTool {
                 .collect::<Vec<_>>()
                 .join("\n");
             return ToolDefinition::function("Bash", description, input)
-                .with_output_schema(super::claude_output::schema("Bash"));
+                .with_output_schema(output_schema);
         }
         ToolDefinition::function(
             "Bash",
             upstream.description.clone(),
             upstream.input_schema(),
         )
-        .with_output_schema(super::claude_output::schema("Bash"))
+        .with_output_schema(output_schema)
     }
     fn running_tasks(&self) -> Vec<RunningTask> {
         self.jobs.running(Phase::Foreground)
@@ -1524,6 +1540,10 @@ fn rendered(value: &Value, direct: bool, has_tool_output_cap: bool) -> ToolOutpu
         (code != 0).then(|| format!("Exit code {code}")),
         Some(without_empty_lines(value["stdout"].as_str().unwrap_or(""))),
         Some(without_empty_lines(value["stderr"].as_str().unwrap_or(""))),
+        value["output_file"]
+            .as_str()
+            .filter(|_| has_tool_output_cap && value["truncated"] == true)
+            .map(|file| format!("Full output: {file}")),
         value["message"].as_str().map(str::to_owned),
     ];
     let text = parts

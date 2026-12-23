@@ -26,7 +26,7 @@ pub fn schema(name: &str) -> JsonSchema {
         "Edit" => {
             nanocode_tools::json_schema!({"type": "string", "description": "Edited {shown_path} ({count} replacement(s))"})
         }
-        "Bash" => nanocode_tools::lazy_json_schema!(bash(
+        "Bash" => nanocode_tools::lazy_json_schema!(bounded_bash(
             "the last line says so in brackets and names `output_file`, which holds all of it.",
             json!({"type": ["string", "null"], "description": "The file with everything the command printed, stdout and stderr together, when `truncated` or `background` is true: read it in parts with another command."}),
         )),
@@ -40,13 +40,21 @@ pub fn schema(name: &str) -> JsonSchema {
 
 pub fn host_schema(name: &str) -> JsonSchema {
     match name {
-        "Bash" => nanocode_tools::lazy_json_schema!(bash(
+        "Bash" => nanocode_tools::lazy_json_schema!(bounded_bash(
             "the last line says so in brackets.",
             json!({"type": "null"}),
         )),
         "TaskOutput" => nanocode_tools::lazy_json_schema!(task_output()),
         _ => schema(name),
     }
+}
+
+pub fn capped_bash_schema() -> JsonSchema {
+    nanocode_tools::lazy_json_schema!(bash(
+        "What the command printed, cut at the session's output limit. A cut adds no note here: `truncated` is true and `output_file` holds everything.",
+        json!({"type": ["string", "null"], "description": "The file with everything the command printed, stdout and stderr together, when `truncated` or `background` is true: read it in parts with another command. null when it was not saved."}),
+        "What a background command's `stdout` says, that the call's `timeout` was over the maximum and was reduced to it, or why the output that was cut could not be saved.",
+    ))
 }
 
 fn read(blocks: Value) -> Value {
@@ -65,11 +73,19 @@ fn image() -> Value {
     }, "required": ["type", "image_url", "detail"], "additionalProperties": false})
 }
 
-fn bash(cut: &str, output_file: Value) -> Value {
+fn bounded_bash(cut: &str, output_file: Value) -> Value {
     let stdout = format!(
         "At most {} bytes of what the command printed: when it printed more, or is still running in the background, {cut}",
         nanocode_backend_claude_tools::tools::bash::NESTED_STREAM_BYTES
     );
+    bash(
+        &stdout,
+        output_file,
+        "What a background command's `stdout` says, or that the call's `timeout` was over the maximum and was reduced to it.",
+    )
+}
+
+fn bash(stdout: &str, output_file: Value, message: &str) -> Value {
     json!({"type": "object", "properties": {
         "stdout": {"type": "string", "description": stdout},
         "stderr": {"type": "string"},
@@ -81,7 +97,7 @@ fn bash(cut: &str, output_file: Value) -> Value {
         "task_id": {"type": ["string", "null"]},
         "output_file": output_file,
         "output_bytes": {"type": ["integer", "null"], "description": "The size of `output_file` when `truncated` is true."},
-        "message": {"type": ["string", "null"], "description": "What a background command's `stdout` says, or that the call's `timeout` was over the maximum and was reduced to it."}
+        "message": {"type": ["string", "null"], "description": message}
     }, "required": ["stdout", "stderr", "exit_code", "interrupted", "truncated", "background", "status", "task_id", "output_file", "output_bytes", "message"], "additionalProperties": false})
 }
 
