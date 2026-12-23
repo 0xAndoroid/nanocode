@@ -535,6 +535,9 @@ pub(super) struct Policy {
     sequence: u64,
     dispatches: u64,
     pub(super) unresolved: usize,
+    pub(super) dispatched: bool,
+    pub(super) late: bool,
+    pub(super) exit_code: Option<i32>,
     calls: HashMap<String, u64>,
     refused: usize,
     failures: usize,
@@ -741,6 +744,7 @@ fn dispatch_uncertain(text: &str, structured: &Value) -> bool {
 }
 
 struct InFlightOutcome<S> {
+    admission: Option<nanocode_home::foreground::Admission>,
     stream: S,
     response_line: Vec<u8>,
     completion: Completion,
@@ -780,11 +784,23 @@ where
 {
     let token: Option<Arc<str>> = call_ctx.token.map(Arc::from);
     let mut exit = std::pin::pin!(exit);
+    let tracked = call_ctx
+        .session_context
+        .foreground(&call_ctx.context.session_id)
+        .is_some();
+    let mut finished = None;
     let mut requests = InOrder::new();
     let mut in_flight: InOrder<nanocode_sync::future::BoxFuture<'static, InFlightOutcome<S>>> =
         InOrder::new();
     loop {
-        let remaining = policy.remaining();
+        if finished.is_some() && in_flight.is_empty() {
+            break finished;
+        }
+        let remaining = if finished.is_none() {
+            policy.remaining()
+        } else {
+            None
+        };
         if remaining == Some(Duration::ZERO) {
             policy.stopped = Some(std::borrow::Cow::Borrowed(
                 "nested calls kept failing without progress",
@@ -793,16 +809,21 @@ where
         if policy.stopped.is_some() {
             break None;
         }
-        let ready = policy
-            .concurrent
-            .is_none_or(|max| max == 0 || in_flight.len() < max);
+        let ready = finished.is_none()
+            && policy
+                .concurrent
+                .is_none_or(|max| max == 0 || in_flight.len() < max);
         nanocode_sync::select! {
             _ = async {
                 if let Some(delay) = remaining {
                     nanocode_platform::sleep(delay).await;
                 }
             }, if remaining.is_some() => {},
-            value = &mut exit => break Some(value),
+            value = &mut exit, if finished.is_none() => {
+                if !tracked || in_flight.is_empty() { break Some(value); }
+                policy.late = true;
+                finished = Some(value);
+            },
             accepted = accept(), if ready => {
                 match accepted {
                     Ok(stream) => requests.push(read_bridge_request(stream, token.clone())),
@@ -827,13 +848,19 @@ where
             }
             Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
                 policy.completed(outcome.success);
+                let mut direct = None;
                 let settled = match outcome.completion {
-                    Completion::Direct(call) => {
+                    Completion::Direct(mut call) => {
+                        if outcome.admission.is_some() { call.settled_after_script = finished.is_some(); }
                         observer.update(CodeModeUpdate::NestedCallCompleted(&call));
                         output.calls.push(call);
+                        direct = outcome.admission.zip(output.calls.last());
                         false
                     }
                     Completion::Mcp { status, transport_uncertain } => {
+                        if let Some(work) = outcome.admission && !transport_uncertain {
+                            work.consumed();
+                        }
                         if let Some(call) = status {
                             observer.update_routed(
                                 CodeModeUpdate::NestedCallCompleted(&call),
@@ -844,13 +871,24 @@ where
                     }
                 };
                 output.attachments.extend(outcome.attachments);
-                let mut stream = outcome.stream;
-                let written = stream.write_all(&outcome.response_line).await.is_ok();
-                if written {
-                    output.receipts.extend(outcome.receipts);
-                }
-                if stream.shutdown().await.is_ok() && written && settled {
+                let delivered = if finished.is_some() {
+                    false
+                } else {
+                    let mut stream = outcome.stream;
+                    let written = stream.write_all(&outcome.response_line).await.is_ok();
+                    if written {
+                        output.receipts.extend(outcome.receipts);
+                    }
+                    stream.shutdown().await.is_ok() && written
+                };
+                if settled && (delivered || finished.is_some()) {
                     policy.unresolved -= 1;
+                }
+                if let Some((work, call)) = direct {
+                    policy.late |= !delivered;
+                    work.settle_nested(delivered, call.success, || {
+                        extract_body_text_and_attachments(&call.output, false).0
+                    });
                 }
             }
         }
@@ -1013,6 +1051,16 @@ where
         return None;
     }
     let call_id = policy.start(&context.call_id, route);
+    let admission = match call_ctx.session_context.foreground(&context.session_id) {
+        Some(owner) => match owner.nested(&context.call_id, &call_id, context.turn_id.as_deref()) {
+            Ok(work) => Some(work),
+            Err(issue) => {
+                policy.stopped = Some(std::borrow::Cow::Owned(issue.to_string()));
+                return None;
+            }
+        },
+        None => None,
+    };
     let started_after_ns =
         u64::try_from(nanocode_platform::elapsed(parent_started).as_nanos()).unwrap_or(u64::MAX);
     let start = match route {
@@ -1086,12 +1134,15 @@ where
         let success = output.success;
         let completion = if route == NestedToolRoute::McpDispatch {
             let transport_uncertain = !success && dispatch_uncertain(&text_output, &structured);
+            let disposition = mcp_status_result(success, transport_uncertain, &structured);
+            let transport_uncertain =
+                transport_uncertain || (admission.is_some() && !disposition.is_null());
             let status = mcp_name.map(|name| NestedToolCall {
                 call_id,
                 name,
                 input: Value::Null,
                 output: ToolOutputBody::Text(String::new()),
-                structured_result: mcp_status_result(success, transport_uncertain, &structured),
+                structured_result: disposition,
                 metadata: Some(
                     serde_json::value::to_raw_value(&route.receipt(Value::Null))
                         .expect("the fixed MCP route receipt is JSON"),
@@ -1130,6 +1181,7 @@ where
             Completion::Direct(nested_call)
         };
         InFlightOutcome {
+            admission,
             stream,
             response_line: format!("{reply}\n").into_bytes(),
             completion,

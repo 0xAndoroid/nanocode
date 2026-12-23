@@ -72,6 +72,8 @@ fn media_output(text: String, attachment: ToolOutputContent) -> ToolOutput {
 
 #[derive(Clone, Debug)]
 struct Message {
+    #[cfg(not(target_family = "wasm"))]
+    receipt: Option<Arc<nanocode_home::foreground::Ticket>>,
     at: SystemTime,
     sender: String,
     high: bool,
@@ -80,6 +82,14 @@ struct Message {
 }
 
 impl Message {
+    fn deliver(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(ticket) = &self.receipt {
+            return ticket.consumed(true);
+        }
+        true
+    }
+
     fn render(&self) -> String {
         let priority = match self.high {
             true => "MESSAGE_PRIORITY_HIGH",
@@ -368,6 +378,8 @@ impl Session {
             false => State::Running,
         };
         self.settle(id, state, |_| Message {
+            #[cfg(not(target_family = "wasm"))]
+            receipt: None,
             at: now(),
             sender: id.to_owned(),
             high: true,
@@ -423,6 +435,11 @@ impl Engine {
                 sessions: Atom::default(),
             }),
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn tracks_foreground(&self, conversation: &str) -> bool {
+        self.inner.context.foreground(conversation).is_some()
     }
 
     fn session(&self, conversation: &str) -> Arc<Session> {
@@ -741,6 +758,30 @@ impl Engine {
             }
             _ => request,
         };
+        #[cfg(not(target_family = "wasm"))]
+        let (mut result, mut follower_work) =
+            if !daemon && let Some(owner) = self.inner.context.foreground(&session.conversation) {
+                let (call, turn) = environment
+                    .and_then(SessionEnvironment::origin)
+                    .ok_or("missing foreground call identity")?;
+                let command = owner
+                    .admit(
+                        call,
+                        turn,
+                        nanocode_home::foreground::ForegroundKind::Command,
+                    )
+                    .map_err(|issue| issue.to_string())?;
+                (
+                    self.inner
+                        .shell
+                        .execute_tracked(request, &workspace, None, &command)
+                        .await,
+                    Some(command),
+                )
+            } else {
+                (self.inner.shell.execute(request, &workspace).await, None)
+            };
+        #[cfg(target_family = "wasm")]
         let mut result = self.inner.shell.execute(request, &workspace).await;
         let owned = result.session_id.filter(|_| result.exit_code.is_none());
         if let Some(shell_session) = owned
@@ -784,6 +825,18 @@ impl Engine {
             && ended(&result)
         {
             session.release(shell_session);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if result.session_id.is_none()
+            && let Some(work) = follower_work.take()
+        {
+            if let Some(code) = result.exit_code
+                && result.error.is_none()
+            {
+                work.command(code, output.clone() + &result.output);
+            } else {
+                work.consumed();
+            }
         }
         if wait.is_none()
             && let Some(error) = result.error.take()
@@ -833,11 +886,23 @@ impl Engine {
                     output: preview,
                     input: Vec::new(),
                 })?;
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(work) = &follower_work {
+                    work.following();
+                }
                 let engine = self.clone();
                 let follower = Arc::clone(session);
                 let task = id.clone();
                 nanocode_platform::spawn(async move {
-                    engine.follow(&follower, task, shell_session).await;
+                    engine
+                        .follow(
+                            &follower,
+                            task,
+                            shell_session,
+                            #[cfg(not(target_family = "wasm"))]
+                            follower_work,
+                        )
+                        .await;
                 });
                 let mut text = format!(
                     "Tool is running as a background task with task id: {id}\nTask logs are available at: file://{}",
@@ -851,9 +916,26 @@ impl Engine {
         }
     }
 
-    async fn follow(&self, session: &Session, id: String, shell_session: i32) {
+    async fn follow(
+        &self,
+        session: &Session,
+        id: String,
+        shell_session: i32,
+        #[cfg(not(target_family = "wasm"))] foreground: Option<
+            nanocode_home::foreground::Admission,
+        >,
+    ) {
         loop {
             if session.closed() && !crate::sim::mutated(crate::sim::Mutation::CloseKeepsPolling) {
+                return;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if foreground.as_ref().is_some_and(|work| !work.open()) {
+                if let Some(work) = foreground
+                    && let Some(output) = session.with_task(&id, |task| task.output.render(None))
+                {
+                    work.release_to_drain(output);
+                }
                 return;
             }
             let pending = session
@@ -900,8 +982,19 @@ impl Engine {
             if ended(&result) {
                 session.release(i64::from(shell_session));
             }
+            #[cfg(not(target_family = "wasm"))]
+            let receipt = if let (Some(work), Some(code), None) =
+                (foreground, result.exit_code, &result.error)
+                && let Some(output) = session.with_task(&id, |task| task.output.render(None))
+            {
+                Some(Arc::new(work.receipt(Some(code), code == 0, output)))
+            } else {
+                None
+            };
             let code = result.exit_code.unwrap_or(-1);
             session.settle(&id, State::Done, |task| Message {
+                #[cfg(not(target_family = "wasm"))]
+                receipt: receipt.clone(),
                 at: now(),
                 sender: id.clone(),
                 high: true,
@@ -1048,6 +1141,8 @@ impl Engine {
             }
             _ => {
                 session.settle(id, State::Canceled, |task| Message {
+                    #[cfg(not(target_family = "wasm"))]
+                    receipt: None,
                     at: now(),
                     sender: id.to_owned(),
                     high: false,
@@ -1068,6 +1163,7 @@ impl Engine {
                 session
                     .take_messages()
                     .iter()
+                    .filter(|message| message.deliver())
                     .map(|message| system_message(&message.render()))
                     .collect()
             })

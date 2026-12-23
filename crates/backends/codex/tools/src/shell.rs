@@ -136,6 +136,37 @@ impl Tool for ExecCommandHandler {
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
                 .from_caller(context.session_id());
                 let mut spill = None;
+                #[cfg(not(target_family = "wasm"))]
+                let result =
+                    if let Some(owner) = self.session_context.foreground(context.session_id()) {
+                        let Ok(work) = owner.admit(
+                            context.call_id(),
+                            context.turn_id(),
+                            nanocode_home::foreground::ForegroundKind::Command,
+                        ) else {
+                            return Ok(ToolOutput::error("foreground is sealed"));
+                        };
+                        let result = self
+                            .sessions
+                            .execute_tracked(command, &self.workspace, Some(&mut spill), &work)
+                            .await;
+                        if let Some(code) = result.exit_code
+                            && result.error.is_none()
+                        {
+                            work.command(code, result.output.clone());
+                        } else {
+                            if result.session_id.is_some() {
+                                work.running();
+                            }
+                            work.consumed();
+                        }
+                        result
+                    } else {
+                        self.sessions
+                            .execute_with_spill(command, &self.workspace, &mut spill)
+                            .await
+                    };
+                #[cfg(target_family = "wasm")]
                 let result = self
                     .sessions
                     .execute_with_spill(command, &self.workspace, &mut spill)
@@ -209,7 +240,12 @@ impl Tool for WriteStdinHandler {
                 let mut spill = None;
                 let result = self
                     .sessions
-                    .write_stdin_with_spill(request, &mut spill)
+                    .write_stdin_for_call(
+                        request,
+                        Some(&mut spill),
+                        context.call_id(),
+                        context.turn_id(),
+                    )
                     .await;
                 Ok(shell_execution(
                     result,

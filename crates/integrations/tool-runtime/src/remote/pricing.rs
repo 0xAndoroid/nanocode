@@ -442,7 +442,9 @@ fn access(name: &str) -> &'static str {
 
 fn operation(frame: &Value, cwd: &str) -> Option<PricedOperation> {
     let id = frame.get("id")?.as_u64()?;
-    let (variant, body) = frame.get("operation")?.as_object()?.iter().next()?;
+    let operation = frame.get("operation")?;
+    let operation = operation.pointer("/Guarded/operation").unwrap_or(operation);
+    let (variant, body) = operation.as_object()?.iter().next()?;
     let session = body
         .pointer("/context/session_id")
         .and_then(Value::as_str)

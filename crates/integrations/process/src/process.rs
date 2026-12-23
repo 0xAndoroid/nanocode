@@ -63,10 +63,34 @@ pub(super) struct Exit {
     done: AtomicBool,
     timed_out: AtomicBool,
     ended: nanocode_sync::Notify,
+    group: nanocode_sync::Signal,
+    uncertain: AtomicBool,
+    tracked: AtomicBool,
     waiters: std::sync::OnceLock<Arc<nanocode_sync::Notify>>,
 }
 
 impl Exit {
+    pub(super) fn track(&self) {
+        self.tracked.store(true, Ordering::Release);
+    }
+
+    pub(super) async fn output_end(&self) {
+        if self.tracked.load(Ordering::Acquire) {
+            self.group.wait().await;
+        } else {
+            self.wait().await;
+        }
+    }
+
+    pub(super) fn lost(&self) {
+        self.uncertain.store(true, Ordering::Release);
+    }
+
+    pub(super) async fn settled(&self) -> bool {
+        self.group.wait().await;
+        !self.uncertain.load(Ordering::Acquire) && !self.timed_out.load(Ordering::Acquire)
+    }
+
     fn mark(&self) {
         self.done.store(true, Ordering::SeqCst);
         self.ended.notify_waiters();
@@ -183,6 +207,7 @@ impl ProcessChild {
                                 drop(received);
                                 if let Ok(group) = i32::try_from(pid) {
                                     let pinned = Arc::downgrade(&owner);
+                                    let group_exit = Arc::clone(&reaped);
                                     drop(nanocode_platform::spawn_task(async move {
                                         let active = || {
                                             pinned.upgrade().is_some_and(|slot| !slot.is_empty())
@@ -192,13 +217,24 @@ impl ProcessChild {
                                             && let Some(mut leader) = pinned.take()
                                         {
                                             leader.guard.disarm();
+                                        } else {
+                                            group_exit.lost();
                                         }
+                                        group_exit.group.fire();
                                     }));
+                                } else {
+                                    reaped.lost();
+                                    reaped.group.fire();
                                 }
+                            } else {
+                                reaped.group.fire();
                             }
                         }
                         #[cfg(not(unix))]
-                        guard.disarm();
+                        {
+                            guard.disarm();
+                            reaped.group.fire();
+                        }
                         reaped.mark();
                         return Ok(status);
                     }
@@ -206,6 +242,8 @@ impl ProcessChild {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         guard.disarm();
+                        reaped.lost();
+                        reaped.group.fire();
                         reaped.mark();
                         return Err(error);
                     }
@@ -270,6 +308,10 @@ impl ProcessChild {
                     }
                 }
             };
+            if result.is_err() {
+                reaped.lost();
+            }
+            reaped.group.fire();
             reaped.mark();
             result.map(|code| Completion {
                 code,

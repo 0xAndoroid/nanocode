@@ -180,6 +180,7 @@ impl Entered {
 
 #[derive(Clone, Default)]
 struct State {
+    foreground: BTreeMap<Box<str>, Weak<dyn CodeModeHost>>,
     executors: BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>,
     selections: nanocode_sync::Map<Box<str>, SessionSelection>,
     default: Option<Arc<str>>,
@@ -352,11 +353,21 @@ impl State {
                 .is_none_or(|name| !self.executors.contains_key(name))
     }
 
+    fn matches_foreground(&self, session_id: &str, host: &Arc<dyn CodeModeHost>) -> bool {
+        self.foreground
+            .get(session_id)
+            .is_none_or(|pinned| pinned.ptr_eq(&Arc::downgrade(host)))
+    }
+
     fn placement(&self, session_id: &str) -> Placement {
         match self.resolve(session_id) {
             ExecutorSelection::Local => Placement::Local,
             ExecutorSelection::Executor(name) => Placement::Hand(HandRoute {
-                host: self.executors.get(&name).cloned(),
+                host: self
+                    .executors
+                    .get(&name)
+                    .filter(|host| self.matches_foreground(session_id, host))
+                    .cloned(),
                 name,
             }),
         }
@@ -1084,6 +1095,9 @@ impl CodeModeExecutors {
             else {
                 return Err(state.attached());
             };
+            if !state.matches_foreground(session_id, &host) {
+                return Err("foreground hand changed".to_owned());
+            }
             let places = state.sessions.entry(session_id.into()).or_default();
             if !places.touched.contains(&hand) {
                 places.touched.push(hand);
@@ -1236,6 +1250,37 @@ impl CodeModeExecutors {
     #[must_use]
     pub fn default_executor(&self) -> Option<Arc<str>> {
         self.state.read(|state| state.default_name().cloned())
+    }
+
+    pub fn pin_foreground(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<dyn CodeModeHost>, CodeModeHostError> {
+        let Placement::Hand(HandRoute {
+            name,
+            host: Some(host),
+        }) = self.placement(session_id)
+        else {
+            return Err(self.unselected());
+        };
+        self.state.modify(|state| {
+            if !state
+                .executors
+                .get(&name)
+                .is_some_and(|current| Arc::ptr_eq(current, &host))
+                || !state.matches_foreground(session_id, &host)
+            {
+                return Err(disconnected(&name));
+            }
+            state
+                .foreground
+                .insert(session_id.into(), Arc::downgrade(&host));
+            let session = state.sessions.entry(session_id.into()).or_default();
+            if !session.touched.contains(&name) {
+                session.touched.push(Arc::clone(&name));
+            }
+            Ok(Arc::clone(&host))
+        })
     }
 
     pub async fn require_replacement(&self) -> Result<HandDescription, CodeModeHostError> {

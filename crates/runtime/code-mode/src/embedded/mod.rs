@@ -6,6 +6,7 @@ use std::{error::Error, fmt, future::Future, pin::Pin};
 use serde_json::{Value, value::to_raw_value};
 
 use crate::{ToolContext, ToolDefinition, ToolInput, ToolOutput};
+use nanocode_process_contracts::foreground::{ForegroundAction, ForegroundProof};
 
 pub use input::{prepare_output_images, prepare_user_input};
 pub(crate) use types::shared_history;
@@ -371,6 +372,15 @@ pub trait CodeModeHost: Send + Sync + 'static {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    fn foreground<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _action: ForegroundAction,
+        _incarnation: &'a str,
+    ) -> HostFuture<'a, Result<ForegroundProof, CodeModeHostError>> {
+        Box::pin(async { Err(CodeModeHostError::unsent("foreground tracking unsupported")) })
+    }
+
     fn notices<'a>(
         &'a self,
         _session_id: &'a str,
@@ -580,6 +590,15 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     ) -> HostFuture<'_, Result<Vec<crate::remote::HandCapability>, CodeModeHostError>> {
         (**self).capabilities()
     }
+    fn foreground<'a>(
+        &'a self,
+        session_id: &'a str,
+        action: ForegroundAction,
+        incarnation: &'a str,
+    ) -> HostFuture<'a, Result<ForegroundProof, CodeModeHostError>> {
+        (**self).foreground(session_id, action, incarnation)
+    }
+
     fn notices<'a>(
         &'a self,
         session_id: &'a str,

@@ -7,6 +7,7 @@ use std::{
 pub struct SessionEnvironment {
     session_id: Arc<str>,
     root_session_id: Arc<str>,
+    origin: Option<(Arc<str>, Option<Arc<str>>)>,
 }
 
 impl SessionEnvironment {
@@ -21,6 +22,7 @@ impl SessionEnvironment {
         Self {
             session_id: Arc::from(session_id.as_ref()),
             root_session_id: Arc::from(root_session_id.as_ref()),
+            origin: None,
         }
     }
 
@@ -29,8 +31,22 @@ impl SessionEnvironment {
         let session_id: Arc<str> = Arc::from(session_id.as_ref());
         Self {
             root_session_id: Arc::clone(&session_id),
+            origin: None,
             session_id,
         }
+    }
+
+    #[must_use]
+    pub fn with_origin(mut self, call_id: &str, turn_id: Option<&str>) -> Self {
+        self.origin = Some((Arc::from(call_id), turn_id.map(Arc::from)));
+        self
+    }
+
+    #[must_use]
+    pub fn origin(&self) -> Option<(&str, Option<&str>)> {
+        self.origin
+            .as_ref()
+            .map(|(call, turn)| (call.as_ref(), turn.as_deref()))
     }
 
     #[must_use]

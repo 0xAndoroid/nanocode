@@ -52,6 +52,7 @@ use std::{
 };
 
 use nanocode_executor::JoinHandle;
+use nanocode_home::foreground::{Admission, ForegroundHandle, Ticket, Unknown};
 use nanocode_platform::timeout;
 use nanocode_process_contracts::SpilledOutput;
 use nanocode_sync::Notify;
@@ -194,7 +195,7 @@ pub(crate) fn redact(bytes: &[u8], redactor: &nanocode_process_contracts::Redact
 }
 
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
-const MAX_SESSIONS: usize = 64;
+use nanocode_home::foreground::MAX_SESSIONS;
 pub const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 const PROTECTED_SESSIONS: usize = 8;
 
@@ -507,7 +508,7 @@ impl ShellSessions {
         workspace: &'call Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecCommandResult> + Send + 'call>>
     {
-        self.launch(command, workspace, None, None, None)
+        self.launch(command, workspace, None, None, None, None)
     }
 
     fn launch<'call>(
@@ -517,10 +518,20 @@ impl ShellSessions {
         limit: Option<Duration>,
         preview: Option<spill::Preview>,
         spill: Option<&'call mut Option<SpilledOutput>>,
+        admission: Option<&'call Admission>,
     ) -> nanocode_process_contracts::ProcessFuture<'call, ExecCommandResult> {
         Box::pin(async move {
             let _ends = CallEnds(self);
             let started_at = Instant::now();
+            if let Some(work) = admission
+                && !work.has_capacity()
+            {
+                work.invalidate();
+                return ExecCommandResult::failed(
+                    started_at.elapsed(),
+                    "foreground capacity exhausted".into(),
+                );
+            }
             let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
             let workdir = resolve_workdir(workspace, command.workdir.as_deref());
             if let Err(reason) =
@@ -652,10 +663,16 @@ impl ShellSessions {
             };
             let spawned = match spawned {
                 Ok(spawned) => spawned,
-                Err(error) => return create_process_failed(started_at, &error),
+                Err(error) => {
+                    if let Some(work) = admission {
+                        work.invalidate();
+                    }
+                    return create_process_failed(started_at, &error);
+                }
             };
             let env_limit = self.context.bash_timeout_ms().map(Duration::from_millis);
             let launch = Launch {
+                foreground: admission.map(Admission::owner),
                 context: Arc::clone(&self.context),
                 timeout: limit.into_iter().chain(env_limit).min(),
                 command: command.script.clone(),
@@ -676,12 +693,18 @@ impl ShellSessions {
             ) {
                 Ok(session) => session,
                 Err(error) => {
+                    if let Some(work) = admission {
+                        work.invalidate();
+                    }
                     return ExecCommandResult::failed(
                         started_at.elapsed(),
                         format!("exec_command failed for `{}`: {error}", command.script),
                     );
                 }
             };
+            if let Some(work) = &admission {
+                session.ticket.put(work.retain(session.clone()));
+            }
             let mut cancellation = CancelExecution {
                 session: Some(Arc::clone(&session)),
                 sessions: Arc::clone(&self.sessions),
@@ -724,9 +747,7 @@ impl ShellSessions {
             }
             drop(busy);
             cancellation.session = None;
-            if result.exit_code.is_some() {
-                self.forget(session_id);
-            }
+            self.delivered(&session, &result, None).await;
             result
         })
     }
@@ -736,13 +757,14 @@ impl ShellSessions {
         request: WriteStdin,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecCommandResult> + Send + 'call>>
     {
-        self.write(request, None)
+        self.write(request, None, None)
     }
 
     fn write<'call>(
         &'call self,
         request: WriteStdin,
         spill: Option<&'call mut Option<SpilledOutput>>,
+        origin: Option<(&'call str, Option<&'call str>)>,
     ) -> nanocode_process_contracts::ProcessFuture<'call, ExecCommandResult> {
         Box::pin(async move {
             let _ends = CallEnds(self);
@@ -758,7 +780,9 @@ impl ShellSessions {
                     ),
                 );
             };
-            if self.per_caller && session.launch.caller != request.caller {
+            if (self.per_caller || session.launch.foreground.is_some())
+                && session.launch.caller != request.caller
+            {
                 return ExecCommandResult::failed(
                     started_at.elapsed(),
                     format!(
@@ -775,6 +799,32 @@ impl ShellSessions {
                         .to_owned(),
                 );
             }
+            let read = match (&session.launch.foreground, origin) {
+                (Some(owner), Some((call, turn))) => {
+                    let Some(work) = owner.upgrade().and_then(|owner| {
+                        owner
+                            .admit(
+                                call,
+                                turn,
+                                nanocode_home::foreground::ForegroundKind::Nested,
+                            )
+                            .ok()
+                    }) else {
+                        return ExecCommandResult::failed(
+                            started_at.elapsed(),
+                            "foreground owner unavailable or sealed".into(),
+                        );
+                    };
+                    Some(work)
+                }
+                (Some(_), None) if !session.launch.task_log => {
+                    return ExecCommandResult::failed(
+                        started_at.elapsed(),
+                        "missing foreground read identity".into(),
+                    );
+                }
+                _ => None,
+            };
             let (default, minimum, maximum) = if request.chars.is_empty() {
                 (
                     DEFAULT_POLL_YIELD_MS,
@@ -840,8 +890,9 @@ impl ShellSessions {
                 *spill = spilled;
             }
             drop(busy);
-            if result.exit_code.is_some() {
-                self.forget(session_id);
+            self.delivered(&session, &result, read.as_ref()).await;
+            if let Some(work) = read {
+                work.consumed();
             }
             result
         })
@@ -903,6 +954,38 @@ impl ShellSessions {
         }
     }
 
+    async fn delivered(
+        &self,
+        session: &Session,
+        result: &ExecCommandResult,
+        read: Option<&Admission>,
+    ) {
+        if session.launch.foreground.is_some() && result.error.is_some() {
+            if let Some(ticket) = session.ticket.take() {
+                ticket.consumed(false);
+            }
+            return;
+        }
+        let Some(code) = result.exit_code else {
+            if let Some(read) = read {
+                read.running();
+            }
+            return;
+        };
+        if session.launch.foreground.is_some() {
+            if let Some(ticket) = session.ticket.take() {
+                if !session.exited.settled().await {
+                    ticket.consumed(false);
+                } else if let Some(read) = read {
+                    read.read_terminal(&ticket, code, result.output.clone());
+                }
+            } else if let Some(read) = read {
+                read.invalidate();
+            }
+        }
+        self.forget(session.id);
+    }
+
     fn forget(&self, session_id: i64) {
         if let Some(session) = self.sessions.get(session_id)
             && session.workload.has_descendants()
@@ -917,6 +1000,7 @@ impl ShellSessions {
 }
 
 struct Launch {
+    foreground: Option<std::sync::Weak<nanocode_home::foreground::Foreground>>,
     task_log: bool,
     context: Arc<SessionContext>,
     preview: Option<spill::Preview>,
@@ -928,6 +1012,7 @@ struct Launch {
 }
 
 struct Session {
+    ticket: nanocode_sync::Slot<Ticket>,
     workload: Arc<process::Workload>,
     id: i64,
     tty: bool,
@@ -980,7 +1065,9 @@ fn prune(sessions: &[&Arc<Session>]) -> Option<i64> {
         .collect::<HashSet<_>>();
     let candidates = || {
         recent.iter().rev().filter(|(_, id)| {
-            !protected.contains(id) && sessions[id].busy.load(Ordering::SeqCst) == 0
+            !protected.contains(id)
+                && sessions[id].launch.foreground.is_none()
+                && sessions[id].busy.load(Ordering::SeqCst) == 0
         })
     };
     candidates()
@@ -990,6 +1077,8 @@ fn prune(sessions: &[&Arc<Session>]) -> Option<i64> {
 }
 
 struct SessionState {
+    tracked: bool,
+    terminal_returned: bool,
     context: Arc<SessionContext>,
     id: i64,
     timeout_error: Option<String>,
@@ -1037,6 +1126,9 @@ impl Session {
         let [out, err] = output.senders();
         let activity = Arc::new(LastActivity::new());
         let exited = spawned.child.exited();
+        if launch.foreground.is_some() {
+            exited.track();
+        }
         let drains = match spawned.output {
             process::ProcessOutput::Pipes { stdout, stderr } => vec![
                 nanocode_platform::spawn_task(output::drain(
@@ -1053,7 +1145,12 @@ impl Session {
                 )),
             ],
             process::ProcessOutput::Pty(reader) => {
-                vec![output::drain_blocking(reader, out, Arc::clone(&activity))]
+                vec![output::drain_blocking(
+                    reader,
+                    out,
+                    Arc::clone(&activity),
+                    Arc::clone(&exited),
+                )]
             }
             #[cfg(unix)]
             process::ProcessOutput::Streams { stdout, stderr } => vec![
@@ -1083,6 +1180,8 @@ impl Session {
         let process_group = spawned.process_group;
         exited.notify(exits);
         let owner = Actor::spawn(SessionState {
+            tracked: launch.foreground.is_some(),
+            terminal_returned: false,
             context,
             id,
             timeout_error: launch
@@ -1098,6 +1197,7 @@ impl Session {
             secrets,
         })?;
         Ok(Arc::new(Self {
+            ticket: nanocode_sync::Slot::default(),
             workload,
             id,
             tty,
@@ -1119,6 +1219,9 @@ impl Session {
     }
 
     async fn terminate(&self) -> bool {
+        if self.launch.foreground.is_some() {
+            self.exited.lost();
+        }
         let signaled = self
             .process_group
             .terminate()
@@ -1137,7 +1240,45 @@ impl Session {
     }
 }
 
+impl ForegroundHandle for Session {
+    fn interactive(&self) -> bool {
+        self.tty && !self.exited.get()
+    }
+    fn drain(
+        &self,
+    ) -> nanocode_sync::future::BoxFuture<'_, Result<Option<(i32, String)>, Unknown>> {
+        Box::pin(async move {
+            if self.interactive() {
+                return Err(Unknown);
+            }
+            let result = self
+                .owner
+                .run(|state| Box::pin(state.drain()))
+                .await
+                .map_err(|_| Unknown)?;
+            if !self.exited.settled().await {
+                return Err(Unknown);
+            }
+            result
+        })
+    }
+}
+
 impl SessionState {
+    async fn drain(&mut self) -> Result<Option<(i32, String)>, Unknown> {
+        if self.terminal_returned {
+            return Ok(None);
+        }
+        let code = self.child.wait().await.map_err(|_| Unknown)?;
+        self.finish_drains().await;
+        let (output, _) = self
+            .take_output(None, OutputUnit::Tokens, true, &mut None)
+            .await
+            .map_err(|_| Unknown)?;
+        self.terminal_returned = true;
+        Ok(Some((code, output)))
+    }
+
     async fn close(&mut self) -> bool {
         self.stdin.take();
         let killed = self.child.completion().await.map_or_else(
@@ -1169,7 +1310,23 @@ impl SessionState {
         output_unit: OutputUnit,
         started_at: Instant,
     ) -> (ExecCommandResult, Option<SpilledOutput>) {
-        let status = timeout(yield_time, self.child.wait()).await;
+        if self.tracked && self.terminal_returned {
+            return (
+                ExecCommandResult::failed(
+                    started_at.elapsed(),
+                    "terminal output already consumed".into(),
+                ),
+                None,
+            );
+        }
+        let status = timeout(yield_time, async {
+            let code = self.child.wait().await?;
+            if self.tracked {
+                self.child.exited().output_end().await;
+            }
+            Ok::<_, std::io::Error>(code)
+        })
+        .await;
         if self.child.timed_out() {
             self.close().await;
             return (
@@ -1188,6 +1345,7 @@ impl SessionState {
                 Some(exit_code)
             }
             Ok(Err(error)) => {
+                self.child.exited().lost();
                 self.process_group.terminate_and_disarm();
                 let message = format!("failed to wait for shell command: {error}");
                 let _ = self.output.push(message).await;
@@ -1207,12 +1365,14 @@ impl SessionState {
         {
             Ok(output) => output,
             Err(error) => {
+                self.child.exited().lost();
                 return (
                     ExecCommandResult::failed(started_at.elapsed(), error.to_string()),
                     None,
                 );
             }
         };
+        self.terminal_returned = exit_code.is_some();
         (
             ExecCommandResult {
                 error: None,
@@ -1234,6 +1394,12 @@ impl SessionState {
         };
         let deadline = nanocode_platform::now() + DRAIN_GRACE;
         for mut handle in handles {
+            if self.tracked {
+                if handle.await.is_err() {
+                    self.child.exited().lost();
+                }
+                continue;
+            }
             if nanocode_platform::timeout_at(deadline, &mut handle)
                 .await
                 .is_err()
@@ -1788,6 +1954,19 @@ pub const fn raise_open_file_limit() -> Option<u64> {
 }
 
 impl ShellExecutor for ShellSessions {
+    fn execute_tracked<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        spill: Option<&'a mut Option<SpilledOutput>>,
+        admission: &'a Admission,
+    ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
+        let preview = spill
+            .as_ref()
+            .map(|_| spill::Preview::bytes(self.output_limit));
+        self.launch(command, workspace, None, preview, spill, Some(admission))
+    }
+
     fn streams_tail(&self) -> bool {
         true
     }
@@ -1810,6 +1989,7 @@ impl ShellExecutor for ShellSessions {
             None,
             Some(spill::Preview::bytes(self.output_limit)),
             Some(spill),
+            None,
         )
     }
     fn write_stdin_with_spill<'a>(
@@ -1817,7 +1997,16 @@ impl ShellExecutor for ShellSessions {
         request: WriteStdin,
         spill: &'a mut Option<SpilledOutput>,
     ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
-        self.write(request, Some(spill))
+        self.write(request, Some(spill), None)
+    }
+    fn write_stdin_for_call<'a>(
+        &'a self,
+        request: WriteStdin,
+        spill: Option<&'a mut Option<SpilledOutput>>,
+        call: &'a str,
+        turn: Option<&'a str>,
+    ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
+        self.write(request, spill, Some((call, turn)))
     }
     fn execute_with_timeout<'a>(
         &'a self,
@@ -1825,7 +2014,7 @@ impl ShellExecutor for ShellSessions {
         workspace: &'a Path,
         timeout: Option<Duration>,
     ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
-        self.launch(command, workspace, timeout, None, None)
+        self.launch(command, workspace, timeout, None, None, None)
     }
     fn execute_with_tail<'a>(
         &'a self,
@@ -1840,6 +2029,7 @@ impl ShellExecutor for ShellSessions {
             workspace,
             timeout,
             Some(spill::Preview::tail(bytes, lines)),
+            None,
             None,
         )
     }

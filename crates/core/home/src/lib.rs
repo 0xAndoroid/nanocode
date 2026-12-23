@@ -2,6 +2,7 @@
 pub mod account;
 #[cfg(not(target_family = "wasm"))]
 pub mod claim;
+pub mod foreground;
 mod fs_util;
 mod instructions;
 #[cfg(not(target_family = "wasm"))]

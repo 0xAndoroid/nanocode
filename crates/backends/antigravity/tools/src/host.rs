@@ -152,6 +152,13 @@ impl Tool for AgyTool {
             let args: Value = input.decode_json()?;
             let session = context.session_id();
             let environment = SessionEnvironment::new(session, context.root_session_id());
+            #[cfg(not(target_family = "wasm"))]
+            let environment =
+                if self.name == "run_command" && self.engine.tracks_foreground(session) {
+                    environment.with_origin(context.call_id(), context.turn_id())
+                } else {
+                    environment
+                };
             let scope = Origin {
                 context: context
                     .host_context()

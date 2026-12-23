@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use nanocode_process_contracts::foreground::ForegroundAction;
 use nanocode_sync::{Atom, Budget, Signal, Slot};
 use nanocode_tool_contracts::{ToolOutput, ToolReceipt};
 
@@ -317,6 +318,10 @@ enum Work {
 }
 
 fn works(operation: &RemoteOperation) -> Option<(&str, Work)> {
+    let operation = match operation {
+        RemoteOperation::Guarded { operation, .. } => operation.as_ref(),
+        other => other,
+    };
     match operation {
         RemoteOperation::Execute { context, .. } => {
             Some((&context.session_id, Work::Execute(context.call_id.clone())))
@@ -368,7 +373,9 @@ fn scoped(operation: &RemoteOperation) -> Option<&str> {
         RemoteOperation::Execute { context, .. }
         | RemoteOperation::Wait { context, .. }
         | RemoteOperation::Call { context, .. } => Some(&context.session_id),
-        RemoteOperation::DetachTurn { session_id }
+        RemoteOperation::Foreground { session_id, .. }
+        | RemoteOperation::Guarded { session_id, .. }
+        | RemoteOperation::DetachTurn { session_id }
         | RemoteOperation::CancelTurn { session_id, .. }
         | RemoteOperation::Cancel { session_id }
         | RemoteOperation::CancelCall { session_id, .. }
@@ -492,7 +499,62 @@ fn mark_written(pending: &Waiters, ids: &[u64]) {
     }
 }
 
+struct Binding {
+    incarnation: String,
+    lost: AtomicBool,
+    active: AtomicU64,
+    changed: nanocode_sync::Notify,
+}
+
+impl Binding {
+    async fn join(&self) {
+        loop {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+struct Dispatch {
+    binding: Option<Arc<Binding>>,
+    complete: bool,
+}
+
+impl Dispatch {
+    const fn callback(&mut self, frame: &Frame) {
+        self.complete = matches!(frame, Frame::CallbackResult { result: Ok(_), .. });
+    }
+
+    fn new(binding: Option<Arc<Binding>>) -> Self {
+        if let Some(owner) = &binding {
+            owner.active.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            binding,
+            complete: false,
+        }
+    }
+}
+
+impl Drop for Dispatch {
+    fn drop(&mut self) {
+        if let Some(binding) = &self.binding {
+            if !self.complete {
+                binding.lost.store(true, Ordering::Release);
+            }
+            if binding.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                binding.changed.notify_waiters();
+            }
+        }
+    }
+}
+
 struct Client {
+    foreground: Atom<HashMap<String, Arc<Binding>>>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
     callbacks: Atom<Callbacks>,
     limits: Limits,
@@ -906,6 +968,7 @@ impl RemoteClient {
             .map_or(2 * SOCKET_MESSAGE_BYTES, |limit| limit as u64)
             .min(2 * SOCKET_MESSAGE_BYTES);
         let client = Arc::new(Client {
+            foreground: Atom::default(),
             outgoing,
             callbacks: Atom::default(),
             limits: Limits {
@@ -1081,6 +1144,13 @@ fn prepare_call(
     barrier: Option<Arc<dyn RemoteBarrier>>,
 ) -> Result<(Encoded, (u64, Waiter), CallReply), CodeModeHostError> {
     client.not_dispatched()?;
+    let drain = matches!(
+        &operation,
+        RemoteOperation::Foreground {
+            action: ForegroundAction::Drain,
+            ..
+        }
+    );
     let requested = requested_yield(&operation);
     let frame = client.request_frame(id, operation);
     let text = fits(&frame, client.max_frame_bytes).map_err(|issue| {
@@ -1097,7 +1167,11 @@ fn prepare_call(
         complete: false,
     };
     let reply = Box::pin(async move {
-        let mut deadline_at = guard.client.deadline(requested.0);
+        let mut deadline_at = if drain {
+            None
+        } else {
+            guard.client.deadline(requested.0)
+        };
         loop {
             let Some((frame, from_hand)) = recv_within(
                 &mut replies,
@@ -1556,6 +1630,10 @@ impl Client {
         };
         let client = Arc::downgrade(self);
         let nested_call_id = context.call_id.clone();
+        let mut callback = Dispatch::new(
+            self.foreground
+                .read(|sessions| sessions.get(&context.session_id).cloned()),
+        );
         Box::pin(async move {
             let local = if let Some(local) = local {
                 Some(local)
@@ -1687,9 +1765,13 @@ impl Client {
             };
             let limit = client.reply_limit;
             match frame.encode(limit) {
-                Ok(text) => client.complete(id, frame, text.len(), delivery),
+                Ok(text) => {
+                    callback.callback(&frame);
+                    client.complete(id, frame, text.len(), delivery);
+                }
                 Err(issue) => {
                     if let Some((fitted, text)) = fit_images(&frame, limit) {
+                        callback.callback(&fitted);
                         client.complete(id, fitted, text.len(), delivery);
                     } else {
                         let failure = Frame::CallbackResult {
@@ -1862,7 +1944,26 @@ impl Client {
         )
     }
 
-    const fn request_frame(&self, id: u64, operation: RemoteOperation) -> Frame {
+    fn binding(&self, operation: &RemoteOperation) -> Option<Arc<Binding>> {
+        let session = match operation {
+            RemoteOperation::Execute { context, .. }
+            | RemoteOperation::Call { context, .. }
+            | RemoteOperation::Wait { context, .. } => &context.session_id,
+            _ => return None,
+        };
+        self.foreground
+            .read(|sessions| sessions.get(session).cloned())
+    }
+
+    fn request_frame(&self, id: u64, operation: RemoteOperation) -> Frame {
+        let operation = match (self.binding(&operation), scoped(&operation)) {
+            (Some(binding), Some(session_id)) => RemoteOperation::Guarded {
+                session_id: session_id.to_owned(),
+                incarnation: binding.incarnation.clone(),
+                operation: Box::new(operation),
+            },
+            _ => operation,
+        };
         Frame::Request {
             id,
             operation,
@@ -2323,6 +2424,7 @@ impl RemoteClient {
                 _ => {}
             }
         }
+        let mut dispatch = Dispatch::new(client.binding(&operation));
         let executed = match &operation {
             RemoteOperation::Execute { context, .. } => Some(context.clone()),
             _ => None,
@@ -2491,6 +2593,9 @@ impl RemoteClient {
         }
         .await;
         guard.complete = true;
+        if matches!(result, Ok(Some(_))) {
+            dispatch.complete = true;
+        }
         if !Arc::ptr_eq(&epoch, &client.epoch()) {
             return result;
         }
@@ -2555,6 +2660,13 @@ impl RemoteClient {
         let client = &self.client;
         let id = client.next.fetch_add(1, Ordering::Relaxed);
         let recorded = recorded(&operation);
+        let mut dispatch = Dispatch::new(client.binding(&operation));
+        let tracking = match &operation {
+            RemoteOperation::Foreground {
+                session_id, action, ..
+            } => Some((session_id.clone(), *action)),
+            _ => None,
+        };
         let (frame, registered, reply) = prepare_call(client, id, operation, barrier.clone())?;
         client
             .record(id, recorded.as_ref(), barrier.as_deref())
@@ -2562,7 +2674,44 @@ impl RemoteClient {
         client
             .dispatch(frame, RemoteDelivery::Immediate, Some(registered))
             .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
-        reply.await
+        let reply = reply.await;
+        if let Some((session, ForegroundAction::Drain)) = &tracking
+            && let Some(binding) = client
+                .foreground
+                .read(|sessions| sessions.get(session).cloned())
+        {
+            binding.join().await;
+        }
+        let reply = reply?;
+        dispatch.complete = true;
+        if let Some((session, action)) = tracking {
+            let incarnation = reply["incarnation"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| error("missing hand foreground incarnation"))?;
+            if action == ForegroundAction::Open {
+                let binding = Arc::new(Binding {
+                    incarnation: incarnation.to_owned(),
+                    lost: AtomicBool::new(false),
+                    active: AtomicU64::new(0),
+                    changed: nanocode_sync::Notify::default(),
+                });
+                client.foreground.modify(|sessions| {
+                    if sessions.contains_key(&session) {
+                        return Err(error("duplicate foreground binding"));
+                    }
+                    sessions.insert(session.clone(), Arc::clone(&binding));
+                    Ok(())
+                })?;
+            } else if !client.foreground.read(|sessions| {
+                sessions.get(&session).is_some_and(|binding| {
+                    binding.incarnation == incarnation && !binding.lost.load(Ordering::Acquire)
+                })
+            }) {
+                return Err(error("hand foreground continuity lost"));
+            }
+        }
+        Ok(reply)
     }
 }
 

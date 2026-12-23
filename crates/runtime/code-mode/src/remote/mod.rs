@@ -15,6 +15,7 @@ pub mod wire;
 
 use std::{collections::HashMap, sync::Arc};
 
+use nanocode_process_contracts::foreground::{ForegroundAction, ForegroundProof};
 use nanocode_sync::Atom;
 use nanocode_tool_contracts::ToolSettings;
 
@@ -434,6 +435,17 @@ pub struct HandDescription {
 
 #[derive(Serialize, Deserialize)]
 pub enum RemoteOperation {
+    Foreground {
+        session_id: String,
+        action: ForegroundAction,
+        incarnation: String,
+        selected_tools: Option<Vec<String>>,
+    },
+    Guarded {
+        session_id: String,
+        incarnation: String,
+        operation: Box<Self>,
+    },
     Execute {
         source: String,
         context: RemoteContext,
@@ -780,6 +792,35 @@ impl CodeModeHost for RemoteCodeModeHost {
             .description
             .as_ref()
             .is_some_and(|description| description.tools_only)
+    }
+    fn foreground<'a>(
+        &'a self,
+        session_id: &'a str,
+        action: ForegroundAction,
+        incarnation: &'a str,
+    ) -> HostFuture<'a, Result<ForegroundProof, CodeModeHostError>> {
+        Box::pin(async move {
+            let reply = self
+                .transport
+                .call(RemoteOperation::Foreground {
+                    session_id: session_id.to_owned(),
+                    action,
+                    incarnation: incarnation.to_owned(),
+                    selected_tools: self.selected_tools(session_id)?,
+                })
+                .await?;
+            let proof: ForegroundProof = serde_json::from_value(reply)
+                .map_err(|issue| CodeModeHostError::new(format!("hand foreground: {issue}")))?;
+            if proof.session_id != session_id
+                || proof.action != action
+                || proof.incarnation.is_empty()
+                || (action != ForegroundAction::Open && proof.incarnation != incarnation)
+                || (action != ForegroundAction::Drain && !proof.receipts.is_empty())
+            {
+                return Err(CodeModeHostError::new("hand foreground proof mismatch"));
+            }
+            Ok(proof)
+        })
     }
     fn notices<'a>(
         &'a self,
@@ -1328,7 +1369,8 @@ impl RemoteFrame {
             Self::Request {
                 operation: RemoteOperation::Execute { .. }
                     | RemoteOperation::Wait { .. }
-                    | RemoteOperation::Call { .. },
+                    | RemoteOperation::Call { .. }
+                    | RemoteOperation::Guarded { .. },
                 ..
             }
         )

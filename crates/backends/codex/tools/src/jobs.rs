@@ -179,7 +179,10 @@ impl JobHandler {
                 )
                 .with_output_unit(output_unit)
                 .from_caller(context.session_id());
-                let result = self.sessions.write_stdin(request).await;
+                let result = self
+                    .sessions
+                    .write_stdin_for_call(request, None, context.call_id(), context.turn_id())
+                    .await;
                 Ok(self.report(
                     &result,
                     max_output_tokens,
@@ -198,7 +201,10 @@ impl JobHandler {
                 )
                 .with_output_unit(output_unit)
                 .from_caller(context.session_id());
-                let result = self.sessions.write_stdin(request).await;
+                let result = self
+                    .sessions
+                    .write_stdin_for_call(request, None, context.call_id(), context.turn_id())
+                    .await;
                 Ok(self.report(
                     &result,
                     max_output_tokens,

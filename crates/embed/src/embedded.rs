@@ -1,6 +1,9 @@
 #[cfg(test)]
 mod carry_tests;
 mod events;
+mod foreground;
+use foreground::Settlement;
+pub use nanocode_home::foreground::{ForegroundKind, ForegroundReceipt};
 mod options;
 mod rewind;
 #[cfg(test)]
@@ -98,6 +101,7 @@ pub struct Carried {
 }
 
 pub struct Session {
+    settlement: Settlement,
     context: Arc<SessionContext>,
     host: EmbedHost,
     agent: Agent,
@@ -179,6 +183,7 @@ impl Session {
         let agent = open_agent(&host, &plan.model, plan.launch).boxed().await;
         match agent {
             Ok(agent) => Ok(Self {
+                settlement: Settlement::Fresh,
                 context,
                 host,
                 agent,
@@ -280,10 +285,13 @@ impl Session {
             self.agent.append_developer_message(text).await?;
         }
         let request = PromptRequest::new(prompt).request_id(request_id);
-        Ok(match before_attempt {
+        self.prepare_foreground(before_attempt.is_some()).await?;
+        let turn = match before_attempt {
             Some(check) => self.agent.prompt_gated(request, check).await?,
             None => self.agent.prompt(request).await?,
-        })
+        };
+        self.settlement.started();
+        Ok(turn)
     }
 
     fn stored(&self) -> host::Result<()> {
@@ -342,6 +350,7 @@ impl Session {
             shutdown?;
         }
         Ok(Self {
+            settlement: Settlement::Fresh,
             context: Arc::clone(&self.context),
             host: self.host.clone(),
             agent,

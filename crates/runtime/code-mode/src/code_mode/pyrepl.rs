@@ -141,6 +141,20 @@ mod native {
             let session_context = Arc::clone(&self.context);
             let cap = session_context.bash_timeout_ms().map(Duration::from_millis);
             let settings = context.tool_settings;
+            let owner = session_context.foreground(&context.session_id);
+            let admission = match &owner {
+                Some(owner) => {
+                    let Ok(work) = owner.admit(
+                        &context.call_id,
+                        context.turn_id.as_deref(),
+                        nanocode_home::foreground::ForegroundKind::Cell,
+                    ) else {
+                        return failed("foreground is sealed".into());
+                    };
+                    Some(work)
+                }
+                None => None,
+            };
             let mut policy = Policy::new(
                 settings.nested_call_limit.or(*self.nested_limit.get()),
                 settings.cell_guard.or(*self.guard.get()),
@@ -178,6 +192,30 @@ mod native {
                 }
             }
             crate::image::omit_image_data(&mut execution.output);
+            if let Some(work) = admission {
+                if !policy.dispatched {
+                    work.consumed();
+                } else if let Some(code) = policy.exit_code
+                    && policy.unresolved == 0
+                {
+                    if policy.late || owner.is_some_and(|owner| !owner.open()) {
+                        let text = match &execution.output {
+                            ToolOutputBody::Text(text) => text.clone(),
+                            ToolOutputBody::Content(items) => items
+                                .iter()
+                                .filter_map(|item| match item {
+                                    ToolOutputContent::InputText { text } => Some(text.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        };
+                        work.receipt(Some(code), code == 0, text);
+                    } else {
+                        work.consumed();
+                    }
+                }
+            }
             execution
         }
 
@@ -412,12 +450,14 @@ mod native {
             let stderr = child.stderr.take().expect("piped pyrepl stderr");
 
             worker.active = true;
+            policy.dispatched = true;
             let code_bytes = input.code.into_bytes();
             let write_stdin = nanocode_platform::spawn_task(async move {
-                if let Some(mut pipe) = stdin.take() {
-                    let _ = pipe.write_all(&code_bytes).await;
-                    let _ = pipe.shutdown().await;
-                }
+                let Some(mut pipe) = stdin.take() else {
+                    return false;
+                };
+                let written = pipe.write_all(&code_bytes).await;
+                pipe.shutdown().await.is_ok() && written.is_ok()
             });
             let capture = host.capture(
                 &session_context,
@@ -522,7 +562,7 @@ mod native {
                 );
             }
             worker.active = false;
-            let _ = write_stdin.await;
+            let written = matches!(write_stdin.await, Ok(true));
             let (mut text, truncated) = match read_output.await {
                 Ok(Ok(text)) => text,
                 Ok(Err(error)) => return failed(format!("pyrepl output: {error}")),
@@ -536,7 +576,12 @@ mod native {
             }
 
             let exit_code = match exit_status {
-                Ok(status) => status.code().unwrap_or(1),
+                Ok(status) => {
+                    if written {
+                        policy.exit_code = status.code();
+                    }
+                    status.code().unwrap_or(1)
+                }
                 Err(error) => {
                     return CodeModeExecution {
                         cell: None,

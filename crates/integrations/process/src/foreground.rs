@@ -56,7 +56,17 @@ pub(crate) fn run_bash_with_environment<'call>(
     Box<dyn std::future::Future<Output = Result<ForegroundOutput, String>> + Send + 'call>,
 > {
     Box::pin(async move {
-        super::command_policy::check(context, hook_command.unwrap_or(command), workspace).await?;
+        let tracked = session.is_some_and(|session| {
+            session.origin().is_some() && context.foreground(session.session_id()).is_some()
+        });
+        if let Err(reason) =
+            super::command_policy::check(context, hook_command.unwrap_or(command), workspace).await
+        {
+            if tracked && let Some(output) = output {
+                output.refused();
+            }
+            return Err(reason);
+        }
         let mark = format!(
             "{}-{}",
             std::process::id(),
@@ -123,7 +133,7 @@ pub(crate) fn run_bash_with_environment<'call>(
                         Capture::new(stdout, max_stdout, &secrets),
                         Capture::new(stderr, max_stderr, &secrets),
                     );
-                    collect(context, &mut spawned.child, captures, output).await
+                    collect(context, &mut spawned.child, captures, output, tracked).await
                 }
                 #[cfg(unix)]
                 process::ProcessOutput::Streams { stdout, stderr } => {
@@ -131,7 +141,7 @@ pub(crate) fn run_bash_with_environment<'call>(
                         Capture::new(Some(stdout), max_stdout, &secrets),
                         Capture::new(Some(stderr), max_stderr, &secrets),
                     );
-                    collect(context, &mut spawned.child, captures, output).await
+                    collect(context, &mut spawned.child, captures, output, tracked).await
                 }
                 _ => Err(std::io::Error::other("foreground execution requires pipes")),
             }
@@ -224,17 +234,32 @@ async fn collect<O: Pipe, E: Pipe>(
     child: &mut process::ProcessChild,
     (mut stdout, mut stderr): (Capture<O>, Capture<E>),
     output: Option<&dyn OutputSink>,
+    tracked: bool,
 ) -> std::io::Result<ForegroundOutput> {
     let mut spill = context.settings.tool_output_max_chars.map(Preview::head);
     let mut out = vec![0; crate::output::READ_BUFFER_LENGTH];
     let mut err = vec![0; crate::output::READ_BUFFER_LENGTH];
+    let mut code = None;
     let exit_code = loop {
+        if let Some(code) = code
+            && stdout.pipe.is_none()
+            && stderr.pipe.is_none()
+        {
+            break code;
+        }
         nanocode_sync::select! {
-            status = child.wait() => break status?,
+            status = child.wait(), if code.is_none() => {
+                let status = status?;
+                if !tracked { break status; }
+                code = Some(status);
+            },
             n = stdout.read(&mut out), if stdout.pipe.is_some() => stdout.keep(&out[..n?], output, &mut spill),
             n = stderr.read(&mut err), if stderr.pipe.is_some() => stderr.keep(&err[..n?], output, &mut spill),
         }
     };
+    if tracked && !child.exited().settled().await {
+        return Err(std::io::Error::other("unconfirmed shell process group"));
+    }
     stdout.rest(output, &mut spill)?;
     stderr.rest(output, &mut spill)?;
     Ok(ForegroundOutput {

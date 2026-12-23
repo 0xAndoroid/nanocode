@@ -72,6 +72,8 @@ impl AtomicPhase {
     }
 }
 struct Job {
+    refused: Option<Arc<AtomicBool>>,
+    foreground: std::sync::OnceLock<nanocode_home::foreground::Ticket>,
     result: watch::Receiver<Option<Outcome>>,
     finished: Arc<Signal>,
     abort: nanocode_executor::AbortHandle,
@@ -90,6 +92,16 @@ struct Job {
     notice: Slot<String>,
 }
 impl Job {
+    fn claim(&self) -> bool {
+        self.foreground.get().is_none_or(|ticket| {
+            ticket.consumed(self.refused() || matches!(&*self.result.borrow(), Some(Ok(_))))
+        })
+    }
+    fn refused(&self) -> bool {
+        self.refused
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
     fn status(&self) -> &'static str {
         match &*self.result.borrow() {
             _ if self.expired.load(Ordering::SeqCst) || self.capped.is_fired() => "killed",
@@ -284,10 +296,16 @@ impl Drop for Job {
     }
 }
 struct TaskSink {
+    refused: Option<Arc<AtomicBool>>,
     file: Option<mpsc::UnboundedSender<Vec<u8>>>,
     activity: Arc<LastActivity>,
 }
 impl OutputSink for TaskSink {
+    fn refused(&self) {
+        if let Some(flag) = &self.refused {
+            flag.store(true, Ordering::Release);
+        }
+    }
     fn write(&self, bytes: &[u8]) {
         self.activity.touch();
         if let Some(file) = &self.file {
@@ -377,7 +395,7 @@ async fn stall(jobs: &Arc<Jobs>, job: &Job, binding: &Binding) {
         );
         let (jobs, binding, id) = (Arc::clone(jobs), binding.clone(), job.id.clone());
         drop(nanocode_platform::spawn_task(async move {
-            let delivered = jobs.deliver(&binding, &id, text).await;
+            let delivered = jobs.deliver(&binding, &id, text, None).await;
             jobs.noted(delivered);
         }));
         return;
@@ -556,10 +574,25 @@ struct Binding {
     sink: Arc<dyn JobSink>,
     delivery: Delivery,
 }
+#[derive(Clone)]
+struct Notice {
+    text: String,
+    job: Option<Arc<Job>>,
+}
+
+impl Notice {
+    fn claim(self) -> Option<String> {
+        self.job
+            .as_ref()
+            .is_none_or(|job| job.claim())
+            .then_some(self.text)
+    }
+}
+
 #[derive(Default)]
 pub struct Jobs {
     entries: Atom<Entries>,
-    round: Atom<Vec<String>>,
+    round: Atom<Vec<Notice>>,
     agent: Atom<Option<Binding>>,
     owners: Atom<BTreeMap<String, String>>,
     subagents: Option<Subagents>,
@@ -609,7 +642,10 @@ impl Jobs {
             .entries
             .read(|entries| entries.jobs.values().cloned().collect::<Vec<_>>());
         for job in jobs {
-            if job.phase.get() >= Phase::Background && job.status() == "running" {
+            if job.phase.get() >= Phase::Background
+                && job.status() == "running"
+                && job.foreground.get().is_none()
+            {
                 job.abort.abort();
             }
         }
@@ -621,20 +657,34 @@ impl Jobs {
         async move {
             loop {
                 let changed = jobs.delivered.load(Ordering::SeqCst) != delivered;
-                let notices = jobs.round_notices();
+                let notices = jobs.round.update(std::mem::take);
                 if !notices.is_empty() {
                     if let Some(binding) = jobs.agent.read(Clone::clone) {
                         for notice in notices {
-                            if !binding
+                            let Ok(delivery) = notice
+                                .job
+                                .as_ref()
+                                .and_then(|job| job.foreground.get())
+                                .map(nanocode_home::foreground::Ticket::delivering)
+                                .transpose()
+                            else {
+                                continue;
+                            };
+                            if binding
                                 .sink
                                 .steer(nanocode_backend_claude_tools::notification::reminder(
-                                    &notice,
+                                    &notice.text,
                                 ))
                                 .await
                             {
+                                let _ = notice.claim();
+                            } else {
                                 nanocode_trace::debug!(
                                     "background Bash notification found no running turn"
                                 );
+                            }
+                            if let Some(work) = delivery {
+                                work.consumed();
                             }
                         }
                     }
@@ -650,7 +700,11 @@ impl Jobs {
         }
     }
     pub fn round_notices(&self) -> Vec<String> {
-        self.round.update(std::mem::take)
+        self.round
+            .update(std::mem::take)
+            .into_iter()
+            .filter_map(Notice::claim)
+            .collect()
     }
     fn busy(&self) -> bool {
         self.entries.read(|entries| {
@@ -660,7 +714,13 @@ impl Jobs {
             })
         })
     }
-    async fn deliver(&self, binding: &Binding, id: &str, text: String) -> bool {
+    async fn deliver(
+        &self,
+        binding: &Binding,
+        id: &str,
+        text: String,
+        job: Option<Arc<Job>>,
+    ) -> bool {
         let delivered = match binding.delivery {
             Delivery::EndsWithTurn => binding.sink.steer(text).await,
             Delivery::Held => {
@@ -670,7 +730,8 @@ impl Jobs {
                     .await
             }
             Delivery::Merged => {
-                self.round.update(|notices| notices.push(text.clone()));
+                let notice = Notice { text, job };
+                self.round.update(|notices| notices.push(notice.clone()));
                 true
             }
             Delivery::Prompted => binding.sink.prompt(id.to_owned(), text).await,
@@ -738,8 +799,31 @@ impl Jobs {
                 return;
             }
             let text = job.completion_notification(&outcome).await;
-            let delivered = jobs.deliver(&binding, &job.id, text).await;
+            let Ok(delivery) = job
+                .foreground
+                .get()
+                .map(nanocode_home::foreground::Ticket::delivering)
+                .transpose()
+            else {
+                job.phase.advance(Phase::Delivered);
+                jobs.noted(false);
+                return;
+            };
+            let delivered = jobs
+                .deliver(
+                    &binding,
+                    &job.id,
+                    text,
+                    delivery.as_ref().map(|_| Arc::clone(&job)),
+                )
+                .await;
             job.phase.advance(Phase::Delivered);
+            if let Some(work) = delivery {
+                if delivered && !matches!(binding.delivery, Delivery::Merged) {
+                    job.claim();
+                }
+                work.consumed();
+            }
             jobs.noted(delivered);
         }));
         watch
@@ -800,7 +884,10 @@ impl Jobs {
         self.reportable(session_id)
             .into_iter()
             .filter(|job| job.phase.advance(Phase::Delivered) != Phase::Delivered)
-            .filter_map(|job| job.notice.take())
+            .filter_map(|job| {
+                let notice = job.notice.take()?;
+                job.claim().then_some(notice)
+            })
             .collect()
     }
     fn forget(&self, id: &str) {
@@ -912,6 +999,32 @@ impl BashExecutor for LocalBash {
             .as_ref()
             .map_or("local", SessionEnvironment::session_id)
             .to_owned();
+        let foreground =
+            if !background && let Some(owner) = self.session_context.foreground(&session) {
+                let call = request
+                    .call_id
+                    .as_deref()
+                    .ok_or("missing foreground call identity")?;
+                let turn = request
+                    .session
+                    .as_ref()
+                    .and_then(SessionEnvironment::origin)
+                    .and_then(|(_, turn)| turn);
+                Some(
+                    owner
+                        .admit(
+                            call,
+                            turn,
+                            nanocode_home::foreground::ForegroundKind::Command,
+                        )
+                        .map_err(|issue| issue.to_string())?,
+                )
+            } else {
+                None
+            };
+        if foreground.as_ref().is_some_and(|work| !work.has_capacity()) {
+            return Err("foreground capacity exhausted".into());
+        }
         let id = loop {
             let id = task_id()?;
             if !self
@@ -983,7 +1096,11 @@ impl BashExecutor for LocalBash {
                 (None, None, written)
             }
         };
+        let refused = foreground
+            .as_ref()
+            .map(|_| Arc::new(AtomicBool::new(false)));
         let sink = TaskSink {
+            refused: refused.clone(),
             file,
             activity: Arc::clone(&activity),
         };
@@ -1037,6 +1154,8 @@ impl BashExecutor for LocalBash {
                 let _ = sender.send(Some(result));
             });
             let job = Arc::new(Job {
+                refused,
+                foreground: std::sync::OnceLock::new(),
                 abort: task.abort_handle(),
                 finished,
                 result: receiver,
@@ -1099,6 +1218,13 @@ impl BashExecutor for LocalBash {
                         }
                         result.stderr.push_str(&line);
                     }
+                    if let Some(work) = foreground {
+                        match &result {
+                            Ok(result) => work.command(result.exit_code, terminal_output(result)),
+                            Err(_) if job.refused() => work.consumed(),
+                            Err(_) => (),
+                        }
+                    }
                     return match result {
                         Ok(result) if result.truncated => Ok(kept(&job, result).await),
                         result => {
@@ -1140,6 +1266,13 @@ impl BashExecutor for LocalBash {
             }
         };
         admission.0 = None;
+        if let Some(work) = foreground {
+            work.running();
+            if job.foreground.set(work.retain(job.clone())).is_err() {
+                work.invalidate();
+            }
+            work.consumed();
+        }
         job.phase.advance(Phase::Background);
         let output_file = job.output.clone();
         let watch = self.jobs.watch(job);
@@ -1195,6 +1328,35 @@ async fn kept(job: &Job, result: BashResult) -> BashExecution {
         None => BashExecution::Completed(result),
     }
 }
+fn terminal_output(result: &BashResult) -> String {
+    let mut output = result.stdout.clone() + &result.stderr;
+    if result.truncated {
+        output.push_str("\n[command output truncated]");
+    }
+    output
+}
+impl nanocode_home::foreground::ForegroundHandle for Job {
+    fn drain(
+        &self,
+    ) -> nanocode_sync::future::BoxFuture<
+        '_,
+        Result<Option<(i32, String)>, nanocode_home::foreground::Unknown>,
+    > {
+        Box::pin(async move {
+            let result = match completion(self).await {
+                Ok(result) => result,
+                Err(_) if self.refused() => return Ok(None),
+                Err(_) => return Err(nanocode_home::foreground::Unknown),
+            };
+            self.written.wait().await;
+            self.phase.advance(Phase::Delivered);
+            Ok(self
+                .claim()
+                .then(|| (result.exit_code, terminal_output(&result))))
+        })
+    }
+}
+
 async fn completion(job: &Job) -> Outcome {
     settled(job.result.clone()).await
 }
@@ -1307,13 +1469,23 @@ impl Tool for BashTool {
                 self.jobs.owners.update(|owners| {
                     owners.insert(owned.call_id.to_owned(), context.session_id().to_owned());
                 });
+                let mut session = crate::calling_session(self.session.as_ref(), context);
+                if input["run_in_background"] != true
+                    && self
+                        .session_context
+                        .foreground(context.session_id())
+                        .is_some()
+                {
+                    session = session
+                        .map(|session| session.with_origin(context.call_id(), context.turn_id()));
+                }
                 Ok(
                     match self
                         .bash
                         .execute_call_in(
                             "Bash",
                             input,
-                            crate::calling_session(self.session.as_ref(), context),
+                            session,
                             Some(context.call_id()),
                             context.directory(),
                         )

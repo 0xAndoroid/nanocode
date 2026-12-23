@@ -19,6 +19,7 @@ use std::{
 };
 
 use nanocode_executor::{TcpListener, TcpStream};
+use nanocode_home::foreground::{Foreground, ForegroundAction, ForegroundProof};
 use nanocode_io::{AsyncRead, AsyncWrite};
 use nanocode_sync::{Atom, Signal, Slot};
 use nanocode_sync::{mpsc, watch};
@@ -1283,6 +1284,15 @@ impl RemoteTransport for SocketTransport {
         self.bounded(self.client.request(operation, tools, observer))
     }
     fn call(&self, operation: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        if matches!(
+            &operation,
+            RemoteOperation::Foreground {
+                action: ForegroundAction::Drain,
+                ..
+            }
+        ) {
+            return self.client.call(operation);
+        }
         self.bounded(self.client.call(operation))
     }
     fn call_output(
@@ -1368,6 +1378,8 @@ impl HandHost for NativeHost {
             .build()
             .map_err(error)?;
         Ok(Arc::new(NativeSession {
+            context: Arc::clone(&self.context),
+            foreground: std::sync::OnceLock::new(),
             runtime: Arc::new(ToolRuntime::new_with_tools(
                 self.workspace.clone(),
                 Vec::new(),
@@ -1428,11 +1440,56 @@ fn with_notices(mut output: ToolOutput, notices: Vec<String>) -> ToolOutput {
 }
 
 struct NativeSession {
+    context: Arc<nanocode_home::SessionContext>,
+    foreground: std::sync::OnceLock<Arc<Foreground>>,
     runtime: Arc<ToolRuntime>,
     session_id: Arc<str>,
 }
 
 impl HandSession for NativeSession {
+    fn foreground(&self) -> Option<&Arc<Foreground>> {
+        self.foreground.get()
+    }
+
+    fn settle_foreground<'a>(
+        &'a self,
+        action: ForegroundAction,
+        incarnation: &'a str,
+    ) -> HostFuture<'a, Result<ForegroundProof, CodeModeHostError>> {
+        Box::pin(async move {
+            if action == ForegroundAction::Open {
+                if !incarnation.is_empty() || self.foreground.get().is_some() {
+                    return Err(error("foreground already bound"));
+                }
+                let owner = self
+                    .context
+                    .track_foreground(&self.session_id)
+                    .map_err(error)?;
+                self.foreground
+                    .set(owner)
+                    .map_err(|_| error("duplicate foreground binding"))?;
+            }
+            let owner = self
+                .foreground
+                .get()
+                .filter(|owner| {
+                    owner.open()
+                        && (action == ForegroundAction::Open || incarnation == owner.incarnation())
+                })
+                .ok_or_else(|| error("hand foreground incarnation missing or changed"))?;
+            let receipts = match action {
+                ForegroundAction::Open | ForegroundAction::Verify => Vec::new(),
+                ForegroundAction::Drain => owner.drain().await.map_err(error)?,
+            };
+            Ok(ForegroundProof {
+                session_id: self.session_id.to_string(),
+                action,
+                incarnation: owner.incarnation().to_owned(),
+                receipts,
+            })
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         source: &'a str,

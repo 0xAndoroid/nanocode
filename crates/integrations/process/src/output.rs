@@ -193,7 +193,9 @@ pub(super) async fn drain<P: AsyncRead + Ready + Unpin + Send + 'static>(
 ) {
     if let Some(pipe) = pipe {
         read_pipe(pipe, &mut chunks, &activity, &exited).await;
-        let _ = chunks.send(&[]).await;
+        if chunks.send(&[]).await.is_err() {
+            exited.lost();
+        }
     }
 }
 
@@ -207,7 +209,7 @@ async fn read_pipe<P: AsyncRead + Ready + Unpin + Send + 'static>(
     let mut buffer = [0_u8; READ_BUFFER_LENGTH];
     loop {
         let read = nanocode_sync::select! {
-            () = exited.wait() => break,
+            () = exited.output_end() => break,
             read = pipe.read(&mut buffer) => read,
         };
         match read {
@@ -219,6 +221,7 @@ async fn read_pipe<P: AsyncRead + Ready + Unpin + Send + 'static>(
                 }
             }
             Err(error) => {
+                exited.lost();
                 let _ = chunks
                     .send(format!("failed to read command output: {error}").as_bytes())
                     .await;
@@ -228,7 +231,11 @@ async fn read_pipe<P: AsyncRead + Ready + Unpin + Send + 'static>(
     }
     loop {
         match pipe.ready(&mut buffer) {
-            Ok(Some(0)) | Err(_) => return,
+            Ok(Some(0)) => return,
+            Err(_) => {
+                exited.lost();
+                return;
+            }
             Ok(Some(length)) => {
                 activity.touch();
                 if chunks.send(&buffer[..length]).await.is_err() {
@@ -247,6 +254,7 @@ pub(super) fn drain_blocking(
     mut pipe: std::fs::File,
     mut chunks: Sender,
     activity: Arc<LastActivity>,
+    exited: Arc<Exit>,
 ) -> nanocode_executor::JoinHandle<()> {
     nanocode_platform::spawn_blocking(move || {
         let _open = Open::new(&pipe);
@@ -262,9 +270,16 @@ pub(super) fn drain_blocking(
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
 
-                Err(_) => break,
+                #[cfg(unix)]
+                Err(error) if error.raw_os_error() == Some(nanocode_sys::libc::EIO) => break,
+                Err(_) => {
+                    exited.lost();
+                    break;
+                }
             }
         }
-        let _ = nanocode_sync::block_on(chunks.send(&[]));
+        if nanocode_sync::block_on(chunks.send(&[])).is_err() {
+            exited.lost();
+        }
     })
 }

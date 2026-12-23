@@ -118,6 +118,10 @@ pub struct SessionContext {
     pub commands: Option<CommandPolicy>,
     #[cfg(not(target_family = "wasm"))]
     output_secrets: nanocode_sync::Atom<Vec<Arc<str>>>,
+    #[cfg(not(target_family = "wasm"))]
+    foreground: nanocode_sync::Atom<
+        std::collections::BTreeMap<String, std::sync::Weak<crate::foreground::Foreground>>,
+    >,
 }
 
 impl std::fmt::Debug for SessionContext {
@@ -130,6 +134,29 @@ impl std::fmt::Debug for SessionContext {
 }
 
 impl SessionContext {
+    #[cfg(not(target_family = "wasm"))]
+    pub fn track_foreground(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<crate::foreground::Foreground>, crate::foreground::Unknown> {
+        let owner = Arc::new(crate::foreground::Foreground::new(session_id));
+        self.foreground.modify(|sessions| {
+            sessions.retain(|_, existing| existing.strong_count() > 0);
+            if session_id.is_empty() || sessions.contains_key(session_id) {
+                return Err(crate::foreground::Unknown);
+            }
+            sessions.insert(session_id.to_owned(), Arc::downgrade(&owner));
+            Ok(())
+        })?;
+        Ok(owner)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn foreground(&self, session_id: &str) -> Option<Arc<crate::foreground::Foreground>> {
+        self.foreground
+            .read(|sessions| sessions.get(session_id)?.upgrade())
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn new(
@@ -148,6 +175,7 @@ impl SessionContext {
             shell,
             commands,
             output_secrets: nanocode_sync::Atom::default(),
+            foreground: nanocode_sync::Atom::default(),
         }
     }
 

@@ -145,6 +145,19 @@ async fn listed(
 pub type DetachedObservers<'a> = &'a mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send);
 
 pub trait HandSession: Send + Sync + 'static {
+    #[cfg(not(target_family = "wasm"))]
+    fn foreground(&self) -> Option<&Arc<nanocode_process_contracts::foreground::Foreground>> {
+        None
+    }
+
+    fn settle_foreground<'a>(
+        &'a self,
+        _action: super::ForegroundAction,
+        _incarnation: &'a str,
+    ) -> HostFuture<'a, Result<super::ForegroundProof, CodeModeHostError>> {
+        Box::pin(async { Err(error("foreground tracking unsupported")) })
+    }
+
     fn execute<'a>(
         &'a self,
         source: &'a str,
@@ -1756,6 +1769,8 @@ impl Pending {
             RemoteOperation::Preempt { session_id } => request("preempt", session_id),
             RemoteOperation::SettlePreempt { session_id } => request("settle preempt", session_id),
             RemoteOperation::EndTurn { session_id, .. } => request("end turn", session_id),
+            RemoteOperation::Foreground { session_id, .. }
+            | RemoteOperation::Guarded { session_id, .. } => request("foreground", session_id),
             RemoteOperation::Notices { session_id, .. } => request("notices", session_id),
             RemoteOperation::Capabilities => request("capabilities", ""),
             RemoteOperation::RequestCapability { name, .. } => request(name, ""),
@@ -2704,11 +2719,63 @@ impl State {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn admit_foreground(
+        &self,
+        operation: RemoteOperation,
+    ) -> Result<
+        (
+            RemoteOperation,
+            Option<nanocode_process_contracts::foreground::Admission>,
+        ),
+        CodeModeHostError,
+    > {
+        use nanocode_process_contracts::foreground::ForegroundKind;
+        let (work, guarded) = match operation {
+            RemoteOperation::Guarded {
+                session_id,
+                incarnation,
+                operation,
+            } => (*operation, Some((session_id, incarnation))),
+            work => (work, None),
+        };
+        let invalid = || error("hand foreground incarnation missing or changed");
+        let context = match &work {
+            RemoteOperation::Call { context, .. }
+            | RemoteOperation::Execute { context, .. }
+            | RemoteOperation::Wait { context, .. } => context,
+            _ if guarded.is_some() => return Err(invalid()),
+            _ => return Ok((work, None)),
+        };
+        let owner = self
+            .sessions
+            .get(&context.session_id)
+            .and_then(|(session, _)| session.foreground());
+        let Some((session_id, incarnation)) = guarded else {
+            return if owner.is_some() {
+                Err(invalid())
+            } else {
+                Ok((work, None))
+            };
+        };
+        let owner = owner
+            .filter(|owner| session_id == context.session_id && owner.incarnation() == incarnation)
+            .ok_or_else(invalid)?;
+        let admission = owner
+            .admit(
+                &context.call_id,
+                context.turn_id.as_deref(),
+                ForegroundKind::Nested,
+            )
+            .map_err(error)?;
+        Ok((work, Some(admission)))
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn request(
         &mut self,
         id: u64,
-        mut operation: RemoteOperation,
+        operation: RemoteOperation,
         max_frame_bytes: Option<usize>,
         resumable: bool,
         extend_yield: bool,
@@ -2718,6 +2785,18 @@ impl State {
             outgoing.limit.fetch_min(bytes, Ordering::Relaxed);
         }
         self.resumable |= resumable;
+        #[cfg(target_family = "wasm")]
+        let mut operation = operation;
+        #[cfg(not(target_family = "wasm"))]
+        let (mut operation, admission) = match self.admit_foreground(operation) {
+            Ok(admission) => admission,
+            Err(issue) => {
+                return outgoing.send(&Frame::Reply {
+                    id,
+                    result: Err(issue.to_string()),
+                });
+            }
+        };
         let work = Arc::new(Pending::new(id, &operation));
         let known = self
             .running
@@ -2729,6 +2808,10 @@ impl State {
                     .map(|retained| Arc::clone(&retained.work))
             });
         if let Some(known) = known {
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(work) = admission {
+                work.consumed();
+            }
             if known.id != work.id {
                 outgoing.send(&Frame::Reply {
                     id,
@@ -2778,6 +2861,10 @@ impl State {
                 local_tools.clone_from(&known);
                 self.brain_tools.insert(key.clone(), known);
             } else {
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(work) = admission {
+                    work.consumed();
+                }
                 self.finish(id, Err(LOCAL_TOOLS_UNKNOWN.into()));
                 return Ok(());
             }
@@ -2808,8 +2895,27 @@ impl State {
             );
             return Ok(());
         }
+        if matches!(
+            &operation,
+            RemoteOperation::Foreground {
+                action: super::ForegroundAction::Open,
+                ..
+            }
+        ) && self.sessions.contains_key(&session_id)
+        {
+            self.finish(
+                id,
+                Err("hand session already exists; foreground history unavailable".into()),
+            );
+            return Ok(());
+        }
         let selected = match &operation {
-            RemoteOperation::Execute { selected_tools, .. }
+            RemoteOperation::Foreground {
+                action: super::ForegroundAction::Open,
+                selected_tools,
+                ..
+            }
+            | RemoteOperation::Execute { selected_tools, .. }
             | RemoteOperation::Call { selected_tools, .. } => Some(selected_tools.clone()),
             _ => None,
         };
@@ -2828,6 +2934,14 @@ impl State {
                 .state
                 .read(|state| &state.selected_tools != selected_tools)
         {
+            #[cfg(not(target_family = "wasm"))]
+            if session.foreground().is_some() {
+                self.finish(
+                    id,
+                    Err("cannot replace a tracked foreground session".into()),
+                );
+                return Ok(());
+            }
             if catalog.state.read(|state| !state.origins.is_empty())
                 || !session.running_tasks().is_empty()
                 || self
@@ -3062,6 +3176,12 @@ impl State {
                     Ok(live) => live,
                     Err(issue) => LiveReply::Result(Err(issue.to_string())),
                 };
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(admission) = admission
+                    && !matches!(&live, LiveReply::Result(Err(_)))
+                {
+                    admission.consumed();
+                }
                 let _ = finished.send(Done {
                     id,
                     live,
@@ -3105,6 +3225,9 @@ async fn run(
                     }
                 }
             }
+            RemoteOperation::Foreground { .. } | RemoteOperation::Guarded { .. } => {
+                Err(error("no matching hand foreground session"))
+            }
             RemoteOperation::Execute { .. } | RemoteOperation::Call { .. } => Err(error(NO_CELLS)),
             RemoteOperation::Notices { .. } => {
                 Ok(LiveReply::Result(Ok(Some(json!(JobNotices::default())))))
@@ -3120,6 +3243,17 @@ async fn run(
         extend_yield,
     };
     match operation {
+        RemoteOperation::Guarded { .. } => Err(error("unsupported guarded dispatch")),
+        RemoteOperation::Foreground {
+            action,
+            incarnation,
+            ..
+        } => {
+            let proof = session.settle_foreground(action, &incarnation).await?;
+            Ok(LiveReply::Result(Ok(Some(
+                serde_json::to_value(proof).map_err(error)?,
+            ))))
+        }
         RemoteOperation::Execute {
             source, context, ..
         } => {

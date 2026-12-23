@@ -1,4 +1,6 @@
-pub use nanocode_home::{SessionContext, SessionEnvironment, SessionSettings, ShellCommands};
+pub use nanocode_home::{
+    SessionContext, SessionEnvironment, SessionSettings, ShellCommands, foreground,
+};
 use serde::Serialize;
 use std::{
     ffi::OsString,
@@ -185,6 +187,33 @@ pub struct ForegroundOutput {
 }
 
 pub trait ShellExecutor: Send + Sync {
+    #[cfg(not(target_family = "wasm"))]
+    fn execute_tracked<'a>(
+        &'a self,
+        _command: ExecCommand,
+        _workspace: &'a Path,
+        _spill: Option<&'a mut Option<SpilledOutput>>,
+        admission: &'a foreground::Admission,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        admission.invalidate();
+        Box::pin(async {
+            ExecCommandResult::failed(Duration::ZERO, "foreground tracking unavailable".into())
+        })
+    }
+
+    fn write_stdin_for_call<'a>(
+        &'a self,
+        request: WriteStdin,
+        spill: Option<&'a mut Option<SpilledOutput>>,
+        _call: &'a str,
+        _turn: Option<&'a str>,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        match spill {
+            Some(spill) => self.write_stdin_with_spill(request, spill),
+            None => self.write_stdin(request),
+        }
+    }
+
     fn streams_tail(&self) -> bool {
         false
     }
@@ -292,6 +321,7 @@ impl Default for LastActivity {
 }
 
 pub trait OutputSink: Send + Sync {
+    fn refused(&self) {}
     fn write(&self, bytes: &[u8]);
 }
 
