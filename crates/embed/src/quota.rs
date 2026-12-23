@@ -42,6 +42,7 @@ pub struct QuotaReport {
 pub struct ClaudeQuotaEvidence {
     pub report: QuotaReport,
     pub five_hour_explicit_zero_null_reset: bool,
+    pub seven_day_valid: bool,
 }
 
 pub async fn run(
@@ -250,6 +251,17 @@ fn parse_timestamp(value: &Value) -> Option<u64> {
 }
 
 pub fn parse_rfc3339_unix_secs(input: &str) -> Option<u64> {
+    rfc3339_unix_secs(input, false)
+}
+
+fn rfc3339_unix_secs(input: &str, strict: bool) -> Option<u64> {
+    fn component<T: std::str::FromStr>(text: &str, strict: bool) -> Option<T> {
+        if strict && !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+
     let bytes = input.as_bytes();
     if bytes.len() < 20 {
         return None;
@@ -260,12 +272,12 @@ pub fn parse_rfc3339_unix_secs(input: &str) -> Option<u64> {
     if bytes[13] != b':' || bytes[16] != b':' {
         return None;
     }
-    let year: i64 = input.get(0..4)?.parse().ok()?;
-    let month: u32 = input.get(5..7)?.parse().ok()?;
-    let day: u32 = input.get(8..10)?.parse().ok()?;
-    let hour: u32 = input.get(11..13)?.parse().ok()?;
-    let minute: u32 = input.get(14..16)?.parse().ok()?;
-    let second: u32 = input.get(17..19)?.parse().ok()?;
+    let year: i64 = component(input.get(0..4)?, strict)?;
+    let month: u32 = component(input.get(5..7)?, strict)?;
+    let day: u32 = component(input.get(8..10)?, strict)?;
+    let hour: u32 = component(input.get(11..13)?, strict)?;
+    let minute: u32 = component(input.get(14..16)?, strict)?;
+    let second: u32 = component(input.get(17..19)?, strict)?;
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
@@ -277,6 +289,9 @@ pub fn parse_rfc3339_unix_secs(input: &str) -> Option<u64> {
     let mut rest = input.get(19..)?;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if strict && frac_len == 0 {
+            return None;
+        }
         rest = after_dot.get(frac_len..)?;
     }
     let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
@@ -286,8 +301,8 @@ pub fn parse_rfc3339_unix_secs(input: &str) -> Option<u64> {
         && rest.as_bytes()[3] == b':'
     {
         let sign: i64 = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
-        let off_h: i64 = rest.get(1..3)?.parse().ok()?;
-        let off_m: i64 = rest.get(4..6)?.parse().ok()?;
+        let off_h: i64 = component(rest.get(1..3)?, strict)?;
+        let off_m: i64 = component(rest.get(4..6)?, strict)?;
         if off_h > 23 || off_m > 59 {
             return None;
         }
@@ -296,14 +311,16 @@ pub fn parse_rfc3339_unix_secs(input: &str) -> Option<u64> {
         return None;
     };
 
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days_since_epoch = era * 146_097 + doe - 719_468;
+    let days_since_epoch = nanocode_platform::days_from_civil(year, month.into(), day.into());
+    if strict
+        && (bytes[10] == b' '
+            || second == 60
+            || rest == "-00:00"
+            || nanocode_platform::civil_from_days(days_since_epoch)
+                != (year, month.into(), day.into()))
+    {
+        return None;
+    }
 
     let secs = days_since_epoch * 86_400
         + i64::from(hour) * 3600
@@ -382,6 +399,39 @@ pub fn parse_antigravity_quota(payload: &Value, account: &str) -> QuotaReport {
     }
 }
 
+fn valid_claude_utilization(raw: &str, used: f64) -> bool {
+    if raw.starts_with('-') || !(0.0..=100.0).contains(&used) {
+        return false;
+    }
+    let (mantissa, exponent) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let Ok(exponent) = exponent.parse::<i64>() else {
+        return false;
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut nonzero = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .enumerate()
+        .filter(|(_, b)| *b != b'0');
+    let Some((leading_zeros, first)) = nonzero.next() else {
+        return true;
+    };
+    let integer_digits = whole.len() as i128 - leading_zeros as i128 + i128::from(exponent);
+    used.is_normal()
+        && (integer_digits < 3
+            || (integer_digits == 3 && first == b'1' && nonzero.next().is_none()))
+}
+
+fn valid_claude_reset(value: &Value) -> bool {
+    if let Some(text) = value.as_str()
+        && !text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rfc3339_unix_secs(text, true).is_some();
+    }
+    let first_five_digit_year = nanocode_platform::days_from_civil(10_000, 1, 1) * 86_400;
+    parse_timestamp(value).is_some_and(|secs| i128::from(secs) < i128::from(first_five_digit_year))
+}
+
 pub fn parse_claude_usage_quota_with_evidence(
     body: &str,
     account: &str,
@@ -390,6 +440,12 @@ pub fn parse_claude_usage_quota_with_evidence(
     struct Usage<'a> {
         #[serde(borrow)]
         five_hour: Window<'a>,
+    }
+
+    #[derive(Deserialize)]
+    struct WeeklyUsage<'a> {
+        #[serde(borrow)]
+        seven_day: Window<'a>,
     }
 
     #[derive(Deserialize)]
@@ -409,9 +465,19 @@ pub fn parse_claude_usage_quota_with_evidence(
             window.resets_at.get() == "null"
                 && significand.bytes().all(|byte| matches!(byte, b'0' | b'.'))
         });
+    let seven_day_valid = payload.get("seven_day").is_some_and(|week| {
+        let Some(used) = week.get("utilization").and_then(Value::as_f64) else {
+            return false;
+        };
+        week.get("resets_at").is_some_and(valid_claude_reset)
+            && serde_json::from_str::<WeeklyUsage>(body).is_ok_and(|usage| {
+                valid_claude_utilization(usage.seven_day.utilization.get(), used)
+            })
+    });
     Ok(ClaudeQuotaEvidence {
         report: parse_claude_usage_quota(&payload, account),
         five_hour_explicit_zero_null_reset,
+        seven_day_valid,
     })
 }
 
