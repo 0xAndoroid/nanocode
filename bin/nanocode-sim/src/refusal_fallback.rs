@@ -17,7 +17,9 @@ use nanocode::{
     },
     tools::{ToolContext, ToolOutput},
 };
-use nanocode_agent_core::events::{AgentEventData, AgentEventKind, ModelEvent, RefusalFallback};
+use nanocode_agent_core::events::{
+    AgentEventData, AgentEventKind, ModelEvent, RefusalFallback, RunEvent, RunFailureReason,
+};
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_gatelog::{
     ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink, MemoryGates,
@@ -49,6 +51,7 @@ pub enum RefusalFallbackMutation {
     ServedFallbackCourseUnsynced,
     ServedFallbackCourseMarksAnswered,
     StickyFallbackEvent,
+    RefusalUntyped,
 }
 
 impl RefusalFallbackMutation {
@@ -56,6 +59,7 @@ impl RefusalFallbackMutation {
         match name {
             "none" => Some(Self::None),
             "sticky_fallback_event" => Some(Self::StickyFallbackEvent),
+            "refusal_untyped" => Some(Self::RefusalUntyped),
             "served_fallback_course_unsynced" => Some(Self::ServedFallbackCourseUnsynced),
             "served_fallback_course_marks_answered" => {
                 Some(Self::ServedFallbackCourseMarksAnswered)
@@ -68,6 +72,7 @@ impl RefusalFallbackMutation {
         match self {
             Self::None => "none",
             Self::StickyFallbackEvent => "sticky_fallback_event",
+            Self::RefusalUntyped => "refusal_untyped",
             Self::ServedFallbackCourseUnsynced => "served_fallback_course_unsynced",
             Self::ServedFallbackCourseMarksAnswered => "served_fallback_course_marks_answered",
         }
@@ -98,6 +103,7 @@ fn apply_mutation(mutation: RefusalFallbackMutation) {
         RefusalFallbackMutation::StickyFallbackEvent => {
             nanocode::claude::sim::Mutation::StickyFallbackEvent
         }
+        RefusalFallbackMutation::RefusalUntyped => nanocode::claude::sim::Mutation::RefusalUntyped,
         RefusalFallbackMutation::None => nanocode::claude::sim::Mutation::None,
     });
 }
@@ -321,10 +327,11 @@ impl HttpTransport for Transport {
                 .and_then(Value::as_str)
                 .unwrap_or(MAIN_MODEL);
             let current_refuses = current_turn_contains(&parsed, "REFUSE");
+            let every_model_refuses = current_turn_contains(&parsed, "REFUSE-EVERYWHERE");
             let has_tool_result = current_turn_contains(&parsed, "tool_result");
             let sse = match self.0.mode {
                 MockMode::TextOnly => {
-                    if current_refuses && model != FALLBACK_MODEL {
+                    if every_model_refuses || (current_refuses && model != FALLBACK_MODEL) {
                         refusal_sse(model, call)
                     } else {
                         answer_sse(model, call, &format!("reply-{call}"))
@@ -502,6 +509,31 @@ impl Opened {
         Ok(result.final_message().to_owned())
     }
 
+    async fn refused_turn(&self, id: &str, prompt: &str) -> Result<(), String> {
+        let mut turn = self
+            .agent
+            .prompt(PromptRequest::new(prompt).request_id(id))
+            .await
+            .map_err(|e| format!("prompt {id}: {e}"))?;
+        match (&mut turn).await {
+            Err(nanocode::NanocodeError::Response(failure))
+                if failure.rejected() && !failure.retryable() => {}
+            Err(error) => return Err(format!("{id}: refusal is not a provider error: {error:?}")),
+            Ok(_) => return Err(format!("{id}: a turn every model refused succeeded")),
+        }
+        while let Some(event) = turn.try_next() {
+            if let AgentEventData::Run(RunEvent::Failed(failed)) =
+                event.data().map_err(|error| error.to_string())?
+            {
+                return match failed.reason_code {
+                    RunFailureReason::Provider => Ok(()),
+                    reason => Err(format!("{id}: refusal ended with reason {reason:?}")),
+                };
+            }
+        }
+        Err(format!("{id}: refused turn emitted no run.failed"))
+    }
+
     async fn close(self) -> Result<(), String> {
         let id = self.agent.session_id().to_owned();
         self.agent
@@ -639,6 +671,9 @@ async fn check_single_refusal_reopen_returns_to_main(
 
     let third = open(false).await?;
     third.turn("f6", &f6, Some(&[latched(None)])).await?;
+    third
+        .refused_turn("f7", &format!("golf REFUSE-EVERYWHERE-{seed}"))
+        .await?;
     third.close().await?;
     let f6_bodies = mock.asking(&f6);
     let f6_models = models(&f6_bodies);

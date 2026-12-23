@@ -493,6 +493,7 @@ const fn error_class(error: &ClaudeError) -> (&'static str, Option<&str>) {
         ClaudeError::StreamError { kind, .. } => ("stream", Some(kind.as_str())),
         ClaudeError::Protocol(_) => ("protocol", None),
         ClaudeError::IncompleteStream => ("incomplete_stream", None),
+        ClaudeError::Refused => ("refused", None),
         ClaudeError::AuthUnavailable(_) => ("auth_unavailable", None),
     }
 }
@@ -517,6 +518,7 @@ pub(super) fn retry_class(error: &ClaudeError) -> &'static str {
             _ => "stream",
         },
         ClaudeError::IncompleteStream => "incomplete_stream",
+        ClaudeError::Refused => "refused",
         ClaudeError::Json(_) => "json",
         ClaudeError::Protocol(_) => "protocol",
         ClaudeError::AuthUnavailable(_) => "auth_unavailable",

@@ -715,9 +715,12 @@ pub(super) fn run_rounds<'a>(
                 }
 
                 if response.stop_reason == Some(StopReason::Refusal) {
-                    return Err(provider_error(
-                        "provider refused the request (stop_reason=refusal); turn stopped",
-                    ));
+                    if crate::sim::mutated(crate::sim::Mutation::RefusalUntyped) {
+                        return Err(provider_error(ClaudeError::Refused));
+                    }
+                    return Err(NanocodeError::Response(nanocode_agent_core::BackendError(
+                        Box::new(ClaudeError::Refused),
+                    )));
                 }
                 let mut tool_calls = Vec::new();
                 let mut seen_ids = HashSet::new();

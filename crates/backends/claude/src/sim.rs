@@ -122,6 +122,7 @@ pub enum Mutation {
     ServedFallbackCourseUnsynced,
     ServedFallbackCourseMarksAnswered,
     StickyFallbackEvent,
+    RefusalUntyped,
     RewindSkipsSplice,
     RewindKeepsFallbackCourse,
     RewindAllowsCompaction,

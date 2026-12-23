@@ -1211,6 +1211,7 @@ default_table='
 1 canary_cold_resume_wire_gates_preloaded_tools_unbound canary:4 --scenario cold_resume_wire --mutation gates_preloaded_tools_unbound
 2 refusal_fallback pass --scenario refusal_fallback
 1 canary_refusal_fallback_sticky_event canary:4 --scenario refusal_fallback --mutation sticky_fallback_event
+1 canary_refusal_fallback_refusal_untyped canary:4 --scenario refusal_fallback --mutation refusal_untyped
 1 refusal_fallback_twice pass --scenario refusal_fallback --twice
 1 canary_refusal_fallback_course_unsynced canary:4 --scenario refusal_fallback --mutation served_fallback_course_unsynced
 1 canary_refusal_fallback_course_marks_answered canary:4 --scenario refusal_fallback --mutation served_fallback_course_marks_answered

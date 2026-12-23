@@ -115,6 +115,7 @@ pub enum ClaudeError {
     },
     Protocol(String),
     IncompleteStream,
+    Refused,
     AuthUnavailable(ClaudeAuthUnavailable),
 }
 
@@ -131,6 +132,9 @@ impl std::fmt::Display for ClaudeError {
             Self::IncompleteStream => {
                 formatter.write_str("Messages stream ended before message_stop")
             }
+            Self::Refused => formatter.write_str(
+                "Claude Messages: provider refused the request (stop_reason=refusal); turn stopped",
+            ),
             Self::AuthUnavailable(value) => std::fmt::Display::fmt(value, formatter),
         }
     }
@@ -198,7 +202,7 @@ impl ClaudeError {
                 ) && !upstream_client_error(message)
             }
             Self::IncompleteStream => true,
-            Self::Json(_) | Self::Protocol(_) | Self::AuthUnavailable(_) => false,
+            Self::Json(_) | Self::Protocol(_) | Self::Refused | Self::AuthUnavailable(_) => false,
         }
     }
 }
@@ -223,6 +227,7 @@ impl nanocode_agent_types::BackendFailure for ClaudeError {
                     (400..500).contains(status) && !matches!(status, 408 | 409 | 425 | 429)
                 }
                 Self::StreamError { kind, .. } => kind == "invalid_request_error",
+                Self::Refused => true,
                 _ => false,
             }
     }
