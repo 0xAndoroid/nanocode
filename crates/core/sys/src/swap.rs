@@ -17,7 +17,8 @@ const FREE: usize = 0;
 const PENDING_TAG: usize = 0b01;
 const PENDING_PAID_TAG: usize = 0b10;
 const DEBT_PAID_TAG: usize = 0b11;
-const TAG_MASK: usize = 0b11;
+const TAG_BITS: u32 = 2;
+const TAG_MASK: usize = (1 << TAG_BITS) - 1;
 
 #[repr(align(128))]
 struct Node {
@@ -25,9 +26,28 @@ struct Node {
     next: AtomicStatic<Self>,
     guards: [AtomicUsize; GUARD_SLOTS],
     transient: AtomicUsize,
+    wanted: AtomicUsize,
+    generation: AtomicUsize,
 }
 
 impl Node {
+    // A writer answers a pending load by replacing the word it read there. Without a generation, a writer that paused
+    // with a value in hand could answer a later load of the same storage with it, older than what the reader had
+    // already seen.
+    //
+    // `wanted` is one word for the node's nine slots. The owner writes it before the ticket, so a writer that read the
+    // ticket finds that load's storage or a later load's. If it finds another storage, the ticket's load may have been
+    // of the writer's own and have ended in a debt on the value being freed, so the writer must read the slot again.
+    // The release here and the writer's acquire make that second read see how the ticket's load ended.
+    //
+    // The count wraps after 2^62 pending loads of one thread, or 2^30 on a 32-bit target.
+    fn ticket(&self, storage: usize) -> usize {
+        self.wanted.store(storage, Ordering::Release);
+        let generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        self.generation.store(generation, Ordering::Relaxed);
+        (generation << TAG_BITS) | PENDING_TAG
+    }
+
     fn slots(&self) -> impl Iterator<Item = &AtomicUsize> {
         self.guards.iter().chain(std::iter::once(&self.transient))
     }
@@ -58,6 +78,8 @@ fn claim() -> &'static Node {
         next: AtomicStatic::empty(),
         guards: std::array::from_fn(|_| AtomicUsize::new(FREE)),
         transient: AtomicUsize::new(FREE),
+        wanted: AtomicUsize::new(0),
+        generation: AtomicUsize::new(0),
     }));
     let registered: &'static Node = unsafe { &*node };
     let mut head = NODES.load(Ordering::SeqCst);
@@ -237,11 +259,11 @@ impl<T> Storage<T> {
         }
     }
 
-    fn pending(&self) -> usize {
-        ptr::from_ref(&self.pointer).addr() | PENDING_TAG
+    fn address(&self) -> usize {
+        ptr::from_ref(&self.pointer).addr()
     }
 
-    fn protect(&self, slot: &AtomicUsize) -> Protected<T> {
+    fn protect(&self, node: &Node, slot: &AtomicUsize) -> Protected<T> {
         let current = self.pointer.load(Ordering::SeqCst);
         if current.is_null() {
             return Protected::Owned(current);
@@ -256,11 +278,11 @@ impl<T> Storage<T> {
             slot.store(FREE, Ordering::SeqCst);
             release_paid_debt(seen, current.cast());
         }
-        self.protect_pending(slot)
+        self.protect_pending(node, slot)
     }
 
-    fn protect_pending(&self, slot: &AtomicUsize) -> Protected<T> {
-        let pending = self.pending();
+    fn protect_pending(&self, node: &Node, slot: &AtomicUsize) -> Protected<T> {
+        let pending = node.ticket(self.address());
         slot.store(pending, Ordering::SeqCst);
         let current = self.pointer.load(Ordering::SeqCst);
         match slot.compare_exchange(pending, current.addr(), Ordering::SeqCst, Ordering::SeqCst) {
@@ -279,7 +301,7 @@ impl<T> Storage<T> {
     }
 
     fn load_owned(&self) -> *mut T {
-        with_node(|node| match self.protect(&node.transient) {
+        with_node(|node| match self.protect(node, &node.transient) {
             Protected::Owned(raw) => raw,
             Protected::Debt(raw) => {
                 increment(raw);
@@ -303,7 +325,7 @@ impl<T> Storage<T> {
             else {
                 return Guard::owned(self.load_owned());
             };
-            match self.protect(slot) {
+            match self.protect(node, slot) {
                 Protected::Owned(raw) => Guard::owned(raw),
                 Protected::Debt(raw) => Guard {
                     value: ManuallyDrop::new(unsafe { P::from_raw(raw) }),
@@ -344,23 +366,26 @@ impl<T> Storage<T> {
         if old.is_null() {
             return;
         }
-        let pending = self.pending();
-        for slot in nodes().flat_map(Node::slots) {
+        for (node, slot) in nodes().flat_map(|node| node.slots().map(move |slot| (node, slot))) {
             let mut seen = slot.load(Ordering::SeqCst);
-            if seen == pending {
-                let fresh = self.load_owned();
-                match slot.compare_exchange(
-                    pending,
-                    pending_paid(fresh),
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => continue,
-                    Err(now) => {
-                        release(fresh);
-                        seen = now;
+            if seen & TAG_MASK == PENDING_TAG {
+                seen = if node.wanted.load(Ordering::Acquire) == self.address() {
+                    let fresh = self.load_owned();
+                    match slot.compare_exchange(
+                        seen,
+                        pending_paid(fresh),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => continue,
+                        Err(now) => {
+                            release(fresh);
+                            now
+                        }
                     }
-                }
+                } else {
+                    slot.load(Ordering::SeqCst)
+                };
             }
             pay(slot, seen, old);
         }
