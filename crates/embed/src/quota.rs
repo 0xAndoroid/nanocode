@@ -42,6 +42,7 @@ pub struct QuotaReport {
 pub struct ClaudeQuotaEvidence {
     pub report: QuotaReport,
     pub five_hour_explicit_zero_null_reset: bool,
+    pub five_hour_dated_valid: bool,
     pub seven_day_valid: bool,
 }
 
@@ -456,27 +457,35 @@ pub fn parse_claude_usage_quota_with_evidence(
         resets_at: &'a RawValue,
     }
 
+    fn dated_valid(value: &Value, window: &Window<'_>) -> bool {
+        let Some(used) = value.get("utilization").and_then(Value::as_f64) else {
+            return false;
+        };
+        value.get("resets_at").is_some_and(valid_claude_reset)
+            && valid_claude_utilization(window.utilization.get(), used)
+    }
+
     let payload = usage_json("Claude", body)?;
+    let five_hour = serde_json::from_str::<Usage>(body);
     let five_hour_explicit_zero_null_reset = payload.get("five_hour").is_some_and(Value::is_object)
-        && serde_json::from_str::<Usage>(body).is_ok_and(|usage| {
-            let window = usage.five_hour;
+        && five_hour.as_ref().is_ok_and(|usage| {
+            let window = &usage.five_hour;
             let number = window.utilization.get();
             let significand = number.split_once(['e', 'E']).map_or(number, |(s, _)| s);
             window.resets_at.get() == "null"
                 && significand.bytes().all(|byte| matches!(byte, b'0' | b'.'))
         });
-    let seven_day_valid = payload.get("seven_day").is_some_and(|week| {
-        let Some(used) = week.get("utilization").and_then(Value::as_f64) else {
-            return false;
-        };
-        week.get("resets_at").is_some_and(valid_claude_reset)
-            && serde_json::from_str::<WeeklyUsage>(body).is_ok_and(|usage| {
-                valid_claude_utilization(usage.seven_day.utilization.get(), used)
-            })
+    let five_hour_dated_valid = payload
+        .get("five_hour")
+        .is_some_and(|value| five_hour.is_ok_and(|usage| dated_valid(value, &usage.five_hour)));
+    let seven_day_valid = payload.get("seven_day").is_some_and(|value| {
+        serde_json::from_str::<WeeklyUsage>(body)
+            .is_ok_and(|usage| dated_valid(value, &usage.seven_day))
     });
     Ok(ClaudeQuotaEvidence {
         report: parse_claude_usage_quota(&payload, account),
         five_hour_explicit_zero_null_reset,
+        five_hour_dated_valid,
         seven_day_valid,
     })
 }
