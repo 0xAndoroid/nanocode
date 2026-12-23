@@ -166,8 +166,10 @@ pub mod unix {
                 let listeners = &self.listeners[index];
                 for listener in listeners.drain() {
                     if let Some(live) = listener.upgrade() {
-                        live.waker.wake_by_ref();
+                        // Back in the list before the wake: a signal delivered in between must find it there or be seen
+                        // by the poll that this wake starts.
                         listeners.push(listener);
+                        live.waker.wake_by_ref();
                     }
                 }
             }
@@ -271,8 +273,8 @@ pub mod windows {
         let listeners = listeners();
         for listener in listeners.drain() {
             if let Some(live) = listener.upgrade() {
-                live.waker.wake_by_ref();
                 listeners.push(listener);
+                live.waker.wake_by_ref();
             }
         }
     }
