@@ -8,7 +8,6 @@ pub mod fs;
 mod join_set;
 pub mod net;
 pub mod process;
-mod queue;
 mod reactor;
 mod remote;
 mod runtime;

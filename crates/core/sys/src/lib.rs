@@ -30,6 +30,7 @@ pub mod lz4;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod math;
 pub mod memchr;
+pub mod mpmc;
 mod pin;
 pub mod queue;
 #[cfg(any(unix, windows))]

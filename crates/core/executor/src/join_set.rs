@@ -8,16 +8,18 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use nanocode_sys::AtomicWaker;
+use nanocode_sys::{
+    AtomicWaker,
+    queue::{Consumer, Pop, Queue},
+};
 
 use crate::{
-    queue::Shared,
     runtime::Handle,
     task::{AbortHandle, Id, JoinError, JoinHandle},
 };
 
 struct Ready {
-    indices: Shared<usize>,
+    indices: Queue<usize>,
     waker: AtomicWaker,
 }
 
@@ -50,6 +52,7 @@ pub struct JoinSet<T> {
     slots: Vec<Option<Slot<T>>>,
     free: Vec<usize>,
     ready: Arc<Ready>,
+    consumer: Consumer,
     len: usize,
 }
 
@@ -71,13 +74,19 @@ impl<T> fmt::Debug for JoinSet<T> {
 impl<T> JoinSet<T> {
     #[must_use]
     pub fn new() -> Self {
+        let ready = Arc::new(Ready {
+            indices: Queue::new(),
+            waker: AtomicWaker::new(),
+        });
+        let consumer = ready
+            .indices
+            .consumer()
+            .expect("a new queue's consumer is free");
         Self {
             slots: Vec::new(),
             free: Vec::new(),
-            ready: Arc::new(Ready {
-                indices: Shared::new(),
-                waker: AtomicWaker::new(),
-            }),
+            ready,
+            consumer,
             len: 0,
         }
     }
@@ -159,7 +168,7 @@ impl<T> JoinSet<T> {
             return Poll::Ready(None);
         }
         self.ready.waker.register(context.waker());
-        while let Some(index) = self.ready.indices.pop() {
+        while let Pop::Value(index) = self.ready.indices.pop(&mut self.consumer) {
             let Some(Some(slot)) = self.slots.get_mut(index) else {
                 continue;
             };
@@ -220,7 +229,7 @@ impl<T> JoinSet<T> {
         self.slots.clear();
         self.free.clear();
         self.len = 0;
-        drop(self.ready.indices.drain());
+        while let Pop::Value(_) = self.ready.indices.pop(&mut self.consumer) {}
     }
 
     pub async fn shutdown(&mut self) {

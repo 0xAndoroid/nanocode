@@ -42,6 +42,10 @@ const ROUNDS_MAX: u64 = 64;
 const SPREAD_WORKERS_MIN: u64 = 2;
 const SPREAD_WORKERS_MAX: u64 = 8;
 const SPREAD_SETTLE: Duration = Duration::from_millis(10);
+const STOP_WORKERS: usize = 4;
+const STOP_HELD: usize = 64;
+const STOP_SPAWNS: u64 = 256;
+const STOP_POLL: Duration = Duration::from_millis(1);
 const SHARD_WORKERS_MIN: u64 = 2;
 const SHARD_WORKERS_MAX: u64 = 8;
 const SHARD_NAP: Duration = Duration::from_millis(1);
@@ -215,6 +219,57 @@ impl Drop for Rescuing {
             rescuer.join().ok();
         }
     }
+}
+
+pub fn stopped_while_spawning() -> Result<(), String> {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(STOP_WORKERS)
+        .build()
+        .expect("a runtime builds");
+    let handle = runtime.handle().clone();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stopped = AtomicBool::new(false);
+    let spawned = AtomicU64::new(0);
+    let polled = handle.spawn({
+        let stopping = Arc::clone(&stopping);
+        async move {
+            while !stopping.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(STOP_POLL);
+            std::future::pending::<()>().await;
+        }
+    });
+    let held: Vec<_> = (0..STOP_HELD)
+        .map(|_| handle.spawn(std::future::pending::<()>()))
+        .collect();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stopped.load(Ordering::SeqCst) {
+                handle.spawn(async {});
+                spawned.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        while spawned.load(Ordering::SeqCst) < STOP_SPAWNS {
+            std::thread::yield_now();
+        }
+        stopping.store(true, Ordering::SeqCst);
+        drop(runtime);
+        stopped.store(true, Ordering::SeqCst);
+    });
+    let waiting = held.iter().filter(|held| !held.is_finished()).count();
+    if waiting > 0 {
+        return Err(format!(
+            "{waiting} of {STOP_HELD} waiting tasks were never cancelled by a runtime that stopped while another thread spawned: their handles wait forever"
+        ));
+    }
+    if !polled.is_finished() {
+        return Err(
+            "a task polled while its runtime stopped was never cancelled: its handle waits forever"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 pub fn shards(plan: Shards) -> Result<(), String> {

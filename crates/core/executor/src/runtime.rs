@@ -15,14 +15,13 @@ use std::{
 
 use nanocode_sys::{
     SwapOption,
-    queue::Consumer,
+    mpmc::Queue,
     steal::{Owner, Ring},
 };
 
 use crate::{
     blocking::{self, KEEP_ALIVE, MAX_BLOCKING_THREADS, Pool},
     coop::Budget,
-    queue::Shared as Queue,
     reactor::{self, Reactor},
     sim::{self, Mutation},
     task::{JoinHandle, Runnable, Task},
@@ -230,12 +229,12 @@ impl Shared {
 
     fn has_work(&self) -> bool {
         fence(Ordering::SeqCst);
-        self.queue.len() > 0
+        !self.queue.is_empty()
             || self.locals.iter().any(|ring| !ring.is_empty())
             || self
                 .slots
                 .iter()
-                .any(|slot| slot.blocked.load(Ordering::SeqCst) && slot.inbox.len() > 0)
+                .any(|slot| slot.blocked.load(Ordering::SeqCst) && !slot.inbox.is_empty())
     }
 
     fn notify(&self) {
@@ -310,35 +309,39 @@ impl Shared {
         self.live.fetch_add(1, Ordering::AcqRel);
         self.owned.push(task);
         let registered = self.registered.fetch_add(1, Ordering::AcqRel) + 1;
-        if registered > 2 * self.live.load(Ordering::Acquire) + self.slots.len() {
+        if registered > 2 * self.live.load(Ordering::Acquire) + self.slots.len()
+            && self
+                .registered
+                .compare_exchange(registered, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
             self.compact();
         }
     }
 
     fn compact(&self) {
-        let Some(mut consumer) = self.owned.hold() else {
-            return;
-        };
-        let mut kept = Vec::new();
-        while let Some(task) = self.owned.pop_held(&mut consumer) {
-            if task.upgrade().is_some_and(|task| !task.done()) {
-                kept.push(task);
-            }
-        }
-        self.registered.store(kept.len(), Ordering::Release);
+        let mut kept = self.owned.drain();
+        kept.retain(|task| task.upgrade().is_some_and(|task| !task.done()));
+        self.registered.fetch_add(kept.len(), Ordering::AcqRel);
         for task in kept {
             self.owned.push(task);
         }
-        self.owned.give_back(consumer);
+        if self.shutdown.load(Ordering::SeqCst) && !sim::mutated(Mutation::StrandsCompacted) {
+            self.cancel_owned();
+        }
     }
 
-    fn cancel_all(&self) {
+    fn cancel_owned(&self) {
         for task in self.owned.drain() {
             if let Some(task) = task.upgrade() {
                 task.cancel();
             }
         }
-        for task in self.queue.try_drain() {
+    }
+
+    fn cancel_all(&self) {
+        self.cancel_owned();
+        for task in self.queue.drain() {
             task.cancel();
         }
         for ring in &self.locals {
@@ -347,16 +350,9 @@ impl Shared {
             }
         }
         for slot in &self.slots {
-            for task in slot.inbox.try_drain() {
+            for task in slot.inbox.drain() {
                 task.cancel();
             }
-        }
-    }
-
-    fn pop_global(&self, held: Option<&mut Consumer>) -> Option<Arc<dyn Runnable>> {
-        match held {
-            Some(consumer) => self.queue.pop_held(consumer),
-            None => self.queue.pop(),
         }
     }
 
@@ -405,7 +401,7 @@ impl Shared {
                     self.slots
                         .get(victim)
                         .filter(|slot| slot.blocked.load(Ordering::SeqCst))
-                        .and_then(|slot| slot.inbox.try_pop())
+                        .and_then(|slot| slot.inbox.pop())
                 })
             })
     }
@@ -430,28 +426,21 @@ impl Shared {
     fn pop_inbox(&self) -> Option<Arc<dyn Runnable>> {
         self.here()
             .and_then(|index| self.slots.get(index))
-            .and_then(|slot| slot.inbox.try_pop())
+            .and_then(|slot| slot.inbox.pop())
     }
 
-    fn next(
-        &self,
-        mut held: Option<&mut Consumer>,
-        ticks: u32,
-        searching: &mut bool,
-    ) -> Option<Arc<dyn Runnable>> {
+    fn next(&self, ticks: u32, searching: &mut bool) -> Option<Arc<dyn Runnable>> {
         if self.locals.is_empty() {
-            return self.pop_global(held);
+            return self.queue.pop();
         }
         if ticks == 0
-            && let Some(task) = self
-                .pop_inbox()
-                .or_else(|| self.pop_global(held.as_deref_mut()))
+            && let Some(task) = self.pop_inbox().or_else(|| self.queue.pop())
         {
             return Some(task);
         }
         self.pop_local()
             .or_else(|| self.pop_inbox())
-            .or_else(|| self.pop_global(held))
+            .or_else(|| self.queue.pop())
             .or_else(|| self.steal(searching))
     }
 
@@ -463,13 +452,7 @@ impl Shared {
         }
     }
 
-    fn run_queue(
-        &self,
-        reactor: &Reactor,
-        mut held: Option<&mut Consumer>,
-        ticks: &mut u32,
-        searching: &mut bool,
-    ) -> bool {
+    fn run_queue(&self, reactor: &Reactor, ticks: &mut u32, searching: &mut bool) -> bool {
         let mut ran = false;
         if sim::mutated(Mutation::UncountedPolls) {
             *ticks = 0;
@@ -478,7 +461,7 @@ impl Shared {
             if self.is_shutdown() {
                 return true;
             }
-            let Some(task) = self.next(held.as_deref_mut(), *ticks, searching) else {
+            let Some(task) = self.next(*ticks, searching) else {
                 if DEFERRED.with(|deferred| !deferred.borrow().is_empty()) {
                     *ticks = 0;
                     reactor.try_turn(Some(Duration::ZERO), || false, || {});
@@ -503,8 +486,8 @@ impl Shared {
 
     fn idle(&self, slot: &Slot, main: Option<&AtomicBool>, searching: &mut bool) {
         let pending = || {
-            self.queue.len() > 0
-                || slot.inbox.len() > 0
+            !self.queue.is_empty()
+                || !slot.inbox.is_empty()
                 || self.is_shutdown()
                 || main.is_some_and(|main| main.load(Ordering::SeqCst))
         };
@@ -542,7 +525,7 @@ impl Shared {
         *searching = self.resume(slot);
     }
 
-    fn work(self: &Arc<Self>, index: usize, mut held: Option<Box<Consumer>>) {
+    fn work(self: &Arc<Self>, index: usize) {
         let slot = &self.slots[index];
         let handle = Handle(self.clone());
         let _context = handle.enter();
@@ -566,12 +549,7 @@ impl Shared {
             if self.is_shutdown() {
                 break;
             }
-            if !self.run_queue(
-                slot.reactor,
-                held.as_deref_mut(),
-                &mut ticks,
-                &mut searching,
-            ) {
+            if !self.run_queue(slot.reactor, &mut ticks, &mut searching) {
                 self.idle(slot, None, &mut searching);
             }
         }
@@ -583,9 +561,6 @@ impl Shared {
             self.queue.push(task);
         }
         slot.state.store(ABSENT, Ordering::SeqCst);
-        if let Some(consumer) = held {
-            self.queue.give_back(consumer);
-        }
         self.worker_exited();
     }
 }
@@ -765,18 +740,20 @@ impl Handle {
         assert!(!BLOCKING_THREAD.with(Cell::get), "{NESTED}");
         let _context = self.enter();
         if self.0.kind == Kind::CurrentThread
-            && let Some(consumer) = self.0.queue.hold()
+            && self.0.slots[0]
+                .state
+                .compare_exchange(ABSENT, RUNNING, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
         {
-            return self.drive(future, consumer);
+            return self.drive(future);
         }
         park_on(future)
     }
 
-    fn drive<F: Future>(&self, future: F, consumer: Box<Consumer>) -> F::Output {
+    fn drive<F: Future>(&self, future: F) -> F::Output {
         let shared = &self.0;
         let slot = &shared.slots[0];
         slot.thread.store(Some(Arc::new(std::thread::current())));
-        slot.state.store(RUNNING, Ordering::SeqCst);
         let main = Arc::new(Main {
             woken: AtomicBool::new(true),
             shared: Arc::downgrade(shared),
@@ -785,7 +762,6 @@ impl Handle {
         let mut future = std::pin::pin!(future);
         let mut core = Core {
             shared,
-            consumer: Some(consumer),
             searching: false,
         };
         let _driving = Driving::enter(slot.reactor, shared.drives);
@@ -801,12 +777,7 @@ impl Handle {
                     }
                     ticks += 1;
                 }
-                if !shared.run_queue(
-                    slot.reactor,
-                    core.consumer.as_deref_mut(),
-                    &mut ticks,
-                    &mut core.searching,
-                ) {
+                if !shared.run_queue(slot.reactor, &mut ticks, &mut core.searching) {
                     shared.idle(slot, Some(&main.woken), &mut core.searching);
                 }
             }
@@ -816,20 +787,16 @@ impl Handle {
 
 struct Core<'a> {
     shared: &'a Shared,
-    consumer: Option<Box<Consumer>>,
     searching: bool,
 }
 
 impl Drop for Core<'_> {
     fn drop(&mut self) {
         let slot = &self.shared.slots[0];
-        slot.state.store(ABSENT, Ordering::SeqCst);
         slot.thread.store(None);
-        if let Some(consumer) = self.consumer.take() {
-            self.shared.queue.give_back(consumer);
-        }
         self.shared.release(&mut self.searching, false);
-        if self.shared.queue.len() > 0 {
+        slot.state.store(ABSENT, Ordering::SeqCst);
+        if !self.shared.queue.is_empty() {
             self.shared.notify();
         }
     }
@@ -1089,16 +1056,11 @@ impl Builder {
                 .clone()
                 .unwrap_or_else(|| WORKER_THREAD.to_owned());
             for index in 0..workers {
-                let held = if workers == 1 {
-                    shared.queue.hold()
-                } else {
-                    None
-                };
                 let worker = shared.clone();
                 shared.running.fetch_add(1, Ordering::SeqCst);
                 let spawned = std::thread::Builder::new()
                     .name(name.clone())
-                    .spawn(move || worker.work(index, held));
+                    .spawn(move || worker.work(index));
                 match spawned {
                     Ok(handle) => shared.slots[index]
                         .thread

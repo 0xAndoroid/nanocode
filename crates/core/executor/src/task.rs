@@ -15,7 +15,10 @@ use std::{
 
 use nanocode_sys::{AtomicBox, AtomicPinBox, AtomicWaker, Exclusive};
 
-use crate::runtime::Shared;
+use crate::{
+    runtime::Shared,
+    sim::{self, Mutation},
+};
 
 const IDLE: u8 = 0;
 const SCHEDULED: u8 = 1;
@@ -341,6 +344,10 @@ where
                 {
                     self.state.store(SCHEDULED, Ordering::Release);
                     self.shared.reschedule(self.clone());
+                } else if self.aborted.load(Ordering::Acquire)
+                    && !sim::mutated(Mutation::StrandsPolled)
+                {
+                    self.cancel();
                 }
             }
             Err(payload) => {
