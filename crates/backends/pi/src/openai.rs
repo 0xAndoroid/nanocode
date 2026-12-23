@@ -610,6 +610,12 @@ pub(crate) async fn stream(
         {
             headers.insert(HeaderName::from_static("authorization"), val);
         }
+        if endpoint.provider_routing.is_some() {
+            headers.insert(
+                HeaderName::from_static("x-openrouter-metadata"),
+                HeaderValue::from_static("enabled"),
+            );
+        }
         headers.insert(
             HeaderName::from_static("user-agent"),
             HeaderValue::from_static(concat!("nanocode/", env!("CARGO_PKG_VERSION"))),
@@ -666,6 +672,24 @@ pub(crate) async fn stream(
         }
         return state.finish();
     }
+}
+
+fn serving_provider(response: &Value) -> Option<String> {
+    let metadata = &response["openrouter_metadata"];
+    let (entries, key, served) = if metadata["attempts"].is_null() {
+        (&metadata["endpoints"]["available"], "selected", json!(true))
+    } else {
+        (&metadata["attempts"], "status", json!(200))
+    };
+    let mut providers = entries
+        .as_array()?
+        .iter()
+        .filter(|entry| entry[key] == served)
+        .map(|entry| entry["provider"].as_str());
+    let provider = providers.next()??;
+    providers
+        .all(|other| other == Some(provider))
+        .then(|| provider.to_owned())
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -736,6 +760,7 @@ impl StreamAccumulator {
             || response["incomplete_details"]["reason"] == "content_filter";
         if terminal || failed {
             self.read_usage(response);
+            call.upstream_provider = serving_provider(response);
         }
         if self.saw_refusal {
             return Ok(());
@@ -1573,6 +1598,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct Reply {
+        end: Value,
+        metadata: bool,
+    }
+
+    impl Sender for Reply {
+        fn send(
+            &self,
+            request: Request,
+        ) -> nanocode_http::layer::BoxFuture<
+            '_,
+            std::result::Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
+        > {
+            let header = request.headers.get("x-openrouter-metadata");
+            assert_eq!(header.is_some_and(|v| v == "enabled"), self.metadata);
+            let reply = format!("data: {}\n\ndata: [DONE]\n\n", self.end);
+            Box::pin(async move {
+                Ok(nanocode_http::layer::Response::new(
+                    nanocode_http::StatusCode::OK,
+                    HeaderMap::default(),
+                    Box::pin(nanocode_sync::stream::iter([Ok(reply.into_bytes())])),
+                ))
+            })
+        }
+    }
+
+    fn published_upstream(end: Value, routing: Option<Value>) -> Option<Value> {
+        let (publisher, mut events) = AgentEventPublisher::channel("test");
+        let endpoint = OpenAiEndpoint {
+            provider_routing: routing,
+            ..OpenAiEndpoint::default()
+        };
+        let sender = Reply {
+            end,
+            metadata: endpoint.provider_routing.is_some(),
+        };
+        let body = json!({"model":"deepseek/deepseek-v4.1-flash-1214"});
+        let _ = nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(run_stream(&sender, &endpoint, "s", &body, &publisher));
+        while let Some(event) = events.try_recv() {
+            if event.kind == AgentEventKind::ModelCallCompleted {
+                let payload = serde_json::to_value(&event.payload).unwrap();
+                return payload.get("upstream_provider").cloned();
+            }
+        }
+        panic!("no completed model call");
+    }
+
+    #[test]
+    fn completed_call_names_the_openrouter_upstream_that_served_it() {
+        let observed: Value =
+            serde_json::from_str(include_str!("openrouter_completed.json")).unwrap();
+        let routed = || Some(json!({"zdr": true}));
+        let first_try = &observed["first_try"];
+        assert_eq!(
+            published_upstream(first_try.clone(), routed()),
+            Some(json!("Fireworks"))
+        );
+
+        let mut refused = first_try.clone();
+        refused["response"]["incomplete_details"] = json!({"reason":"content_filter"});
+        assert_eq!(
+            published_upstream(refused, routed()),
+            Some(json!("Fireworks"))
+        );
+
+        let mut failover = observed["failover"].clone();
+        assert_eq!(
+            published_upstream(failover.clone(), routed()),
+            Some(json!("Wafer"))
+        );
+        failover["response"]["openrouter_metadata"]["attempts"][2]["provider"] = json!("Together");
+        assert_eq!(
+            published_upstream(failover.clone(), routed()),
+            Some(json!("Together"))
+        );
+        failover["response"]["openrouter_metadata"]["attempts"][2]["status"] = json!(502);
+        assert_eq!(published_upstream(failover, routed()), None);
+
+        let mut unreported = first_try.clone();
+        unreported["response"]["openrouter_metadata"] = Value::Null;
+        assert_eq!(published_upstream(unreported, None), None);
     }
 
     #[test]

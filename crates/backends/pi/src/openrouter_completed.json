@@ -1,0 +1,96 @@
+{
+  "first_try": {
+    "type": "response.completed",
+    "response": {
+      "status": "completed",
+      "output": [],
+      "usage": {
+        "input_tokens": 37,
+        "output_tokens": 10
+      },
+      "openrouter_metadata": {
+        "requested": "deepseek/deepseek-v4.1-flash-1214",
+        "strategy": "direct",
+        "attempt": 1,
+        "endpoints": {
+          "total": 66,
+          "available": [
+            {
+              "provider": "Fireworks",
+              "model": "deepseek/deepseek-v4.1-flash-20261214",
+              "selected": true
+            },
+            {
+              "provider": "BaseTen",
+              "model": "deepseek/deepseek-v4.1-flash-20261214",
+              "selected": false
+            }
+          ]
+        }
+      }
+    }
+  },
+  "failover": {
+    "type": "response.completed",
+    "response": {
+      "status": "completed",
+      "output": [],
+      "usage": {
+        "input_tokens": 37,
+        "output_tokens": 14
+      },
+      "openrouter_metadata": {
+        "requested": "deepseek/deepseek-v4.1-flash-1214",
+        "strategy": "direct",
+        "attempt": 3,
+        "endpoints": {
+          "total": 66,
+          "available": [
+            {
+              "provider": "Wafer",
+              "model": "deepseek/deepseek-v4.1-flash-20261214",
+              "selected": true
+            },
+            {
+              "provider": "Wafer",
+              "model": "deepseek/deepseek-v4.1-flash-20261214",
+              "selected": false
+            },
+            {
+              "provider": "Wafer",
+              "model": "deepseek/deepseek-v4.1-flash-20261214",
+              "selected": true
+            },
+            {
+              "provider": "Wafer",
+              "model": "deepseek/deepseek-v4.1-flash-20261214",
+              "selected": false
+            },
+            {
+              "provider": "Together",
+              "model": "deepseek/deepseek-v4.1-flash-20261214",
+              "selected": false
+            }
+          ]
+        },
+        "attempts": [
+          {
+            "provider": "Wafer",
+            "model": "deepseek/deepseek-v4.1-flash-20261214",
+            "status": 402
+          },
+          {
+            "provider": "Wafer",
+            "model": "deepseek/deepseek-v4.1-flash-20261214",
+            "status": 402
+          },
+          {
+            "provider": "Wafer",
+            "model": "deepseek/deepseek-v4.1-flash-20261214",
+            "status": 200
+          }
+        ]
+      }
+    }
+  }
+}

@@ -32,6 +32,7 @@ pub(crate) struct Call<'a> {
     started: Option<nanocode_platform::Instant>,
     retries: u32,
     first_event: Option<Duration>,
+    pub(crate) upstream_provider: Option<String>,
     reasoning_started: bool,
     blocks: Vec<TextBlock>,
     ordinal: usize,
@@ -63,6 +64,7 @@ impl<'a> Call<'a> {
             started: None,
             retries: 0,
             first_event: None,
+            upstream_provider: None,
             reasoning_started: false,
             blocks: Vec::new(),
             ordinal: 0,
@@ -120,7 +122,7 @@ impl<'a> Call<'a> {
             });
         };
         let duration = nanocode_platform::elapsed(started);
-        let payload = json!({
+        let mut payload = json!({
             "call_index": self.index,
             "model": response.reported_model.as_deref().unwrap_or(self.model),
             "attempt": self.attempt(),
@@ -131,6 +133,9 @@ impl<'a> Call<'a> {
             "tool_calls": response.content.iter().filter(|item| matches!(item, PiContent::ToolCall { .. })).count(),
             "usage": response.usage.event_usage(),
         });
+        if let Some(provider) = &self.upstream_provider {
+            payload["upstream_provider"] = json!(provider);
+        }
         self.publish(AgentEventKind::ModelCallCompleted, payload);
         match refusal {
             Some(error) => Err(error),
@@ -337,6 +342,7 @@ impl<'a> Call<'a> {
         self.text.clear();
         self.ordinal = 0;
         self.first_event = None;
+        self.upstream_provider = None;
         self.reasoning_started = false;
         if crate::sim::mutated(crate::sim::Mutation::ReplayTextBlock) {
             self.blocks.clear();
