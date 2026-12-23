@@ -32,9 +32,9 @@ use nanocode::{
 };
 use nanocode_agent_core::events::{AgentEvent, AgentEventKind, AgentEvents, WithheldToolInput};
 use nanocode_backend_claude_client::{
-    ANTHROPIC_SUBSCRIPTION_MESSAGES_URL, ClaudeToolSpec, ContentBlock, ContentDelta, Effort,
-    Message, MessagesRequest, OutputConfig, Role, ServerToolDefinition, StopReason, StreamEvent,
-    ToolDefinition as ClaudeToolDefinition, openai_responses,
+    ANTHROPIC_MESSAGES_URL, ANTHROPIC_SUBSCRIPTION_MESSAGES_URL, ClaudeToolSpec, ContentBlock,
+    ContentDelta, Effort, Message, MessagesRequest, OutputConfig, Role, ServerToolDefinition,
+    StopReason, StreamEvent, ToolDefinition as ClaudeToolDefinition, WireCache, openai_responses,
     sim::{self as claude_client_sim, Mutation as ClaudeClientRule},
     transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
@@ -65,6 +65,7 @@ pub enum CrossProviderParityMutation {
     MissingReasoningStart,
     WithheldInputSilent,
     LateTextBlockEnd,
+    ToolInputBuffered,
     ClaudeOpenAiEffortDrift,
     ClaudeOpenAiRefusalDrift,
     ClaudeOpenAiSanitizeDrift,
@@ -87,6 +88,7 @@ impl CrossProviderParityMutation {
             "missing_reasoning_start" => Some(Self::MissingReasoningStart),
             "withheld_input_silent" => Some(Self::WithheldInputSilent),
             "late_text_block_end" => Some(Self::LateTextBlockEnd),
+            "tool_input_buffered" => Some(Self::ToolInputBuffered),
             "claude_openai_effort_drift" => Some(Self::ClaudeOpenAiEffortDrift),
             "claude_openai_refusal_drift" => Some(Self::ClaudeOpenAiRefusalDrift),
             "claude_openai_sanitize_drift" => Some(Self::ClaudeOpenAiSanitizeDrift),
@@ -110,6 +112,7 @@ impl CrossProviderParityMutation {
             Self::MissingReasoningStart => "missing_reasoning_start",
             Self::WithheldInputSilent => "withheld_input_silent",
             Self::LateTextBlockEnd => "late_text_block_end",
+            Self::ToolInputBuffered => "tool_input_buffered",
             Self::ClaudeOpenAiEffortDrift => "claude_openai_effort_drift",
             Self::ClaudeOpenAiRefusalDrift => "claude_openai_refusal_drift",
             Self::ClaudeOpenAiSanitizeDrift => "claude_openai_sanitize_drift",
@@ -131,6 +134,7 @@ impl CrossProviderParityMutation {
             "missing_reasoning_start",
             "withheld_input_silent",
             "late_text_block_end",
+            "tool_input_buffered",
             "claude_openai_effort_drift",
             "claude_openai_refusal_drift",
             "claude_openai_sanitize_drift",
@@ -152,6 +156,7 @@ impl CrossProviderParityMutation {
             Self::MissingTextBlockEnd => ClaudeClientRule::MissingTextBlockEnd,
             Self::ClaudeOpenAiFirstPartyRetarget => ClaudeClientRule::OpenAiFirstPartyRetarget,
             Self::ClaudeServedSpeedIgnored => ClaudeClientRule::ServedSpeedIgnored,
+            Self::ToolInputBuffered => ClaudeClientRule::ToolInputBuffered,
             _ => ClaudeClientRule::None,
         }
     }
@@ -3087,6 +3092,165 @@ async fn check_withheld_tool_input(seed: u64, clock: &Arc<Clock>) -> Result<(), 
     }
 }
 
+fn eager_tools(body: &str) -> Result<Vec<String>, String> {
+    let body: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
+    Ok(body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool["eager_input_streaming"] == true)
+        .map(|tool| tool["name"].as_str().unwrap_or_default().to_owned())
+        .collect())
+}
+
+fn check_eager_tool_wire() -> Result<(), String> {
+    let tool = |name: &str, strict| {
+        ClaudeToolSpec::Client(ClaudeToolDefinition {
+            name: name.to_owned(),
+            description: "Probe".into(),
+            input_schema: json!({"type":"object","properties":{}}).into(),
+            strict,
+            defer_loading: false,
+            cache_control: None,
+        })
+    };
+    let request = MessagesRequest {
+        model: "claude-opus-5-6".to_owned(),
+        max_tokens: 1024,
+        cache_control: None,
+        output_config: None,
+        speed: None,
+        tool_choice: None,
+        thinking: None,
+        context_management: None,
+        compaction: None,
+        diagnostics: None,
+        system: None,
+        messages: vec![Message::text(Role::User, "probe")],
+        container: None,
+        tools: vec![
+            tool("plain", None),
+            tool("strict", Some(true)),
+            ClaudeToolSpec::Server(ServerToolDefinition::web_search_basic(1)),
+        ],
+        effort_updates: false,
+    };
+    let client = |endpoint: &str| {
+        ClaudeClient::with_auth_headers(ClaudeClient::http_client(), endpoint, HeaderMap::new())
+    };
+    let subscription = client(ANTHROPIC_SUBSCRIPTION_MESSAGES_URL).subscription_compatibility();
+    let cache = WireCache::default();
+    for (route, client, eager) in [
+        ("proxy", client("https://proxy.sim/v1/messages"), false),
+        ("api", client(ANTHROPIC_MESSAGES_URL), true),
+        ("subscription", subscription, true),
+        (
+            "proxy again",
+            client("https://proxy.sim/v1/messages"),
+            false,
+        ),
+    ] {
+        for cache in [None, Some(&cache)] {
+            let wire = client
+                .prepare_cached_wire(&request, &request.messages, true, cache)
+                .map_err(|error| format!("eager tool input: {route}: {error}"))?;
+            let names = eager_tools(wire.body())?;
+            let expected = match (eager, client.uses_subscription()) {
+                (false, _) => names.is_empty(),
+                (true, false) => names == ["plain"],
+                (true, true) => names.len() == 1 && names[0].ends_with("plain"),
+            };
+            if !expected {
+                return Err(format!(
+                    "eager tool input: {route} (cached {}) streams {names:?}",
+                    cache.is_some()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_eager_tool_turn(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let model = "claude-opus-5-5";
+    let cut = anthropic_sse(&[
+        (
+            "message_start",
+            json!({"type":"message_start", "message":{
+            "id":"msg_cut", "type":"message", "role":"assistant", "model":model,
+            "content":[], "usage":{"input_tokens":12, "output_tokens":0}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start", "index":0, "content_block":{
+                "type":"tool_use", "id":"toolu_cut", "name":TOOL_PROBE, "input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta", "index":0,
+                "delta":{"type":"input_json_delta", "partial_json":"{\"tag\": \"half"}}),
+        ),
+        (
+            "message_delta",
+            json!({"type":"message_delta", "delta":{"stop_reason":"max_tokens"},
+            "usage":{"output_tokens":4}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let transport = Arc::new(ScriptedClaudeTransport::new(vec![
+        cut,
+        make_anthropic_final_sse(model, "done"),
+    ]));
+    let client = ClaudeClient::official(ClaudeClient::http_client(), "sk-sim")
+        .with_transport(TransportProxy(Arc::clone(&transport)));
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder(crate::context())
+        .tools(build_probe_tools("cut-probe")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .claude(ClaudeHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, _events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent
+        .prompt("Run probe tool and confirm")
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| format!("eager tool input: cut turn: {error}"))?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    let calls = transport.captured();
+    let [first, second] = calls.as_slice() else {
+        return Err(format!(
+            "eager tool input: {} requests, want 2",
+            calls.len()
+        ));
+    };
+    let names = eager_tools(&first.body)?;
+    if ["python", TOOL_PROBE]
+        .iter()
+        .any(|tool| !names.iter().any(|name| name == tool))
+    {
+        return Err(format!("eager tool input: the agent streams {names:?}"));
+    }
+    if !second.body.contains("could not be parsed as JSON") || second.body.contains("cut-probe:") {
+        return Err("eager tool input: a cut call was not refused as invalid JSON".to_owned());
+    }
+    Ok(())
+}
+
 async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
     let frame = |delta: Value, finish: Option<&str>| {
         let chunk = json!({"id":"chat","object":"chat.completion.chunk",
@@ -4080,6 +4244,7 @@ fn run_checks_mutated(
         check_codex_anthropic_wire(seed, mutation, &mut digest, &mut stats)?;
         check_model_selection_matrix(&mut digest, &mut stats)?;
         check_claude_served_speed()?;
+        check_eager_tool_wire()?;
 
         let async_result: RefCell<Option<Result<(u64, u64, u64, u64, u64), String>>> =
             RefCell::new(None);
@@ -4092,6 +4257,7 @@ fn run_checks_mutated(
                 let mut inner_digest = 0xcbf29ce484222325_u64;
                 check_hidden_thinking(seed, &clock, mutation).await?;
                 check_withheld_tool_input(seed, &clock).await?;
+                check_eager_tool_turn(seed, &clock).await?;
                 check_codex_pricing(seed, &clock).await?;
                 check_chat_tool_boundary(seed, &clock).await?;
                 check_cut_call_resend(seed, &clock).await?;
@@ -4190,6 +4356,13 @@ pub fn judge(
                 && !error.starts_with("withheld tool input:") =>
         {
             eprintln!("seed {seed} did not detect silent tool input: {error}");
+            None
+        }
+        Err(error)
+            if mutation == CrossProviderParityMutation::ToolInputBuffered
+                && !error.starts_with("eager tool input:") =>
+        {
+            eprintln!("seed {seed} did not detect buffered tool input: {error}");
             None
         }
         Err(error)

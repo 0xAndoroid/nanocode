@@ -132,7 +132,7 @@ pub(super) fn record_prompt<M: WireMessage>(
     span: &Span,
     request: &MessagesRequest,
     messages: &[M],
-    subscription: bool,
+    profile: crate::WireProfile<'_>,
     cache: &crate::WireCache,
 ) {
     if span.is_disabled() {
@@ -140,9 +140,13 @@ pub(super) fn record_prompt<M: WireMessage>(
     }
     span.record(
         "request.wire",
-        if subscription { "subscription" } else { "api" },
+        if profile.uses_subscription() {
+            "subscription"
+        } else {
+            "api"
+        },
     );
-    if let Ok(tools) = cache.tools_fingerprint(&request.tools) {
+    if let Ok(tools) = cache.tools_fingerprint(&request.tools, profile) {
         span.record("prompt.tools", tools.as_str());
     }
     if let Ok(system) = cache.system_fingerprint(request.system.as_ref()) {

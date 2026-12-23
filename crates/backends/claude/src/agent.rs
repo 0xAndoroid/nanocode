@@ -8226,7 +8226,10 @@ impl State {
         if let Some(system) = self.current_system() {
             drop(self.wire_cache.system_fingerprint(Some(&system)));
         }
-        drop(self.wire_cache.tools_fingerprint(&self.available_tools()));
+        drop(
+            self.wire_cache
+                .tools_fingerprint(&self.available_tools(), self.client.wire_profile()),
+        );
     }
     fn available_tools(&self) -> Vec<ClaudeToolSpec> {
         self.resolved();

@@ -22,6 +22,7 @@ use serde_json::{Value, value::RawValue};
 
 use crate::{
     ClaudeError, ClaudeToolSpec, MessageDigests, MessageLayout, RecordSource, WireMessage,
+    WireProfile, WireTools,
 };
 
 #[doc(hidden)]
@@ -2138,7 +2139,7 @@ impl ImageCache {
 
 #[derive(Default)]
 pub struct WireCache {
-    tools: Atom<Option<Arc<Encoded<Vec<ClaudeToolSpec>>>>>,
+    tools: Atom<Option<Arc<EncodedTools>>>,
     system: Atom<Option<Arc<Encoded<Arc<Value>>>>>,
     hashed: Slot<Hashed>,
     seed: Slot<(Arc<[u8]>, bool)>,
@@ -2329,14 +2330,15 @@ impl WireCache {
     pub(crate) fn tools(
         &self,
         tools: &[ClaudeToolSpec],
-    ) -> Result<Arc<Encoded<Vec<ClaudeToolSpec>>>, ClaudeError> {
-        static LIVE: LazyLock<Entries<Vec<ClaudeToolSpec>>> = LazyLock::new(Atom::default);
+        eager: bool,
+    ) -> Result<Arc<EncodedTools>, ClaudeError> {
+        static LIVE: LazyLock<Entries<(Vec<ClaudeToolSpec>, bool)>> = LazyLock::new(Atom::default);
         remembered(
             &self.tools,
             &LIVE,
-            tools,
-            |value| value.as_slice() == tools,
-            || tools.to_vec(),
+            &WireTools { tools, eager },
+            |(kept, kept_eager)| *kept_eager == eager && kept.as_slice() == tools,
+            || (tools.to_vec(), eager),
         )
     }
 
@@ -2370,8 +2372,15 @@ impl WireCache {
         self.images.put(cache);
     }
 
-    pub fn tools_fingerprint(&self, tools: &[ClaudeToolSpec]) -> Result<String, ClaudeError> {
-        Ok(self.tools(tools)?.fingerprint.clone())
+    pub fn tools_fingerprint(
+        &self,
+        tools: &[ClaudeToolSpec],
+        profile: WireProfile<'_>,
+    ) -> Result<String, ClaudeError> {
+        Ok(self
+            .tools(tools, profile.eager_tool_input)?
+            .fingerprint
+            .clone())
     }
 
     pub fn system_fingerprint(&self, system: Option<&Arc<Value>>) -> Result<String, ClaudeError> {
@@ -2381,6 +2390,8 @@ impl WireCache {
         }
     }
 }
+
+pub(crate) type EncodedTools = Encoded<(Vec<ClaudeToolSpec>, bool)>;
 
 fn remembered<T, Q: Serialize + ?Sized>(
     last: &Atom<Option<Arc<Encoded<T>>>>,

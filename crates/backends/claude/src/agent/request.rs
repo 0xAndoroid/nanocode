@@ -396,9 +396,7 @@ pub(super) fn request_response<'a>(
         let render = Render {
             images: request_images(&request.model, state.context_window_tokens),
             cache,
-            profile: context
-                .wire_profile
-                .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
+            profile: client.wire_profile(),
             blob_sizes: Some(blob_sizes),
             elided_memo: Some(memo_store),
         };
@@ -440,7 +438,7 @@ pub(super) fn request_response<'a>(
                 &nanocode_trace::Span::current(),
                 &request,
                 &sent,
-                client.uses_subscription(),
+                client.wire_profile(),
                 cache,
             );
         }

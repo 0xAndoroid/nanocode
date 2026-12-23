@@ -7,11 +7,15 @@ use nanocode_bytes::Bytes;
 use nanocode_sync::{SharedStr, Stream, stream};
 use serde_json::{Value, value::RawValue};
 
-use crate::{ClaudeError, ClaudeToolSpec, transport::layer::BoxFuture, wire_cache::Encoded};
+use crate::{
+    ClaudeError,
+    transport::layer::BoxFuture,
+    wire_cache::{Encoded, EncodedTools},
+};
 
 pub(crate) enum Raw {
     System(Arc<Encoded<Arc<Value>>>),
-    Tools(Arc<Encoded<Vec<ClaudeToolSpec>>>),
+    Tools(Arc<EncodedTools>),
     Owned(Box<RawValue>),
 }
 

@@ -1120,6 +1120,36 @@ pub enum ClaudeToolSpec {
     Client(ToolDefinition),
     Server(ServerToolDefinition),
 }
+
+struct WireTools<'a> {
+    tools: &'a [ClaudeToolSpec],
+    eager: bool,
+}
+
+impl Serialize for WireTools<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum WireTool<'a> {
+            Eager {
+                #[serde(flatten)]
+                tool: &'a ToolDefinition,
+                eager_input_streaming: bool,
+            },
+            Plain(&'a ClaudeToolSpec),
+        }
+        serializer.collect_seq(self.tools.iter().map(|spec| match spec {
+            ClaudeToolSpec::Client(tool) if self.eager && tool.strict != Some(true) => {
+                WireTool::Eager {
+                    tool,
+                    eager_input_streaming: true,
+                }
+            }
+            _ => WireTool::Plain(spec),
+        }))
+    }
+}
+
 impl From<ToolDefinition> for ClaudeToolSpec {
     fn from(value: ToolDefinition) -> Self {
         Self::Client(value)
@@ -2833,6 +2863,7 @@ impl FrozenWireProfile {
             identity: &self.identity,
             session: &self.session,
             cache_tail: self.cache_tail,
+            eager_tool_input: false,
         }
     }
 }
@@ -2844,6 +2875,7 @@ pub struct WireProfile<'a> {
     identity: &'a SubscriptionIdentity,
     session: &'a str,
     cache_tail: bool,
+    eager_tool_input: bool,
 }
 
 impl WireProfile<'_> {
@@ -2936,6 +2968,7 @@ impl WireProfile<'_> {
                 self.identity,
                 self.session,
                 self.cache_tail,
+                self.eager_tool_input,
             )?;
             Ok(WireBody {
                 body: WireBytes::Whole(Arc::new(body)),
@@ -2945,8 +2978,7 @@ impl WireProfile<'_> {
                 digests: None,
             })
         } else {
-            let metadata = self.identity.api_metadata(self.session)?;
-            api_body(head, messages, streaming, None, cache, stamp, &metadata)
+            api_body(head, messages, streaming, None, cache, stamp, self)
         }
     }
 }
@@ -3469,7 +3501,13 @@ impl ClaudeClient {
             identity: &self.subscription_identity,
             session: &self.subscription_session,
             cache_tail: self.subscription_cache_tail,
+            eager_tool_input: self.first_party() && !sim::mutated(sim::Mutation::ToolInputBuffered),
         }
+    }
+
+    fn first_party(&self) -> bool {
+        nanocode_url::Url::parse(&self.endpoint)
+            .is_ok_and(|endpoint| endpoint.host_str() == Some(FIRST_PARTY_HOST))
     }
 
     /// Gives wire the body turn sends: the whole conversation to create a thread, planned from
@@ -3492,9 +3530,6 @@ impl ClaudeClient {
                 "message threads need the Messages API wire, not the subscription wire".into(),
             ));
         }
-        let metadata = self
-            .subscription_identity
-            .api_metadata(&self.subscription_session)?;
         let cache = cache.filter(|_| matches!(param, ThreadParam::Create));
         wire.thread = Some(
             api_body(
@@ -3504,7 +3539,7 @@ impl ClaudeClient {
                 Some(param),
                 cache,
                 None,
-                &metadata,
+                self.wire_profile(),
             )?
             .body,
         );
@@ -3832,8 +3867,7 @@ impl ClaudeClient {
             && !self
                 .gzip_rejected
                 .load(std::sync::atomic::Ordering::Relaxed)
-            && nanocode_url::Url::parse(&self.endpoint)
-                .is_ok_and(|endpoint| endpoint.host_str() == Some(FIRST_PARTY_HOST))
+            && self.first_party()
     }
 
     pub fn can_preconnect(&self) -> bool {
@@ -5254,8 +5288,9 @@ fn api_body<M: WireMessage>(
     thread: Option<&ThreadParam>,
     cache: Option<&WireCache>,
     stamp: Option<WireStamp>,
-    metadata: &Value,
+    profile: WireProfile<'_>,
 ) -> Result<WireBody, ClaudeError> {
+    let metadata = profile.identity.api_metadata(profile.session)?;
     let continuing = matches!(thread, Some(ThreadParam::Continue { .. }));
     let MessagesRequest {
         model,
@@ -5309,7 +5344,7 @@ fn api_body<M: WireMessage>(
         _ => None,
     };
     let cached_tools = match cache {
-        Some(cache) if !tools.is_empty() => Some(cache.tools(tools)?),
+        Some(cache) if !tools.is_empty() => Some(cache.tools(tools, profile.eager_tool_input)?),
         _ => None,
     };
     let owned_system = match (&cached_system, system) {
@@ -5317,7 +5352,10 @@ fn api_body<M: WireMessage>(
         _ => None,
     };
     let owned_tools = match &cached_tools {
-        None if !tools.is_empty() => Some(serde_json::value::to_raw_value(tools)?),
+        None if !tools.is_empty() => Some(serde_json::value::to_raw_value(&WireTools {
+            tools,
+            eager: profile.eager_tool_input,
+        })?),
         _ => None,
     };
     let system_raw = cached_system
@@ -5342,7 +5380,7 @@ fn api_body<M: WireMessage>(
         diagnostics: diagnostics.as_ref(),
     })?;
     let rest = serde_json::to_string(&Tail {
-        metadata,
+        metadata: &metadata,
         thread,
         stream: streaming,
     })?;

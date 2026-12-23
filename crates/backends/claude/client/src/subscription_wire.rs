@@ -468,6 +468,7 @@ pub fn body(
         identity,
         session,
         explicit_cache_tail,
+        false,
     )
     .map(|(body, _)| body)
 }
@@ -479,6 +480,7 @@ pub(crate) fn wire<M: WireMessage>(
     identity: &SubscriptionIdentity,
     session: &str,
     explicit_cache_tail: bool,
+    eager_tool_input: bool,
 ) -> Result<(String, std::ops::Range<usize>), ClaudeError> {
     identity.validate()?;
     let mut prepared = head.head();
@@ -518,6 +520,12 @@ pub(crate) fn wire<M: WireMessage>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut value = serde_json::to_value(&prepared)?;
+    if !prepared.tools.is_empty() {
+        value["tools"] = serde_json::to_value(crate::WireTools {
+            tools: &prepared.tools,
+            eager: eager_tool_input,
+        })?;
+    }
     value["stream"] = json!(streaming);
     value["metadata"] = identity.metadata(session)?;
     if value.get("tools").is_none() {
