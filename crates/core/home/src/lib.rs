@@ -114,6 +114,8 @@ impl ContextStepPolicy {
 pub struct SessionSettings {
     #[serde(default)]
     pub exact_instructions: bool,
+    #[serde(default)]
+    pub capture_tool_descriptions: bool,
     pub auto_compact: Option<bool>,
     pub persistence_nudge: Option<bool>,
     pub context_steps: Option<ContextStepPolicy>,
