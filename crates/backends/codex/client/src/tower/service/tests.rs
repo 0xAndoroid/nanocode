@@ -369,7 +369,7 @@ async fn run_ws_slow_deltas(
     wait_event: Option<AgentEventKind>,
     deltas: &'static [&'static str],
     tail: &'static [&'static str],
-) -> ResponsesOutput {
+) -> (ResponsesOutput, Vec<AgentEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<&'static str>();
     let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<()>();
     let (ready_tx, ready_rx) = if wait_event.is_none() {
@@ -425,7 +425,7 @@ async fn run_ws_slow_deltas(
         )),
         "no retry or attempt failure expected"
     );
-    response.into_output()
+    (response.into_output(), collected)
 }
 
 #[test]
@@ -545,7 +545,7 @@ fn websocket_keepalive_and_pings_stall_at_deadline_and_retry_completes() {
 #[test]
 fn websocket_text_deltas_every_deadline_minus_one_complete_without_retry() {
     run_paused(|clock| async move {
-        let output = run_ws_slow_deltas(
+        let (output, _) = run_ws_slow_deltas(
             clock,
             &[CREATED, REASONING_ADDED],
             Some(AgentEventKind::ReasoningStarted),
@@ -571,7 +571,7 @@ fn websocket_text_deltas_every_deadline_minus_one_complete_without_retry() {
 #[test]
 fn websocket_tool_argument_deltas_every_deadline_minus_one_complete_without_retry() {
     run_paused(|clock| async move {
-        let output = run_ws_slow_deltas(
+        let (output, events) = run_ws_slow_deltas(
             clock,
             &[
                 CREATED,
@@ -597,5 +597,60 @@ fn websocket_tool_argument_deltas_every_deadline_minus_one_complete_without_retr
             }
             _ => panic!("expected generation output"),
         }
+        let started = events
+            .iter()
+            .position(|event| event.kind == AgentEventKind::ModelResponseStarted)
+            .expect("ModelResponseStarted event emitted");
+        let streaming: Vec<_> = events[started + 1..]
+            .iter()
+            .map(|event| (event.kind, payload_json(event)["text"].clone()))
+            .collect();
+        assert_eq!(
+            streaming,
+            [(AgentEventKind::ToolInputDelta, serde_json::json!(""))],
+            "a host hears that the model is still writing, not what it writes"
+        );
+    });
+}
+
+#[test]
+fn a_cancelled_attempt_says_how_many_frames_came_and_the_last_ones_type() {
+    run_paused(|_clock| async move {
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (ack_tx, _ack_rx) = mpsc::unbounded_channel::<()>();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let (addr, _, server) = spawn_ws_server(vec![WsPlan::Stepped {
+            initial: &[
+                CREATED,
+                REASONING_ADDED,
+                r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"exec","arguments":""}}"#,
+                r#"{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{"}"#,
+            ],
+            ready: Some(ready_tx),
+            cmds: cmd_rx,
+            acks: ack_tx,
+            tail: &[],
+        }])
+        .await;
+        let (mut client, attempt, mut events) = ws_client_and_attempt(addr);
+        let mut fence = IoFence::new().await;
+        let client_task = nanocode_executor::spawn(async move { client.execute(attempt).await });
+        ready_rx.await.expect("initial WS items synced");
+        fence.settle().await;
+        client_task.abort();
+        let failed = wait_for_kind(
+            &mut events,
+            &mut Vec::new(),
+            AgentEventKind::ModelAttemptFailed,
+        )
+        .await;
+        server.abort();
+        let payload = payload_json(&failed);
+        assert_eq!(payload["error_class"], "cancelled");
+        let error = payload["error"].as_str().expect("error detail");
+        assert!(
+            error.ends_with("after 4 frames (last: response.function_call_arguments.delta)"),
+            "{error}"
+        );
     });
 }

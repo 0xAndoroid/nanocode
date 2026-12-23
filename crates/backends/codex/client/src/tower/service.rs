@@ -152,6 +152,7 @@ struct AttemptGuard<'a> {
     transport: ResponsesTransport,
     started_at: Instant,
     span: nanocode_trace::Span,
+    progress: Arc<stream::ProgressDeadline>,
     completed: bool,
 }
 
@@ -168,8 +169,14 @@ impl<'a> AttemptGuard<'a> {
             transport,
             started_at,
             span: nanocode_trace::Span::current(),
+            progress: Arc::new(stream::ProgressDeadline::new()),
             completed: false,
         }
+    }
+
+    fn restart_progress(&mut self) -> Arc<stream::ProgressDeadline> {
+        self.progress = Arc::new(stream::ProgressDeadline::new());
+        Arc::clone(&self.progress)
     }
 
     const fn complete(&mut self) {
@@ -203,7 +210,11 @@ impl Drop for AttemptGuard<'_> {
             self.span.record("status", "cancelled");
             self.span.record("otel.status_code", "ERROR");
             self.span.record("duration_ns", elapsed_ns(self.started_at));
-            let message = "Responses attempt cancelled before a provider terminal event";
+            let message = format!(
+                "Responses attempt cancelled before a provider terminal event, after {}",
+                self.progress.received()
+            );
+            let message = self.connection.credentials.redact(&message);
             if let Err(error) = self.request.observer.emit(
                 AgentEventKind::ModelAttemptFailed,
                 AttemptFailed {
@@ -216,7 +227,7 @@ impl Drop for AttemptGuard<'_> {
                     error_class: "cancelled",
                     retryable: false,
                     connection_generation: generation,
-                    error: message,
+                    error: &message,
                 },
             ) {
                 nanocode_trace::error!(
@@ -496,7 +507,7 @@ impl ResponsesService {
         let sent = self.send_websocket(connection, request).await?;
         let request = request.as_ref();
         let starts = stream::Starts::default();
-        let progress = stream::ProgressDeadline::new();
+        let progress = connection.restart_progress();
         let (hedge, buffered) = match (request.kind, self.config.hedging.as_deref()) {
             (ResponsesAttemptKind::Generation, Some(hedging))
                 if !request.observer.events.gated() =>

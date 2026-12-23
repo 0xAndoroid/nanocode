@@ -37,8 +37,9 @@ pub(crate) const MODEL_PROGRESS_DEADLINE: Duration = Duration::from_secs(300);
 pub(crate) struct ProgressDeadline {
     origin: Instant,
     deadline_ns: AtomicU64,
+    frames: AtomicU64,
     ignored_frames: AtomicU64,
-    last_ignored_type: Atom<Option<Arc<str>>>,
+    last_type: Atom<Option<Arc<str>>>,
 }
 
 impl ProgressDeadline {
@@ -46,35 +47,42 @@ impl ProgressDeadline {
         Self {
             origin: nanocode_platform::now(),
             deadline_ns: AtomicU64::new(duration_ns(MODEL_PROGRESS_DEADLINE)),
+            frames: AtomicU64::new(0),
             ignored_frames: AtomicU64::new(0),
-            last_ignored_type: Atom::new(None),
+            last_type: Atom::new(None),
         }
     }
 
     pub(crate) fn observe(&self, kind: &str) {
-        if is_progress_wire_event(kind) {
-            self.record_progress();
-        } else {
+        if !is_progress_wire_event(kind) {
             self.record_ignored(Some(kind));
+            return;
         }
-    }
-
-    pub(crate) fn record_progress(&self) {
+        self.record_frame(Some(kind));
         let next = nanocode_platform::now()
             .saturating_duration_since(self.origin)
             .saturating_add(MODEL_PROGRESS_DEADLINE);
         self.deadline_ns.store(duration_ns(next), Ordering::Release);
-        if self.ignored_frames.swap(0, Ordering::Relaxed) > 0 {
-            self.last_ignored_type.set(None);
-        }
+        self.ignored_frames.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn record_ignored(&self, kind: Option<&str>) {
+        self.record_frame(kind);
         self.ignored_frames.fetch_add(1, Ordering::Relaxed);
-        if let Some(kind) = kind
-            && self.last_ignored_type.get().as_deref() != Some(kind)
-        {
-            self.last_ignored_type.set(Some(Arc::from(kind)));
+    }
+
+    fn record_frame(&self, kind: Option<&str>) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if self.last_type.get().as_deref() != kind {
+            self.last_type.set(kind.map(Arc::from));
+        }
+    }
+
+    pub(crate) fn received(&self) -> String {
+        let frames = self.frames.load(Ordering::Relaxed);
+        match self.last_type.get().as_deref() {
+            Some(kind) => format!("{frames} frames (last: {kind})"),
+            None => format!("{frames} frames"),
         }
     }
 
@@ -83,10 +91,16 @@ impl ProgressDeadline {
     }
 
     fn stalled(&self) -> ResponsesError {
+        let ignored_frames = self.ignored_frames.load(Ordering::Relaxed);
         ResponsesError::Stalled {
             seconds: MODEL_PROGRESS_DEADLINE.as_secs(),
-            ignored_frames: self.ignored_frames.load(Ordering::Relaxed),
-            last_ignored_type: self.last_ignored_type.get().as_deref().map(str::to_owned),
+            ignored_frames,
+            last_ignored_type: self
+                .last_type
+                .get()
+                .as_deref()
+                .filter(|_| ignored_frames > 0)
+                .map(str::to_owned),
         }
     }
 
@@ -1144,6 +1158,7 @@ where
     let mut done_message = None::<DoneMessage>;
     let mut open_text = None::<(u32, AssistantTextBlockEnd)>;
     let item_namespace = nanocode_platform::uuid_v4();
+    let mut input_signalled_at = nanocode_platform::now();
     let mut timing = StreamTiming::new(started_at, model_started_at);
     let context = EventContext {
         transport,
@@ -1310,10 +1325,7 @@ where
                     &mut assistant_items,
                 );
                 if let Some((tool, input)) = ToolStreamItem::of(&item) {
-                    if !observer.tool_input_deltas {
-                        continue;
-                    }
-                    if !input.is_empty() {
+                    if observer.tool_input_deltas && !input.is_empty() {
                         emit_tool_input(
                             events,
                             &mut timing,
@@ -1403,17 +1415,28 @@ where
                             .values()
                             .find(|tool| tool.item_id.as_deref() == Some(item_id))
                     });
-                if let Some(tool) = tool {
-                    emit_tool_input(
-                        events,
-                        &mut timing,
-                        call_index,
-                        tool,
-                        delta,
-                        &received,
-                        published,
-                    )?;
-                }
+                let Some(tool) = tool else {
+                    continue;
+                };
+                let text = if observer.tool_input_deltas {
+                    delta
+                } else {
+                    let now = nanocode_platform::now();
+                    if now.saturating_duration_since(input_signalled_at) < MODEL_PROGRESS_DEADLINE {
+                        continue;
+                    }
+                    input_signalled_at = now;
+                    Cow::Borrowed("")
+                };
+                emit_tool_input(
+                    events,
+                    &mut timing,
+                    call_index,
+                    tool,
+                    text,
+                    &received,
+                    published,
+                )?;
             }
             StreamEvent::TextDone { output_index, text } => {
                 let index = output_index.unwrap_or(0);

@@ -134,7 +134,7 @@ async fn run_once(
     let send_started_at = Instant::now();
     let turn_state = connection.turn_state.clone();
     let starts = stream::Starts::default();
-    let progress = stream::ProgressDeadline::new();
+    let progress = connection.restart_progress();
     let (hedge, opened) = match (request.kind, service.config.hedging.as_deref()) {
         (ResponsesAttemptKind::Generation, Some(hedging)) if !request.observer.events.gated() => {
             let mut hedge_credentials = Credentials::new();
