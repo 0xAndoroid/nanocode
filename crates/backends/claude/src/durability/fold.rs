@@ -2596,7 +2596,7 @@ pub struct Lasting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared_usage: Option<(String, Usage)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) turn: Option<String>,
+    turn: Option<String>,
     #[serde(default, skip_serializing_if = "ClaudeCourse::is_initial")]
     course: ClaudeCourse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2605,6 +2605,19 @@ pub struct Lasting {
     code_calls: CodeCalls,
     #[serde(default, skip_serializing_if = "is_zero")]
     rapid: u8,
+}
+
+impl Lasting {
+    pub(crate) fn record_compaction(&mut self, turn: &str, manual: bool) {
+        self.turn = (!turn.is_empty()).then(|| turn.to_owned());
+        if manual
+            && let Some(turn) = &self.turn
+            && self.open.as_ref().is_some_and(|open| &open.turn == turn)
+            && !crate::sim::mutated(crate::sim::Mutation::ManualCompactionKeepsOpen)
+        {
+            self.open = None;
+        }
+    }
 }
 
 pub(crate) struct Restored {

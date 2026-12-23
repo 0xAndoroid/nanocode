@@ -1004,6 +1004,7 @@ default_table='
 1 canary_pi_parity_boundary_completion_dropped canary:8 --scenario pi_parity --mutation boundary_completion_dropped
 1 canary_pi_parity_claude_continuation_head_required canary:8 --scenario pi_parity --mutation claude_continuation_head_required
 1 canary_pi_parity_claude_continuation_render_unchecked canary:8 --scenario pi_parity --mutation claude_continuation_render_unchecked
+1 canary_pi_parity_claude_manual_compaction_keeps_open canary --scenario pi_parity --mutation claude_manual_compaction_keeps_open
 1 canary_pi_parity_gates_cut_at_last_close canary:8 --scenario pi_parity --mutation gates_cut_at_last_close
 1 canary_pi_parity_fork_point_at_last_close canary:8 --scenario pi_parity --mutation fork_point_at_last_close
 1 canary_pi_parity_compactable_fork_ordinary canary:8 --scenario pi_parity --mutation compactable_fork_ordinary

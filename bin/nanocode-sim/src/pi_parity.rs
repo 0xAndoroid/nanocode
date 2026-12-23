@@ -58,6 +58,7 @@ pub enum PiParityMutation {
     BoundaryCompletionDropped,
     ClaudeHeadRequired,
     ClaudeRenderUnchecked,
+    ClaudeManualCompactionKeepsOpen,
     CutAtLastClose,
     ForkPointAtLastClose,
     FoldReasoningDrift,
@@ -87,6 +88,7 @@ impl PiParityMutation {
         Self::BoundaryCompletionDropped,
         Self::ClaudeHeadRequired,
         Self::ClaudeRenderUnchecked,
+        Self::ClaudeManualCompactionKeepsOpen,
         Self::CutAtLastClose,
         Self::ForkPointAtLastClose,
         Self::FoldReasoningDrift,
@@ -117,6 +119,7 @@ impl PiParityMutation {
             Self::BoundaryCompletionDropped => "boundary_completion_dropped",
             Self::ClaudeHeadRequired => "claude_continuation_head_required",
             Self::ClaudeRenderUnchecked => "claude_continuation_render_unchecked",
+            Self::ClaudeManualCompactionKeepsOpen => "claude_manual_compaction_keeps_open",
             Self::CutAtLastClose => nanocode_gates::sim::Mutation::CutAtLastClose.name(),
             Self::ForkPointAtLastClose => "fork_point_at_last_close",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
@@ -3015,7 +3018,7 @@ fn resumes_suffix(
 enum Planned {
     Reply(String),
     Hold(Arc<nanocode_sync::Signal>),
-    Refuse,
+    Refuse(&'static str),
 }
 
 struct ClaudeScript {
@@ -3088,14 +3091,14 @@ impl nanocode::claude::transport::HttpTransport for ClaudeScript {
                     entered.fire();
                     return std::future::pending().await;
                 }
-                Some(Planned::Refuse) => {
+                Some(Planned::Refuse(message)) => {
                     let mut headers = nanocode_http::types::HeaderMap::new();
                     headers.insert(
                         nanocode_http::types::header::CONTENT_TYPE,
                         nanocode_http::types::HeaderValue::from_static("application/json"),
                     );
                     let body = json!({"type": "error", "error": {
-                        "type": "invalid_request_error", "message": "sim refusal",
+                        "type": "invalid_request_error", "message": message,
                     }})
                     .to_string();
                     return Ok(nanocode::claude::transport::HttpResponse::new(
@@ -3122,6 +3125,7 @@ impl nanocode::claude::transport::HttpTransport for ClaudeScript {
 struct ClaudeCarry {
     store: nanocode_gates::SharedGates,
     script: Arc<ClaudeScript>,
+    tasks: Option<Arc<nanocode::claude_tools::ClaudeTasks>>,
 }
 
 impl ClaudeCarry {
@@ -3135,6 +3139,7 @@ impl ClaudeCarry {
                 replies: Atom::new(Vec::new()),
                 bodies: Atom::new(Vec::new()),
             }),
+            tasks: None,
         })
     }
 
@@ -3169,6 +3174,10 @@ impl ClaudeCarry {
         )
         .map_err(|e| format!("claude client: {e}"))?
         .with_transport(ClaudeTransport(Arc::clone(&self.script)));
+        let mut harness = nanocode::ClaudeHarness::new(client);
+        if let Some(tasks) = self.tasks.clone() {
+            harness = harness.configure(move |builder| Ok(builder.tasks(Arc::clone(&tasks))));
+        }
         let runtime = nanocode::Nanocode::builder(context)
             .runner_management(false)
             .tools(
@@ -3178,7 +3187,7 @@ impl ClaudeCarry {
                     .map_err(|e| e.to_string())?,
             )
             .gates(self.facts())
-            .claude(nanocode::ClaudeHarness::new(client))
+            .claude(harness)
             .build()
             .map_err(|e| e.to_string())?;
         let (agent, _events) = runtime
@@ -3210,6 +3219,15 @@ impl ClaudeCarry {
         context: Arc<nanocode_home::SessionContext>,
     ) -> Result<(), String> {
         self.script.expect(prompt, answer);
+        self.scripted_turn(id, prompt, context).await
+    }
+
+    async fn scripted_turn(
+        &self,
+        id: &str,
+        prompt: &str,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<(), String> {
         let (runtime, agent) = self.open(id, context).await?;
         let answered = async {
             agent
@@ -3297,6 +3315,14 @@ impl ClaudeCarry {
         Ok(turns)
     }
 
+    async fn lasting(&self, id: &str) -> Result<Value, String> {
+        self.facts()
+            .identify_template(id, |decision| decision["compacted"].get("lasting").cloned())
+            .await
+            .map_err(|e| format!("{id} summary: {e}"))?
+            .ok_or_else(|| format!("{id}: missing committed Claude summary"))
+    }
+
     async fn resumed(&self, id: &str, kept: &[&str], dropped: &[&str]) -> Result<(), String> {
         self.turn(id, "claude-carry-verify", "claude-carry-verified")
             .await?;
@@ -3333,7 +3359,7 @@ impl ClaudeCarry {
             if cancel {
                 Planned::Hold(Arc::clone(&entered))
             } else {
-                Planned::Refuse
+                Planned::Refuse("sim refusal")
             },
         );
         let (runtime, agent) = self.open(id, crate::context()).await?;
@@ -3417,8 +3443,67 @@ impl nanocode::claude::transport::HttpTransport for ClaudeTransport {
     }
 }
 
+async fn claude_compact_only() -> Result<(), String> {
+    let mut sim = ClaudeCarry::new().await?;
+    let tasks = Arc::new(nanocode::claude_tools::ClaudeTasks::new());
+    tasks
+        .execute(
+            "TaskCreate",
+            json!({"subject":"keep", "description":"work"}),
+        )
+        .await?;
+    let standing = tasks.snapshot()?;
+    sim.tasks = Some(tasks);
+    let id = "claude-compact-only";
+    sim.turn(id, "claude-before", "claude-answer").await?;
+    let cut = sim.cut(id).await?;
+    let child = sim.fork(id).await?;
+    check_born::<nanocode::gates::ClaudeFold>(&sim.facts(), id, cut, &child).await?;
+    sim.compact(&child, None, "CLAUDE-ONLY-SUMMARY").await?;
+    if sim.carry(id, cut, &child).await? != 0 {
+        return Err("a standalone compaction carried turns from an empty suffix".to_owned());
+    }
+    let lasting = sim.lasting(&child).await?;
+    if lasting["turn"].as_str().is_none_or(str::is_empty)
+        || lasting.get("open").is_some()
+        || lasting["tasks"] != standing
+    {
+        return Err(format!("incorrect standalone compaction state: {lasting}"));
+    }
+    sim.resumed(
+        &child,
+        &["CLAUDE-ONLY-SUMMARY"],
+        &["claude-before", "claude-answer"],
+    )
+    .await
+}
+
+async fn claude_recovery_open(sim: &ClaudeCarry) -> Result<(), String> {
+    let id = "claude-recovery";
+    let prompt = "compact-real-turn";
+    sim.script
+        .plan(prompt, Planned::Refuse("prompt is too long"));
+    sim.script
+        .expect(ClaudeScript::SUMMARY_REQUEST, "CLAUDE-RECOVERY-SUMMARY");
+    sim.script
+        .expect("This session is being continued", "recovered");
+    sim.scripted_turn(id, prompt, crate::context()).await?;
+    let lasting = sim.lasting(id).await?;
+    if lasting["turn"] != prompt
+        || lasting["open"]["turn"] != prompt
+        || lasting["open"]["calls"] != 0
+    {
+        return Err(format!("context recovery lost the open turn: {lasting}"));
+    }
+    sim.cut(id).await.map(drop)
+}
+
 async fn claude_carried_turns() -> Result<(), String> {
+    claude_compact_only()
+        .await
+        .map_err(|e| format!("standalone compaction after syncing tasks: {e}"))?;
     let sim = ClaudeCarry::new().await?;
+    claude_recovery_open(&sim).await?;
     claude_recut_after_focus(&sim)
         .await
         .map_err(|e| format!("a recut after a focused compaction: {e}"))?;
@@ -3550,6 +3635,9 @@ async fn check_carried_turns(
         }
         PiParityMutation::ClaudeRenderUnchecked => {
             nanocode::claude::sim::Mutation::ContinuationRenderUnchecked
+        }
+        PiParityMutation::ClaudeManualCompactionKeepsOpen => {
+            nanocode::claude::sim::Mutation::ManualCompactionKeepsOpen
         }
         _ => nanocode::claude::sim::Mutation::None,
     });

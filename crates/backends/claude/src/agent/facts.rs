@@ -942,6 +942,7 @@ impl State {
         cursor: &Cursor,
         response: &crate::MessageResponse,
         context: &Conversation,
+        manual: bool,
     ) -> Result<()> {
         let Some(facts) = self.facts() else {
             return Ok(());
@@ -967,7 +968,7 @@ impl State {
         let mut lasting = facts
             .read(move |fold| fold.lasting(rapid, course, tasks))
             .await?;
-        lasting.turn = (!turn.is_empty()).then(|| turn.to_owned());
+        lasting.record_compaction(turn, manual);
         let decision = ClaudeDecision::Compacted {
             messages: self.typed_messages(&replacement).await?,
             container: container.map(str::to_owned),

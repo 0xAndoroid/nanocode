@@ -8477,7 +8477,8 @@ impl State {
         });
         let manual = matches!(mode, CompactionMode::Manual);
         if self.facts().is_some_and(|f| f.facts_only()) {
-            self.fact_compacted(&candidate, &response, &next).await?;
+            self.fact_compacted(&candidate, &response, &next, manual)
+                .await?;
             if manual {
                 if let (Some(policy), Some(id)) = (&self.policy, &candidate.operation)
                     && let Err(error) = policy.complete(id.clone(), Value::Null, Value::Null).await
@@ -8504,7 +8505,10 @@ impl State {
             };
             Box::pin(self.commit_compaction_cursor(&mut next, &mut candidate, manual, persisted))
                 .await?;
-            if let Err(error) = self.fact_compacted(&candidate, &response, &next).await {
+            if let Err(error) = self
+                .fact_compacted(&candidate, &response, &next, manual)
+                .await
+            {
                 next.recovery_notices.push(error.to_string());
             }
         }
