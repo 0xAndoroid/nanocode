@@ -39,6 +39,20 @@ mod native {
         embedded::{CodeModeExecution, CodeModeObserver, OwnedToolContext},
     };
 
+    const STATE_LOST: &str = "[The Python interpreter was replaced since the previous call; variables, imports and open handles from earlier calls are gone]\n";
+
+    fn prepend(output: &mut ToolOutputBody, notice: &str) {
+        match output {
+            ToolOutputBody::Text(text) => text.insert_str(0, notice),
+            ToolOutputBody::Content(items) => items.insert(
+                0,
+                ToolOutputContent::InputText {
+                    text: notice.into(),
+                },
+            ),
+        }
+    }
+
     fn timeout_message(
         context: &nanocode_home::SessionContext,
         message: impl Into<String>,
@@ -179,17 +193,12 @@ mod native {
                     }),
                 None => run.await,
             };
+            if policy.state_lost {
+                prepend(&mut execution.output, STATE_LOST);
+            }
             if policy.unresolved != 0 {
                 execution.success = false;
-                match &mut execution.output {
-                    ToolOutputBody::Text(text) => text.insert_str(0, super::DISPATCH_UNCERTAIN),
-                    ToolOutputBody::Content(items) => items.insert(
-                        0,
-                        ToolOutputContent::InputText {
-                            text: super::DISPATCH_UNCERTAIN.into(),
-                        },
-                    ),
-                }
+                prepend(&mut execution.output, super::DISPATCH_UNCERTAIN);
             }
             crate::image::omit_image_data(&mut execution.output);
             if let Some(work) = admission {
@@ -357,8 +366,12 @@ mod native {
                 Ok(path) if path.is_absolute() => path,
                 _ => return failed("pyrepl reported an invalid directory".into()),
             };
-            let needs_bootstrap = input.restart || !self.is_bootstrapped(&directory);
-            if needs_bootstrap {
+            let previous = daemon_fingerprint(&directory);
+            let mut live = None;
+            if !input.restart && self.is_bootstrapped(&directory) {
+                live = Worker::connect(directory.clone()).await.ok();
+            }
+            if live.is_none() {
                 let bootstrap = bootstrap_pyrepl(
                     &session_context,
                     host,
@@ -371,6 +384,8 @@ mod native {
                 match bootstrap.await {
                     Ok(output) if output.exit_code == 0 => {
                         if let Some(fp) = daemon_fingerprint(&directory) {
+                            policy.state_lost =
+                                !input.restart && previous.is_some_and(|known| known != fp);
                             self.bootstrapped.update(|map| {
                                 map.insert(directory.clone(), fp.clone());
                             });
@@ -426,9 +441,14 @@ mod native {
                 }
             }
 
-            let mut worker = match Worker::connect(directory.clone()).await {
-                Ok(worker) => worker,
-                Err(error) => return failed(format!("cannot connect to pyrepl worker: {error}")),
+            let mut worker = match live {
+                Some(worker) => worker,
+                None => match Worker::connect(directory.clone()).await {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        return failed(format!("cannot connect to pyrepl worker: {error}"));
+                    }
+                },
             };
             let deadline = cap.map(|limit| Deadline::at_dispatch(started, limit));
             if deadline.is_some_and(|limit| nanocode_platform::now() >= limit.interrupt) {

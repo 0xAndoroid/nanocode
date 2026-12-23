@@ -573,6 +573,7 @@ pub(super) struct Policy {
     pub(super) dispatched: bool,
     pub(super) late: bool,
     pub(super) exit_code: Option<i32>,
+    pub(super) state_lost: bool,
     calls: HashMap<String, u64>,
     refused: usize,
     failures: usize,

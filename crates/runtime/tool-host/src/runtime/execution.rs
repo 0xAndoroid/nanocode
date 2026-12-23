@@ -2196,6 +2196,54 @@ mod pyrepl_tests {
         });
     }
 
+    #[test]
+    fn a_replaced_python_interpreter_is_announced_in_the_next_cell() {
+        let home = temp_dir("replaced");
+        let session_id = format!("pyrepl-replaced-{}", nanocode_platform::uuid_v4());
+        let context = test_pyrepl_context(&home, allow());
+
+        run_async(async {
+            let tools = Tools::builder().without_defaults().build().unwrap();
+            let open =
+                || ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
+            let run = async |runtime: &ToolRuntime, code: &str| {
+                let context =
+                    OwnedToolContext::new("test", &session_id, "call", Arc::default(), 4096);
+                let cell = runtime.execute_code_owned(code, context).await.unwrap();
+                (cell.success, text_of(&cell.output))
+            };
+            let kept = (true, "True\n".to_owned());
+            let assert_announced = async |runtime: &ToolRuntime| {
+                let (success, text) = run(runtime, "print('x' in globals())").await;
+                assert!(success, "{text}");
+                assert!(text.contains("interpreter was replaced"), "{text}");
+                assert!(text.ends_with("\nFalse\n"), "{text}");
+                assert_eq!(run(runtime, "x = 1; print(True)").await, kept);
+            };
+
+            let mut runtime = open();
+            assert_eq!(run(&runtime, "x = 1; print(True)").await, kept);
+            runtime = open();
+            assert_eq!(run(&runtime, "print('x' in globals())").await, kept);
+
+            for reopen in [false, true] {
+                let abandoned = run(
+                    &runtime,
+                    "import subprocess; subprocess.run(['sleep', '30'])",
+                );
+                let limit = std::time::Duration::from_secs(1);
+                assert!(nanocode_platform::timeout(limit, abandoned).await.is_err());
+                if reopen {
+                    runtime = open();
+                }
+                assert_announced(&runtime).await;
+            }
+
+            assert!(!run(&runtime, "import os; os._exit(3)").await.0);
+            assert_announced(&runtime).await;
+        });
+    }
+
     #[derive(Default)]
     struct EchoHandler(AtomicU64);
     impl FunctionHandler for EchoHandler {
