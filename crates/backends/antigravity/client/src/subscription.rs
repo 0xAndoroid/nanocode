@@ -222,7 +222,10 @@ enum TokenState {
         previous: SubscriptionCredentials,
         credentials: SubscriptionCredentials,
     },
-    Failed(String),
+    Refused {
+        credentials: SubscriptionCredentials,
+        error: String,
+    },
 }
 
 pub(crate) enum SearchModelError {
@@ -330,39 +333,40 @@ impl SubscriptionAuth {
     }
 
     async fn resolve(&self) -> Result<(String, u64), String> {
-        let credentials = match self.inner.state.read(Clone::clone) {
+        let (known, refused) = match self.inner.state.read(Clone::clone) {
             TokenState::Ready(credentials) => {
                 credentials.validate()?;
                 if credentials.remaining() > REFRESH_MARGIN_SECONDS {
                     return Ok((credentials.access_token, credentials.expires_at));
                 }
-                credentials
+                (credentials, None)
             }
-            TokenState::Rejected(credentials) => credentials,
+            TokenState::Rejected(credentials) => (credentials, None),
             TokenState::Unsaved {
                 previous,
                 credentials,
             } => return self.persist(previous, credentials).await,
             TokenState::Refreshing(pending) => return joined(pending).await,
-            TokenState::Failed(error) => return Err(error),
+            TokenState::Refused { credentials, error } => (credentials, Some(error)),
         };
+        let store = self.inner.store.read(Clone::clone);
         #[cfg(not(target_family = "wasm"))]
-        let lock = if let Some(store) = self.inner.store.read(Clone::clone) {
-            let lock = store.refresh_lock().await?;
-            if lock.is_some() {
-                let current = store.load().await?;
-                if current != credentials {
-                    if current.project != credentials.project || current.remaining() == 0 {
-                        return Err("Antigravity login changed; reload credentials".into());
-                    }
-                    self.inner.state.set(TokenState::Ready(current.clone()));
-                    return Ok((current.access_token, current.expires_at));
-                }
-            }
-            lock
-        } else {
-            None
+        let lock = match &store {
+            Some(store) => store.refresh_lock().await?,
+            None => None,
         };
+        let credentials = match &store {
+            Some(store) => self.same_project(store.load().await?)?,
+            None => known.clone(),
+        };
+        if credentials == known {
+            if let Some(error) = refused {
+                return Err(error);
+            }
+        } else if credentials.remaining() > REFRESH_MARGIN_SECONDS {
+            self.inner.state.set(TokenState::Ready(credentials.clone()));
+            return Ok((credentials.access_token, credentials.expires_at));
+        }
         let (send, receive) = oneshot::channel();
         let pending = receive.shared();
         self.inner
@@ -377,9 +381,46 @@ impl SubscriptionAuth {
         joined(pending).await
     }
 
+    fn same_project(
+        &self,
+        stored: SubscriptionCredentials,
+    ) -> Result<SubscriptionCredentials, String> {
+        if stored.project == self.inner.project {
+            Ok(stored)
+        } else {
+            Err("Antigravity login changed; reload credentials".into())
+        }
+    }
+
     async fn refresh(&self, credentials: SubscriptionCredentials) -> Result<(String, u64), String> {
+        match self.renew(&credentials).await {
+            Ok(renewed) => {
+                self.inner.state.set(TokenState::Unsaved {
+                    previous: credentials.clone(),
+                    credentials: renewed.clone(),
+                });
+                self.persist(credentials, renewed).await
+            }
+            Err(wire::Failure::Refused(error)) => {
+                self.inner.state.set(TokenState::Refused {
+                    credentials,
+                    error: error.clone(),
+                });
+                Err(error)
+            }
+            Err(wire::Failure::Unsettled(error)) => {
+                self.inner.state.set(TokenState::Rejected(credentials));
+                Err(error)
+            }
+        }
+    }
+
+    async fn renew(
+        &self,
+        credentials: &SubscriptionCredentials,
+    ) -> Result<SubscriptionCredentials, wire::Failure> {
         let started = now();
-        let result = wire::token(
+        let token = wire::token(
             self.inner.sender.as_ref(),
             &[
                 ("client_id", SUBSCRIPTION_CLIENT_ID),
@@ -388,37 +429,18 @@ impl SubscriptionAuth {
                 ("refresh_token", &credentials.refresh_token),
             ],
         )
-        .await;
-        let refreshed = result.and_then(|token| {
-            let expires_at = token.expiry(started)?;
-            let refreshed = SubscriptionCredentials {
-                access_token: token.access_token,
-                refresh_token: token
-                    .refresh_token
-                    .unwrap_or_else(|| credentials.refresh_token.clone()),
-                expires_at,
-                project: credentials.project.clone(),
-            };
-            refreshed.validate()?;
-            Ok(refreshed)
-        });
-        match refreshed {
-            Ok(refreshed) => {
-                self.inner.state.set(TokenState::Unsaved {
-                    previous: credentials.clone(),
-                    credentials: refreshed.clone(),
-                });
-                self.persist(credentials, refreshed).await
-            }
-            Err(error) => {
-                if error.contains("invalid_grant") || error.contains("sign in again") {
-                    self.inner.state.set(TokenState::Failed(error.clone()));
-                } else {
-                    self.inner.state.set(TokenState::Rejected(credentials));
-                }
-                Err(error)
-            }
-        }
+        .await?;
+        let expires_at = token.expiry(started)?;
+        let renewed = SubscriptionCredentials {
+            access_token: token.access_token,
+            refresh_token: token
+                .refresh_token
+                .unwrap_or_else(|| credentials.refresh_token.clone()),
+            expires_at,
+            project: credentials.project.clone(),
+        };
+        renewed.validate()?;
+        Ok(renewed)
     }
 
     async fn persist(
@@ -426,11 +448,12 @@ impl SubscriptionAuth {
         previous: SubscriptionCredentials,
         credentials: SubscriptionCredentials,
     ) -> Result<(String, u64), String> {
-        if let Some(store) = self.inner.store.read(Clone::clone) {
-            store.replace(&previous, &credentials).await?;
-        }
-        self.inner.state.set(TokenState::Ready(credentials.clone()));
-        Ok((credentials.access_token, credentials.expires_at))
+        let saved = match self.inner.store.read(Clone::clone) {
+            Some(store) => self.same_project(store.replace(&previous, credentials).await?)?,
+            None => credentials,
+        };
+        self.inner.state.set(TokenState::Ready(saved.clone()));
+        Ok((saved.access_token, saved.expires_at))
     }
 
     pub fn invalidate(&self, rejected: &str) {

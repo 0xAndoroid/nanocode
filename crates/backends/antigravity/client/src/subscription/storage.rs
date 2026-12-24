@@ -180,22 +180,19 @@ impl SubscriptionStore {
     pub(super) async fn replace(
         &self,
         expected: &SubscriptionCredentials,
-        credentials: &SubscriptionCredentials,
-    ) -> Result<(), String> {
+        credentials: SubscriptionCredentials,
+    ) -> Result<SubscriptionCredentials, String> {
         credentials.validate()?;
-        let bytes = serde_json::to_vec(credentials)
+        let bytes = serde_json::to_vec(&credentials)
             .map_err(|_| "could not encode Antigravity credentials")?;
         if self
             .storage()
             .compare_and_swap(&self.path, expected.clone(), bytes)
             .await?
         {
-            Ok(())
+            Ok(credentials)
         } else {
-            Err(
-                "Antigravity credentials changed in another session; reload them or sign in again"
-                    .into(),
-            )
+            self.load().await
         }
     }
 

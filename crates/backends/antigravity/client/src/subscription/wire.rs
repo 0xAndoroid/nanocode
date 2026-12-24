@@ -37,44 +37,68 @@ impl Token {
     }
 }
 
-async fn call(sender: &dyn Sender, request: Request) -> Result<Value, String> {
+pub(super) enum Failure {
+    Refused(String),
+    Unsettled(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Unsettled(error)
+    }
+}
+
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Refused(error) | Failure::Unsettled(error) => error,
+        }
+    }
+}
+
+async fn call(sender: &dyn Sender, request: Request) -> Result<Value, Failure> {
     let operation = async {
-        let response = sender.send(request).await
-            .map_err(|_| "Antigravity authentication request failed; its outcome may be unknown, sign in again".to_owned())?;
+        let response = sender.send(request).await.map_err(|_| {
+            "Antigravity authentication request failed; its outcome may be unknown".to_owned()
+        })?;
         let status = response.status.as_u16();
         let mut stream = response.body;
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            bytes.extend_from_slice(&chunk.map_err(|_| {
-                "Antigravity authentication response was interrupted; sign in again".to_owned()
-            })?);
+            bytes.extend_from_slice(
+                &chunk.map_err(|_| {
+                    "Antigravity authentication response was interrupted".to_owned()
+                })?,
+            );
         }
         if !(200..300).contains(&status) {
-            let revoked = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .is_some_and(|value| {
-                    value.get("error").and_then(Value::as_str) == Some("invalid_grant")
-                });
-            return Err(if revoked {
-                "Google revoked the Antigravity refresh token (invalid_grant); sign in again".into()
-            } else {
-                format!(
+            let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+            return Err(match body.get("error").and_then(Value::as_str) {
+                Some(error @ ("invalid_grant" | "unauthorized_client")) => {
+                    Failure::Refused(format!(
+                        "Google revoked the Antigravity refresh token ({error}); sign in again"
+                    ))
+                }
+                _ if status >= 500 => {
+                    Failure::Unsettled(format!("Antigravity authentication returned HTTP {status}"))
+                }
+                _ => Failure::Unsettled(format!(
                     "Antigravity authentication returned HTTP {status}; verify account eligibility and sign in again"
-                )
+                )),
             });
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|_| "Antigravity authentication returned invalid JSON".to_owned())
+        serde_json::from_slice(&bytes).map_err(|_| {
+            Failure::Unsettled("Antigravity authentication returned invalid JSON".to_owned())
+        })
     };
     nanocode_platform::timeout(REQUEST_TIMEOUT, operation)
         .await
         .map_err(|_| {
-            "Antigravity authentication request timed out; its outcome is unknown, sign in again"
-                .to_owned()
+            "Antigravity authentication request timed out; its outcome is unknown".to_owned()
         })?
 }
 
-pub(super) async fn token(sender: &dyn Sender, pairs: &[(&str, &str)]) -> Result<Token, String> {
+pub(super) async fn token(sender: &dyn Sender, pairs: &[(&str, &str)]) -> Result<Token, Failure> {
     let mut pairs = pairs.to_vec();
     pairs.sort_by_key(|(key, _)| *key);
     let mut body = nanocode_url::form::Serializer::new(String::new());
@@ -95,8 +119,9 @@ pub(super) async fn token(sender: &dyn Sender, pairs: &[(&str, &str)]) -> Result
         },
     )
     .await?;
-    serde_json::from_value(value)
-        .map_err(|_| "Google returned an invalid Antigravity token response".into())
+    serde_json::from_value(value).map_err(|_| {
+        Failure::Unsettled("Google returned an invalid Antigravity token response".into())
+    })
 }
 
 async fn api_request(
@@ -118,7 +143,7 @@ async fn api_request(
         "user-agent",
         HeaderValue::from_static(USER_AGENT_SUBSCRIPTION),
     );
-    call(
+    Ok(call(
         sender,
         Request {
             method,
@@ -130,7 +155,7 @@ async fn api_request(
                 .into(),
         },
     )
-    .await
+    .await?)
 }
 
 async fn api(sender: &dyn Sender, token: &str, action: &str, body: Value) -> Result<Value, String> {
