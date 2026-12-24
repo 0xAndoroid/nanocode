@@ -7,7 +7,7 @@ pub use nanocode_durability_core::{RefusalTrigger, TailTurn, TurnRefusal};
 use nanocode_platform::{Instant, MaybeSend};
 use nanocode_sync::{Atom, FutureExt, SetOnce, Signal, Slot};
 use nanocode_types::events::{
-    AgentEventKind, AgentEventPublisher, AttemptGate, BeforeAttempt, EventPayload,
+    AgentEventKind, AgentEventPublisher, AttemptGate, BeforeAttempt, EventPayload, RefusalFallback,
 };
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +153,7 @@ pub struct CompactionInstalled {
     pub input_tokens: u64,
     pub content: CompactionContent,
     pub host_binding: Option<StagedToolDescription>,
+    pub refusal_fallback: Option<RefusalFallback>,
 }
 
 pub struct CompactionReceipt {
@@ -207,6 +208,8 @@ struct TicketSettled<'a> {
     content: Option<&'a CompactionContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_binding: Option<&'a StagedToolDescription>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal_fallback: Option<&'a RefusalFallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -1007,6 +1010,8 @@ impl<B: PreparedCompaction> Compactor<B> {
                 tail: installed.map(|installed| installed.tail),
                 content: installed.map(|installed| &installed.content),
                 host_binding: installed.and_then(|installed| installed.host_binding.as_ref()),
+                refusal_fallback: installed
+                    .and_then(|installed| installed.refusal_fallback.as_ref()),
                 error: match &receipt.outcome {
                     CompactionOutcome::Failed(failure) => Some(failure.to_string()),
                     CompactionOutcome::Installed(_) | CompactionOutcome::Cancelled => None,
@@ -1521,6 +1526,7 @@ pub(super) fn begin_blocking(
                         input_tokens: 0,
                         content: result.content,
                         host_binding: result.host_binding,
+                        refusal_fallback: None,
                     }),
                 ),
                 None => (

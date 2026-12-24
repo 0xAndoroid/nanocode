@@ -17,6 +17,7 @@ use nanocode::{
     },
     tools::{ToolContext, ToolOutput},
 };
+use nanocode_agent_core::compaction::CompactionTicket;
 use nanocode_agent_core::events::{
     AgentEventData, AgentEventKind, ModelEvent, RefusalFallback, RunEvent, RunFailureReason,
 };
@@ -27,7 +28,7 @@ use nanocode_gatelog::{
 };
 use nanocode_gates::{GateConfig, GateEffects, GateFacts, Policy, SharedGates, Window};
 use nanocode_http::types::{HeaderMap, HeaderValue, StatusCode, header};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Signal};
 use nanocode_tool_host::effects::{EffectClass, EffectGate, Recovered};
 use serde_json::{Value, json};
 
@@ -43,6 +44,8 @@ const MAIN_MODEL: &str = "claude-sonnet-4-6";
 const HAIKU_MODEL: &str = "claude-haiku-5-5";
 const FALLBACK_MODEL: &str = "claude-opus-4-8";
 const PROBE_TOOL: &str = "probe";
+const SUMMARY_CUE: &str = "Your task is to create a detailed summary of the conversation so far";
+const TOOL_ROUNDS: u64 = 4;
 const EPOCH_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +55,8 @@ pub enum RefusalFallbackMutation {
     ServedFallbackCourseMarksAnswered,
     StickyFallbackEvent,
     RefusalUntyped,
+    CompactionKeepsLatch,
+    TailRefusalUnlatches,
 }
 
 impl RefusalFallbackMutation {
@@ -60,6 +65,8 @@ impl RefusalFallbackMutation {
             "none" => Some(Self::None),
             "sticky_fallback_event" => Some(Self::StickyFallbackEvent),
             "refusal_untyped" => Some(Self::RefusalUntyped),
+            "compaction_keeps_latch" => Some(Self::CompactionKeepsLatch),
+            "tail_refusal_unlatches" => Some(Self::TailRefusalUnlatches),
             "served_fallback_course_unsynced" => Some(Self::ServedFallbackCourseUnsynced),
             "served_fallback_course_marks_answered" => {
                 Some(Self::ServedFallbackCourseMarksAnswered)
@@ -73,6 +80,8 @@ impl RefusalFallbackMutation {
             Self::None => "none",
             Self::StickyFallbackEvent => "sticky_fallback_event",
             Self::RefusalUntyped => "refusal_untyped",
+            Self::CompactionKeepsLatch => "compaction_keeps_latch",
+            Self::TailRefusalUnlatches => "tail_refusal_unlatches",
             Self::ServedFallbackCourseUnsynced => "served_fallback_course_unsynced",
             Self::ServedFallbackCourseMarksAnswered => "served_fallback_course_marks_answered",
         }
@@ -83,12 +92,14 @@ impl RefusalFallbackMutation {
 pub struct RefusalFallbackStats {
     pub single_refusal_reopens: u64,
     pub crash_settled_replays: u64,
+    pub compactions: u64,
 }
 
 impl RefusalFallbackStats {
     pub const fn add(&mut self, other: &Self) {
         self.single_refusal_reopens += other.single_refusal_reopens;
         self.crash_settled_replays += other.crash_settled_replays;
+        self.compactions += other.compactions;
     }
 }
 
@@ -104,6 +115,12 @@ fn apply_mutation(mutation: RefusalFallbackMutation) {
             nanocode::claude::sim::Mutation::StickyFallbackEvent
         }
         RefusalFallbackMutation::RefusalUntyped => nanocode::claude::sim::Mutation::RefusalUntyped,
+        RefusalFallbackMutation::CompactionKeepsLatch => {
+            nanocode::claude::sim::Mutation::CompactionKeepsLatch
+        }
+        RefusalFallbackMutation::TailRefusalUnlatches => {
+            nanocode::claude::sim::Mutation::TailRefusalUnlatches
+        }
         RefusalFallbackMutation::None => nanocode::claude::sim::Mutation::None,
     });
 }
@@ -270,13 +287,16 @@ fn event_stream_headers() -> HeaderMap {
 enum MockMode {
     TextOnly,
     ToolOnFallback,
+    ToolRounds,
 }
 
 struct MockClaude {
     mode: MockMode,
     seed: u64,
     calls: AtomicU64,
+    rounds: AtomicU64,
     requests: Atom<Vec<Value>>,
+    held: Atom<Option<Arc<Signal>>>,
 }
 
 impl MockClaude {
@@ -285,7 +305,9 @@ impl MockClaude {
             mode,
             seed,
             calls: AtomicU64::new(0),
+            rounds: AtomicU64::new(0),
             requests: Atom::new(Vec::new()),
+            held: Atom::new(None),
         })
     }
 
@@ -329,10 +351,31 @@ impl HttpTransport for Transport {
             let current_refuses = current_turn_contains(&parsed, "REFUSE");
             let every_model_refuses = current_turn_contains(&parsed, "REFUSE-EVERYWHERE");
             let has_tool_result = current_turn_contains(&parsed, "tool_result");
+            let summarizes =
+                parsed.get("compaction").is_some() || current_turn_contains(&parsed, SUMMARY_CUE);
+            if summarizes && let Some(held) = Option::clone(&self.0.held.get()) {
+                held.wait().await;
+            }
             let sse = match self.0.mode {
                 MockMode::TextOnly => {
                     if every_model_refuses || (current_refuses && model != FALLBACK_MODEL) {
                         refusal_sse(model, call)
+                    } else {
+                        answer_sse(model, call, &format!("reply-{call}"))
+                    }
+                }
+                MockMode::ToolRounds => {
+                    if current_turn_contains(&parsed, "PROBE") {
+                        self.0.rounds.store(TOOL_ROUNDS, Ordering::Release);
+                    }
+                    let left = self.0.rounds.load(Ordering::Acquire);
+                    if summarizes {
+                        answer_sse(model, call, "summary")
+                    } else if current_refuses && model != FALLBACK_MODEL {
+                        refusal_sse(model, call)
+                    } else if left > 0 {
+                        self.0.rounds.store(left - 1, Ordering::Release);
+                        tool_use_sse(model, call, &format!("toolu_round_{call}"))
                     } else {
                         answer_sse(model, call, &format!("reply-{call}"))
                     }
@@ -509,6 +552,19 @@ impl Opened {
         Ok(result.final_message().to_owned())
     }
 
+    async fn compacted(&self) -> Result<Option<RefusalFallback>, String> {
+        let ticket = self.begin_compaction().await?;
+        settled(&ticket).await
+    }
+
+    async fn begin_compaction(&self) -> Result<CompactionTicket, String> {
+        self.agent
+            .begin_compaction(None, None)
+            .await
+            .map_err(|e| format!("begin compaction: {e}"))?
+            .ok_or_else(|| "a session with turns found nothing to compact".to_owned())
+    }
+
     async fn refused_turn(&self, id: &str, prompt: &str) -> Result<(), String> {
         let mut turn = self
             .agent
@@ -555,6 +611,19 @@ impl Opened {
             .map_err(|e| format!("shutdown runtime: {e}"))?;
         Ok(())
     }
+}
+
+async fn settled(ticket: &CompactionTicket) -> Result<Option<RefusalFallback>, String> {
+    let receipt = ticket.receipt().await;
+    receipt
+        .installed()
+        .map(|installed| installed.refusal_fallback.clone())
+        .ok_or_else(|| {
+            format!(
+                "the compaction ended {} and not installed",
+                receipt.status()
+            )
+        })
 }
 
 fn models(bodies: &[Value]) -> Vec<String> {
@@ -688,6 +757,129 @@ async fn check_single_refusal_reopen_returns_to_main(
     Ok(fnv(
         FNV_OFFSET,
         &serde_json::to_vec(&wire).map_err(|e| e.to_string())?,
+    ))
+}
+
+async fn check_compaction_returns_to_main(
+    seed: u64,
+    stats: &mut RefusalFallbackStats,
+) -> Result<u64, String> {
+    use RefusalFallback::{Latched, Main, Returned, Serving};
+
+    let gates = Arc::new(MemoryGates::new());
+    let mock = MockClaude::new(MockMode::ToolRounds, seed);
+    let recovered = Arc::new(AtomicU64::new(0));
+    let runs = Arc::new(AtomicU64::new(0));
+    let session = |kind: u8| format!("0190f5a2-7c1e-7000-86{kind:02x}-{seed:012x}");
+    let open = |id: String, fresh| {
+        let (gates, mock) = (Arc::clone(&gates), Arc::clone(&mock));
+        let (recovered, runs) = (Arc::clone(&recovered), Arc::clone(&runs));
+        async move {
+            Opened::open(
+                &id,
+                fresh,
+                nanocode::ClaudeModel::Sonnet46,
+                false,
+                open_facts(gates as SharedGates, None, recovered),
+                &mock,
+                Some(runs),
+            )
+            .await
+        }
+    };
+    let ran = |needle: &str, expected: &str| match models(&mock.asking(needle)) {
+        ran if ran == [expected] => Ok(()),
+        ran => Err(format!("{needle} ran on {ran:?}, expected [{expected}]")),
+    };
+    let serving = || Serving {
+        model: FALLBACK_MODEL.into(),
+        category: Some("cyber".into()),
+    };
+    let latched = |category: Option<&str>| Latched {
+        model: FALLBACK_MODEL.into(),
+        category: category.map(str::to_owned),
+    };
+    let refused = |id: &str| format!("{id} REFUSE-{seed}");
+    let benign = |id: &str| format!("{id}-benign-{seed}");
+
+    let first = open(session(2), true).await?;
+    let served = [Main, serving(), Returned];
+    first.turn("c1", &refused("c1"), Some(&served)).await?;
+    let latches = [Returned, latched(Some("cyber"))];
+    first.turn("c2", &refused("c2"), Some(&latches)).await?;
+    first
+        .turn("c3", &benign("c3"), Some(&[latched(None)]))
+        .await?;
+    ran(&benign("c3"), FALLBACK_MODEL)?;
+    let after = first.compacted().await?;
+    if after != Some(Main) {
+        return Err(format!(
+            "a compaction that summarized every refused request reports {after:?}, expected Main"
+        ));
+    }
+    first.turn("c4", &benign("c4"), Some(&[Main])).await?;
+    ran(&benign("c4"), MAIN_MODEL)?;
+    first.close().await?;
+
+    let second = open(session(2), false).await?;
+    second.turn("c5", &benign("c5"), Some(&[Main])).await?;
+    ran(&benign("c5"), MAIN_MODEL)?;
+    second.turn("c6", &refused("c6"), Some(&served)).await?;
+    second.turn("c7", &refused("c7"), Some(&latches)).await?;
+    second
+        .agent
+        .set_auto_compact_token_limit(Some(1))
+        .await
+        .map_err(|e| format!("compaction trigger: {e}"))?;
+    let before = mock.requests.get().len();
+    second
+        .turn(
+            "c8",
+            &format!("c8 PROBE-{seed}"),
+            Some(&[latched(None), Main]),
+        )
+        .await?;
+    second.close().await?;
+    let rounds = models(
+        &mock.requests.get()[before..]
+            .iter()
+            .filter(|body| {
+                body.get("compaction").is_none() && !current_turn_contains(body, SUMMARY_CUE)
+            })
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let switched = rounds.iter().position(|model| model == MAIN_MODEL);
+    if rounds.first().map(String::as_str) != Some(FALLBACK_MODEL)
+        || switched.is_none_or(|at| rounds[at..].iter().any(|model| model != MAIN_MODEL))
+    {
+        return Err(format!(
+            "a turn compacted between its rounds ran on {rounds:?}, expected the fallback model and then only {MAIN_MODEL}"
+        ));
+    }
+
+    let third = open(session(3), true).await?;
+    third.turn("d1", &benign("d1"), Some(&[Main])).await?;
+    let held = Arc::new(Signal::new());
+    mock.held.set(Some(Arc::clone(&held)));
+    let ticket = third.begin_compaction().await?;
+    third.turn("d2", &refused("d2"), Some(&served)).await?;
+    mock.held.set(None);
+    held.fire();
+    let after = settled(&ticket).await?;
+    if after != Some(Returned) {
+        return Err(format!(
+            "a compaction that kept a refused request reports {after:?}, expected Returned"
+        ));
+    }
+    third.turn("d3", &refused("d3"), Some(&latches)).await?;
+    third.close().await?;
+
+    stats.compactions += 3;
+    Ok(fnv(
+        FNV_OFFSET,
+        &serde_json::to_vec(&[mock.asking(&benign("c4")), mock.asking(&benign("c5"))])
+            .map_err(|e| e.to_string())?,
     ))
 }
 
@@ -837,6 +1029,22 @@ fn run_seed(
             let d2 =
                 check_crash_after_served_tool_intent_replays_settled(seed, &clock, &mut stats)?;
             digest = fnv(digest, &d2.to_le_bytes());
+
+            let (ended, out) = run_epoch(
+                seed,
+                &clock,
+                "refusal_fallback_compaction",
+                check_compaction_returns_to_main(seed, &mut stats),
+            );
+            let d3 = match out {
+                Some(Ok(d)) => d,
+                other => {
+                    return Err(format!(
+                        "compaction_returns_to_main did not finish cleanly (ended={ended:?}, out={other:?})"
+                    ));
+                }
+            };
+            digest = fnv(digest, &d3.to_le_bytes());
             Ok(())
         })();
 

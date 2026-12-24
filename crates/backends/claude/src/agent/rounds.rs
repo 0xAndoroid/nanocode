@@ -4,7 +4,7 @@ use nanocode_agent_core::compaction::{AtBoundary, RefusalTrigger, TurnRefusal};
 use nanocode_agent_core::events::RefusalFallback;
 use serde_json::json;
 
-pub(super) fn emit_fallback(
+fn emit_fallback(
     state: &State,
     events: &AgentEventPublisher,
     latch: &FallbackLatch,
@@ -14,18 +14,12 @@ pub(super) fn emit_fallback(
         .and_then(|value| value.get("category"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let course = match latch {
-        FallbackLatch::Main => RefusalFallback::Main,
-        FallbackLatch::Serving { fallback, .. } => RefusalFallback::Serving {
-            model: fallback.clone(),
-            category,
-        },
-        FallbackLatch::Returned => RefusalFallback::Returned,
-        FallbackLatch::Latched(model) => RefusalFallback::Latched {
-            model: model.clone(),
-            category,
-        },
-    };
+    let mut course = RefusalFallback::from(latch);
+    if let RefusalFallback::Serving { category: told, .. }
+    | RefusalFallback::Latched { category: told, .. } = &mut course
+    {
+        *told = category;
+    }
     state.emit(events, AgentEventKind::ModelRefusalFallback, course);
 }
 
@@ -58,6 +52,7 @@ fn mark_refusal(
             .map(str::to_owned),
         fallback: refusal_fallback(&response.model, details).is_some(),
     };
+    state.refused.set(asked.last().map(HistoryMessage::wire));
     state.compactor.turn_refused(turn_name(request), &refusal);
 }
 
@@ -232,6 +227,7 @@ pub(super) fn run_rounds<'a>(
                 && !conversation.messages.is_empty()
                 && !crate::sim::mutated(crate::sim::Mutation::StarveImageLoop)
             {
+                let latch = conversation.fallback_latch.clone();
                 let boundary = state
                     .at_boundary(
                         &mut Live {
@@ -247,6 +243,9 @@ pub(super) fn run_rounds<'a>(
                         cancel,
                     )
                     .await?;
+                if conversation.fallback_latch != latch {
+                    emit_fallback(state, &request.events, &conversation.fallback_latch, None);
+                }
                 if boundary == AtBoundary::Overflow {
                     recover_context(
                         state,
@@ -2254,6 +2253,7 @@ fn recover_context<'a>(
         conversation.messages.clone_from(pending);
         conversation.pending_continuation = false;
         state.flush_journal(journal).await?;
+        let latch = conversation.fallback_latch.clone();
         state
             .compactor
             .foreground(state.compact_in_turn(
@@ -2265,6 +2265,9 @@ fn recover_context<'a>(
                 usage,
             ))
             .await?;
+        if conversation.fallback_latch != latch {
+            emit_fallback(state, &request.events, &conversation.fallback_latch, None);
+        }
         state.load_all(&[&conversation.messages]).await?;
         *pending = conversation.packed_messages();
         *previous_message_id = conversation.previous_message_id.clone();

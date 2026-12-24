@@ -371,6 +371,7 @@ impl PreparedCompaction for Mock {
                 input_tokens: live.0.len() as u64,
                 content: CompactionContent::Summary(None),
                 host_binding: None,
+                refusal_fallback: None,
             })
         })
     }

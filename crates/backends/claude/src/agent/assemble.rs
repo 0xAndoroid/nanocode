@@ -853,6 +853,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         side_spares: Slot::default(),
         side_request: Atom::default(),
         folded_request: Atom::new(folded_request),
+        refused: Atom::default(),
         kept: Atom::default(),
         keeping: AtomicBool::new(false),
         kept_changed: Arc::new(Notify::new()),

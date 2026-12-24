@@ -3555,6 +3555,23 @@ impl FallbackLatch {
     }
 }
 
+impl From<&FallbackLatch> for nanocode_agent_core::events::RefusalFallback {
+    fn from(latch: &FallbackLatch) -> Self {
+        match latch {
+            FallbackLatch::Main => Self::Main,
+            FallbackLatch::Serving { fallback, .. } => Self::Serving {
+                model: fallback.clone(),
+                category: None,
+            },
+            FallbackLatch::Returned => Self::Returned,
+            FallbackLatch::Latched(model) => Self::Latched {
+                model: model.clone(),
+                category: None,
+            },
+        }
+    }
+}
+
 struct Refused<'a> {
     fallback: &'a str,
     refusing: &'a str,
@@ -4650,6 +4667,7 @@ struct State {
     side_spares: Slot<Vec<Arc<history::History>>>,
     side_request: Atom<Option<Arc<side::SideRequest>>>,
     folded_request: Atom<Option<Arc<compaction::FoldedRequest>>>,
+    refused: Atom<Option<u64>>,
 
     kept: Atom<Option<Arc<keep::KeptRequest>>>,
     keeping: AtomicBool,
@@ -7235,7 +7253,6 @@ impl State {
         spent: &mut Usage,
     ) -> Result<()> {
         let (conversation, cancel) = compaction;
-        let was_fallback = !conversation.fallback_latch.is_main();
         let mut usage = CompactionUsage::new(after_model_call_index);
         usage.start(self, events, conversation, cursor);
         let result =
@@ -7247,9 +7264,6 @@ impl State {
             &result,
         );
         self.emit(events, kind, payload);
-        if result.is_ok() && was_fallback && cursor.prepared {
-            rounds::emit_fallback(self, events, &conversation.fallback_latch, None);
-        }
         let total = usage.total();
         if result.is_ok() || events.attempt_finished() && total != Usage::default() {
             add_usage(spent, &total);
@@ -8475,25 +8489,6 @@ impl State {
         telemetry::finish_compaction(&span, telemetry::elapsed_ns(started), result.as_ref().err());
         result
     }
-    pub(super) fn apply_conversation_model(
-        &self,
-        template: &mut MessagesRequest,
-        conversation: &Conversation,
-    ) {
-        let model = if let Some(fallback) = conversation.fallback_latch.model() {
-            fallback.to_owned()
-        } else if conversation.escalated
-            && let Some(escalation) = &self.escalation
-        {
-            escalation.model.clone()
-        } else {
-            self.model()
-        };
-        if template.model != model {
-            self.retarget_template_model(template, &model);
-        }
-    }
-
     async fn settle_compaction(
         &self,
         context: &mut Conversation,
@@ -8502,9 +8497,10 @@ impl State {
         settling: Settling<'_>,
         step: &str,
     ) -> Result<(String, Option<StagedToolDescription>)> {
-        next.fallback_latch = FallbackLatch::Main;
         let mut candidate = cursor.clone();
-        self.apply_conversation_model(&mut candidate.template, &next);
+        if let Some(own) = self.unlatched_model(context, &next) {
+            self.retarget_template_model(&mut candidate.template, &own);
+        }
         let (instructions, idle, trigger, ticket, spent) = match settling {
             Settling::Recovery(spent) => (None, false, "auto", None, Some(spent)),
             Settling::Prepared {

@@ -769,6 +769,9 @@ pub struct CompactionTicketSettled {
     pub host_binding: Option<crate::StagedToolDescription>,
 
     #[serde(default)]
+    pub refusal_fallback: Option<RefusalFallback>,
+
+    #[serde(default)]
     pub error: Option<String>,
 }
 

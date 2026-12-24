@@ -726,6 +726,7 @@ pub(super) fn summarize_locked<'a>(
 
         drop(messages);
         let mut next = context.clone();
+        state.unlatch(&mut next, &retained);
         State::hook_context(&mut next, &outcome);
         next.recovery_notices
             .drain(..context.recovery_notices.len());

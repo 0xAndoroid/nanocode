@@ -176,6 +176,24 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn unlatch(&self, next: &mut Conversation, kept: &[HistoryMessage]) {
+        let refused = *self.refused.get();
+        let held = refused.is_some_and(|refused| kept.iter().any(|kept| kept.wire() == refused))
+            && !crate::sim::mutated(crate::sim::Mutation::TailRefusalUnlatches);
+        if !held && !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsLatch) {
+            next.fallback_latch = FallbackLatch::Main;
+        }
+    }
+
+    pub(super) fn unlatched_model(
+        &self,
+        was: &Conversation,
+        next: &Conversation,
+    ) -> Option<String> {
+        (was.fallback_latch.model().is_some() && next.fallback_latch.is_main())
+            .then(|| self.standing_template(self.speed(), next).model)
+    }
+
     fn cut_at(&self, messages: &[HistoryMessage], model: &str) -> CompactionCut<Vec<u64>> {
         CompactionCut {
             items: messages.len(),
@@ -417,6 +435,12 @@ impl State {
         let (summarized, after) = messages.split_at(install.cut.items);
         let plain = self.summary_refused.load(Ordering::SeqCst);
         let strips = stripped_thinking || matches!(form, SummaryForm::Text(_));
+        let mut next = live.conversation.clone();
+        self.unlatch(&mut next, after);
+        let mut template = live.cursor.template.clone();
+        if let Some(own) = self.unlatched_model(live.conversation, &next) {
+            self.retarget_template_model(&mut template, &own);
+        }
         let mut tail = match strips {
             _ if crate::sim::mutated(crate::sim::Mutation::InstallDropsTail) => {
                 history::History::default()
@@ -446,13 +470,11 @@ impl State {
             content,
             output_config: None,
         })];
-        let pinned = live
-            .cursor
-            .template
+        let pinned = template
             .output_config
             .as_ref()
             .and_then(|config| config.effort);
-        if live.cursor.template.effort_updates
+        if template.effort_updates
             && let Some(effort) = effort_in_effect(summarized)
             && Some(effort) != pinned
             && !crate::sim::mutated(crate::sim::Mutation::InstallForgetsEffort)
@@ -476,7 +498,6 @@ impl State {
             .map(|turn| turn.placed(place))
             .collect::<Result<Vec<_>>>()?;
 
-        let mut next = live.conversation.clone();
         Self::hook_context(&mut next, &hooks);
         next.recovery_notices
             .retain(|notice| !Conversation::tells(summarized, notice));
@@ -484,7 +505,7 @@ impl State {
             items: tail.len() as u64,
             tokens: tail
                 .iter()
-                .map(|message| message_tokens(&live.cursor.template.model, message))
+                .map(|message| message_tokens(&template.model, message))
                 .fold(0, u64::saturating_add),
         };
         head.extend(tail);
@@ -544,6 +565,7 @@ impl State {
             input_tokens: live.conversation.active_context_tokens,
             content: CompactionContent::Summary(Some(summary)),
             host_binding,
+            refusal_fallback: Some((&live.conversation.fallback_latch).into()),
         })
     }
 

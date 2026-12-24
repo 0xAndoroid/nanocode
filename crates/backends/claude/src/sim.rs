@@ -145,6 +145,8 @@ pub enum Mutation {
     SummaryKeepsLogin,
     RecoveryForgetsRapid,
     TailRefusalUnread,
+    CompactionKeepsLatch,
+    TailRefusalUnlatches,
     CompactionUsageRaw,
     CompactionRejectedUsageDropped,
     EndAfterToolsIgnored,
