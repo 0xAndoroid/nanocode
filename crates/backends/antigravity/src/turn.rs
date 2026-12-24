@@ -1162,7 +1162,7 @@ impl Inner {
             AgentEventKind::ModelCompactionStarted,
             json!({
                 "after_model_call_index": after_model_call_index,
-                "active_context_tokens": state.prompt_tokens,
+                "active_context_tokens": state.next_input(),
                 "auto_compact_token_limit": self.compaction_trigger(),
             }),
         );

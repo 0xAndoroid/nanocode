@@ -1037,7 +1037,7 @@ impl LifecycleBackend for Driver {
             Ok(ContextBudget {
                 window: inner.profile.get().context_window,
                 trigger: inner.compaction_trigger(),
-                estimated_input: inner.settled.get().prompt_tokens,
+                estimated_input: inner.settled.get().next_input(),
             })
         })
     }

@@ -180,10 +180,12 @@ pub enum AntigravityMutation {
     UnresolvedInstallKeepsDriver,
     DroppedSessionCompacts,
     AdmittedTurnUnmarked,
+    UnsentUncounted,
+    InstalledUnsentCountedTwice,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 104] = [
+    const ALL: [Self; 106] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -288,6 +290,8 @@ impl AntigravityMutation {
         Self::UnresolvedInstallKeepsDriver,
         Self::DroppedSessionCompacts,
         Self::AdmittedTurnUnmarked,
+        Self::UnsentUncounted,
+        Self::InstalledUnsentCountedTwice,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -401,6 +405,8 @@ impl AntigravityMutation {
             Self::UnresolvedInstallKeepsDriver => "antigravity_unresolved_install_keeps_driver",
             Self::DroppedSessionCompacts => "antigravity_dropped_session_compacts",
             Self::AdmittedTurnUnmarked => "antigravity_admitted_turn_unmarked",
+            Self::UnsentUncounted => "antigravity_unsent_uncounted",
+            Self::InstalledUnsentCountedTwice => "antigravity_installed_unsent_counted_twice",
             Self::EmptySummaryInstalled => "antigravity_empty_summary_installed",
         }
     }
@@ -442,6 +448,8 @@ impl AntigravityMutation {
             Self::UnfinishedInstallUnread => Production::UnfinishedInstallUnread,
             Self::UnreportedSpendExact => Production::UnreportedSpendExact,
             Self::InstallKeepsNotice => Production::InstallKeepsNotice,
+            Self::UnsentUncounted => Production::UnsentUncounted,
+            Self::InstalledUnsentCountedTwice => Production::InstalledUnsentCountedTwice,
             Self::RenderedNotLive => Production::RenderedNotLive,
             Self::ShutdownKeepsTicket => Production::ShutdownKeepsTicket,
             Self::UnresolvedInstallKeepsDriver => Production::UnresolvedInstallKeepsDriver,
@@ -688,7 +696,9 @@ impl AntigravityMutation {
             | Self::ShutdownKeepsTicket
             | Self::UnresolvedInstallKeepsDriver
             | Self::DroppedSessionCompacts
-            | Self::AdmittedTurnUnmarked => Types::None,
+            | Self::AdmittedTurnUnmarked
+            | Self::UnsentUncounted
+            | Self::InstalledUnsentCountedTwice => Types::None,
         }
     }
 

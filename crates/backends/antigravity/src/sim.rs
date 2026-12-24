@@ -126,6 +126,8 @@ pub enum Mutation {
     EmptySummaryInstalled,
     UnreportedSpendExact,
     InstallKeepsNotice,
+    UnsentUncounted,
+    InstalledUnsentCountedTwice,
     RenderedNotLive,
     ShutdownKeepsTicket,
     UnresolvedInstallKeepsDriver,

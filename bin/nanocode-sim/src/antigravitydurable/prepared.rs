@@ -31,6 +31,7 @@ const SUMMARY_USAGE: (u64, u64) = (700, 20);
 enum Answer {
     Text(u64),
     Calls(u64),
+    Held(u64),
     Hang,
     Broken,
     TooLarge,
@@ -70,6 +71,13 @@ impl Script {
         let pause = (Arc::new(Signal::new()), Arc::new(Signal::new()));
         self.paused.set(Some(pause.clone()));
         pause
+    }
+
+    async fn passed(&self) {
+        if let Some((reached, resume)) = self.paused.update(Option::take) {
+            reached.fire();
+            resume.wait().await;
+        }
     }
 
     async fn turns_sent(&self, count: usize) {
@@ -153,8 +161,11 @@ impl layer::Sender for Model {
                 .answers
                 .update(VecDeque::pop_front)
                 .unwrap_or(Answer::Text(SMALL));
+            if let Answer::Held(_) = answer {
+                script.passed().await;
+            }
             match answer {
-                Answer::Text(tokens) => Ok(model_response_usage(
+                Answer::Text(tokens) | Answer::Held(tokens) => Ok(model_response_usage(
                     vec![
                         json!({"text": "weighing it", "thought": true}),
                         json!({"text": format!("reply-{turn}"), "thoughtSignature": "c2lnbmVk"}),
@@ -213,11 +224,8 @@ impl nanocode::FunctionHandler for Step {
         _context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            if name == STEPS[1]
-                && let Some((reached, resume)) = self.0.paused.update(Option::take)
-            {
-                reached.fire();
-                resume.wait().await;
+            if name == STEPS[1] {
+                self.0.passed().await;
             }
             Ok(json!(format!("{name} finished {}", "x".repeat(80))))
         })
@@ -232,6 +240,7 @@ struct Host {
     settings: bool,
     clearing: Option<(u32, u64)>,
     window: Option<u64>,
+    auto_compact: Option<bool>,
 }
 
 struct World {
@@ -272,6 +281,7 @@ impl World {
             exact_instructions: host.exact,
             load_project_instructions: Some(false),
             load_user_settings: host.settings.then_some(false),
+            auto_compact: host.auto_compact,
             ..SessionSettings::default()
         };
         let context = Arc::new(SessionContext::new(
@@ -352,11 +362,16 @@ impl World {
 }
 
 impl Session {
-    async fn turn(&self, id: &str, text: &str) -> Result<nanocode::TurnResult, String> {
+    async fn prompt(&self, id: &str, text: &str) -> Result<nanocode::Turn, String> {
         self.agent
             .prompt(PromptRequest::new(text).request_id(id))
             .await
-            .map_err(failed(id))?
+            .map_err(failed(id))
+    }
+
+    async fn turn(&self, id: &str, text: &str) -> Result<nanocode::TurnResult, String> {
+        self.prompt(id, text)
+            .await?
             .result()
             .await
             .map_err(failed(id))
@@ -1097,6 +1112,36 @@ async fn listed_once(world: &World) -> Result<(), String> {
     session.close().await
 }
 
+async fn installed_input(world: &World) -> Result<(), String> {
+    let script = &world.script;
+    let session = world.open(true, Host::default()).await?;
+    session.turn(FIRST, "ASKFIRST").await?;
+    for text in [Some("ASKONE"), None] {
+        let release = script.hold();
+        let ticket = session.begin().await?;
+        script.asked(1).await;
+        if let Some(text) = text {
+            session.turn("turn-one", text).await?;
+        }
+        release.fire();
+        let receipt = ticket.receipt().await;
+        receipt_is(&receipt, "installed", true)?;
+        let installed = receipt.installed().map(|installed| installed.input_tokens);
+        let budget = session
+            .agent
+            .context_budget()
+            .await
+            .map_err(failed("budget"))?
+            .estimated_input;
+        if installed != Some(budget) {
+            return Err(format!(
+                "a session holds {budget} tokens after an install of {installed:?}"
+            ));
+        }
+    }
+    session.close().await
+}
+
 async fn refused_request(world: &World) -> Result<(), String> {
     let script = &world.script;
     let session = world.open(true, Host::default()).await?;
@@ -1204,6 +1249,56 @@ async fn full_window(world: &World) -> Result<(), String> {
     session.close().await
 }
 
+async fn full_request(world: &World, automatic: bool) -> Result<(), String> {
+    let script = &world.script;
+    let host = Host {
+        window: Some(WINDOW),
+        auto_compact: (!automatic).then_some(false),
+        ..Host::default()
+    };
+    let session = world.open(true, host).await?;
+    if automatic {
+        session
+            .agent
+            .set_auto_compact_token_limit(Some(TRIGGER))
+            .await
+            .map_err(failed("trigger"))?;
+    }
+    session.turn(FIRST, "ASKFIRST").await?;
+    let release = script.hold();
+    let ticket = session.begin().await?;
+    script.asked(1).await;
+    script.plan(&[Answer::Calls(WINDOW - 1), Answer::Text(SMALL)]);
+    let turn = session.turn(FLIGHT, "ASKFLIGHT");
+    let watched = async {
+        script.turns_sent(2).await;
+        nanocode_platform::sleep(SETTLE).await;
+        let sent = script.turns.read(Vec::len);
+        release.fire();
+        (sent, ticket.receipt().await)
+    };
+    let (turn, (sent, receipt)) = nanocode_sync::join!(turn, watched);
+    turn?;
+    receipt_is(&receipt, "installed", true)?;
+    let asked = script.asked.read(Vec::len);
+    if sent != 2 || asked != 1 || receipt.waited_ms == 0 {
+        return Err(format!(
+            "a request that outgrew the window by its tool results went out before its summary: \
+             {sent} requests, {asked} summaries, {} ms waited",
+            receipt.waited_ms
+        ));
+    }
+    let last = contents(&world.last()?);
+    summarized(&last[..1], &["ASKFIRST"], &[])?;
+    if last.len() != 4 || holding(&last, "ASKFLIGHT") != [1] {
+        return Err(format!(
+            "after the wait the turn sent {}",
+            Value::from(last)
+        ));
+    }
+    session.close().await
+}
+
 async fn split_content(world: &World) -> Result<(), String> {
     let script = &world.script;
     let session = world.open(true, Host::default()).await?;
@@ -1306,6 +1401,18 @@ async fn other_writers(world: &World, note: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn kept_order(whole: &[Value]) -> Result<(), String> {
+    for (at, text) in [(1, "ASKONE"), (3, "ASKFLIGHT"), (5, "ASKLAST")] {
+        if holding(whole, text) != [at] {
+            return Err(format!(
+                "a prompt beside an install left {}",
+                Value::from(whole)
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn early_prompt(world: &World, polls: u64) -> Result<(), String> {
     let script = &world.script;
     let session = world.open(true, Host::default()).await?;
@@ -1340,14 +1447,7 @@ async fn early_prompt(world: &World, polls: u64) -> Result<(), String> {
     session.turn(LAST, "ASKLAST").await?;
     session.close().await?;
     let whole = contents(&world.last()?);
-    for (at, text) in [(1, "ASKONE"), (3, "ASKFLIGHT"), (5, "ASKLAST")] {
-        if holding(&whole, text) != [at] {
-            return Err(format!(
-                "a prompt beside an install left {}",
-                Value::from(whole)
-            ));
-        }
-    }
+    kept_order(&whole)?;
     if world.store == Store::Kv {
         return Ok(());
     }
@@ -1379,6 +1479,31 @@ async fn early_prompt(world: &World, polls: u64) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+async fn queued_prompt(world: &World) -> Result<(), String> {
+    let script = &world.script;
+    let session = world.open(true, Host::default()).await?;
+    session.turn(FIRST, "ASKFIRST").await?;
+    let release = script.hold();
+    let ticket = session.begin().await?;
+    script.asked(1).await;
+    script.plan(&[Answer::Held(SMALL)]);
+    let (reached, resume) = script.pause();
+    let mut turns = Vec::new();
+    turns.push(session.prompt("turn-one", "ASKONE").await?);
+    reached.wait().await;
+    release.fire();
+    nanocode_platform::sleep(SETTLE).await;
+    turns.push(session.prompt(FLIGHT, "ASKFLIGHT").await?);
+    resume.fire();
+    for turn in turns {
+        turn.result().await.map_err(failed("queued"))?;
+    }
+    receipt_is(&*ticket.receipt().await, "installed", true)?;
+    session.turn(LAST, "ASKLAST").await?;
+    session.close().await?;
+    kept_order(&contents(&world.last()?))
 }
 
 async fn stored_template(world: &World, changed: Host, rendered: bool) -> Result<(), String> {
@@ -1708,7 +1833,18 @@ pub(super) fn simulate(seed: u64) -> (u64, u64, Vec<String>) {
     runs.alone("listed once", Store::GateLog, listed_once);
     runs.alone("refused request", Store::GateLog, refused_request);
     runs.alone("refused fork", Store::GateLog, refused_fork);
+    runs.alone("installed input", Store::GateLog, installed_input);
     runs.alone("full window", Store::GateLog, full_window);
+    for automatic in [false, true] {
+        runs.alone(
+            &format!("full request automatic={automatic}"),
+            Store::GateLog,
+            async |world: &World| full_request(world, automatic).await,
+        );
+    }
+    for store in [Store::GateLog, Store::Kv] {
+        runs.alone("queued prompt", store, queued_prompt);
+    }
     runs.alone("split content", Store::GateLog, split_content);
     for note in [false, true] {
         runs.alone(

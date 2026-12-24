@@ -75,6 +75,23 @@ pub(crate) fn items(contents: &[Content]) -> usize {
     contents.iter().map(|content| content.parts.len()).sum()
 }
 
+fn unsent(contents: &[Content]) -> u64 {
+    let from = contents
+        .iter()
+        .rposition(|content| content.role == "model")
+        .unwrap_or(0);
+    crate::clearing::estimate_tokens(&contents[from..])
+}
+
+impl State {
+    pub(crate) fn next_input(&self) -> u64 {
+        if crate::sim::mutated(crate::sim::Mutation::UnsentUncounted) {
+            return self.prompt_tokens;
+        }
+        self.prompt_tokens.saturating_add(unsent(&self.contents))
+    }
+}
+
 fn after(contents: &[Content], items: usize) -> Vec<Content> {
     let mut left = items;
     let mut tail = Vec::new();
@@ -179,7 +196,7 @@ impl Inner {
                 transcript: None,
                 ..state.clone()
             },
-            active_context_tokens: state.prompt_tokens,
+            active_context_tokens: state.next_input(),
         })
     }
 
@@ -195,7 +212,7 @@ impl Inner {
             return Ok(());
         }
         let load = ContextLoad {
-            input: state.prompt_tokens,
+            input: state.next_input(),
             window: self.profile.get().context_window,
             trigger: self.compaction_trigger(),
         };
@@ -371,7 +388,12 @@ impl PreparedCompaction for Inner {
             self.write_transcript(live.state).await;
             let opened = self.live.get();
             let staged = self.repin(&mut next, instructions.as_deref()).await?;
-            next.prompt_tokens = self.estimated_input(&next);
+            let input_tokens = self.estimated_input(&next);
+            next.prompt_tokens =
+                match crate::sim::mutated(crate::sim::Mutation::InstalledUnsentCountedTwice) {
+                    true => input_tokens,
+                    false => input_tokens - unsent(&next.contents),
+                };
             if !crate::sim::mutated(crate::sim::Mutation::InstallUncommitted) {
                 self.commit_compaction(&next, turn, turns).await?;
             }
@@ -384,7 +406,6 @@ impl PreparedCompaction for Inner {
                     }
                 });
             }
-            let input_tokens = next.prompt_tokens;
             self.compacted(live.state, next, staged.as_ref());
             if turn.is_none() {
                 self.settled.set(live.state.clone());
