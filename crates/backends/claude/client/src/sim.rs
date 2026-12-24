@@ -10,6 +10,7 @@ pub enum Mutation {
     OpenAiIndexShiftedMessageId,
     ServedSpeedIgnored,
     ToolInputBuffered,
+    PlantedBodyUnchecked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -4899,6 +4899,7 @@ impl ClaudeFold {
                         .collect(),
                 );
                 let compaction_turn = lasting.turn.clone();
+                self.wire_body = None;
                 self.reset_cold();
                 self.container = container;
                 self.last(*lasting);
@@ -5051,6 +5052,7 @@ impl ClaudeFold {
             ));
         }
         let kept = self.messages.split_off(start);
+        self.wire_body = None;
         self.continuing = true;
         self.answered = None;
         self.rounds = 0;
@@ -5466,6 +5468,11 @@ impl ClaudeFold {
             .iter()
             .map(|message| self.kept(message.clone()))
             .collect::<Vec<_>>();
+        if from < self.messages.len()
+            && !crate::sim::mutated(crate::sim::Mutation::StoredBodyOutlivesCut)
+        {
+            self.wire_body = None;
+        }
         self.messages.splice(from..to, kept);
         self.reset_cold();
         Ok(())

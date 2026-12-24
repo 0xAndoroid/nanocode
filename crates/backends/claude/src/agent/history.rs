@@ -3110,6 +3110,18 @@ impl WireMessage for HistoryMessage {
         })
     }
 
+    fn stored_length(&self) -> Option<usize> {
+        let cleared = self.is_cleared();
+        self.0.stored(|stored| {
+            let splices = if cleared { &stored.splices[..] } else { &[] };
+            splices
+                .iter()
+                .fold(stored.length() as usize, |length, splice| {
+                    length - (splice.end - splice.start) as usize + splice.with.len()
+                })
+        })
+    }
+
     fn planned(&self) -> Option<PlannedMessage> {
         let cleared = self.is_cleared();
         if let Some(planned) = self.0.stored(|stored| {

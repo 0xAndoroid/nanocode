@@ -34,6 +34,8 @@ use crate::{
 const BASE_URL: &str = "http://model.sim/v1";
 const MAIN_MODEL: &str = "claude-sonnet-4-6";
 const FALLBACK_MODEL: &str = "claude-opus-4-8";
+const LONG_TURNS: usize = 40;
+const FILLER: &str = "The ledger lists every entry in order. ";
 const COMPACTION_CUE: &str = "Your task is to create a detailed summary of the conversation so far";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub enum RewindMutation {
     RewindAllowsCompaction,
     RewindLiveKeepsDead,
     RewindKeepsAnswered,
+    StoredBodyOutlivesCut,
 }
 
 impl RewindMutation {
@@ -55,6 +58,7 @@ impl RewindMutation {
             "rewind_allows_compaction" => Some(Self::RewindAllowsCompaction),
             "rewind_live_keeps_dead" => Some(Self::RewindLiveKeepsDead),
             "rewind_keeps_answered" => Some(Self::RewindKeepsAnswered),
+            "stored_body_outlives_cut" => Some(Self::StoredBodyOutlivesCut),
             _ => None,
         }
     }
@@ -67,6 +71,7 @@ impl RewindMutation {
             Self::RewindAllowsCompaction => "rewind_allows_compaction",
             Self::RewindLiveKeepsDead => "rewind_live_keeps_dead",
             Self::RewindKeepsAnswered => "rewind_keeps_answered",
+            Self::StoredBodyOutlivesCut => "stored_body_outlives_cut",
         }
     }
 }
@@ -74,6 +79,7 @@ impl RewindMutation {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RewindStats {
     pub cut_reopen: u64,
+    pub stored_body_cuts: u64,
     pub refusal_restores: u64,
     pub plain_latch_cuts: u64,
     pub compaction_refusals: u64,
@@ -84,6 +90,7 @@ pub struct RewindStats {
 impl RewindStats {
     pub const fn add(&mut self, other: &Self) {
         self.cut_reopen += other.cut_reopen;
+        self.stored_body_cuts += other.stored_body_cuts;
         self.refusal_restores += other.refusal_restores;
         self.plain_latch_cuts += other.plain_latch_cuts;
         self.compaction_refusals += other.compaction_refusals;
@@ -102,6 +109,9 @@ fn apply_mutation(mutation: RewindMutation) {
             nanocode::claude::sim::Mutation::RewindAllowsCompaction
         }
         RewindMutation::RewindKeepsAnswered => nanocode::claude::sim::Mutation::RewindKeepsAnswered,
+        RewindMutation::StoredBodyOutlivesCut => {
+            nanocode::claude::sim::Mutation::StoredBodyOutlivesCut
+        }
         _ => nanocode::claude::sim::Mutation::None,
     });
     nanocode_durability_core::sim::mutate(match mutation {
@@ -463,6 +473,52 @@ async fn check_cut_and_reopen(seed: u64, stats: &mut RewindStats) -> Result<u64,
     }
     stats.cut_reopen += 1;
     Ok(fnv(FNV_OFFSET, wire.as_bytes()))
+}
+
+async fn check_stored_body_after_cut(seed: u64, stats: &mut RewindStats) -> Result<u64, String> {
+    let session = format!("0190f5a2-7c1e-7000-8106-{seed:012x}");
+    let gates = Arc::new(MemoryGates::new());
+    let mock = MockClaude::new(format!("summary-{seed}"));
+    let old = format!("use port 8080 for {seed}");
+    let new = format!("use port 8081 for {seed}");
+    let next = format!("then list the ports for {seed}");
+    let sent = |asked: &str| {
+        let wire = mock
+            .asking(asked)
+            .last()
+            .map(Value::to_string)
+            .ok_or_else(|| format!("no request asked {asked:?}"))?;
+        match (wire.contains(&old), wire.contains(&new)) {
+            (false, true) => Ok(wire),
+            (kept, carried) => Err(format!(
+                "the request that asked {asked:?} after a rewind carries the cut prompt: {kept}, the new one: {carried}"
+            )),
+        }
+    };
+
+    let opened = Opened::open(&session, true, &gates, &mock).await?;
+    for turn in 0..LONG_TURNS {
+        let prompt = format!("entry {turn} {}", FILLER.repeat(100));
+        opened.turn(&format!("s1-{turn}"), &prompt).await?;
+    }
+    opened.turn("s2", &old).await?;
+    opened.close().await?;
+    rewind_before(&gates, &session, "s2")
+        .await
+        .map_err(|e| format!("stored body rewind: {e:?}"))?;
+
+    let reopened = Opened::open(&session, false, &gates, &mock).await?;
+    reopened.turn("s3", &new).await?;
+    let first = sent(&new)?;
+    drop(reopened);
+
+    let reopened = Opened::open(&session, false, &gates, &mock).await?;
+    reopened.turn("s4", &next).await?;
+    let second = sent(&next)?;
+    reopened.close().await?;
+
+    stats.stored_body_cuts += 2;
+    Ok(fnv(fnv(FNV_OFFSET, first.as_bytes()), second.as_bytes()))
 }
 
 async fn check_refusal_reopen_and_restore(
@@ -876,6 +932,8 @@ fn run_seed(seed: u64, mutation: RewindMutation) -> Result<(u64, RewindStats), S
                 nanocode_platform::sleep(Duration::from_secs(seed % 3_600)).await;
                 let d1 = check_cut_and_reopen(seed, &mut stats).await?;
                 digest = fnv(digest, &d1.to_le_bytes());
+                let stored = check_stored_body_after_cut(seed, &mut stats).await?;
+                digest = fnv(digest, &stored.to_le_bytes());
                 let d2 = check_refusal_reopen_and_restore(seed, &mut stats).await?;
                 digest = fnv(digest, &d2.to_le_bytes());
                 let d2b = check_plain_rewind_latch_transitions(seed, &mut stats).await?;

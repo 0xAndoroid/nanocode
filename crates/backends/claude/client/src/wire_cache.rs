@@ -1191,6 +1191,32 @@ fn parse_seed_head(seed: &[u8]) -> Option<(usize, u64)> {
     Some((count, print))
 }
 
+fn holds<'a, M: WireMessage>(
+    messages: &[M],
+    ends: &[u32],
+    plain: impl Fn() -> Option<&'a str>,
+    encode: &dyn Fn(&crate::Message) -> Result<String, ClaudeError>,
+) -> bool {
+    if crate::sim::mutated(crate::sim::Mutation::PlantedBodyUnchecked) {
+        return true;
+    }
+    let mut start = 0;
+    messages.iter().zip(ends).all(|(message, &end)| {
+        let range = start..end as usize;
+        start = range.end + 1;
+        match message.stored_length() {
+            Some(length) => length == range.len(),
+            None => plain()
+                .and_then(|plain| plain.get(range))
+                .is_some_and(|held| {
+                    message
+                        .encoded(false, encode)
+                        .is_ok_and(|json| *json == *held)
+                }),
+        }
+    })
+}
+
 fn next_sealed_id() -> u64 {
     NEXT_SEALED_ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -1357,6 +1383,7 @@ impl CachedBody {
         seed: &[u8],
         messages: &[M],
         chunk_store: Option<&Arc<dyn WireChunkStore>>,
+        encode: &dyn Fn(&crate::Message) -> Result<String, ClaudeError>,
     ) -> Option<Self> {
         let head = section.read(0..WIRE_BODY_HEAD.min(section.len()))?;
         let head_word = |at: usize| -> Option<usize> {
@@ -1432,6 +1459,15 @@ impl CachedBody {
                     plain_len,
                     ends_for_chunk,
                 ));
+                let plain = std::cell::OnceCell::new();
+                if !holds(
+                    &messages[first..first + count],
+                    &chunk_ends,
+                    || plain.get_or_init(|| handle.read()).as_deref(),
+                    encode,
+                ) {
+                    return (!body.sealed.is_empty()).then_some(body);
+                }
                 if !body.sealed.is_empty() {
                     body.sealed_bytes += 1;
                 }
@@ -1491,6 +1527,15 @@ impl CachedBody {
                 chunk_ends.push(u32::try_from(range.end).ok()?);
                 body.checks
                     .push(crate::message_check(plain_str.get(range.clone())?));
+            }
+            if !holds(
+                &messages[first..first + count],
+                &chunk_ends,
+                || Some(plain_str),
+                encode,
+            ) {
+                body.checks.truncate(first);
+                break;
             }
             body.sealed_ends.push(SealedEnds::from_ends(&chunk_ends));
             let id = next_sealed_id();
@@ -2281,11 +2326,12 @@ impl WireCache {
     pub(crate) fn planted_body_for_seed<M: WireMessage>(
         &self,
         messages: &[M],
+        encode: &dyn Fn(&crate::Message) -> Result<String, ClaudeError>,
     ) -> Option<CachedBody> {
         let bytes = self.planted.take()?;
         let (seed, verify) = self.seed.take()?;
         let body = if verify {
-            CachedBody::planted(&bytes, &seed, messages, self.chunk_store())
+            CachedBody::planted(&bytes, &seed, messages, self.chunk_store(), encode)
         } else {
             None
         };

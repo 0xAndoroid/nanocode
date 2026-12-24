@@ -1661,6 +1661,10 @@ pub trait WireMessage {
         None
     }
 
+    fn stored_length(&self) -> Option<usize> {
+        None
+    }
+
     fn compacted(&self) -> bool {
         self.message()
             .content
@@ -5482,7 +5486,7 @@ fn api_body<M: WireMessage>(
     };
     let mut cached = cache
         .body()
-        .or_else(|| cache.planted_body_for_seed(messages))
+        .or_else(|| cache.planted_body_for_seed(messages, &encode))
         .unwrap_or_default();
     let chunk_store = cache.chunk_store();
     let body_known = cached.known_stamped(messages, stamp);

@@ -75,6 +75,7 @@ pub enum PromptPinMutation {
     ClaudeLatestForkDropsTemplate,
     ClaudeSummaryRepins,
     ClaudeSummaryKeepsPythonCatalog,
+    ClaudePlantedBodyUnchecked,
 }
 
 impl PromptPinMutation {
@@ -102,6 +103,7 @@ impl PromptPinMutation {
         Self::ClaudeLatestForkDropsTemplate,
         Self::ClaudeSummaryRepins,
         Self::ClaudeSummaryKeepsPythonCatalog,
+        Self::ClaudePlantedBodyUnchecked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -130,6 +132,7 @@ impl PromptPinMutation {
             Self::ClaudeLatestForkDropsTemplate => "claude_latest_fork_drops_template",
             Self::ClaudeSummaryRepins => "claude_summary_repins",
             Self::ClaudeSummaryKeepsPythonCatalog => "claude_summary_keeps_python_catalog",
+            Self::ClaudePlantedBodyUnchecked => "claude_planted_body_unchecked",
         }
     }
 
@@ -163,6 +166,12 @@ impl PromptPinMutation {
                 nanocode::claude::sim::Mutation::SummaryKeepsPythonCatalog
             }
             _ => nanocode::claude::sim::Mutation::None,
+        });
+        nanocode_backend_claude_client::sim::mutate(match self {
+            Self::ClaudePlantedBodyUnchecked => {
+                nanocode_backend_claude_client::sim::Mutation::PlantedBodyUnchecked
+            }
+            _ => nanocode_backend_claude_client::sim::Mutation::None,
         });
         nanocode_backend_codex::sim::mutate(match self {
             Self::CodexPinDropsOnSettings => {
@@ -279,8 +288,14 @@ impl Wire {
                     ));
                 }
             }
-            let (live, summary) = (unmarked(live), unmarked(summary));
-            (live.is_empty() || !summary.starts_with(&live)).then(|| "messages".to_owned())
+            let (live, sent) = (unmarked(live), unmarked(summary));
+            if live.is_empty() || !sent.starts_with(&live) {
+                return Some("messages".to_owned());
+            }
+            (!summary["messages"][live.len() - 1]
+                .to_string()
+                .contains("cache_control"))
+            .then(|| "no cache breakpoint on the last sent message".to_owned())
         })
     }
 }
@@ -726,6 +741,7 @@ struct Ran {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compaction {
     No,
+    NoLong,
     Manual,
     InTurn,
 }
@@ -814,6 +830,7 @@ impl Harness<'_> {
         let from = wire.calls();
         let text = match compaction {
             Compaction::No => format!("turn {index}"),
+            Compaction::NoLong => format!("turn {index} {}", FILLER.repeat(4_000)),
             Compaction::Manual => {
                 agent
                     .compact_with_result(None)
@@ -841,7 +858,7 @@ impl Harness<'_> {
             .map_err(|error| format!("turn {index} result: {error}"))?;
         let calls = wire.calls() - from;
         match compaction {
-            Compaction::No if calls != 1 => {
+            Compaction::No | Compaction::NoLong if calls != 1 => {
                 return Err(format!("turn {index} made {calls} model calls, not 1"));
             }
             Compaction::Manual | Compaction::InTurn if calls < 2 => {
@@ -1164,7 +1181,18 @@ async fn forked(harness: &Harness<'_>, live: usize, ran: &mut Ran) -> Result<(),
             ));
         }
     }
-    let summary = harness.wire.calls();
+    harness
+        .turn(
+            SIXTH,
+            true,
+            15,
+            Compaction::NoLong,
+            nanocode_home::SessionSettings::default(),
+        )
+        .await?;
+    ran.opens += 1;
+    let live = harness.wire.calls() - 1;
+    let summary = live + 1;
     let compacted = harness
         .turn(SEVENTH, false, 13, Compaction::Manual, settings(false))
         .await?;

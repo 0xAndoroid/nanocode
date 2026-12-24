@@ -976,6 +976,7 @@ default_table='
 1 canary_prompt_pin_claude_latest_fork_drops_template canary:8 --scenario prompt_pin --mutation claude_latest_fork_drops_template
 1 canary_prompt_pin_claude_summary_repins canary:8 --scenario prompt_pin --mutation claude_summary_repins
 1 canary_prompt_pin_claude_summary_keeps_python_catalog canary:8 --scenario prompt_pin --mutation claude_summary_keeps_python_catalog
+1 canary_prompt_pin_claude_planted_body_unchecked canary:8 --scenario prompt_pin --mutation claude_planted_body_unchecked
 1 pi_unlisted_tools pass --scenario pi_unlisted_tools
 1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
 1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread
@@ -1239,6 +1240,7 @@ default_table='
 1 canary_rewind_allows_compaction canary:4 --scenario rewind --mutation rewind_allows_compaction
 1 canary_rewind_live_keeps_dead canary:4 --scenario rewind --mutation rewind_live_keeps_dead
 1 canary_rewind_keeps_answered canary:4 --scenario rewind --mutation rewind_keeps_answered
+1 canary_rewind_stored_body_outlives_cut canary:4 --scenario rewind --mutation stored_body_outlives_cut
 1 canary_prompt_cache_pi_google_raw_thoughts_echoed canary:8 --scenario prompt_cache --mutation pi_google_raw_thoughts_echoed
 1 canary_prompt_cache_pi_google_session_id_omitted canary:8 --scenario prompt_cache --mutation pi_google_session_id_omitted
 1 canary_prompt_cache_pi_prompt_file_dropped canary:8 --scenario prompt_cache --mutation pi_prompt_file_dropped
