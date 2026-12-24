@@ -2244,6 +2244,159 @@ mod pyrepl_tests {
         });
     }
 
+    const PARALLEL_READS: u64 = 3;
+
+    #[derive(Default)]
+    struct ReverseReads {
+        started: AtomicU64,
+        finished: AtomicU64,
+        ready: std::sync::atomic::AtomicBool,
+    }
+
+    impl FunctionHandler for ReverseReads {
+        fn call<'a>(
+            &'a self,
+            name: &'a str,
+            input: Value,
+            _context: ToolContext<'a>,
+        ) -> HostFuture<'a, Result<Value, String>> {
+            Box::pin(async move {
+                if name == "ready" {
+                    self.ready.store(true, Ordering::Release);
+                    return Ok(json!({"content": []}));
+                }
+                let position = self.started.fetch_add(1, Ordering::AcqRel);
+                while self.finished.load(Ordering::Acquire) != PARALLEL_READS - 1 - position {
+                    nanocode_platform::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                self.finished.fetch_add(1, Ordering::AcqRel);
+                let path = input["file_path"].as_str().ok_or("no path")?;
+                Ok(json!({"content": [{
+                    "type": "input_image", "detail": "high", "file_id": format!("file-{path}"),
+                }]}))
+            })
+        }
+    }
+
+    #[test]
+    fn a_cell_stopped_early_labels_its_images_in_call_order() {
+        #[derive(Clone, Copy, Debug)]
+        enum Stop {
+            Interrupt,
+            Cancel,
+            Reset,
+        }
+        let home = temp_dir("stopped");
+        let context = test_pyrepl_context(&home, allow());
+        run_async(async {
+            for (stop, says) in [
+                (Stop::Interrupt, "The user interrupted this command"),
+                (Stop::Cancel, "Python execution cancelled"),
+                (Stop::Reset, "Python session reset"),
+            ] {
+                let handler = Arc::new(ReverseReads::default());
+                let tool = |name: &str| {
+                    FunctionTool::new(name, name, json!({"type": "object"}), handler.clone())
+                        .content_results(true)
+                        .parallel_tool_calls(true)
+                };
+                let tools = Tools::builder()
+                    .without_defaults()
+                    .tool(tool("Read"))
+                    .tool(tool("ready"))
+                    .build()
+                    .unwrap();
+                let runtime =
+                    ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
+                let code = format!(
+                    "
+import time
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor({PARALLEL_READS}) as pool:
+    list(pool.map(lambda i: tools.Read(file_path=f'page-{{i}}'), range({PARALLEL_READS})))
+tools.ready()
+while True:
+    try:
+        time.sleep(30)
+    except BaseException:
+        if {}: raise
+",
+                    if matches!(stop, Stop::Reset) {
+                        "False"
+                    } else {
+                        "True"
+                    }
+                );
+                let mut input = json!({"code": code});
+                if matches!(stop, Stop::Reset) {
+                    input["timeout"] = json!(1);
+                }
+                let input = input.to_string();
+                let session = nanocode_platform::uuid_v4().to_string();
+                let mut observer = RecordingObserver::new();
+                let cell = async {
+                    let context =
+                        OwnedToolContext::new("test", &session, "call", Arc::default(), 4096);
+                    let cell = runtime
+                        .execute_code_owned_with_updates(&input, context, &mut observer)
+                        .await;
+                    handler.ready.store(true, Ordering::Release);
+                    cell
+                };
+                let halt = async {
+                    while !handler.ready.load(Ordering::Acquire) {
+                        nanocode_platform::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    nanocode_platform::sleep(std::time::Duration::from_millis(50)).await;
+                    match stop {
+                        Stop::Interrupt => runtime.control().preempt_turn().await,
+                        Stop::Cancel => runtime.control().cancel().await,
+                        Stop::Reset => {}
+                    }
+                };
+                let limit = std::time::Duration::from_secs(20);
+                let (cell, ()) =
+                    nanocode_platform::timeout(limit, nanocode_sync::future::join(cell, halt))
+                        .await
+                        .unwrap_or_else(|_| panic!("{stop:?} did not end the cell"));
+                let cell = cell.unwrap();
+                assert!(!cell.success);
+                let text = text_of(&cell.output);
+                assert!(text.contains(says), "{stop:?}: {text}");
+                let ToolOutputBody::Content(items) = &cell.output else {
+                    panic!("{stop:?} dropped the images: {text}");
+                };
+                let shown: Vec<String> = items[1..]
+                    .iter()
+                    .map(|item| match item {
+                        nanocode_tool_contracts::ToolOutputContent::InputText { text } => {
+                            text.clone()
+                        }
+                        nanocode_tool_contracts::ToolOutputContent::InputImageFile {
+                            file_id,
+                            ..
+                        } => file_id.clone(),
+                        other => panic!("unexpected item {other:?}"),
+                    })
+                    .collect();
+                let expected: Vec<String> = observer
+                    .started
+                    .iter()
+                    .filter(|(_, name, _)| name == "Read")
+                    .enumerate()
+                    .flat_map(|(index, (_, _, input))| {
+                        let path = input["file_path"].as_str().unwrap();
+                        [
+                            format!("[attachment {}: Read \"{path}\"]", index + 1),
+                            format!("file-{path}"),
+                        ]
+                    })
+                    .collect();
+                assert_eq!(shown, expected, "{stop:?}");
+            }
+        });
+    }
+
     #[derive(Default)]
     struct EchoHandler(AtomicU64);
     impl FunctionHandler for EchoHandler {

@@ -1,7 +1,7 @@
 use crate::{
     CodeModeToolset, MCP_DISPATCH_TOOL, ToolContext, ToolOutputBody, ToolOutputContent,
     code_mode::CellGuard,
-    code_mode_description::{normalize_python_identifier, python_tool_alias},
+    code_mode_description::{image_reader, normalize_python_identifier, python_tool_alias},
     embedded::{
         CodeModeObserver, CodeModeUpdate, NestedToolCall, NestedToolRoute, OwnedToolContext,
     },
@@ -12,7 +12,13 @@ use nanocode_io::{
 use nanocode_sync::{InOrder, StreamExt as _};
 use nanocode_tool_contracts::ToolReceipt;
 use serde_json::{Value, json};
-use std::{collections::HashMap, ffi::OsString, io, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
+    io,
+    sync::Arc,
+    time::Duration,
+};
 
 const MAX_TOOL_DESCRIPTION_BYTES: usize = 512;
 const TOOL_OBSERVATION_TAG: &str = "__nanocode_tool_observation__";
@@ -622,6 +628,10 @@ impl Policy {
         }
     }
 
+    const fn started(&self) -> u64 {
+        self.sequence + self.dispatches
+    }
+
     fn completed(&mut self, success: bool) {
         let Some(guard) = self.guard else {
             return;
@@ -928,15 +938,93 @@ struct InFlightOutcome<S> {
     response_line: Vec<u8>,
     completion: Completion,
     success: bool,
-    attachments: Vec<ToolOutputContent>,
+    order: u64,
+    attachments: CallAttachments,
     receipts: Vec<Arc<dyn ToolReceipt>>,
 }
+
+pub(super) struct CallAttachments {
+    name: String,
+    path: Option<String>,
+    items: Vec<ToolOutputContent>,
+}
+
+const MAX_READ_DOCUMENTS: usize = 4;
+pub(super) const MAX_UNFINISHED_IMAGES: usize = 20;
 
 #[derive(Default)]
 pub(super) struct BridgeOutput {
     pub(super) calls: Vec<NestedToolCall>,
-    pub(super) attachments: Vec<ToolOutputContent>,
+    pub(super) attachments: BTreeMap<u64, CallAttachments>,
     pub(super) receipts: Vec<Arc<dyn ToolReceipt>>,
+}
+
+pub(super) fn attach(
+    text: String,
+    calls: BTreeMap<u64, CallAttachments>,
+    max_images: usize,
+    redact: impl Fn(String) -> String,
+) -> ToolOutputBody {
+    if calls.is_empty() {
+        return ToolOutputBody::Text(text);
+    }
+    let labelled = calls.len() > 1;
+    let mut content = vec![ToolOutputContent::InputText { text }];
+    let (mut position, mut images, mut documents) = (0_usize, 0_usize, 0_usize);
+    for CallAttachments { name, path, items } in calls.into_values() {
+        let source = match path {
+            Some(path) if labelled => format!("{name} {}", Value::String(redact(path))),
+            _ => name.clone(),
+        };
+        for item in items {
+            let omitted = match &item {
+                ToolOutputContent::InputImage { .. } | ToolOutputContent::InputImageFile { .. } => {
+                    images += 1;
+                    images > max_images
+                }
+                ToolOutputContent::InputFile { .. } if name == "Read" => {
+                    documents += 1;
+                    documents > MAX_READ_DOCUMENTS
+                }
+                _ => false,
+            };
+            if omitted {
+                continue;
+            }
+            position += 1;
+            if labelled {
+                content.push(ToolOutputContent::InputText {
+                    text: format!("[attachment {position}: {source}]"),
+                });
+            }
+            content.push(item);
+        }
+    }
+    let omitted = images.saturating_sub(max_images);
+    if omitted > 0 {
+        content.push(ToolOutputContent::InputText {
+            text: format!(
+                "[{omitted} more image(s) from inner calls not shown: a call that did not finish shows at most {max_images} images]"
+            ),
+        });
+    }
+    let omitted = documents.saturating_sub(MAX_READ_DOCUMENTS);
+    if omitted > 0 {
+        content.push(ToolOutputContent::InputText {
+            text: format!(
+                "[{omitted} more PDF document(s) from inner Read calls not shown: one call shows at most {MAX_READ_DOCUMENTS} documents; read fewer PDFs per call]"
+            ),
+        });
+    }
+    ToolOutputBody::Content(content)
+}
+
+fn attachment_path(name: &str, arguments: &Value) -> Option<String> {
+    let field = match name {
+        "read" | "view_pdf" => "path",
+        _ => image_reader(name)?,
+    };
+    arguments.get(field)?.as_str().map(str::to_owned)
 }
 
 pub(super) struct BridgeCallContext<'a> {
@@ -1051,7 +1139,9 @@ where
                         !transport_uncertain
                     }
                 };
-                output.attachments.extend(outcome.attachments);
+                if !outcome.attachments.items.is_empty() {
+                    output.attachments.insert(outcome.order, outcome.attachments);
+                }
                 let delivered = if finished.is_some() {
                     false
                 } else {
@@ -1251,6 +1341,7 @@ where
         return None;
     }
     let call_id = policy.start(&context.call_id, route);
+    let order = policy.started();
     let admission = match call_ctx.session_context.foreground(&context.session_id) {
         Some(owner) => match owner.nested(&context.call_id, &call_id, context.turn_id.as_deref()) {
             Ok(work) => Some(work),
@@ -1321,8 +1412,12 @@ where
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
                 .is_some_and(|meta| meta["forward_file_attachments"] == true);
-        let (text_output, attachments) =
-            extract_body_text_and_attachments(&output.output, forward_files);
+        let (text_output, items) = extract_body_text_and_attachments(&output.output, forward_files);
+        let attachments = CallAttachments {
+            path: attachment_path(&canonical_name, &arguments),
+            name: mcp_name.clone().unwrap_or_else(|| canonical_name.clone()),
+            items,
+        };
         let reply = if output.success {
             json!({
                 "ok": true,
@@ -1390,6 +1485,7 @@ where
             response_line: format!("{reply}\n").into_bytes(),
             completion,
             success,
+            order,
             attachments,
             receipts,
         }
@@ -1437,8 +1533,41 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    const PARALLEL_READS: usize = 4;
+
+    fn image(image_url: String) -> ToolOutputContent {
+        ToolOutputContent::InputImage {
+            image_url,
+            detail: nanocode_types_core::ImageDetail::High,
+        }
+    }
+
+    fn document(file_data: String) -> ToolOutputContent {
+        ToolOutputContent::InputFile {
+            file_data,
+            filename: None,
+            detail: None,
+        }
+    }
+
+    fn flat(body: ToolOutputBody) -> Vec<String> {
+        let ToolOutputBody::Content(items) = body else {
+            panic!("expected attachments");
+        };
+        items
+            .into_iter()
+            .map(|item| match item {
+                ToolOutputContent::InputText { text } => text,
+                ToolOutputContent::InputImage { image_url, .. } => image_url,
+                ToolOutputContent::InputFile { file_data, .. } => file_data,
+                other => panic!("unexpected item {other:?}"),
+            })
+            .collect()
+    }
+
     struct MockToolset {
         calls: AtomicUsize,
+        reads_done: AtomicUsize,
         mcp: bool,
         search: bool,
     }
@@ -1476,8 +1605,24 @@ mod tests {
             context: ToolContext<'a>,
         ) -> ToolCallFuture<'a, ToolOutput> {
             assert!(context.deferred_output());
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let earlier = self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
+                if name == "Read" {
+                    let path = input["file_path"].as_str().expect("a path");
+                    if path != "alone.png" {
+                        while self.reads_done.load(Ordering::SeqCst) != PARALLEL_READS - 1 - earlier
+                        {
+                            nanocode_platform::sleep(Duration::from_millis(1)).await;
+                        }
+                        self.reads_done.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let url = format!("https://files.test/{path}");
+                    if path.ends_with(".pdf") {
+                        return ToolOutput::content(vec![document(url)])
+                            .with_metadata(json!({"forward_file_attachments": true}));
+                    }
+                    return ToolOutput::content(vec![image(url)]);
+                }
                 if name == MCP_DISPATCH_TOOL {
                     if input["query"] == "disconnect"
                         || input["arguments"]["failure"] == "transport"
@@ -1581,6 +1726,7 @@ mod tests {
             Self {
                 tools: Arc::new(MockToolset {
                     calls: AtomicUsize::new(0),
+                    reads_done: AtomicUsize::new(0),
                     mcp,
                     search,
                 }),
@@ -2170,6 +2316,95 @@ print(json.dumps({"deterministic": deterministic, "count": len(parallel), "first
             );
             assert_eq!(bridge.calls(), 32);
         });
+    }
+
+    #[test]
+    fn parallel_media_keeps_call_order_and_names_its_file() {
+        runtime().block_on(async {
+            let mut bridge = Bridge::new();
+            bridge
+                .run_python(&format!(
+                    "
+from concurrent.futures import ThreadPoolExecutor
+paths = [f'q{{i}}.{{(\"png\", \"pdf\")[i % 2]}}' for i in range({PARALLEL_READS})]
+with ThreadPoolExecutor({PARALLEL_READS}) as pool:
+    list(pool.map(lambda path: tools.Read(file_path=path), paths))
+print('null')
+"
+                ))
+                .await;
+            let paths = |inputs: Vec<&Value>| -> Vec<String> {
+                inputs
+                    .into_iter()
+                    .map(|input| input["file_path"].as_str().expect("a path").to_owned())
+                    .collect()
+            };
+            let called = paths(bridge.observer.inputs.iter().collect());
+            let mut finished = paths(bridge.output.calls.iter().map(|call| &call.input).collect());
+            finished.reverse();
+            assert_eq!(finished, called);
+
+            let mut expected = vec!["out".to_owned()];
+            for (index, path) in called.iter().enumerate() {
+                expected.push(format!("[attachment {}: Read \"{path}\"]", index + 1));
+                expected.push(format!("https://files.test/{path}"));
+            }
+            let attachments = std::mem::take(&mut bridge.output.attachments);
+            let body = attach("out".into(), attachments, usize::MAX, |path| path);
+            assert_eq!(flat(body), expected);
+
+            let mut bridge = Bridge::new();
+            bridge
+                .run_python("tools.Read(file_path='alone.png'); print('null')")
+                .await;
+            let attachments = std::mem::take(&mut bridge.output.attachments);
+            let body = attach("out".into(), attachments, usize::MAX, |path| path);
+            assert_eq!(flat(body), ["out", "https://files.test/alone.png"]);
+        });
+    }
+
+    #[test]
+    fn attachment_limits_and_labels() {
+        let calls = |name: &str, count: usize, item: fn(String) -> ToolOutputContent| {
+            (0..count)
+                .map(|index| {
+                    let call = CallAttachments {
+                        name: name.to_owned(),
+                        path: Some(format!("{index}")),
+                        items: vec![item(format!("{index}"))],
+                    };
+                    (index as u64, call)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let items = |body: ToolOutputBody| {
+            let flat = flat(body);
+            let labels = flat.iter().filter(|text| text.starts_with("[attachment"));
+            (
+                labels.count(),
+                flat.last().expect("the output text").clone(),
+            )
+        };
+        let same = |path: String| path;
+
+        let (shown, last) = items(attach(String::new(), calls("Read", 6, document), 1, same));
+        assert_eq!(shown, MAX_READ_DOCUMENTS);
+        assert!(last.starts_with("[2 more PDF document(s)"), "{last}");
+        let (shown, last) = items(attach(String::new(), calls("read", 6, document), 1, same));
+        assert_eq!((shown, last.as_str()), (6, "5"));
+        let (shown, last) = items(attach(String::new(), calls("Read", 6, image), 5, same));
+        assert_eq!(shown, 5);
+        assert!(last.starts_with("[1 more image(s)"), "{last}");
+
+        let mut secret = calls("Read", 2, image);
+        secret.get_mut(&0).expect("the first call").path = Some("/tmp/a\"b\\c.png".to_owned());
+        let body = attach(String::new(), secret, usize::MAX, |path| {
+            path.replace("a\"b\\c", "[REDACTED]")
+        });
+        assert_eq!(
+            flat(body)[1],
+            "[attachment 1: Read \"/tmp/[REDACTED].png\"]"
+        );
     }
 
     #[test]

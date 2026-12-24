@@ -182,7 +182,7 @@ fn read_whole_pdf(
             file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
         },
     ])
-    .with_metadata(json!({"kind":"pdf","bytes":bytes.len()})))
+    .with_metadata(json!({"kind":"pdf","bytes":bytes.len(),"forward_file_attachments":true})))
 }
 
 fn read_pdf(

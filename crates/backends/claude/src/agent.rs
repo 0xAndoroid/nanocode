@@ -34,6 +34,8 @@ mod factory;
 mod facts;
 mod history;
 pub(crate) use async_tools::detached;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use durable_prompt_tests::test_runtime;
 pub(crate) use facts::prepend_context;
 pub(crate) use history::{json_words, packed_index, scan};
 pub(crate) mod images;
@@ -10686,7 +10688,7 @@ mod durable_prompt_tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn test_runtime() -> nanocode_executor::Runtime {
+    pub(crate) fn test_runtime() -> nanocode_executor::Runtime {
         nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()

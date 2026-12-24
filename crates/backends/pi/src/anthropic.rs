@@ -371,6 +371,7 @@ fn build_request_inner(
             }
             PiMessage::ToolResult { .. } => {
                 let mut result_blocks: Vec<Value> = Vec::new();
+                let mut failed_media: Vec<Value> = Vec::new();
                 while idx < messages.len() {
                     let PiMessage::ToolResult {
                         tool_call_id,
@@ -381,7 +382,10 @@ fn build_request_inner(
                     else {
                         break;
                     };
-                    let inner = convert_tool_result_content(content);
+                    let mut inner = convert_tool_result_content(content);
+                    if *is_error && let Value::Array(blocks) = &mut inner {
+                        failed_media.extend(blocks.extract_if(.., |block| block["type"] != "text"));
+                    }
                     let mut block = Map::new();
                     block.insert("type".to_owned(), Value::String("tool_result".to_owned()));
                     block.insert(
@@ -395,6 +399,7 @@ fn build_request_inner(
                     result_blocks.push(Value::Object(block));
                     idx += 1;
                 }
+                result_blocks.extend(failed_media);
                 if !result_blocks.is_empty() {
                     if let Some((role, existing)) = wire_messages.last_mut()
                         && *role == "user"
@@ -1143,5 +1148,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn failed_tool_results_hold_only_text() {
+        let text = |text: &str| PiContent::Text {
+            text: text.to_owned(),
+        };
+        let image = |data: &str| PiContent::Image {
+            mime_type: "image/png".to_owned(),
+            data: data.to_owned(),
+        };
+        let result = |id: &str, content, is_error| PiMessage::ToolResult {
+            tool_call_id: id.to_owned(),
+            tool_name: "python".to_owned(),
+            content,
+            is_error,
+        };
+        let messages = [
+            result("image", vec![text("hung"), image("QQ==")], true),
+            result(
+                "pdf",
+                vec![
+                    text("raised"),
+                    PiContent::File {
+                        mime_type: PDF_MIME_TYPE.to_owned(),
+                        data: "JVBERi0=".to_owned(),
+                        filename: None,
+                    },
+                ],
+                true,
+            ),
+            result("fine", vec![text("shown"), image("Qg==")], false),
+        ];
+        let body = build_request_uncached(
+            "claude-opus-5-5",
+            "",
+            &messages,
+            &[],
+            Thinking::Medium,
+            16_384,
+            false,
+            AnthropicRequestOptions {
+                headless: true,
+                cache_retention: CacheRetention::Short,
+            },
+        );
+        let png = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        assert_eq!(
+            body["messages"],
+            json!([{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "image", "is_error": true,
+                    "content": [{"type": "text", "text": "hung"}]},
+                {"type": "tool_result", "tool_use_id": "pdf", "is_error": true,
+                    "content": [{"type": "text", "text": "raised"}]},
+                {"type": "tool_result", "tool_use_id": "fine",
+                    "content": [{"type": "text", "text": "shown"}, png("Qg==")]},
+                png("QQ=="),
+                {"type": "document", "source": {
+                    "type": "base64", "media_type": "application/pdf", "data": "JVBERi0=",
+                }},
+            ]}])
+        );
     }
 }

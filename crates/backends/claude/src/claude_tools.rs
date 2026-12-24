@@ -18,8 +18,6 @@ use nanocode_tool_host::{
 };
 use serde_json::{Value, json};
 
-const SURFACED_DOCUMENTS: usize = 4;
-const SURFACED_IMAGES: usize = 20;
 const HELD_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_HELD_ERRORS: u32 = 15;
 
@@ -930,49 +928,34 @@ fn nested_call(call: &NestedToolCall, input: Value, structured_result: Value) ->
     Value::Object(fields)
 }
 
+fn unattached_reads(execution: &CodeModeExecution) -> usize {
+    let has_image = |items: &[ToolOutputContent]| {
+        items
+            .iter()
+            .any(|item| matches!(item, ToolOutputContent::InputImage { .. }))
+    };
+    let images_attached =
+        matches!(&execution.output, ToolOutputBody::Content(items) if has_image(items));
+    execution
+        .nested_calls
+        .iter()
+        .filter(|call| call.name == "Read")
+        .filter(|call| match &call.output {
+            ToolOutputBody::Content(items) => {
+                (!images_attached && has_image(items))
+                    || items
+                        .iter()
+                        .any(|item| matches!(item, ToolOutputContent::InputFile { .. }))
+            }
+            ToolOutputBody::Text(_) => false,
+        })
+        .count()
+}
+
 async fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
     nanocode_image::prepare_output_images(&mut execution.output).await;
     execution.prepare_nested_images().await;
-    let emitted_images = match &execution.output {
-        ToolOutputBody::Content(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                ToolOutputContent::InputImage { image_url, .. } => Some(image_url.clone()),
-                _ => None,
-            })
-            .collect::<std::collections::HashSet<_>>(),
-        ToolOutputBody::Text(_) => std::collections::HashSet::new(),
-    };
-    let mut seen_images = emitted_images;
-    let images = execution
-        .nested_calls
-        .iter()
-        .filter(|call| call.name == "Read")
-        .filter_map(|call| match &call.output {
-            ToolOutputBody::Content(items) => Some(items),
-            ToolOutputBody::Text(_) => None,
-        })
-        .flatten()
-        .filter(|item| match item {
-            ToolOutputContent::InputImage { image_url, .. } => {
-                seen_images.insert(image_url.clone())
-            }
-            _ => false,
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let documents = execution
-        .nested_calls
-        .iter()
-        .filter(|call| call.name == "Read")
-        .filter_map(|call| match &call.output {
-            ToolOutputBody::Content(items) => Some(items),
-            ToolOutputBody::Text(_) => None,
-        })
-        .flatten()
-        .filter(|item| matches!(item, ToolOutputContent::InputFile { .. }))
-        .cloned()
-        .collect::<Vec<_>>();
+    let unattached = unattached_reads(&execution);
     let calls = execution
         .nested_calls
         .iter_mut()
@@ -1030,35 +1013,17 @@ async fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeTo
                 .map(|notification| json!({"type": "text", "text": notification.text})),
         );
     }
-    if !images.is_empty() {
-        if let ToolResultContent::Text(text) = &mut reply.content {
-            let text = match std::mem::take(text) {
-                text if text.is_empty() => "(no text output)".to_owned(),
-                text => text,
-            };
-            reply.content = ToolResultContent::Blocks(vec![json!({"type": "text", "text": text})]);
-        }
-        if let ToolResultContent::Blocks(blocks) = &mut reply.content {
-            let omitted = images.len().saturating_sub(SURFACED_IMAGES);
-            blocks.extend(images.into_iter().take(SURFACED_IMAGES).map(block));
-            if omitted > 0 {
-                blocks.push(json!({"type": "text", "text": format!("[{omitted} more image(s) from inner Read calls not shown — an exec result surfaces at most {SURFACED_IMAGES} images; read fewer images per call]")}));
+    if unattached > 0 {
+        let notice = format!(
+            "[{unattached} image(s) or PDF(s) from inner Read calls not shown: the machine that ran them has an older Nanocode build; call Read directly on each file to see it]"
+        );
+        match &mut reply.content {
+            ToolResultContent::Text(text) => {
+                text.push('\n');
+                text.push_str(&notice);
             }
-        }
-    }
-    if !documents.is_empty() {
-        if let ToolResultContent::Text(text) = &mut reply.content {
-            let text = match std::mem::take(text) {
-                text if text.is_empty() => "(no text output)".to_owned(),
-                text => text,
-            };
-            reply.content = ToolResultContent::Blocks(vec![json!({"type": "text", "text": text})]);
-        }
-        if let ToolResultContent::Blocks(blocks) = &mut reply.content {
-            let omitted = documents.len().saturating_sub(SURFACED_DOCUMENTS);
-            blocks.extend(documents.into_iter().take(SURFACED_DOCUMENTS).map(block));
-            if omitted > 0 {
-                blocks.push(json!({"type": "text", "text": format!("[{omitted} more PDF document(s) from inner Read calls not shown \u{2014} an exec result surfaces at most {SURFACED_DOCUMENTS} documents; read fewer PDFs per call]")}));
+            ToolResultContent::Blocks(blocks) => {
+                blocks.push(json!({"type": "text", "text": notice}))
             }
         }
     }
@@ -1199,6 +1164,7 @@ fn recursive_schema(schema: &Value) -> bool {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod python_tool_tests {
     use super::*;
+    use crate::agent::test_runtime;
 
     #[test]
     fn claude_advertises_native_python_tool_with_no_js_exec() {
@@ -1253,5 +1219,145 @@ mod python_tool_tests {
         );
         assert!(!runtime.supports_parallel_tool_calls("python"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct DiskFiles;
+
+    type FileFuture<'a, T> =
+        nanocode_process_contracts::ProcessFuture<'a, std::result::Result<T, String>>;
+
+    impl nanocode_process_contracts::FileHost for DiskFiles {
+        fn read<'a>(&'a self, path: &'a std::path::Path) -> FileFuture<'a, Option<String>> {
+            Box::pin(async move {
+                std::fs::read_to_string(path)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            })
+        }
+
+        fn write<'a>(&'a self, _: &'a std::path::Path, _: &'a str) -> FileFuture<'a, ()> {
+            Box::pin(async { Err("read-only".to_owned()) })
+        }
+
+        fn remove<'a>(&'a self, _: &'a std::path::Path) -> FileFuture<'a, ()> {
+            Box::pin(async { Err("read-only".to_owned()) })
+        }
+    }
+
+    fn flat(reply: &ClaudeToolReply) -> Vec<String> {
+        let ToolResultContent::Blocks(blocks) = &reply.content else {
+            panic!("expected blocks");
+        };
+        blocks
+            .iter()
+            .map(|block| match block["type"].as_str() {
+                Some("text") => block["text"].as_str().expect("text").to_owned(),
+                Some("document") => block["source"]["data"].as_str().expect("data").to_owned(),
+                other => panic!("unexpected block {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_python_cell_labels_the_pdfs_both_read_tools_return() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-claude-pdf-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let pdf = |name: &str| format!("%PDF-1.4\n% {name}\n%%EOF\n");
+        for name in ["a.pdf", "b.pdf"] {
+            std::fs::write(dir.join(name), pdf(name)).expect("write a PDF");
+        }
+        let mut context = nanocode_home::SessionContext::from_process_env(
+            dir.clone(),
+            nanocode_home::SessionSettings::default(),
+            nanocode_home::SessionShell::System(nanocode_home::shell::default_shell_path().into()),
+            Some(Arc::new(|_, _| Ok(()))),
+        );
+        context.pyrepl = nanocode_code_mode::code_mode::pyrepl::discover_pyrepl_bin(
+            &context.environment,
+        )
+        .map(|executable| nanocode_home::Python {
+            worker: nanocode_home::PythonWorker {
+                executable,
+                lease: nanocode_home::PythonLease::Session,
+            },
+            host: Arc::new(nanocode_process::NativePythonHost),
+        });
+        let context = Arc::new(context);
+        let host = crate::host_tools::host_file_tools(
+            dir.clone(),
+            Arc::new(DiskFiles),
+            Arc::clone(&context),
+        )
+        .expect("host file tools");
+        let native =
+            crate::defaults::hand_tools(dir.clone(), Arc::clone(&context)).expect("hand tools");
+        test_runtime().block_on(async {
+            for tools in [native, host] {
+                let runtime =
+                    ToolRuntime::new_with_tools(&dir, Vec::new(), &tools, Arc::clone(&context));
+                let session = nanocode_platform::uuid_v4().to_string();
+                let code = format!(
+                    "for name in ['a.pdf', 'b.pdf']: tools.Read(file_path={:?} + '/' + name)",
+                    dir.to_str().expect("a UTF-8 path")
+                );
+                let execution = runtime
+                    .execute_code_owned(
+                        &json!({"code": code}).to_string(),
+                        OwnedToolContext::new("test", &session, "call", Arc::default(), 4096),
+                    )
+                    .await
+                    .expect("python cell");
+                let reply = code_reply(execution, "call").await;
+                let mut expected = vec!["(no output)".to_owned()];
+                for (index, name) in ["a.pdf", "b.pdf"].into_iter().enumerate() {
+                    let path = json!(dir.join(name));
+                    expected.push(format!("[attachment {}: Read {path}]", index + 1));
+                    expected.push(nanocode_sys::base64::STANDARD.encode(pdf(name)));
+                }
+                assert_eq!(flat(&reply), expected);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    #[test]
+    fn media_an_older_hand_left_in_its_nested_calls_is_reported() {
+        let read = |item: Value| {
+            json!({
+                "call_id": "call/code-1", "name": "Read", "input": {}, "success": true,
+                "started_after_ns": 0, "duration_ns": 1, "structured_result": null,
+                "output": [item],
+            })
+        };
+        let pdf = read(
+            json!({"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="}),
+        );
+        let image = read(json!({"type": "input_image", "image_url": PNG, "detail": "high"}));
+        let reply = |output: Value, calls: Value| {
+            let execution = serde_json::from_value(
+                json!({"cell": null, "output": output, "success": true, "nested_calls": calls}),
+            )
+            .expect("an execution");
+            test_runtime()
+                .block_on(code_reply(execution, "call"))
+                .content
+        };
+        let ToolResultContent::Text(text) = reply(json!("done"), json!([pdf, image])) else {
+            panic!("expected text");
+        };
+        assert!(text.starts_with("done\n[2 image(s) or PDF(s)"), "{text}");
+        let shown = json!([
+            {"type": "input_text", "text": "done"},
+            {"type": "input_image", "image_url": PNG, "detail": "high"},
+        ]);
+        let ToolResultContent::Blocks(blocks) = reply(shown, json!([image])) else {
+            panic!("expected blocks");
+        };
+        assert_eq!(blocks.len(), 2);
     }
 }

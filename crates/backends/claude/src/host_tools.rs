@@ -237,8 +237,9 @@ impl HostFileTool {
                 },
             ],
         };
-        Ok(crate::claude_output::media(content)
-            .with_metadata(json!({"kind": "pdf", "bytes": bytes.len()})))
+        Ok(crate::claude_output::media(content).with_metadata(json!({
+            "kind": "pdf", "bytes": bytes.len(), "forward_file_attachments": true,
+        })))
     }
 
     async fn read_image(&self, input: &Value, path: &Path) -> Result<ToolOutput, String> {

@@ -10,13 +10,13 @@ mod worker;
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use super::bridge::{
-        BOOTSTRAP_PY, BridgeCallContext, BridgeCatalog, BridgeListener, BridgeOutput, Policy,
-        serve_bridge,
+        BOOTSTRAP_PY, BridgeCallContext, BridgeCatalog, BridgeListener, BridgeOutput,
+        CallAttachments, MAX_UNFINISHED_IMAGES, Policy, attach, serve_bridge,
     };
     use super::worker::{Deadline, Worker};
     use crate::code_mode::{CellGuard, failed};
     use std::{
-        collections::HashMap,
+        collections::{BTreeMap, HashMap},
         ffi::{OsStr, OsString},
         fs::{self, OpenOptions},
         io,
@@ -524,6 +524,10 @@ mod native {
                     Ok(None)
                 }
             };
+            let redact = |path: String| {
+                let (path, _) = host.redact(&session_context, &extra_env, path.as_bytes(), &[]);
+                String::from_utf8_lossy(&path).into_owned()
+            };
             let exit_status = match result {
                 Ok(Some(status)) => {
                     if let Some(guard) = &mut client {
@@ -542,11 +546,12 @@ mod native {
                             Ok(Err(error)) => format!("(the output could not be read: {error})"),
                             Err(error) => format!("(the output could not be read: {error})"),
                         };
-                        return interrupted(
+                        let execution = interrupted(
                             nanocode_platform::elapsed(started).as_secs_f64(),
                             Some((captured, stop)),
                             nested.calls,
                         );
+                        return unfinished(execution, nested.attachments, redact);
                     }
                     let message = if result.is_err() {
                         interrupted_timeout(
@@ -562,11 +567,12 @@ mod native {
                             .to_owned()
                     };
                     let _ = child.wait().await;
-                    return CodeModeExecution::failed(
+                    let execution = CodeModeExecution::failed(
                         nanocode_platform::elapsed(started).as_secs_f64(),
                         &message,
                         nested.calls,
                     );
+                    return unfinished(execution, nested.attachments, redact);
                 }
             };
             let timed_out = exit_status
@@ -575,11 +581,12 @@ mod native {
             if timed_out
                 && let Some(stop) = self.stop_worker(&directory, &mut worker, deadline).await
             {
-                return CodeModeExecution::failed(
+                let execution = CodeModeExecution::failed(
                     nanocode_platform::elapsed(started).as_secs_f64(),
                     &timeout_message(&session_context, stop.timed_out(), client_timeout),
                     nested.calls,
                 );
+                return unfinished(execution, nested.attachments, redact);
             }
             worker.active = false;
             let written = matches!(write_stdin.await, Ok(true));
@@ -603,7 +610,7 @@ mod native {
                     status.code().unwrap_or(1)
                 }
                 Err(error) => {
-                    return CodeModeExecution {
+                    let execution = CodeModeExecution {
                         cell: None,
                         output: ToolOutputBody::Text(format!("pyrepl wait failed: {error}")),
                         success: false,
@@ -611,6 +618,7 @@ mod native {
                         notifications: Vec::new(),
                         truncated: false,
                     };
+                    return unfinished(execution, nested.attachments, redact);
                 }
             };
 
@@ -637,14 +645,7 @@ mod native {
             if timed_out {
                 text = timeout_message(&session_context, text, client_timeout);
             }
-            let output = if nested.attachments.is_empty() {
-                ToolOutputBody::Text(text)
-            } else {
-                let mut content = Vec::with_capacity(nested.attachments.len() + 1);
-                content.push(ToolOutputContent::InputText { text });
-                content.extend(nested.attachments);
-                ToolOutputBody::Content(content)
-            };
+            let output = attach(text, nested.attachments, usize::MAX, redact);
 
             CodeModeExecution {
                 cell: None,
@@ -704,6 +705,18 @@ mod native {
                 }
             }
         }
+    }
+
+    fn unfinished(
+        mut execution: CodeModeExecution,
+        attachments: BTreeMap<u64, CallAttachments>,
+        redact: impl Fn(String) -> String,
+    ) -> CodeModeExecution {
+        if let ToolOutputBody::Text(text) = &mut execution.output {
+            let text = std::mem::take(text);
+            execution.output = attach(text, attachments, MAX_UNFINISHED_IMAGES, redact);
+        }
+        execution
     }
 
     fn interrupted(
