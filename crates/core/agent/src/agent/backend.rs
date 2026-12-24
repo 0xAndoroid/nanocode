@@ -476,6 +476,7 @@ pub mod sim {
         ReopenedTurnsKept,
         StaleInstalled,
         ThresholdReattempted,
+        AttemptOutlivesInstall,
         TicketUsageDropped,
         TurnWaitsForSummary,
     }

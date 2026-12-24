@@ -629,6 +629,13 @@ impl<B: PreparedCompaction> Compactor<B> {
         })
     }
 
+    fn replaced(&self) {
+        self.turns.set(Vec::new());
+        if !mutated(Mutation::AttemptOutlivesInstall) {
+            self.attempted.set(None);
+        }
+    }
+
     fn finish(&self, ticket: &Arc<Ticket<B>>, outcome: CompactionOutcome) {
         let state = &ticket.state;
         if let CompactionOutcome::Installed(_) = &outcome {
@@ -636,7 +643,7 @@ impl<B: PreparedCompaction> Compactor<B> {
                 id: state.id.clone(),
                 usage: state.usage.get().cloned().unwrap_or_default(),
             }));
-            self.turns.set(Vec::new());
+            self.replaced();
         }
         self.phase.update(|phase| {
             assert!(
@@ -800,7 +807,20 @@ impl<B: PreparedCompaction> Compactor<B> {
         }) && !mutated(Mutation::ThresholdReattempted)
     }
 
-    pub async fn foreground(&self) -> Foreground<'_, B> {
+    pub async fn foreground<T>(
+        &self,
+        replace: impl Future<Output = Result<T>> + MaybeSend,
+    ) -> Result<T> {
+        let foreground = self.begin_foreground().await;
+        let replaced = replace.await;
+        if replaced.is_ok() {
+            self.replaced();
+        }
+        drop(foreground);
+        replaced
+    }
+
+    async fn begin_foreground(&self) -> Foreground<'_, B> {
         loop {
             let open = self.phase.update(|phase| {
                 let open = phase
@@ -826,12 +846,10 @@ impl<B: PreparedCompaction> Compactor<B> {
     }
 }
 
-#[must_use]
-pub struct Foreground<'a, B: PreparedCompaction>(&'a Compactor<B>);
+struct Foreground<'a, B: PreparedCompaction>(&'a Compactor<B>);
 
 impl<B: PreparedCompaction> Drop for Foreground<'_, B> {
     fn drop(&mut self) {
-        self.0.turns.set(Vec::new());
         self.0.phase.set(Phase::Idle);
     }
 }
