@@ -13,6 +13,7 @@ const CLEARED: &str = "[Old tool result content cleared]";
 const ROUNDS: u64 = 5;
 const LOW_LIMIT: u64 = 100;
 const HIGH_TOKENS: u64 = 200;
+const WINDOW: u64 = 150;
 
 fn overflow_response() -> Response {
     let body = json!({
@@ -293,6 +294,15 @@ fn check_compaction_counted(
                     event.kind
                 ));
             }
+            AgentEventKind::AssistantDelta | AgentEventKind::ReasoningSummaryDelta
+                if compacting =>
+            {
+                return Err(format!(
+                    "antigravity_compaction_streamed: the compaction published {:?} {}",
+                    event.kind,
+                    event.payload.get()
+                ));
+            }
             _ => {}
         }
         let called = match event.data() {
@@ -325,8 +335,9 @@ async fn run_direct_compact_overflow(
     session: &str,
 ) -> Result<(), String> {
     let (session_store, facts) = media.open(store).await?;
-    let rt = runtime(
-        Arc::new(OverflowSender(Arc::clone(&wire))),
+    let rt = runtime_on(
+        harness(Arc::new(OverflowSender(Arc::clone(&wire))), true)
+            .context_window_tokens(Some(WINDOW)),
         session_store,
         facts,
         big_tools()?,
@@ -353,20 +364,22 @@ async fn run_direct_compact_overflow(
     while let Some(event) = events.try_recv() {
         seen.push(event);
     }
-    let compacted = seen
-        .iter()
-        .any(|event| event.kind == AgentEventKind::ModelCompactionCompleted);
     check_compaction_counted(&seen, done.usage())?;
-    crate::prompt_cache::check_compaction_usage(
-        "antigravity_compaction_usage_raw",
-        &seen,
-        &crate::prompt_cache::CompactionTokens {
-            input: 900,
-            cached: 600,
-            cache_write: 0,
-            output: 40,
-        },
-    )?;
+    let installed = agent
+        .last_compaction()
+        .map_err(|error| format!("last direct compact: {error}"))?
+        .ok_or("direct compaction overflow installed nothing")?;
+    let usage = installed.usage.reported();
+    let reported = (
+        usage.input_tokens(),
+        usage.cached_input_tokens(),
+        usage.output_tokens(),
+    );
+    if reported != (900, 600, 40) {
+        return Err(format!(
+            "a prepared compaction reported (input, cached, output) = {reported:?}"
+        ));
+    }
     agent
         .shutdown()
         .await
@@ -374,7 +387,7 @@ async fn run_direct_compact_overflow(
     if done.final_message != DONE {
         return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
     }
-    if !compacted || !wire.saw_summary.load(Ordering::Acquire) {
+    if !wire.saw_summary.load(Ordering::Acquire) {
         return Err("direct compaction overflow did not complete with summary".to_owned());
     }
     if !wire.saw_dropped_compact.load(Ordering::Acquire) {
@@ -405,10 +418,6 @@ async fn run_rejected_compaction(
         .build()
         .await
         .map_err(|error| format!("spawn rejected compact: {error}"))?;
-    agent
-        .set_auto_compact_token_limit(Some(LOW_LIMIT))
-        .await
-        .map_err(|error| format!("set compact limit: {error}"))?;
     let result = agent
         .prompt(PromptRequest::new("Run rejected compaction").request_id(REJECTED_COMPACT_TURN))
         .await
@@ -506,7 +515,6 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     }
 
     let wire = Arc::new(OverflowWire::default());
-    wire.report_tokens.store(HIGH_TOKENS, Ordering::Release);
     wire.truncate_summary.store(true, Ordering::Release);
     let media = super::media(seed, &clock);
     let (ended, result) = epoch(

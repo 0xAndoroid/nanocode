@@ -1,8 +1,8 @@
-use nanocode_agent_core::{ModelSelection, Thinking};
+use nanocode_agent_core::{ModelSelection, Thinking, compaction::InstalledCompaction};
 use nanocode_backend_antigravity_client::{Content, FunctionCall, Part};
 use nanocode_durability::facts::{
     Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
-    IntentTarget, Marker, ModelOut, Seen, TurnStatus,
+    IntentTarget, Marker, ModelOut, Seen, TailTurn, TurnStatus,
 };
 use nanocode_tool_host::{ToolOutput, context_steps::ContextStepHeader, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,7 @@ pub enum AntigravityDecision {
         after: Vec<Content>,
     },
     Compacting(Compaction),
+    CompactingTail(Box<TailCompaction>),
     Appended {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<ContextStepHeader>,
@@ -96,6 +97,53 @@ impl Compaction {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Tail {
+    installed: InstalledCompaction,
+    contents: Vec<Content>,
+    turns: Vec<TailTurn>,
+}
+
+impl Tail {
+    pub(crate) const fn new(
+        installed: InstalledCompaction,
+        contents: Vec<Content>,
+        turns: Vec<TailTurn>,
+    ) -> Self {
+        Self {
+            installed,
+            contents,
+            turns,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TailCompaction {
+    compaction: Compaction,
+    installed: InstalledCompaction,
+    tail: Vec<Content>,
+    tail_turns: Vec<TailTurn>,
+}
+
+impl TailCompaction {
+    pub(crate) fn new(compaction: Compaction, tail: Tail) -> Self {
+        Self {
+            compaction,
+            installed: tail.installed,
+            tail: tail.contents,
+            tail_turns: tail.turns,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Replacing {
+    compaction: Compaction,
+    tail: Vec<Content>,
+    installed: Option<InstalledCompaction>,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Summary {
     pub(crate) text: String,
@@ -128,7 +176,9 @@ pub struct AntigravityFold {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompted: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    compacting: Option<Compaction>,
+    compacting: Option<Replacing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installed: Option<InstalledCompaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instruction_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,6 +386,7 @@ pub(crate) struct Resumed {
     pub(crate) requests: Vec<String>,
     pub(crate) steers: Vec<(String, String)>,
     pub(crate) instruction_revision: Option<u64>,
+    pub(crate) installed: Option<InstalledCompaction>,
 }
 
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
@@ -398,7 +449,7 @@ fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
 
 impl DurableFold for AntigravityFold {
     const FAMILY: &'static str = crate::harness::FAMILY;
-    const FORMAT: u32 = 5;
+    const FORMAT: u32 = 6;
     type Decision = AntigravityDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, AntigravityDecision>) -> Result<(), FoldError> {
@@ -550,6 +601,7 @@ impl AntigravityFold {
                 .chain(requested(&self.contents))
                 .collect(),
             instruction_revision: self.instruction_revision,
+            installed: self.installed.clone(),
         }
     }
 
@@ -649,7 +701,7 @@ impl AntigravityFold {
         nanocode_durability::facts::RewindError,
     > {
         use nanocode_durability::facts::RewindError;
-        if rewinding.decides(&["compacting"]) {
+        if rewinding.decides(&["compacting", "compacting_tail"]) {
             return Err(RewindError::Refused(
                 "a compaction since that turn rewrote the context a rewind would cut".into(),
             ));
@@ -657,6 +709,7 @@ impl AntigravityFold {
         let nanocode_durability::facts::Rewinding {
             current,
             boundary,
+            tail,
             turn,
             ..
         } = rewinding;
@@ -670,7 +723,10 @@ impl AntigravityFold {
                 RewindError::Refused("Antigravity contents outgrow u32 entries".into())
             })
         };
-        let (from, to) = (boundary.contents.len(), current.contents.len());
+        let (from, to) = (
+            tail.unwrap_or(boundary.contents.len()),
+            current.contents.len(),
+        );
         if from > to {
             return Err(RewindError::Refused(
                 "the Antigravity contents are shorter than they were before that turn".into(),
@@ -829,7 +885,12 @@ impl AntigravityFold {
     }
 
     fn install(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<bool, FoldError> {
-        let Some(compaction) = self.compacting.take() else {
+        let Some(Replacing {
+            compaction,
+            tail,
+            installed,
+        }) = self.compacting.take()
+        else {
             return Ok(false);
         };
         if !self.ready() {
@@ -839,11 +900,17 @@ impl AntigravityFold {
             ));
         }
         let summary: Summary = decode(seq, "compaction summary", out.response)?;
-        self.contents = vec![Content::user(vec![Part::text(summary.text)])];
+        self.contents = std::iter::once(Content::user(vec![Part::text(summary.text)]))
+            .chain(tail)
+            .collect();
+        self.installed = installed;
         self.settled.clear();
         self.raw.clear();
         if let Some(counters) = summary.counters {
             self.counters = Some(counters);
+            if let Some(revision) = counters.instruction_revision {
+                self.instruction_revision = Some(revision);
+            }
         }
         if let Some(counters) = &mut self.counters {
             counters.context_step = 0;
@@ -1097,18 +1164,35 @@ impl AntigravityFold {
                 self.place();
                 Ok(())
             }
-            AntigravityDecision::Compacting(compaction) => {
-                if self.compacting.is_some() {
-                    return Err(rejected(seq, "an antigravity compaction began twice"));
-                }
-                self.compacting = Some(compaction.clone());
-                Ok(())
-            }
+            AntigravityDecision::Compacting(compaction) => self.replace(
+                seq,
+                Replacing {
+                    compaction: compaction.clone(),
+                    tail: Vec::new(),
+                    installed: None,
+                },
+            ),
+            AntigravityDecision::CompactingTail(tailed) => self.replace(
+                seq,
+                Replacing {
+                    compaction: tailed.compaction.clone(),
+                    tail: tailed.tail.clone(),
+                    installed: Some(tailed.installed.clone()),
+                },
+            ),
             AntigravityDecision::Template(pinned) => {
                 self.template = Some(pinned.clone());
                 Ok(())
             }
         }
+    }
+
+    fn replace(&mut self, seq: u64, replacing: Replacing) -> Result<(), FoldError> {
+        if self.compacting.is_some() {
+            return Err(rejected(seq, "an antigravity compaction began twice"));
+        }
+        self.compacting = Some(replacing);
+        Ok(())
     }
 
     fn appended(

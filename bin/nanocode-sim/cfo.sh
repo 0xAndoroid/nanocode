@@ -510,6 +510,33 @@ default_table='
 1 canary_antigravity_request_budget_ignored canary:8 --scenario antigravity_durable --mutation antigravity_request_budget_ignored
 1 canary_antigravity_budget_exhausted_retryable canary:8 --scenario antigravity_durable --mutation antigravity_budget_exhausted_retryable
 1 canary_antigravity_facts_persist_advances canary:8 --scenario antigravity_durable --mutation antigravity_facts_persist_advances
+1 canary_antigravity_prepared_tail_dropped canary:8 --scenario antigravity_durable --mutation antigravity_prepared_tail_dropped
+1 canary_antigravity_tail_turns_unmarked canary:8 --scenario antigravity_durable --mutation antigravity_tail_turns_unmarked
+1 canary_antigravity_tail_turns_unread canary:8 --scenario antigravity_durable --mutation antigravity_tail_turns_unread
+1 canary_antigravity_requests_pass_cut canary:8 --scenario antigravity_durable --mutation antigravity_requests_pass_cut
+1 canary_antigravity_install_only_when_idle canary:8 --scenario antigravity_durable --mutation antigravity_install_only_when_idle
+1 canary_antigravity_install_uncommitted canary:8 --scenario antigravity_durable --mutation antigravity_install_uncommitted
+1 canary_antigravity_prepare_writes_fact canary:8 --scenario antigravity_durable --mutation antigravity_prepare_writes_fact
+1 canary_antigravity_summary_uses_live_pin canary:8 --scenario antigravity_durable --mutation antigravity_summary_uses_live_pin
+1 canary_antigravity_cut_splits_content canary:8 --scenario antigravity_durable --mutation antigravity_cut_splits_content
+1 canary_antigravity_attempt_outlives_install canary:8 --scenario antigravity_durable --mutation antigravity_attempt_outlives_install
+1 canary_antigravity_ticket_usage_in_turn canary:8 --scenario antigravity_durable --mutation antigravity_ticket_usage_in_turn
+1 canary_antigravity_install_beside_turn canary:8 --scenario antigravity_durable --mutation antigravity_install_beside_turn
+1 canary_antigravity_admission_unguarded canary:8 --scenario antigravity_durable --mutation antigravity_admission_unguarded
+1 canary_antigravity_fork_refusal_raised canary:8 --scenario antigravity_durable --mutation antigravity_fork_refusal_raised
+1 canary_antigravity_unfinished_turn_ignored canary:8 --scenario antigravity_durable --mutation antigravity_unfinished_turn_ignored
+1 canary_antigravity_unfinished_install_unread canary:8 --scenario antigravity_durable --mutation antigravity_unfinished_install_unread
+1 canary_antigravity_stale_installed canary:8 --scenario antigravity_durable --mutation antigravity_stale_installed
+1 canary_antigravity_threshold_reattempted canary:8 --scenario antigravity_durable --mutation antigravity_threshold_reattempted
+1 canary_antigravity_ticket_usage_dropped canary:8 --scenario antigravity_durable --mutation antigravity_ticket_usage_dropped
+1 canary_antigravity_turn_waits_for_summary canary:8 --scenario antigravity_durable --mutation antigravity_turn_waits_for_summary
+1 canary_antigravity_empty_summary_installed canary:8 --scenario antigravity_durable --mutation antigravity_empty_summary_installed
+1 canary_antigravity_unreported_spend_exact canary:8 --scenario antigravity_durable --mutation antigravity_unreported_spend_exact
+1 canary_antigravity_install_keeps_notice canary:8 --scenario antigravity_durable --mutation antigravity_install_keeps_notice
+1 canary_antigravity_rendered_not_live canary:8 --scenario antigravity_durable --mutation antigravity_rendered_not_live
+1 canary_antigravity_shutdown_keeps_ticket canary:8 --scenario antigravity_durable --mutation antigravity_shutdown_keeps_ticket
+1 canary_antigravity_unresolved_install_keeps_driver canary:8 --scenario antigravity_durable --mutation antigravity_unresolved_install_keeps_driver
+1 canary_antigravity_dropped_session_compacts canary:8 --scenario antigravity_durable --mutation antigravity_dropped_session_compacts
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress

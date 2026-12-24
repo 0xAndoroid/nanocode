@@ -1,0 +1,19 @@
+installed {"id":"01a1cd0d-dc00-7004-b0e0-d116d334a9c7","usage":{"exact":{"input_tokens":700,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":720,"estimated_cost":{"usd":"0.0024","input_usd":"0.0021","cached_input_usd":"0","cache_write_input_usd":"0","output_usd":"0.0003","service_tier":"standard"},"cost_status":"estimated_from_usage"}}}
+turn turn-one finished=true
+turn turn-cancelled finished=true
+turn turn-flight finished=true
+turn turn-last finished=true
+request "ASKFIRST"
+content {"role":"user","parts":[{"text":"<CONTEXT_SUMMARY>\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\n\nThis summary was generated at 2026-11-12T00:00:00Z.\n\n# User Requests\nThe following were the most recent user requests in chronological order:\n1. ASKFIRST\n\n# Previous Session Summary:\nPREPAREDSUMMARY-1\n</CONTEXT_SUMMARY>"}]}
+content {"role":"user","parts":[{"text":"<USER_REQUEST>\nASKONE\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-12T00:00:00Z.\n</ADDITIONAL_METADATA>"}]}
+content {"role":"model","parts":[{"text":"weighing it","thought":true},{"text":"reply-2","thoughtSignature":"c2lnbmVk"}]}
+content {"role":"user","parts":[{"text":"<USER_REQUEST>\nASKCANCEL\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-12T00:00:00Z.\n</ADDITIONAL_METADATA>"}]}
+content {"role":"user","parts":[{"text":"<USER_REQUEST>\nASKFLIGHT\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-12T00:00:00Z.\n</ADDITIONAL_METADATA>"}]}
+content {"role":"model","parts":[{"functionCall":{"name":"prepared_look","args":{"n":4}},"thoughtSignature":"c2lnbmVkY2FsbA=="},{"functionCall":{"name":"prepared_wait","args":{"n":4}},"thoughtSignature":"c2lnbmVkY2FsbA=="}]}
+content {"role":"user","parts":[{"functionResponse":{"name":"prepared_look","response":{"output":"prepared_look finished xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}},{"functionResponse":{"name":"prepared_wait","response":{"output":"prepared_wait finished xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}}]}
+content {"role":"user","parts":[{"text":"<USER_REQUEST>\nSTEERMARK take the short way\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-12T00:00:02Z.\n</ADDITIONAL_METADATA>"}]}
+content {"role":"model","parts":[{"functionCall":{"name":"prepared_look","args":{"n":5}},"thoughtSignature":"c2lnbmVkY2FsbA=="},{"functionCall":{"name":"prepared_wait","args":{"n":5}},"thoughtSignature":"c2lnbmVkY2FsbA=="}]}
+content {"role":"user","parts":[{"functionResponse":{"name":"prepared_look","response":{"output":"prepared_look finished xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}},{"functionResponse":{"name":"prepared_wait","response":{"output":"prepared_wait finished xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}}]}
+content {"role":"model","parts":[{"text":"weighing it","thought":true},{"text":"reply-6","thoughtSignature":"c2lnbmVk"}]}
+content {"role":"user","parts":[{"text":"<USER_REQUEST>\nASKLAST\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-12T00:00:02Z.\n</ADDITIONAL_METADATA>"}]}
+content {"role":"model","parts":[{"text":"weighing it","thought":true},{"text":"reply-7","thoughtSignature":"c2lnbmVk"}]}

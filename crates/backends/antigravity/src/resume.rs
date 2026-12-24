@@ -2,6 +2,7 @@ use crate::driver::{Inner, Progress, State, Turn};
 use crate::fold::{AntigravityFold, Resumed};
 use nanocode_agent_core::{Result, input::Prompt};
 use nanocode_backend_antigravity_client::{Content, Part};
+use nanocode_durability::facts::TailTurn;
 use std::sync::Arc;
 
 const SETTINGS_CHANGE: &str = "<USER_SETTINGS_CHANGE>";
@@ -74,6 +75,7 @@ impl Inner {
             executions: counters.executions,
             operation: None,
             progress: Progress::default(),
+            installed: resumed.installed,
         };
         let round = resumed.round.map(|round| {
             round
@@ -163,23 +165,29 @@ impl Inner {
         turn: &str,
         state: &State,
         within: bool,
+        turns: Vec<TailTurn>,
     ) -> Result<()> {
         if self.config.facts.is_none() {
             return Ok(());
         }
         let keep = self.profile.get().max_user_requests;
-        let kept = &state.requests[state.requests.len().saturating_sub(keep)..];
-        let summary = match state.contents.as_slice() {
-            [content] if !crate::sim::mutated(crate::sim::Mutation::FactsCompactionSpliced) => {
-                match content.parts.as_slice() {
-                    [part] if *part == Part::text(part.text.clone().unwrap_or_default()) => {
-                        part.text.clone()
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
+        let summarized = match crate::sim::mutated(crate::sim::Mutation::RequestsPassCut) {
+            true => &state.requests,
+            false => crate::fold::inherited(&state.requests, &state.contents),
         };
+        let kept = &summarized[summarized.len().saturating_sub(keep)..];
+        let tail = crate::compaction::tail_of(state, turns);
+        let summary = state
+            .contents
+            .split_first()
+            .filter(|(_, rest)| tail.is_some() || rest.is_empty())
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsCompactionSpliced))
+            .and_then(|(content, _)| match content.parts.as_slice() {
+                [part] if *part == Part::text(part.text.clone().unwrap_or_default()) => {
+                    part.text.clone()
+                }
+                _ => None,
+            });
         let Some(summary) = summary else {
             self.fact_requests(turn, kept).await?;
             return self.sync_facts(turn, &state.contents).await;
@@ -201,8 +209,15 @@ impl Inner {
                 "missing compaction template".into(),
             )
         })?;
-        self.fact_summary(turn, template, (summary, counters), kept.to_vec(), within)
-            .await
+        self.fact_summary(
+            turn,
+            template,
+            (summary, counters),
+            kept.to_vec(),
+            within,
+            tail,
+        )
+        .await
     }
 
     pub(crate) async fn close_folded_round(&self) -> Result<()> {

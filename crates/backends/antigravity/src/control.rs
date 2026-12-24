@@ -2,7 +2,7 @@ use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, pro
 use crate::turn::{effort, is_rate_limited};
 use nanocode_agent_core::{
     ExecutionPolicyDisposition, NanocodeError, Result, SteerPriority, TurnResult, TurnUsage,
-    backend::{BackendPrompt, BackendPromptRoute, BackendTurn, CompactionResult},
+    backend::{BackendPrompt, BackendPromptRoute, BackendTurn},
     events::{AgentEventKind, AgentEventPublisher},
     input::Prompt,
 };
@@ -209,6 +209,10 @@ impl Inner {
     }
 
     pub(crate) async fn admit(self: &Arc<Self>, request: BackendPrompt) -> Result<BackendTurn> {
+        let _admitting = match crate::sim::mutated(crate::sim::Mutation::AdmissionUnguarded) {
+            true => None,
+            false => Some(self.admissions.admit().await),
+        };
         if self.life() != OPEN {
             return Err(stopped());
         }
@@ -401,7 +405,7 @@ impl Inner {
         })
     }
 
-    async fn run_turn(&self, turn: &Turn, prompt: &Prompt) -> Result<TurnResult> {
+    async fn run_turn(self: &Arc<Self>, turn: &Turn, prompt: &Prompt) -> Result<TurnResult> {
         let started = nanocode_platform::now();
         let result = self
             .origin(Some(Arc::clone(&turn.host_context)))
@@ -413,7 +417,7 @@ impl Inner {
         result
     }
 
-    async fn attempt(&self, turn: &Turn, prompt: &Prompt) -> Result<TurnResult> {
+    async fn attempt(self: &Arc<Self>, turn: &Turn, prompt: &Prompt) -> Result<TurnResult> {
         let Some(owner) = &self.config.durable else {
             if turn.cancel.is_fired() {
                 return Err(NanocodeError::TurnCancelled);
@@ -425,7 +429,7 @@ impl Inner {
             self.config.nano.begin_turn();
             self.emit_started(turn, prompt);
             let ended = self.run(turn, prompt, self.settled_state()).await;
-            return self.settle_local(ended).await;
+            return self.settle_local(turn, ended).await;
         };
         if turn.cancel.is_fired() {
             if crate::sim::mutated(crate::sim::Mutation::CancelAdmissionSkipsAttempt) {
@@ -572,7 +576,7 @@ impl Inner {
         );
     }
 
-    async fn run(&self, turn: &Turn, prompt: &Prompt, state: State) -> Ended {
+    async fn run(self: &Arc<Self>, turn: &Turn, prompt: &Prompt, state: State) -> Ended {
         let work = Box::pin(self.turn(state, prompt, turn, &turn.id));
         let signals = Box::pin(select(
             Box::pin(turn.cancel.wait()),
@@ -623,13 +627,19 @@ impl Inner {
         }
     }
 
-    async fn settle_local(&self, ended: Ended) -> Result<TurnResult> {
+    fn keep_turn(&self, turn: &Turn, state: State) {
+        self.compactor
+            .turn_ended(&turn.id, crate::compaction::items(&state.contents));
+        self.save(&state);
+        self.settled.set(state);
+    }
+
+    async fn settle_local(&self, turn: &Turn, ended: Ended) -> Result<TurnResult> {
         let mut state = self.load();
         match ended {
             Ended::Finished(Ok(done)) => {
                 state.settle();
-                self.save(&state);
-                self.settled.set(state);
+                self.keep_turn(turn, state);
                 Ok(TurnResult {
                     boundary: Some(self.boundary()),
                     ..done
@@ -638,8 +648,7 @@ impl Inner {
             Ended::Finished(Err(error)) => {
                 state.close_calls([]);
                 state.settle();
-                self.save(&state);
-                self.settled.set(state);
+                self.keep_turn(turn, state);
                 Err(error)
             }
             Ended::Cancelled | Ended::Stopped => {
@@ -648,8 +657,7 @@ impl Inner {
                 }
                 state.close_calls([]);
                 state.settle();
-                self.save(&state);
-                self.settled.set(state);
+                self.keep_turn(turn, state);
                 Err(match ended {
                     Ended::Cancelled => NanocodeError::TurnCancelled,
                     _ => NanocodeError::TurnStopped,
@@ -731,8 +739,7 @@ impl Inner {
         match written {
             Ok(result) => {
                 if keep {
-                    self.save(&state);
-                    self.settled.set(state);
+                    self.keep_turn(turn, state);
                 }
                 result.map(|done| TurnResult {
                     boundary: Some(self.boundary()),
@@ -1423,12 +1430,19 @@ impl Inner {
         {
             return Ok(());
         }
+        let compaction = match crate::sim::mutated(crate::sim::Mutation::ShutdownKeepsTicket) {
+            true => None,
+            false => self.compactor.close(),
+        };
         for turn in self.turns.get().values() {
             turn.accepting.store(false, Ordering::SeqCst);
             turn.stop.fire();
             if let Some(gate) = turn.events.attempt_gate() {
                 gate.invalidate();
             }
+        }
+        if let Some(compaction) = compaction {
+            compaction.receipt().await;
         }
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let job: crate::driver::Job = Box::new(move || {
@@ -1472,96 +1486,6 @@ impl Inner {
             return Ok(());
         }
         owner.discard_unused().await.map_err(agent_error)
-    }
-
-    pub(crate) async fn queue_compaction(
-        self: &Arc<Self>,
-        instructions: Option<String>,
-    ) -> Result<Option<CompactionResult>> {
-        let (sender, receiver) = nanocode_sync::oneshot::channel();
-        let inner = Arc::clone(self);
-        let job: crate::driver::Job = Box::new(move || {
-            Box::pin(
-                async move { drop(sender.send(inner.compaction(instructions.as_deref()).await)) },
-            )
-        });
-        if self.jobs.send(job).is_err() {
-            return Err(stopped());
-        }
-        receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
-    }
-
-    async fn compaction(&self, instructions: Option<&str>) -> Result<Option<CompactionResult>> {
-        if self.life() != OPEN {
-            return Err(stopped());
-        }
-        let mut state = self.settled_state();
-        if state.contents.is_empty() {
-            return Ok(None);
-        }
-        let events = self.config.events.clone();
-        let Some(owner) = &self.config.durable else {
-            let result = self
-                .compaction_origin(None)
-                .scope(self.compact(
-                    &mut state,
-                    &events,
-                    crate::turn::Cut::Manual {
-                        id: None,
-                        instructions,
-                    },
-                ))
-                .await?;
-            self.save(&state);
-            self.settled.set(state);
-            return Ok(Some(result));
-        };
-        let (id, admission) = owner
-            .admit_automatic_typed::<_, Value, Value>(
-                candidate_id("compact"),
-                &json!({"provider": crate::harness::FAMILY, "kind": "compact"}),
-            )
-            .await
-            .map_err(agent_error)?
-            .into_parts();
-        match admission {
-            Admission::Completed { .. } => return Ok(None),
-            Admission::Failed { error, .. } => {
-                return Err(NanocodeError::ReplayedExecutionFailed(error));
-            }
-            Admission::Cancelled => return Err(NanocodeError::TurnCancelled),
-            Admission::Accepted | Admission::Pending => {}
-        }
-        if let Err(error) = owner.begin_attempt(id.clone()).await {
-            self.retire(owner, &id).await;
-            return Err(agent_error(error));
-        }
-        let result = self
-            .compaction_origin(Some(Arc::from(id.as_str())))
-            .scope(self.compact(
-                &mut state,
-                &events,
-                crate::turn::Cut::Manual {
-                    id: Some(&id),
-                    instructions,
-                },
-            ))
-            .await;
-        if let Err(error) = &result {
-            if error.execution_policy_disposition().is_some() {
-                self.stop();
-                return result.map(Some);
-            }
-            let message = error.to_string();
-            let settled = self.settled_state();
-            if let Err(error) = self
-                .write(&settled, |payload| owner.fail(id.clone(), payload, message))
-                .await?
-            {
-                return Err(self.recover_failure(owner, id, agent_error(error)).await);
-            }
-        }
-        result.map(Some)
     }
 
     pub(crate) async fn append_notice(

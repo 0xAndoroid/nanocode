@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 pub(crate) const CLEARED: &str = "[Old tool result content cleared]";
 const MIN_CLEARABLE_CHARS: u64 = 64;
 
-fn estimate_text_tokens(text: &str) -> u64 {
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     let units = if text.is_ascii() {
         text.len()
     } else {
@@ -107,6 +107,27 @@ fn response_media_tokens(parts: &[nanocode_backend_antigravity_client::Part]) ->
             }
         })
         .fold(0u64, u64::saturating_add)
+}
+
+pub(crate) fn estimate_tokens(contents: &[Content]) -> u64 {
+    contents
+        .iter()
+        .flat_map(|content| content.parts.iter())
+        .map(|part| {
+            let mut tokens = response_media_tokens(std::slice::from_ref(part));
+            for text in [&part.text, &part.thought_signature].into_iter().flatten() {
+                tokens += estimate_text_tokens(text);
+            }
+            if let Some(call) = &part.function_call {
+                tokens += estimate_text_tokens(&call.args.to_string());
+            }
+            if let Some(response) = &part.function_response {
+                tokens += estimate_text_tokens(&response.response.to_string());
+                tokens += response_media_tokens(&response.parts);
+            }
+            tokens
+        })
+        .sum()
 }
 
 fn clearable_positions(contents: &[Content]) -> (Vec<(usize, usize)>, Vec<u64>) {

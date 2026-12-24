@@ -14,6 +14,22 @@ pub struct Environment<'a> {
     pub messaging: bool,
 }
 
+pub(crate) enum Layout {
+    Exact,
+    Around { before: String, after: String },
+}
+
+impl Layout {
+    pub(crate) fn render(&self, instructions: Option<&str>) -> String {
+        let text = instructions.unwrap_or_default();
+        match self {
+            Self::Exact => text.to_owned(),
+            Self::Around { before, after } if text.trim().is_empty() => format!("{before}{after}"),
+            Self::Around { before, after } => format!("{before}\n{text}{after}"),
+        }
+    }
+}
+
 pub(crate) fn relocate(system: &mut String, prior: &str, workspace: &str) {
     let location =
         |path: &str| format!("Active Workspaces:\n- {path}\nCommand Working Directory: {path}\n");

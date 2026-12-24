@@ -7,10 +7,12 @@ mod compact_resume;
 mod defaults;
 mod delegation;
 mod environment;
+mod losing;
 mod notices;
 mod output;
 mod placement;
 mod prefix;
+pub(crate) mod prepared;
 mod priority;
 mod providers;
 mod read_image;
@@ -150,10 +152,37 @@ pub enum AntigravityMutation {
     RequestBudgetIgnored,
     BudgetExhaustedRetryable,
     FactsPersistAdvances,
+    PreparedTailDropped,
+    TailTurnsUnmarked,
+    TailTurnsUnread,
+    RequestsPassCut,
+    InstallOnlyWhenIdle,
+    InstallUncommitted,
+    PrepareWritesFact,
+    SummaryUsesLivePin,
+    CutSplitsContent,
+    AttemptOutlivesInstall,
+    TicketUsageInTurn,
+    InstallBesideTurn,
+    AdmissionUnguarded,
+    ForkRefusalRaised,
+    UnfinishedTurnIgnored,
+    UnfinishedInstallUnread,
+    StaleInstalled,
+    ThresholdReattempted,
+    TicketUsageDropped,
+    TurnWaitsForSummary,
+    EmptySummaryInstalled,
+    UnreportedSpendExact,
+    InstallKeepsNotice,
+    RenderedNotLive,
+    ShutdownKeepsTicket,
+    UnresolvedInstallKeepsDriver,
+    DroppedSessionCompacts,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 76] = [
+    const ALL: [Self; 103] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -230,6 +259,33 @@ impl AntigravityMutation {
         Self::RequestBudgetIgnored,
         Self::BudgetExhaustedRetryable,
         Self::FactsPersistAdvances,
+        Self::PreparedTailDropped,
+        Self::TailTurnsUnmarked,
+        Self::TailTurnsUnread,
+        Self::RequestsPassCut,
+        Self::InstallOnlyWhenIdle,
+        Self::InstallUncommitted,
+        Self::PrepareWritesFact,
+        Self::SummaryUsesLivePin,
+        Self::CutSplitsContent,
+        Self::AttemptOutlivesInstall,
+        Self::TicketUsageInTurn,
+        Self::InstallBesideTurn,
+        Self::AdmissionUnguarded,
+        Self::ForkRefusalRaised,
+        Self::UnfinishedTurnIgnored,
+        Self::UnfinishedInstallUnread,
+        Self::StaleInstalled,
+        Self::ThresholdReattempted,
+        Self::TicketUsageDropped,
+        Self::TurnWaitsForSummary,
+        Self::EmptySummaryInstalled,
+        Self::UnreportedSpendExact,
+        Self::InstallKeepsNotice,
+        Self::RenderedNotLive,
+        Self::ShutdownKeepsTicket,
+        Self::UnresolvedInstallKeepsDriver,
+        Self::DroppedSessionCompacts,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -316,6 +372,33 @@ impl AntigravityMutation {
             Self::RequestBudgetIgnored => "antigravity_request_budget_ignored",
             Self::BudgetExhaustedRetryable => "antigravity_budget_exhausted_retryable",
             Self::FactsPersistAdvances => "antigravity_facts_persist_advances",
+            Self::PreparedTailDropped => "antigravity_prepared_tail_dropped",
+            Self::TailTurnsUnmarked => "antigravity_tail_turns_unmarked",
+            Self::TailTurnsUnread => "antigravity_tail_turns_unread",
+            Self::RequestsPassCut => "antigravity_requests_pass_cut",
+            Self::InstallOnlyWhenIdle => "antigravity_install_only_when_idle",
+            Self::InstallUncommitted => "antigravity_install_uncommitted",
+            Self::PrepareWritesFact => "antigravity_prepare_writes_fact",
+            Self::SummaryUsesLivePin => "antigravity_summary_uses_live_pin",
+            Self::CutSplitsContent => "antigravity_cut_splits_content",
+            Self::AttemptOutlivesInstall => "antigravity_attempt_outlives_install",
+            Self::TicketUsageInTurn => "antigravity_ticket_usage_in_turn",
+            Self::InstallBesideTurn => "antigravity_install_beside_turn",
+            Self::AdmissionUnguarded => "antigravity_admission_unguarded",
+            Self::ForkRefusalRaised => "antigravity_fork_refusal_raised",
+            Self::UnfinishedTurnIgnored => "antigravity_unfinished_turn_ignored",
+            Self::UnfinishedInstallUnread => "antigravity_unfinished_install_unread",
+            Self::StaleInstalled => "antigravity_stale_installed",
+            Self::ThresholdReattempted => "antigravity_threshold_reattempted",
+            Self::TicketUsageDropped => "antigravity_ticket_usage_dropped",
+            Self::TurnWaitsForSummary => "antigravity_turn_waits_for_summary",
+            Self::UnreportedSpendExact => "antigravity_unreported_spend_exact",
+            Self::InstallKeepsNotice => "antigravity_install_keeps_notice",
+            Self::RenderedNotLive => "antigravity_rendered_not_live",
+            Self::ShutdownKeepsTicket => "antigravity_shutdown_keeps_ticket",
+            Self::UnresolvedInstallKeepsDriver => "antigravity_unresolved_install_keeps_driver",
+            Self::DroppedSessionCompacts => "antigravity_dropped_session_compacts",
+            Self::EmptySummaryInstalled => "antigravity_empty_summary_installed",
         }
     }
 
@@ -339,6 +422,27 @@ impl AntigravityMutation {
             Self::RequestBudgetIgnored => Production::RequestBudgetIgnored,
             Self::BudgetExhaustedRetryable => Production::BudgetExhaustedRetryable,
             Self::FactsPersistAdvances => Production::FactsPersistAdvances,
+            Self::PreparedTailDropped => Production::TailDropped,
+            Self::TailTurnsUnmarked => Production::TailTurnsUnmarked,
+            Self::RequestsPassCut => Production::RequestsPassCut,
+            Self::InstallOnlyWhenIdle => Production::InstallOnlyWhenIdle,
+            Self::InstallUncommitted => Production::InstallUncommitted,
+            Self::PrepareWritesFact => Production::PrepareWritesFact,
+            Self::SummaryUsesLivePin => Production::SummaryUsesLivePin,
+            Self::CutSplitsContent => Production::CutSplitsContent,
+            Self::AttemptOutlivesInstall => Production::RevisionIgnored,
+            Self::TicketUsageInTurn => Production::TicketUsageInTurn,
+            Self::InstallBesideTurn => Production::InstallBesideTurn,
+            Self::AdmissionUnguarded => Production::AdmissionUnguarded,
+            Self::ForkRefusalRaised => Production::ForkRefusalRaised,
+            Self::UnfinishedTurnIgnored => Production::UnfinishedTurnIgnored,
+            Self::UnfinishedInstallUnread => Production::UnfinishedInstallUnread,
+            Self::UnreportedSpendExact => Production::UnreportedSpendExact,
+            Self::InstallKeepsNotice => Production::InstallKeepsNotice,
+            Self::RenderedNotLive => Production::RenderedNotLive,
+            Self::ShutdownKeepsTicket => Production::ShutdownKeepsTicket,
+            Self::UnresolvedInstallKeepsDriver => Production::UnresolvedInstallKeepsDriver,
+            Self::EmptySummaryInstalled => Production::EmptySummaryInstalled,
             Self::XhighAsHigh => Production::XhighAsHigh,
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
@@ -377,7 +481,13 @@ impl AntigravityMutation {
             | Self::ReadImageStructuredDropped
             | Self::ReadPdfDropped
             | Self::NestedPdfHidden => Production::None,
-            Self::RoutedSessionIdDropped
+            Self::TailTurnsUnread
+            | Self::DroppedSessionCompacts
+            | Self::StaleInstalled
+            | Self::ThresholdReattempted
+            | Self::TicketUsageDropped
+            | Self::TurnWaitsForSummary
+            | Self::RoutedSessionIdDropped
             | Self::SubscriptionVariantUnresolved
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
@@ -397,6 +507,33 @@ impl AntigravityMutation {
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
             | Self::WebSearchUsesAgent => Production::None,
+        }
+    }
+
+    const fn agent(self) -> nanocode_agent::backend::sim::Mutation {
+        match self {
+            Self::AttemptOutlivesInstall => {
+                nanocode_agent::backend::sim::Mutation::AttemptOutlivesInstall
+            }
+            Self::StaleInstalled => nanocode_agent::backend::sim::Mutation::StaleInstalled,
+            Self::DroppedSessionCompacts => {
+                nanocode_agent::backend::sim::Mutation::DroppedSessionCompacts
+            }
+            Self::ThresholdReattempted => {
+                nanocode_agent::backend::sim::Mutation::ThresholdReattempted
+            }
+            Self::TicketUsageDropped => nanocode_agent::backend::sim::Mutation::TicketUsageDropped,
+            Self::TurnWaitsForSummary => {
+                nanocode_agent::backend::sim::Mutation::TurnWaitsForSummary
+            }
+            _ => nanocode_agent::backend::sim::Mutation::None,
+        }
+    }
+
+    const fn log(self) -> nanocode_durability_core::sim::Mutation {
+        match self {
+            Self::TailTurnsUnread => nanocode_durability_core::sim::Mutation::TailTurnsUnread,
+            _ => nanocode_durability_core::sim::Mutation::None,
         }
     }
 
@@ -516,7 +653,34 @@ impl AntigravityMutation {
             | Self::CompactionRejectedUsageDropped
             | Self::RequestBudgetIgnored
             | Self::BudgetExhaustedRetryable
-            | Self::FactsPersistAdvances => Types::None,
+            | Self::FactsPersistAdvances
+            | Self::PreparedTailDropped
+            | Self::TailTurnsUnmarked
+            | Self::TailTurnsUnread
+            | Self::RequestsPassCut
+            | Self::InstallOnlyWhenIdle
+            | Self::InstallUncommitted
+            | Self::PrepareWritesFact
+            | Self::SummaryUsesLivePin
+            | Self::CutSplitsContent
+            | Self::AttemptOutlivesInstall
+            | Self::TicketUsageInTurn
+            | Self::InstallBesideTurn
+            | Self::AdmissionUnguarded
+            | Self::ForkRefusalRaised
+            | Self::UnfinishedTurnIgnored
+            | Self::UnfinishedInstallUnread
+            | Self::StaleInstalled
+            | Self::ThresholdReattempted
+            | Self::TicketUsageDropped
+            | Self::TurnWaitsForSummary
+            | Self::EmptySummaryInstalled
+            | Self::UnreportedSpendExact
+            | Self::InstallKeepsNotice
+            | Self::RenderedNotLive
+            | Self::ShutdownKeepsTicket
+            | Self::UnresolvedInstallKeepsDriver
+            | Self::DroppedSessionCompacts => Types::None,
         }
     }
 
@@ -1042,6 +1206,16 @@ fn runtime(
     tools: Tools,
     direct: bool,
 ) -> Result<Nanocode, String> {
+    runtime_on(harness(sender, direct), store, facts, tools, direct)
+}
+
+fn runtime_on(
+    google: AntigravityHarness,
+    store: SessionStore,
+    facts: Option<Arc<GateFacts>>,
+    tools: Tools,
+    direct: bool,
+) -> Result<Nanocode, String> {
     let tools = if direct {
         tools
     } else {
@@ -1057,7 +1231,7 @@ fn runtime(
         None => builder.durability(store),
     };
     builder
-        .google(harness(sender, direct))
+        .google(google)
         .for_backend::<Gemini>()
         .model(MODEL)
         .build()
@@ -1177,7 +1351,7 @@ impl nanocode_gates::Tools for WireEffects {
 
 struct Media {
     kv: SimSql,
-    gates: Arc<MemoryGates>,
+    gates: SharedGates,
 }
 
 impl Media {
@@ -1199,7 +1373,7 @@ impl Media {
             Store::GateLog => {
                 let facts = Arc::new(
                     GateFacts::new(GateConfig {
-                        store: Arc::clone(&self.gates) as SharedGates,
+                        store: Arc::clone(&self.gates),
                         policy: nanocode_gates::Policy {
                             codec: Codec::Plain,
                             at_risk: Default::default(),
@@ -1564,6 +1738,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_types_core::sim::mutate(mutation.types_core());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
     nanocode_gates::sim::mutate(mutation.gates());
+    nanocode_agent::backend::sim::mutate(mutation.agent());
+    nanocode_durability_core::sim::mutate(mutation.log());
     nanocode::router_sim::mutate(mutation.router());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
@@ -1705,6 +1881,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, epochs, errors) = prepared::simulate(seed);
+    stats.cases += epochs;
+    stats.epochs += epochs;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     let (calls, errors) = compact_overflow::simulate(seed);
     stats.cases += 4;
     stats.epochs += 4;
@@ -1739,6 +1921,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    nanocode_agent::backend::sim::mutate(nanocode_agent::backend::sim::Mutation::None);
+    nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     Outcome {
         digest,
         stats,

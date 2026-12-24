@@ -231,8 +231,8 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
     let mut compacting = None;
     while let Some(event) = events.try_recv() {
         match event.kind {
-            AgentEventKind::ModelCompactionStarted => compacting = Some(true),
-            AgentEventKind::ModelCompactionCompleted => compacting = Some(false),
+            AgentEventKind::CompactionStarted => compacting = Some(true),
+            AgentEventKind::CompactionSettled => compacting = Some(false),
             AgentEventKind::AssistantDelta | AgentEventKind::ReasoningSummaryDelta
                 if compacting == Some(true) =>
             {

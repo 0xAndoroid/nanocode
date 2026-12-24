@@ -173,6 +173,9 @@ tasks report through the tools' Code Mode notices, so the harness hears of them 
 - **Compaction.** At a reported prompt size of 512,000 tokens (256,000 for gemini-3 and claude), the same prefix plus
   agy's summary prompt with 32,768 output tokens, then a `<CONTEXT_SUMMARY>` turn with the last ten requests (the
   model lists running tasks with `manage_task`). The full transcript stays in `.system_generated/logs/transcript*.jsonl`. `/compact` runs it on demand.
+  The summary request runs beside the turn on a snapshot of the history. Its reply replaces that history at the next
+  point where no function call is open, and everything after the snapshot stays as it was, thought signatures included.
+  A turn stops for a summary only when its next request would not fit the context window or Google refused it as too large.
 
 `scripts/antigravity-request-parity.py` replays one model script against `agy` and nanocode through a mock gateway
 and diffs their requests.

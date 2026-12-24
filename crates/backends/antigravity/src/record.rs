@@ -1,6 +1,6 @@
 use crate::driver::Inner;
 use crate::facts::AntigravityFacts;
-use crate::fold::{AntigravityDecision, Compaction, Counters, Summary};
+use crate::fold::{AntigravityDecision, Compaction, Counters, Summary, Tail};
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_backend_antigravity_client::{Content, Part};
 use nanocode_durability::facts::{
@@ -43,6 +43,7 @@ pub(crate) fn decided_by(
         decision,
         AntigravityDecision::Settings { .. }
             | AntigravityDecision::Compacting(_)
+            | AntigravityDecision::CompactingTail(_)
             | AntigravityDecision::Template(_)
     ) && !crate::sim::mutated(crate::sim::Mutation::FactsCompactionSpliced);
     if !only || gated {
@@ -362,37 +363,19 @@ impl Inner {
         (text, counters): (String, Counters),
         requests: Vec<String>,
         within: bool,
+        tail: Option<Tail>,
     ) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
-        let head = decided(facts, turn, AntigravityDecision::Template(template))?;
-        let open = turn.to_owned();
-        let (call, placed_steers) = facts
-            .read(move |fold| {
-                (
-                    within.then(|| fold.answered_call(&open)).flatten(),
-                    fold.placed_steers(),
-                )
-            })
-            .await?;
-        let settings = (self.config.model.clone(), self.thinking());
-        let compaction = Compaction::new(
-            requests,
-            settings,
-            self.fast_mode(),
-            (within.then(|| turn.to_owned()), call),
-            placed_steers,
-        );
-        let decision = AntigravityDecision::Compacting(compaction);
-        let cut = decided(facts, turn, decision)?;
-        let summary = Summary {
-            text,
-            counters: Some(counters),
-        };
-        let fact = Fact::ModelOut(ModelOut {
+        let only = facts.keeps_only_facts();
+        let head = decided_by(only, turn, AntigravityDecision::Template(template))?;
+        let summary = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),
-            response: raw(&summary)?,
+            response: raw(&Summary {
+                text,
+                counters: Some(counters),
+            })?,
             content: None,
             duration_ns: None,
             attempt: None,
@@ -400,7 +383,30 @@ impl Inner {
             time_to_first_output_ns: None,
             replayed: false,
         });
-        facts.compaction(vec![head, cut, fact]).await
+        let settings = (self.config.model.clone(), self.thinking());
+        let fast_mode = self.fast_mode();
+        let turn = turn.to_owned();
+        facts
+            .compaction(move |fold| {
+                let call = within.then(|| fold.answered_call(&turn)).flatten();
+                let compaction = Compaction::new(
+                    requests.clone(),
+                    settings.clone(),
+                    fast_mode,
+                    (within.then(|| turn.clone()), call),
+                    fold.placed_steers(),
+                );
+                let decision = match &tail {
+                    Some(tail) => AntigravityDecision::CompactingTail(Box::new(
+                        crate::fold::TailCompaction::new(compaction, tail.clone()),
+                    )),
+                    None => AntigravityDecision::Compacting(compaction),
+                };
+                let cut = decided_by(only, &turn, decision)
+                    .map_err(|error| FoldError::Encode(error.to_string()))?;
+                Ok(vec![head.clone(), cut, summary.clone()])
+            })
+            .await
     }
 
     async fn sync_template(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {

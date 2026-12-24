@@ -1,4 +1,5 @@
 use crate::driver::Inner;
+use crate::fold::PinnedTemplate;
 use crate::harness::{AntigravityHarness, FAMILY};
 use nanocode_agent_config::HarnessRequest;
 use nanocode_agent_config::configuration::{
@@ -278,6 +279,7 @@ impl AgentFactory for AntigravityFactory {
                 }
                 map.insert("operation".to_owned(), Value::Null);
                 map.insert("progress".to_owned(), Value::Null);
+                map.remove(crate::driver::INSTALLED);
             }
             let session = requested
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ForkIdMinted))
@@ -303,7 +305,7 @@ impl AgentFactory for AntigravityFactory {
                     true => session.clone(),
                     false => inner.config.ids.cascade.clone(),
                 },
-                live: inner.config.live.clone(),
+                live: PinnedTemplate::clone(&inner.live.get()),
                 notice: inner.pending_system_notice.get().as_ref().clone(),
             });
             let child = Child {

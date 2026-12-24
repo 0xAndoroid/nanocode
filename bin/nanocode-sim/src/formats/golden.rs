@@ -1,4 +1,5 @@
 mod antigravity;
+mod antigravity_tail;
 mod fold_cold;
 mod gatelog;
 
@@ -34,10 +35,11 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 8] = [
+const FAMILIES: [Family; 9] = [
     state::FAMILY,
     session::FAMILY,
     antigravity::FAMILY,
+    antigravity_tail::FAMILY,
     schema::FAMILY,
     fold_cold::FAMILY,
     gatelog::FAMILY,
@@ -46,14 +48,22 @@ const FAMILIES: [Family; 8] = [
 ];
 
 fn run<T>(label: &str, future: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    timed(label, async |_| future.await)
+}
+
+fn timed<T>(
+    label: &str,
+    work: impl AsyncFnOnce(&Arc<Clock>) -> Result<T, String>,
+) -> Result<T, String> {
+    let clock = Clock::new();
     let slot = Rc::new(RefCell::new(None));
     let task: Task<'_> = {
         let slot = Rc::clone(&slot);
+        let clock = &clock;
         Box::pin(async move {
-            *slot.borrow_mut() = Some(future.await);
+            *slot.borrow_mut() = Some(work(clock).await);
         })
     };
-    let clock = Clock::new();
     let ended = crate::host::entered(0, &clock, || {
         Executor::new(Arc::clone(&clock), Rng::derive(0, label)).run(vec![task], None)
     });

@@ -679,12 +679,8 @@ impl AntigravityHarness {
             profile.claude_read_file,
             session_context.settings.shell_commands,
         );
-        let system = if session_context.settings.exact_instructions {
-            settings
-                .instructions
-                .as_deref()
-                .unwrap_or_default()
-                .to_owned()
+        let layout = if session_context.settings.exact_instructions {
+            crate::prompts::Layout::Exact
         } else {
             let hand = selected.replacement_workspace();
             let skills = if hand.is_some() {
@@ -692,7 +688,7 @@ impl AntigravityHarness {
             } else {
                 skills(&workspace, &session_context)
             };
-            let mut system = crate::prompts::system(&crate::prompts::Environment {
+            let mut before = crate::prompts::system(&crate::prompts::Environment {
                 os: hand.as_ref().map_or(OS, |(_, platform)| {
                     platform
                         .as_deref()
@@ -707,19 +703,16 @@ impl AntigravityHarness {
                     == nanocode_home::ShellCommands::Background,
             });
             let local_paths = hand.is_none() && (durable.is_none() || settings.tools.is_none());
-            let extra = settings
-                .instructions
-                .as_deref()
-                .filter(|extra| !extra.trim().is_empty());
             let before_instructions =
                 crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
                     || (local_paths
                         && crate::sim::mutated(
                             crate::sim::Mutation::SessionPathsBeforeInstructions,
                         ));
+            let mut after = String::new();
             if before_instructions {
-                system.push('\n');
-                system.push_str(&crate::prompts::session_information(&app_data, &session));
+                before.push('\n');
+                before.push_str(&crate::prompts::session_information(&app_data, &session));
             }
             #[cfg(not(target_family = "wasm"))]
             if hand.is_none()
@@ -727,19 +720,16 @@ impl AntigravityHarness {
                 && let Some(rules) =
                     user_rules(self.nanocode_home.as_deref(), &workspace, &session_context)
             {
-                system.push('\n');
-                system.push_str(&rules);
-            }
-            if let Some(extra) = extra {
-                system.push('\n');
-                system.push_str(extra);
+                before.push('\n');
+                before.push_str(&rules);
             }
             if local_paths && !before_instructions {
-                system.push('\n');
-                system.push_str(&crate::prompts::session_information(&app_data, &session));
+                after.push('\n');
+                after.push_str(&crate::prompts::session_information(&app_data, &session));
             }
-            system
+            crate::prompts::Layout::Around { before, after }
         };
+        let system = layout.render(settings.instructions.as_deref());
         let is_fork = matches!(
             lineage.origin,
             nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
@@ -784,17 +774,16 @@ impl AntigravityHarness {
                 None,
             ),
         };
-        let (pinned_template, pending_system_notice) = if let Some(pinned) =
-            resumed_pinned.or(fork_pinned)
-            && pinned.matches_settings(&live, &session_context.settings)
-        {
-            let notice = source_notice.unwrap_or_else(|| {
-                nanocode_agent_core::instructions_changed(&pinned.system, &live.system)
-            });
-            (pinned, notice)
-        } else {
-            (live.clone(), None)
-        };
+        let (pinned_template, replaced_template, pending_system_notice) =
+            match resumed_pinned.or(fork_pinned) {
+                Some(pinned) if pinned.matches_settings(&live, &session_context.settings) => {
+                    let notice = source_notice.unwrap_or_else(|| {
+                        nanocode_agent_core::instructions_changed(&pinned.system, &live.system)
+                    });
+                    (pinned, None, notice)
+                }
+                replaced => (live.clone(), replaced, None),
+            };
         let logs = (durable.is_none()
             && (cascade.is_none()
                 || crate::sim::mutated(crate::sim::Mutation::TransientForkWritesLogs)))
@@ -840,7 +829,9 @@ impl AntigravityHarness {
             steer_preempts_model: self.steer_preempts_model,
             images,
             pinned_template,
+            replaced_template,
             live,
+            system: layout,
             pending_system_notice,
             session_context,
         });
@@ -861,6 +852,7 @@ impl AntigravityHarness {
         } else {
             driver
         };
+        driver.restore_unfinished().await?;
         let Some(text) = initial_notice else {
             return Ok((runtime.bind(driver), events));
         };

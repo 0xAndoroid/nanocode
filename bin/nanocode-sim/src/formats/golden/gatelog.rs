@@ -719,26 +719,38 @@ fn json<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn write(version: &str) -> Result<Vec<u8>, String> {
-    if !versions().iter().any(|known| known == version) {
-        return Err(format!("no writer writes gatelog {version}"));
-    }
+pub(super) fn frozen(
+    write: impl FnOnce(Arc<dyn GateStore + Send + Sync>) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
     let capture = Arc::new(Capture {
         inner: MemoryGates::new(),
         image: Atom::new(Image::default()),
     });
-    let store = Arc::clone(&capture) as Arc<dyn GateStore>;
-    if version == gatelog::formats::BASE_VERSION.to_string() {
-        sessions_written(&store)?;
-    } else {
-        sessions_tabled(&store)?;
-    }
+    write(Arc::clone(&capture) as _)?;
     json(&*capture.image.get())
 }
 
-fn read(version: &str, bytes: &[u8]) -> Result<String, String> {
+pub(super) fn thawed(bytes: &[u8]) -> Result<Arc<dyn GateStore + Send + Sync>, String> {
     let image: Image = serde_json::from_slice(bytes).map_err(failed)?;
-    let store: Arc<dyn GateStore> = Arc::new(Frozen { image });
+    Ok(Arc::new(Frozen { image }))
+}
+
+fn write(version: &str) -> Result<Vec<u8>, String> {
+    if !versions().iter().any(|known| known == version) {
+        return Err(format!("no writer writes gatelog {version}"));
+    }
+    frozen(|store| {
+        let store = store as Arc<dyn GateStore>;
+        if version == gatelog::formats::BASE_VERSION.to_string() {
+            sessions_written(&store)
+        } else {
+            sessions_tabled(&store)
+        }
+    })
+}
+
+fn read(version: &str, bytes: &[u8]) -> Result<String, String> {
+    let store: Arc<dyn GateStore> = thawed(bytes)?;
     reading(gatelog::formats::FAMILY, version, &store)
 }
 

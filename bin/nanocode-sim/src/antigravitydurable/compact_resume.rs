@@ -1,5 +1,4 @@
 use super::*;
-use nanocode_agent_core::events::AgentEventKind;
 use nanocode_http::layer::{self, Response};
 use nanocode_http::types::StatusCode;
 
@@ -8,6 +7,7 @@ const STEP_TOOL: &str = "compact_resume_step";
 const SUMMARY: &str = "Compacted summary before resuming";
 const HIGH_TOKENS: u64 = 200;
 const LOW_LIMIT: u64 = 100;
+const WINDOW: u64 = 150;
 
 #[derive(Default)]
 struct CompactWire {
@@ -128,17 +128,19 @@ async fn run_first(wire: Arc<CompactWire>, media: &Media, store: Store) -> Resul
 
 async fn run_second(wire: Arc<CompactWire>, media: &Media, store: Store) -> Result<(), String> {
     let (session, facts) = media.open(store).await?;
-    let rt = runtime(
-        Arc::new(CompactSender(Arc::clone(&wire))),
+    let rt = runtime_on(
+        harness(Arc::new(CompactSender(Arc::clone(&wire))), true)
+            .context_window_tokens(Some(WINDOW)),
         session,
         facts,
         step_tools()?,
         true,
     )?;
-    let (agent, mut events) = rt
+    let (agent, events) = rt
         .open_session(SESSION)
         .await
         .map_err(|error| format!("open second: {error}"))?;
+    drop(events);
     agent
         .set_auto_compact_token_limit(Some(LOW_LIMIT))
         .await
@@ -155,12 +157,9 @@ async fn run_second(wire: Arc<CompactWire>, media: &Media, store: Store) -> Resu
         .result()
         .await
         .map_err(|error| format!("antigravity_compaction_advances_on_resume: {error}"))?;
-    let mut saw_completed = false;
-    while let Some(event) = events.try_recv() {
-        if event.kind == AgentEventKind::ModelCompactionCompleted {
-            saw_completed = true;
-        }
-    }
+    let installed = agent
+        .last_compaction()
+        .map_err(|error| format!("last compaction: {error}"))?;
     agent
         .shutdown()
         .await
@@ -168,7 +167,7 @@ async fn run_second(wire: Arc<CompactWire>, media: &Media, store: Store) -> Resu
     if done.final_message != DONE {
         return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
     }
-    if !saw_completed || !wire.compacted.load(Ordering::Acquire) {
+    if installed.is_none() || !wire.compacted.load(Ordering::Acquire) {
         return Err("expected compaction to run during recovery".to_owned());
     }
     if !wire.saw_summary.load(Ordering::Acquire) {

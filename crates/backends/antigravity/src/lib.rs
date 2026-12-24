@@ -1,4 +1,6 @@
+mod admission;
 mod clearing;
+mod compaction;
 mod control;
 mod driver;
 mod durability;
@@ -6,6 +8,8 @@ mod extract;
 mod factory;
 mod facts;
 mod fold;
+#[doc(hidden)]
+pub mod formats;
 mod harness;
 mod images;
 mod nanotools;

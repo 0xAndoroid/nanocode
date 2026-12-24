@@ -258,6 +258,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
+    for (format, release) in nanocode_backend_antigravity::formats::tail_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_backend_antigravity::formats::TAIL_FAMILY,
+            state(release)
+        ));
+    }
     for marker in &MARKER_FORMATS {
         text.push_str(&format!(
             "{} {} {}\n",
@@ -344,6 +351,11 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
         nanocode_backend_codex::formats::MODEL_CUT_FAMILY,
         nanocode_backend_codex::formats::model_cut_default()
             .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
+    ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode_backend_antigravity::formats::TAIL_FAMILY,
+        nanocode_backend_antigravity::formats::TAIL_VERSION
     ));
     for format in &DECLARED {
         text.push_str(&format!(

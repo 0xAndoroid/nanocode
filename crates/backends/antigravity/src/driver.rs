@@ -9,6 +9,7 @@ use nanocode_agent_core::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         CompactionResult, ContextBudget, LifecycleBackend, ParkedCall, TurnBoundary,
     },
+    compaction::{CompactionOwner, Compactor, InstalledCompaction},
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AgentOutput, EventPayload},
     input::{Prompt, PromptInput},
 };
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 pub const USAGE_LOG: &str = "usage.jsonl";
+pub(crate) const INSTALLED: &str = "installed_compaction";
 
 pub struct Config {
     pub transient: bool,
@@ -48,7 +50,9 @@ pub struct Config {
     pub steer_preempts_model: bool,
     pub images: nanocode_tool_host::image::ImageHistory,
     pub pinned_template: crate::fold::PinnedTemplate,
+    pub replaced_template: Option<crate::fold::PinnedTemplate>,
     pub live: crate::fold::PinnedTemplate,
+    pub(crate) system: crate::prompts::Layout,
     pub pending_system_notice: Option<String>,
     pub session_context: Arc<nanocode_home::SessionContext>,
 }
@@ -108,6 +112,7 @@ pub struct State {
     pub(crate) operation: Option<String>,
     pub(crate) progress: Progress,
     pub(crate) transcript: Option<Vec<Content>>,
+    pub(crate) installed: Option<InstalledCompaction>,
 }
 
 pub(crate) const OPEN: u8 = 0;
@@ -164,6 +169,10 @@ pub(crate) struct Inner {
     pub(crate) notices: Atom<Vec<String>>,
     pub(crate) pending_system_notice: Atom<Option<String>>,
     pub(crate) pinned: Atom<Pinned>,
+    pub(crate) replaced_pin: Atom<Option<Pinned>>,
+    pub(crate) live: Atom<crate::fold::PinnedTemplate>,
+    pub(crate) compactor: Compactor<Self>,
+    pub(crate) admissions: crate::admission::Admissions,
     pub(crate) initialized: AtomicBool,
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
@@ -172,6 +181,7 @@ pub(crate) struct Inner {
 
 pub struct Driver {
     pub(crate) inner: Arc<Inner>,
+    _compactions: CompactionOwner<Inner>,
 }
 
 pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, value: Value) {
@@ -322,8 +332,17 @@ impl State {
             executions: number("executions"),
             operation: text("operation"),
             progress,
+            installed: installed_in(payload)?,
         })
     }
+}
+
+fn installed_in(payload: &Value) -> Result<Option<InstalledCompaction>> {
+    payload
+        .get(INSTALLED)
+        .map(InstalledCompaction::deserialize)
+        .transpose()
+        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
 }
 
 pub(crate) fn payload_model(payload: &Value) -> Option<ModelSelection> {
@@ -366,15 +385,16 @@ impl Inner {
         let settings = &self.config.session_context.settings;
         let mut state = State::restored_in(payload, settings, &self.config.workspace)?;
         if let Some(template) = &mut state.pinned_template
-            && !template.matches_settings(&self.config.live, settings)
+            && !template.matches_settings(&self.live.get(), settings)
         {
-            template.clone_from(&self.config.live);
+            template.clone_from(&self.live.get());
         }
         self.restore_pin(&mut state);
         Ok(state)
     }
 
     pub(crate) fn restore_pin(&self, state: &mut State) {
+        self.replaced_pin.set(None);
         if let Some(template) = &state.pinned_template {
             self.pinned.set(Pinned::new(template.clone()));
         } else {
@@ -392,6 +412,7 @@ impl Inner {
 
     pub(crate) fn stop(&self) {
         self.life.store(STOPPED, Ordering::SeqCst);
+        self.compactor.close();
     }
 
     pub(crate) fn compaction_trigger(&self) -> Option<u64> {
@@ -480,6 +501,9 @@ impl Inner {
         }
         if state.context_step != 0 {
             head.insert("context_step".into(), state.context_step.into());
+        }
+        if let Some(installed) = &state.installed {
+            head.insert(INSTALLED.to_owned(), json!(installed));
         }
         head
     }
@@ -599,32 +623,41 @@ impl Driver {
         let thinking = config.thinking;
         let pending_system_notice = config.pending_system_notice.clone();
         let pinned = Pinned::new(config.pinned_template.clone());
+        let replaced_pin = config.replaced_template.clone().map(Pinned::new);
+        let live = config.live.clone();
+        let compactor = Compactor::new(config.session.clone(), config.events.clone());
         let fresh = State {
             pinned_template: Some(config.pinned_template.clone()),
             transcript: config.logs.is_some().then(Vec::new),
             ..State::default()
         };
+        let inner = Arc::new(Inner {
+            config,
+            state: Atom::new(fresh.clone()),
+            settled: Atom::new(fresh),
+            profile: Atom::new(profile),
+            thinking: Atom::new(thinking),
+            fast_mode: AtomicBool::new(false),
+            turns: Atom::default(),
+            jobs,
+            steer_jobs,
+            life: AtomicU8::new(OPEN),
+            pending_system_notice: Atom::new(pending_system_notice),
+            pinned: Atom::new(pinned),
+            replaced_pin: Atom::new(replaced_pin),
+            live: Atom::new(live),
+            compactor,
+            admissions: crate::admission::Admissions::default(),
+            noticed: AtomicBool::new(false),
+            notices: Atom::default(),
+            initialized: AtomicBool::new(false),
+            pages: nanocode_sync::Slot::new(Some(crate::pages::Pages::default())),
+            auto_compact: Atom::default(),
+            unplaced: nanocode_sync::Slot::default(),
+        });
         Self {
-            inner: Arc::new(Inner {
-                config,
-                state: Atom::new(fresh.clone()),
-                settled: Atom::new(fresh),
-                profile: Atom::new(profile),
-                thinking: Atom::new(thinking),
-                fast_mode: AtomicBool::new(false),
-                turns: Atom::default(),
-                jobs,
-                steer_jobs,
-                life: AtomicU8::new(OPEN),
-                pending_system_notice: Atom::new(pending_system_notice),
-                pinned: Atom::new(pinned),
-                noticed: AtomicBool::new(false),
-                notices: Atom::default(),
-                initialized: AtomicBool::new(false),
-                pages: nanocode_sync::Slot::new(Some(crate::pages::Pages::default())),
-                auto_compact: Atom::default(),
-                unplaced: nanocode_sync::Slot::default(),
-            }),
+            _compactions: CompactionOwner::new(&inner),
+            inner,
         }
     }
 
@@ -647,14 +680,43 @@ impl Driver {
         {
             self.inner.set_thinking(thinking);
         }
+        self.inner.compactor.restored(state.installed.clone());
         self.inner.state.set(state.clone());
         self.inner.settled.set(state);
         Ok(self)
     }
 
+    pub(crate) async fn restore_unfinished(&self) -> Result<()> {
+        let (Some(owner), Some(session)) = (&self.inner.config.durable, &self.inner.config.keep)
+        else {
+            return Ok(());
+        };
+        let journal = session.state().await.map_err(agent_error)?;
+        let Some(continuation) = journal
+            .pending_operations()
+            .into_iter()
+            .find_map(|(_, operation)| operation.continuation.clone())
+        else {
+            return Ok(());
+        };
+        let payload = owner
+            .load_payload(continuation)
+            .await
+            .map_err(agent_error)?
+            .decode::<Value>()
+            .map_err(agent_error)?;
+        if let Some(installed) = installed_in(&payload)?
+            && !crate::sim::mutated(crate::sim::Mutation::UnfinishedInstallUnread)
+        {
+            self.inner.compactor.restored(Some(installed));
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore_facts(self, mut resumed: crate::fold::Resumed) -> Self {
         self.inner.unplaced.put(std::mem::take(&mut resumed.steers));
         let state = self.inner.folded(resumed, None);
+        self.inner.compactor.restored(state.installed.clone());
         self.inner.state.set(state.clone());
         self.inner.settled.set(state);
         self
@@ -939,7 +1001,9 @@ impl LifecycleBackend for Driver {
     }
 
     fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
-        Ok(nanocode_agent_core::compaction::CompactionPath::Blocking)
+        Ok(nanocode_agent_core::compaction::CompactionPath::prepared(
+            &self.inner,
+        ))
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
@@ -953,7 +1017,10 @@ impl LifecycleBackend for Driver {
     ) -> BackendFuture<Result<Option<CompactionResult>>> {
         let inner = Arc::clone(&self.inner);
         let instructions = instructions.map(str::to_owned);
-        Box::pin(async move { inner.queue_compaction(instructions).await })
+        Box::pin(nanocode_agent_core::compaction::compact_with_result(
+            inner,
+            instructions,
+        ))
     }
 
     fn side_question(&self, question: String) -> BackendFuture<Result<SideAnswer>> {
