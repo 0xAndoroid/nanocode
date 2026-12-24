@@ -24,6 +24,8 @@ pub enum CompactionRefusal {
     TicketOpen,
 
     ForegroundRunning,
+
+    TransientSession,
 }
 
 impl std::fmt::Display for CompactionRefusal {
@@ -31,6 +33,7 @@ impl std::fmt::Display for CompactionRefusal {
         formatter.write_str(match self {
             Self::TicketOpen => "a compaction is already open",
             Self::ForegroundRunning => "a foreground compaction is running",
+            Self::TransientSession => "a transient session does not compact",
         })
     }
 }

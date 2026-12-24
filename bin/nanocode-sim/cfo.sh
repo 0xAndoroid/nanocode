@@ -951,6 +951,8 @@ default_table='
 1 canary_compaction_ticket_stopped_turn_begins canary:8 --scenario compaction_ticket --mutation stopped_turn_begins
 1 canary_compaction_ticket_lost_ticket_open canary:8 --scenario compaction_ticket --mutation lost_ticket_open
 1 canary_compaction_ticket_cancelled_counts canary:8 --scenario compaction_ticket --mutation cancelled_counts
+1 canary_compaction_ticket_refused_uncounted canary:8 --scenario compaction_ticket --mutation refused_uncounted
+1 canary_compaction_ticket_transient_compacts canary:8 --scenario compaction_ticket --mutation transient_compacts
 1 reopen_model pass --scenario reopen_model
 1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
 1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch

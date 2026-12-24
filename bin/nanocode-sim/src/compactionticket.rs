@@ -21,7 +21,7 @@ use nanocode_agent_core::{
         Install, Preparation, PreparedCompaction, RefusalTrigger, RenderInstructions, SummaryUsage,
         Ticket, TurnMark, TurnRefusal,
     },
-    events::{AgentEventKind, AgentEventPublisher, AgentEvents},
+    events::{AgentEventKind, AgentEventPublisher, AgentEvents, AttemptDecision},
 };
 use nanocode_platform::sleep;
 use nanocode_sync::{Atom, Notify, Signal};
@@ -51,6 +51,8 @@ const MUTATIONS: &[(&str, Mutation)] = &[
     ("stopped_turn_begins", Mutation::StoppedTurnBegins),
     ("lost_ticket_open", Mutation::LostTicketOpen),
     ("cancelled_counts", Mutation::CancelledCounts),
+    ("refused_uncounted", Mutation::RefusedUncounted),
+    ("transient_compacts", Mutation::TransientCompacts),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,6 +269,12 @@ impl PreparedCompaction for Mock {
         run: CompactionRun,
     ) -> BackendFuture<Preparation<u64>> {
         Box::pin(async move {
+            if !run.events().before_attempt().await {
+                return Preparation {
+                    usage: SummaryUsage::Exact(TurnUsage::default()),
+                    summary: Err(NanocodeError::TurnCancelled),
+                };
+            }
             let summary = SUMMARY + self.paid.fetch_add(1, Ordering::SeqCst);
             let answered = async {
                 match *self.latency.get() {
@@ -542,6 +550,61 @@ async fn cancelled_attempt() -> Checked {
     mock.boundary(&mut items, load(4, 100)).await;
     expect(mock.compactor.open().is_some(), || {
         "a cancelled ticket counted as the attempt on its history".to_owned()
+    })
+}
+
+async fn refused_attempt() -> Checked {
+    let (mock, _events) = Mock::open(vec![1, 2, 3], true);
+    let mut items = mock.lend().await;
+    let asked = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&asked);
+    mock.engine()?
+        .set_attempt_gate(Some(Arc::new(move |boundary| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Some((boundary, AttemptDecision::Finish)) })
+        })));
+    for next in 4..8 {
+        mock.boundary(&mut items, load(next, 100)).await;
+        sleep(TICK).await;
+        items.push(next);
+    }
+    let asked = asked.load(Ordering::SeqCst);
+    expect(asked == 1 && mock.paid() == 0, || {
+        format!("a host that refused one history was asked {asked} times")
+    })
+}
+
+async fn transient() -> Checked {
+    let (mock, _events) = Mock::open(vec![1, 2, 3], true);
+    mock.engine()?.never_compact();
+    let mut items = mock.lend().await;
+    let at = mock.boundary(&mut items, load(101, 100)).await;
+    let replaced = mock.compactor.foreground(async { Ok(()) }).await;
+    expect(
+        at == AtBoundary::Unchanged
+            && mock.compactor.open().is_none()
+            && matches!(
+                replaced,
+                Err(NanocodeError::CompactionRefused(
+                    CompactionRefusal::TransientSession
+                ))
+            ),
+        || format!("a transient session over its window met a boundary as {at:?} and {replaced:?}"),
+    )
+}
+
+async fn summary_fails_over_window() -> Checked {
+    let (mock, _events) = Mock::open(vec![1, 2, 3], true);
+    let mut items = mock.lend().await;
+    mock.provider_fails.set(true);
+    let failing = async {
+        sleep(WAIT).await;
+        mock.answer.fire();
+    };
+    let boundary = mock.boundary(&mut items, load(101, 100));
+    let (at, ()) = nanocode_sync::join!(boundary, failing);
+    expect(at == AtBoundary::Overflow, || {
+        format!("a turn over the window met a failed summary as {at:?}")
     })
 }
 
@@ -940,6 +1003,9 @@ fn run_checks(
         attempts,
         attempts_after_install,
         cancelled_attempt,
+        refused_attempt,
+        transient,
+        summary_fails_over_window,
         waits,
         stop_during_render,
         stale,

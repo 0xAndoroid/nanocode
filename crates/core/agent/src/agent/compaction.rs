@@ -343,7 +343,7 @@ impl TicketState {
     }
 
     fn settled(&self, outcome: CompactionOutcome) -> Arc<CompactionReceipt> {
-        self.leave_preparing();
+        self.waited();
         Arc::new(CompactionReceipt {
             id: self.id.clone(),
             trigger: self.trigger,
@@ -355,6 +355,7 @@ impl TicketState {
     }
 
     fn settle(&self, receipt: Arc<CompactionReceipt>) {
+        self.prepared.fire();
         assert!(
             self.receipt.set(receipt).is_ok(),
             "a compaction ticket settles once"
@@ -579,6 +580,7 @@ impl<B: PreparedCompaction> Phase<B> {
 
 #[derive(Clone)]
 enum Closed {
+    Transient,
     Stopped,
     Unresolved(Arc<str>),
 }
@@ -586,6 +588,9 @@ enum Closed {
 impl Closed {
     fn refusal(&self) -> NanocodeError {
         match self {
+            Self::Transient => {
+                NanocodeError::CompactionRefused(CompactionRefusal::TransientSession)
+            }
             Self::Stopped => NanocodeError::AgentStopped,
             Self::Unresolved(detail) => NanocodeError::execution_policy_with_disposition(
                 "compaction",
@@ -732,7 +737,7 @@ impl<B: PreparedCompaction> Compactor<B> {
     fn resolved(&self) -> Result<()> {
         self.standing.read(|standing| match &standing.closed {
             Some(closed @ Closed::Unresolved(_)) => Err(closed.refusal()),
-            Some(Closed::Stopped) | None => Ok(()),
+            Some(Closed::Transient | Closed::Stopped) | None => Ok(()),
         })
     }
 
@@ -750,8 +755,10 @@ impl<B: PreparedCompaction> Compactor<B> {
 
     pub fn close(&self) -> Option<CompactionTicket> {
         let open = self.standing.update(|standing| {
-            if !mutated(Mutation::CloseForgotten) {
-                standing.closed.get_or_insert(Closed::Stopped);
+            if !matches!(standing.closed, Some(Closed::Unresolved(_)))
+                && !mutated(Mutation::CloseForgotten)
+            {
+                standing.closed = Some(Closed::Stopped);
             }
             standing.phase.open()
         })?;
@@ -900,6 +907,7 @@ impl<B: PreparedCompaction> Compactor<B> {
             }
             CompactionOutcome::Cancelled
                 if state.trigger == CompactionTrigger::Threshold
+                    && (state.cancel.is_fired() || mutated(Mutation::RefusedUncounted))
                     && !mutated(Mutation::CancelledCounts) =>
             {
                 self.attempted.set(None);
@@ -1046,12 +1054,13 @@ impl<B: PreparedCompaction> Compactor<B> {
             false => AtBoundary::Installed,
         };
         let cancelled = cancelled.shared();
+        let stopped = || cancelled.clone().now_or_never().is_some();
         if let Some(input) = Self::install_in_turn(backend, live, cancelled.clone()).await? {
             return Ok(installed(input));
         }
         if load.trigger.is_some_and(|trigger| load.input >= trigger)
             && this.idle()
-            && (cancelled.clone().now_or_never().is_none() || mutated(Mutation::StoppedTurnBegins))
+            && (!stopped() || mutated(Mutation::StoppedTurnBegins))
             && !this.attempted(backend, live)
             && let Some(captured) = backend.capture(live)
         {
@@ -1062,27 +1071,40 @@ impl<B: PreparedCompaction> Compactor<B> {
                 return Err(error);
             }
         }
-        if load.input <= load.window && !mutated(Mutation::TurnWaitsForSummary) {
+        let over = load.input > load.window;
+        if !over && !mutated(Mutation::TurnWaitsForSummary) {
             return Ok(AtBoundary::Unchanged);
         }
-        let running = this.standing.read(|standing| match &standing.phase {
-            Phase::Preparing(ticket) => Some(Arc::clone(&ticket.state)),
-            _ => None,
-        });
-        if let Some(running) = running {
-            running
-                .hold_turn(running.prepared.wait(), cancelled.clone())
-                .await;
-            if let Some(input) = Self::install_in_turn(backend, live, cancelled).await? {
+        while !stopped() {
+            if let Some(input) = Self::install_in_turn(backend, live, cancelled.clone()).await? {
                 return Ok(installed(input));
             }
+            let Some((open, settling)) = this.settling() else {
+                break;
+            };
+            let until = async {
+                match settling {
+                    true => drop(open.receipt.wait().await),
+                    false => open.prepared.wait().await,
+                }
+            };
+            open.hold_turn(until, cancelled.clone()).await;
         }
         Ok(
-            match this.idle() && load.trigger.is_some() && load.input > load.window {
+            match over && load.trigger.is_some() && this.idle() && !stopped() {
                 true => AtBoundary::Overflow,
                 false => AtBoundary::Unchanged,
             },
         )
+    }
+
+    fn settling(&self) -> Option<(Arc<TicketState>, bool)> {
+        self.standing.read(|standing| match &standing.phase {
+            Phase::Preparing(ticket) => Some((Arc::clone(&ticket.state), false)),
+            Phase::Ready(ticket, _) => Some((Arc::clone(&ticket.state), ticket.state.stopped())),
+            Phase::Installing(ticket) => Some((Arc::clone(&ticket.state), true)),
+            Phase::Idle | Phase::Foreground => None,
+        })
     }
 
     fn idle(&self) -> bool {
@@ -1229,6 +1251,8 @@ pub trait Compactions: Send + Sync + 'static {
     fn attempt_gate(&self) -> Option<BeforeAttempt>;
 
     fn set_attempt_gate(&self, gate: Option<BeforeAttempt>);
+
+    fn never_compact(&self);
 }
 
 async fn begin_host<B: PreparedCompaction>(
@@ -1299,6 +1323,15 @@ impl<B: PreparedCompaction> Compactions for Engine<B> {
 
     fn set_attempt_gate(&self, gate: Option<BeforeAttempt>) {
         self.0.compactor().gate.set(gate);
+    }
+
+    fn never_compact(&self) {
+        if !mutated(Mutation::TransientCompacts) {
+            let standing = &self.0.compactor().standing;
+            standing.update(|standing| {
+                standing.closed.get_or_insert(Closed::Transient);
+            });
+        }
     }
 }
 

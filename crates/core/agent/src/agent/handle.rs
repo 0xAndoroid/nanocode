@@ -794,8 +794,17 @@ impl AgentHandle {
 
     pub async fn fork(&self, request: ForkRequest) -> Result<(Agent, AgentEvents)> {
         self.native.ensure_available(self.clone()).await?;
-        created(self.native.fork(self.clone(), request).await).await
+        let transient = request.is_transient();
+        let child = created(self.native.fork(self.clone(), request).await).await?;
+        forked(child, transient)
     }
+}
+
+fn forked(child: (Agent, AgentEvents), transient: bool) -> Result<(Agent, AgentEvents)> {
+    if transient && let CompactionPath::Prepared(engine) = child.0.backend.compactions()? {
+        engine.never_compact();
+    }
+    Ok(child)
 }
 
 pub async fn created(child: Result<(Agent, AgentEvents)>) -> Result<(Agent, AgentEvents)> {
@@ -1703,7 +1712,9 @@ impl Agent {
     }
 
     pub async fn fork(&self, request: ForkRequest) -> Result<(Self, AgentEvents)> {
-        created(self.backend.fork(request).await).await
+        let transient = request.is_transient();
+        let child = created(self.backend.fork(request).await).await?;
+        forked(child, transient)
     }
 
     #[doc(hidden)]
