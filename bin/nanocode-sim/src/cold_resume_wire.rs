@@ -64,6 +64,7 @@ pub enum ColdResumeWireMutation {
     PiCacheStateUnrestored,
     PreloadedToolsUnbound,
     ContextStepRepeated,
+    ContextStepWindowIgnored,
 }
 
 impl ColdResumeWireMutation {
@@ -71,6 +72,7 @@ impl ColdResumeWireMutation {
         match name {
             "none" => Some(Self::None),
             "context_step_repeated" => Some(Self::ContextStepRepeated),
+            "context_step_window_ignored" => Some(Self::ContextStepWindowIgnored),
             "claude_folded_cache_one_hour_dropped" => Some(Self::ClaudeFoldedCacheOneHourDropped),
             "claude_folded_date_refreshed" => Some(Self::ClaudeFoldedDateRefreshed),
             "codex_store_false_keeps_continuation" => Some(Self::CodexStoreFalseKeepsContinuation),
@@ -88,6 +90,7 @@ impl ColdResumeWireMutation {
         match self {
             Self::None => "none",
             Self::ContextStepRepeated => "context_step_repeated",
+            Self::ContextStepWindowIgnored => "context_step_window_ignored",
             Self::ClaudeFoldedCacheOneHourDropped => "claude_folded_cache_one_hour_dropped",
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexStoreFalseKeepsContinuation => "codex_store_false_keeps_continuation",
@@ -105,7 +108,7 @@ impl ColdResumeWireMutation {
             "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|",
             "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
             "codex_facts_cache_key_unrestored|codex_compaction_keeps_reasoning|codex_checkpoint_missing_no_fallback|",
-            "pi_cache_state_unrestored|context_step_repeated|gates_preloaded_tools_unbound"
+            "pi_cache_state_unrestored|context_step_repeated|context_step_window_ignored|gates_preloaded_tools_unbound"
         )
         .to_owned()
     }
@@ -144,6 +147,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
     nanocode_tool_host::sim::mutate(match mutation {
         ColdResumeWireMutation::ContextStepRepeated => {
             nanocode_tool_host::sim::Mutation::ContextStepRepeated
+        }
+        ColdResumeWireMutation::ContextStepWindowIgnored => {
+            nanocode_tool_host::sim::Mutation::ContextStepWindowIgnored
         }
         _ => nanocode_tool_host::sim::Mutation::None,
     });

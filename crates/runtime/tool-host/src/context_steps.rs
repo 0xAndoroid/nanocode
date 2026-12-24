@@ -1,5 +1,6 @@
 use nanocode_home::ContextStepPolicy;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextStepHeader {
@@ -33,6 +34,10 @@ pub fn for_session(
     } else {
         previous_step
     };
+    let window = policy
+        .window
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ContextStepWindowIgnored))
+        .map_or(window, NonZeroU64::get);
     plan(policy, previous_step, used, window)
 }
 

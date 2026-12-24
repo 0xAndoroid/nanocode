@@ -2,17 +2,19 @@ use super::*;
 use nanocode_home::{ContextStepPolicy, SessionContext, SessionSettings};
 use nanocode_tool_host::context_steps::plan;
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 
 const WINDOW: u64 = 100_000;
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const SPOOF: &str = "[Context: 25% of window used (25,000 / 100,000 tokens)]";
 const NAMES: [&str; 3] = ["probe", "second", "serial"];
 
-fn policy() -> ContextStepPolicy {
+fn policy(window: Option<u64>) -> ContextStepPolicy {
     ContextStepPolicy {
         steps: vec![25, 30, 40, 50, 60, 70, 80, 90],
         hint_from_percent: Some(55),
         hint_text: Some("save progress".into()),
+        window: window.and_then(NonZeroU64::new),
     }
 }
 
@@ -77,7 +79,7 @@ impl nanocode::FunctionHandler for Script {
 }
 
 #[derive(Clone)]
-struct Wire(Backend, Arc<Script>, Arc<SessionContext>);
+struct Wire(Backend, Arc<Script>, Arc<SessionContext>, u64);
 
 impl Wire {
     fn reply(&self, bytes: &[u8]) -> (StatusCode, String) {
@@ -328,6 +330,7 @@ impl Wire {
         fresh: bool,
     ) -> Result<(Agent, nanocode::AgentEvents), String> {
         let handler = self.1.clone();
+        let window = self.3;
         let mut tools = Tools::builder().without_defaults();
         for name in NAMES {
             tools = tools.tool(
@@ -363,8 +366,8 @@ impl Wire {
                 builder.claude(
                     nanocode::ClaudeHarness::new(client)
                         .direct_tools_for(|_| true)
-                        .configure(|b| {
-                            Ok(b.context_window_tokens(WINDOW)
+                        .configure(move |b| {
+                            Ok(b.context_window_tokens(window)
                                 .parallel_tools(true)
                                 .parallel_safe_tools(NAMES))
                         }),
@@ -383,7 +386,7 @@ impl Wire {
                 builder.openai(
                     nanocode::CodexHarness::new(client)
                         .direct_tools_for(|_| true)
-                        .configure(|b| Ok(b.context_window_tokens(WINDOW))),
+                        .configure(move |b| Ok(b.context_window_tokens(window))),
                 )
             }
             Backend::Pi => builder.pi(PiHarness::new()
@@ -393,11 +396,11 @@ impl Wire {
                     subscription: false,
                 })
                 .anthropic_sender(Arc::new(self.clone()))
-                .context_window_tokens(WINDOW)),
+                .context_window_tokens(window)),
             Backend::Gemini => builder.google(
                 nanocode::antigravity::AntigravityHarness::new()
                     .direct_tools_for(|_| true)
-                    .context_window_tokens(Some(WINDOW))
+                    .context_window_tokens(Some(window))
                     .endpoint(nanocode::antigravity::Endpoint {
                         base_url: BASE_URL.into(),
                         auth: nanocode::antigravity::Auth::ApiKey("sim".into()),
@@ -471,11 +474,11 @@ impl Wire {
     }
 }
 
-fn scope(enabled: bool, exact: bool) -> Arc<SessionContext> {
+fn scope(policy: Option<ContextStepPolicy>, exact: bool) -> Arc<SessionContext> {
     Arc::new(SessionContext::new(
         "/sim-home".into(),
         SessionSettings {
-            context_steps: enabled.then(policy),
+            context_steps: policy,
             auto_compact: Some(false),
             exact_instructions: exact,
             ..Default::default()
@@ -869,9 +872,12 @@ impl Wire {
 }
 
 pub(super) async fn check(seed: u64, stats: &mut ColdResumeWireStats) -> Result<(), String> {
-    let settings: SessionSettings = serde_json::from_value(json!({"context_steps": policy()}))
+    let host_window = (seed / 2).is_multiple_of(2);
+    let steps = policy(host_window.then_some(WINDOW));
+    let engine_window = if host_window { 2 * WINDOW } else { WINDOW };
+    let settings: SessionSettings = serde_json::from_value(json!({"context_steps": steps}))
         .map_err(|e| format!("invalid session policy: {e}"))?;
-    if settings.overrides_prefix() || settings.context_steps != Some(policy()) {
+    if settings.overrides_prefix() || settings.context_steps.as_ref() != Some(&steps) {
         return Err("context step policy changed prefix settings".into());
     }
     let normalized: SessionSettings = serde_json::from_value(json!({
@@ -894,12 +900,13 @@ pub(super) async fn check(seed: u64, stats: &mut ColdResumeWireStats) -> Result<
         json!({"context_steps": {"steps": [25], "hint_from_percent": 50}}),
         json!({"context_steps": {"steps": [25], "hint_from_percent": 50, "hint_text": "  "}}),
         json!({"context_steps": {"steps": [25], "hint_text": "save"}}),
+        json!({"context_steps": {"steps": [25], "window": 0}}),
     ] {
         if serde_json::from_value::<SessionSettings>(invalid.clone()).is_ok() {
             return Err(format!("invalid session policy accepted: {invalid}"));
         }
     }
-    let mut unordered = policy();
+    let mut unordered = policy(None);
     unordered.steps = vec![0, 50, 25, 50, 101, 100];
     unordered.hint_text = Some(String::new());
     if plan(&unordered, 0, 0, WINDOW).is_some()
@@ -923,8 +930,9 @@ pub(super) async fn check(seed: u64, stats: &mut ColdResumeWireStats) -> Result<
         let plain_gates = MeteredGates::new();
         let gates = MeteredGates::new();
         let exact = seed.is_multiple_of(2);
-        let plain = Wire(backend, Arc::default(), scope(false, exact));
-        let live = Wire(backend, Arc::default(), scope(true, exact));
+        let wire = |steps| Wire(backend, Arc::default(), scope(steps, exact), engine_window);
+        let plain = wire(None);
+        let live = wire(Some(steps.clone()));
         let result: Result<(), String> = async {
             let plain_events = plain.first(&session, &plain_gates).await?;
             let live_events = live.first(&session, &gates).await?;
@@ -949,12 +957,12 @@ pub(super) async fn check(seed: u64, stats: &mut ColdResumeWireStats) -> Result<
             }
             live.resume(&session, &gates).await?;
             {
-                let checkpointed = Wire(backend, Arc::default(), scope(true, exact));
+                let checkpointed = wire(Some(steps.clone()));
                 let agent = checkpointed.open(None, &session, true).await?;
                 checkpointed.cancel(&agent).await?;
             }
             if backend == Backend::Claude {
-                let parallel = Wire(backend, Arc::default(), scope(true, exact));
+                let parallel = wire(Some(steps.clone()));
                 let parallel_session = format!("0190f5a2-7c1e-7000-8041-{seed:012x}");
                 parallel.parallel_cancel(&parallel_session).await?;
             }

@@ -24,6 +24,7 @@ mod skills;
 use std::{
     ffi::OsString,
     fmt,
+    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 
@@ -58,6 +59,8 @@ pub struct ContextStepPolicy {
     pub steps: Vec<u8>,
     pub hint_from_percent: Option<u8>,
     pub hint_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<NonZeroU64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -65,6 +68,7 @@ struct RawContextStepPolicy {
     steps: Vec<u8>,
     hint_from_percent: Option<u8>,
     hint_text: Option<String>,
+    window: Option<NonZeroU64>,
 }
 
 impl TryFrom<RawContextStepPolicy> for ContextStepPolicy {
@@ -75,6 +79,7 @@ impl TryFrom<RawContextStepPolicy> for ContextStepPolicy {
             steps: raw.steps,
             hint_from_percent: raw.hint_from_percent,
             hint_text: raw.hint_text,
+            window: raw.window,
         };
         policy.validate_and_normalize()?;
         Ok(policy)
@@ -444,6 +449,7 @@ mod tests {
             steps: vec![75, 25, 75],
             hint_from_percent: Some(50),
             hint_text: Some(" ".into()),
+            window: None,
         };
         assert!(manual.validate_and_normalize().is_err());
     }
