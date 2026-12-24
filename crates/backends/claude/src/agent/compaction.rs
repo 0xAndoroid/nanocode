@@ -192,6 +192,12 @@ impl State {
         boundary: CompactionBoundary,
         active_context_tokens: u64,
     ) -> Option<Captured<Self>> {
+        let (messages, boundary) = match unfinished_server_turn_start(messages) {
+            Some(start) if !crate::sim::mutated(crate::sim::Mutation::CutSplitsServerCall) => {
+                (&messages[..start], CompactionBoundary::End)
+            }
+            _ => (messages, boundary),
+        };
         if messages.is_empty() {
             return None;
         }
@@ -204,11 +210,14 @@ impl State {
         };
         let (template, wire_profile, messages) = match (&sent, &folded) {
             (Some(sent), _) if same(sent) => (&sent.0, sent.1.as_ref(), messages),
-            (None, Some(folded)) if same(&folded.request) => (
-                &folded.request.0,
-                folded.request.1.as_ref(),
-                folded.history_of(messages),
-            ),
+            (None, Some(folded)) if same(&folded.request) => {
+                let wire_profile =
+                    match crate::sim::mutated(crate::sim::Mutation::SummaryKeepsLogin) {
+                        true => folded.request.1.as_ref(),
+                        false => wire_profile,
+                    };
+                (&folded.request.0, wire_profile, folded.history_of(messages))
+            }
             _ => (template, wire_profile, messages),
         };
         Some(Captured {

@@ -25,9 +25,9 @@ use nanocode_types_core::events::AgentEventKind;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use stage::{
-    Answer, BATCHES, Checked, FALLBACK_MODEL, Gate, HOLD, HUGE, Medium, Options, PacedGates,
-    REFUSE, RELEASE, REST, SESSION, SIZE, SPENT, Session, Store, TOO_LONG, TOOLS, UNSIGNED, Wire,
-    facts, marks, open,
+    Answer, BATCHES, Checked, FALLBACK_MODEL, Gate, HOLD, HUGE, Login, Medium, Options, PacedGates,
+    REFUSE, RELEASE, REST, SEARCH, SESSION, SIZE, SPENT, Session, Store, TOO_LONG, TOOLS, UNSIGNED,
+    Wire, facts, marks, open,
 };
 
 use crate::{
@@ -43,6 +43,7 @@ const OVER_DEFAULT_TRIGGER: u64 = 190_000;
 const CACHE_LOOKBACK: usize = 20;
 const WIDE: u64 = 22;
 const LONG: usize = 12;
+const TINY_WINDOW: u64 = 100;
 const RULES_A: &str = "You keep the ledger.\nRULE_A keep entries short.";
 const RULES_B: &str = "You keep the ledger.\nRULE_B keep entries terse.";
 const RULES_C: &str = "You keep the ledger.\nRULE_C keep entries dated.";
@@ -132,6 +133,18 @@ const MUTATIONS: &[(&str, Broken)] = &[
     (
         "unfinished_turn_ignored",
         Broken::Claude(Claude::UnfinishedTurnIgnored),
+    ),
+    (
+        "cut_splits_server_call",
+        Broken::Claude(Claude::CutSplitsServerCall),
+    ),
+    (
+        "summary_keeps_login",
+        Broken::Claude(Claude::SummaryKeepsLogin),
+    ),
+    (
+        "recovery_forgets_rapid",
+        Broken::Claude(Claude::RecoveryForgetsRapid),
     ),
     (
         "summary_prompt_moves_notice",
@@ -822,6 +835,9 @@ fn script(seed: u64, name: &str, after: &[Shape], flight: bool) -> Checked<u64> 
             instructions: RULES_A,
             thinking: Thinking::High,
             audit: false,
+            login: Login::Key,
+            searches: false,
+            window: None,
         },
         server: rng.pick(2) == 0,
         store: [Store::Gates, Store::Sql][rng.pick(2)],
@@ -1012,6 +1028,9 @@ fn cached(seed: u64, name: &str, reopen: Option<Reopen>, running: bool) -> Check
         instructions: RULES_A,
         thinking: Thinking::High,
         audit: true,
+        login: Login::Key,
+        searches: false,
+        window: None,
     };
     let server = rng.pick(2) == 0;
     let store = match (reopen, rng.pick(2)) {
@@ -1116,6 +1135,9 @@ const fn sonnet() -> Options {
         instructions: RULES_A,
         thinking: Thinking::High,
         audit: false,
+        login: Login::Key,
+        searches: false,
+        window: None,
     }
 }
 
@@ -1847,6 +1869,118 @@ fn unfinished_turn(seed: u64, store: Store) -> Checked<u64> {
     })
 }
 
+fn server_call(seed: u64) -> Checked<u64> {
+    run(seed, "server call at the cut".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium([Store::Gates, Store::Sql][usize::from(seed % 4 > 1)], false);
+        let options = Options {
+            searches: true,
+            ..sonnet()
+        };
+        run.act("turns", async {
+            let session = open(&wire, &medium, options, true).await?;
+            session
+                .agent
+                .set_auto_compact_token_limit(Some(TRIGGER))
+                .await
+                .map_err(|error| format!("trigger: {error}"))?;
+            session.turn("p0", "").await?;
+            wire.summary.close();
+            session
+                .turn("p1", &format!("{SEARCH} {SIZE}{OVER_TRIGGER}"))
+                .await?;
+            let ticket = session
+                .agent
+                .open_compaction()
+                .map_err(|error| format!("open ticket: {error}"))?
+                .ok_or("the turn over the trigger began no ticket")?;
+            wire.summary.open();
+            receipt(&ticket, "installed").await?;
+            session.turn("p2", "").await?;
+            session.close().await
+        })?;
+        let mut expected = vec!["sum", "s-p1", "f-p1", "c-p1-0", "r-p1-0", "re-r-p1-0", "p2"];
+        let sent = history(&wire.last(false)?)?;
+        require(sent == expected, || {
+            format!("the live request carries {sent:?}, not {expected:?}")
+        })?;
+        run.act("reopen", async {
+            let session = open(&wire, &medium, options, false).await?;
+            session.turn("p3", "").await?;
+            session.close().await
+        })?;
+        expected.extend(["re-p2", "p3"]);
+        let sent = history(&wire.last(false)?)?;
+        require(sent == expected, || {
+            format!("the reopened request carries {sent:?}, not {expected:?}")
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn another_login(seed: u64, first: Login, second: Login) -> Checked<u64> {
+    run(seed, format!("{first:?} then {second:?}"), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium([Store::Gates, Store::Sql][usize::from(seed % 4 > 1)], false);
+        run.act("first login", async {
+            let options = Options {
+                login: first,
+                ..sonnet()
+            };
+            let session = open(&wire, &medium, options, true).await?;
+            session.turn("p0", "").await?;
+            session.close().await
+        })?;
+        run.act("second login", async {
+            let options = Options {
+                login: second,
+                ..sonnet()
+            };
+            let session = open(&wire, &medium, options, false).await?;
+            let ticket = session.compact().await?;
+            receipt(&ticket, "installed").await?;
+            session.turn("p1", "").await?;
+            session.close().await
+        })?;
+        let (summary, turn) = (wire.identity(true)?, wire.identity(false)?);
+        let signed = match second {
+            Login::Key => !turn.oauth && !turn.billing,
+            Login::Plan(account) => turn.oauth && turn.billing && turn.metadata.contains(account),
+        };
+        require(signed, || {
+            format!("a turn on {second:?} is sent as {turn:?}")
+        })?;
+        require(summary == turn, || {
+            format!("the summary is sent as {summary:?}, the next turn as {turn:?}")
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn oversized_rounds(seed: u64) -> Checked<u64> {
+    run(seed, "oversized rounds".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium([Store::Gates, Store::Sql][usize::from(seed % 4 > 1)], false);
+        run.act("turns", async {
+            let options = Options {
+                window: Some(TINY_WINDOW),
+                ..sonnet()
+            };
+            let session = open(&wire, &medium, options, true).await?;
+            session.turn("p0", "").await?;
+            wire.oversized_batches.store(LONG as u64, Ordering::Release);
+            session.turn("p1", "").await?;
+            session.close().await
+        })?;
+        let rounds = wire.sent(false).len() as u64;
+        let paid = wire.paid.load(Ordering::SeqCst);
+        require(rounds > LONG as u64 && paid > 0 && paid < rounds, || {
+            format!("{rounds} rounds over the window paid for {paid} summaries")
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
 fn resumed_turn(seed: u64) -> Checked<u64> {
     run(seed, "resumed turn".to_owned(), |run| {
         let wire = Wire::new(seed.is_multiple_of(2));
@@ -1962,7 +2096,7 @@ fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 36] = [
+    let cases: [(&str, Checked<u64>); 41] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2045,6 +2179,20 @@ fn run_checks(
             "admitted behind a running turn",
             admitted(seed, Waits::BehindATurn),
         ),
+        ("server call at the cut", server_call(seed)),
+        (
+            "reopened on the plan",
+            another_login(seed, Login::Key, Login::Plan("account-a")),
+        ),
+        (
+            "reopened on a key",
+            another_login(seed, Login::Plan("account-a"), Login::Key),
+        ),
+        (
+            "reopened on another plan account",
+            another_login(seed, Login::Plan("account-a"), Login::Plan("account-b")),
+        ),
+        ("oversized rounds", oversized_rounds(seed)),
         ("resumed turn", resumed_turn(seed)),
         ("resent turn", resent_turn(seed)),
         ("finished beside an install", finished_beside(seed)),

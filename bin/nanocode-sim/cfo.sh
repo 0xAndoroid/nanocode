@@ -978,6 +978,9 @@ default_table='
 1 canary_prepared_compaction_dropped_session_compacts canary:8 --scenario prepared_compaction --mutation dropped_session_compacts
 1 canary_prepared_compaction_transient_refusal_escapes canary:8 --scenario prepared_compaction --mutation transient_refusal_escapes
 1 canary_prepared_compaction_admitted_turn_unmarked canary:8 --scenario prepared_compaction --mutation admitted_turn_unmarked
+1 canary_prepared_compaction_cut_splits_server_call canary:8 --scenario prepared_compaction --mutation cut_splits_server_call
+1 canary_prepared_compaction_summary_keeps_login canary:8 --scenario prepared_compaction --mutation summary_keeps_login
+1 canary_prepared_compaction_recovery_forgets_rapid canary:8 --scenario prepared_compaction --mutation recovery_forgets_rapid
 1 canary_prepared_compaction_resumed_turn_marked canary:8 --scenario prepared_compaction --mutation resumed_turn_marked
 1 canary_prepared_compaction_resent_turn_marked canary:8 --scenario prepared_compaction --mutation resent_turn_marked
 1 canary_prepared_compaction_summary_prompt_moves_notice canary:8 --scenario prepared_compaction --mutation summary_prompt_moves_notice

@@ -751,7 +751,12 @@ pub(super) fn summarize_locked<'a>(
         next.previous_message_id = Some(response.id.clone());
         next.summary = continued;
         next.context_step = 0;
-        next.rapid_compactions = 1;
+        next.rapid_compactions = match next.rounds_since_compaction < 3 {
+            true if !crate::sim::mutated(crate::sim::Mutation::RecoveryForgetsRapid) => {
+                next.rapid_compactions.saturating_add(1)
+            }
+            _ => 1,
+        };
         next.rounds_since_compaction = 0;
         next.auto_compaction_suppressed = true;
         Ok((next, summary, response))

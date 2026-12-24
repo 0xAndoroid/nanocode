@@ -10,6 +10,7 @@ use nanocode::{
     Agent, AgentEvents, ClaudeClient, ClaudeModel, Nanocode, PromptRequest, Thinking, Tools,
     TurnResult,
     claude::{
+        ServerToolDefinition,
         durability::ClaudeExtract,
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
@@ -43,6 +44,7 @@ const BASE_URL: &str = "http://model.sim/v1";
 const CUE: &str = "Your task is to create a detailed summary of the conversation so far";
 const TURN_TOKENS: u64 = 100;
 const PROBE: &str = "probe";
+const BILLING: &str = "x-anthropic-billing-header:";
 const AUDIT: &str = "mcp__ledger__audit";
 
 pub(super) const HOLD: &str = "HOLD";
@@ -53,6 +55,8 @@ pub(super) const HUGE: &str = "HUGE";
 pub(super) const TOO_LONG: &str = "prompt is too long: 250000 tokens > 200000 maximum";
 pub(super) const TOOLS: &str = "TOOLS:";
 pub(super) const BATCHES: &str = "BATCHES:";
+pub(super) const SEARCH: &str = "SEARCH";
+const OVERSIZED: u64 = 5_000;
 pub(super) const SIZE: &str = "SIZE:";
 
 pub(super) fn marks(text: &str) -> Vec<String> {
@@ -106,6 +110,25 @@ pub(super) enum Answer {
 pub(super) struct Call {
     pub(super) body: Arc<str>,
     pub(super) summary: bool,
+    oauth: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Identity {
+    pub(super) oauth: bool,
+    pub(super) billing: bool,
+    pub(super) metadata: String,
+}
+
+impl Call {
+    fn identity(&self) -> Identity {
+        let body: Value = serde_json::from_str(&self.body).unwrap_or(Value::Null);
+        Identity {
+            oauth: self.oauth,
+            billing: body["system"].to_string().contains(BILLING),
+            metadata: body["metadata"].to_string(),
+        }
+    }
 }
 
 pub(super) struct Wire {
@@ -116,6 +139,7 @@ pub(super) struct Wire {
     pub(super) hangs: AtomicBool,
     pub(super) down: AtomicBool,
     pub(super) paid: AtomicU64,
+    pub(super) oversized_batches: AtomicU64,
     unsigned: AtomicBool,
     server: bool,
 }
@@ -130,6 +154,7 @@ impl Wire {
             hangs: AtomicBool::new(false),
             down: AtomicBool::new(false),
             paid: AtomicU64::new(0),
+            oversized_batches: AtomicU64::new(0),
             unsigned: AtomicBool::new(false),
             server,
         })
@@ -143,6 +168,17 @@ impl Wire {
                 .map(|call| Arc::clone(&call.body))
                 .collect()
         })
+    }
+
+    pub(super) fn identity(&self, summary: bool) -> Checked<Identity> {
+        self.calls
+            .read(|calls| {
+                calls
+                    .iter()
+                    .rfind(|call| call.summary == summary)
+                    .map(Call::identity)
+            })
+            .ok_or_else(|| format!("no request was sent (summary {summary})"))
     }
 
     pub(super) fn last(&self, summary: bool) -> Checked<Arc<str>> {
@@ -220,8 +256,8 @@ fn message(model: &str, id: &str, input: u64, blocks: &[Value], stop: &str) -> S
                     json!({"type": "signature_delta", "signature": block["signature"]}),
                 ],
             ),
-            Some("tool_use") => (
-                json!({"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}),
+            Some("tool_use" | "server_tool_use") => (
+                json!({"type": block["type"], "id": block["id"], "name": block["name"], "input": {}}),
                 vec![
                     json!({"type": "input_json_delta", "partial_json": block["input"].to_string()}),
                 ],
@@ -263,6 +299,24 @@ fn streamed(sse: String, hangs: bool) -> HttpResponse {
             },
         )),
     )
+}
+
+fn orphaned(body: &Value) -> bool {
+    let mut called = Vec::new();
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .any(|block| match block["type"].as_str() {
+            Some("server_tool_use") => {
+                called.push(&block["id"]);
+                false
+            }
+            Some("web_search_tool_result") => !called.contains(&&block["tool_use_id"]),
+            _ => false,
+        })
 }
 
 fn invalid(text: &str) -> HttpResponse {
@@ -316,9 +370,21 @@ impl Wire {
         if self.down.load(Ordering::Acquire) {
             return failed(StatusCode::SERVICE_UNAVAILABLE, "api_error", "down");
         }
+        if orphaned(body) {
+            return invalid("unexpected web_search_tool_result: no server_tool_use before it");
+        }
         let last = marks(&body["messages"].to_string())
             .pop()
             .unwrap_or_default();
+        let left = self
+            .oversized_batches
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            });
+        if let Ok(left) = left {
+            let call = json!({"type": "tool_use", "id": format!("toolu_big_{left}"), "name": PROBE, "input": {}});
+            return streamed(message(model, &last, OVERSIZED, &[call], "tool_use"), false);
+        }
         let prompt = prompted(body);
         let asked = |name: &str| {
             prompt
@@ -340,6 +406,30 @@ impl Wire {
         if asked(RELEASE) {
             self.summary.open();
             sleep(REST).await;
+        }
+        if let Some(prompt) = prompt
+            .as_ref()
+            .filter(|prompt| prompt.text.contains(SEARCH))
+        {
+            let mark = &prompt.mark;
+            let search = format!("srvtoolu_{mark}");
+            let sent = body["messages"].to_string();
+            if !sent.contains(&search) {
+                let call = json!({"type": "server_tool_use", "id": search, "name": "web_search", "input": {"query": format!("@@s-{mark}@@")}});
+                return streamed(
+                    message(model, &last, TURN_TOKENS, &[call], "pause_turn"),
+                    false,
+                );
+            }
+            if !sent.contains(&format!("toolu_{mark}_0")) {
+                let blocks = [
+                    json!({"type": "web_search_tool_result", "tool_use_id": search, "content": []}),
+                    json!({"type": "text", "text": format!("@@f-{mark}@@")}),
+                    json!({"type": "tool_use", "id": format!("toolu_{mark}_0"), "name": PROBE, "input": {"mark": format!("@@c-{mark}-0@@")}}),
+                ];
+                let input = directive(&prompt.text, SIZE).unwrap_or(TURN_TOKENS);
+                return streamed(message(model, &last, input, &blocks, "tool_use"), false);
+            }
         }
         let size = prompt
             .as_ref()
@@ -378,6 +468,11 @@ impl HttpTransport for Transport {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
             let text: Arc<str> = Arc::from(request.body.as_str());
+            let oauth = request
+                .headers
+                .get("anthropic-beta")
+                .and_then(|beta| beta.to_str().ok())
+                .is_some_and(|beta| beta.contains("oauth"));
             drop(request);
             let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let summary = body.get("compaction").is_some() || text.contains(CUE);
@@ -385,6 +480,7 @@ impl HttpTransport for Transport {
                 calls.push(Call {
                     body: Arc::clone(&text),
                     summary,
+                    oauth,
                 });
             });
             let model = body["model"].as_str().unwrap_or_default();
@@ -543,12 +639,21 @@ pub(super) fn facts(gates: &Arc<PacedGates>) -> Arc<GateFacts> {
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Login {
+    Key,
+    Plan(&'static str),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Options {
     pub(super) model: ClaudeModel,
     pub(super) instructions: &'static str,
     pub(super) thinking: Thinking,
     pub(super) audit: bool,
+    pub(super) login: Login,
+    pub(super) searches: bool,
+    pub(super) window: Option<u64>,
 }
 
 pub(super) struct Session {
@@ -612,8 +717,29 @@ pub(super) async fn open(
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(Transport(Arc::clone(wire)));
+    let client = match options.login {
+        Login::Key => client,
+        Login::Plan(account) => client
+            .subscription_compatibility()
+            .with_subscription_identity(nanocode::claude::SubscriptionIdentity {
+                account_uuid: Some(account.to_owned()),
+                ..nanocode::claude::SubscriptionIdentity::default()
+            }),
+    };
+    let claude = nanocode::ClaudeHarness::new(client)
+        .direct_tools_for(|_| true)
+        .configure(move |builder| {
+            let builder = match options.window {
+                Some(window) => builder.context_window_tokens(window),
+                None => builder,
+            };
+            Ok(match options.searches {
+                true => builder.server_tool(ServerToolDefinition::web_search_basic(5)),
+                false => builder,
+            })
+        });
     let runtime = builder
-        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+        .claude(claude)
         .build()
         .map_err(|error| format!("runtime: {error}"))?;
     let (agent, events) = match medium {
