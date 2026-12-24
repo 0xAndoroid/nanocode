@@ -125,7 +125,9 @@ fn tail_turns(
     }
     marks
         .into_iter()
-        .filter(|mark| mark.end.is_some() || open == Some(mark.request_id.as_str()))
+        .filter(|mark| {
+            mark.start.is_none() || mark.end.is_some() || open == Some(mark.request_id.as_str())
+        })
         .map(|mark| mark.placed(|item| position(contents, cut, item)))
         .collect()
 }

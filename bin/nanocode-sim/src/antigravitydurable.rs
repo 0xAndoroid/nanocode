@@ -179,10 +179,11 @@ pub enum AntigravityMutation {
     ShutdownKeepsTicket,
     UnresolvedInstallKeepsDriver,
     DroppedSessionCompacts,
+    AdmittedTurnUnmarked,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 103] = [
+    const ALL: [Self; 104] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -286,6 +287,7 @@ impl AntigravityMutation {
         Self::ShutdownKeepsTicket,
         Self::UnresolvedInstallKeepsDriver,
         Self::DroppedSessionCompacts,
+        Self::AdmittedTurnUnmarked,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -398,6 +400,7 @@ impl AntigravityMutation {
             Self::ShutdownKeepsTicket => "antigravity_shutdown_keeps_ticket",
             Self::UnresolvedInstallKeepsDriver => "antigravity_unresolved_install_keeps_driver",
             Self::DroppedSessionCompacts => "antigravity_dropped_session_compacts",
+            Self::AdmittedTurnUnmarked => "antigravity_admitted_turn_unmarked",
             Self::EmptySummaryInstalled => "antigravity_empty_summary_installed",
         }
     }
@@ -483,6 +486,7 @@ impl AntigravityMutation {
             | Self::NestedPdfHidden => Production::None,
             Self::TailTurnsUnread
             | Self::DroppedSessionCompacts
+            | Self::AdmittedTurnUnmarked
             | Self::StaleInstalled
             | Self::ThresholdReattempted
             | Self::TicketUsageDropped
@@ -516,6 +520,9 @@ impl AntigravityMutation {
                 nanocode_agent::backend::sim::Mutation::AttemptOutlivesInstall
             }
             Self::StaleInstalled => nanocode_agent::backend::sim::Mutation::StaleInstalled,
+            Self::AdmittedTurnUnmarked => {
+                nanocode_agent::backend::sim::Mutation::AdmittedTurnUnmarked
+            }
             Self::DroppedSessionCompacts => {
                 nanocode_agent::backend::sim::Mutation::DroppedSessionCompacts
             }
@@ -680,7 +687,8 @@ impl AntigravityMutation {
             | Self::RenderedNotLive
             | Self::ShutdownKeepsTicket
             | Self::UnresolvedInstallKeepsDriver
-            | Self::DroppedSessionCompacts => Types::None,
+            | Self::DroppedSessionCompacts
+            | Self::AdmittedTurnUnmarked => Types::None,
         }
     }
 

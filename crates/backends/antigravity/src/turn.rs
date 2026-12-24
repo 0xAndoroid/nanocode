@@ -1777,20 +1777,15 @@ impl Inner {
                         if auto_compact
                             && is_context_overflow(&error)
                             && !state.contents.is_empty()
+                            && (!self.compactor.never_compacts()
+                                || crate::sim::mutated(
+                                    crate::sim::Mutation::ForkRefusalRaised,
+                                ))
                             && !crate::sim::mutated(
                                 crate::sim::Mutation::OverflowCompactionSkipped,
                             ) =>
                     {
-                        match self.run_compaction(state, turn, CutStep::Overflow).await {
-                            Err(NanocodeError::CompactionRefused(_))
-                                if !crate::sim::mutated(
-                                    crate::sim::Mutation::ForkRefusalRaised,
-                                ) =>
-                            {
-                                return Err(error);
-                            }
-                            compacted => compacted?,
-                        }
+                        self.run_compaction(state, turn, CutStep::Overflow).await?;
                         self.reply(state, turn, false).await?
                     }
                     Err(error) => return Err(error),

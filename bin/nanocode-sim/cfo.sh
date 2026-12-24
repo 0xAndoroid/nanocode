@@ -537,6 +537,7 @@ default_table='
 1 canary_antigravity_shutdown_keeps_ticket canary:8 --scenario antigravity_durable --mutation antigravity_shutdown_keeps_ticket
 1 canary_antigravity_unresolved_install_keeps_driver canary:8 --scenario antigravity_durable --mutation antigravity_unresolved_install_keeps_driver
 1 canary_antigravity_dropped_session_compacts canary:8 --scenario antigravity_durable --mutation antigravity_dropped_session_compacts
+1 canary_antigravity_admitted_turn_unmarked canary:8 --scenario antigravity_durable --mutation antigravity_admitted_turn_unmarked
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
