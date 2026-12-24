@@ -86,10 +86,10 @@ pub(super) fn cases() -> Vec<Case> {
 }
 
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     gates: Arc<MemoryGates>,
     down: AtomicBool,
-    lost: Slot<bool>,
+    lost: Atom<Option<(u64, bool)>>,
 }
 
 fn down() -> StoreError {
@@ -97,6 +97,30 @@ fn down() -> StoreError {
 }
 
 impl Store {
+    pub(super) fn lose(&self, nth: u64, applied: bool) {
+        self.lost.set(Some((nth, applied)));
+    }
+
+    pub(super) fn recover(&self) -> bool {
+        self.lost.set(None);
+        self.down.swap(false, Ordering::AcqRel)
+    }
+
+    fn losing(&self) -> Option<bool> {
+        self.lost.update(|lost| match lost {
+            Some((1, applied)) => {
+                let applied = *applied;
+                *lost = None;
+                Some(applied)
+            }
+            Some((nth, _)) => {
+                *nth -= 1;
+                None
+            }
+            None => None,
+        })
+    }
+
     fn up(&self) -> Result<(), StoreError> {
         match self.down.load(Ordering::Acquire) {
             true => Err(down()),
@@ -128,7 +152,7 @@ impl GateStore for Store {
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
             self.up().map_err(GateError::Backend)?;
-            match self.lost.take() {
+            match self.losing() {
                 Some(applied) => {
                     self.down.store(true, Ordering::Release);
                     if applied {
@@ -196,7 +220,7 @@ impl Sender for Model {
                 sent.len()
             });
             if let Some((store, applied)) = self.0.losing.take() {
-                store.lost.put(applied);
+                store.lose(1, applied);
             }
             let body = claude_events(number, &Reply::Text(ANSWERS[number - 1]));
             Ok(Response::new(
@@ -210,7 +234,7 @@ impl Sender for Model {
     }
 }
 
-fn failed<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
+pub(super) fn failed<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
     move |error| format!("{what}: {error}")
 }
 
@@ -286,10 +310,9 @@ async fn verify(store: Arc<Store>, wire: Arc<Wire>, case: Case) -> Result<(), St
         Append::TurnEnd => ask(&runtime, &agent, case.host, LOST).await.is_err(),
         Append::Compaction => agent.compact().await.is_err(),
     };
-    if !lost || !store.down.load(Ordering::Acquire) {
+    if !store.recover() || !lost {
         return Err("the append that lost its answer was reported as stored".to_owned());
     }
-    store.down.store(false, Ordering::Release);
     let asked = wire.sent.read(Vec::len);
     match case.message {
         Message::Retried => {

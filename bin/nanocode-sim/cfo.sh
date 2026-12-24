@@ -431,6 +431,7 @@ default_table='
 1 canary_host_interrupt_unanswered_turns_kept canary:8 --scenario host_interrupt --mutation unanswered_turns_kept
 1 canary_host_interrupt_reopened_turns_kept canary:8 --scenario host_interrupt --mutation reopened_turns_kept
 1 canary_host_interrupt_taken_log_reopened canary:8 --scenario host_interrupt --mutation taken_log_reopened
+1 canary_host_interrupt_sending_kept canary:8 --scenario host_interrupt --mutation sending_kept
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_configured_providers_missing canary:8 --scenario antigravity_durable --mutation configured_providers_missing

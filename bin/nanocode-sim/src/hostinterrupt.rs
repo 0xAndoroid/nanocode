@@ -36,6 +36,7 @@ use nanocode_sync::Atom;
 use nanocode_tool_host::effects::EffectClass;
 use serde_json::{Value, json};
 
+mod appends;
 mod delivered;
 mod fenced;
 mod identified;
@@ -105,10 +106,11 @@ pub enum HostInterruptMutation {
     UnansweredTurnsKept,
     ReopenedTurnsKept,
     TakenLogReopened,
+    SendingKept,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -135,6 +137,7 @@ impl HostInterruptMutation {
         Self::UnansweredTurnsKept,
         Self::ReopenedTurnsKept,
         Self::TakenLogReopened,
+        Self::SendingKept,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -166,6 +169,7 @@ impl HostInterruptMutation {
             Self::UnansweredTurnsKept => "unanswered_turns_kept",
             Self::ReopenedTurnsKept => "reopened_turns_kept",
             Self::TakenLogReopened => "taken_log_reopened",
+            Self::SendingKept => "sending_kept",
         }
     }
 
@@ -232,6 +236,7 @@ impl HostInterruptMutation {
             Self::ResumableReread => nanocode_gates::sim::Mutation::ResumableReread,
             Self::TakeoverUnclaimed => nanocode_gates::sim::Mutation::TakeoverUnclaimed,
             Self::TakenLogReopened => nanocode_gates::sim::Mutation::TakenLogReopened,
+            Self::SendingKept => nanocode_gates::sim::Mutation::SendingKept,
             _ => nanocode_gates::sim::Mutation::None,
         });
         nanocode_agent::gate_log_sim::mutate(match self {
@@ -264,6 +269,7 @@ pub struct HostInterruptStats {
     pub identified: u64,
     pub moved: u64,
     pub unresolved: u64,
+    pub lost_appends: u64,
     pub delivered: u64,
     pub pinned: u64,
     pub pinned_gates: u64,
@@ -293,6 +299,7 @@ impl HostInterruptStats {
         self.identified += other.identified;
         self.moved += other.moved;
         self.unresolved += other.unresolved;
+        self.lost_appends += other.lost_appends;
         self.delivered += other.delivered;
         self.pinned += other.pinned;
         self.pinned_gates += other.pinned_gates;
@@ -1313,6 +1320,18 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
         digest = fnv(digest, format!("unresolved {case:?} {calls}").as_bytes());
         if !failed.is_empty() {
             wrong.push(format!("unresolved append {case:?}: {}", failed.join("; ")));
+        }
+    }
+    for case in appends::cases(seed) {
+        let (failed, appends, calls) = appends::simulate_case(seed, case);
+        stats.lost_appends += appends;
+        stats.model_calls += calls;
+        digest = fnv(
+            digest,
+            format!("appends {case:?} {appends} {calls}").as_bytes(),
+        );
+        if !failed.is_empty() {
+            wrong.push(format!("lost append {case:?}: {}", failed.join("; ")));
         }
     }
     for lost in lost::LOSSES {

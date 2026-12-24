@@ -1384,6 +1384,9 @@ impl GateSession {
                         Ok(Some(tip)) => resolve(gate, before, tip),
                         Ok(None) if !cut => Resolution::Retry,
                         Err(error) if !cut && !matches!(error, StoreError::Fenced) => {
+                            if !crate::sim::mutated(crate::sim::Mutation::SendingKept) {
+                                self.invalidate();
+                            }
                             return Err(GatesError::Store(error));
                         }
                         Ok(None) | Err(_) => return Err(self.invalidate()),
