@@ -265,6 +265,7 @@ name = "nanocode-agent-core"
 version = "1.0.0"
 dependencies = [
  "nanocode-agent-types",
+ "nanocode-durability-core",
  "nanocode-hedge",
  "nanocode-home",
  "nanocode-platform",

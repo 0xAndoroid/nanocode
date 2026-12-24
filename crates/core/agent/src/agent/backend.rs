@@ -479,6 +479,13 @@ pub mod sim {
         AttemptOutlivesInstall,
         TicketUsageDropped,
         TurnWaitsForSummary,
+        TurnWaitsForRender,
+        IdleErrorDropped,
+        UnresolvedForgotten,
+        CloseForgotten,
+        StoppedTurnBegins,
+        LostTicketOpen,
+        CancelledCounts,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

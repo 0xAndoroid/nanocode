@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Instant};
 
+use nanocode_agent::NanocodeError;
+
 use super::{
     CompactionReceipt, CompactionTicket, Error, InstalledCompaction, RenderInstructions, Session,
     save,
@@ -33,7 +35,10 @@ impl Session {
         self.agent
             .begin_compaction(focus, render)
             .await
-            .map_err(|error| Error::Host(error.into()))
+            .map_err(|error| match error {
+                NanocodeError::CompactionRefused(refusal) => Error::CompactionRefused(refusal),
+                error => Error::Host(error.into()),
+            })
     }
 
     pub fn open_compaction(&self) -> Result<Option<CompactionTicket>, Error> {

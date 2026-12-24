@@ -26,6 +26,7 @@ use nanocode::{
     Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
     backend::CompactionResult,
 };
+pub use nanocode_agent::CompactionRefusal;
 pub use nanocode_agent::events::{AttemptBoundary, AttemptDecision, BeforeAttempt};
 pub use nanocode_home::{
     CommandPolicy, ContextStepPolicy, PolicyCommand, PythonLease, PythonWorker, SessionContext,
@@ -47,6 +48,7 @@ pub enum Error {
         usage: Box<nanocode_agent::TurnUsage>,
         source: Box<nanocode_agent::NanocodeError>,
     },
+    CompactionRefused(CompactionRefusal),
     SessionNotFound,
     Host(host::Error),
     Rewind(RewindError),
@@ -58,6 +60,7 @@ impl fmt::Display for Error {
             Self::UnresolvedCompaction { source, .. } => {
                 write!(f, "compaction persistence unresolved: {source}")
             }
+            Self::CompactionRefused(refusal) => refusal.fmt(f),
             Self::SessionNotFound => f.write_str("session not found"),
             Self::Host(error) => error.fmt(f),
             Self::Rewind(error) => error.fmt(f),
@@ -69,7 +72,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::UnresolvedCompaction { source, .. } => Some(source),
-            Self::SessionNotFound => None,
+            Self::CompactionRefused(_) | Self::SessionNotFound => None,
             Self::Host(error) => Some(error.as_ref()),
             Self::Rewind(error) => Some(error),
         }
@@ -343,14 +346,7 @@ impl Session {
         self.require_idle().await?;
         let (agent, events) = self.agent.fork(ForkRequest::latest().transient()).await?;
         drop(events);
-        let configured: host::Result<()> = async {
-            apply_tier(&agent, &self.model, self.settings.tier).await?;
-            if let Some(trigger) = self.settings.compaction_trigger {
-                agent.set_auto_compact_token_limit(Some(trigger)).await?;
-            }
-            Ok(())
-        }
-        .await;
+        let configured = apply_tier(&agent, &self.model, self.settings.tier).await;
         if configured.is_err() {
             let shutdown = agent.shutdown().await;
             configured?;
@@ -428,6 +424,9 @@ impl Session {
                     Ok(error) => match *error {
                         nanocode_agent::NanocodeError::UnresolvedCompaction { usage, source } => {
                             Error::UnresolvedCompaction { usage, source }
+                        }
+                        nanocode_agent::NanocodeError::CompactionRefused(refusal) => {
+                            Error::CompactionRefused(refusal)
                         }
                         other => Error::Host(Box::new(other)),
                     },
@@ -508,11 +507,7 @@ impl Session {
                 self.agent.cancel_request(&request).await?;
             }
             self.agent.requests_settled().await;
-            let ticket = match ticket {
-                Some(ticket) => Some(ticket),
-                None => self.agent.open_compaction()?,
-            };
-            if let Some(ticket) = ticket {
+            if let Some(ticket) = self.agent.open_compaction()?.or(ticket) {
                 receipt = Some(compaction.finish(&ticket).await);
             }
             match self.keep {

@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use nanocode_durability_core::{RefusalTrigger, TailTurn, TurnRefusal};
 use nanocode_platform::{Instant, MaybeSend};
-use nanocode_sync::{Atom, SetOnce, Signal, Slot};
+use nanocode_sync::{Atom, FutureExt, SetOnce, Signal, Slot};
 use nanocode_types::events::{
     AgentEventKind, AgentEventPublisher, AttemptGate, BeforeAttempt, EventPayload,
 };
@@ -13,6 +14,7 @@ use super::backend::{
     sim::{Mutation, mutated},
 };
 use super::*;
+use crate::CompactionRefusal;
 
 #[cfg(not(target_family = "wasm"))]
 pub type CompactionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -204,13 +206,19 @@ fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+struct Instructions {
+    render: Slot<RenderInstructions>,
+    rendered: Slot<Result<String>>,
+    ended: Signal,
+}
+
 struct TicketState {
     id: CompactionId,
     trigger: CompactionTrigger,
     started: Instant,
     cancel: Signal,
     gate: Option<Arc<AttemptGate>>,
-    render: Slot<RenderInstructions>,
+    instructions: Option<Arc<Instructions>>,
     prepared: Signal,
     waiting: Slot<Instant>,
     waited_ms: AtomicU64,
@@ -231,7 +239,13 @@ impl TicketState {
             started: nanocode_platform::now(),
             cancel: Signal::new(),
             gate,
-            render: Slot::new(render),
+            instructions: render.map(|render| {
+                Arc::new(Instructions {
+                    render: Slot::new(Some(render)),
+                    rendered: Slot::default(),
+                    ended: Signal::new(),
+                })
+            }),
             prepared: Signal::new(),
             waiting: Slot::default(),
             waited_ms: AtomicU64::new(0),
@@ -267,13 +281,58 @@ impl TicketState {
         self.prepared.fire();
     }
 
-    async fn wait_prepared(&self, cancelled: impl Future<Output = ()>) {
+    async fn hold_turn(
+        &self,
+        until: impl Future<Output = ()>,
+        cancelled: impl Future<Output = ()>,
+    ) {
         self.waiting.put(nanocode_platform::now());
         let _waiting = Waiting(self);
         nanocode_sync::select! {
-            () = self.prepared.wait() => {}
+            () = until => {}
             () = cancelled => {}
         }
+    }
+
+    async fn rendered(self: Arc<Self>) {
+        let Some(instructions) = &self.instructions else {
+            return;
+        };
+        if let Some(render) = instructions.render.take() {
+            let rendering = Rendering(Arc::clone(instructions));
+            let state = Arc::clone(&self);
+            nanocode_platform::spawn(async move {
+                nanocode_sync::select! {
+                    rendered = render() => drop(rendering.0.rendered.put(rendered)),
+                    () = state.cancel.wait() => {}
+                }
+            });
+        }
+        nanocode_sync::select! {
+            () = instructions.ended.wait() => {}
+            () = self.cancel.wait() => {}
+        }
+    }
+
+    fn installable(&self) -> bool {
+        !self.stopped()
+            && self
+                .instructions
+                .as_ref()
+                .is_none_or(|instructions| instructions.ended.is_fired())
+    }
+
+    fn instructions(&self) -> Result<Option<String>> {
+        self.instructions
+            .as_ref()
+            .map(|instructions| {
+                instructions.rendered.take().unwrap_or_else(|| {
+                    Err(NanocodeError::InvalidRequest(
+                        "the instructions render stopped without a result".into(),
+                    ))
+                })
+            })
+            .transpose()
     }
 
     fn reported_usage(&self) -> SummaryUsage {
@@ -283,21 +342,31 @@ impl TicketState {
             .unwrap_or_else(SummaryUsage::unreported)
     }
 
-    fn settle(&self, outcome: CompactionOutcome) -> Arc<CompactionReceipt> {
+    fn settled(&self, outcome: CompactionOutcome) -> Arc<CompactionReceipt> {
         self.leave_preparing();
-        let receipt = Arc::new(CompactionReceipt {
+        Arc::new(CompactionReceipt {
             id: self.id.clone(),
             trigger: self.trigger,
             outcome,
             usage: self.reported_usage(),
             waited_ms: self.waited_ms.load(Ordering::Acquire),
             duration_ms: millis(nanocode_platform::elapsed(self.started)),
-        });
+        })
+    }
+
+    fn settle(&self, receipt: Arc<CompactionReceipt>) {
         assert!(
-            self.receipt.set(Arc::clone(&receipt)).is_ok(),
+            self.receipt.set(receipt).is_ok(),
             "a compaction ticket settles once"
         );
-        receipt
+    }
+}
+
+struct Rendering(Arc<Instructions>);
+
+impl Drop for Rendering {
+    fn drop(&mut self) {
+        self.0.ended.fire();
     }
 }
 
@@ -406,6 +475,18 @@ pub struct TurnMark {
     pub request_id: String,
     pub start: usize,
     pub end: Option<usize>,
+    pub refusal: Option<TurnRefusal>,
+}
+
+impl TurnMark {
+    pub fn placed(self, mut place: impl FnMut(usize) -> Result<u32>) -> Result<TailTurn> {
+        Ok(TailTurn {
+            request_id: self.request_id,
+            start: place(self.start)?,
+            end: self.end.map(place).transpose()?,
+            refusal: self.refusal,
+        })
+    }
 }
 
 pub struct Install<'a, B: PreparedCompaction> {
@@ -444,7 +525,7 @@ pub trait PreparedCompaction: Send + Sync + Sized + 'static {
         live: &'a mut Self::Live<'_>,
     ) -> CompactionFuture<'a, Result<CompactionInstalled>>;
 
-    fn install_when_idle(self: Arc<Self>) -> BackendFuture<()>;
+    fn install_when_idle(self: Arc<Self>) -> BackendFuture<Result<()>>;
 }
 
 pub struct Ticket<B: PreparedCompaction> {
@@ -489,6 +570,66 @@ impl<B: PreparedCompaction> Phase<B> {
             Self::Idle | Self::Foreground => None,
         }
     }
+
+    fn open(&self) -> Option<CompactionTicket> {
+        self.ticket()
+            .map(|ticket| CompactionTicket(Arc::clone(&ticket.state)))
+    }
+}
+
+#[derive(Clone)]
+enum Closed {
+    Stopped,
+    Unresolved(Arc<str>),
+}
+
+impl Closed {
+    fn refusal(&self) -> NanocodeError {
+        match self {
+            Self::Stopped => NanocodeError::AgentStopped,
+            Self::Unresolved(detail) => NanocodeError::execution_policy_with_disposition(
+                "compaction",
+                crate::ExecutionPolicyDisposition::Reopen,
+                NanocodeError::InvalidRequest(format!(
+                    "compaction persistence unresolved: {detail}"
+                )),
+            ),
+        }
+    }
+}
+
+struct Standing<B: PreparedCompaction> {
+    phase: Phase<B>,
+    closed: Option<Closed>,
+}
+
+impl<B: PreparedCompaction> Clone for Standing<B> {
+    fn clone(&self) -> Self {
+        Self {
+            phase: self.phase.clone(),
+            closed: self.closed.clone(),
+        }
+    }
+}
+
+impl<B: PreparedCompaction> Standing<B> {
+    fn claim(&mut self, phase: Phase<B>) -> Result<()> {
+        if let Some(closed) = &self.closed {
+            return Err(closed.refusal());
+        }
+        match &self.phase {
+            Phase::Idle => {
+                self.phase = phase;
+                Ok(())
+            }
+            Phase::Foreground => Err(NanocodeError::CompactionRefused(
+                CompactionRefusal::ForegroundRunning,
+            )),
+            Phase::Preparing(_) | Phase::Ready(..) | Phase::Installing(_) => Err(
+                NanocodeError::CompactionRefused(CompactionRefusal::TicketOpen),
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,7 +650,7 @@ pub struct Compactor<B: PreparedCompaction> {
     session_id: String,
     events: AgentEventPublisher,
     gate: Atom<Option<BeforeAttempt>>,
-    phase: Atom<Phase<B>>,
+    standing: Atom<Standing<B>>,
     attempted: Atom<Option<CompactionCut<B::Revision>>>,
     turns: Atom<Vec<TurnMark>>,
     last: Atom<Option<InstalledCompaction>>,
@@ -522,7 +663,10 @@ impl<B: PreparedCompaction> Compactor<B> {
             session_id: session_id.into(),
             events,
             gate: Atom::new(None),
-            phase: Atom::new(Phase::Idle),
+            standing: Atom::new(Standing {
+                phase: Phase::Idle,
+                closed: None,
+            }),
             attempted: Atom::new(None),
             turns: Atom::new(Vec::new()),
             last: Atom::new(None),
@@ -539,33 +683,80 @@ impl<B: PreparedCompaction> Compactor<B> {
                 request_id: request_id.to_owned(),
                 start,
                 end: None,
+                refusal: None,
             });
         });
     }
 
     pub fn turn_ended(&self, request_id: &str, end: usize) {
+        self.mark(request_id, |turn| turn.end = Some(end));
+    }
+
+    pub fn turn_refused(&self, request_id: &str, refusal: &TurnRefusal) {
+        self.mark(request_id, |turn| {
+            if turn.refusal.as_ref().is_none_or(|held| !held.fallback) {
+                turn.refusal = Some(refusal.clone());
+            }
+        });
+    }
+
+    fn mark(&self, request_id: &str, change: impl Fn(&mut TurnMark)) {
         self.turns.update(|turns| {
             if let Some(turn) = turns
                 .iter_mut()
                 .rev()
                 .find(|turn| turn.request_id == request_id)
             {
-                turn.end = Some(end);
+                change(turn);
             }
         });
     }
 
     pub fn is_ready(&self) -> bool {
-        self.phase
-            .read(|phase| matches!(phase, Phase::Ready(ticket, _) if !ticket.state.stopped()))
+        self.ready().is_some()
     }
 
-    fn open(&self) -> Option<CompactionTicket> {
-        self.phase.read(|phase| {
-            phase
-                .ticket()
-                .map(|ticket| CompactionTicket(Arc::clone(&ticket.state)))
+    fn ready(&self) -> Option<Arc<TicketState>> {
+        self.standing.read(|standing| match &standing.phase {
+            Phase::Ready(ticket, _) if !ticket.state.stopped() => Some(Arc::clone(&ticket.state)),
+            _ => None,
         })
+    }
+
+    pub async fn rendered(&self) {
+        if let Some(ready) = self.ready() {
+            ready.rendered().await;
+        }
+    }
+
+    fn resolved(&self) -> Result<()> {
+        self.standing.read(|standing| match &standing.closed {
+            Some(closed @ Closed::Unresolved(_)) => Err(closed.refusal()),
+            Some(Closed::Stopped) | None => Ok(()),
+        })
+    }
+
+    fn unresolved(&self, detail: &str) {
+        if !mutated(Mutation::UnresolvedForgotten) {
+            let closed = Closed::Unresolved(Arc::from(detail));
+            self.standing
+                .update(|standing| standing.closed = Some(closed.clone()));
+        }
+    }
+
+    pub fn open(&self) -> Option<CompactionTicket> {
+        self.standing.read(|standing| standing.phase.open())
+    }
+
+    pub fn close(&self) -> Option<CompactionTicket> {
+        let open = self.standing.update(|standing| {
+            if !mutated(Mutation::CloseForgotten) {
+                standing.closed.get_or_insert(Closed::Stopped);
+            }
+            standing.phase.open()
+        })?;
+        open.cancel();
+        Some(open)
     }
 
     fn begin(
@@ -604,19 +795,11 @@ impl<B: PreparedCompaction> Compactor<B> {
             cut,
             snapshot,
         });
-        this.phase.modify(|phase| match phase {
-            Phase::Idle => {
-                *phase = Phase::Preparing(Arc::clone(&ticket));
-                Ok(())
-            }
-            Phase::Foreground => Err(NanocodeError::InvalidRequest(
-                "a foreground compaction is running".into(),
-            )),
-            open => Err(NanocodeError::InvalidRequest(format!(
-                "compaction {} is already open",
-                open.ticket().map_or("", |ticket| ticket.state.id.as_str())
-            ))),
-        })?;
+        this.standing
+            .modify(|standing| standing.claim(Phase::Preparing(Arc::clone(&ticket))))?;
+        if trigger == CompactionTrigger::Threshold {
+            this.attempted.set(Some(ticket.cut.clone()));
+        }
         this.turns
             .update(|turns| turns.retain(|turn| turn.start >= ticket.cut.items));
         publish(&this.events, AgentEventKind::CompactionStarted, &started);
@@ -626,15 +809,19 @@ impl<B: PreparedCompaction> Compactor<B> {
             events: events.with_turn_id(Arc::clone(&state.id.0)),
             _stream: stream,
         };
-        nanocode_platform::spawn(Self::drive(Arc::clone(backend), ticket, run));
+        let driven = Driven {
+            backend: Arc::clone(backend),
+            ticket,
+        };
+        nanocode_platform::spawn(Self::drive(driven, run));
         Ok(CompactionTicket(state))
     }
 
-    async fn drive(backend: Arc<B>, ticket: Arc<Ticket<B>>, run: CompactionRun) {
-        let Preparation { usage, summary } =
-            Arc::clone(&backend).prepare(Arc::clone(&ticket), run).await;
+    async fn drive(driven: Driven<B>, run: CompactionRun) {
+        let Driven { backend, ticket } = &driven;
         let state = &ticket.state;
-        let this = backend.compactor();
+        let Preparation { usage, summary } =
+            Arc::clone(backend).prepare(Arc::clone(ticket), run).await;
         if !mutated(Mutation::TicketUsageDropped) {
             assert!(
                 state.usage.set(usage).is_ok(),
@@ -642,32 +829,49 @@ impl<B: PreparedCompaction> Compactor<B> {
             );
         }
         let summary = match summary {
-            _ if state.stopped() => return this.finish(&ticket, CompactionOutcome::Cancelled),
+            _ if state.stopped() => {
+                driven.settle(CompactionOutcome::Cancelled);
+                return;
+            }
             Err(error) => {
                 let failure = CompactionFailure::Prepare(error);
-                return this.finish(&ticket, CompactionOutcome::Failed(failure));
+                driven.settle(CompactionOutcome::Failed(failure));
+                return;
             }
             Ok(summary) => Arc::new(Slot::new(Some(summary))),
         };
-        this.phase
-            .update(|phase| *phase = Phase::Ready(Arc::clone(&ticket), Arc::clone(&summary)));
+        backend.compactor().standing.update(|standing| {
+            standing.phase = Phase::Ready(Arc::clone(ticket), Arc::clone(&summary));
+        });
         state.leave_preparing();
-        let mut idle = std::pin::pin!(Arc::clone(&backend).install_when_idle());
-        let installed = nanocode_sync::select! {
-            () = &mut idle => true,
-            () = state.cancel.wait() => false,
+        let mut idle = std::pin::pin!(Arc::clone(backend).install_when_idle());
+        let ended = nanocode_sync::select! {
+            ended = &mut idle => ended,
+            () = state.cancel.wait() => {
+                if !driven.settle(CompactionOutcome::Cancelled) {
+                    let _ = idle.await;
+                }
+                return;
+            }
         };
-        if this.withdraw(&ticket) {
-            this.finish(&ticket, CompactionOutcome::Cancelled);
-        } else if !installed {
-            idle.await;
-        }
+        let outcome = match ended {
+            _ if state.stopped() || mutated(Mutation::IdleErrorDropped) => {
+                CompactionOutcome::Cancelled
+            }
+            Err(error) => CompactionOutcome::Failed(CompactionFailure::Install(error)),
+            Ok(()) => CompactionOutcome::Failed(CompactionFailure::Install(
+                NanocodeError::InvalidRequest(
+                    "the idle install ended without settling the compaction".into(),
+                ),
+            )),
+        };
+        driven.settle(outcome);
     }
 
     fn withdraw(&self, ticket: &Arc<Ticket<B>>) -> bool {
-        self.phase.update(|phase| match phase {
-            Phase::Ready(ready, _) if Arc::ptr_eq(ready, ticket) => {
-                *phase = Phase::Installing(Arc::clone(ticket));
+        self.standing.update(|standing| match &standing.phase {
+            Phase::Preparing(open) | Phase::Ready(open, _) if Arc::ptr_eq(open, ticket) => {
+                standing.phase = Phase::Installing(Arc::clone(ticket));
                 true
             }
             _ => false,
@@ -683,21 +887,26 @@ impl<B: PreparedCompaction> Compactor<B> {
 
     fn finish(&self, ticket: &Arc<Ticket<B>>, outcome: CompactionOutcome) {
         let state = &ticket.state;
-        if let CompactionOutcome::Installed(_) = &outcome {
-            self.last.set(Some(InstalledCompaction {
-                id: state.id.clone(),
-                usage: state.reported_usage(),
-            }));
-            self.replaced();
+        match &outcome {
+            CompactionOutcome::Installed(_) => {
+                self.last.set(Some(InstalledCompaction {
+                    id: state.id.clone(),
+                    usage: state.reported_usage(),
+                }));
+                self.replaced();
+            }
+            CompactionOutcome::Failed(CompactionFailure::Unresolved(detail)) => {
+                self.unresolved(detail);
+            }
+            CompactionOutcome::Cancelled
+                if state.trigger == CompactionTrigger::Threshold
+                    && !mutated(Mutation::CancelledCounts) =>
+            {
+                self.attempted.set(None);
+            }
+            CompactionOutcome::Cancelled | CompactionOutcome::Failed(_) => {}
         }
-        self.phase.update(|phase| {
-            assert!(
-                phase.ticket().is_some_and(|open| Arc::ptr_eq(open, ticket)),
-                "a compaction ticket settles while it is open"
-            );
-            *phase = Phase::Idle;
-        });
-        let receipt = state.settle(outcome);
+        let receipt = state.settled(outcome);
         let installed = receipt.installed();
         publish(
             &self.events,
@@ -718,14 +927,47 @@ impl<B: PreparedCompaction> Compactor<B> {
                 },
             },
         );
+        self.standing.update(|standing| {
+            assert!(
+                standing
+                    .phase
+                    .ticket()
+                    .is_some_and(|open| Arc::ptr_eq(open, ticket)),
+                "a compaction ticket settles while it is open"
+            );
+            standing.phase = Phase::Idle;
+        });
+        state.settle(receipt);
     }
 
     pub async fn install_ready(backend: &B, live: &mut B::Live<'_>) -> Result<Option<u64>> {
+        backend.compactor().rendered().await;
+        Self::install_rendered(backend, live).await
+    }
+
+    async fn install_in_turn(
+        backend: &B,
+        live: &mut B::Live<'_>,
+        cancelled: impl Future<Output = ()> + MaybeSend,
+    ) -> Result<Option<u64>> {
+        if let Some(ready) = backend.compactor().ready() {
+            let rendered = Arc::clone(&ready).rendered();
+            if mutated(Mutation::TurnWaitsForRender) {
+                rendered.await;
+            } else {
+                ready.hold_turn(rendered, cancelled).await;
+            }
+        }
+        Self::install_rendered(backend, live).await
+    }
+
+    async fn install_rendered(backend: &B, live: &mut B::Live<'_>) -> Result<Option<u64>> {
         let this = backend.compactor();
-        let claimed = this.phase.update(|phase| match phase {
-            Phase::Ready(ticket, summary) if !ticket.state.stopped() => {
+        this.resolved()?;
+        let claimed = this.standing.update(|standing| match &standing.phase {
+            Phase::Ready(ticket, summary) if ticket.state.installable() => {
                 let claimed = (Arc::clone(ticket), Arc::clone(summary));
-                *phase = Phase::Installing(Arc::clone(&claimed.0));
+                standing.phase = Phase::Installing(Arc::clone(&claimed.0));
                 Some(claimed)
             }
             _ => None,
@@ -746,15 +988,12 @@ impl<B: PreparedCompaction> Compactor<B> {
             return Ok(None);
         }
         let state = Arc::clone(&ticket.state);
-        let instructions = match state.render.take() {
-            Some(render) => match render().await {
-                Ok(instructions) => Some(instructions),
-                Err(error) => {
-                    claim.finish(CompactionOutcome::Failed(CompactionFailure::Install(error)));
-                    return Ok(None);
-                }
-            },
-            None => None,
+        let instructions = match state.instructions() {
+            Ok(instructions) => instructions,
+            Err(error) => {
+                claim.finish(CompactionOutcome::Failed(CompactionFailure::Install(error)));
+                return Ok(None);
+            }
         };
         let install = Install {
             installed: InstalledCompaction {
@@ -806,40 +1045,49 @@ impl<B: PreparedCompaction> Compactor<B> {
             true => AtBoundary::Overflow,
             false => AtBoundary::Installed,
         };
-        if let Some(input) = Self::install_ready(backend, live).await? {
+        let cancelled = cancelled.shared();
+        if let Some(input) = Self::install_in_turn(backend, live, cancelled.clone()).await? {
             return Ok(installed(input));
         }
         if load.trigger.is_some_and(|trigger| load.input >= trigger)
-            && this.phase.read(|phase| matches!(phase, Phase::Idle))
+            && this.idle()
+            && (cancelled.clone().now_or_never().is_none() || mutated(Mutation::StoppedTurnBegins))
             && !this.attempted(backend, live)
             && let Some(captured) = backend.capture(live)
         {
-            let cut = captured.cut.clone();
             let begun = Self::begin(backend, CompactionTrigger::Threshold, captured, None, None);
-            if begun.is_ok() {
-                this.attempted.set(Some(cut));
+            if let Err(error) = begun
+                && error.execution_policy_disposition().is_some()
+            {
+                return Err(error);
             }
         }
         if load.input <= load.window && !mutated(Mutation::TurnWaitsForSummary) {
             return Ok(AtBoundary::Unchanged);
         }
-        let running = this.phase.read(|phase| match phase {
+        let running = this.standing.read(|standing| match &standing.phase {
             Phase::Preparing(ticket) => Some(Arc::clone(&ticket.state)),
             _ => None,
         });
         if let Some(running) = running {
-            running.wait_prepared(cancelled).await;
-            if let Some(input) = Self::install_ready(backend, live).await? {
+            running
+                .hold_turn(running.prepared.wait(), cancelled.clone())
+                .await;
+            if let Some(input) = Self::install_in_turn(backend, live, cancelled).await? {
                 return Ok(installed(input));
             }
         }
-        let idle = this.phase.read(|phase| matches!(phase, Phase::Idle));
         Ok(
-            match idle && load.trigger.is_some() && load.input > load.window {
+            match this.idle() && load.trigger.is_some() && load.input > load.window {
                 true => AtBoundary::Overflow,
                 false => AtBoundary::Unchanged,
             },
         )
+    }
+
+    fn idle(&self) -> bool {
+        self.standing
+            .read(|standing| standing.closed.is_none() && matches!(standing.phase, Phase::Idle))
     }
 
     fn attempted(&self, backend: &B, live: &B::Live<'_>) -> bool {
@@ -856,31 +1104,29 @@ impl<B: PreparedCompaction> Compactor<B> {
         &self,
         replace: impl Future<Output = Result<T>> + MaybeSend,
     ) -> Result<T> {
-        let foreground = self.begin_foreground().await;
+        let foreground = self.begin_foreground().await?;
         let replaced = replace.await;
-        if replaced.is_ok() {
-            self.replaced();
+        match &replaced {
+            Ok(_) => self.replaced(),
+            Err(error) if CompactionStatus::failure(error) == CompactionStatus::Unresolved => {
+                self.unresolved(&error.to_string());
+            }
+            Err(_) => {}
         }
         drop(foreground);
         replaced
     }
 
-    async fn begin_foreground(&self) -> Foreground<'_, B> {
+    async fn begin_foreground(&self) -> Result<Foreground<'_, B>> {
         loop {
-            let open = self.phase.update(|phase| {
-                let open = phase
-                    .ticket()
-                    .map(|ticket| CompactionTicket(Arc::clone(&ticket.state)));
-                if open.is_none() {
-                    *phase = Phase::Foreground;
-                }
-                open
-            });
-            let Some(open) = open else {
-                return Foreground(self);
-            };
-            open.cancel();
-            open.receipt().await;
+            self.cancel_open().await;
+            match self
+                .standing
+                .modify(|standing| standing.claim(Phase::Foreground))
+            {
+                Err(NanocodeError::CompactionRefused(CompactionRefusal::TicketOpen)) => {}
+                claimed => return claimed.map(|()| Foreground(self)),
+            }
         }
     }
 
@@ -895,7 +1141,42 @@ struct Foreground<'a, B: PreparedCompaction>(&'a Compactor<B>);
 
 impl<B: PreparedCompaction> Drop for Foreground<'_, B> {
     fn drop(&mut self) {
-        self.0.phase.set(Phase::Idle);
+        self.0
+            .standing
+            .update(|standing| standing.phase = Phase::Idle);
+    }
+}
+
+struct Driven<B: PreparedCompaction> {
+    backend: Arc<B>,
+    ticket: Arc<Ticket<B>>,
+}
+
+impl<B: PreparedCompaction> Driven<B> {
+    fn settle(&self, outcome: CompactionOutcome) -> bool {
+        let compactor = self.backend.compactor();
+        let withdrawn = compactor.withdraw(&self.ticket);
+        if withdrawn {
+            compactor.finish(&self.ticket, outcome);
+        }
+        withdrawn
+    }
+}
+
+impl<B: PreparedCompaction> Drop for Driven<B> {
+    fn drop(&mut self) {
+        if mutated(Mutation::LostTicketOpen) {
+            return;
+        }
+        let lost = NanocodeError::InvalidRequest(
+            "the compaction task stopped before the ticket settled".into(),
+        );
+        self.settle(CompactionOutcome::Failed(
+            match self.ticket.state.prepared.is_fired() {
+                true => CompactionFailure::Install(lost),
+                false => CompactionFailure::Prepare(lost),
+            },
+        ));
     }
 }
 
@@ -1089,7 +1370,7 @@ pub(super) fn begin_blocking(
             ),
         };
         let _ = state.usage.set(usage);
-        state.settle(outcome);
+        state.settle(state.settled(outcome));
     });
     Ok(ticket)
 }

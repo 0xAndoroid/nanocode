@@ -94,6 +94,7 @@ scenarios! {
     "cross_provider_parity" => CrossProviderParity,
     "pi_parity" => PiParity,
     "compaction_trigger" => CompactionTrigger,
+    "compaction_ticket" => CompactionTicket,
     "reopen_model" => ReopenModel,
     "fork_boundary" => ForkBoundary,
     "pi_harness_tools" => PiHarnessTools,

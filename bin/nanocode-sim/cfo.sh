@@ -938,6 +938,19 @@ default_table='
 1 canary_compaction_trigger_pi_trigger_as_window canary:8 --scenario compaction_trigger --mutation pi_trigger_as_window
 1 canary_compaction_trigger_antigravity_trigger_clamped canary:8 --scenario compaction_trigger --mutation antigravity_trigger_clamped
 1 canary_compaction_trigger_trigger_over_window_accepted canary:8 --scenario compaction_trigger --mutation trigger_over_window_accepted
+1 compaction_ticket pass --scenario compaction_ticket
+1 canary_compaction_ticket_stale_installed canary:8 --scenario compaction_ticket --mutation stale_installed
+1 canary_compaction_ticket_threshold_reattempted canary:8 --scenario compaction_ticket --mutation threshold_reattempted
+1 canary_compaction_ticket_attempt_outlives_install canary:8 --scenario compaction_ticket --mutation attempt_outlives_install
+1 canary_compaction_ticket_ticket_usage_dropped canary:8 --scenario compaction_ticket --mutation ticket_usage_dropped
+1 canary_compaction_ticket_turn_waits_for_summary canary:8 --scenario compaction_ticket --mutation turn_waits_for_summary
+1 canary_compaction_ticket_turn_waits_for_render canary:8 --scenario compaction_ticket --mutation turn_waits_for_render
+1 canary_compaction_ticket_idle_error_dropped canary:8 --scenario compaction_ticket --mutation idle_error_dropped
+1 canary_compaction_ticket_unresolved_forgotten canary:8 --scenario compaction_ticket --mutation unresolved_forgotten
+1 canary_compaction_ticket_close_forgotten canary:8 --scenario compaction_ticket --mutation close_forgotten
+1 canary_compaction_ticket_stopped_turn_begins canary:8 --scenario compaction_ticket --mutation stopped_turn_begins
+1 canary_compaction_ticket_lost_ticket_open canary:8 --scenario compaction_ticket --mutation lost_ticket_open
+1 canary_compaction_ticket_cancelled_counts canary:8 --scenario compaction_ticket --mutation cancelled_counts
 1 reopen_model pass --scenario reopen_model
 1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
 1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch

@@ -82,12 +82,32 @@ pub struct PromptTurn {
 
 pub type Resolved<'a> = Fact<&'a RawValue, &'a RawValue>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalTrigger {
+    Prompt,
+    Steer,
+    AgentMessage,
+    ToolResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnRefusal {
+    pub trigger: RefusalTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TailTurn {
     pub request_id: String,
     pub start: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<TurnRefusal>,
 }
 
 const TAIL_TURNS: &str = "\"tail_turns\"";

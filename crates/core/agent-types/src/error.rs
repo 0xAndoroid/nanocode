@@ -19,6 +19,22 @@ pub enum CompactionRecovery {
     ReplaceRejectedImages,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompactionRefusal {
+    TicketOpen,
+
+    ForegroundRunning,
+}
+
+impl std::fmt::Display for CompactionRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::TicketOpen => "a compaction is already open",
+            Self::ForegroundRunning => "a foreground compaction is running",
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum NanocodeError {
     InvalidRequest(String),
@@ -62,6 +78,8 @@ pub enum NanocodeError {
 
         recovery: CompactionRecovery,
     },
+
+    CompactionRefused(CompactionRefusal),
 
     SerializePromptPrefix(serde_json::Error),
 
@@ -185,6 +203,7 @@ impl std::fmt::Display for NanocodeError {
             Self::CompactionFailed { detail, .. } => {
                 write!(formatter, "compaction failed: {detail}")
             }
+            Self::CompactionRefused(refusal) => std::fmt::Display::fmt(refusal, formatter),
             Self::SerializePromptPrefix(value) => write!(
                 formatter,
                 "failed to fingerprint the immutable prompt prefix: {value}"
@@ -330,6 +349,7 @@ impl NanocodeError {
             | Self::ExecutionPayload(_) => RunFailureReason::ExecutionPolicy,
             Self::UnresolvedCompaction { .. }
             | Self::CompactionFailed { .. }
+            | Self::CompactionRefused(_)
             | Self::BeforeCompactionFailed(_) => RunFailureReason::Compaction,
             Self::Response(_) | Self::MalformedResponse { .. } => RunFailureReason::Provider,
             Self::AgentStopped => RunFailureReason::AgentStopped,
