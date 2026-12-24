@@ -469,13 +469,13 @@ async fn marks() -> Checked {
     let expected = [
         TurnMark {
             request_id: "refused".to_owned(),
-            start: 4,
+            start: Some(4),
             end: Some(6),
             refusal: Some(refusal("first", true)),
         },
         TurnMark {
             request_id: "open".to_owned(),
-            start: 6,
+            start: Some(6),
             end: None,
             refusal: None,
         },

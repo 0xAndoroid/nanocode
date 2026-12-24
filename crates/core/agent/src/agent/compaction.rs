@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 pub use nanocode_durability_core::{RefusalTrigger, TailTurn, TurnRefusal};
 use nanocode_platform::{Instant, MaybeSend};
@@ -9,8 +12,8 @@ use nanocode_types::events::{
 use serde::{Deserialize, Serialize};
 
 use super::backend::{
-    BackendFuture, CompactionContent, CompactionResult, CompactionStatus, LifecycleBackend,
-    StagedToolDescription,
+    BackendFuture, CompactionContent, CompactionResult, CompactionStatus, DurableTurns,
+    LifecycleBackend, StagedToolDescription, TurnAdmission, TurnEnding,
     sim::{Mutation, mutated},
 };
 use super::*;
@@ -474,16 +477,20 @@ impl CompactionRun {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnMark {
     pub request_id: String,
-    pub start: usize,
+    pub start: Option<usize>,
     pub end: Option<usize>,
     pub refusal: Option<TurnRefusal>,
 }
 
 impl TurnMark {
+    fn follows(&self, cut: usize) -> bool {
+        self.start.is_none_or(|start| start >= cut)
+    }
+
     pub fn placed(self, mut place: impl FnMut(usize) -> Result<u32>) -> Result<TailTurn> {
         Ok(TailTurn {
             request_id: self.request_id,
-            start: place(self.start)?,
+            start: self.start.map(&mut place).transpose()?,
             end: self.end.map(place).transpose()?,
             refusal: self.refusal,
         })
@@ -682,11 +689,45 @@ impl<B: PreparedCompaction> Compactor<B> {
         self.last.set(last);
     }
 
+    pub fn last_installed(&self) -> Option<InstalledCompaction> {
+        Option::clone(&self.last.get())
+    }
+
+    async fn admit_turn(&self, request_id: &str) {
+        if mutated(Mutation::AdmittedTurnUnmarked) {
+            return;
+        }
+        self.turns.update(|turns| {
+            if !turns.iter().any(|turn| turn.request_id == request_id) {
+                turns.push(TurnMark {
+                    request_id: request_id.to_owned(),
+                    start: None,
+                    end: None,
+                    refusal: None,
+                });
+            }
+        });
+        let installing = self.standing.read(|standing| match &standing.phase {
+            Phase::Installing(ticket) => Some(Arc::clone(&ticket.state)),
+            _ => None,
+        });
+        if let Some(installing) = installing {
+            installing.receipt.wait().await;
+        }
+    }
+
+    fn withdraw_turn(&self, request_id: &str) {
+        self.turns.update(|turns| {
+            turns.retain(|turn| turn.start.is_some() || turn.request_id != request_id);
+        });
+    }
+
     pub fn turn_started(&self, request_id: &str, start: usize) {
         self.turns.update(|turns| {
+            turns.retain(|turn| turn.start.is_some() || turn.request_id != request_id);
             turns.push(TurnMark {
                 request_id: request_id.to_owned(),
-                start,
+                start: Some(start),
                 end: None,
                 refusal: None,
             });
@@ -710,7 +751,7 @@ impl<B: PreparedCompaction> Compactor<B> {
             if let Some(turn) = turns
                 .iter_mut()
                 .rev()
-                .find(|turn| turn.request_id == request_id)
+                .find(|turn| turn.start.is_some() && turn.request_id == request_id)
             {
                 change(turn);
             }
@@ -719,6 +760,13 @@ impl<B: PreparedCompaction> Compactor<B> {
 
     pub fn is_ready(&self) -> bool {
         self.ready().is_some()
+    }
+
+    pub fn never_compacts(&self) -> bool {
+        !mutated(Mutation::TransientRefusalEscapes)
+            && self
+                .standing
+                .read(|standing| matches!(standing.closed, Some(Closed::Transient)))
     }
 
     fn ready(&self) -> Option<Arc<TicketState>> {
@@ -808,7 +856,7 @@ impl<B: PreparedCompaction> Compactor<B> {
             this.attempted.set(Some(ticket.cut.clone()));
         }
         this.turns
-            .update(|turns| turns.retain(|turn| turn.start >= ticket.cut.items));
+            .update(|turns| turns.retain(|turn| turn.follows(ticket.cut.items)));
         publish(&this.events, AgentEventKind::CompactionStarted, &started);
         let run = CompactionRun {
             focus,
@@ -886,7 +934,8 @@ impl<B: PreparedCompaction> Compactor<B> {
     }
 
     fn replaced(&self) {
-        self.turns.set(Vec::new());
+        self.turns
+            .update(|turns| turns.retain(|turn| turn.start.is_none()));
         if !mutated(Mutation::AttemptOutlivesInstall) {
             self.attempted.set(None);
         }
@@ -1018,7 +1067,7 @@ impl<B: PreparedCompaction> Compactor<B> {
             turns: this.turns.read(|turns| {
                 turns
                     .iter()
-                    .filter(|turn| turn.start >= ticket.cut.items)
+                    .filter(|turn| turn.follows(ticket.cut.items))
                     .cloned()
                     .collect()
             }),
@@ -1253,6 +1302,10 @@ pub trait Compactions: Send + Sync + 'static {
     fn set_attempt_gate(&self, gate: Option<BeforeAttempt>);
 
     fn never_compact(&self);
+
+    fn admit_turn<'a>(&'a self, request_id: &'a str) -> CompactionFuture<'a, ()>;
+
+    fn withdraw_turn(&self, request_id: &str);
 }
 
 async fn begin_host<B: PreparedCompaction>(
@@ -1314,7 +1367,7 @@ impl<B: PreparedCompaction> Compactions for Engine<B> {
     }
 
     fn last_installed(&self) -> Option<InstalledCompaction> {
-        Option::clone(&self.0.compactor().last.get())
+        self.0.compactor().last_installed()
     }
 
     fn attempt_gate(&self) -> Option<BeforeAttempt> {
@@ -1332,6 +1385,97 @@ impl<B: PreparedCompaction> Compactions for Engine<B> {
                 standing.closed.get_or_insert(Closed::Transient);
             });
         }
+    }
+
+    fn admit_turn<'a>(&'a self, request_id: &'a str) -> CompactionFuture<'a, ()> {
+        Box::pin(self.0.compactor().admit_turn(request_id))
+    }
+
+    fn withdraw_turn(&self, request_id: &str) {
+        self.0.compactor().withdraw_turn(request_id);
+    }
+}
+
+pub(super) struct AdmittedTurns {
+    turns: Arc<dyn DurableTurns>,
+    backend: Weak<dyn LifecycleBackend>,
+}
+
+impl AdmittedTurns {
+    pub(super) fn new(turns: Arc<dyn DurableTurns>, backend: &Arc<dyn LifecycleBackend>) -> Self {
+        Self {
+            turns,
+            backend: Arc::downgrade(backend),
+        }
+    }
+
+    fn engine(&self) -> Option<Box<dyn Compactions>> {
+        match self.backend.upgrade()?.compactions() {
+            Ok(CompactionPath::Prepared(engine)) => Some(engine),
+            Ok(CompactionPath::Blocking) | Err(_) => None,
+        }
+    }
+
+    fn admitted(
+        &self,
+        request_id: String,
+        admission: BackendFuture<Result<TurnAdmission>>,
+    ) -> BackendFuture<Result<TurnAdmission>> {
+        let Some(engine) = self.engine() else {
+            return admission;
+        };
+        Box::pin(async move {
+            engine.admit_turn(&request_id).await;
+            let admitted = admission.await;
+            if !matches!(admitted, Ok(TurnAdmission::Run)) {
+                engine.withdraw_turn(&request_id);
+            }
+            admitted
+        })
+    }
+
+    fn withdrawn(
+        &self,
+        request_id: String,
+        written: BackendFuture<Result<()>>,
+    ) -> BackendFuture<Result<()>> {
+        let Some(engine) = self.engine() else {
+            return written;
+        };
+        Box::pin(async move {
+            engine.withdraw_turn(&request_id);
+            written.await
+        })
+    }
+}
+
+impl DurableTurns for AdmittedTurns {
+    fn begin(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>> {
+        self.admitted(request_id.clone(), self.turns.begin(request_id, prompt))
+    }
+
+    fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>> {
+        self.admitted(request_id.clone(), self.turns.queue(request_id, prompt))
+    }
+
+    fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>> {
+        let written = self.turns.routed(request_id.clone(), started);
+        match started {
+            true => written,
+            false => self.withdrawn(request_id, written),
+        }
+    }
+
+    fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>> {
+        self.withdrawn(request_id.clone(), self.turns.end(request_id, ending))
+    }
+
+    fn acknowledge(&self) -> BackendFuture<Result<()>> {
+        self.turns.acknowledge()
+    }
+
+    fn unanswered(&self) -> BackendFuture<Result<bool>> {
+        self.turns.unanswered()
     }
 }
 

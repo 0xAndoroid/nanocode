@@ -103,7 +103,8 @@ pub struct TurnRefusal {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TailTurn {
     pub request_id: String,
-    pub start: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,7 +186,8 @@ fn rewound(turn: &str) -> Option<&str> {
 
 struct Prompted {
     request_id: String,
-    prompt: usize,
+    prompt: Option<usize>,
+    cut: usize,
     tail: Option<usize>,
     refusal: Option<TurnRefusal>,
     finished: Option<usize>,
@@ -223,24 +225,29 @@ impl Replay {
             if let Some(before) = turn.and_then(|turn| rewound(turn)) {
                 if let Some(at) = live.turns.iter().position(|held| held.request_id == before) {
                     if !crate::sim::mutated(crate::sim::Mutation::RewindLiveKeepsDead) {
-                        live.dead.push(live.turns[at].prompt..index);
+                        live.dead.push(live.turns[at].cut..index);
                     }
                     live.turns.truncate(at);
                 }
                 continue;
             }
             match fact {
-                Fact::Input(input)
-                    if input.kind == InputKind::Prompt
-                        && !live.turns.iter().any(|held| held.request_id == input.turn) =>
-                {
-                    live.turns.push(Prompted {
-                        request_id: input.turn.clone(),
-                        prompt: index,
-                        tail: None,
-                        refusal: None,
-                        finished: None,
-                    });
+                Fact::Input(input) if input.kind == InputKind::Prompt => {
+                    match live
+                        .turns
+                        .iter_mut()
+                        .find(|held| held.request_id == input.turn)
+                    {
+                        Some(held) => drop(held.prompt.get_or_insert(index)),
+                        None => live.turns.push(Prompted {
+                            request_id: input.turn.clone(),
+                            prompt: Some(index),
+                            cut: index,
+                            tail: None,
+                            refusal: None,
+                            finished: None,
+                        }),
+                    }
                 }
                 Fact::Decision(crate::Decision::Backend(decision)) => {
                     let turns = tail_turns(decision);
@@ -255,13 +262,27 @@ impl Replay {
                         continue;
                     };
                     for turn in turns {
-                        live.turns.retain(|held| held.request_id != turn.request_id);
+                        let cut = match turn.start {
+                            Some(_) => installed,
+                            None if self.ran(&turn.request_id, index) => continue,
+                            None => self
+                                .first(&turn.request_id, installed)
+                                .unwrap_or(self.facts.len()),
+                        };
+                        let held = live
+                            .turns
+                            .iter()
+                            .position(|held| held.request_id == turn.request_id)
+                            .map(|at| live.turns.remove(at));
                         live.turns.push(Prompted {
                             request_id: turn.request_id,
-                            prompt: installed,
-                            tail: usize::try_from(turn.start).ok(),
+                            prompt: held.as_ref().and_then(|held| held.prompt),
+                            cut,
+                            tail: turn.start.and_then(|start| usize::try_from(start).ok()),
                             refusal: turn.refusal,
-                            finished: turn.end.map(|_| index),
+                            finished: held
+                                .and_then(|held| held.finished)
+                                .or_else(|| turn.end.map(|_| usize::MIN)),
                         });
                     }
                 }
@@ -278,6 +299,29 @@ impl Replay {
             }
         }
         live
+    }
+
+    fn ran(&self, turn: &str, before: usize) -> bool {
+        self.facts[..before].iter().any(|(_, fact)| match fact {
+            Fact::Input(input) => input.kind == InputKind::Harness && input.turn == turn,
+            Fact::ModelOut(out) => out.turn == turn,
+            Fact::Intent(intent) => intent.turn.as_deref() == Some(turn),
+            _ => false,
+        })
+    }
+
+    fn first(&self, turn: &str, from: usize) -> Option<usize> {
+        let named = |fact: &StoredFact| match fact {
+            Fact::Input(input) => input.turn == turn,
+            Fact::ModelOut(out) => out.turn == turn,
+            Fact::Intent(intent) => intent.turn.as_deref() == Some(turn),
+            Fact::Marker(Marker::Status { turn: held, .. }) => held == turn,
+            _ => false,
+        };
+        self.facts[from..]
+            .iter()
+            .position(|(_, fact)| named(fact))
+            .map(|at| from + at)
     }
 
     pub fn visit(&self, mut visit: impl FnMut(u64, Resolved<'_>)) -> Result<(), FoldError> {
@@ -779,10 +823,11 @@ where
         let Some(start) = turns.iter().position(|turn| turn.request_id == before) else {
             return Err(RewindError::UnknownTurn(before.to_owned()));
         };
-        let cut = turns[start].prompt;
+        let cut = turns[start].cut;
+        let prompt = turns[start].prompt.unwrap_or(cut);
         if let Some(open) = turns[..start]
             .iter()
-            .find(|turn| turn.finished.is_none_or(|finished| finished > cut))
+            .find(|turn| turn.finished.is_none_or(|finished| finished > prompt))
         {
             return Err(RewindError::Unfinished(open.request_id.clone()));
         }
