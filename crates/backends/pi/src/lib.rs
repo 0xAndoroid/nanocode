@@ -39,6 +39,7 @@ pub use prompts::{
     SystemPromptOptions, TURN_PREFIX_SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_PROMPT,
     build_system_prompt,
 };
+pub use retry::{Cause, ProviderFailure};
 pub use tools::{HAND_TOOLS, builtin_tool_specs, host_tools, local_tools};
 pub use types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, PiToolSpec, PiUsage,

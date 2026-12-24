@@ -320,6 +320,7 @@ pub enum ClientError {
         hint: Option<String>,
     },
     Decode(String),
+    IncompleteStream(String),
     InvalidRequest(String),
     Blocked(String),
     Auth(String),
@@ -337,6 +338,7 @@ impl ClientError {
             }
             Self::Interrupted(_)
             | Self::Decode(_)
+            | Self::IncompleteStream(_)
             | Self::InvalidRequest(_)
             | Self::Blocked(_)
             | Self::Auth(_)
@@ -375,6 +377,7 @@ impl ClientError {
             Self::Transport(_)
             | Self::Interrupted(_)
             | Self::Decode(_)
+            | Self::IncompleteStream(_)
             | Self::InvalidRequest(_)
             | Self::Blocked(_)
             | Self::Auth(_)
@@ -402,7 +405,7 @@ impl std::fmt::Display for ClientError {
                     None => Ok(()),
                 }
             }
-            Self::Decode(detail) => {
+            Self::Decode(detail) | Self::IncompleteStream(detail) => {
                 write!(formatter, "Gemini response could not be decoded: {detail}")
             }
             Self::InvalidRequest(detail) => {
@@ -1598,10 +1601,12 @@ impl Client {
                 Err(Attempt::Retry(error, error_class)) => {
                     if retries >= self.retry.max_retries {
                         break Err(match error {
-                            ClientError::Decode(detail) => ClientError::Decode(format!(
-                                "{detail} after {attempt} attempt{}",
-                                if attempt == 1 { "" } else { "s" }
-                            )),
+                            ClientError::IncompleteStream(detail) => {
+                                ClientError::IncompleteStream(format!(
+                                    "{detail} after {attempt} attempt{}",
+                                    if attempt == 1 { "" } else { "s" }
+                                ))
+                            }
                             error => error,
                         });
                     }
@@ -1714,7 +1719,7 @@ impl Client {
         }
         reply.parts = merge_parts(chunks);
         if reply.finish_reason.is_none() {
-            let error = ClientError::Decode(match delivered {
+            let error = ClientError::IncompleteStream(match delivered {
                 false => "stream ended without a candidate".to_owned(),
                 true => "stream ended before finishReason".to_owned(),
             });
@@ -1767,7 +1772,7 @@ async fn plan_events(
         }
     }
     let Some((finish_reason, usage)) = stream.finish().map_err(Attempt::Fatal)? else {
-        let error = ClientError::Decode(
+        let error = ClientError::IncompleteStream(
             "the Interactions stream ended before interaction.completed".to_owned(),
         );
         return Err(Attempt::Retry(error, "incomplete_stream"));

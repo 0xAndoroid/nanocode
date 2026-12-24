@@ -1,7 +1,8 @@
 pub(crate) mod failure;
 
 use crate::types::{PiContent, PiModelResponse};
-pub(crate) use failure::{Cause, Problem, ProviderFailure};
+pub(crate) use failure::Problem;
+pub use failure::{Cause, ProviderFailure};
 use nanocode_agent_core::events::{
     AgentEventKind, AgentEventPublisher, AssistantTextBlockEnd, StreamStart, WithheldToolInput,
 };
@@ -290,14 +291,12 @@ impl<'a> Call<'a> {
         while let Some(Ok(chunk)) = body.next().await {
             bytes.extend_from_slice(&chunk);
         }
-        let problem = Problem::http(
+        let mut problem = Problem::http(
             status,
             &String::from_utf8_lossy(&bytes),
             retry::retry_after(&response.headers),
         );
-        if retry::should_retry(&response.headers) == Some(false) {
-            return Err(self.failure(problem));
-        }
+        problem.retry_refused = retry::should_retry(&response.headers) == Some(false);
         self.retry("http", problem).await?;
         Ok(None)
     }

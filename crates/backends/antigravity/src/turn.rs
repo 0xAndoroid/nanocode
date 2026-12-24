@@ -249,16 +249,27 @@ impl ModelStream<'_> {
 }
 
 #[derive(Debug)]
-struct ModelFailure {
-    message: String,
-    kind: Failure,
+pub struct ModelFailure {
+    error: ClientError,
     retryable: bool,
-    overflow: bool,
+    transient: bool,
+}
+
+impl ModelFailure {
+    #[must_use]
+    pub const fn error(&self) -> &ClientError {
+        &self.error
+    }
+
+    #[must_use]
+    pub const fn transient(&self) -> bool {
+        self.transient
+    }
 }
 
 impl std::fmt::Display for ModelFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
+        self.error.fmt(formatter)
     }
 }
 
@@ -274,19 +285,20 @@ impl BackendFailure for ModelFailure {
     }
 }
 
-fn model_error(error: &ClientError, retry_allowed: bool) -> NanocodeError {
+fn model_error(error: ClientError, retry_allowed: bool) -> NanocodeError {
     if matches!(error, ClientError::Interrupted(_)) {
         return NanocodeError::TurnStopped;
     }
     let overflow = error.is_context_overflow();
     let retryable = retry_allowed && error.retryable();
+    let transient =
+        retry_allowed && (error.retryable() || matches!(error, ClientError::IncompleteStream(_)));
     assert!(!(overflow && retryable));
     assert!(!matches!(error, ClientError::Interrupted(_)));
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
-        message: error.to_string(),
-        kind: error.failure(),
+        error,
         retryable,
-        overflow,
+        transient,
     })))
 }
 
@@ -298,11 +310,11 @@ fn model_failure(error: &NanocodeError) -> Option<&ModelFailure> {
 }
 
 fn is_context_overflow(error: &NanocodeError) -> bool {
-    model_failure(error).is_some_and(|failure| failure.overflow)
+    model_failure(error).is_some_and(|failure| failure.error.is_context_overflow())
 }
 
 pub(crate) fn is_rate_limited(error: &NanocodeError) -> bool {
-    model_failure(error).is_some_and(|failure| failure.kind == Failure::RateLimited)
+    model_failure(error).is_some_and(|failure| failure.error.failure() == Failure::RateLimited)
 }
 
 pub(crate) fn normalize(parts: Vec<Part>, skip: bool) -> Vec<Part> {
@@ -379,15 +391,15 @@ fn finish_reason_error(reason: Option<&str>, called: bool) -> Option<NanocodeErr
     let reason = reason?;
     match reason.to_ascii_uppercase().as_str() {
         "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" => Some(model_error(
-            &ClientError::Blocked(format!("response stopped with finish_reason={reason}")),
+            ClientError::Blocked(format!("response stopped with finish_reason={reason}")),
             true,
         )),
         "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => Some(model_error(
-            &ClientError::Decode(format!("response stopped with finish_reason={reason}")),
+            ClientError::Decode(format!("response stopped with finish_reason={reason}")),
             true,
         )),
         "MAX_TOKENS" if !called => Some(model_error(
-            &ClientError::Decode("response truncated by MAX_TOKENS without tool calls".to_owned()),
+            ClientError::Decode("response truncated by MAX_TOKENS without tool calls".to_owned()),
             true,
         )),
         _ => None,
@@ -790,7 +802,7 @@ impl Inner {
                 }
                 let exhausted = config.client.budget_exhausted()
                     && !crate::sim::mutated(crate::sim::Mutation::BudgetExhaustedRetryable);
-                return Err(model_error(&error, !exhausted));
+                return Err(model_error(error, !exhausted));
             }
         };
         let priority = nanocode_agent_core::ServiceTier::from_fast_mode(request.fast_mode)

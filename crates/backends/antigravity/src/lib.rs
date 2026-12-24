@@ -43,3 +43,4 @@ pub use nanocode_backend_antigravity_client::{
 pub use nanocode_backend_antigravity_tools::LocalFiles;
 pub use profile::Profile;
 pub use tools::{HOST_TOOLS, host_tools};
+pub use turn::ModelFailure;

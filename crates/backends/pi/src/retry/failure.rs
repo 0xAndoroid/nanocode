@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cause {
+pub enum Cause {
     Transport,
     Interrupted,
     Empty,
@@ -13,6 +13,8 @@ pub(crate) enum Cause {
     Overflow,
     Refused,
     Rejected,
+    Account,
+    ModelUnavailable,
     RateLimited,
     Overloaded,
     Unavailable,
@@ -29,12 +31,27 @@ impl Cause {
             Self::Invalid => "The provider returned an invalid response",
             Self::Overflow => "The request exceeded the context window",
             Self::Refused => "The provider refused the request",
-            Self::Rejected => "The provider rejected the request",
+            Self::Rejected | Self::Account | Self::ModelUnavailable => {
+                "The provider rejected the request"
+            }
             Self::RateLimited => "The provider rate limited the request",
             Self::Overloaded => "The provider was overloaded",
             Self::Unavailable => "The provider was unavailable",
             Self::Server | Self::Failed => "The provider request failed",
         }
+    }
+
+    const fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::Transport
+                | Self::Interrupted
+                | Self::Empty
+                | Self::RateLimited
+                | Self::Overloaded
+                | Self::Unavailable
+                | Self::Server
+        )
     }
 
     fn code(code: &str) -> Option<Self> {
@@ -54,9 +71,6 @@ impl Cause {
             | "invalid_credentials"
             | "invalid_token"
             | "permission_error"
-            | "invalid_request_error"
-            | "invalid_request"
-            | "bad_request"
             | "permission_denied"
             | "usage_limit_reached"
             | "usage_not_included"
@@ -65,14 +79,17 @@ impl Cause {
             | "project_spend_limit_exceeded"
             | "organization_spend_limit_exceeded"
             | "budget_reached"
-            | "flex_unavailable"
-            | "model_not_found"
-            | "invalid_prompt"
             | "invalid_access_program"
             | "unsupported_access_program"
             | "access_program_not_enabled"
             | "forbidden"
-            | "insufficient_quota" => Some(Self::Rejected),
+            | "insufficient_quota" => Some(Self::Account),
+            "model_not_found" => Some(Self::ModelUnavailable),
+            "invalid_request_error"
+            | "invalid_request"
+            | "bad_request"
+            | "flex_unavailable"
+            | "invalid_prompt" => Some(Self::Rejected),
             "rate_limit_exceeded"
             | "turn_rate_limit_exceeded"
             | "rate_limit_error"
@@ -135,6 +152,7 @@ pub(crate) struct Problem {
     cause: Cause,
     status: Option<u16>,
     pub(super) retry_after: Option<Duration>,
+    pub(super) retry_refused: bool,
 }
 
 impl Problem {
@@ -143,6 +161,7 @@ impl Problem {
             cause,
             status: None,
             retry_after: None,
+            retry_refused: false,
         }
     }
 
@@ -174,7 +193,7 @@ impl Problem {
                     continue;
                 }
                 if let Some(cause) = Cause::code(text) {
-                    if matches!(cause, Cause::Rejected | Cause::Refused) {
+                    if !cause.transient() {
                         return Some(cause);
                     }
                     transient = transient.or(Some(cause));
@@ -219,11 +238,14 @@ impl Problem {
     fn classify(status: Option<u16>, code: Option<Cause>, message: &str) -> Self {
         let cause = match (status, code) {
             _ if context_overflow(message) => Cause::Overflow,
-            (_, Some(terminal @ (Cause::Rejected | Cause::Refused))) => terminal,
+            (Some(401..=403), Some(Cause::Rejected)) => Cause::Account,
+            (_, Some(terminal)) if !terminal.transient() => terminal,
             (Some(429), _) => Cause::RateLimited,
             (Some(503), _) => Cause::Unavailable,
             (Some(529), _) => Cause::Overloaded,
             (Some(n), _) if retry::retryable_status_with_body(n, message) => Cause::Server,
+            (Some(401..=403), _) => Cause::Account,
+            (Some(404), _) => Cause::ModelUnavailable,
             (Some(_), _) => Cause::Rejected,
             (None, Some(cause)) => cause,
             (None, None) => Cause::message(message).unwrap_or(Cause::Failed),
@@ -235,16 +257,7 @@ impl Problem {
     }
 
     pub(super) const fn transient(self) -> bool {
-        matches!(
-            self.cause,
-            Cause::Transport
-                | Cause::Interrupted
-                | Cause::Empty
-                | Cause::RateLimited
-                | Cause::Overloaded
-                | Cause::Unavailable
-                | Cause::Server
-        )
+        !self.retry_refused && self.cause.transient()
     }
 
     pub(super) fn failure(self, attempts: u32, elapsed: Duration) -> NanocodeError {
@@ -323,13 +336,23 @@ pub(crate) fn context_overflow(text: &str) -> bool {
 }
 
 #[derive(Debug)]
-pub(crate) struct ProviderFailure {
+pub struct ProviderFailure {
     problem: Problem,
     attempts: u32,
     elapsed: Duration,
 }
 
 impl ProviderFailure {
+    #[must_use]
+    pub const fn cause(&self) -> Cause {
+        self.problem.cause
+    }
+
+    #[must_use]
+    pub const fn transient(&self) -> bool {
+        self.problem.transient()
+    }
+
     pub(crate) fn get(error: &NanocodeError) -> Option<&Self> {
         let NanocodeError::Response(backend) = error else {
             return None;
