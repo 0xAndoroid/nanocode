@@ -952,6 +952,7 @@ default_table='
 1 canary_compaction_ticket_lost_ticket_open canary:8 --scenario compaction_ticket --mutation lost_ticket_open
 1 canary_compaction_ticket_cancelled_counts canary:8 --scenario compaction_ticket --mutation cancelled_counts
 1 canary_compaction_ticket_refused_uncounted canary:8 --scenario compaction_ticket --mutation refused_uncounted
+1 canary_compaction_ticket_overtaken_counts canary:8 --scenario compaction_ticket --mutation overtaken_counts
 1 canary_compaction_ticket_transient_compacts canary:8 --scenario compaction_ticket --mutation transient_compacts
 1 canary_compaction_ticket_dropped_session_compacts canary:8 --scenario compaction_ticket --mutation dropped_session_compacts
 1 reopen_model pass --scenario reopen_model

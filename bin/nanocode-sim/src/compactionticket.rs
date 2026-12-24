@@ -52,6 +52,7 @@ const MUTATIONS: &[(&str, Mutation)] = &[
     ("lost_ticket_open", Mutation::LostTicketOpen),
     ("cancelled_counts", Mutation::CancelledCounts),
     ("refused_uncounted", Mutation::RefusedUncounted),
+    ("overtaken_counts", Mutation::OvertakenCounts),
     ("transient_compacts", Mutation::TransientCompacts),
     ("dropped_session_compacts", Mutation::DroppedSessionCompacts),
 ];
@@ -119,7 +120,7 @@ struct Mock {
     latency: Atom<Option<Duration>>,
     provider_fails: Atom<bool>,
     commit_unresolved: Atom<bool>,
-    idle_refused: Atom<bool>,
+    idle_refused: Atom<Option<fn() -> NanocodeError>>,
     paid: AtomicU64,
     installed: Atom<Vec<Arc<Installed>>>,
 }
@@ -159,7 +160,7 @@ impl Mock {
             latency: Atom::new(None),
             provider_fails: Atom::new(false),
             commit_unresolved: Atom::new(false),
-            idle_refused: Atom::new(false),
+            idle_refused: Atom::new(None),
             paid: AtomicU64::new(0),
             installed: Atom::new(Vec::new()),
         };
@@ -336,8 +337,8 @@ impl PreparedCompaction for Mock {
         Box::pin(async move {
             let mut items = self.lend().await;
             let installed = match *self.idle_refused.get() {
-                true => Err(NanocodeError::InvalidRequest("the lane was lost".into())),
-                false => Compactor::install_ready(&*self, &mut Live(&mut items))
+                Some(refusal) => Err(refusal()),
+                None => Compactor::install_ready(&*self, &mut Live(&mut items))
                     .await
                     .map(drop),
             };
@@ -554,6 +555,47 @@ async fn cancelled_attempt() -> Checked {
     })
 }
 
+async fn overtaken_attempt() -> Checked {
+    for refused in [false, true] {
+        let (mock, _events) = Mock::open(vec![1, 2, 3], true);
+        let mut items = mock.lend().await;
+        mock.boundary(&mut items, load(3, 100)).await;
+        sleep(TICK).await;
+        let ticket = mock.compactor.open().ok_or("no threshold ticket began")?;
+        let status = match refused {
+            true => {
+                mock.idle_refused.set(Some(|| {
+                    NanocodeError::CompactionRefused(CompactionRefusal::UnfinishedTurn)
+                }));
+                "failed"
+            }
+            false => {
+                items[1] = 9;
+                "stale"
+            }
+        };
+        mock.answer.fire();
+        mock.rest(items);
+        settled(&ticket, status, true).await?;
+        mock.idle_refused.set(None);
+        drop(mock.lend().await);
+        let mut items = vec![1, 2, 3, 4];
+        mock.boundary(&mut items, load(4, 100)).await;
+        sleep(TICK).await;
+        items.push(5);
+        let at = mock.boundary(&mut items, load(5, 100)).await;
+        expect(
+            at == AtBoundary::Installed && items == [SUMMARY + 1, 5] && mock.paid() == 2,
+            || {
+                format!(
+                    "after a summary that ended as {status} the history {items:?} met its next boundary as {at:?}"
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
 async fn refused_attempt() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
     let mut items = mock.lend().await;
@@ -711,10 +753,12 @@ async fn stale() -> Checked {
 
 async fn idle_error() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
-    mock.idle_refused.set(true);
+    mock.idle_refused.set(Some(|| {
+        NanocodeError::InvalidRequest("the lane was lost".into())
+    }));
     mock.answer.fire();
     settled(&mock.begin(None).await?, "failed", true).await?;
-    mock.idle_refused.set(false);
+    mock.idle_refused.set(None);
     settled(&mock.begin(None).await?, "installed", true).await
 }
 
@@ -1013,6 +1057,7 @@ fn run_checks(
         attempts,
         attempts_after_install,
         cancelled_attempt,
+        overtaken_attempt,
         refused_attempt,
         transient,
         summary_fails_over_window,

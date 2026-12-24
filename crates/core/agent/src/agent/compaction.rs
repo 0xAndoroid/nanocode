@@ -117,6 +117,18 @@ pub enum CompactionFailure {
     Unresolved(String),
 }
 
+impl CompactionFailure {
+    const fn overtaken(&self) -> bool {
+        matches!(
+            self,
+            Self::Stale(_)
+                | Self::Install(NanocodeError::CompactionRefused(
+                    CompactionRefusal::UnfinishedTurn
+                ))
+        )
+    }
+}
+
 impl fmt::Display for CompactionFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -958,6 +970,13 @@ impl<B: PreparedCompaction> Compactor<B> {
                 if state.trigger == CompactionTrigger::Threshold
                     && (state.cancel.is_fired() || mutated(Mutation::RefusedUncounted))
                     && !mutated(Mutation::CancelledCounts) =>
+            {
+                self.attempted.set(None);
+            }
+            CompactionOutcome::Failed(failure)
+                if state.trigger == CompactionTrigger::Threshold
+                    && failure.overtaken()
+                    && !mutated(Mutation::OvertakenCounts) =>
             {
                 self.attempted.set(None);
             }

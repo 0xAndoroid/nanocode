@@ -26,6 +26,8 @@ pub enum CompactionRefusal {
     ForegroundRunning,
 
     TransientSession,
+
+    UnfinishedTurn,
 }
 
 impl std::fmt::Display for CompactionRefusal {
@@ -34,6 +36,7 @@ impl std::fmt::Display for CompactionRefusal {
             Self::TicketOpen => "a compaction is already open",
             Self::ForegroundRunning => "a foreground compaction is running",
             Self::TransientSession => "a transient session does not compact",
+            Self::UnfinishedTurn => "an unfinished turn holds the session's history",
         })
     }
 }
