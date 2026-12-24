@@ -683,6 +683,10 @@ pub use tools as code_mode;
 
 pub use nanocode_tools as tool_contract;
 
+pub mod compaction {
+    pub use nanocode_agent::compaction::*;
+}
+
 pub mod backend {
     pub use nanocode_agent::backend::*;
     pub use nanocode_agent::durability::{CheckpointFormat, DurableBackendRegistration};

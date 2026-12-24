@@ -552,6 +552,12 @@ impl LifecycleBackend for ScriptedBackend {
         done()
     }
 
+    fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
+        Err(NanocodeError::UnsupportedCapability {
+            capability: "compaction",
+        })
+    }
+
     fn compact(&self) -> BackendFuture<Result<()>> {
         unsupported("compaction")
     }

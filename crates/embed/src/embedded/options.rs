@@ -52,6 +52,7 @@ pub struct OpenOptions {
     pub instructions_file: Option<String>,
     pub context_window: Option<u64>,
     pub compaction_trigger: Option<u64>,
+    pub before_compaction_attempt: Option<super::BeforeAttempt>,
     pub max_model_requests: Option<NonZeroU32>,
     pub settings: SessionSettings,
     pub finish_check: Option<bool>,
@@ -77,6 +78,7 @@ pub(super) struct Launch {
     pub(super) thinking: Thinking,
     pub(super) tier: ServiceTier,
     pub(super) compaction_trigger: Option<u64>,
+    pub(super) before_compaction_attempt: Option<super::BeforeAttempt>,
     pub(super) hand: Option<(Hand, PathBuf)>,
 }
 
@@ -271,6 +273,7 @@ impl OpenOptions {
                 thinking,
                 tier,
                 compaction_trigger: self.compaction_trigger,
+                before_compaction_attempt: self.before_compaction_attempt,
                 hand: self.hand.map(|hand| (hand, self.cwd.into())),
             },
         })
@@ -641,7 +644,11 @@ mod tests {
                 };
                 let opened = Session::open(options).await;
                 let closed = match opened {
-                    Ok(session) => session.close(false).await,
+                    Ok(session) => {
+                        session
+                            .close(false, crate::embedded::CloseCompaction::Cancel)
+                            .await
+                    }
                     Err(error) => Err(error),
                 };
                 drop(home);
@@ -813,8 +820,14 @@ mod tests {
                 user_b.join(".claude")
             );
 
-            session_a.close(false).await.expect("close A");
-            session_b.close(false).await.expect("close B");
+            session_a
+                .close(false, crate::embedded::CloseCompaction::Cancel)
+                .await
+                .expect("close A");
+            session_b
+                .close(false, crate::embedded::CloseCompaction::Cancel)
+                .await
+                .expect("close B");
         });
 
         let _ = std::fs::remove_dir_all(&root);

@@ -32,6 +32,10 @@ pub use usage::{
     TurnUsage, UsageRecord, UsdAmount,
 };
 
+pub mod compaction {
+    pub use crate::agent::compaction::*;
+}
+
 pub mod backend {
     pub use crate::agent::backend::*;
     pub use crate::agent::{AgentOwner, adopt, created, created_batch};

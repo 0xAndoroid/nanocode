@@ -199,6 +199,9 @@ impl LifecycleBackend for Child {
     fn set_fast_mode(&self, _: bool) -> BackendFuture<AgentResult<()>> {
         unreachable!()
     }
+    fn compactions(&self) -> AgentResult<nanocode_agent_core::compaction::CompactionPath> {
+        unreachable!()
+    }
     fn compact(&self) -> BackendFuture<AgentResult<()>> {
         unreachable!()
     }

@@ -9694,6 +9694,10 @@ impl LifecycleBackend for Driver {
         })
     }
 
+    fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
+        Ok(nanocode_agent_core::compaction::CompactionPath::Blocking)
+    }
+
     fn compact(&self) -> BackendFuture<Result<()>> {
         let task = self.compact_with_result(None);
         Box::pin(async move { task.await.map(drop) })

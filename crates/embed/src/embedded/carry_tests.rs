@@ -301,7 +301,10 @@ impl Home {
         let verified = self
             .answer(&mut session, "embedded-verify", "embedded-verified")
             .await;
-        let closed = session.close(false).await.map_err(|e| e.to_string());
+        let closed = session
+            .close(false, crate::embedded::CloseCompaction::Cancel)
+            .await
+            .map_err(|e| e.to_string());
         verified.and(closed)?;
         Ok(self.script.last_messages())
     }
@@ -347,7 +350,10 @@ async fn carry_through_the_receipt(home: &Home) -> Outcome<(u64, Vec<Value>, Vec
         Err(error) => return Err(format!("attestation: {error}")),
     }
     home.script.unanswered()?;
-    child.close(false).await.map_err(|e| e.to_string())?;
+    child
+        .close(false, crate::embedded::CloseCompaction::Cancel)
+        .await
+        .map_err(|e| e.to_string())?;
 
     home.read(
         &mut source,
@@ -358,7 +364,10 @@ async fn carry_through_the_receipt(home: &Home) -> Outcome<(u64, Vec<Value>, Vec
     .await?;
     home.cancelled(&mut source, "embedded-cancelled-after")
         .await?;
-    source.close(false).await.map_err(|e| e.to_string())?;
+    source
+        .close(false, crate::embedded::CloseCompaction::Cancel)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let child = home.open(Some(&cut.session_id)).await?;
     let carried = child
@@ -487,7 +496,10 @@ fn a_claude_fork_refuses_carry_after_a_post_cut_source_rewind() {
             compaction.attestation
         );
         home.script.unanswered().expect("compaction script");
-        child.close(false).await.expect("close child");
+        child
+            .close(false, crate::embedded::CloseCompaction::Cancel)
+            .await
+            .expect("close child");
 
         home.answer(&mut source, "embedded-after-a", "EMBEDDED-A")
             .await
@@ -495,7 +507,10 @@ fn a_claude_fork_refuses_carry_after_a_post_cut_source_rewind() {
         home.answer(&mut source, "embedded-after-b", "EMBEDDED-B")
             .await
             .expect("after-b");
-        source.close(false).await.expect("close source");
+        source
+            .close(false, crate::embedded::CloseCompaction::Cancel)
+            .await
+            .expect("close source");
 
         let rewound = super::rewind(
             &home.options(Some(&source_id)),

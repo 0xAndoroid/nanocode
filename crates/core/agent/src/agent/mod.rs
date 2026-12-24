@@ -23,6 +23,7 @@ use std::{
     task::{Context, Poll},
 };
 pub mod backend;
+pub mod compaction;
 mod handle;
 mod owned;
 mod session_context;

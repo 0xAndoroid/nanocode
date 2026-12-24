@@ -725,6 +725,7 @@ fn reject_unmarked_rewind() -> Result<(), String> {
     let rewinding = Rewinding {
         current: &unmarked,
         boundary: &unmarked,
+        tail: None,
         requested: &unmarked,
         dropped: &[],
         turn: "old",

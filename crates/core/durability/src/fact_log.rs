@@ -82,9 +82,39 @@ pub struct PromptTurn {
 
 pub type Resolved<'a> = Fact<&'a RawValue, &'a RawValue>;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TailTurn {
+    pub request_id: String,
+    pub start: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u32>,
+}
+
+const TAIL_TURNS: &str = "\"tail_turns\"";
+
+fn tail_turns(decision: &RawValue) -> Vec<TailTurn> {
+    #[derive(serde::Deserialize)]
+    struct Installed {
+        #[serde(default)]
+        tail_turns: Vec<TailTurn>,
+    }
+    if !decision.get().contains(TAIL_TURNS)
+        || crate::sim::mutated(crate::sim::Mutation::TailTurnsUnread)
+    {
+        return Vec::new();
+    }
+    serde_json::from_str::<BTreeMap<String, Installed>>(decision.get())
+        .ok()
+        .filter(|tagged| tagged.len() == 1)
+        .and_then(|tagged| tagged.into_values().next())
+        .map(|installed| installed.tail_turns)
+        .unwrap_or_default()
+}
+
 pub struct Rewinding<'a, F> {
     pub current: &'a F,
     pub boundary: &'a F,
+    pub tail: Option<usize>,
     pub requested: &'a F,
     pub dropped: &'a [(u64, StoredFact)],
     pub turn: &'a str,
@@ -135,6 +165,7 @@ fn rewound(turn: &str) -> Option<&str> {
 struct Prompted {
     request_id: String,
     prompt: usize,
+    tail: Option<usize>,
     finished: Option<usize>,
 }
 
@@ -184,8 +215,31 @@ impl Replay {
                     live.turns.push(Prompted {
                         request_id: input.turn.clone(),
                         prompt: index,
+                        tail: None,
                         finished: None,
                     });
+                }
+                Fact::Decision(crate::Decision::Backend(decision)) => {
+                    let turns = tail_turns(decision);
+                    if turns.is_empty() {
+                        continue;
+                    }
+                    let Some(installed) = self.facts[index..]
+                        .iter()
+                        .position(|(_, fact)| matches!(fact, Fact::ModelOut(_)))
+                        .map(|at| index + at + 1)
+                    else {
+                        continue;
+                    };
+                    for turn in turns {
+                        live.turns.retain(|held| held.request_id != turn.request_id);
+                        live.turns.push(Prompted {
+                            request_id: turn.request_id,
+                            prompt: installed,
+                            tail: usize::try_from(turn.start).ok(),
+                            finished: turn.end.map(|_| index),
+                        });
+                    }
                 }
                 Fact::Marker(Marker::Status {
                     turn,
@@ -712,6 +766,7 @@ where
             .iter()
             .map(|turn| turn.request_id.clone())
             .collect();
+        let tail_start = turns[start].tail;
         let boundary = folded::<F>(replay.before(cut))?;
         let tail = replay.facts[cut..].to_vec();
         let answered = tail
@@ -724,6 +779,7 @@ where
         let facts = rewound(Rewinding {
             current: current.state(),
             boundary: boundary.state(),
+            tail: tail_start,
             requested: requested.state(),
             dropped: &tail,
             turn: &turn,

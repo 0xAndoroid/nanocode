@@ -116,7 +116,9 @@ async fn session(home: &Home, transient: bool) -> Outcome<String> {
         let side_id = side.id().to_owned();
         home.answer(&mut side, "embedded-side", "EMBEDDED-SIDE")
             .await?;
-        side.close(false).await.map_err(|e| e.to_string())?;
+        side.close(false, crate::embedded::CloseCompaction::Cancel)
+            .await
+            .map_err(|e| e.to_string())?;
         if dispatch.running() != running {
             return Err(format!(
                 "closing the transient fork changed the running MCP servers from {running:?} to {:?}",
@@ -138,7 +140,10 @@ async fn session(home: &Home, transient: bool) -> Outcome<String> {
     home.answer(&mut source, "embedded-second", "EMBEDDED-TWO")
         .await?;
     let second = second_request(home, &id)?;
-    source.close(false).await.map_err(|e| e.to_string())?;
+    source
+        .close(false, crate::embedded::CloseCompaction::Cancel)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(second)
 }
 

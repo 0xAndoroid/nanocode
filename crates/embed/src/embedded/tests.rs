@@ -272,7 +272,9 @@ fn embedded_session_advertises_and_executes_external_tools() -> crate::host::Res
             })
             .ok_or("missing external tool call")?;
         assert!(call["payload"].get("mcp_dispatch").is_none());
-        session.close(false).await?;
+        session
+            .close(false, crate::embedded::CloseCompaction::Cancel)
+            .await?;
         Ok::<_, crate::host::Error>(())
     })?;
     let requests = served.join().map_err(|_| "model fixture failed")?;
@@ -500,7 +502,10 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
                     .collect::<Vec<_>>();
                 assert_eq!(tools, expected);
             }
-            session.close(true).await.unwrap();
+            session
+                .close(true, crate::embedded::CloseCompaction::Cancel)
+                .await
+                .unwrap();
             assert!(dispatch.running().is_empty());
         });
         served.join().unwrap();

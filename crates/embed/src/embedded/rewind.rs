@@ -265,7 +265,10 @@ mod tests {
             home.turn(&mut session, "turn-c", "charlie question")
                 .await
                 .expect("turn-c");
-            session.close(false).await.expect("close initial session");
+            session
+                .close(false, crate::embedded::CloseCompaction::Cancel)
+                .await
+                .expect("close initial session");
 
             let options = home.options(Some(&id));
             let live: Vec<String> = turns(&options)
@@ -294,7 +297,10 @@ mod tests {
                 home.turn(&mut reopened, turn_id, prompt)
                     .await
                     .expect("post-rewind turn");
-                reopened.close(false).await.expect("close reopened session");
+                reopened
+                    .close(false, crate::embedded::CloseCompaction::Cancel)
+                    .await
+                    .expect("close reopened session");
                 let body = home.last_body();
                 assert!(body.contains("alpha question"), "missing kept turn: {body}");
                 for cut in ["bravo question", "charlie question"] {

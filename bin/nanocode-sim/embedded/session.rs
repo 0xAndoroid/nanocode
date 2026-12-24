@@ -276,7 +276,11 @@ async fn run_session(mut case: Case, endpoint: Option<String>) -> io::Result<()>
         writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
     }
     input.read_exact(&mut [0]).await?;
-    session.close(retire).await.map_err(io::Error::other)
+    session
+        .close(retire, nanocode_cli::embedded::CloseCompaction::Cancel)
+        .await
+        .map(drop)
+        .map_err(io::Error::other)
 }
 
 fn main() -> io::Result<()> {

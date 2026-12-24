@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod carry_tests;
+mod compaction;
 mod events;
 mod foreground;
 use foreground::Settlement;
@@ -13,8 +14,14 @@ mod transient_tests;
 
 use std::{fmt, sync::Arc};
 
+pub use compaction::CloseCompaction;
 pub use events::{LogPage, LoggedEvent};
 pub use nanocode;
+pub use nanocode::compaction::{
+    CompactionFailure, CompactionId, CompactionInstalled, CompactionOutcome, CompactionReceipt,
+    CompactionTail, CompactionTicket, CompactionTrigger, InstalledCompaction, RenderInstructions,
+    Stale,
+};
 use nanocode::{
     Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
     backend::CompactionResult,
@@ -466,7 +473,7 @@ impl Session {
             Ok(()) => Err("cannot carry while a turn is active".into()),
             Err(error) => Err(error),
         };
-        let closed = self.shutdown(false).await;
+        let closed = self.shutdown(false, CloseCompaction::Cancel).await;
         let bound = bound?;
         closed?;
         Ok(Carried {
@@ -476,16 +483,38 @@ impl Session {
         })
     }
 
-    pub async fn close(self, retire_pyrepl: bool) -> Result<(), Error> {
-        self.shutdown(retire_pyrepl).await.map_err(Error::Host)
+    pub async fn close(
+        self,
+        retire_pyrepl: bool,
+        compaction: CloseCompaction,
+    ) -> Result<Option<Arc<CompactionReceipt>>, Error> {
+        self.shutdown(retire_pyrepl, compaction)
+            .await
+            .map_err(Error::Host)
     }
 
-    async fn shutdown(self, retire_pyrepl: bool) -> host::Result<()> {
+    async fn shutdown(
+        self,
+        retire_pyrepl: bool,
+        compaction: CloseCompaction,
+    ) -> host::Result<Option<Arc<CompactionReceipt>>> {
+        let ticket = self.agent.open_compaction()?;
+        if let (Some(ticket), CloseCompaction::Cancel) = (&ticket, compaction) {
+            ticket.cancel();
+        }
+        let mut receipt = None;
         let settled = async {
             for (request, _) in self.agent.turn_controls() {
                 self.agent.cancel_request(&request).await?;
             }
             self.agent.requests_settled().await;
+            let ticket = match ticket {
+                Some(ticket) => Some(ticket),
+                None => self.agent.open_compaction()?,
+            };
+            if let Some(ticket) = ticket {
+                receipt = Some(compaction.finish(&ticket).await);
+            }
             match self.keep {
                 Keep::Stored => save(&self.host, &self.agent).await,
                 Keep::Transient => Ok(()),
@@ -509,7 +538,7 @@ impl Session {
             })
             .await??;
         }
-        Ok(())
+        Ok(receipt)
     }
 }
 
@@ -562,6 +591,9 @@ async fn open_agent(
         apply_tier(&agent, model, launch.tier).await?;
         if let Some(trigger) = launch.compaction_trigger {
             agent.set_auto_compact_token_limit(Some(trigger)).await?;
+        }
+        if let Some(gate) = launch.before_compaction_attempt {
+            agent.set_compaction_gate(Some(gate))?;
         }
         Ok(())
     }

@@ -347,7 +347,10 @@ impl Fixture {
             let stopped = session.stop_mcp(Some("loopback")).unwrap();
             assert!(dispatch.running().is_empty());
             assert!(session.stop_mcp(Some("mail")).unwrap().is_empty());
-            session.close(false).await.unwrap();
+            session
+                .close(false, nanocode_cli::embedded::CloseCompaction::Cancel)
+                .await
+                .unwrap();
             (running, stopped)
         });
 

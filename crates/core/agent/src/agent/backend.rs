@@ -474,6 +474,10 @@ pub mod sim {
         NoticeSpansEdits,
         UnansweredTurnsKept,
         ReopenedTurnsKept,
+        StaleInstalled,
+        ThresholdReattempted,
+        TicketUsageDropped,
+        TurnWaitsForSummary,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -574,14 +578,14 @@ impl CompactionResult {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionContent {
     Summary(Option<String>),
     EncryptedCompaction(EncryptedCompaction),
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(tag = "type", rename = "encrypted_compaction")]
 pub struct EncryptedCompaction {
     pub provider: &'static str,
@@ -715,6 +719,8 @@ pub trait LifecycleBackend: Send + Sync + 'static {
             ServiceTier::Ultrafast => unsupported("ultrafast_service_tier"),
         }
     }
+
+    fn compactions(&self) -> Result<super::compaction::CompactionPath>;
 
     fn compact(&self) -> BackendFuture<Result<()>>;
 

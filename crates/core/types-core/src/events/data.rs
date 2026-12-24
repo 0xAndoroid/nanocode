@@ -720,7 +720,56 @@ pub enum ContextEvent {
 
     CompactionFailed(CompactionFailed),
 
+    TicketStarted(CompactionTicketStarted),
+
+    TicketSettled(Box<CompactionTicketSettled>),
+
     Notice(ContextNotice),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CompactionTicketStarted {
+    pub compaction_id: String,
+
+    pub trigger: String,
+
+    pub cut_items: u64,
+
+    pub active_context_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct CompactionTicketTail {
+    pub items: u64,
+
+    pub tokens: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CompactionTicketSettled {
+    pub compaction_id: String,
+
+    pub trigger: String,
+
+    pub status: String,
+
+    pub usage: serde_json::Value,
+
+    pub waited_ms: u64,
+
+    pub duration_ms: u64,
+
+    #[serde(default)]
+    pub tail: Option<CompactionTicketTail>,
+
+    #[serde(default)]
+    pub content: Option<serde_json::Value>,
+
+    #[serde(default)]
+    pub host_binding: Option<crate::StagedToolDescription>,
+
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

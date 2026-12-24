@@ -1,6 +1,9 @@
 use super::backend::{
     BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey, LifecycleBackend,
 };
+use super::compaction::{
+    CompactionPath, CompactionTicket, InstalledCompaction, RenderInstructions, begin_blocking,
+};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use nanocode_types::events::{AttemptGate, BeforeAttempt};
@@ -1548,6 +1551,44 @@ impl Agent {
 
     pub async fn set_service_tier(&self, service_tier: ServiceTier) -> Result<()> {
         self.backend.set_service_tier(service_tier).await
+    }
+
+    pub async fn begin_compaction(
+        &self,
+        focus: Option<String>,
+        render: Option<RenderInstructions>,
+    ) -> Result<CompactionTicket> {
+        match self.backend.compactions()? {
+            CompactionPath::Prepared(engine) => engine.begin(focus, render).await,
+            CompactionPath::Blocking => begin_blocking(Arc::clone(&self.backend), focus, render),
+        }
+    }
+
+    pub fn open_compaction(&self) -> Result<Option<CompactionTicket>> {
+        Ok(match self.backend.compactions()? {
+            CompactionPath::Prepared(engine) => engine.open(),
+            CompactionPath::Blocking => None,
+        })
+    }
+
+    pub fn last_compaction(&self) -> Result<Option<InstalledCompaction>> {
+        Ok(match self.backend.compactions()? {
+            CompactionPath::Prepared(engine) => engine.last_installed(),
+            CompactionPath::Blocking => None,
+        })
+    }
+
+    pub fn set_compaction_gate(&self, gate: Option<BeforeAttempt>) -> Result<()> {
+        match self.backend.compactions()? {
+            CompactionPath::Prepared(engine) => engine.set_attempt_gate(gate),
+            CompactionPath::Blocking if gate.is_none() => {}
+            CompactionPath::Blocking => {
+                return Err(NanocodeError::UnsupportedCapability {
+                    capability: "before_compaction_attempt",
+                });
+            }
+        }
+        Ok(())
     }
 
     pub async fn compact(&self) -> Result<()> {

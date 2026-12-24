@@ -12,7 +12,8 @@ pub use data::OpenAiEvent;
 #[doc(inline)]
 pub use data::{
     AcceptedInput, AgentEventData, AssistantDelta, AssistantEvent, AssistantMessage,
-    AssistantTextBlockEnd, CompactionCompleted, CompactionFailed, CompactionStarted, ContextEvent,
+    AssistantTextBlockEnd, CompactionCompleted, CompactionFailed, CompactionStarted,
+    CompactionTicketSettled, CompactionTicketStarted, CompactionTicketTail, ContextEvent,
     ContextNotice, EventUsage, ModelCallCompleted, ModelCallFailed, ModelCallPipeline,
     ModelCallStarted, ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed,
     ModelWarmupStarted, RateLimitBucket, RateLimitObserved, ReasoningEvent, ReasoningSummaryDelta,

@@ -4,6 +4,7 @@ use super::backend::{
     TurnAdmission, TurnEnding,
     sim::{Mutation, mutated},
 };
+use super::compaction::CompactionPath;
 use super::handle::{Interrupted, OwnershipProbe, Requests, Signal};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
@@ -233,6 +234,11 @@ impl Shared {
             && !mutated(Mutation::ReopenedTurnsKept)
         {
             turns.store(Arc::new(Arc::clone(next)));
+        }
+        if let (Ok(CompactionPath::Prepared(failed)), Ok(CompactionPath::Prepared(next))) =
+            (self.backend().compactions(), backend.compactions())
+        {
+            next.set_attempt_gate(failed.attempt_gate());
         }
         let previous = self.inner.swap(Arc::new(Arc::clone(&backend)));
         self.probe.store(agent.ownership.clone().map(Arc::new));
@@ -604,6 +610,9 @@ impl LifecycleBackend for Owned {
     }
     fn set_service_tier(&self, service_tier: ServiceTier) -> BackendFuture<Result<()>> {
         self.0.backend().set_service_tier(service_tier)
+    }
+    fn compactions(&self) -> Result<CompactionPath> {
+        self.0.backend().compactions()
     }
     fn compact(&self) -> BackendFuture<Result<()>> {
         self.0.backend().compact()
