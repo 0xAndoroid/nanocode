@@ -1256,7 +1256,6 @@ pub struct ClaudeBuilder {
     folded_wire_body: Option<nanocode_sync::SectionBytes>,
     folded_image_elision: ImageElision,
     folded_system: Option<Arc<Value>>,
-    folded_compaction: Option<InstalledCompaction>,
     folded_request: Option<side::SideRequest>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
@@ -1383,7 +1382,6 @@ impl ClaudeBuilder {
             folded_wire_body: None,
             folded_image_elision: ImageElision::Off,
             folded_system: None,
-            folded_compaction: None,
             folded_request: None,
             lineage: None,
             conversation_id: None,
@@ -6707,6 +6705,7 @@ impl State {
             template: None,
             prefix: Some(self.sent_prefix()),
             settings: self.prefix_settings(),
+            compaction: self.compactor.last_installed(),
         })
     }
     pub(super) fn prefix_settings(&self) -> Option<String> {
@@ -8571,6 +8570,7 @@ impl State {
                 template: None,
                 prefix: Some(Arc::clone(&prefix)),
                 settings: self.live_settings.clone(),
+                compaction: ticket.as_ref().map(|(installed, _)| installed.clone()),
             };
             Box::pin(self.commit_compaction_cursor(&mut next, &mut candidate, idle, persisted))
                 .await?;
@@ -8586,7 +8586,8 @@ impl State {
             self.discovered
                 .update(|d| d.retain(|name| references.contains(name.as_str())));
         }
-        self.rendered_system.set(rendered);
+        self.rendered_system
+            .set(rendered.filter(|_| !crate::sim::mutated(crate::sim::Mutation::RenderForgotten)));
         self.publish_side_request(&candidate.template, candidate.wire_profile.as_ref());
         self.install_compacted_prefix(prefix, text);
         *context = next;

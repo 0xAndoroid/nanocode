@@ -1,5 +1,6 @@
 use super::*;
 use nanocode_agent_core::{
+    CompactionRefusal,
     backend::CompactionContent,
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled, CompactionRun,
@@ -152,6 +153,11 @@ impl State {
             self.refresh_account().await;
         }
         Compactor::at_boundary(&self.shared(), live, load, cancel.cancelled()).await
+    }
+
+    pub(super) fn recovers_context(&self) -> bool {
+        self.session_context.settings.auto_compact != Some(false)
+            && !self.compactor.never_compacts()
     }
 
     async fn refresh_account(&self) {
@@ -403,6 +409,9 @@ impl State {
         let plain = self.summary_refused.load(Ordering::SeqCst);
         let strips = stripped_thinking || matches!(form, SummaryForm::Text(_));
         let mut tail = match strips {
+            _ if crate::sim::mutated(crate::sim::Mutation::InstallDropsTail) => {
+                history::History::default()
+            }
             true => without_thinking(after),
             false => history::History::from(after),
         };
@@ -529,6 +538,24 @@ impl State {
         })
     }
 
+    async fn holds_unfinished_turn(self: &Arc<Self>) -> Result<bool> {
+        let Some(policy) = self.policy.clone() else {
+            return Ok(false);
+        };
+        let state = Arc::clone(self);
+        self.session()
+            .admit(move || {
+                Box::pin(async move {
+                    match state.cancellations.get().is_empty() {
+                        true => policy.holds_unfinished_operation().await,
+                        false => Ok(false),
+                    }
+                })
+            })
+            .await
+            .and_then(std::convert::identity)
+    }
+
     async fn install_at_rest(self: Arc<Self>) -> Result<()> {
         let mut conversation = self.lend_conversation().await?;
         self.unpack_summary(&mut conversation).await?;
@@ -542,7 +569,8 @@ impl State {
                     json!({"provider":"claude","kind":"compact"}),
                     true,
                 )
-                .await?;
+                .await
+                .map_err(held_by_turn)?;
             if !matches!(admission, Admission::Execute | Admission::Resume) {
                 return Err(durable::recovery_error(
                     "a new Claude compaction was already settled",
@@ -622,6 +650,20 @@ impl State {
     }
 }
 
+fn held_by_turn(error: NanocodeError) -> NanocodeError {
+    match &error {
+        NanocodeError::ExecutionPolicy { source, .. }
+            if matches!(
+                source.downcast_ref::<nanocode_durability_core::Error>(),
+                Some(nanocode_durability_core::Error::OperationBlocked { .. })
+            ) && !crate::sim::mutated(crate::sim::Mutation::BlockedInstallStops) =>
+        {
+            NanocodeError::CompactionRefused(CompactionRefusal::UnfinishedTurn)
+        }
+        _ => error,
+    }
+}
+
 impl PreparedCompaction for State {
     type Revision = Vec<u64>;
     type Snapshot = Summarized;
@@ -659,6 +701,13 @@ impl PreparedCompaction for State {
         Box::pin(async move {
             if self.life.stopped() {
                 return Err(NanocodeError::AgentStopped);
+            }
+            if self.holds_unfinished_turn().await?
+                && !crate::sim::mutated(crate::sim::Mutation::UnfinishedTurnIgnored)
+            {
+                return Err(NanocodeError::CompactionRefused(
+                    CompactionRefusal::UnfinishedTurn,
+                ));
             }
             self.refresh_account().await;
             if let Some(mut conversation) = self.conversation.try_lend().await? {
@@ -760,6 +809,7 @@ impl PreparedCompaction for State {
             let installed = self.install_once_idle().await;
             if let Err(error) = &installed
                 && error.execution_policy_disposition().is_some()
+                && !crate::sim::mutated(crate::sim::Mutation::UnresolvedInstallRunsOn)
             {
                 self.life.stop();
             }

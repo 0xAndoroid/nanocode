@@ -997,6 +997,10 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         Box::pin(async move { self.get().await?.unfinished_operation(id).await })
     }
 
+    fn holds_unfinished_operation(&self) -> PolicyFuture<'_, bool> {
+        Box::pin(async move { self.get().await?.holds_unfinished_operation().await })
+    }
+
     fn steer_receipt(
         &self,
         message_id: String,
@@ -1574,6 +1578,13 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .unfinished_operation(id)
                 .await
                 .map_err(agent_error)
+        })
+    }
+
+    fn holds_unfinished_operation(&self) -> PolicyFuture<'_, bool> {
+        Box::pin(async move {
+            let state = self.session().await?.state().await.map_err(agent_error)?;
+            Ok(!state.pending_operations().is_empty())
         })
     }
 

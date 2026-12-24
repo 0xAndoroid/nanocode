@@ -1,0 +1,2018 @@
+mod stage;
+
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    ops::Range,
+    process::ExitCode,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use nanocode::{
+    ClaudeModel, ForkRequest, NanocodeError, Thinking,
+    claude::{
+        durability::{ClaudeFold, Trigger, refusal},
+        sim::Mutation as Claude,
+    },
+    compaction::{CompactionReceipt, CompactionTicket, RenderInstructions},
+};
+use nanocode_agent_core::{CompactionRefusal, backend::sim::Mutation as Engine};
+use nanocode_durability_core::{FactLog, Folded, RewindError, sim::Mutation as Facts};
+use nanocode_platform::sleep;
+use nanocode_types_core::events::AgentEventKind;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
+use stage::{
+    Answer, Checked, FALLBACK_MODEL, Gate, HOLD, HUGE, Medium, Options, PacedGates, REFUSE,
+    RELEASE, REST, SESSION, SIZE, SPENT, Session, Store, TOO_LONG, TOOLS, UNSIGNED, Wire, facts,
+    marks, open,
+};
+
+use crate::{
+    executor::{Clock, Ended},
+    rng::{FNV_OFFSET, Rng, fnv},
+    steercarry::epoch,
+};
+
+const MAIN_MODEL: &str = "claude-sonnet-4-6";
+const TRIGGER: u64 = 100_000;
+const OVER_TRIGGER: u64 = 120_000;
+const OVER_DEFAULT_TRIGGER: u64 = 190_000;
+const CACHE_LOOKBACK: usize = 20;
+const WIDE: u64 = 22;
+const LONG: usize = 12;
+const RULES_A: &str = "You keep the ledger.\nRULE_A keep entries short.";
+const RULES_B: &str = "You keep the ledger.\nRULE_B keep entries terse.";
+const RULES_C: &str = "You keep the ledger.\nRULE_C keep entries dated.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Broken {
+    Claude(Claude),
+    Engine(Engine),
+    Facts(Facts),
+}
+
+const MUTATIONS: &[(&str, Broken)] = &[
+    (
+        "install_drops_tail",
+        Broken::Claude(Claude::InstallDropsTail),
+    ),
+    (
+        "install_forgets_effort",
+        Broken::Claude(Claude::InstallForgetsEffort),
+    ),
+    (
+        "ticket_usage_in_turn",
+        Broken::Claude(Claude::TicketUsageInTurn),
+    ),
+    (
+        "tail_refusal_unread",
+        Broken::Claude(Claude::TailRefusalUnread),
+    ),
+    (
+        "summary_cut_off_exact",
+        Broken::Claude(Claude::SummaryCutOffExact),
+    ),
+    ("summary_repins", Broken::Claude(Claude::SummaryRepins)),
+    ("render_forgotten", Broken::Claude(Claude::RenderForgotten)),
+    ("tail_turns_unread", Broken::Facts(Facts::TailTurnsUnread)),
+    (
+        "cut_built_before_append",
+        Broken::Facts(Facts::CutBuiltBeforeAppend),
+    ),
+    ("stale_installed", Broken::Engine(Engine::StaleInstalled)),
+    (
+        "threshold_reattempted",
+        Broken::Engine(Engine::ThresholdReattempted),
+    ),
+    (
+        "turn_waits_for_summary",
+        Broken::Engine(Engine::TurnWaitsForSummary),
+    ),
+    (
+        "ticket_usage_dropped",
+        Broken::Engine(Engine::TicketUsageDropped),
+    ),
+    (
+        "unresolved_install_runs_on",
+        Broken::Claude(Claude::UnresolvedInstallRunsOn),
+    ),
+    (
+        "transient_compacts",
+        Broken::Engine(Engine::TransientCompacts),
+    ),
+    (
+        "dropped_session_compacts",
+        Broken::Engine(Engine::DroppedSessionCompacts),
+    ),
+    (
+        "transient_refusal_escapes",
+        Broken::Engine(Engine::TransientRefusalEscapes),
+    ),
+    (
+        "admitted_turn_unmarked",
+        Broken::Engine(Engine::AdmittedTurnUnmarked),
+    ),
+    ("overtaken_counts", Broken::Engine(Engine::OvertakenCounts)),
+    (
+        "blocked_install_stops",
+        Broken::Claude(Claude::BlockedInstallStops),
+    ),
+    (
+        "unfinished_turn_ignored",
+        Broken::Claude(Claude::UnfinishedTurnIgnored),
+    ),
+    (
+        "summary_prompt_moves_notice",
+        Broken::Claude(Claude::SummaryPromptMovesNotice),
+    ),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreparedCompactionMutation(Option<(&'static str, Broken)>);
+
+impl PreparedCompactionMutation {
+    pub const NONE: Self = Self(None);
+
+    pub const fn name(self) -> &'static str {
+        match self.0 {
+            Some((name, _)) => name,
+            None => "none",
+        }
+    }
+
+    pub fn names() -> String {
+        MUTATIONS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let found = MUTATIONS.iter().find(|(name, _)| *name == raw)?;
+        Some(Self(Some(*found)))
+    }
+
+    fn apply(self) {
+        let broken = self.0.map(|(_, broken)| broken);
+        nanocode::claude::sim::mutate(match broken {
+            Some(Broken::Claude(mutation)) => mutation,
+            _ => Claude::None,
+        });
+        nanocode_agent_core::backend::sim::mutate(match broken {
+            Some(Broken::Engine(mutation)) => mutation,
+            _ => Engine::None,
+        });
+        nanocode_durability_core::sim::mutate(match broken {
+            Some(Broken::Facts(mutation)) => mutation,
+            _ => Facts::None,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PreparedCompactionStats {
+    pub cases: u64,
+    pub requests: u64,
+}
+
+impl PreparedCompactionStats {
+    pub const fn add(&mut self, other: &Self) {
+        self.cases += other.cases;
+        self.requests += other.requests;
+    }
+}
+
+struct Run {
+    seed: u64,
+    clock: Arc<Clock>,
+    label: String,
+}
+
+impl Run {
+    fn act<T>(&self, step: &str, work: impl Future<Output = Checked<T>>) -> Checked<T> {
+        let label = format!("prepared_compaction {} {step}", self.label);
+        match epoch(self.seed, &self.clock, &label, work) {
+            (Ended::Finished, Some(done)) => done.map_err(|error| format!("{step}: {error}")),
+            (ended, _) => Err(format!("{step}: ended {ended:?} without a result")),
+        }
+    }
+
+    fn medium(&self, store: Store, paced: bool) -> Medium {
+        let pace = paced.then(|| Rng::derive(self.seed, &format!("{} pace", self.label)));
+        Medium::new(store, self.seed, &self.clock, pace)
+    }
+}
+
+fn run<T>(seed: u64, label: String, work: impl FnOnce(&Run) -> Checked<T>) -> Checked<T> {
+    let clock = Clock::new();
+    crate::host::entered(seed, &clock, || {
+        let run = Run {
+            seed,
+            clock: Arc::clone(&clock),
+            label,
+        };
+        work(&run).map_err(|error| format!("{}: {error}", run.label))
+    })
+}
+
+fn require(holds: bool, wrong: impl FnOnce() -> String) -> Checked {
+    match holds {
+        true => Ok(()),
+        false => Err(wrong()),
+    }
+}
+
+fn next_uuid(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    (0..bytes.len().saturating_sub(35)).find(|&at| {
+        bytes[at..at + 36]
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| match index {
+                8 | 13 | 18 | 23 => *byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+    })
+}
+
+fn renamed(text: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = next_uuid(rest) {
+        let uuid = &rest[at..at + 36];
+        out.push_str(&rest[..at]);
+        let index = names
+            .iter()
+            .position(|name| *name == uuid)
+            .unwrap_or_else(|| {
+                names.push(uuid);
+                names.len() - 1
+            });
+        out.push_str(&format!("uuid-{index}"));
+        rest = &rest[at + 36..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn same(what: &str, left: &str, right: &str) -> Checked {
+    let (left, right) = (renamed(left), renamed(right));
+    if left == right {
+        return Ok(());
+    }
+    let at = left
+        .bytes()
+        .zip(right.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let window = |text: &str| {
+        String::from_utf8_lossy(
+            &text.as_bytes()[at.saturating_sub(120)..(at + 160).min(text.len())],
+        )
+        .into_owned()
+    };
+    Err(format!(
+        "{what}: lengths {} and {}, first difference at byte {at}: {:?} and {:?}",
+        left.len(),
+        right.len(),
+        window(&left),
+        window(&right)
+    ))
+}
+
+fn parsed(body: &str) -> Checked<Value> {
+    serde_json::from_str(body).map_err(|error| format!("a request is not JSON: {error}"))
+}
+
+fn history(body: &str) -> Checked<Vec<String>> {
+    Ok(marks(&parsed(body)?["messages"].to_string()))
+}
+
+fn effort(body: &str) -> Checked<Value> {
+    let body = parsed(body)?;
+    let inline = body["messages"].as_array().and_then(|messages| {
+        messages
+            .iter()
+            .rev()
+            .map(|message| &message["output_config"]["effort"])
+            .find(|effort| !effort.is_null())
+    });
+    Ok(inline.unwrap_or(&body["output_config"]["effort"]).clone())
+}
+
+fn summarized(control: &[String], kept: usize) -> Vec<String> {
+    std::iter::once("sum".to_owned())
+        .chain(control.iter().skip(kept).cloned())
+        .collect()
+}
+
+fn position(marks: &[String], mark: &str) -> Checked<usize> {
+    marks
+        .iter()
+        .position(|held| held == mark)
+        .ok_or_else(|| format!("{mark} is not in {marks:?}"))
+}
+
+async fn receipt(ticket: &CompactionTicket, status: &str) -> Checked<Arc<CompactionReceipt>> {
+    let receipt = ticket.receipt().await;
+    require(receipt.status() == status, || {
+        format!(
+            "the compaction settled {} ({}), not {status}",
+            receipt.status(),
+            match &receipt.outcome {
+                nanocode::compaction::CompactionOutcome::Failed(failure) => failure.to_string(),
+                _ => String::new(),
+            }
+        )
+    })?;
+    Ok(receipt)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Plain,
+    Tools(u64),
+    Steered(u64),
+    Cancelled,
+}
+
+impl Shape {
+    fn asks(self) -> String {
+        match self {
+            Self::Plain => String::new(),
+            Self::Tools(calls) | Self::Steered(calls) => format!("{TOOLS}{calls}"),
+            Self::Cancelled => HOLD.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Begin {
+    Idle,
+    MidTurn,
+    Threshold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release {
+    Idle,
+    MidTurn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Live,
+    Closed,
+    CrashedBeforeInstall,
+    CrashedAfterInstall,
+    CrashedBeforeNextRequest,
+}
+
+impl End {
+    const fn installs(self) -> bool {
+        !matches!(self, Self::CrashedBeforeInstall)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Plan {
+    options: Options,
+    server: bool,
+    store: Store,
+    lowers: bool,
+    turns: Vec<Shape>,
+    cut: usize,
+    begin: Begin,
+    release: Release,
+}
+
+impl Plan {
+    fn asks(&self, index: usize) -> String {
+        let shape = self.turns.get(index).copied().unwrap_or(Shape::Plain);
+        let size = self.begin == Begin::Threshold && index + 1 == self.cut;
+        match size {
+            true => format!("{} {SIZE}{OVER_TRIGGER}", shape.asks()),
+            false => shape.asks(),
+        }
+    }
+
+    fn begins_mid_turn(&self) -> bool {
+        match self.begin {
+            Begin::Idle => false,
+            Begin::MidTurn => true,
+            Begin::Threshold => self.turns[self.cut - 1] != Shape::Plain,
+        }
+    }
+
+    fn kept(&self, marks: &[String]) -> Checked<usize> {
+        match self.begins_mid_turn() {
+            true => position(marks, &format!("p{}", self.cut - 1)).map(|at| at + 1),
+            false => position(marks, &format!("p{}", self.cut)),
+        }
+    }
+
+    const fn reopened(&self) -> Options {
+        Options {
+            thinking: match self.lowers {
+                true => Thinking::Medium,
+                false => self.options.thinking,
+            },
+            ..self.options
+        }
+    }
+}
+
+struct Played {
+    bodies: Vec<Arc<str>>,
+    summaries: Vec<Arc<str>>,
+    usages: BTreeMap<usize, u64>,
+    events: Vec<Value>,
+    last: Option<u64>,
+}
+
+impl Played {
+    fn history(&self) -> Checked<Vec<String>> {
+        history(self.bodies.last().ok_or("nothing was sent")?)
+    }
+}
+
+struct Script<'a> {
+    plan: &'a Plan,
+    wire: &'a Arc<Wire>,
+    medium: &'a Medium,
+    end: Option<End>,
+    usages: BTreeMap<usize, u64>,
+    events: Vec<Value>,
+}
+
+fn spent(result: &nanocode::TurnResult) -> u64 {
+    result
+        .usage
+        .as_ref()
+        .map_or(0, nanocode::TurnUsage::input_tokens)
+}
+
+impl Script<'_> {
+    async fn batch(
+        &mut self,
+        session: &Session,
+        index: usize,
+        steered: bool,
+    ) -> Checked<Option<nanocode::TurnResult>> {
+        let plan = self.plan;
+        self.wire.tools.close();
+        let turn = session
+            .begun(&format!("p{index}"), &plan.asks(index))
+            .await?;
+        sleep(REST).await;
+        if self.end.is_some() && plan.begin == Begin::MidTurn && index + 1 == plan.cut {
+            session.compact().await?;
+        }
+        if plan.release == Release::MidTurn
+            && index + 1 == plan.turns.len()
+            && self.end.is_some_and(End::installs)
+        {
+            let hangs = self.end == Some(End::CrashedBeforeNextRequest);
+            self.wire.hangs.store(hangs, Ordering::Release);
+            self.wire.summary.open();
+            sleep(REST).await;
+        }
+        if steered {
+            turn.steer_with_id(format!("s{index}"), format!("@@s{index}@@ and this"))
+                .await
+                .map_err(|error| format!("steer {index}: {error}"))?;
+        }
+        self.wire.tools.open();
+        if self.wire.hangs.load(Ordering::Acquire) {
+            sleep(REST).await;
+            return Ok(None);
+        }
+        turn.result()
+            .await
+            .map(Some)
+            .map_err(|error| format!("turn {index}: {error}"))
+    }
+
+    async fn turns(&mut self) -> Checked<Option<Session>> {
+        let plan = self.plan;
+        let mut session = open(self.wire, self.medium, plan.options, true).await?;
+        if self.end.is_some() {
+            self.wire.summary.close();
+            if plan.begin == Begin::Threshold {
+                session
+                    .agent
+                    .set_auto_compact_token_limit(Some(TRIGGER))
+                    .await
+                    .map_err(|error| format!("trigger: {error}"))?;
+            }
+        }
+        for (index, shape) in plan.turns.iter().copied().enumerate() {
+            if self.end.is_some() && plan.begin == Begin::Idle && index == plan.cut {
+                session.compact().await?;
+            }
+            let result = match shape {
+                Shape::Plain => Some(
+                    session
+                        .turn(&format!("p{index}"), &plan.asks(index))
+                        .await?,
+                ),
+                Shape::Tools(_) | Shape::Steered(_) => {
+                    let steered = matches!(shape, Shape::Steered(_));
+                    let Some(result) = self.batch(&session, index, steered).await? else {
+                        return Ok(None);
+                    };
+                    Some(result)
+                }
+                Shape::Cancelled => {
+                    let turn = session
+                        .begun(&format!("p{index}"), &plan.asks(index))
+                        .await?;
+                    sleep(REST).await;
+                    turn.cancel()
+                        .await
+                        .map_err(|error| format!("cancel {index}: {error}"))?;
+                    match turn.result().await {
+                        Err(NanocodeError::TurnCancelled) => None,
+                        Err(error) => return Err(format!("cancelled turn {index}: {error}")),
+                        Ok(_) => return Err(format!("cancelled turn {index} completed")),
+                    }
+                }
+            };
+            if let Some(result) = result {
+                self.usages.insert(index, spent(&result));
+            }
+            if plan.lowers && index == 0 {
+                session
+                    .agent
+                    .set_thinking(Thinking::Medium)
+                    .await
+                    .map_err(|error| format!("lower the effort: {error}"))?;
+            }
+        }
+        if self.end.is_some() && plan.begin == Begin::Idle && plan.cut == plan.turns.len() {
+            session.compact().await?;
+        }
+        if self.end.is_some_and(End::installs) {
+            self.wire.summary.open();
+            let open = session
+                .agent
+                .open_compaction()
+                .map_err(|error| format!("open compaction: {error}"))?;
+            if let Some(ticket) = open {
+                receipt(&ticket, "installed").await?;
+            }
+            self.events = session.seen()?;
+        }
+        Ok(Some(session))
+    }
+
+    async fn probe(&mut self, session: Session) -> Checked<Option<u64>> {
+        let index = self.plan.turns.len();
+        let result = session.turn(&format!("p{index}"), "").await?;
+        self.usages.insert(index, spent(&result));
+        let last = session
+            .agent
+            .last_compaction()
+            .map_err(|error| format!("last compaction: {error}"))?
+            .map(|last| last.usage.reported().input_tokens());
+        session.close().await?;
+        Ok(last)
+    }
+}
+
+fn play(run: &Run, plan: &Plan, end: Option<End>) -> Checked<(Played, Medium)> {
+    let wire = Wire::new(plan.server);
+    let medium = run.medium(plan.store, false);
+    let mut script = Script {
+        plan,
+        wire: &wire,
+        medium: &medium,
+        end,
+        usages: BTreeMap::new(),
+        events: Vec::new(),
+    };
+    let live = matches!(end, None | Some(End::Live));
+    let mut last = run.act("script", async {
+        let Some(session) = script.turns().await? else {
+            return Ok(None);
+        };
+        match end {
+            None | Some(End::Live) => script.probe(session).await,
+            Some(End::Closed) => session.close().await.map(|()| None),
+            Some(_) => Ok(None),
+        }
+    })?;
+    if !live {
+        wire.hangs.store(false, Ordering::Release);
+        last = run.act("reopen", async {
+            let session = open(&wire, &medium, plan.reopened(), false).await?;
+            if end == Some(End::CrashedBeforeNextRequest) {
+                let index = plan.turns.len() - 1;
+                let result = session
+                    .turn(&format!("p{index}"), &plan.asks(index))
+                    .await?;
+                script.usages.insert(index, spent(&result));
+            }
+            script.probe(session).await
+        })?;
+    }
+    let Script { usages, events, .. } = script;
+    let played = Played {
+        bodies: wire.sent(false),
+        summaries: wire.sent(true),
+        usages,
+        events,
+        last,
+    };
+    Ok((played, medium))
+}
+
+fn settled_once(plan: &Plan, events: &[Value]) -> Checked {
+    let [started, settled] = events else {
+        return Err(format!(
+            "one compaction reported {} events: {events:?}",
+            events.len()
+        ));
+    };
+    require(
+        started["compaction_id"] == settled["compaction_id"]
+            && settled["status"] == "installed"
+            && settled["usage"]["exact"]["input_tokens"] == SPENT,
+        || format!("the compaction started as {started} and settled as {settled}"),
+    )?;
+    let empty = plan.cut == plan.turns.len() && !plan.begins_mid_turn();
+    require((settled["tail"]["items"] == 0) == empty, || {
+        format!("the installed tail is {}", settled["tail"])
+    })
+}
+
+fn compare(plan: &Plan, control: &Played, end: End, mut played: Played) -> Checked<Arc<str>> {
+    let sum = |body: &Arc<str>| body.contains("@@sum@@");
+    let all = control.history()?;
+    let kept = plan.kept(&all)?;
+    let mut first = played.bodies.iter().position(sum);
+    if end == End::CrashedBeforeNextRequest {
+        let at = first.ok_or("the turn sent no request after the install")?;
+        let hung = played.bodies.remove(at);
+        let sent = played.bodies.get(at).ok_or("the turn did not resume")?;
+        require(history(&hung)? == history(sent)?, || {
+            "the resumed turn sent another history".to_owned()
+        })?;
+        first = Some(at);
+    }
+    let requests = control.bodies.len();
+    require(played.bodies.len() == requests, || {
+        format!(
+            "{} requests, not the control's {requests}",
+            played.bodies.len()
+        )
+    })?;
+    let expected = end.installs().then(|| match plan.release {
+        Release::Idle => requests - 1,
+        Release::MidTurn => requests - 2,
+    });
+    require(first == expected, || {
+        format!("the install reached request {first:?}, not {expected:?}")
+    })?;
+    let first = first.unwrap_or(requests);
+    for (index, (body, control)) in played.bodies.iter().zip(&control.bodies).enumerate() {
+        if index < first {
+            same(
+                &format!("request {index} beside the summary"),
+                control,
+                body,
+            )?;
+            continue;
+        }
+        let expected = summarized(&history(control)?, kept);
+        let sent = history(body)?;
+        require(sent == expected, || {
+            format!("request {index} carries {sent:?}, not {expected:?}")
+        })?;
+        let (before, after) = (effort(control)?, effort(body)?);
+        require(before == after, || {
+            format!("request {index} runs at effort {after}, not {before}")
+        })?;
+    }
+    for (index, usage) in &played.usages {
+        let expected = control.usages.get(index);
+        require(expected == Some(usage), || {
+            format!("turn {index} reports {usage} input tokens, not {expected:?}")
+        })?;
+    }
+    if end.installs() {
+        let body = played.summaries.last().ok_or("no summary was requested")?;
+        let sent = history(body)?;
+        require(sent == all[..kept], || {
+            format!("the summary covers {sent:?}, not {:?}", &all[..kept])
+        })?;
+        require(played.last == Some(SPENT), || {
+            format!(
+                "the session reports {:?} as its last compaction",
+                played.last
+            )
+        })?;
+    } else {
+        require(played.last.is_none(), || {
+            format!("a lost ticket left {:?} as an installed one", played.last)
+        })?;
+    }
+    if !matches!(
+        end,
+        End::CrashedBeforeInstall | End::CrashedBeforeNextRequest
+    ) {
+        settled_once(plan, &played.events)?;
+    }
+    played
+        .bodies
+        .pop()
+        .ok_or_else(|| "the last request is missing".to_owned())
+}
+
+async fn rewound(gates: &Arc<PacedGates>, turn: &str) -> Result<Vec<String>, RewindError> {
+    let facts = facts(gates);
+    let log = facts.log(SESSION);
+    let store = |error: String| {
+        RewindError::Store(nanocode_durability_core::StoreError::NotCommitted(error))
+    };
+    log.claim()
+        .await
+        .map_err(|error| store(error.to_string()))?;
+    let (_, dropped) = Folded::<ClaudeFold>::rewind(&*log, turn, ClaudeFold::rewound).await?;
+    log.ack().await.map_err(|error| store(error.to_string()))?;
+    Ok(dropped)
+}
+
+fn rewinds(run: &Run, plan: &Plan, control: &Played, medium: &Medium, target: usize) -> Checked {
+    let gates = medium.gates()?;
+    let wire = Wire::new(plan.server);
+    let turn = format!("p{target}");
+    let dropped = run.act("rewind", async { Ok(rewound(gates, &turn).await) })?;
+    if target < plan.cut {
+        return match dropped {
+            Err(RewindError::Refused(_) | RewindError::UnknownTurn(_)) => Ok(()),
+            other => Err(format!(
+                "a rewind to {turn}, inside the summary, gave {other:?}"
+            )),
+        };
+    }
+    let dropped = dropped.map_err(|error| format!("rewind to {turn}: {error:?}"))?;
+    let expected: Vec<String> = (target..=plan.turns.len())
+        .map(|index| format!("p{index}"))
+        .collect();
+    require(dropped == expected, || {
+        format!("a rewind to {turn} dropped {dropped:?}, not {expected:?}")
+    })?;
+    let next = format!("p{}", plan.turns.len() + 1);
+    run.act("after the rewind", async {
+        let session = open(&wire, medium, plan.reopened(), false).await?;
+        session.turn(&next, "").await?;
+        session.close().await
+    })?;
+    let all = control.history()?;
+    let mut expected = summarized(&all[..position(&all, &turn)?], plan.kept(&all)?);
+    expected.push(next);
+    let sent = history(&wire.last(false)?)?;
+    require(sent == expected, || {
+        format!("after a rewind to {turn} the request carries {sent:?}, not {expected:?}")
+    })
+}
+
+fn script(seed: u64, name: &str, after: &[Shape], flight: bool) -> Checked<u64> {
+    let mut rng = Rng::derive(seed, &format!("prepared_compaction {name}"));
+    let model = [
+        ClaudeModel::Sonnet46,
+        ClaudeModel::Opus55,
+        ClaudeModel::Haiku55,
+    ][rng.pick(3)];
+    let begin = match (rng.pick(3), after.is_empty()) {
+        (0, _) => Begin::MidTurn,
+        (1, false) => Begin::Threshold,
+        _ => Begin::Idle,
+    };
+    let mut turns = vec![Shape::Plain; rng.range(1, 3) as usize];
+    let last = match begin {
+        Begin::MidTurn => Shape::Tools(rng.range(1, 4)),
+        _ => [Shape::Plain, Shape::Tools(2)][rng.pick(2)],
+    };
+    turns.push(last);
+    let cut = turns.len();
+    turns.extend(after);
+    let plan = Plan {
+        options: Options {
+            model,
+            instructions: RULES_A,
+            thinking: Thinking::High,
+            audit: false,
+        },
+        server: rng.pick(2) == 0,
+        store: [Store::Gates, Store::Sql][rng.pick(2)],
+        lowers: model == ClaudeModel::Opus55,
+        turns,
+        cut,
+        begin,
+        release: match flight {
+            true => Release::MidTurn,
+            false => Release::Idle,
+        },
+    };
+    let label = |part: &str| format!("{name} {part} {plan:?}");
+    let (control, _) = run(seed, label("control"), |run| play(run, &plan, None))?;
+    let crash = match flight {
+        true => End::CrashedBeforeNextRequest,
+        false => End::CrashedAfterInstall,
+    };
+    let mut requests = control.bodies.len();
+    let mut probes = Vec::new();
+    for end in [End::Live, End::Closed, crash, End::CrashedBeforeInstall] {
+        let target = cut.saturating_sub(1) + rng.pick(plan.turns.len() + 2 - cut);
+        let probe = run(seed, label(&format!("{end:?}")), |run| {
+            let (played, medium) = play(run, &plan, Some(end))?;
+            requests += played.bodies.len() + played.summaries.len();
+            let probe = compare(&plan, &control, end, played)?;
+            if end == End::Closed && plan.store == Store::Gates {
+                rewinds(run, &plan, &control, &medium, target)?;
+            }
+            Ok(probe)
+        })?;
+        if end.installs() && end != End::CrashedBeforeNextRequest {
+            probes.push(probe);
+        }
+    }
+    for pair in probes.windows(2) {
+        same(&label("the reopened session"), &pair[0], &pair[1])?;
+    }
+    Ok(requests as u64)
+}
+
+#[derive(Deserialize)]
+struct RawRequest<'a> {
+    #[serde(borrow)]
+    model: &'a RawValue,
+    #[serde(borrow, default)]
+    system: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    thinking: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    output_config: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    tool_choice: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    cache_control: Option<&'a RawValue>,
+    #[serde(borrow)]
+    messages: Vec<RawMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawMessage<'a> {
+    #[serde(borrow)]
+    role: &'a RawValue,
+    #[serde(borrow, default)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    output_config: Option<&'a RawValue>,
+}
+
+struct Prefix {
+    fixed: Vec<String>,
+    blocks: Vec<String>,
+    breakpoints: Vec<usize>,
+    messages: usize,
+}
+
+const BREAKPOINT: &str = ",\"cache_control\":{";
+
+impl Prefix {
+    fn of(body: &str) -> Checked<Self> {
+        let request: RawRequest<'_> =
+            serde_json::from_str(body).map_err(|error| format!("a request: {error}"))?;
+        let raw = |value: Option<&RawValue>| value.map_or("", RawValue::get).to_owned();
+        let mut blocks = Vec::new();
+        let mut breakpoints = Vec::new();
+        for message in &request.messages {
+            let content = message.content.map_or("[]", RawValue::get);
+            let parts: Vec<&str> = match content.starts_with('[') {
+                true => serde_json::from_str::<Vec<&RawValue>>(content)
+                    .map_err(|error| format!("message content: {error}"))?
+                    .into_iter()
+                    .map(RawValue::get)
+                    .collect(),
+                false => vec![content],
+            };
+            for part in parts {
+                let bare = match part.split_once(BREAKPOINT) {
+                    Some((head, rest)) => {
+                        let (_, tail) = rest.split_once('}').ok_or("an open breakpoint")?;
+                        breakpoints.push(blocks.len());
+                        format!("{head}{tail}")
+                    }
+                    None => part.to_owned(),
+                };
+                blocks.push(format!("{} {bare}", message.role.get()));
+            }
+            if let Some(config) = message.output_config {
+                blocks.push(format!("{} {}", message.role.get(), config.get()));
+            }
+        }
+        if request.cache_control.is_some() {
+            breakpoints.extend(blocks.len().checked_sub(1));
+        }
+        Ok(Self {
+            fixed: vec![
+                request.model.get().to_owned(),
+                raw(request.system),
+                raw(request.tools),
+                raw(request.thinking),
+                raw(request.output_config),
+                raw(request.tool_choice),
+            ],
+            blocks,
+            breakpoints,
+            messages: request.messages.len(),
+        })
+    }
+}
+
+fn reads_cache(live: &str, summary: &str) -> Checked<Prefix> {
+    let (live, summary) = (Prefix::of(live)?, Prefix::of(summary)?);
+    for (live, summary) in live.fixed.iter().zip(&summary.fixed) {
+        same("the summary's fixed prefix", live, summary)?;
+    }
+    let written = *live
+        .breakpoints
+        .last()
+        .ok_or("the live request marks no message for the cache")?;
+    require(
+        summary.blocks.get(..=written) == live.blocks.get(..=written),
+        || {
+            let at = live
+                .blocks
+                .iter()
+                .zip(&summary.blocks)
+                .take_while(|(live, summary)| live == summary)
+                .count();
+            format!(
+                "the summary leaves the live request at block {at} of {written}: {:?} and {:?}",
+                live.blocks.get(at),
+                summary.blocks.get(at)
+            )
+        },
+    )?;
+    require(
+        summary
+            .breakpoints
+            .iter()
+            .any(|read| (written..written + CACHE_LOOKBACK).contains(read)),
+        || {
+            format!(
+                "the summary reads the cache at blocks {:?}, the live request wrote {written}",
+                summary.breakpoints
+            )
+        },
+    )?;
+    Ok(live)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reopen {
+    Same,
+    System,
+    Effort,
+    LostTool,
+}
+
+fn cached(seed: u64, name: &str, reopen: Option<Reopen>, running: bool) -> Checked<u64> {
+    let mut rng = Rng::derive(seed, &format!("prepared_compaction {name}"));
+    let options = Options {
+        model: [
+            ClaudeModel::Sonnet46,
+            ClaudeModel::Opus55,
+            ClaudeModel::Haiku55,
+        ][rng.pick(3)],
+        instructions: RULES_A,
+        thinking: Thinking::High,
+        audit: true,
+    };
+    let server = rng.pick(2) == 0;
+    let store = match (reopen, rng.pick(2)) {
+        (Some(Reopen::Effort), _) | (_, 0) => Store::Gates,
+        _ => Store::Sql,
+    };
+    run(
+        seed,
+        format!("{name} {options:?} {store:?} {server}"),
+        |run| {
+            let wire = Wire::new(server);
+            let medium = run.medium(store, false);
+            let live = run.act("turns", async {
+                let session = open(&wire, &medium, options, true).await?;
+                let long = match reopen {
+                    Some(_) => LONG,
+                    None => 1,
+                };
+                for index in 0..long {
+                    session
+                        .turn(&format!("p{index}"), &format!("{TOOLS}1"))
+                        .await?;
+                }
+                session.turn("p90", &format!("{TOOLS}{WIDE}")).await?;
+                if reopen.is_none() && !running {
+                    session.compact().await?;
+                    return wire.last(false);
+                }
+                wire.tools.close();
+                let turn = session.begun("p91", &format!("{TOOLS}{WIDE}")).await?;
+                sleep(REST).await;
+                if running {
+                    session.compact().await?;
+                    let live = wire.last(false)?;
+                    wire.tools.open();
+                    turn.result()
+                        .await
+                        .map_err(|error| format!("the running turn: {error}"))?;
+                    return Ok(live);
+                }
+                let late = turn.control();
+                late.end_after_tools()
+                    .await
+                    .map_err(|error| format!("end after the tools: {error}"))?;
+                wire.tools.open();
+                turn.result()
+                    .await
+                    .map_err(|error| format!("the ended turn: {error}"))?;
+                session.close().await?;
+                wire.last(false)
+            })?;
+            if let Some(reopen) = reopen {
+                let options = Options {
+                    instructions: match reopen {
+                        Reopen::System => RULES_B,
+                        _ => options.instructions,
+                    },
+                    thinking: match reopen {
+                        Reopen::Effort => Thinking::Low,
+                        _ => options.thinking,
+                    },
+                    audit: reopen != Reopen::LostTool,
+                    ..options
+                };
+                run.act("reopen", async {
+                    let session = open(&wire, &medium, options, false).await?;
+                    let ticket = session.compact().await?;
+                    receipt(&ticket, "installed").await?;
+                    session.close().await
+                })?;
+            }
+            let summaries = wire.sent(true);
+            require(!summaries.is_empty(), || {
+                "no summary was requested".to_owned()
+            })?;
+            for summary in &summaries {
+                reads_cache(&live, summary)?;
+                if reopen.is_some() {
+                    let sent = Prefix::of(summary)?;
+                    let body = parsed(summary)?;
+                    let last = body["messages"]
+                        .as_array()
+                        .and_then(|messages| {
+                            messages.iter().rev().find(|message| {
+                                message["content"].to_string().contains("tool_result")
+                            })
+                        })
+                        .is_some();
+                    require(sent.messages >= 40 && last, || {
+                        format!("the reopened history holds {} messages", sent.messages)
+                    })?;
+                }
+            }
+            Ok(wire.calls.get().len() as u64)
+        },
+    )
+}
+
+const fn sonnet() -> Options {
+    Options {
+        model: ClaudeModel::Sonnet46,
+        instructions: RULES_A,
+        thinking: Thinking::High,
+        audit: false,
+    }
+}
+
+async fn beside(
+    session: &Session,
+    wire: &Wire,
+    compacts: bool,
+) -> Checked<Option<CompactionTicket>> {
+    if !compacts {
+        return Ok(None);
+    }
+    wire.summary.close();
+    session.compact().await.map(Some)
+}
+
+async fn stopped(session: &Session) -> bool {
+    let set = session.agent.set_auto_compact_token_limit(Some(TRIGGER));
+    matches!(set.await, Err(NanocodeError::AgentStopped))
+}
+
+fn untouched(
+    seed: u64,
+    name: &str,
+    status: &str,
+    asks: &[&str],
+    check: impl Fn(&CompactionReceipt, &Wire) -> Checked,
+) -> Checked<u64> {
+    let sent = |compacts: bool| {
+        run(seed, format!("{name} compacts={compacts}"), |run| {
+            let server = seed.is_multiple_of(2);
+            let wire = Wire::new(server);
+            let medium = run.medium(Store::Gates, false);
+            run.act("turns", async {
+                let session = open(&wire, &medium, sonnet(), true).await?;
+                session.turn("p0", &format!("{TOOLS}1")).await?;
+                let ticket = beside(&session, &wire, compacts).await?;
+                for (index, asks) in asks.iter().enumerate() {
+                    session.turn(&format!("p{}", index + 1), asks).await?;
+                }
+                if let Some(ticket) = ticket {
+                    wire.summary.open();
+                    check(&*receipt(&ticket, status).await?, &wire)?;
+                }
+                session.turn("p9", "").await?;
+                session.close().await?;
+                Ok(wire.sent(false))
+            })
+        })
+    };
+    let (control, sent) = (sent(false)?, sent(true)?);
+    require(control.len() == sent.len(), || {
+        format!("{} requests, not {}", sent.len(), control.len())
+    })?;
+    for (index, (control, sent)) in control.iter().zip(&sent).enumerate() {
+        same(&format!("{name} request {index}"), control, sent)?;
+    }
+    Ok(2 * control.len() as u64)
+}
+
+fn paid(receipt: &CompactionReceipt, wire: &Wire, exact: bool) -> Checked {
+    let expected = SPENT * wire.paid.load(Ordering::SeqCst);
+    let reported = receipt.usage.reported().input_tokens();
+    require(
+        expected > 0 && reported == expected && receipt.usage.is_exact() == exact,
+        || {
+            format!(
+                "the receipt reports {reported} input tokens (exact {}), the provider served {expected} (exact {exact})",
+                receipt.usage.is_exact()
+            )
+        },
+    )
+}
+
+fn stale_history(seed: u64) -> Checked<u64> {
+    untouched(
+        seed,
+        "stale history",
+        "stale",
+        &[UNSIGNED],
+        |receipt, wire| paid(receipt, wire, true),
+    )
+}
+
+fn stale_model(seed: u64) -> Checked<u64> {
+    untouched(
+        seed,
+        "stale model",
+        "stale",
+        &[REFUSE, REFUSE],
+        |receipt, wire| paid(receipt, wire, true),
+    )
+}
+
+fn failure(seed: u64, answer: Answer) -> Checked<u64> {
+    let sent = |compacts: bool| {
+        run(seed, format!("{answer:?} compacts={compacts}"), |run| {
+            let wire = Wire::new(seed.is_multiple_of(2));
+            wire.answer.set(answer);
+            let medium = run.medium(Store::Gates, false);
+            run.act("turns", async {
+                let session = open(&wire, &medium, sonnet(), true).await?;
+                session.turn("p0", &format!("{TOOLS}1")).await?;
+                if compacts {
+                    let ticket = session.compact().await?;
+                    let status = match answer {
+                        Answer::Hangs => {
+                            ticket.cancel();
+                            "cancelled"
+                        }
+                        _ => "failed",
+                    };
+                    let receipt = receipt(&ticket, status).await?;
+                    paid(&receipt, &wire, answer == Answer::Refused)?;
+                }
+                session.turn("p1", "").await?;
+                session.close().await?;
+                Ok(wire.sent(false))
+            })
+        })
+    };
+    let (control, sent) = (sent(false)?, sent(true)?);
+    require(control.len() == sent.len(), || {
+        format!("{} requests, not {}", sent.len(), control.len())
+    })?;
+    for (index, (control, sent)) in control.iter().zip(&sent).enumerate() {
+        same(&format!("{answer:?} request {index}"), control, sent)?;
+    }
+    Ok(2 * control.len() as u64)
+}
+
+fn threshold_once(seed: u64) -> Checked<u64> {
+    run(seed, "threshold once".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        wire.answer.set(Answer::Refused);
+        let medium = run.medium(Store::Gates, false);
+        run.act("turns", async {
+            let mut session = open(&wire, &medium, sonnet(), true).await?;
+            session
+                .agent
+                .set_auto_compact_token_limit(Some(TRIGGER))
+                .await
+                .map_err(|error| format!("trigger: {error}"))?;
+            for index in 0..5 {
+                let asks = format!("{TOOLS}1 {SIZE}{OVER_TRIGGER}");
+                session.turn(&format!("p{index}"), &asks).await?;
+                sleep(REST).await;
+            }
+            let events = session.seen()?;
+            session.close().await?;
+            settled_failed(&events)?;
+            Ok(wire.calls.get().len() as u64)
+        })
+    })
+}
+
+fn settled_failed(events: &[Value]) -> Checked {
+    match events {
+        [started, settled]
+            if started["trigger"] == "threshold" && settled["status"] == "failed" =>
+        {
+            Ok(())
+        }
+        events => Err(format!(
+            "an unchanged history over the trigger started {} compactions: {events:?}",
+            events
+                .iter()
+                .filter(|event| event.get("status").is_none())
+                .count()
+        )),
+    }
+}
+
+fn tail_refusal(seed: u64) -> Checked<u64> {
+    run(seed, "tail refusal".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, false);
+        let model = |body: &str| Ok::<_, String>(parsed(body)?["model"].clone());
+        run.act("turns", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
+            session.turn("p1", REFUSE).await?;
+            require(model(&wire.last(false)?)? == FALLBACK_MODEL, || {
+                "the refused turn did not fall back".to_owned()
+            })?;
+            session.turn("p2", "").await?;
+            wire.summary.open();
+            receipt(&ticket, "installed").await?;
+            session.turn("p3", "").await?;
+            session.close().await
+        })?;
+        let gates = medium.gates()?;
+        let found = run.act("refusal", async {
+            let facts = facts(gates);
+            let replay = FactLog::replay(&*facts.log(SESSION))
+                .await
+                .map_err(|error| format!("replay: {error}"))?;
+            refusal(&replay).map_err(|error| format!("refusal: {error}"))
+        })?;
+        let found = found.ok_or("the installed tail lost its refusal")?;
+        require(
+            found.turn == "p1"
+                && found.trigger == Trigger::Prompt
+                && found.category.as_deref() == Some("cyber"),
+            || format!("the installed tail holds {found:?}"),
+        )?;
+        let dropped = run.act("rewind", async {
+            rewound(gates, "p1")
+                .await
+                .map_err(|error| format!("rewind: {error:?}"))
+        })?;
+        require(dropped == ["p1", "p2", "p3"], || {
+            format!("the rewind dropped {dropped:?}")
+        })?;
+        run.act("after the rewind", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            session.turn("p4", "").await?;
+            session.close().await
+        })?;
+        let body = wire.last(false)?;
+        let sent = history(&body)?;
+        require(model(&body)? == MAIN_MODEL && sent == ["sum", "p4"], || {
+            format!("after the rewind {:?} received {sent:?}", model(&body))
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn rendering(text: &'static str) -> RenderInstructions {
+    Box::new(move || Box::pin(async move { Ok(text.to_owned()) }))
+}
+
+fn instructions(seed: u64) -> Checked<u64> {
+    run(seed, "instructions".to_owned(), |run| {
+        let server = seed.is_multiple_of(2);
+        let wire = Wire::new(server);
+        let medium = run.medium([Store::Gates, Store::Sql][usize::from(seed % 4 > 1)], false);
+        let pinned = |system: &str, notice: Option<&str>| {
+            let body = parsed(&wire.last(false)?)?;
+            let (prefix, messages) = (body["system"].to_string(), body["messages"].to_string());
+            let holds = ["RULE_A", "RULE_B", "RULE_C"].iter().all(|rule| {
+                prefix.contains(rule) == (*rule == system)
+                    && (messages.contains(rule) == (Some(*rule) == notice)
+                        || (*rule == system && notice.is_some()))
+            });
+            require(holds, || {
+                format!("expected {system} pinned and {notice:?} announced: {prefix} {messages}")
+            })
+        };
+        run.act("fresh", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            pinned("RULE_A", None)?;
+            let ticket = session
+                .agent
+                .begin_compaction(None, Some(rendering(RULES_B)))
+                .await
+                .map_err(|error| format!("begin: {error}"))?
+                .ok_or("nothing to compact")?;
+            receipt(&ticket, "installed").await?;
+            session.turn("p1", "").await?;
+            pinned("RULE_B", None)?;
+            receipt(&session.compact().await?, "installed").await?;
+            session.turn("p2", "").await?;
+            pinned("RULE_B", None)?;
+            session.close().await
+        })?;
+        run.act("reopened", async {
+            let options = Options {
+                instructions: RULES_C,
+                ..sonnet()
+            };
+            let session = open(&wire, &medium, options, false).await?;
+            session.turn("p3", "").await?;
+            pinned("RULE_B", Some("RULE_C"))?;
+            receipt(&session.compact().await?, "installed").await?;
+            session.turn("p4", "").await?;
+            pinned("RULE_C", None)?;
+            session.close().await
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writer {
+    TurnEnd,
+    Developer,
+}
+
+fn race(seed: u64, writer: Writer, store: Store) -> Checked<u64> {
+    let queued = writer == Writer::Developer && store == Store::Gates;
+    let name = format!("race {writer:?} {store:?}");
+    let raced = |crashes: bool| {
+        run(seed, format!("{name} crashes={crashes}"), |run| {
+            let mut rng = Rng::derive(seed, &format!("prepared_compaction race {writer:?}"));
+            let wire = Wire::new(seed.is_multiple_of(2));
+            let medium = run.medium(store, true);
+            run.act("race", async {
+                let session = open(&wire, &medium, sonnet(), true).await?;
+                session.turn("p0", "").await?;
+                let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
+                match writer {
+                    Writer::TurnEnd => {
+                        session.turn("p1", RELEASE).await?;
+                    }
+                    Writer::Developer => {
+                        session.turn("p1", "").await?;
+                        let (release, append) = (rng.below(12), rng.below(12));
+                        let released = async {
+                            sleep(Duration::from_millis(release)).await;
+                            wire.summary.open();
+                        };
+                        let appended = async {
+                            sleep(Duration::from_millis(append)).await;
+                            session
+                                .agent
+                                .append_developer_message("@@d1@@ a note")
+                                .await
+                                .map_err(|error| format!("developer message: {error}"))
+                        };
+                        let ((), appended) = nanocode_sync::join!(released, appended);
+                        appended?;
+                    }
+                }
+                receipt(&ticket, "installed").await?;
+                if queued || !crashes {
+                    session.turn("p2", "").await?;
+                }
+                if crashes {
+                    return Ok(());
+                }
+                session.turn("p3", "").await?;
+                session.close().await
+            })?;
+            if crashes {
+                run.act("reopen", async {
+                    let session = open(&wire, &medium, sonnet(), false).await?;
+                    if !queued {
+                        session.turn("p2", "").await?;
+                    }
+                    session.turn("p3", "").await?;
+                    session.close().await
+                })?;
+            }
+            wire.last(false)
+        })
+    };
+    let (live, reopened) = (raced(false)?, raced(true)?);
+    let sent = history(&live)?;
+    let expected: &[&str] = match writer {
+        Writer::TurnEnd => &["sum", "p1", "re-p1", "p2", "re-p2", "p3"],
+        Writer::Developer => &["sum", "p1", "re-p1", "d1", "p2", "re-p2", "p3"],
+    };
+    require(sent == expected, || {
+        format!("{name}: the live request carries {sent:?}, not {expected:?}")
+    })?;
+    same(
+        &format!("{name}: the reopened session against the live one"),
+        &live,
+        &reopened,
+    )?;
+    Ok(4)
+}
+
+fn finished_beside(seed: u64) -> Checked<u64> {
+    run(seed, "finished beside an install".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, true);
+        run.act("turns", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
+            session.turn("p1", RELEASE).await?;
+            receipt(&ticket, "installed").await?;
+            session.close().await
+        })?;
+        let gates = medium.gates()?;
+        let dropped = run.act("rewind", async {
+            rewound(gates, "p1")
+                .await
+                .map_err(|error| format!("rewind to the finished turn: {error}"))
+        })?;
+        require(dropped == ["p1"], || {
+            format!("the rewind dropped {dropped:?}")
+        })?;
+        run.act("after the rewind", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            session.turn("p2", "").await?;
+            session.close().await
+        })?;
+        let sent = history(&wire.last(false)?)?;
+        require(sent == ["sum", "p2"], || {
+            format!("after the rewind the request carries {sent:?}")
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn transient_fork(seed: u64) -> Checked<u64> {
+    run(seed, "transient fork".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium([Store::Gates, Store::Sql][usize::from(seed % 4 > 1)], false);
+        run.act("fork", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session
+                .turn("p0", &format!("{SIZE}{OVER_DEFAULT_TRIGGER}"))
+                .await?;
+            let (child, events) = session
+                .agent
+                .fork(ForkRequest::latest().transient())
+                .await
+                .map_err(|error| format!("fork: {error}"))?;
+            drop(events);
+            child
+                .prompt(nanocode::PromptRequest::new("@@p1@@ aside").request_id("p1"))
+                .await
+                .map_err(|error| format!("side prompt: {error}"))?
+                .result()
+                .await
+                .map_err(|error| format!("side turn: {error}"))?;
+            sleep(REST).await;
+            let summaries = wire.sent(true).len();
+            require(summaries == 0, || {
+                format!("a transient fork asked for {summaries} summaries")
+            })?;
+            match child.begin_compaction(None, None).await {
+                Err(NanocodeError::CompactionRefused(CompactionRefusal::TransientSession)) => {}
+                Err(error) => return Err(format!("a transient fork refused with {error}")),
+                Ok(_) => return Err("a transient fork began a compaction".to_owned()),
+            }
+            child
+                .shutdown()
+                .await
+                .map_err(|error| format!("shutdown the fork: {error}"))?;
+            session.close().await?;
+            Ok(wire.calls.get().len() as u64)
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waits {
+    ForTheRender,
+    ForTheIdleInstall,
+    BehindATurn,
+}
+
+fn admitted(seed: u64, waits: Waits) -> Checked<u64> {
+    run(seed, format!("admitted {waits:?}"), |run| {
+        let mut rng = Rng::derive(seed, &format!("prepared_compaction {waits:?}"));
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, waits == Waits::ForTheIdleInstall);
+        let rendered = Arc::new(Gate::new());
+        run.act("turns", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            wire.summary.close();
+            let render: Option<RenderInstructions> = (waits == Waits::ForTheRender).then(|| {
+                rendered.close();
+                let rendered = Arc::clone(&rendered);
+                let render: RenderInstructions = Box::new(move || {
+                    Box::pin(async move {
+                        rendered.passed().await;
+                        Ok(RULES_A.to_owned())
+                    })
+                });
+                render
+            });
+            let ticket = session
+                .agent
+                .begin_compaction(None, render)
+                .await
+                .map_err(|error| format!("begin: {error}"))?
+                .ok_or("nothing to compact")?;
+            sleep(REST).await;
+            let next = match waits {
+                Waits::ForTheRender => {
+                    session.turn("p1", "").await?;
+                    wire.summary.open();
+                    sleep(REST).await;
+                    let next = session.begun("p2", "").await?;
+                    sleep(REST).await;
+                    rendered.open();
+                    next
+                }
+                Waits::ForTheIdleInstall => {
+                    session.turn("p1", "").await?;
+                    let (release, prompt) = (rng.below(12), rng.below(12));
+                    let released = async {
+                        sleep(Duration::from_millis(release)).await;
+                        wire.summary.open();
+                    };
+                    let prompted = async {
+                        sleep(Duration::from_millis(prompt)).await;
+                        session.begun("p2", "").await
+                    };
+                    let ((), next) = nanocode_sync::join!(released, prompted);
+                    next?
+                }
+                Waits::BehindATurn => {
+                    wire.tools.close();
+                    let running = session.begun("p1", &format!("{TOOLS}2")).await?;
+                    sleep(REST).await;
+                    let next = session.begun("p2", "").await?;
+                    wire.summary.open();
+                    sleep(REST).await;
+                    wire.tools.open();
+                    running
+                        .result()
+                        .await
+                        .map_err(|error| format!("the running turn: {error}"))?;
+                    next
+                }
+            };
+            next.result()
+                .await
+                .map_err(|error| format!("the waiting turn: {error}"))?;
+            receipt(&ticket, "installed").await?;
+            session.turn("p3", "").await?;
+            session.close().await
+        })?;
+        let live = history(&wire.last(false)?)?;
+        let gates = medium.gates()?;
+        let tail: &[&str] = match waits {
+            Waits::BehindATurn => &["p1", "c-p1-0", "c-p1-1", "r-p1-0", "r-p1-1", "re-r-p1-1"],
+            Waits::ForTheRender | Waits::ForTheIdleInstall => &["p1", "re-p1"],
+        };
+        let expected: Vec<&str> = std::iter::once("sum")
+            .chain(tail.iter().copied())
+            .chain(["p2", "re-p2", "p3"])
+            .collect();
+        require(live == expected, || {
+            format!("the live request carries {live:?}, not {expected:?}")
+        })?;
+        if waits == Waits::BehindATurn {
+            return Ok(wire.calls.get().len() as u64);
+        }
+        for (turn, next, dropped, kept) in [
+            ("p2", "p4", ["p2", "p3"], tail),
+            ("p1", "p5", ["p1", "p4"], &[]),
+        ] {
+            let found = run.act("rewind", async {
+                rewound(gates, turn)
+                    .await
+                    .map_err(|error| format!("rewind to {turn}: {error}"))
+            })?;
+            require(found == dropped, || {
+                format!("a rewind to {turn} dropped {found:?}, not {dropped:?}")
+            })?;
+            run.act("after the rewind", async {
+                let session = open(&wire, &medium, sonnet(), false).await?;
+                session.turn(next, "").await?;
+                session.close().await
+            })?;
+            let expected: Vec<&str> = std::iter::once("sum")
+                .chain(kept.iter().copied())
+                .chain([next])
+                .collect();
+            let sent = history(&wire.last(false)?)?;
+            require(sent == expected, || {
+                format!("after a rewind to {turn} the request carries {sent:?}, not {expected:?}")
+            })?;
+        }
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn oversized_fork(seed: u64) -> Checked<u64> {
+    run(seed, "oversized fork".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, false);
+        run.act("fork", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            let (child, events) = session
+                .agent
+                .fork(ForkRequest::latest().transient())
+                .await
+                .map_err(|error| format!("fork: {error}"))?;
+            drop(events);
+            let mut turn = child
+                .prompt(nanocode::PromptRequest::new(format!("@@p1@@ {HUGE}")).request_id("p1"))
+                .await
+                .map_err(|error| format!("side prompt: {error}"))?;
+            let mut failed = false;
+            while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
+                failed |= event.kind == AgentEventKind::RunFailed;
+            }
+            let refused = match turn.result().await {
+                Ok(_) => return Err("an oversized side question was answered".to_owned()),
+                Err(error) => error.to_string(),
+            };
+            require(refused.contains(TOO_LONG) && failed, || {
+                format!("the side turn ended with {refused} (run.failed {failed})")
+            })?;
+            child
+                .shutdown()
+                .await
+                .map_err(|error| format!("shutdown the fork: {error}"))?;
+            session.close().await?;
+            Ok(wire.calls.get().len() as u64)
+        })
+    })
+}
+
+fn dropped_session(seed: u64) -> Checked<u64> {
+    run(seed, "dropped session".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, false);
+        run.act("drop", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
+            session
+                .agent
+                .acknowledge()
+                .await
+                .map_err(|error| format!("acknowledge: {error}"))?;
+            drop(session);
+            wire.summary.open();
+            receipt(&ticket, "cancelled").await.map(drop)
+        })?;
+        run.act("reopen", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            session.turn("p1", "").await?;
+            session.close().await
+        })?;
+        let sent = history(&wire.last(false)?)?;
+        require(sent == ["p0", "re-p0", "p1"], || {
+            format!("a dropped session compacted: the reopened one carries {sent:?}")
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn unresolved(seed: u64) -> Checked<u64> {
+    run(seed, "unresolved".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, false);
+        let gates = medium.gates()?;
+        run.act("lost store", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
+            gates.lost.store(true, Ordering::Release);
+            wire.summary.open();
+            receipt(&ticket, "unresolved").await?;
+            sleep(REST).await;
+            require(stopped(&session).await, || {
+                "the session runs on after an unresolved install".to_owned()
+            })?;
+            gates.lost.store(false, Ordering::Release);
+            match session.turn("p1", "").await {
+                Err(_) => Ok(()),
+                Ok(_) => Err("a session ran on after an unresolved install".to_owned()),
+            }
+        })?;
+        run.act("reopen", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            session.turn("p1", "").await?;
+            session.close().await
+        })?;
+        let sent = history(&wire.last(false)?)?;
+        require(
+            sent == ["p0", "re-p0", "p1"] || sent == ["sum", "p1"],
+            || format!("the reopened session carries {sent:?}"),
+        )?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn unfinished_turn(seed: u64, store: Store) -> Checked<u64> {
+    run(seed, format!("unfinished turn {store:?}"), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(store, false);
+        run.act("turns", async {
+            let mut session = open(&wire, &medium, sonnet(), true).await?;
+            session
+                .agent
+                .set_auto_compact_token_limit(Some(TRIGGER))
+                .await
+                .map_err(|error| format!("trigger: {error}"))?;
+            session.turn("p0", &format!("{SIZE}{OVER_TRIGGER}")).await?;
+            wire.summary.close();
+            wire.down.store(true, Ordering::Release);
+            let asks = format!("{TOOLS}1 {SIZE}{OVER_TRIGGER}");
+            require(session.turn("p1", &asks).await.is_err(), || {
+                "a turn finished without its provider".to_owned()
+            })?;
+            wire.summary.open();
+            sleep(REST).await;
+            settled_failed(&session.seen()?)?;
+            require(!stopped(&session).await, || {
+                "an install that met an unfinished turn stopped the session".to_owned()
+            })?;
+            let begun = session.agent.begin_compaction(None, None).await;
+            let summaries = wire.paid.load(Ordering::SeqCst);
+            require(
+                matches!(
+                    begun,
+                    Err(NanocodeError::CompactionRefused(
+                        CompactionRefusal::UnfinishedTurn
+                    ))
+                ) && summaries == 1,
+                || format!("a host compacted beside an unfinished turn: {summaries} summaries"),
+            )?;
+            wire.down.store(false, Ordering::Release);
+            session.turn("p1", &asks).await?;
+            sleep(REST).await;
+            let events = session.seen()?;
+            let ends: Vec<&Value> = events
+                .iter()
+                .filter_map(|event| event.get("status"))
+                .collect();
+            require(ends == ["installed"], || {
+                format!("the retried turn settled the compactions {ends:?}")
+            })?;
+            session.turn("p2", "").await?;
+            session.close().await
+        })?;
+        let sent = history(&wire.last(false)?)?;
+        require(
+            sent.first().is_some_and(|first| first == "sum")
+                && sent.last().is_some_and(|last| last == "p2"),
+            || format!("after the retried turn the request carries {sent:?}"),
+        )?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn run_checks(
+    seed: u64,
+    mutation: PreparedCompactionMutation,
+) -> Checked<(u64, PreparedCompactionStats)> {
+    mutation.apply();
+    let cases: [(&str, Checked<u64>); 34] = [
+        ("no turn", script(seed, "no turn", &[], false)),
+        ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
+        (
+            "two turns",
+            script(seed, "two turns", &[Shape::Tools(2), Shape::Plain], false),
+        ),
+        (
+            "cancelled turn",
+            script(
+                seed,
+                "cancelled turn",
+                &[Shape::Plain, Shape::Cancelled, Shape::Plain],
+                false,
+            ),
+        ),
+        (
+            "in flight",
+            script(
+                seed,
+                "in flight",
+                &[Shape::Plain, Shape::Cancelled, Shape::Steered(3)],
+                true,
+            ),
+        ),
+        (
+            "tool batch",
+            script(seed, "tool batch", &[Shape::Tools(3)], true),
+        ),
+        ("running", cached(seed, "running", None, true)),
+        ("idle", cached(seed, "idle", None, false)),
+        (
+            "reopened",
+            cached(seed, "reopened", Some(Reopen::Same), false),
+        ),
+        (
+            "reopened with another prompt",
+            cached(seed, "another prompt", Some(Reopen::System), false),
+        ),
+        (
+            "reopened at another effort",
+            cached(seed, "another effort", Some(Reopen::Effort), false),
+        ),
+        (
+            "reopened without a tool",
+            cached(seed, "lost tool", Some(Reopen::LostTool), false),
+        ),
+        ("stale history", stale_history(seed)),
+        ("stale model", stale_model(seed)),
+        ("refused summary", failure(seed, Answer::Refused)),
+        ("broken summary", failure(seed, Answer::Broken)),
+        ("cancelled summary", failure(seed, Answer::Hangs)),
+        ("threshold once", threshold_once(seed)),
+        ("tail refusal", tail_refusal(seed)),
+        ("instructions", instructions(seed)),
+        (
+            "race with a turn's end",
+            race(seed, Writer::TurnEnd, Store::Gates),
+        ),
+        (
+            "race with a turn's end in a checkpoint store",
+            race(seed, Writer::TurnEnd, Store::Sql),
+        ),
+        (
+            "race with a developer message",
+            race(seed, Writer::Developer, Store::Gates),
+        ),
+        (
+            "race with a developer message in a checkpoint store",
+            race(seed, Writer::Developer, Store::Sql),
+        ),
+        (
+            "admitted before a turn's install",
+            admitted(seed, Waits::ForTheRender),
+        ),
+        (
+            "admitted beside an idle install",
+            admitted(seed, Waits::ForTheIdleInstall),
+        ),
+        (
+            "admitted behind a running turn",
+            admitted(seed, Waits::BehindATurn),
+        ),
+        ("finished beside an install", finished_beside(seed)),
+        ("transient fork", transient_fork(seed)),
+        ("oversized fork", oversized_fork(seed)),
+        ("dropped session", dropped_session(seed)),
+        ("unresolved", unresolved(seed)),
+        ("unfinished turn", unfinished_turn(seed, Store::Gates)),
+        (
+            "unfinished turn in a checkpoint store",
+            unfinished_turn(seed, Store::Sql),
+        ),
+    ];
+    PreparedCompactionMutation::NONE.apply();
+    let mut stats = PreparedCompactionStats::default();
+    let mut digest = FNV_OFFSET;
+    let mut wrong = Vec::new();
+    for (name, case) in cases {
+        match case {
+            Ok(requests) => {
+                stats.cases += 1;
+                stats.requests += requests;
+                digest = fnv(digest, format!("{name} {requests}").as_bytes());
+            }
+            Err(error) => wrong.push(format!("{name}: {error}")),
+        }
+    }
+    match wrong.is_empty() {
+        true => Ok((digest, stats)),
+        false => Err(wrong.join(" | ")),
+    }
+}
+
+pub fn judge(
+    seed: u64,
+    mutation: PreparedCompactionMutation,
+    twice: bool,
+    verbose: bool,
+    totals: &mut PreparedCompactionStats,
+) -> Option<String> {
+    let (digest, stats) = match run_checks(seed, mutation) {
+        Ok(first) => first,
+        Err(error) => return Some(format!("prepared_compaction :: {error}")),
+    };
+    totals.add(&stats);
+    if verbose {
+        println!("seed {seed} digest {digest:016x} prepared_compaction stats={stats:?}");
+    }
+    if !twice {
+        return None;
+    }
+    match run_checks(seed, mutation) {
+        Ok((second, _)) if second == digest => None,
+        Ok((second, _)) => Some(format!(
+            "prepared_compaction :: nondeterminism: digest {digest:016x} then {second:016x}"
+        )),
+        Err(error) => Some(format!("prepared_compaction :: {error}")),
+    }
+}
+
+pub fn replay(seed: u64, mutation: PreparedCompactionMutation) -> String {
+    let mut command = format!("nanocode-sim --scenario prepared_compaction --seed {seed}");
+    if mutation != PreparedCompactionMutation::NONE {
+        command.push_str(" --mutation ");
+        command.push_str(mutation.name());
+    }
+    command
+}
+
+pub fn report(
+    seeds: &Range<u64>,
+    passed: u64,
+    failed: u64,
+    twice: bool,
+    mutation: PreparedCompactionMutation,
+    totals: &PreparedCompactionStats,
+) -> ExitCode {
+    println!(
+        "RESULT seeds={}..{} scenario=prepared_compaction mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
+        seeds.start,
+        seeds.end,
+        mutation.name()
+    );
+    if mutation == PreparedCompactionMutation::NONE {
+        return match failed {
+            0 => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        };
+    }
+    if failed > 0 {
+        println!("MUTATION {} caught by {failed} seeds", mutation.name());
+        ExitCode::SUCCESS
+    } else {
+        println!("MUTATION {} NOT caught", mutation.name());
+        ExitCode::FAILURE
+    }
+}

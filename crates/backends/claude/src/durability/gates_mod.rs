@@ -703,6 +703,17 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         })
     }
 
+    fn holds_unfinished_operation(&self) -> PolicyFuture<'_, bool> {
+        Box::pin(async move {
+            Ok(self
+                .scratch
+                .lock()
+                .expect("scratch lock")
+                .first_pending()
+                .is_some())
+        })
+    }
+
     fn steer_receipt(
         &self,
         message_id: String,

@@ -427,7 +427,17 @@ pub(super) fn summarize_text<'a>(
             || COMPACTION_INSTRUCTIONS.to_owned(),
             |text| format!("{COMPACTION_INSTRUCTIONS}\n\n{text}"),
         );
-        messages.push(Message::text(Role::User, prompt).into());
+        let role = match messages.last() {
+            Some(last)
+                if last.role() == Role::System
+                    && !last.is_effort_update()
+                    && !crate::sim::mutated(crate::sim::Mutation::SummaryPromptMovesNotice) =>
+            {
+                Role::System
+            }
+            _ => Role::User,
+        };
+        messages.push(Message::text(role, prompt).into());
         let mut response = None;
         let mut stripped_thinking = false;
         let mut stripped_binding = false;

@@ -57,7 +57,6 @@ impl ClaudeBuilder {
             ..
         } = restored;
         let mut this = self;
-        this.folded_compaction = installed;
         this.folded_request = request;
         this.folded_route = model.clone().map(|model| (model, effort));
         this.folded_wire_seed = wire_seed;
@@ -224,6 +223,7 @@ impl ClaudeBuilder {
                     prefix,
                     template: None,
                     settings,
+                    compaction: installed,
                 }
             });
         let snapshot = Snapshot {
@@ -416,6 +416,8 @@ pub(super) struct SystemContext {
     pub(super) prefix: Option<Arc<crate::durability::Prefix>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) settings: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) compaction: Option<nanocode_agent_core::compaction::InstalledCompaction>,
 }
 
 pub(super) fn instructions_key(instructions: Option<&str>) -> Option<String> {
@@ -1419,6 +1421,12 @@ impl State {
         {
             self.requested_at.store(kept.requested, Ordering::SeqCst);
             self.install_compacted_prefix(Arc::clone(prefix), self.resolve_context(Some(kept)));
+        }
+        if let Some(installed) = context
+            .as_ref()
+            .and_then(|context| context.compaction.clone())
+        {
+            self.compactor.restored(Some(installed));
         }
         cursor.snapshot.context = context;
         self.rebind_code_only_tools(&mut cursor, &mut conversation.messages)?;

@@ -95,6 +95,7 @@ scenarios! {
     "pi_parity" => PiParity,
     "compaction_trigger" => CompactionTrigger,
     "compaction_ticket" => CompactionTicket,
+    "prepared_compaction" => PreparedCompaction,
     "reopen_model" => ReopenModel,
     "fork_boundary" => ForkBoundary,
     "pi_harness_tools" => PiHarnessTools,

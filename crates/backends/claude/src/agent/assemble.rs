@@ -619,7 +619,11 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .filter(nanocode_sync::Budget::is_bounded);
     let uses_subscription = builder.claude.client.uses_subscription();
     let compactor = Compactor::new(session_id.as_str(), session_events);
-    compactor.restored(builder.folded_compaction);
+    compactor.restored(
+        kept_context
+            .as_ref()
+            .and_then(|context| context.compaction.clone()),
+    );
     let state = Arc::new(State {
         subagent_type: builder.subagent_type,
         subagent_type_resolver: builder.subagent_type_resolver,

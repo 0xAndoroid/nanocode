@@ -430,7 +430,7 @@ pub(super) fn run_rounds<'a>(
                     Err(failure)
                         if !cursor.context_recovery_attempted
                             && failure.recovery.is_none()
-                            && state.session_context.settings.auto_compact != Some(false)
+                            && state.recovers_context()
                             && request_too_large(&failure.error) =>
                     {
                         recover_context(
@@ -1690,7 +1690,7 @@ fn handle_non_tool_stop<'a>(
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
             }
-            if state.session_context.settings.auto_compact == Some(false) {
+            if !state.recovers_context() {
                 return Err(provider_error("context window exhausted"));
             }
             if cursor.context_recovery_attempted {

@@ -130,6 +130,10 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    fn holds_unfinished_operation(&self) -> PolicyFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn steer_receipt(
         &self,
         _message_id: String,

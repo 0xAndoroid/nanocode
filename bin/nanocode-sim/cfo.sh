@@ -955,6 +955,29 @@ default_table='
 1 canary_compaction_ticket_overtaken_counts canary:8 --scenario compaction_ticket --mutation overtaken_counts
 1 canary_compaction_ticket_transient_compacts canary:8 --scenario compaction_ticket --mutation transient_compacts
 1 canary_compaction_ticket_dropped_session_compacts canary:8 --scenario compaction_ticket --mutation dropped_session_compacts
+1 prepared_compaction pass --scenario prepared_compaction
+1 canary_prepared_compaction_install_drops_tail canary:8 --scenario prepared_compaction --mutation install_drops_tail
+1 canary_prepared_compaction_install_forgets_effort canary:8 --scenario prepared_compaction --mutation install_forgets_effort
+1 canary_prepared_compaction_ticket_usage_in_turn canary:8 --scenario prepared_compaction --mutation ticket_usage_in_turn
+1 canary_prepared_compaction_tail_refusal_unread canary:8 --scenario prepared_compaction --mutation tail_refusal_unread
+1 canary_prepared_compaction_summary_cut_off_exact canary:8 --scenario prepared_compaction --mutation summary_cut_off_exact
+1 canary_prepared_compaction_summary_repins canary:8 --scenario prepared_compaction --mutation summary_repins
+1 canary_prepared_compaction_render_forgotten canary:8 --scenario prepared_compaction --mutation render_forgotten
+1 canary_prepared_compaction_tail_turns_unread canary:8 --scenario prepared_compaction --mutation tail_turns_unread
+1 canary_prepared_compaction_cut_built_before_append canary:8 --scenario prepared_compaction --mutation cut_built_before_append
+1 canary_prepared_compaction_stale_installed canary:8 --scenario prepared_compaction --mutation stale_installed
+1 canary_prepared_compaction_threshold_reattempted canary:8 --scenario prepared_compaction --mutation threshold_reattempted
+1 canary_prepared_compaction_turn_waits_for_summary canary:8 --scenario prepared_compaction --mutation turn_waits_for_summary
+1 canary_prepared_compaction_ticket_usage_dropped canary:8 --scenario prepared_compaction --mutation ticket_usage_dropped
+1 canary_prepared_compaction_unresolved_install_runs_on canary:8 --scenario prepared_compaction --mutation unresolved_install_runs_on
+1 canary_prepared_compaction_transient_compacts canary:8 --scenario prepared_compaction --mutation transient_compacts
+1 canary_prepared_compaction_dropped_session_compacts canary:8 --scenario prepared_compaction --mutation dropped_session_compacts
+1 canary_prepared_compaction_transient_refusal_escapes canary:8 --scenario prepared_compaction --mutation transient_refusal_escapes
+1 canary_prepared_compaction_admitted_turn_unmarked canary:8 --scenario prepared_compaction --mutation admitted_turn_unmarked
+1 canary_prepared_compaction_summary_prompt_moves_notice canary:8 --scenario prepared_compaction --mutation summary_prompt_moves_notice
+1 canary_prepared_compaction_overtaken_counts canary:8 --scenario prepared_compaction --mutation overtaken_counts
+1 canary_prepared_compaction_blocked_install_stops canary:8 --scenario prepared_compaction --mutation blocked_install_stops
+1 canary_prepared_compaction_unfinished_turn_ignored canary:8 --scenario prepared_compaction --mutation unfinished_turn_ignored
 1 reopen_model pass --scenario reopen_model
 1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
 1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch
