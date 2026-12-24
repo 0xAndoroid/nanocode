@@ -490,6 +490,15 @@ pub fn parse_claude_usage_quota_with_evidence(
     })
 }
 
+fn is_fable_window(row: &Value) -> bool {
+    row.get("kind").and_then(Value::as_str) == Some("weekly_scoped")
+        && row
+            .pointer("/scope/model/display_name")
+            .and_then(Value::as_str)
+            .and_then(|name| name.split(|c: char| !c.is_ascii_alphanumeric()).next())
+            .is_some_and(|word| word.eq_ignore_ascii_case("fable"))
+}
+
 pub fn parse_claude_usage_quota(payload: &Value, account: &str) -> QuotaReport {
     let mut buckets = Vec::new();
     let windows = [
@@ -497,7 +506,6 @@ pub fn parse_claude_usage_quota(payload: &Value, account: &str) -> QuotaReport {
         ("seven_day", "seven_day", None),
         ("seven_day_sonnet", "seven_day_sonnet", Some("sonnet")),
         ("seven_day_opus", "seven_day_opus", Some("opus")),
-        ("extra_usage", "seven_day_overage_included", None),
     ];
     for (field, bucket_id, model_group) in windows {
         let Some(window) = payload.get(field).and_then(Value::as_object) else {
@@ -519,6 +527,30 @@ pub fn parse_claude_usage_quota(payload: &Value, account: &str) -> QuotaReport {
             status: status_from_remaining(remaining_fraction),
             model_group: model_group.map(str::to_owned),
         });
+    }
+    if let Some(window) = payload
+        .get("limits")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|row| is_fable_window(row)))
+    {
+        let remaining_fraction = window
+            .get("percent")
+            .and_then(Value::as_f64)
+            .filter(|used| *used >= 0.0)
+            .map(|used| (1.0 - used / 100.0).clamp(0.0, 1.0));
+        let resets_at = window
+            .get("resets_at")
+            .filter(|value| valid_claude_reset(value))
+            .and_then(parse_timestamp);
+        if remaining_fraction.is_some() || resets_at.is_some() {
+            buckets.push(QuotaBucket {
+                bucket_id: "seven_day_overage_included".to_owned(),
+                remaining_fraction,
+                resets_at,
+                status: status_from_remaining(remaining_fraction),
+                model_group: None,
+            });
+        }
     }
     QuotaReport {
         provider: "claude".to_owned(),
@@ -691,6 +723,85 @@ mod tests {
         assert_eq!(codex.buckets[1].bucket_id, "codex-weekly");
         assert_eq!(codex.buckets[1].remaining_fraction, Some(0.0));
         assert_eq!(codex.buckets[1].status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn claude_fable_window_comes_only_from_its_weekly_scoped_row() {
+        let scoped = |kind: &str, name: &str, percent: Value, resets_at: Value| {
+            json!({
+                "kind": kind,
+                "group": "weekly",
+                "percent": percent,
+                "resets_at": resets_at,
+                "scope": { "model": { "display_name": name } }
+            })
+        };
+        let report = |rows: Value| {
+            parse_claude_usage_quota(
+                &json!({
+                    "extra_usage": { "utilization": 100.0, "resets_at": "2027-01-01T00:00:00Z" },
+                    "limits": rows
+                }),
+                "work",
+            )
+            .buckets
+        };
+        let reset = json!("2026-12-20T00:00:00Z");
+
+        let buckets = report(json!([
+            { "kind": "weekly_all", "percent": 90, "resets_at": reset, "scope": null },
+            scoped("weekly_scoped", "Opus", json!(80), reset.clone()),
+            scoped("session", "Fable", json!(70), reset.clone()),
+            scoped("weekly_scoped", "Fable", json!(25), reset.clone()),
+        ]));
+        assert_eq!(
+            buckets,
+            [QuotaBucket {
+                bucket_id: "seven_day_overage_included".to_owned(),
+                remaining_fraction: Some(0.75),
+                resets_at: parse_rfc3339_unix_secs("2026-12-20T00:00:00Z"),
+                status: Some("allowed".to_owned()),
+                model_group: None,
+            }]
+        );
+
+        for used_up in [100, 101] {
+            let undated = report(json!([scoped(
+                "weekly_scoped",
+                "Fable",
+                json!(used_up),
+                Value::Null
+            )]));
+            assert_eq!(undated[0].remaining_fraction, Some(0.0));
+            assert_eq!(undated[0].resets_at, None);
+            assert_eq!(undated[0].status.as_deref(), Some("rejected"));
+        }
+
+        for percent in [Value::Null, json!("25"), json!(-1)] {
+            let dated = report(json!([scoped(
+                "weekly_scoped",
+                "Fable",
+                percent.clone(),
+                reset.clone()
+            )]));
+            assert_eq!(dated[0].remaining_fraction, None);
+            assert_eq!(dated[0].status, None);
+            assert!(dated[0].resets_at.is_some());
+            let empty = report(json!([scoped(
+                "weekly_scoped",
+                "Fable",
+                percent,
+                json!("soon")
+            )]));
+            assert!(empty.is_empty());
+        }
+        for rows in [Value::Null, json!({}), json!([null, 1, {}])] {
+            assert!(report(rows).is_empty());
+        }
+        for name in ["Fabled", "Opus", ""] {
+            let rows = json!([scoped("weekly_scoped", name, json!(25), reset.clone())]);
+            assert!(report(rows).is_empty());
+        }
     }
 
     #[test]

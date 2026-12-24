@@ -30,7 +30,7 @@ fn parse_window_bucket(
     let reset_header = format!("anthropic-ratelimit-unified-{prefix}-reset");
     let status_header = format!("anthropic-ratelimit-unified-{prefix}-status");
 
-    let utilization = header_f64(headers, &util_header);
+    let utilization = header_f64(headers, &util_header).filter(|used| *used >= 0.0);
     let resets_at = header_u64(headers, &reset_header);
     let status = header_str(headers, &status_header).map(str::to_ascii_lowercase);
 
@@ -71,46 +71,38 @@ pub fn parse_unified_rate_limit(
     {
         buckets.push(bucket);
     }
-    if let Some(bucket) =
-        parse_window_bucket(headers, "overage", "seven_day_overage_included", None).or_else(|| {
-            parse_window_bucket(headers, "7d_overage", "seven_day_overage_included", None)
-        })
+    if let Some(bucket) = parse_window_bucket(headers, "7d_oi", "seven_day_overage_included", None)
     {
         buckets.push(bucket);
     }
 
-    if let Some(reset) = top_reset {
-        if buckets.is_empty() {
-            let bucket_id = match representative_claim.as_deref() {
-                Some("five_hour" | "5h") => "five_hour",
-                Some("seven_day" | "7d") => "seven_day",
-                Some("seven_day_sonnet" | "7d_sonnet") => "seven_day_sonnet",
-                Some("overage" | "seven_day_overage_included") => "seven_day_overage_included",
-                Some(other) => other,
-                None => "unified",
-            };
+    let claimed = match representative_claim.as_deref() {
+        Some("5h") => Some("five_hour"),
+        Some("7d") => Some("seven_day"),
+        Some("7d_sonnet") => Some("seven_day_sonnet"),
+        Some("7d_oi") => Some("seven_day_overage_included"),
+        Some(claim) => Some(claim),
+        None => buckets.is_empty().then_some("unified"),
+    };
+    if let Some(reset) = top_reset
+        && let Some(claimed) = claimed
+    {
+        if let Some(bucket) = buckets
+            .iter_mut()
+            .find(|bucket| bucket.bucket_id == claimed)
+        {
+            bucket.resets_at.get_or_insert(reset);
+            if bucket.status.is_none() {
+                bucket.status.clone_from(&top_status);
+            }
+        } else {
             buckets.push(RateLimitBucket {
-                bucket_id: bucket_id.to_owned(),
+                bucket_id: claimed.to_owned(),
                 remaining_fraction: None,
                 resets_at: Some(reset),
                 status: top_status.clone(),
                 model_group: None,
             });
-        } else if let Some(claim) = representative_claim.as_deref() {
-            let matched = match claim {
-                "five_hour" | "5h" => "five_hour",
-                "seven_day" | "7d" => "seven_day",
-                "seven_day_sonnet" | "7d_sonnet" => "seven_day_sonnet",
-                "overage" | "seven_day_overage_included" => "seven_day_overage_included",
-                other => other,
-            };
-            if let Some(bucket) = buckets
-                .iter_mut()
-                .find(|bucket| bucket.bucket_id == matched)
-                && bucket.resets_at.is_none()
-            {
-                bucket.resets_at = Some(reset);
-            }
         }
     }
 
@@ -182,9 +174,12 @@ mod tests {
             ("anthropic-ratelimit-unified-7d_sonnet-utilization", "0.10"),
             ("anthropic-ratelimit-unified-7d_sonnet-reset", "1766400000"),
             ("anthropic-ratelimit-unified-7d_sonnet-status", "allowed"),
-            ("anthropic-ratelimit-unified-overage-utilization", "0.05"),
-            ("anthropic-ratelimit-unified-overage-reset", "1766500000"),
-            ("anthropic-ratelimit-unified-overage-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d_oi-utilization", "0.05"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", "1766500000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "allowed"),
+            ("anthropic-ratelimit-unified-overage-utilization", "1.0"),
+            ("anthropic-ratelimit-unified-overage-reset", "1767200000"),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
         ]);
 
         let observed = parse_unified_rate_limit(&headers, Some("work")).expect("observed");
@@ -214,6 +209,91 @@ mod tests {
 
         assert_eq!(observed.buckets[3].bucket_id, "seven_day_overage_included");
         assert!((observed.buckets[3].remaining_fraction.unwrap() - 0.95).abs() < 1e-9);
+        assert_eq!(observed.buckets[3].resets_at, Some(1766500000));
+        assert_eq!(observed.buckets[3].status.as_deref(), Some("allowed"));
+    }
+
+    #[test]
+    fn claimed_fable_window_takes_the_top_level_status_not_the_overage_status() {
+        for status in ["allowed_warning", "rejected"] {
+            let headers = headers_from(&[
+                ("anthropic-ratelimit-unified-status", status),
+                (
+                    "anthropic-ratelimit-unified-representative-claim",
+                    "seven_day_overage_included",
+                ),
+                ("anthropic-ratelimit-unified-reset", "1798635600"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.21"),
+                ("anthropic-ratelimit-unified-7d-utilization", "0.41"),
+                ("anthropic-ratelimit-unified-overage-status", "rejected"),
+            ]);
+            let observed = parse_unified_rate_limit(&headers, None).expect("observed");
+            assert_eq!(observed.buckets.len(), 3);
+            assert_eq!(observed.buckets[0].resets_at, None);
+            assert_eq!(observed.buckets[1].resets_at, None);
+            assert_eq!(
+                observed.buckets[2],
+                RateLimitBucket {
+                    bucket_id: "seven_day_overage_included".to_owned(),
+                    remaining_fraction: None,
+                    resets_at: Some(1798635600),
+                    status: Some(status.to_owned()),
+                    model_group: None,
+                }
+            );
+            assert_eq!(
+                observed.rejected_reset(),
+                (status == "rejected").then_some(1798635600)
+            );
+        }
+    }
+
+    #[test]
+    fn overage_never_becomes_the_fable_window() {
+        let overage = [
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+            ("anthropic-ratelimit-unified-overage-reset", "1767200000"),
+            ("anthropic-ratelimit-unified-7d_overage-status", "rejected"),
+        ];
+        let observed = parse_unified_rate_limit(
+            &headers_from(&[("anthropic-ratelimit-unified-status", "allowed")]),
+            None,
+        );
+        let mut with_overage = overage.to_vec();
+        with_overage.push(("anthropic-ratelimit-unified-status", "allowed"));
+        assert_eq!(
+            parse_unified_rate_limit(&headers_from(&with_overage), None),
+            observed
+        );
+
+        let mut claimed = overage.to_vec();
+        claimed.extend([
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "overage",
+            ),
+            ("anthropic-ratelimit-unified-reset", "1767200000"),
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+        ]);
+        let observed = parse_unified_rate_limit(&headers_from(&claimed), None).expect("observed");
+        let ids = observed
+            .buckets
+            .iter()
+            .map(|bucket| bucket.bucket_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["five_hour", "overage"]);
+    }
+
+    #[test]
+    fn malformed_fable_headers_stay_absent() {
+        for used in ["-0.5", "NaN", "inf", "soon"] {
+            let headers = headers_from(&[
+                ("anthropic-ratelimit-unified-7d_oi-utilization", used),
+                ("anthropic-ratelimit-unified-7d_oi-reset", "soon"),
+            ]);
+            assert_eq!(parse_unified_rate_limit(&headers, None), None);
+        }
     }
 
     #[test]
