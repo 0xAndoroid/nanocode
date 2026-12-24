@@ -52,6 +52,7 @@ pub(super) const RELEASE: &str = "RELEASE";
 pub(super) const HUGE: &str = "HUGE";
 pub(super) const TOO_LONG: &str = "prompt is too long: 250000 tokens > 200000 maximum";
 pub(super) const TOOLS: &str = "TOOLS:";
+pub(super) const BATCHES: &str = "BATCHES:";
 pub(super) const SIZE: &str = "SIZE:";
 
 pub(super) fn marks(text: &str) -> Vec<String> {
@@ -346,12 +347,18 @@ impl Wire {
         let input = size.unwrap_or(TURN_TOKENS);
         let calls = prompt
             .as_ref()
-            .filter(|prompt| prompt.rounds == 0)
-            .and_then(|prompt| Some((&prompt.mark, directive(&prompt.text, TOOLS)?)));
+            .filter(|prompt| {
+                prompt.rounds as u64 <= directive(&prompt.text, BATCHES).unwrap_or_default()
+            })
+            .and_then(|prompt| {
+                let calls = directive(&prompt.text, TOOLS)?;
+                let first = prompt.rounds as u64 * calls;
+                Some((&prompt.mark, first..first + calls))
+            });
         let (blocks, stop) = match calls {
             Some((mark, calls)) => {
                 let thinking = json!({"type": "thinking", "thinking": format!("plan {mark}"), "signature": format!("sig-{mark}")});
-                let calls = (0..calls).map(|call| {
+                let calls = calls.map(|call| {
                     json!({"type": "tool_use", "id": format!("toolu_{mark}_{call}"), "name": PROBE, "input": {"mark": format!("@@c-{mark}-{call}@@")}})
                 });
                 (std::iter::once(thinking).chain(calls).collect(), "tool_use")

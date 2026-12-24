@@ -7,7 +7,9 @@ use crate::durability::facts::{
     Intent as FactIntent, IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact,
     TurnStatus, Value,
 };
-use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
+use nanocode_agent_core::backend::{
+    BackendFuture, DurableTurns, TurnAdmission, TurnEnding, TurnMarks,
+};
 use nanocode_agent_core::{
     ClaudeModel, ClaudeTokens, EstimatedUsdCost, GeminiTokens, Model, NanocodeError, ReportedCost,
     ServiceTier, UsdAmount, estimate_gemini_cost, estimate_tokens,
@@ -16,7 +18,7 @@ use nanocode_gatelog::Block;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_gates::cells::GateCells;
 use nanocode_gates::{AppendReceipt, Extract, GateFactLog, GatesError, TurnIndex, prompt_id};
-use nanocode_sync::{Actor, OnceCell, Stopped};
+use nanocode_sync::{Actor, Atom, OnceCell, Stopped};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
 use nanocode_tool_host::embedded::HostFuture;
@@ -154,6 +156,8 @@ pub mod sim {
         UnlistedUsesDropped,
         SteerUnacked,
         FencedLogReused,
+        ResumedTurnMarked,
+        ResentTurnMarked,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -216,7 +220,10 @@ struct State {
     turns: Vec<TurnRecord>,
     seq: u64,
     edits: HashMap<String, HashMap<String, String>>,
+    marks: Marks,
 }
+
+type Marks = Arc<Atom<Option<Arc<dyn TurnMarks>>>>;
 
 #[derive(Serialize)]
 struct Replacement<'a> {
@@ -253,6 +260,7 @@ pub struct GateLog {
     session_id: Arc<str>,
     resumed: bool,
     acknowledges: bool,
+    marks: Marks,
     #[cfg(not(nanocode_gates_only))]
     cells: Option<Arc<GateCells>>,
 }
@@ -435,6 +443,10 @@ impl State {
             .position(|record| record.request_id == request_id)
     }
 
+    fn marks(&self) -> Option<Arc<dyn TurnMarks>> {
+        Option::clone(&self.marks.get())
+    }
+
     async fn submitted(
         &mut self,
         submission: Submission,
@@ -586,8 +598,7 @@ impl State {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
-        let record = &self.turns[index];
-        let previous = record.state;
+        let previous = self.turns[index].state;
         if previous.is_terminal() {
             return Ok(None);
         }
@@ -595,7 +606,39 @@ impl State {
             kind: "running",
             request_id,
         })?;
-        let receipt = match (previous, mode) {
+        let writes =
+            previous == TurnState::Queued || sim::mutated(sim::Mutation::ResumedTurnMarked);
+        let marks = self.marks().filter(|_| writes);
+        if let Some(marks) = &marks {
+            marks.writing(request_id.to_owned()).await;
+        }
+        let written = self.written(index, mode).await;
+        if let (Some(marks), Err(_)) = (&marks, &written) {
+            marks.closed(request_id);
+        }
+        let receipt = written?;
+        let seq = self.next();
+        self.store.started(request_id);
+        let record = &mut self.turns[index];
+        record.state = TurnState::Running;
+        record.note = None;
+        record.retry = None;
+        let started = Started {
+            previous,
+            record: record.clone(),
+            event: logged(seq, Some(request_id), now(), body),
+        };
+        Ok(Some(Start { started, receipt }))
+    }
+
+    async fn written(
+        &self,
+        index: usize,
+        mode: StartMode,
+    ) -> Result<Option<AppendReceipt>, StoreError> {
+        let record = &self.turns[index];
+        let request_id = record.request_id.as_str();
+        Ok(match (record.state, mode) {
             (TurnState::Queued, StartMode::Deferred) => {
                 let input = prompt_input(record, Value::Inline)?;
                 Some(self.store.put_input(Fact::Input(input)).await?)
@@ -615,19 +658,7 @@ impl State {
                 None
             }
             _ => None,
-        };
-        let seq = self.next();
-        self.store.started(request_id);
-        let record = &mut self.turns[index];
-        record.state = TurnState::Running;
-        record.note = None;
-        record.retry = None;
-        let started = Started {
-            previous,
-            record: record.clone(),
-            event: logged(seq, Some(request_id), now(), body),
-        };
-        Ok(Some(Start { started, receipt }))
+        })
     }
 
     async fn closed(
@@ -643,6 +674,9 @@ impl State {
             )));
         };
         let body = result_body(&self.turns[index], state, fields)?;
+        if let Some(marks) = self.marks() {
+            marks.closed(&self.turns[index].request_id);
+        }
         let seq = self.next();
         if self.turns[index].state == TurnState::Running {
             let cost_usd = finished_cost_usd(fields);
@@ -774,6 +808,7 @@ impl GateLog {
             session_id: Arc::from(session_id),
             resumed: false,
             acknowledges: false,
+            marks: Arc::default(),
             #[cfg(not(nanocode_gates_only))]
             cells: None,
         })
@@ -803,6 +838,7 @@ impl GateLog {
             session_id: Arc::from(session_id),
             resumed: true,
             acknowledges: false,
+            marks: Arc::default(),
             #[cfg(not(nanocode_gates_only))]
             cells: None,
         })
@@ -814,6 +850,7 @@ impl GateLog {
             turns: Vec::new(),
             seq: 0,
             edits: HashMap::new(),
+            marks: Arc::default(),
         };
         Self {
             mode: LogMode::Sync,
@@ -823,6 +860,7 @@ impl GateLog {
             session_id: Arc::from("sync"),
             resumed: false,
             acknowledges: false,
+            marks: Arc::default(),
             #[cfg(not(nanocode_gates_only))]
             cells: None,
         }
@@ -858,6 +896,7 @@ impl GateLog {
                     turns,
                     seq,
                     edits: HashMap::new(),
+                    marks: Arc::clone(&self.marks),
                 };
                 Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))
             })
@@ -2814,6 +2853,11 @@ async fn admitted(
     match log.submit(&submission).await.map_err(turn_error)? {
         Submitted::Accepted { .. } => {}
         Submitted::Existing(record) if record.state.is_terminal() => {
+            if sim::mutated(sim::Mutation::ResentTurnMarked)
+                && let Some(marks) = Option::clone(&log.marks.get())
+            {
+                marks.writing(record.request_id.clone()).await;
+            }
             return Ok(TurnAdmission::Finished {
                 report: record.report().map_err(turn_error)?,
             });
@@ -2845,6 +2889,10 @@ async fn admitted(
 }
 
 impl DurableTurns for GateTurns {
+    fn mark_writes(&self, marks: Arc<dyn TurnMarks>) {
+        self.log.marks.set(Some(marks));
+    }
+
     fn begin(
         &self,
         request_id: String,

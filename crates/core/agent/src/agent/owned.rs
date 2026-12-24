@@ -1,7 +1,7 @@
 use super::backend::{
     BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
     ContinuationAhead, DurableTurns, LifecycleBackend, Prefetched, SteerReceiptStatus,
-    TurnAdmission, TurnEnding,
+    TurnAdmission, TurnEnding, TurnMarks,
     sim::{Mutation, mutated},
 };
 use super::compaction::CompactionPath;
@@ -358,6 +358,9 @@ impl OwnedTurns {
 }
 
 impl DurableTurns for OwnedTurns {
+    fn mark_writes(&self, marks: Arc<dyn TurnMarks>) {
+        self.current().mark_writes(marks);
+    }
     fn begin(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>> {
         self.current().begin(request_id, prompt)
     }

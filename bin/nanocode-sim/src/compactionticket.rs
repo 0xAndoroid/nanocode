@@ -8,11 +8,12 @@ use std::{
     time::Duration,
 };
 
+use nanocode_agent::{GateTurns, gate_log_sim};
 use nanocode_agent_core::{
     CompactionRefusal, ExecutionPolicyDisposition, NanocodeError, ReportedTurnUsage, Result,
     TurnUsage,
     backend::{
-        BackendFuture, CompactionContent,
+        BackendFuture, CompactionContent, DurableTurns, TurnAdmission, TurnEnding, TurnMarks,
         sim::{Mutation, mutate},
     },
     compaction::{
@@ -22,7 +23,10 @@ use nanocode_agent_core::{
         RefusalTrigger, RenderInstructions, SummaryUsage, Ticket, TurnMark, TurnRefusal,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AttemptDecision},
+    input::Prompt,
 };
+use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
+use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_platform::sleep;
 use nanocode_sync::{Atom, Notify, Signal};
 use serde_json::Value;
@@ -35,6 +39,7 @@ use crate::{
 
 const SUMMARY: u64 = 1_000_000;
 const PAID: u64 = 7;
+const TURN_LOG: &str = "0190f5a2-7c1e-7000-8000-0000000c0de5";
 const TICK: Duration = Duration::from_millis(1);
 const WAIT: Duration = Duration::from_millis(30);
 
@@ -53,12 +58,41 @@ const MUTATIONS: &[(&str, Mutation)] = &[
     ("cancelled_counts", Mutation::CancelledCounts),
     ("refused_uncounted", Mutation::RefusedUncounted),
     ("overtaken_counts", Mutation::OvertakenCounts),
+    ("admitted_turn_unmarked", Mutation::AdmittedTurnUnmarked),
+    ("started_turn_moves_last", Mutation::StartedTurnMovesLast),
     ("transient_compacts", Mutation::TransientCompacts),
     ("dropped_session_compacts", Mutation::DroppedSessionCompacts),
 ];
 
+const TURN_LOG_MUTATIONS: &[(&str, gate_log_sim::Mutation)] = &[
+    (
+        "resumed_turn_marked",
+        gate_log_sim::Mutation::ResumedTurnMarked,
+    ),
+    (
+        "resent_turn_marked",
+        gate_log_sim::Mutation::ResentTurnMarked,
+    ),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Broken {
+    Engine(Mutation),
+    TurnLog(gate_log_sim::Mutation),
+}
+
+fn mutations() -> impl Iterator<Item = (&'static str, Broken)> {
+    let engine = MUTATIONS
+        .iter()
+        .map(|(name, mutation)| (*name, Broken::Engine(*mutation)));
+    let turn_log = TURN_LOG_MUTATIONS
+        .iter()
+        .map(|(name, mutation)| (*name, Broken::TurnLog(*mutation)));
+    engine.chain(turn_log)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CompactionTicketMutation(Option<(&'static str, Mutation)>);
+pub struct CompactionTicketMutation(Option<(&'static str, Broken)>);
 
 impl CompactionTicketMutation {
     pub const NONE: Self = Self(None);
@@ -71,20 +105,28 @@ impl CompactionTicketMutation {
     }
 
     pub fn names() -> String {
-        MUTATIONS
-            .iter()
-            .map(|(name, _)| *name)
+        mutations()
+            .map(|(name, _)| name)
             .collect::<Vec<_>>()
             .join("|")
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        let found = MUTATIONS.iter().find(|(name, _)| *name == raw)?;
-        Some(Self(Some(*found)))
+        mutations()
+            .find(|(name, _)| *name == raw)
+            .map(|found| Self(Some(found)))
     }
 
     fn apply(self) {
-        mutate(self.0.map_or(Mutation::None, |(_, mutation)| mutation));
+        let broken = self.0.map(|(_, broken)| broken);
+        mutate(match broken {
+            Some(Broken::Engine(mutation)) => mutation,
+            _ => Mutation::None,
+        });
+        gate_log_sim::mutate(match broken {
+            Some(Broken::TurnLog(mutation)) => mutation,
+            _ => gate_log_sim::Mutation::None,
+        });
     }
 }
 
@@ -483,6 +525,119 @@ async fn marks() -> Checked {
     ];
     expect(turns == expected, || {
         format!("an install got the turn marks {turns:?}")
+    })
+}
+
+struct Marks(Arc<Mock>);
+
+impl TurnMarks for Marks {
+    fn writing(&self, request_id: String) -> BackendFuture<()> {
+        let mock = Arc::clone(&self.0);
+        Box::pin(async move {
+            if let Ok(engine) = mock.engine() {
+                engine.turn_writing(&request_id).await;
+            }
+        })
+    }
+
+    fn closed(&self, request_id: &str) {
+        if let Ok(engine) = self.0.engine() {
+            engine.turn_closed(request_id);
+        }
+    }
+}
+
+struct Untooled;
+
+impl nanocode_gates::Tools for Untooled {
+    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::External
+    }
+}
+
+async fn turn_log(gates: &Arc<MemoryGates>, mock: &Arc<Mock>) -> Checked<GateTurns> {
+    let facts = GateFacts::new(GateConfig {
+        store: Arc::clone(gates) as SharedGates,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: Default::default(),
+            seen: Window::Turns(16),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+        tools: Arc::new(Untooled),
+        workspace: None,
+    });
+    let log = facts.log(TURN_LOG);
+    log.claim()
+        .await
+        .map_err(|error| format!("claim: {error}"))?;
+    let turns = GateTurns::open(log, TURN_LOG)
+        .await
+        .map_err(|error| format!("turn log: {error}"))?;
+    turns.mark_writes(Arc::new(Marks(Arc::clone(mock))));
+    Ok(turns)
+}
+
+async fn runs(turns: &GateTurns, id: &str) -> Checked<bool> {
+    match turns.begin(id.to_owned(), Prompt::new(id)).await {
+        Ok(TurnAdmission::Run) => Ok(true),
+        Ok(TurnAdmission::Finished { .. }) => Ok(false),
+        Err(error) => Err(format!("begin {id}: {error}")),
+    }
+}
+
+async fn written_turns() -> Checked {
+    let gates = Arc::new(MemoryGates::new());
+    let (crashed, _events) = Mock::open(vec![1], true);
+    let turns = turn_log(&gates, &crashed).await?;
+    let ran = runs(&turns, "ended").await?;
+    let completed = TurnEnding::Completed {
+        final_message: "done".to_owned(),
+        usage: None,
+    };
+    turns
+        .end("ended".to_owned(), completed)
+        .await
+        .map_err(|error| format!("end: {error}"))?;
+    let ran = ran && runs(&turns, "resumed").await?;
+    turns
+        .acknowledge()
+        .await
+        .map_err(|error| format!("acknowledge: {error}"))?;
+    drop(turns);
+
+    let (mock, _events) = Mock::open(vec![1, 2, 3], true);
+    let turns = turn_log(&gates, &mock).await?;
+    let ran = ran
+        && runs(&turns, "resumed").await?
+        && !runs(&turns, "ended").await?
+        && runs(&turns, "first").await?
+        && runs(&turns, "second").await?
+        && runs(&turns, "third").await?;
+    expect(ran, || "the turn log admitted a wrong turn".to_owned())?;
+    let ticket = mock.begin(None).await?;
+    let mut items = mock.lend().await;
+    mock.compactor.turn_started("first", 3);
+    items.push(4);
+    mock.answer.fire();
+    sleep(TICK).await;
+    mock.boundary(&mut items, load(4, 100)).await;
+    settled(&ticket, "installed", true).await?;
+    let marked: Vec<(String, Option<usize>)> = mock.installed.read(|installs| {
+        installs
+            .iter()
+            .flat_map(|installed| &installed.turns)
+            .map(|turn| (turn.request_id.clone(), turn.start))
+            .collect()
+    });
+    let expected = [
+        ("first".to_owned(), Some(3)),
+        ("second".to_owned(), None),
+        ("third".to_owned(), None),
+    ];
+    expect(marked == expected, || {
+        format!("an install marks {marked:?}, not the turns whose prompts were written")
     })
 }
 
@@ -1054,6 +1209,7 @@ fn run_checks(
     cases!(
         outcomes,
         marks,
+        written_turns,
         attempts,
         attempts_after_install,
         cancelled_attempt,

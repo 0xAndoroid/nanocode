@@ -888,10 +888,10 @@ impl Agent {
 
     #[must_use]
     pub fn with_durable_turns(mut self, turns: Arc<dyn super::backend::DurableTurns>) -> Self {
-        self.turns = Some(Arc::new(super::compaction::AdmittedTurns::new(
-            turns,
+        turns.mark_writes(Arc::new(super::compaction::WrittenTurns::new(
             &self.backend,
         )));
+        self.turns = Some(turns);
         self
     }
 

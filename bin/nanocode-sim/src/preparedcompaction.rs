@@ -17,6 +17,7 @@ use nanocode::{
     },
     compaction::{CompactionReceipt, CompactionTicket, RenderInstructions},
 };
+use nanocode_agent::gate_log_sim::Mutation as TurnLog;
 use nanocode_agent_core::{CompactionRefusal, backend::sim::Mutation as Engine};
 use nanocode_durability_core::{FactLog, Folded, RewindError, sim::Mutation as Facts};
 use nanocode_platform::sleep;
@@ -24,9 +25,9 @@ use nanocode_types_core::events::AgentEventKind;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use stage::{
-    Answer, Checked, FALLBACK_MODEL, Gate, HOLD, HUGE, Medium, Options, PacedGates, REFUSE,
-    RELEASE, REST, SESSION, SIZE, SPENT, Session, Store, TOO_LONG, TOOLS, UNSIGNED, Wire, facts,
-    marks, open,
+    Answer, BATCHES, Checked, FALLBACK_MODEL, Gate, HOLD, HUGE, Medium, Options, PacedGates,
+    REFUSE, RELEASE, REST, SESSION, SIZE, SPENT, Session, Store, TOO_LONG, TOOLS, UNSIGNED, Wire,
+    facts, marks, open,
 };
 
 use crate::{
@@ -51,6 +52,7 @@ enum Broken {
     Claude(Claude),
     Engine(Engine),
     Facts(Facts),
+    TurnLog(TurnLog),
 }
 
 const MUTATIONS: &[(&str, Broken)] = &[
@@ -114,6 +116,14 @@ const MUTATIONS: &[(&str, Broken)] = &[
         "admitted_turn_unmarked",
         Broken::Engine(Engine::AdmittedTurnUnmarked),
     ),
+    (
+        "resumed_turn_marked",
+        Broken::TurnLog(TurnLog::ResumedTurnMarked),
+    ),
+    (
+        "resent_turn_marked",
+        Broken::TurnLog(TurnLog::ResentTurnMarked),
+    ),
     ("overtaken_counts", Broken::Engine(Engine::OvertakenCounts)),
     (
         "blocked_install_stops",
@@ -168,6 +178,10 @@ impl PreparedCompactionMutation {
         nanocode_durability_core::sim::mutate(match broken {
             Some(Broken::Facts(mutation)) => mutation,
             _ => Facts::None,
+        });
+        nanocode_agent::gate_log_sim::mutate(match broken {
+            Some(Broken::TurnLog(mutation)) => mutation,
+            _ => TurnLog::None,
         });
     }
 }
@@ -1833,12 +1847,122 @@ fn unfinished_turn(seed: u64, store: Store) -> Checked<u64> {
     })
 }
 
+fn resumed_turn(seed: u64) -> Checked<u64> {
+    run(seed, "resumed turn".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, false);
+        let asks = format!("{TOOLS}1 {BATCHES}1");
+        run.act("crash", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            wire.tools.close();
+            let _turn = session.begun("p1", &asks).await?;
+            sleep(REST).await;
+            wire.hangs.store(true, Ordering::Release);
+            wire.tools.open();
+            sleep(REST).await;
+            Ok(())
+        })?;
+        wire.hangs.store(false, Ordering::Release);
+        run.act("resume", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            wire.tools.close();
+            let turn = session.begun("p1", &asks).await?;
+            sleep(REST).await;
+            let ticket = session.compact().await?;
+            wire.tools.open();
+            turn.result()
+                .await
+                .map_err(|error| format!("the resumed turn: {error}"))?;
+            receipt(&ticket, "installed").await?;
+            session.turn("p2", "").await?;
+            session.close().await
+        })?;
+        let live = history(&wire.last(false)?)?;
+        require(
+            live.first().is_some_and(|mark| mark == "sum") && !live.contains(&"p1".to_owned()),
+            || format!("the summary does not cover the resumed prompt: {live:?}"),
+        )?;
+        let gates = medium.gates()?;
+        let refused = run.act("rewind to the resumed turn", async {
+            Ok(rewound(gates, "p1").await)
+        })?;
+        require(matches!(refused, Err(RewindError::Refused(_))), || {
+            format!("a rewind to a resumed turn inside the summary gave {refused:?}")
+        })?;
+        let dropped = run.act("rewind to a later turn", async {
+            rewound(gates, "p2")
+                .await
+                .map_err(|error| format!("rewind to p2: {error}"))
+        })?;
+        require(dropped == ["p2"], || {
+            format!("a rewind to p2 dropped {dropped:?}")
+        })?;
+        run.act("after the rewind", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            session.turn("p3", "").await?;
+            session.close().await
+        })?;
+        let mut expected = live[..position(&live, "p2")?].to_vec();
+        expected.push("p3".to_owned());
+        let sent = history(&wire.last(false)?)?;
+        require(sent == expected, || {
+            format!("after the rewind the request carries {sent:?}, not {expected:?}")
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn resent_turn(seed: u64) -> Checked<u64> {
+    run(seed, "resent turn".to_owned(), |run| {
+        let mut rng = Rng::derive(seed, "prepared_compaction resent turn");
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, true);
+        run.act("turns", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
+            session.turn("p1", "").await?;
+            let (release, resend) = (rng.below(12), rng.below(12));
+            let released = async {
+                sleep(Duration::from_millis(release)).await;
+                wire.summary.open();
+            };
+            let resent = async {
+                sleep(Duration::from_millis(resend)).await;
+                session.turn("p0", "").await
+            };
+            let sent = wire.sent(false).len();
+            let ((), _) = nanocode_sync::join!(released, resent);
+            require(wire.sent(false).len() == sent, || {
+                "a finished turn ran again".to_owned()
+            })?;
+            receipt(&ticket, "installed").await?;
+            session.turn("p2", "").await?;
+            session.turn("p3", "").await?;
+            session.close().await
+        })?;
+        let gates = medium.gates()?;
+        for (turn, expected) in [("p3", &["p3"][..]), ("p1", &["p1", "p2"])] {
+            let dropped = run.act("rewind", async {
+                rewound(gates, turn)
+                    .await
+                    .map_err(|error| format!("rewind to {turn}: {error}"))
+            })?;
+            require(dropped == expected, || {
+                format!("a rewind to {turn} dropped {dropped:?}, not {expected:?}")
+            })?;
+        }
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
 fn run_checks(
     seed: u64,
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 34] = [
+    let cases: [(&str, Checked<u64>); 36] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -1921,6 +2045,8 @@ fn run_checks(
             "admitted behind a running turn",
             admitted(seed, Waits::BehindATurn),
         ),
+        ("resumed turn", resumed_turn(seed)),
+        ("resent turn", resent_turn(seed)),
         ("finished beside an install", finished_beside(seed)),
         ("transient fork", transient_fork(seed)),
         ("oversized fork", oversized_fork(seed)),

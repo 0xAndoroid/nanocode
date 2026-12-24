@@ -432,7 +432,15 @@ pub enum TurnEnding {
     Cancelled,
 }
 
+pub trait TurnMarks: Send + Sync {
+    fn writing(&self, request_id: String) -> BackendFuture<()>;
+
+    fn closed(&self, request_id: &str);
+}
+
 pub trait DurableTurns: Send + Sync {
+    fn mark_writes(&self, _marks: Arc<dyn TurnMarks>) {}
+
     fn begin(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>>;
 
     fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>>;
@@ -492,6 +500,7 @@ pub mod sim {
         AdmittedTurnUnmarked,
         TransientRefusalEscapes,
         OvertakenCounts,
+        StartedTurnMovesLast,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -953,6 +953,10 @@ default_table='
 1 canary_compaction_ticket_cancelled_counts canary:8 --scenario compaction_ticket --mutation cancelled_counts
 1 canary_compaction_ticket_refused_uncounted canary:8 --scenario compaction_ticket --mutation refused_uncounted
 1 canary_compaction_ticket_overtaken_counts canary:8 --scenario compaction_ticket --mutation overtaken_counts
+1 canary_compaction_ticket_admitted_turn_unmarked canary:8 --scenario compaction_ticket --mutation admitted_turn_unmarked
+1 canary_compaction_ticket_resumed_turn_marked canary:8 --scenario compaction_ticket --mutation resumed_turn_marked
+1 canary_compaction_ticket_resent_turn_marked canary:8 --scenario compaction_ticket --mutation resent_turn_marked
+1 canary_compaction_ticket_started_turn_moves_last canary:8 --scenario compaction_ticket --mutation started_turn_moves_last
 1 canary_compaction_ticket_transient_compacts canary:8 --scenario compaction_ticket --mutation transient_compacts
 1 canary_compaction_ticket_dropped_session_compacts canary:8 --scenario compaction_ticket --mutation dropped_session_compacts
 1 prepared_compaction pass --scenario prepared_compaction
@@ -974,6 +978,8 @@ default_table='
 1 canary_prepared_compaction_dropped_session_compacts canary:8 --scenario prepared_compaction --mutation dropped_session_compacts
 1 canary_prepared_compaction_transient_refusal_escapes canary:8 --scenario prepared_compaction --mutation transient_refusal_escapes
 1 canary_prepared_compaction_admitted_turn_unmarked canary:8 --scenario prepared_compaction --mutation admitted_turn_unmarked
+1 canary_prepared_compaction_resumed_turn_marked canary:8 --scenario prepared_compaction --mutation resumed_turn_marked
+1 canary_prepared_compaction_resent_turn_marked canary:8 --scenario prepared_compaction --mutation resent_turn_marked
 1 canary_prepared_compaction_summary_prompt_moves_notice canary:8 --scenario prepared_compaction --mutation summary_prompt_moves_notice
 1 canary_prepared_compaction_overtaken_counts canary:8 --scenario prepared_compaction --mutation overtaken_counts
 1 canary_prepared_compaction_blocked_install_stops canary:8 --scenario prepared_compaction --mutation blocked_install_stops

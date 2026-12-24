@@ -264,7 +264,6 @@ impl Replay {
                     for turn in turns {
                         let cut = match turn.start {
                             Some(_) => installed,
-                            None if self.ran(&turn.request_id, index) => continue,
                             None => self
                                 .first(&turn.request_id, installed)
                                 .unwrap_or(self.facts.len()),
@@ -299,15 +298,6 @@ impl Replay {
             }
         }
         live
-    }
-
-    fn ran(&self, turn: &str, before: usize) -> bool {
-        self.facts[..before].iter().any(|(_, fact)| match fact {
-            Fact::Input(input) => input.kind == InputKind::Harness && input.turn == turn,
-            Fact::ModelOut(out) => out.turn == turn,
-            Fact::Intent(intent) => intent.turn.as_deref() == Some(turn),
-            _ => false,
-        })
     }
 
     fn first(&self, turn: &str, from: usize) -> Option<usize> {
