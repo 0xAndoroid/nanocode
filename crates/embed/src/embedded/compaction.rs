@@ -28,7 +28,7 @@ impl Session {
         &self,
         focus: Option<String>,
         render: Option<RenderInstructions>,
-    ) -> Result<CompactionTicket, Error> {
+    ) -> Result<Option<CompactionTicket>, Error> {
         self.stored().map_err(Error::Host)?;
         self.agent
             .begin_compaction(focus, render)

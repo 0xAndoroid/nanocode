@@ -796,10 +796,32 @@ where
     where
         F::Decision: Sync,
     {
+        let facts: std::sync::Arc<[_]> = facts.into();
+        self.commit_cut_with(log, move |_| Ok(std::sync::Arc::clone(&facts)))
+            .await
+    }
+
+    pub async fn commit_cut_with<B, P>(
+        self,
+        log: &dyn FactLog,
+        build: B,
+    ) -> Result<Self, StoreError>
+    where
+        B: Fn(&F) -> Result<P, FoldError> + Send + Sync + 'static,
+        P: AsRef<[OwnedFact<F::Decision>]> + Send + Sync + 'static,
+    {
         let at = self.seq();
-        let facts = std::sync::Arc::new(facts);
+        let early = crate::sim::mutated(crate::sim::Mutation::CutBuiltBeforeAppend)
+            .then(|| build(self.state()))
+            .transpose()?;
+        let build = std::sync::Arc::new((build, early));
         let write = move |mut folded: Self, sink: &mut Forward<'_>| {
-            for fact in facts.iter() {
+            let (build, early) = &*build;
+            let built = match early {
+                Some(_) => None,
+                None => Some(build(folded.state())?),
+            };
+            for fact in early.iter().chain(&built).flat_map(AsRef::as_ref) {
                 folded = folded.commit(sink, fact)?.0;
             }
             let seq = folded.seq();

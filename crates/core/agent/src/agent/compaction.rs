@@ -56,9 +56,34 @@ pub struct CompactionTail {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryUsage {
+    Exact(TurnUsage),
+    AtLeast(TurnUsage),
+}
+
+impl SummaryUsage {
+    #[must_use]
+    pub const fn reported(&self) -> &TurnUsage {
+        match self {
+            Self::Exact(usage) | Self::AtLeast(usage) => usage,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        matches!(self, Self::Exact(_))
+    }
+
+    fn unreported() -> Self {
+        Self::AtLeast(TurnUsage::default())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledCompaction {
     pub id: CompactionId,
-    pub usage: TurnUsage,
+    pub usage: SummaryUsage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +142,7 @@ pub struct CompactionReceipt {
     pub id: CompactionId,
     pub trigger: CompactionTrigger,
     pub outcome: CompactionOutcome,
-    pub usage: TurnUsage,
+    pub usage: SummaryUsage,
     pub waited_ms: u64,
     pub duration_ms: u64,
 }
@@ -156,7 +181,7 @@ struct TicketSettled<'a> {
     compaction_id: &'a CompactionId,
     trigger: CompactionTrigger,
     status: &'static str,
-    usage: &'a TurnUsage,
+    usage: &'a SummaryUsage,
     waited_ms: u64,
     duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,7 +214,7 @@ struct TicketState {
     prepared: Signal,
     waiting: Slot<Instant>,
     waited_ms: AtomicU64,
-    usage: SetOnce<TurnUsage>,
+    usage: SetOnce<SummaryUsage>,
     receipt: SetOnce<Arc<CompactionReceipt>>,
 }
 
@@ -244,11 +269,18 @@ impl TicketState {
 
     async fn wait_prepared(&self, cancelled: impl Future<Output = ()>) {
         self.waiting.put(nanocode_platform::now());
+        let _waiting = Waiting(self);
         nanocode_sync::select! {
             () = self.prepared.wait() => {}
             () = cancelled => {}
         }
-        self.waited();
+    }
+
+    fn reported_usage(&self) -> SummaryUsage {
+        self.usage
+            .get()
+            .cloned()
+            .unwrap_or_else(SummaryUsage::unreported)
     }
 
     fn settle(&self, outcome: CompactionOutcome) -> Arc<CompactionReceipt> {
@@ -257,7 +289,7 @@ impl TicketState {
             id: self.id.clone(),
             trigger: self.trigger,
             outcome,
-            usage: self.usage.get().cloned().unwrap_or_default(),
+            usage: self.reported_usage(),
             waited_ms: self.waited_ms.load(Ordering::Acquire),
             duration_ms: millis(nanocode_platform::elapsed(self.started)),
         });
@@ -266,6 +298,14 @@ impl TicketState {
             "a compaction ticket settles once"
         );
         receipt
+    }
+}
+
+struct Waiting<'a>(&'a TicketState);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waited();
     }
 }
 
@@ -324,7 +364,7 @@ pub struct Captured<B: PreparedCompaction> {
 }
 
 pub struct Preparation<S> {
-    pub usage: TurnUsage,
+    pub usage: SummaryUsage,
     pub summary: Result<S>,
 }
 
@@ -515,6 +555,11 @@ impl<B: PreparedCompaction> Compactor<B> {
         });
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.phase
+            .read(|phase| matches!(phase, Phase::Ready(ticket, _) if !ticket.state.stopped()))
+    }
+
     fn open(&self) -> Option<CompactionTicket> {
         self.phase.read(|phase| {
             phase
@@ -641,7 +686,7 @@ impl<B: PreparedCompaction> Compactor<B> {
         if let CompactionOutcome::Installed(_) = &outcome {
             self.last.set(Some(InstalledCompaction {
                 id: state.id.clone(),
-                usage: state.usage.get().cloned().unwrap_or_default(),
+                usage: state.reported_usage(),
             }));
             self.replaced();
         }
@@ -714,7 +759,7 @@ impl<B: PreparedCompaction> Compactor<B> {
         let install = Install {
             installed: InstalledCompaction {
                 id: state.id.clone(),
-                usage: state.usage.get().cloned().unwrap_or_default(),
+                usage: state.reported_usage(),
             },
             trigger: state.trigger,
             cut: &ticket.cut,
@@ -894,7 +939,7 @@ pub trait Compactions: Send + Sync + 'static {
         &self,
         focus: Option<String>,
         render: Option<RenderInstructions>,
-    ) -> BackendFuture<Result<CompactionTicket>>;
+    ) -> BackendFuture<Result<Option<CompactionTicket>>>;
 
     fn open(&self) -> Option<CompactionTicket>;
 
@@ -909,36 +954,33 @@ async fn begin_host<B: PreparedCompaction>(
     backend: &Arc<B>,
     focus: Option<String>,
     render: Option<RenderInstructions>,
-) -> Result<CompactionTicket> {
-    let captured = Arc::clone(backend)
-        .capture_last_boundary()
-        .await?
-        .ok_or_else(nothing_to_compact)?;
-    Compactor::begin(backend, CompactionTrigger::Host, captured, focus, render)
-}
-
-fn nothing_to_compact() -> NanocodeError {
-    NanocodeError::InvalidRequest("the session holds nothing to compact".into())
+) -> Result<Option<CompactionTicket>> {
+    let Some(captured) = Arc::clone(backend).capture_last_boundary().await? else {
+        return Ok(None);
+    };
+    Compactor::begin(backend, CompactionTrigger::Host, captured, focus, render).map(Some)
 }
 
 pub async fn compact_with_result<B: PreparedCompaction>(
     backend: Arc<B>,
     focus: Option<String>,
 ) -> Result<Option<CompactionResult>> {
-    let ticket = begin_host(&backend, focus, None).await?;
+    let Some(ticket) = begin_host(&backend, focus, None).await? else {
+        return Ok(None);
+    };
     drop(backend);
     let receipt = ticket.receipt().await;
     match &receipt.outcome {
         CompactionOutcome::Installed(installed) => Ok(Some(CompactionResult {
             status: CompactionStatus::Completed,
             host_binding: installed.host_binding.clone(),
-            usage: receipt.usage.clone(),
+            usage: receipt.usage.reported().clone(),
             content: installed.content.clone(),
         })),
         CompactionOutcome::Cancelled => Err(NanocodeError::TurnCancelled),
         CompactionOutcome::Failed(CompactionFailure::Unresolved(detail)) => {
             Err(NanocodeError::UnresolvedCompaction {
-                usage: Box::new(receipt.usage.clone()),
+                usage: Box::new(receipt.usage.reported().clone()),
                 source: Box::new(NanocodeError::InvalidRequest(detail.clone())),
             })
         }
@@ -957,7 +999,7 @@ impl<B: PreparedCompaction> Compactions for Engine<B> {
         &self,
         focus: Option<String>,
         render: Option<RenderInstructions>,
-    ) -> BackendFuture<Result<CompactionTicket>> {
+    ) -> BackendFuture<Result<Option<CompactionTicket>>> {
         let backend = Arc::clone(&self.0);
         Box::pin(async move { begin_host(&backend, focus, render).await })
     }
@@ -1014,10 +1056,10 @@ pub(super) fn begin_blocking(
             result = backend.compact_with_result(focus.as_deref()) => Some(result),
         };
         let (usage, outcome) = match outcome {
-            None => (TurnUsage::default(), CompactionOutcome::Cancelled),
+            None => (SummaryUsage::unreported(), CompactionOutcome::Cancelled),
             Some(Ok(result)) => match result {
                 Some(result) => (
-                    result.usage,
+                    SummaryUsage::Exact(result.usage),
                     CompactionOutcome::Installed(CompactionInstalled {
                         tail: CompactionTail {
                             items: 0,
@@ -1029,16 +1071,20 @@ pub(super) fn begin_blocking(
                     }),
                 ),
                 None => (
-                    TurnUsage::default(),
-                    CompactionOutcome::Failed(CompactionFailure::Prepare(nothing_to_compact())),
+                    SummaryUsage::Exact(TurnUsage::default()),
+                    CompactionOutcome::Failed(CompactionFailure::Prepare(
+                        NanocodeError::InvalidRequest(
+                            "the session holds nothing to compact".into(),
+                        ),
+                    )),
                 ),
             },
             Some(Err(NanocodeError::UnresolvedCompaction { usage, source })) => (
-                *usage,
+                SummaryUsage::Exact(*usage),
                 CompactionOutcome::Failed(CompactionFailure::Unresolved(source.to_string())),
             ),
             Some(Err(error)) => (
-                TurnUsage::default(),
+                SummaryUsage::unreported(),
                 CompactionOutcome::Failed(CompactionFailure::Install(error)),
             ),
         };

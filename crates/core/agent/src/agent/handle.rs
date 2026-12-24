@@ -1557,10 +1557,12 @@ impl Agent {
         &self,
         focus: Option<String>,
         render: Option<RenderInstructions>,
-    ) -> Result<CompactionTicket> {
+    ) -> Result<Option<CompactionTicket>> {
         match self.backend.compactions()? {
             CompactionPath::Prepared(engine) => engine.begin(focus, render).await,
-            CompactionPath::Blocking => begin_blocking(Arc::clone(&self.backend), focus, render),
+            CompactionPath::Blocking => {
+                begin_blocking(Arc::clone(&self.backend), focus, render).map(Some)
+            }
         }
     }
 

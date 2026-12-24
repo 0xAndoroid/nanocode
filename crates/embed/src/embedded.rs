@@ -20,7 +20,7 @@ pub use nanocode;
 pub use nanocode::compaction::{
     CompactionFailure, CompactionId, CompactionInstalled, CompactionOutcome, CompactionReceipt,
     CompactionTail, CompactionTicket, CompactionTrigger, InstalledCompaction, RenderInstructions,
-    Stale,
+    Stale, SummaryUsage,
 };
 use nanocode::{
     Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
