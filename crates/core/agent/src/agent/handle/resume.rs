@@ -226,6 +226,7 @@ pub(super) fn admit<'a>(
                 "request ID must not be empty".to_owned(),
             ));
         }
+        this.reopen_unanswered().await?;
         let (interrupted, resuming) = this.resume_interrupted(id).await?;
         let Some(id) = id else {
             return Ok((None, this.next_key(), false, resuming));

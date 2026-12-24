@@ -84,6 +84,7 @@ pub enum Batch {
 enum Lane {
     Reading(Writer),
     Writing(Writer),
+    Unanswered(Writer),
     Fenced(Head),
 }
 
@@ -741,7 +742,7 @@ impl GateSession {
                 drop(session);
                 live
             }
-            Lane::Fenced(_) => LiveContext::default(),
+            Lane::Unanswered(_) | Lane::Fenced(_) => LiveContext::default(),
         };
         Resumable {
             live,
@@ -765,7 +766,7 @@ impl GateSession {
                 drop(session);
                 live
             }
-            Lane::Fenced(_) => LiveContext::default(),
+            Lane::Unanswered(_) | Lane::Fenced(_) => LiveContext::default(),
         };
         (live, self.prefetched, self.prefetched_chunks)
     }
@@ -777,24 +778,51 @@ impl GateSession {
 
     #[must_use]
     pub const fn fenced(&self) -> Option<Head> {
-        match self.lane {
+        match &self.lane {
             Lane::Reading(_) | Lane::Writing(_) => None,
-            Lane::Fenced(head) => Some(head),
+            Lane::Unanswered(writer) => Some(writer.live().head()),
+            Lane::Fenced(head) => Some(*head),
         }
+    }
+
+    pub async fn unanswered(&self) -> Result<bool, GatesError> {
+        let Lane::Unanswered(writer) = &self.lane else {
+            return Ok(false);
+        };
+        let head = writer.live().head();
+        let Some(tip) = self.store.tip(&self.session).await? else {
+            return Ok(head.last == 0);
+        };
+        let applied = |gate: &nanocode_gatelog::Encoded| {
+            let before = Head {
+                epoch: gate.header.epoch,
+                ..head
+            };
+            matches!(resolve(gate, before, tip), Resolution::Committed(_))
+        };
+        Ok((tip.head.epoch, tip.head.last) == (head.epoch, head.last)
+            || writer.sending().is_some_and(applied)
+            || crate::sim::mutated(crate::sim::Mutation::TakenLogReopened))
     }
 
     pub(crate) fn invalidate(&mut self) -> GatesError {
         let head = match &self.lane {
-            Lane::Reading(writer) | Lane::Writing(writer) => writer.live().head(),
+            Lane::Reading(writer) | Lane::Writing(writer) | Lane::Unanswered(writer) => {
+                writer.live().head()
+            }
             Lane::Fenced(head) => *head,
         };
-        self.lane = Lane::Fenced(head);
+        self.lane = match std::mem::replace(&mut self.lane, Lane::Fenced(head)) {
+            Lane::Reading(writer) | Lane::Writing(writer) => Lane::Unanswered(writer),
+            lost => lost,
+        };
         GatesError::Fenced(head)
     }
 
     pub const fn writer(&self) -> Result<&Writer, GatesError> {
         match &self.lane {
             Lane::Reading(writer) | Lane::Writing(writer) => Ok(writer),
+            Lane::Unanswered(writer) => Err(GatesError::Fenced(writer.live().head())),
             Lane::Fenced(head) => Err(GatesError::Fenced(*head)),
         }
     }
@@ -802,6 +830,7 @@ impl GateSession {
     pub(crate) const fn writing(&mut self) -> Result<&mut Writer, GatesError> {
         match &mut self.lane {
             Lane::Reading(writer) | Lane::Writing(writer) => Ok(writer),
+            Lane::Unanswered(writer) => Err(GatesError::Fenced(writer.live().head())),
             Lane::Fenced(head) => Err(GatesError::Fenced(*head)),
         }
     }
@@ -1075,6 +1104,7 @@ impl GateSession {
         let reading = matches!(lane, Lane::Reading(_));
         let (session, live) = match lane {
             Lane::Reading(writer) | Lane::Writing(writer) => writer.into_parts(),
+            Lane::Unanswered(writer) => return Err(GatesError::Fenced(writer.live().head())),
             Lane::Fenced(head) => return Err(GatesError::Fenced(head)),
         };
         let mut writer = Writer::new(session, live, self.policy.codec, self.policy.at_risk)
@@ -1177,6 +1207,7 @@ impl GateSession {
                 writer.pending().is_empty() && writer.sending().is_none(),
             ),
             Lane::Writing(_) => return Ok(()),
+            Lane::Unanswered(writer) => return Err(GatesError::Fenced(writer.live().head())),
             Lane::Fenced(head) => return Err(GatesError::Fenced(*head)),
         };
         if !idle
@@ -1251,6 +1282,7 @@ impl GateSession {
         let epoch = match &self.lane {
             Lane::Writing(writer) => writer.live().head().epoch,
             Lane::Reading(writer) => writer.live().head().epoch,
+            Lane::Unanswered(writer) => return Err(GatesError::Fenced(writer.live().head())),
             Lane::Fenced(head) => return Err(GatesError::Fenced(*head)),
         };
         let Some(tip) = self.store.tip(&self.session).await? else {
@@ -1306,6 +1338,7 @@ impl GateSession {
         let (resolution, templates, kind, gate_len, gate_check) = {
             let writer = match &self.lane {
                 Lane::Reading(writer) | Lane::Writing(writer) => writer,
+                Lane::Unanswered(writer) => return Err(GatesError::Fenced(writer.live().head())),
                 Lane::Fenced(head) => return Err(GatesError::Fenced(*head)),
             };
             let gate = writer
@@ -1353,7 +1386,7 @@ impl GateSession {
                         Err(error) if !cut && !matches!(error, StoreError::Fenced) => {
                             return Err(GatesError::Store(error));
                         }
-                        Ok(None) | Err(_) => Resolution::Fenced(before),
+                        Ok(None) | Err(_) => return Err(self.invalidate()),
                     }
                 }
             };

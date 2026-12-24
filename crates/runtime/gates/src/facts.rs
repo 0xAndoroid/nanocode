@@ -2458,6 +2458,13 @@ impl GateFactLog {
         self.task().await?.claim().await
     }
 
+    pub async fn unanswered(&self) -> Result<bool, GatesError> {
+        match self.task.get() {
+            Some(task) => task.unanswered().await,
+            None => Ok(false),
+        }
+    }
+
     /// Reads the tip from SQL and verifies the epoch matches, returning
     /// a fencing error if another backend has claimed the session since
     /// this one last wrote.

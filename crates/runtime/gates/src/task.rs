@@ -103,6 +103,10 @@ impl GateTask {
         Ok(owned!(self, |session| session.fenced()))
     }
 
+    pub async fn unanswered(&self) -> Result<bool, GatesError> {
+        owned!(self, |session| session.unanswered().await)
+    }
+
     pub async fn head(&self) -> Result<Head, GatesError> {
         owned!(self, |session| session.live().map(|live| live.head()))
     }

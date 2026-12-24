@@ -886,6 +886,14 @@ impl Agent {
     }
 
     #[doc(hidden)]
+    pub async fn reopen_unanswered(&self) -> Result<bool> {
+        if !self.requests.active.load().is_empty() {
+            return Ok(false);
+        }
+        self.backend.reopen_unanswered(self.events.clone()).await
+    }
+
+    #[doc(hidden)]
     pub async fn owns_session(&self) -> Result<bool> {
         match &self.ownership {
             Some(probe) => probe.owns_session().await,

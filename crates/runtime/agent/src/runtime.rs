@@ -173,6 +173,22 @@ impl Gated {
         Ok(())
     }
 
+    async fn reopen_unanswered(&self, session_id: &str) -> Result<()> {
+        let unanswered = self
+            .facts
+            .log(session_id)
+            .unanswered()
+            .await
+            .map_err(|error| NanocodeError::Backend {
+                backend: "gate log",
+                source: Arc::new(error),
+            })?;
+        match unanswered {
+            true => self.reopen(session_id).await,
+            false => Ok(()),
+        }
+    }
+
     async fn turns(&self, session_id: &str) -> Result<crate::GateTurns> {
         if let Some(turns) = self.turns.get(session_id) {
             return Ok(turns);
@@ -1737,6 +1753,9 @@ impl AgentRuntime {
             NanocodeError::InvalidRequest("runtime durability is not configured".into())
         })?;
         let _opening = self.inner.ownership.claim_opening(session_id).await;
+        if let Some(gated) = &self.inner.gated {
+            gated.reopen_unanswered(session_id).await?;
+        }
         let mut stored = configured.load(session_id).await.map_err(catalog_error)?;
         let thinking = stored.checkpoint_thinking().map_err(catalog_error)?;
         let durable_state = configured
@@ -1753,6 +1772,9 @@ impl AgentRuntime {
             NanocodeError::InvalidRequest("runtime durability is not configured".into())
         })?;
         let _opening = self.inner.ownership.claim_opening(session_id).await;
+        if let Some(gated) = &self.inner.gated {
+            gated.reopen_unanswered(session_id).await?;
+        }
         self.open_gates_session(configured, session_id, None).await
     }
 

@@ -1,6 +1,8 @@
 use super::backend::{
     BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-    ContinuationAhead, LifecycleBackend, Prefetched, SteerReceiptStatus,
+    ContinuationAhead, DurableTurns, LifecycleBackend, Prefetched, SteerReceiptStatus,
+    TurnAdmission, TurnEnding,
+    sim::{Mutation, mutated},
 };
 use super::handle::{Interrupted, OwnershipProbe, Requests, Signal};
 use super::*;
@@ -59,9 +61,11 @@ pub trait AgentOwner: Send + Sync + 'static {
 #[doc(hidden)]
 pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
     let key = Arc::as_ptr(&agent.backend).cast::<()>() as usize;
+    let turns = agent.turns.clone().map(Swap::from_pointee).map(Arc::new);
     let backend: Arc<dyn LifecycleBackend> = Arc::new(Owned(Arc::new(Shared {
         inner: Swap::from_pointee(Arc::clone(&agent.backend)),
         probe: SwapOption::from(agent.ownership.clone().map(Arc::new)),
+        turns: turns.clone(),
         owner: Arc::downgrade(owner),
         key,
         session_id: Arc::from(agent.session_id()),
@@ -83,7 +87,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         interrupted: Arc::clone(&agent.interrupted),
         requests: Arc::clone(&agent.requests),
         ownership: None,
-        turns: agent.turns.clone(),
+        turns: turns.map(|turns| Arc::new(OwnedTurns(turns)) as Arc<dyn DurableTurns>),
     };
     if owner.adopt(key, owned.clone()) {
         return Ok(owned);
@@ -119,6 +123,7 @@ async fn adopt_created(
 struct Shared {
     inner: Swap<Arc<dyn LifecycleBackend>>,
     probe: SwapOption<OwnershipProbe>,
+    turns: Option<Arc<Swap<Arc<dyn DurableTurns>>>>,
     owner: std::sync::Weak<dyn AgentOwner>,
     key: usize,
     session_id: Arc<str>,
@@ -224,6 +229,11 @@ impl Shared {
             .ok_or(NanocodeError::AgentStopped)?;
         let (agent, agent_events) = reopened.await?;
         let backend = Arc::clone(&agent.backend);
+        if let (Some(turns), Some(next)) = (&self.turns, &agent.turns)
+            && !mutated(Mutation::ReopenedTurnsKept)
+        {
+            turns.store(Arc::new(Arc::clone(next)));
+        }
         let previous = self.inner.swap(Arc::new(Arc::clone(&backend)));
         self.probe.store(agent.ownership.clone().map(Arc::new));
         self.life.turn(Life::Stale, Life::Live);
@@ -334,6 +344,35 @@ fn spawn_detached(future: impl Future<Output = ()> + 'static) {
 }
 
 struct Owned(Arc<Shared>);
+
+struct OwnedTurns(Arc<Swap<Arc<dyn DurableTurns>>>);
+
+impl OwnedTurns {
+    fn current(&self) -> Arc<dyn DurableTurns> {
+        Arc::clone(&self.0.load())
+    }
+}
+
+impl DurableTurns for OwnedTurns {
+    fn begin(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>> {
+        self.current().begin(request_id, prompt)
+    }
+    fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>> {
+        self.current().queue(request_id, prompt)
+    }
+    fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>> {
+        self.current().routed(request_id, started)
+    }
+    fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>> {
+        self.current().end(request_id, ending)
+    }
+    fn acknowledge(&self) -> BackendFuture<Result<()>> {
+        self.current().acknowledge()
+    }
+    fn unanswered(&self) -> BackendFuture<Result<bool>> {
+        self.current().unanswered()
+    }
+}
 
 fn requires_reopen(error: &NanocodeError) -> bool {
     matches!(
@@ -462,6 +501,29 @@ impl LifecycleBackend for Owned {
             }
             let backend = shared.backend();
             shared.heal(&backend, &events, None).await.map(drop)
+        })
+    }
+    fn reopen_unanswered(
+        &self,
+        events: nanocode_types::events::AgentEventPublisher,
+    ) -> BackendFuture<Result<bool>> {
+        let shared = Arc::clone(&self.0);
+        Box::pin(async move {
+            let backend = shared.backend();
+            let unanswered = match &shared.turns {
+                Some(turns) if !mutated(Mutation::UnansweredTurnsKept) => {
+                    let turns = Arc::clone(&turns.load());
+                    turns.unanswered().await?
+                }
+                _ => false,
+            };
+            if !unanswered {
+                return Ok(false);
+            }
+            if shared.life.get() == Life::Closed {
+                return Err(NanocodeError::AgentStopped);
+            }
+            shared.heal(&backend, &events, None).await.map(|_| true)
         })
     }
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {

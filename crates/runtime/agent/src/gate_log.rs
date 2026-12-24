@@ -2932,6 +2932,16 @@ impl DurableTurns for GateTurns {
                 .map_err(|error| turn_error(refused(error)))
         })
     }
+
+    fn unanswered(&self) -> BackendFuture<nanocode_agent_core::Result<bool>> {
+        let log = Arc::clone(&self.log);
+        Box::pin(async move {
+            log.facts
+                .unanswered()
+                .await
+                .map_err(|error| turn_error(refused(error)))
+        })
+    }
 }
 
 fn finished_error(result: &RawValue) -> Option<String> {

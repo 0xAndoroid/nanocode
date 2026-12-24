@@ -211,8 +211,12 @@ impl AgentRuntime {
         agent: &Agent,
         request_id: &str,
     ) -> Result<bool, NanocodeError> {
-        let Some(turns) = self.gate_turns(agent.session_id()).await? else {
+        if self.inner.gated.is_none() {
             return Ok(false);
+        }
+        let reopened = agent.reopen_unanswered().await?;
+        let Some(turns) = self.gate_turns(agent.session_id()).await? else {
+            return Ok(reopened);
         };
         agent.leave_interrupted_turns_to_host();
         let rejected = turns.log().facts().rejected_input().is_some();
@@ -231,7 +235,7 @@ impl AgentRuntime {
         if interrupted {
             agent.reopen().await?;
         }
-        Ok(rejected || interrupted)
+        Ok(reopened || rejected || interrupted)
     }
 
     async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {

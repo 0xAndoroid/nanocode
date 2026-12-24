@@ -446,6 +446,10 @@ pub trait DurableTurns: Send + Sync {
     fn acknowledge(&self) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn unanswered(&self) -> BackendFuture<Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 pub mod sim {
@@ -465,6 +469,8 @@ pub mod sim {
         TriggerOverWindowAccepted,
         FingerprintMapOrder,
         RepinWithoutSettings,
+        UnansweredTurnsKept,
+        ReopenedTurnsKept,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -824,6 +830,13 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         _events: nanocode_types::events::AgentEventPublisher,
     ) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn reopen_unanswered(
+        &self,
+        _events: nanocode_types::events::AgentEventPublisher,
+    ) -> BackendFuture<Result<bool>> {
+        Box::pin(async { Ok(false) })
     }
 }
 

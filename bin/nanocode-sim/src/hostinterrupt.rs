@@ -46,6 +46,7 @@ mod pinned;
 mod reopened;
 mod retry;
 mod stall;
+mod unresolved;
 
 use crate::{
     antigravitydurable::Gemini,
@@ -101,10 +102,13 @@ pub enum HostInterruptMutation {
     TakeoverUnclaimed,
     FencedLogReused,
     ResumedBeforeClose,
+    UnansweredTurnsKept,
+    ReopenedTurnsKept,
+    TakenLogReopened,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 26] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -128,6 +132,9 @@ impl HostInterruptMutation {
         Self::TakeoverUnclaimed,
         Self::FencedLogReused,
         Self::ResumedBeforeClose,
+        Self::UnansweredTurnsKept,
+        Self::ReopenedTurnsKept,
+        Self::TakenLogReopened,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -156,6 +163,9 @@ impl HostInterruptMutation {
             Self::TakeoverUnclaimed => "gates_takeover_unclaimed",
             Self::FencedLogReused => "fenced_log_reused",
             Self::ResumedBeforeClose => "resumed_before_close",
+            Self::UnansweredTurnsKept => "unanswered_turns_kept",
+            Self::ReopenedTurnsKept => "reopened_turns_kept",
+            Self::TakenLogReopened => "taken_log_reopened",
         }
     }
 
@@ -177,6 +187,8 @@ impl HostInterruptMutation {
         use nanocode_agent_core::backend::sim::{Mutation, mutate};
         mutate(match self {
             Self::ResumedBeforeClose => Mutation::ResumedBeforeClose,
+            Self::UnansweredTurnsKept => Mutation::UnansweredTurnsKept,
+            Self::ReopenedTurnsKept => Mutation::ReopenedTurnsKept,
             _ => Mutation::None,
         });
         nanocode_http::sim::mutate(match self {
@@ -219,6 +231,7 @@ impl HostInterruptMutation {
             Self::MixedStartPinned => nanocode_gates::sim::Mutation::MixedStartPinned,
             Self::ResumableReread => nanocode_gates::sim::Mutation::ResumableReread,
             Self::TakeoverUnclaimed => nanocode_gates::sim::Mutation::TakeoverUnclaimed,
+            Self::TakenLogReopened => nanocode_gates::sim::Mutation::TakenLogReopened,
             _ => nanocode_gates::sim::Mutation::None,
         });
         nanocode_agent::gate_log_sim::mutate(match self {
@@ -250,6 +263,7 @@ pub struct HostInterruptStats {
     pub failures: u64,
     pub identified: u64,
     pub moved: u64,
+    pub unresolved: u64,
     pub delivered: u64,
     pub pinned: u64,
     pub pinned_gates: u64,
@@ -278,6 +292,7 @@ impl HostInterruptStats {
         self.failures += other.failures;
         self.identified += other.identified;
         self.moved += other.moved;
+        self.unresolved += other.unresolved;
         self.delivered += other.delivered;
         self.pinned += other.pinned;
         self.pinned_gates += other.pinned_gates;
@@ -1290,6 +1305,15 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
     digest = fnv(digest, format!("fenced {calls}").as_bytes());
     if !failed.is_empty() {
         wrong.push(format!("fenced owner: {}", failed.join("; ")));
+    }
+    for case in unresolved::cases() {
+        let (failed, calls) = unresolved::simulate_case(seed, case);
+        stats.unresolved += 1;
+        stats.model_calls += calls;
+        digest = fnv(digest, format!("unresolved {case:?} {calls}").as_bytes());
+        if !failed.is_empty() {
+            wrong.push(format!("unresolved append {case:?}: {}", failed.join("; ")));
+        }
     }
     for lost in lost::LOSSES {
         let (failed, calls) = lost::simulate_case(seed, lost);
