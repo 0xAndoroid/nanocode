@@ -122,7 +122,10 @@ pub(super) fn fork(
             (ForkPoint::Compactable, Some(facts)) => facts.compactable_seed().await?,
             _ => None,
         };
-        let mut snapshot = if let Some(restored) = boundary {
+        let mut template = None;
+        let mut snapshot = if let Some(boundary) = boundary {
+            template = boundary.template;
+            let restored = boundary.restored;
             let (committed, _, _) = recipe.clone().apply_folded_restored(restored)?;
             *committed
                 .restored
@@ -133,6 +136,11 @@ pub(super) fn fork(
         {
             state.fork_point(ForkPoint::Latest).await?
         } else {
+            if let (ForkPoint::Latest, Some(facts)) = (&point, facts)
+                && !crate::sim::mutated(crate::sim::Mutation::LatestForkDropsTemplate)
+            {
+                template = facts.sent_template().await?;
+            }
             state.fork_point(point).await?
         };
         if !snapshot.has_conversation() {
@@ -210,6 +218,12 @@ pub(super) fn fork(
             },
             false => (recipe, false),
         };
+        if let (true, Some(template)) = (folded, template)
+            && !crate::sim::mutated(crate::sim::Mutation::ForkDropsTemplate)
+            && let Some(facts) = recipe.policy.as_ref().and_then(|policy| policy.facts())
+        {
+            facts.inherit(template).await?;
+        }
         if let Some(parent) = state.policy.as_ref().filter(|_| stored && !folded) {
             let child = nanocode_agent_core::SessionInfo::new(
                 child_id.clone(),

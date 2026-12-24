@@ -1,7 +1,7 @@
 use std::{ops::Range, process::ExitCode, sync::Arc, time::Duration};
 
 use nanocode::{
-    ClaudeClient, Nanocode, NanocodeError, PromptRequest, Tools,
+    ClaudeClient, ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools,
     antigravity::GoogleBuilder,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     pi::{AnthropicEndpoint, PiBuilder, PiExtract, PiHarness},
@@ -18,6 +18,9 @@ use crate::{
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000d1c01";
+const FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c02";
+const BARE_FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c03";
+const LATEST_FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c04";
 const BASE_URL: &str = "http://model.sim/v1";
 const PI_MODEL: &str = "claude-haiku-5-5";
 const GEMINI_MODEL: &str = "gemini-4-neon";
@@ -27,12 +30,14 @@ const THIRD: &str = "You keep the ledger.\nPINLINE_C keep entries dated.\nAnswer
 const FOURTH: &str = "You keep the ledger.\nPINLINE_D keep entries signed.\nAnswer in one word.";
 const FIFTH: &str = "You keep the ledger.\nPINLINE_E keep entries audited.\nAnswer in one word.";
 const SIXTH: &str = "You keep the ledger.\nPINLINE_F keep entries indexed.\nAnswer in one word.";
+const SEVENTH: &str = "You keep the ledger.\nPINLINE_G keep entries sealed.\nAnswer in one word.";
 const FIRST_MARK: &str = "PINLINE_A";
 const SECOND_MARK: &str = "PINLINE_B";
 const THIRD_MARK: &str = "PINLINE_C";
 const FOURTH_MARK: &str = "PINLINE_D";
 const FIFTH_MARK: &str = "PINLINE_E";
 const SIXTH_MARK: &str = "PINLINE_F";
+const SEVENTH_MARK: &str = "PINLINE_G";
 const FINGERPRINT: &str = r#"{"exact_instructions":false,"no_subagents":null,"disable_background_tasks_tool":null,"web_fetch_command":null,"web_search_command":null,"load_project_instructions":false,"load_user_settings":false,"python_only":null,"shell_commands":"background"}"#;
 const REPLY: &str = "<summary>done</summary>";
 const CODEX_COMPACTION: &str = "\"type\":\"compaction_trigger\"";
@@ -63,6 +68,8 @@ pub enum PromptPinMutation {
     PiSettingsChangeKeepsPin,
     FingerprintMapOrder,
     RepinWithoutSettings,
+    ClaudeForkDropsTemplate,
+    ClaudeLatestForkDropsTemplate,
 }
 
 impl PromptPinMutation {
@@ -86,6 +93,8 @@ impl PromptPinMutation {
         Self::PiSettingsChangeKeepsPin,
         Self::FingerprintMapOrder,
         Self::RepinWithoutSettings,
+        Self::ClaudeForkDropsTemplate,
+        Self::ClaudeLatestForkDropsTemplate,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -110,6 +119,8 @@ impl PromptPinMutation {
             Self::PiSettingsChangeKeepsPin => "pi_settings_change_keeps_pin",
             Self::FingerprintMapOrder => "fingerprint_map_order",
             Self::RepinWithoutSettings => "repin_without_settings",
+            Self::ClaudeForkDropsTemplate => "claude_fork_drops_template",
+            Self::ClaudeLatestForkDropsTemplate => "claude_latest_fork_drops_template",
         }
     }
 
@@ -133,6 +144,10 @@ impl PromptPinMutation {
             Self::ClaudeCompactionKeepsPin => nanocode::claude::sim::Mutation::CompactionKeepsPin,
             Self::ClaudeSettingsChangeKeepsPin => {
                 nanocode::claude::sim::Mutation::SettingsChangeKeepsPin
+            }
+            Self::ClaudeForkDropsTemplate => nanocode::claude::sim::Mutation::ForkDropsTemplate,
+            Self::ClaudeLatestForkDropsTemplate => {
+                nanocode::claude::sim::Mutation::LatestForkDropsTemplate
             }
             _ => nanocode::claude::sim::Mutation::None,
         });
@@ -232,6 +247,40 @@ impl Wire {
     fn last(&self) -> Option<Value> {
         self.bodies.read(|bodies| bodies.last().cloned())
     }
+
+    fn summary_differs(&self, live: usize, summary: usize) -> Option<String> {
+        self.bodies.read(|bodies| {
+            let (Some(live), Some(summary)) = (bodies.get(live), bodies.get(summary)) else {
+                return Some("no summary followed the live request".to_owned());
+            };
+            if summary["compaction"]["type"] != "summarize" {
+                return Some("the live request was not followed by a summary".to_owned());
+            }
+            for key in ["model", "system", "tools", "thinking", "output_config"] {
+                if live[key] != summary[key] {
+                    return Some(format!(
+                        "{key}: {}",
+                        differ(&live[key].to_string(), &summary[key].to_string())
+                    ));
+                }
+            }
+            let (live, summary) = (unmarked(live), unmarked(summary));
+            (live.is_empty() || !summary.starts_with(&live)).then(|| "messages".to_owned())
+        })
+    }
+}
+
+fn unmarked(body: &Value) -> Vec<Value> {
+    let mut messages = body["messages"].as_array().cloned().unwrap_or_default();
+    for block in messages
+        .iter_mut()
+        .filter_map(|message| message["content"].as_array_mut())
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        block.remove("cache_control");
+    }
+    messages
 }
 
 fn claude_streamed(sse: String) -> HttpResponse {
@@ -545,15 +594,21 @@ fn runtime(
 async fn spawn(
     runtime: &Nanocode,
     backend: Backend,
+    session: &str,
+    thinking: Option<Thinking>,
 ) -> Result<(nanocode::Agent, nanocode::AgentEvents), NanocodeError> {
-    let spawn = runtime.spawn().session_id(SESSION);
+    let spawn = runtime.spawn().session_id(session);
     match backend {
         Backend::Claude => {
-            spawn
+            let spawn = spawn
                 .backend::<nanocode::Claude>()
-                .model(nanocode::ClaudeModel::Haiku55)
-                .build()
-                .await
+                .model(nanocode::ClaudeModel::Haiku55);
+            match thinking {
+                Some(thinking) => spawn.thinking(thinking),
+                None => spawn,
+            }
+            .build()
+            .await
         }
         Backend::Codex => {
             spawn
@@ -659,9 +714,51 @@ struct Harness<'a> {
     backend: Backend,
     wire: &'a Arc<Wire>,
     gates: &'a Arc<MemoryGates>,
+    session: &'a str,
+    thinking: Option<Thinking>,
 }
 
 impl Harness<'_> {
+    async fn fork(&self, request: ForkRequest, child: &str) -> Result<(), String> {
+        let facts = facts(self.backend, self.gates);
+        let runtime = runtime(
+            self.backend,
+            self.wire,
+            Arc::clone(&facts),
+            SIXTH,
+            true,
+            nanocode_home::SessionSettings::default(),
+        )?;
+        let (agent, events) = spawn(&runtime, self.backend, self.session, self.thinking)
+            .await
+            .map_err(|error| format!("open the source of {child}: {error}"))?;
+        drop(events);
+        let (forked, events) = agent
+            .fork(request.session_id(child))
+            .await
+            .map_err(|error| format!("fork {child}: {error}"))?;
+        drop(events);
+        forked
+            .flush()
+            .await
+            .map_err(|error| format!("flush {child}: {error}"))?;
+        facts
+            .log(child)
+            .ack()
+            .await
+            .map_err(|error| format!("ack {child}: {error}"))?;
+        for agent in [forked, agent] {
+            agent
+                .shutdown()
+                .await
+                .map_err(|error| format!("shutdown around {child}: {error}"))?;
+        }
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| format!("shutdown runtime: {error}"))
+    }
+
     async fn turn(
         &self,
         instructions: &str,
@@ -680,13 +777,13 @@ impl Harness<'_> {
             audit,
             settings,
         )?;
-        let (agent, events) = spawn(&runtime, backend)
+        let (agent, events) = spawn(&runtime, backend, self.session, self.thinking)
             .await
             .map_err(|error| format!("open {index}: {error}"))?;
         drop(events);
         if index == 0 {
             facts
-                .log(SESSION)
+                .log(self.session)
                 .claim()
                 .await
                 .map_err(|error| format!("claim: {error}"))?;
@@ -739,7 +836,7 @@ impl Harness<'_> {
             .await
             .map_err(|error| format!("flush: {error}"))?;
         facts
-            .log(SESSION)
+            .log(self.session)
             .ack()
             .await
             .map_err(|error| format!("ack: {error}"))?;
@@ -769,6 +866,8 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         backend,
         wire,
         gates: &gates,
+        session: SESSION,
+        thinking: None,
     };
     let mut ran = Ran {
         wrong: Vec::new(),
@@ -951,7 +1050,78 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
     if ran.wrong.len() == wrong {
         ran.repins += 1;
     }
+    if backend == Backend::Claude {
+        forked(&harness, &mut ran).await?;
+    }
     Ok(ran)
+}
+
+async fn forked(harness: &Harness<'_>, ran: &mut Ran) -> Result<(), String> {
+    let live = harness
+        .wire
+        .calls()
+        .checked_sub(1)
+        .ok_or("no live request before the fork")?;
+    let wrong = ran.wrong.len();
+    for (kind, request, session, index) in [
+        ("compactable", ForkRequest::compactable(), FORK, 11),
+        ("latest", ForkRequest::latest(), LATEST_FORK, 14),
+    ] {
+        harness.fork(request, session).await?;
+        let child = Harness {
+            session,
+            thinking: Some(Thinking::Low),
+            ..*harness
+        };
+        let summary = harness.wire.calls();
+        let compacted = child
+            .turn(
+                SEVENTH,
+                false,
+                index,
+                Compaction::Manual,
+                nanocode_home::SessionSettings::default(),
+            )
+            .await?;
+        ran.opens += 1;
+        if let Some(difference) = harness.wire.summary_differs(live, summary) {
+            ran.wrong.push(format!(
+                "a stored {kind} fork's summary differs from its source's last request: {difference}"
+            ));
+        }
+        if !compacted.prefix.contains(SEVENTH_MARK) || compacted.prefix.contains(FIFTH_MARK) {
+            ran.wrong.push(format!(
+                "a stored {kind} fork compacted and kept its source's instructions"
+            ));
+        }
+    }
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::ForkDropsTemplate);
+    let bare = harness.fork(ForkRequest::compactable(), BARE_FORK).await;
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    bare?;
+    let child = Harness {
+        session: BARE_FORK,
+        thinking: Some(Thinking::Low),
+        ..*harness
+    };
+    let compacted = child
+        .turn(
+            SEVENTH,
+            false,
+            12,
+            Compaction::Manual,
+            nanocode_home::SessionSettings::default(),
+        )
+        .await?;
+    ran.opens += 1;
+    if !compacted.prefix.contains(SEVENTH_MARK) {
+        ran.wrong
+            .push("a fork stored without a template compacted without instructions".to_owned());
+    }
+    if ran.wrong.len() == wrong {
+        ran.compactions += 3;
+    }
+    Ok(())
 }
 
 fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<(Ran, usize), String> {

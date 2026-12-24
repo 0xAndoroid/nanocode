@@ -113,6 +113,26 @@ struct Owner {
     wire_seed: Option<Arc<[u8]>>,
     wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
     skip_close_snapshot: bool,
+    inherited: Option<super::ClaudeDecision>,
+}
+
+pub(crate) struct Boundary {
+    pub(crate) restored: super::Restored,
+    pub(crate) template: Option<super::ClaudeDecision>,
+}
+
+impl Boundary {
+    fn of(folded: &Folded<ClaudeFold>) -> Self {
+        Self {
+            restored: folded.state().restored(),
+            template: sent_template(folded.state()),
+        }
+    }
+}
+
+fn sent_template(fold: &ClaudeFold) -> Option<super::ClaudeDecision> {
+    fold.template_since(&ClaudeFold::default())
+        .filter(|head| matches!(head, super::ClaudeDecision::Rendering { .. }))
 }
 
 fn store_error(error: crate::durability_rt::StoreError) -> NanocodeError {
@@ -567,6 +587,7 @@ impl ClaudeFacts {
             wire_seed: None,
             wire_body: None,
             skip_close_snapshot: false,
+            inherited: None,
         };
         Ok(Self {
             initial: nanocode_sync::Slot::new(Some(owner)),
@@ -636,7 +657,7 @@ impl ClaudeFacts {
         self.commit(decided(self.facts_only, turn, decision)?).await
     }
 
-    pub(crate) async fn fork_boundary(&self) -> Result<Option<super::Restored>> {
+    pub(crate) async fn fork_boundary(&self) -> Result<Option<Boundary>> {
         self.run(move |owner| {
             Box::pin(async move {
                 let boundary = Folded::<ClaudeFold>::before_incomplete_turn_by(
@@ -645,13 +666,13 @@ impl ClaudeFacts {
                 )
                 .await
                 .map_err(store_error)?;
-                Ok(boundary.map(|fold| fold.state().restored()))
+                Ok(boundary.as_ref().map(Boundary::of))
             })
         })
         .await?
     }
 
-    pub(crate) async fn compactable_seed(&self) -> Result<Option<super::Restored>> {
+    pub(crate) async fn compactable_seed(&self) -> Result<Option<Boundary>> {
         self.run(move |owner| {
             Box::pin(async move {
                 let folded = match Folded::<ClaudeFold>::before_incomplete_turn_by(
@@ -669,10 +690,19 @@ impl ClaudeFacts {
                         .await
                         .map_err(store_error)?,
                 };
-                Ok(Some(folded.state().restored()))
+                Ok(Some(Boundary::of(&folded)))
             })
         })
         .await?
+    }
+
+    pub(crate) async fn sent_template(&self) -> Result<Option<super::ClaudeDecision>> {
+        self.read(sent_template).await
+    }
+
+    pub(crate) async fn inherit(&self, template: super::ClaudeDecision) -> Result<()> {
+        self.run(move |owner| Box::pin(async move { owner.inherited = Some(template) }))
+            .await
     }
 
     pub(crate) async fn seed(&self, checkpoint: Box<serde_json::value::RawValue>) -> Result<()> {
@@ -684,6 +714,7 @@ impl ClaudeFacts {
                     let seed = ClaudeFold::seeded(&checkpoint)
                         .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?
                         .into_iter()
+                        .chain(owner.inherited.take())
                         .map(|decision| decided(true, &turn, decision))
                         .collect::<Result<Vec<_>>>()?;
                     if !seed.is_empty() {

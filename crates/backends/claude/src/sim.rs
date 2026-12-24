@@ -176,6 +176,8 @@ pub enum Mutation {
     ImageElisionClaimsSeen,
     ManualCompactionKeepsOpen,
     WithheldInputSilent,
+    ForkDropsTemplate,
+    LatestForkDropsTemplate,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
