@@ -38,8 +38,16 @@ impl ImageWindow {
     }
 
     #[must_use]
+    pub const fn image_bytes(self) -> Option<usize> {
+        match self.bytes {
+            Some(bytes) => Some(bytes / Self::IMAGES_PER_BUDGET),
+            None => None,
+        }
+    }
+
+    #[must_use]
     pub fn bound(self, data: &str) -> Option<Result<(String, &'static str), &'static str>> {
-        let budget = self.bytes? / Self::IMAGES_PER_BUDGET;
+        let budget = self.image_bytes()?;
         (data.len() > budget).then(|| crate::bound_base64(data, budget))
     }
 

@@ -4593,7 +4593,6 @@ struct State {
     auto_compact_window_tokens: Option<u64>,
     auto_compact_token_limit: Atom<Option<u64>>,
     images: ImageHistory,
-    blob_sizes: Atom<HashMap<String, usize>>,
     elided_memo: Atom<HashMap<u64, HistoryMessage>>,
     workspace: String,
     workspace_resolver: Option<WorkspaceResolver>,
@@ -5744,7 +5743,6 @@ enum CompactionBoundary {
 
 struct SideRender {
     cache: crate::WireCache,
-    blob_sizes: Atom<HashMap<String, usize>>,
     elided_memo: Atom<HashMap<u64, HistoryMessage>>,
 }
 

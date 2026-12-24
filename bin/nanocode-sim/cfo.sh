@@ -1181,6 +1181,7 @@ default_table='
 1 canary_prompt_cache_codex_interrupted_result_dropped canary:8 --scenario prompt_cache --mutation codex_interrupted_result_dropped
 1 canary_prompt_cache_codex_splice_keeps_round canary:8 --scenario prompt_cache --mutation codex_splice_keeps_round
 1 canary_prompt_cache_codex_stopped_turn_interrupted canary:8 --scenario prompt_cache --mutation codex_stopped_turn_interrupted
+1 canary_prompt_cache_codex_stored_image_size_uses_url_len canary:8 --scenario prompt_cache --mutation codex_stored_image_size_uses_url_len
 1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
 1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant

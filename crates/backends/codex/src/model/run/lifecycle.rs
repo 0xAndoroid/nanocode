@@ -402,10 +402,12 @@ impl ModelRun {
             profile.logical_turn(),
             self.defaults,
             &sent_history(
+                &self.images,
                 &session.conversation.managed.generation_request(),
                 self.model,
                 &self.config,
-            ),
+            )
+            .await?,
             matches!(phase, Some(CompactionPhase::PreTurn)),
             crate::durability::CutTemplate {
                 snapshot: Self::checkpoint_from_session(
@@ -755,7 +757,7 @@ impl ModelRun {
                 model.wire_thinking(effort.effort),
             ));
         }
-        let history = sent_history(&history, model, &self.config);
+        let history = sent_history(&self.images, &history, model, &self.config).await?;
         let started_at = Instant::now();
         self.stats.compactions += 1;
         self.events.emit(
@@ -821,8 +823,8 @@ impl ModelRun {
             } else {
                 let mut history = history;
                 let success = loop {
-                    let request = build(&inline_images(&images, history.clone()).await?, local)
-                        .with_input_trace(trace.clone());
+                    let sent = inline_images(&images, history.clone(), model).await?;
+                    let request = build(&sent, local).with_input_trace(trace.clone());
                     match self.client.execute(request).instrument(span.clone()).await {
                         Ok(success) => break success,
                         Err(error) => {

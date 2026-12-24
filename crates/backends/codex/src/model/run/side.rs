@@ -78,10 +78,16 @@ impl ModelCheckpoint {
                 text: side_question_prompt(question).into_boxed_str(),
             }],
         )]);
-        let history = sent_history(&conversation.managed.generation_request(), model, config);
+        let history = sent_history(
+            images,
+            &conversation.managed.generation_request(),
+            model,
+            config,
+        )
+        .await?;
         let request = factory.generation(
             1,
-            &inline_images(images, history).await?,
+            &inline_images(images, history, model).await?,
             model,
             conversation.reasoning.request_effort(
                 model,

@@ -1,6 +1,9 @@
 pub use nanocode_image::*;
 
-use nanocode_durability_core::{BlobUrl, StoreError};
+use std::sync::Arc;
+
+use nanocode_durability_core::{BlobUrl, StoreError, base64_data_url};
+use nanocode_sync::AtomMap;
 use nanocode_types_core::{
     PromptInput, UserInput,
     responses::ContentItem,
@@ -13,6 +16,13 @@ pub use nanocode_durability_core::SharedBlobStore;
 pub struct ImageHistory {
     blobs: Option<SharedBlobStore>,
     inlined: bool,
+    sizes: Arc<StoredSizes>,
+}
+
+#[derive(Default)]
+struct StoredSizes {
+    stored: AtomMap<String, usize>,
+    bounded: AtomMap<(String, usize), Result<usize, &'static str>>,
 }
 
 impl std::fmt::Debug for ImageHistory {
@@ -60,13 +70,59 @@ impl ImageHistory {
         blob.load_data_url(store.as_ref()).await.map(Some)
     }
 
+    pub async fn stored_size(&self, url: &str) -> Result<Option<usize>, StoreError> {
+        if !BlobUrl::is_blob_url(url) {
+            return Ok(None);
+        }
+        if let Some(size) = self.sizes.stored.get(url) {
+            return Ok(Some(size));
+        }
+        let loaded = self.inline(url).await?;
+        let Some((_, data)) = loaded.as_deref().and_then(base64_data_url) else {
+            return Ok(None);
+        };
+        self.sizes.stored.insert(url.to_owned(), data.len());
+        Ok(Some(data.len()))
+    }
+
+    pub async fn bounded_size(
+        &self,
+        window: ImageWindow,
+        url: &str,
+    ) -> Result<Option<Result<usize, &'static str>>, StoreError> {
+        let Some(stored) = self.stored_size(url).await? else {
+            return Ok(None);
+        };
+        let Some(limit) = window.image_bytes().filter(|limit| stored > *limit) else {
+            return Ok(Some(Ok(stored)));
+        };
+        let key = (url.to_owned(), limit);
+        if let Some(size) = self.sizes.bounded.get(&key) {
+            return Ok(Some(size));
+        }
+        let loaded = self.inline(url).await?;
+        let Some((_, data)) = loaded.as_deref().and_then(base64_data_url) else {
+            return Ok(None);
+        };
+        let size = window.bound(data).map_or(Ok(data.len()), |bounded| {
+            bounded.map(|(data, _)| data.len())
+        });
+        self.sizes.bounded.insert(key, size);
+        Ok(Some(size))
+    }
+
     pub async fn store(&self, url: &str) -> Result<Option<String>, StoreError> {
         let Some(store) = self.blobs.as_ref().filter(|_| !self.inlined) else {
             return Ok(None);
         };
-        Ok(BlobUrl::store_data_url(store.as_ref(), url)
-            .await?
-            .map(|blob| blob.to_string()))
+        let Some(blob) = BlobUrl::store_data_url(store.as_ref(), url).await? else {
+            return Ok(None);
+        };
+        let blob = blob.to_string();
+        if let Some((_, data)) = base64_data_url(url) {
+            self.sizes.stored.insert(blob.clone(), data.len());
+        }
+        Ok(Some(blob))
     }
 
     pub async fn store_prompt(&self, input: &mut PromptInput) -> Result<(), StoreError> {

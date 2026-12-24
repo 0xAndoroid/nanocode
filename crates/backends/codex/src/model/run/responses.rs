@@ -132,7 +132,7 @@ impl ModelRun {
         let reasoning_mode = self.config.reasoning_mode;
         let service_tier = self.service_tier;
         let request_history = conversation.managed.generation_request();
-        let sent = sent_history(&request_history, model, &self.config);
+        let sent = sent_history(&self.images, &request_history, model, &self.config).await?;
         let previous_response_id = sent.previous_response_id();
         let started_at = Instant::now();
         self.stats.model_calls += 1;
@@ -286,7 +286,7 @@ impl ModelRun {
         } else {
             let network = async {
                 let mut current = sent.clone();
-                let request = build(&inline_images(&self.images, current.clone()).await?)
+                let request = build(&inline_images(&self.images, current.clone(), model).await?)
                     .with_input_trace(trace.clone());
                 let preparation_ns = elapsed_ns(started_at);
                 let mut outcome = self.client.execute(request).instrument(span.clone()).await;
@@ -305,8 +305,9 @@ impl ModelRun {
                         &mut files_omitted,
                     )
                 {
-                    let request = build(&inline_images(&self.images, current.clone()).await?)
-                        .with_input_trace(trace.clone());
+                    let request =
+                        build(&inline_images(&self.images, current.clone(), model).await?)
+                            .with_input_trace(trace.clone());
                     outcome = self.client.execute(request).instrument(span.clone()).await;
                 }
                 let mut cut = Vec::new();
@@ -329,8 +330,9 @@ impl ModelRun {
                     } else {
                         break;
                     }
-                    let request = build(&inline_images(&self.images, current.clone()).await?)
-                        .with_input_trace(trace.clone());
+                    let request =
+                        build(&inline_images(&self.images, current.clone(), model).await?)
+                            .with_input_trace(trace.clone());
                     outcome = self.client.execute(request).instrument(span.clone()).await;
                 }
                 if self.config.headless_tuning()
@@ -359,8 +361,9 @@ impl ModelRun {
                             nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
                         )],
                     ));
-                    let request = build(&inline_images(&self.images, current.clone()).await?)
-                        .with_input_trace(trace.clone());
+                    let request =
+                        build(&inline_images(&self.images, current.clone(), model).await?)
+                            .with_input_trace(trace.clone());
                     outcome = self.client.execute(request).instrument(span.clone()).await;
                 }
                 images_omitted &= outcome.is_ok();
@@ -927,19 +930,22 @@ pub(super) fn record_model_response(span: &nanocode_trace::Span, response: &Turn
     );
 }
 
-pub(super) fn sent_history(
+pub(super) async fn sent_history(
+    images: &ImageHistory,
     history: &RequestHistory,
     model: Model,
     config: &ModelConfig,
-) -> RequestHistory {
-    let sent = evict_images(history, model);
+) -> Result<RequestHistory> {
+    let sent = evict_images(images, history, model).await?;
     let sent = evict_audio(&sent, config);
     let sent = evict_files(&sent, config);
-    if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
-        omit_reasoning(&sent)
-    } else {
-        sent
-    }
+    Ok(
+        if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
+            omit_reasoning(&sent)
+        } else {
+            sent
+        },
+    )
 }
 
 fn omit_reasoning(history: &RequestHistory) -> RequestHistory {

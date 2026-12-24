@@ -332,9 +332,9 @@ pub(super) fn request_response<'a>(
 
         let policy = state.render_policy();
         let main = matches!(context.scope, WireScope::Main(_));
-        let (cache, blob_sizes, memo_store) = match context.scope {
-            WireScope::Main(_) => (&state.wire_cache, &state.blob_sizes, &state.elided_memo),
-            WireScope::Side(side) => (&side.cache, &side.blob_sizes, &side.elided_memo),
+        let (cache, memo_store) = match context.scope {
+            WireScope::Main(_) => (&state.wire_cache, &state.elided_memo),
+            WireScope::Side(side) => (&side.cache, &side.elided_memo),
         };
         let stored = if crate::sim::mutated(crate::sim::Mutation::ImageElisionIncludesRequestOnly) {
             messages
@@ -392,7 +392,7 @@ pub(super) fn request_response<'a>(
                 &elision,
             )
             .await?;
-        images::hydrate_blob_sizes(&state.images, &cleared.sent, blob_sizes).await?;
+        let blob_sizes = images::stored_sizes(&state.images, &cleared.sent).await?;
         let window = request_images(&request.model, state.context_window_tokens);
         let render = Render {
             images: match client.first_party() {
@@ -401,7 +401,7 @@ pub(super) fn request_response<'a>(
             },
             cache,
             profile: client.wire_profile(),
-            blob_sizes: Some(blob_sizes),
+            blob_sizes: Some(&blob_sizes),
             elided_memo: Some(memo_store),
         };
         let prefix = context.compaction.map_or(Prefix::Live, Prefix::Compaction);
@@ -1349,7 +1349,7 @@ pub(super) struct Render<'a> {
     images: ImageWindow,
     cache: &'a crate::WireCache,
     profile: crate::WireProfile<'a>,
-    blob_sizes: Option<&'a Atom<HashMap<String, usize>>>,
+    blob_sizes: Option<&'a HashMap<String, usize>>,
     elided_memo: Option<&'a Atom<HashMap<u64, HistoryMessage>>>,
 }
 
@@ -1470,12 +1470,11 @@ impl Render<'_> {
         let openai = crate::openai_responses::is_openai_model(&request.model);
         let subscription = self.profile.uses_subscription() && !openai;
         self.apply_elision(&mut cleared, stored, elision, memo);
-        let sizes = self.blob_sizes.map(|sizes| sizes.read(Clone::clone));
         let (sent, kept, total, evicted) = images::evict_images_cached_with(
             self.images,
             cleared.sent,
             Some(self.cache),
-            sizes.as_ref(),
+            self.blob_sizes,
         );
         cleared.sent = sent;
         if evicted > 0 {

@@ -34,6 +34,7 @@ fn images(item: &ResponseItem) -> Vec<&str> {
     }
 }
 
+#[derive(Clone)]
 enum Rewrite {
     Omit(String),
     Inline(Box<str>),
@@ -111,27 +112,54 @@ fn bound(limit: ImageWindow, image: &str) -> Option<Rewrite> {
     })
 }
 
-pub(super) fn evict_images(history: &RequestHistory, model: Model) -> RequestHistory {
+async fn sized(
+    store: &ImageHistory,
+    limit: ImageWindow,
+    image: &str,
+) -> Result<(usize, Option<Rewrite>)> {
+    if limit.image_bytes().is_some()
+        && !crate::sim::mutated(crate::sim::Mutation::StoredImageSizeUsesUrlLen)
+        && let Some(size) = store
+            .bounded_size(limit, image)
+            .await
+            .map_err(agent_store_error)?
+    {
+        return Ok(match size {
+            Ok(size) => (size, None),
+            Err(text) => (0, Some(Rewrite::Omit(text.to_owned()))),
+        });
+    }
+    let data_len = |image: &str| base64_data_url(image).map_or(image.len(), |(_, data)| data.len());
+    let bounded = bound(limit, image);
+    let size = match &bounded {
+        Some(Rewrite::Inline(url)) => data_len(url),
+        Some(Rewrite::Omit(_)) => 0,
+        None => data_len(image),
+    };
+    Ok((size, bounded))
+}
+
+pub(super) async fn evict_images(
+    store: &ImageHistory,
+    history: &RequestHistory,
+    model: Model,
+) -> Result<RequestHistory> {
     let limit = request_images(model);
     let full = history.full();
     let (_, start) = full.images_before(full.len());
     let (sent_before, _) = full.images_before(history.incremental_start());
     let Some(start) = start else {
-        return history.clone();
+        return Ok(history.clone());
     };
-    let mut bounded: Vec<_> = full
-        .iter_from(start)
-        .flat_map(images)
-        .map(|image| (image.len(), bound(limit, image)))
-        .collect();
-    let sizes: Vec<usize> = bounded
-        .iter()
-        .map(|(size, bounded)| match bounded {
-            Some(Rewrite::Inline(url)) => url.len(),
-            Some(Rewrite::Omit(_)) => 0,
-            None => *size,
-        })
-        .collect();
+    let mut sizes = Vec::new();
+    let mut bounded = Vec::new();
+    for item in full.iter_from(start) {
+        for image in images(item) {
+            let (size, rewrite) = sized(store, limit, image).await?;
+            sizes.push(size);
+            bounded.push(rewrite);
+        }
+    }
     let evictions = limit.evictions(&sizes, std::iter::repeat_n(1, sizes.len()));
     let evicted = evictions.evicted();
     let mut ordinal = 0;
@@ -144,7 +172,7 @@ pub(super) fn evict_images(history: &RequestHistory, model: Model) -> RequestHis
                 let rewrite = evictions
                     .omitted(ordinal, image)
                     .map(Rewrite::Omit)
-                    .or_else(|| bounded[ordinal].1.take());
+                    .or_else(|| bounded[ordinal].take());
                 ordinal += 1;
                 changed |= rewrite.is_some();
                 rewrite
@@ -153,12 +181,12 @@ pub(super) fn evict_images(history: &RequestHistory, model: Model) -> RequestHis
         })
         .collect();
     if !changed {
-        return history.clone();
+        return Ok(history.clone());
     }
     let continued = limit.evicted_sizes(&sizes[..sent_before.min(sizes.len())]) == evicted;
     let mut sent = history.clone();
     sent.replace_from(start, replacement, continued);
-    sent
+    Ok(sent)
 }
 
 pub(super) fn omit_images(history: &RequestHistory) -> Option<RequestHistory> {
@@ -182,9 +210,11 @@ pub(super) fn omit_images(history: &RequestHistory) -> Option<RequestHistory> {
 }
 
 pub(super) async fn inline_images(
-    limit: &ImageHistory,
+    store: &ImageHistory,
     history: RequestHistory,
+    model: Model,
 ) -> Result<RequestHistory> {
+    let limit = request_images(model);
     let full = history.full();
     let (_, Some(first)) = full.images_before(full.len()) else {
         return Ok(history);
@@ -197,11 +227,13 @@ pub(super) async fn inline_images(
             if loaded.contains_key(url) {
                 continue;
             }
-            let Some(data) = limit.inline(url).await.map_err(agent_store_error)? else {
+            let Some(data) = store.inline(url).await.map_err(agent_store_error)? else {
                 continue;
             };
             start.get_or_insert(index);
-            loaded.insert(url.to_owned(), data.into_boxed_str());
+            let sent =
+                bound(limit, &data).unwrap_or_else(|| Rewrite::Inline(data.into_boxed_str()));
+            loaded.insert(url.to_owned(), sent);
         }
     }
     let Some(start) = start else {
@@ -211,9 +243,7 @@ pub(super) async fn inline_images(
         .iter_from(start)
         .cloned()
         .map(|mut item| {
-            rewrite(&mut item, |url| {
-                loaded.get(url).cloned().map(Rewrite::Inline)
-            });
+            rewrite(&mut item, |url| loaded.get(url).cloned());
             item
         })
         .collect();

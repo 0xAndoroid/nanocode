@@ -89,6 +89,7 @@ pub enum PromptCacheMutation {
     CodexInterruptedResultDropped,
     CodexSpliceKeepsRound,
     CodexStoppedTurnInterrupted,
+    CodexStoredImageSizeUsesUrlLen,
     AgyResumeRebuildsPrefix,
     AgyForkPrefixDiverges,
     AgySubscriptionSessionConstant,
@@ -197,6 +198,7 @@ impl PromptCacheMutation {
         Self::CodexInterruptedResultDropped,
         Self::CodexSpliceKeepsRound,
         Self::CodexStoppedTurnInterrupted,
+        Self::CodexStoredImageSizeUsesUrlLen,
         Self::AgyResumeRebuildsPrefix,
         Self::AgyForkPrefixDiverges,
         Self::AgySubscriptionSessionConstant,
@@ -343,6 +345,7 @@ impl PromptCacheMutation {
             Self::CodexInterruptedResultDropped => "codex_interrupted_result_dropped",
             Self::CodexSpliceKeepsRound => "codex_splice_keeps_round",
             Self::CodexStoppedTurnInterrupted => "codex_stopped_turn_interrupted",
+            Self::CodexStoredImageSizeUsesUrlLen => "codex_stored_image_size_uses_url_len",
             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
@@ -730,6 +733,11 @@ impl PromptCacheMutation {
             Self::CodexSpliceKeepsRound => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::SpliceKeepsRound,
+                );
+            }
+            Self::CodexStoredImageSizeUsesUrlLen => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::StoredImageSizeUsesUrlLen,
                 );
             }
             Self::CodexStoppedTurnInterrupted => {

@@ -733,7 +733,6 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             true => builder.images.inlined(),
             false => builder.images,
         },
-        blob_sizes: Atom::default(),
         elided_memo: Atom::default(),
         session_id,
         session_context: Arc::clone(&context),

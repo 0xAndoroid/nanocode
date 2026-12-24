@@ -190,11 +190,10 @@ pub(super) fn call_tool<'a>(
             }
         };
         let tool_duration_ns = u64::try_from(nanocode_platform::elapsed(began).as_nanos()).ok();
-        images::prepare_tool_images_tracking(
+        images::prepare_tool_images(
             &mut content,
             crate::prompt::ImageResolution::of(&cursor.template.model),
             &state.images,
-            Some(&state.blob_sizes),
         )
         .await?;
         let structured_result = structured_result.filter(|value| {

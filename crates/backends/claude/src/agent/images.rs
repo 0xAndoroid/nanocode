@@ -6,7 +6,6 @@ use crate::{
     prompt::{IMAGE_UNPROCESSABLE, IMAGE_URL_UNSUPPORTED, ImageResolution, prepare_base64},
 };
 use nanocode_agent_core::NanocodeError;
-use nanocode_sync::Atom;
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use serde_json::{Value, json};
 
@@ -16,15 +15,6 @@ pub(super) async fn prepare_tool_images(
     content: &mut ToolResultContent,
     resolution: ImageResolution,
     images: &ImageHistory,
-) -> Result<(), NanocodeError> {
-    prepare_tool_images_tracking(content, resolution, images, None).await
-}
-
-pub(super) async fn prepare_tool_images_tracking(
-    content: &mut ToolResultContent,
-    resolution: ImageResolution,
-    images: &ImageHistory,
-    blob_sizes: Option<&Atom<HashMap<String, usize>>>,
 ) -> Result<(), NanocodeError> {
     let blocks = match content {
         ToolResultContent::Text(text) => {
@@ -77,14 +67,7 @@ pub(super) async fn prepare_tool_images_tracking(
                             .await
                             .map_err(agent_store_error)?
                         {
-                            Some(blob) => {
-                                if let Some(sizes) = blob_sizes {
-                                    sizes.update(|map| {
-                                        map.insert(blob.clone(), data.len());
-                                    });
-                                }
-                                json!({"type": "url", "url": blob})
-                            }
+                            Some(blob) => json!({"type": "url", "url": blob}),
                             None => {
                                 json!({"type": "base64", "media_type": media_type, "data": data})
                             }
@@ -128,13 +111,10 @@ fn image_source_bytes(source: &Value, blob_sizes: Option<&HashMap<String, usize>
         Some("base64") => source["data"].as_str().map_or(0, str::len),
         Some("url") => {
             let url = source["url"].as_str().unwrap_or_default();
-            if !crate::sim::mutated(crate::sim::Mutation::BlobImageSizeUsesUrlLen)
-                && BlobUrl::is_blob_url(url)
-                && let Some(size) = blob_sizes.and_then(|sizes| sizes.get(url)).copied()
-            {
-                return size;
-            }
-            url.len()
+            blob_sizes
+                .and_then(|sizes| sizes.get(url))
+                .copied()
+                .unwrap_or(url.len())
         }
         _ => 0,
     }
@@ -149,53 +129,34 @@ fn message_image_sizes(
         .collect()
 }
 
-pub(super) async fn hydrate_blob_sizes(
+pub(super) async fn stored_sizes(
     images: &ImageHistory,
     messages: &[HistoryMessage],
-    blob_sizes: &Atom<HashMap<String, usize>>,
-) -> Result<(), NanocodeError> {
+) -> Result<HashMap<String, usize>, NanocodeError> {
+    let mut sizes = HashMap::new();
     if crate::sim::mutated(crate::sim::Mutation::BlobImageSizeUsesUrlLen) {
-        return Ok(());
+        return Ok(sizes);
     }
-    let missing = {
-        let views = messages
-            .iter()
-            .filter(|message| message.image_count(image_total) > 0)
-            .map(HistoryMessage::view)
-            .collect::<Vec<_>>();
-        blob_sizes.read(|known| {
-            let mut missing = Vec::new();
-            for view in &views {
-                for source in image_sources(view) {
-                    if let Some(url) = source["url"].as_str().filter(|_| is_blob(source))
-                        && !known.contains_key(url)
-                        && !missing.iter().any(|existing| existing == url)
-                    {
-                        missing.push(url.to_owned());
-                    }
-                }
-            }
-            missing
-        })
-    };
-    if missing.is_empty() {
-        return Ok(());
+    let mut stored = Vec::new();
+    for message in messages
+        .iter()
+        .filter(|message| message.image_count(image_total) > 0)
+    {
+        stored.extend(
+            image_sources(&message.view())
+                .filter(|source| is_blob(source))
+                .filter_map(|source| source["url"].as_str().map(str::to_owned)),
+        );
     }
-    let mut resolved = Vec::with_capacity(missing.len());
-    for url in missing {
-        let inlined = images.inline(&url).await.map_err(agent_store_error)?;
-        if let Some((_, data)) = inlined.as_deref().and_then(base64_data_url) {
-            resolved.push((url, data.len()));
+    for url in stored {
+        if sizes.contains_key(&url) {
+            continue;
+        }
+        if let Some(size) = images.stored_size(&url).await.map_err(agent_store_error)? {
+            sizes.insert(url, size);
         }
     }
-    if !resolved.is_empty() {
-        blob_sizes.update(|known| {
-            for (url, size) in &resolved {
-                known.insert(url.clone(), *size);
-            }
-        });
-    }
-    Ok(())
+    Ok(sizes)
 }
 
 const fn tool_blocks(block: &ContentBlock) -> &[Value] {

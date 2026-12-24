@@ -2171,11 +2171,10 @@ impl State {
                     ));
                 }
             };
-            super::images::prepare_tool_images_tracking(
+            super::images::prepare_tool_images(
                 content,
                 crate::prompt::ImageResolution::of(&cursor.template.model),
                 &self.images,
-                Some(&self.blob_sizes),
             )
             .await?;
             self.restore_tasks(receipt.tasks).map_err(reopen)?;

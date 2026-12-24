@@ -36,12 +36,14 @@ use nanocode_backend_codex::{
     sim::prefix_key_for_sim,
 };
 use nanocode_durability::{
-    DurableAgentExt, DurableSession, SharedStore, StateStore,
+    DurableAgentExt, DurableSession, MemoryBlobStore, SharedStore, StateStore,
     facts::{DurableFold, Fact, Input, InputKind, ModelOut, OwnedFact},
 };
 use nanocode_gatelog::{AtRisk, Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_sync::Slot;
+use nanocode_sys::base64::STANDARD;
+use nanocode_tool_host::image::{Image, ImageHistory, Pixels, encode_png};
 use nanocode_tool_runtime::{
     Tool, ToolContext, ToolInput, ToolOutput, ToolResult,
     contract::{ToolOutputBody, ToolOutputContent},
@@ -80,6 +82,7 @@ pub fn run(
     check_anthropic_single_message_breakpoint(seed, digest, stats)?;
     check_child_inherits_parent_session_cache_key(seed, digest, stats)?;
     check_stored_ws_renewal_drops_continuation(seed, digest, stats)?;
+    check_stored_image_eviction(seed, digest, stats)?;
     check_pdf_input_file(seed, digest, stats)?;
     check_anthropic_pdf_document(seed, digest, stats)?;
     check_code_mode_view_pdf(seed, digest, stats)?;
@@ -2882,6 +2885,147 @@ fn check_pdf_input_file(
     }
     feed_bytes(digest, first.body.as_bytes());
     feed_bytes(digest, second.body.as_bytes());
+    stats.codex_checks += 1;
+    Ok(())
+}
+
+fn noise_image(rng: &mut Rng, width: u32, height: u32) -> Result<UserInput, String> {
+    let bytes = (width * height * 3) as usize;
+    let pixels = std::iter::repeat_with(|| rng.draw().to_le_bytes())
+        .flatten()
+        .take(bytes)
+        .collect();
+    let image =
+        Image::new(width, height, Pixels::Rgb8(pixels)).ok_or("noise image has no pixels")?;
+    Ok(UserInput::Image {
+        image_url: format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(encode_png(&image))
+        ),
+        detail: None,
+    })
+}
+
+fn sent_images(request: &RecordedHttpRequest) -> Vec<&str> {
+    input_items(request)
+        .iter()
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|part| match part["type"].as_str() {
+            Some("input_image") => part["image_url"].as_str(),
+            _ => part["text"]
+                .as_str()
+                .filter(|text| text.starts_with("[image omitted")),
+        })
+        .collect()
+}
+
+fn check_stored_image_eviction(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    const GATEWAY_IMAGE_BYTES: usize = 2_641_785;
+    let mut rng = Rng::derive(seed, "codex-check-stored-images");
+    let mut turns = Vec::new();
+    for small in [4, 5] {
+        let mut images = vec![noise_image(&mut rng, 800, 800)?];
+        for _ in 0..small {
+            images.push(noise_image(&mut rng, 300, 270)?);
+        }
+        turns.push(images);
+    }
+
+    let mut requests = Vec::new();
+    for stored in [false, true] {
+        let clock = Clock::new();
+        let wire = SimWire::new(Arc::clone(&clock));
+        for turn in 0..turns.len() {
+            wire.push_http(HttpPlan::ResponsesText {
+                response_id: format!("resp_stored_images_{turn}_{seed}"),
+                text: "seen".to_owned(),
+            });
+        }
+        let wire_run = Arc::clone(&wire);
+        let turns = turns.clone();
+        run_to_completion(seed ^ 0xb10b, &clock, async move {
+            let blobs = Arc::new(MemoryBlobStore::new());
+            let images = match stored {
+                true => ImageHistory::default().with_blob_store(Arc::clone(&blobs) as _),
+                false => ImageHistory::default(),
+            };
+            let (agent, _events) = CodexBuilder::new(
+                base_openai_https(
+                    &wire_run,
+                    Model::Custom(nanocode::CustomModel::new("sim-custom")),
+                    false,
+                )?,
+                crate::context(),
+            )
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .images(images)
+            .build()
+            .map_err(|err| format!("stored images agent build: {err}"))?;
+            let sent = turns.iter().map(Vec::len).sum::<usize>();
+            for (index, images) in turns.into_iter().enumerate() {
+                agent
+                    .prompt(
+                        PromptRequest::new(Prompt::content(images))
+                            .request_id(format!("stored-images-{index}")),
+                    )
+                    .await
+                    .map_err(|err| format!("stored images prompt: {err}"))?
+                    .result()
+                    .await
+                    .map_err(|err| format!("stored images turn: {err}"))?;
+            }
+            if stored && blobs.len() != sent {
+                return Err(format!(
+                    "stored images: {} of {sent} images reached the blob store",
+                    blobs.len()
+                ));
+            }
+            Ok(())
+        })?;
+        requests.push(wire.http_requests());
+    }
+
+    let [inline, stored] = requests.as_slice() else {
+        return Err("stored images: expected an inline and a stored run".to_owned());
+    };
+    let last = stored.last().ok_or("stored images: no request was sent")?;
+    let last = sent_images(last);
+    let bytes: usize = last
+        .iter()
+        .filter(|image| image.starts_with("data:"))
+        .map(|image| image.len())
+        .sum();
+    let omitted = last
+        .iter()
+        .filter(|image| image.contains("limit of 2.5 MiB of image data"))
+        .count();
+    if bytes > GATEWAY_IMAGE_BYTES || omitted == 0 {
+        return Err(format!(
+            "codex_stored_image_size_uses_url_len: a gateway request carried {bytes} bytes of stored images and omitted {omitted}"
+        ));
+    }
+    for (inline, stored) in inline.iter().zip(stored) {
+        let same = sent_images(inline)
+            .into_iter()
+            .zip(sent_images(stored))
+            .all(|(inline, stored)| {
+                inline == stored
+                    || inline.starts_with("[image omitted") && stored.starts_with("[image omitted")
+            });
+        if !same || sent_images(inline).len() != sent_images(stored).len() {
+            return Err(
+                "codex_stored_image_size_uses_url_len: stored images were not sent as the same images inline are"
+                    .to_owned(),
+            );
+        }
+        feed_bytes(digest, stored.body.as_bytes());
+    }
     stats.codex_checks += 1;
     Ok(())
 }

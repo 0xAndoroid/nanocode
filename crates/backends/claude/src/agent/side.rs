@@ -304,7 +304,6 @@ impl State {
         let messages = prepared?;
         let render = super::SideRender {
             cache: self.wire_cache.fresh_empty(),
-            blob_sizes: Default::default(),
             elided_memo: Default::default(),
         };
         let response = self
