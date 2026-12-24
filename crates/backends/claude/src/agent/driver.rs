@@ -421,6 +421,7 @@ fn compact_held(
                 &mut journal,
             )
             .await?;
+        state.keep_sent_prefix(&mut cursor.template).await?;
         state
             .stage_cursor(&mut cursor, context, &mut journal)
             .await?;

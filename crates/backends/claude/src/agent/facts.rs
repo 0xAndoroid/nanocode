@@ -522,6 +522,36 @@ impl State {
         Ok(())
     }
 
+    pub(super) async fn keep_sent_prefix(&self, template: &mut MessagesRequest) -> Result<()> {
+        let Some(facts) = self
+            .facts()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::SummaryRepins))
+        else {
+            return Ok(());
+        };
+        let model = template.model.clone();
+        let code_only = self.code_only;
+        let sent = facts
+            .read(move |fold| {
+                fold.template()
+                    .filter(|(sent, ..)| {
+                        sent.model == model
+                            && (durable::is_code_only_catalog(&sent.tools) == code_only
+                                || crate::sim::mutated(
+                                    crate::sim::Mutation::SummaryKeepsPythonCatalog,
+                                ))
+                    })
+                    .map(|(sent, ..)| (sent.system.clone(), sent.tools.clone()))
+            })
+            .await?;
+        if let Some((system, tools)) = sent {
+            template.system = system;
+            template.tools = tools;
+            template.apply_cache_ttl();
+        }
+        Ok(())
+    }
+
     pub(super) async fn pin_facts(&self) -> Result<()> {
         let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
             return Ok(());

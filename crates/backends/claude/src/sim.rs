@@ -178,6 +178,8 @@ pub enum Mutation {
     WithheldInputSilent,
     ForkDropsTemplate,
     LatestForkDropsTemplate,
+    SummaryRepins,
+    SummaryKeepsPythonCatalog,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

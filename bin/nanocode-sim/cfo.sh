@@ -970,6 +970,8 @@ default_table='
 1 canary_prompt_pin_repin_without_settings canary:8 --scenario prompt_pin --mutation repin_without_settings
 1 canary_prompt_pin_claude_fork_drops_template canary:8 --scenario prompt_pin --mutation claude_fork_drops_template
 1 canary_prompt_pin_claude_latest_fork_drops_template canary:8 --scenario prompt_pin --mutation claude_latest_fork_drops_template
+1 canary_prompt_pin_claude_summary_repins canary:8 --scenario prompt_pin --mutation claude_summary_repins
+1 canary_prompt_pin_claude_summary_keeps_python_catalog canary:8 --scenario prompt_pin --mutation claude_summary_keeps_python_catalog
 1 pi_unlisted_tools pass --scenario pi_unlisted_tools
 1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
 1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread

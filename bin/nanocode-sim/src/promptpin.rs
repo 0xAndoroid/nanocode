@@ -21,6 +21,8 @@ const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000d1c01";
 const FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c02";
 const BARE_FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c03";
 const LATEST_FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c04";
+const PYTHON_ONLY: &str = "0190f5a2-7c1e-7000-8000-0000000d1c05";
+const DIRECT_TOOLS: &str = "0190f5a2-7c1e-7000-8000-0000000d1c06";
 const BASE_URL: &str = "http://model.sim/v1";
 const PI_MODEL: &str = "claude-haiku-5-5";
 const GEMINI_MODEL: &str = "gemini-4-neon";
@@ -40,6 +42,7 @@ const SIXTH_MARK: &str = "PINLINE_F";
 const SEVENTH_MARK: &str = "PINLINE_G";
 const FINGERPRINT: &str = r#"{"exact_instructions":false,"no_subagents":null,"disable_background_tasks_tool":null,"web_fetch_command":null,"web_search_command":null,"load_project_instructions":false,"load_user_settings":false,"python_only":null,"shell_commands":"background"}"#;
 const REPLY: &str = "<summary>done</summary>";
+const SUMMARY_CUE: &str = "Your task is to create a detailed summary of the conversation so far";
 const CODEX_COMPACTION: &str = "\"type\":\"compaction_trigger\"";
 const FILLER: &str = "The ledger lists every entry in order. ";
 const PROBE: &str = "ledger_probe";
@@ -70,6 +73,8 @@ pub enum PromptPinMutation {
     RepinWithoutSettings,
     ClaudeForkDropsTemplate,
     ClaudeLatestForkDropsTemplate,
+    ClaudeSummaryRepins,
+    ClaudeSummaryKeepsPythonCatalog,
 }
 
 impl PromptPinMutation {
@@ -95,6 +100,8 @@ impl PromptPinMutation {
         Self::RepinWithoutSettings,
         Self::ClaudeForkDropsTemplate,
         Self::ClaudeLatestForkDropsTemplate,
+        Self::ClaudeSummaryRepins,
+        Self::ClaudeSummaryKeepsPythonCatalog,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -121,6 +128,8 @@ impl PromptPinMutation {
             Self::RepinWithoutSettings => "repin_without_settings",
             Self::ClaudeForkDropsTemplate => "claude_fork_drops_template",
             Self::ClaudeLatestForkDropsTemplate => "claude_latest_fork_drops_template",
+            Self::ClaudeSummaryRepins => "claude_summary_repins",
+            Self::ClaudeSummaryKeepsPythonCatalog => "claude_summary_keeps_python_catalog",
         }
     }
 
@@ -148,6 +157,10 @@ impl PromptPinMutation {
             Self::ClaudeForkDropsTemplate => nanocode::claude::sim::Mutation::ForkDropsTemplate,
             Self::ClaudeLatestForkDropsTemplate => {
                 nanocode::claude::sim::Mutation::LatestForkDropsTemplate
+            }
+            Self::ClaudeSummaryRepins => nanocode::claude::sim::Mutation::SummaryRepins,
+            Self::ClaudeSummaryKeepsPythonCatalog => {
+                nanocode::claude::sim::Mutation::SummaryKeepsPythonCatalog
             }
             _ => nanocode::claude::sim::Mutation::None,
         });
@@ -251,10 +264,12 @@ impl Wire {
     fn summary_differs(&self, live: usize, summary: usize) -> Option<String> {
         self.bodies.read(|bodies| {
             let (Some(live), Some(summary)) = (bodies.get(live), bodies.get(summary)) else {
-                return Some("no summary followed the live request".to_owned());
+                return Some("no summary was sent".to_owned());
             };
-            if summary["compaction"]["type"] != "summarize" {
-                return Some("the live request was not followed by a summary".to_owned());
+            if summary["compaction"]["type"] != "summarize"
+                && !summary["messages"].to_string().contains(SUMMARY_CUE)
+            {
+                return Some("the compaction did not start with a summary".to_owned());
             }
             for key in ["model", "system", "tools", "thinking", "output_config"] {
                 if live[key] != summary[key] {
@@ -490,7 +505,7 @@ fn facts(backend: Backend, gates: &Arc<MemoryGates>) -> Arc<GateFacts> {
     }))
 }
 
-fn tools(audit: bool) -> Result<Tools, String> {
+fn tools(audit: bool, python: bool) -> Result<Tools, String> {
     let tool = |name: &str, description: &str| {
         nanocode::FunctionTool::new(
             name,
@@ -502,6 +517,10 @@ fn tools(audit: bool) -> Result<Tools, String> {
     let builder = Tools::builder()
         .without_defaults()
         .tool(tool(PROBE, "Probe the ledger"));
+    let builder = match python {
+        true => builder.code_mode_host(crate::simpython::SimPythonHost::new()),
+        false => builder,
+    };
     match audit {
         true => builder.tool(tool(AUDIT, "Audit the ledger")),
         false => builder,
@@ -526,13 +545,14 @@ fn runtime(
     facts: Arc<GateFacts>,
     instructions: &str,
     audit: bool,
+    python: bool,
     settings: nanocode_home::SessionSettings,
 ) -> Result<Nanocode, String> {
     let builder = Nanocode::builder(sim_context(settings))
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .instructions(instructions)
-        .tools(tools(audit)?)
+        .tools(tools(audit, python)?)
         .gates(facts);
     match backend {
         Backend::Claude => {
@@ -716,6 +736,7 @@ struct Harness<'a> {
     gates: &'a Arc<MemoryGates>,
     session: &'a str,
     thinking: Option<Thinking>,
+    python: bool,
 }
 
 impl Harness<'_> {
@@ -727,6 +748,7 @@ impl Harness<'_> {
             Arc::clone(&facts),
             SIXTH,
             true,
+            self.python,
             nanocode_home::SessionSettings::default(),
         )?;
         let (agent, events) = spawn(&runtime, self.backend, self.session, self.thinking)
@@ -775,6 +797,7 @@ impl Harness<'_> {
             Arc::clone(&facts),
             instructions,
             audit,
+            self.python,
             settings,
         )?;
         let (agent, events) = spawn(&runtime, backend, self.session, self.thinking)
@@ -868,6 +891,7 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         gates: &gates,
         session: SESSION,
         thinking: None,
+        python: false,
     };
     let mut ran = Ran {
         wrong: Vec::new(),
@@ -1051,17 +1075,62 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         ran.repins += 1;
     }
     if backend == Backend::Claude {
-        forked(&harness, &mut ran).await?;
+        let live = wire
+            .calls()
+            .checked_sub(1)
+            .ok_or("no live request before the fork")?;
+        switched(&harness, &mut ran).await?;
+        forked(&harness, live, &mut ran).await?;
     }
     Ok(ran)
 }
 
-async fn forked(harness: &Harness<'_>, ran: &mut Ran) -> Result<(), String> {
-    let live = harness
-        .wire
-        .calls()
-        .checked_sub(1)
-        .ok_or("no live request before the fork")?;
+async fn switched(harness: &Harness<'_>, ran: &mut Ran) -> Result<(), String> {
+    let python_only = |only: bool| nanocode_home::SessionSettings {
+        python_only: Some(only),
+        ..settings(false)
+    };
+    for (session, from) in [(PYTHON_ONLY, true), (DIRECT_TOOLS, false)] {
+        let harness = Harness {
+            session,
+            python: true,
+            ..*harness
+        };
+        for (index, instructions, only, compaction) in [
+            (0, SIXTH, from, Compaction::No),
+            (1, SEVENTH, !from, Compaction::Manual),
+        ] {
+            harness
+                .turn(instructions, false, index, compaction, python_only(only))
+                .await?;
+            ran.opens += 1;
+            let names = harness
+                .wire
+                .last()
+                .map(|body| tool_names(&body))
+                .unwrap_or_default();
+            if names.iter().any(|name| name == PROBE) == only
+                || !names.iter().any(|name| name == "python")
+            {
+                ran.wrong.push(format!(
+                    "python_only from {from}: request {index} with python_only {only} offers {names:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn forked(harness: &Harness<'_>, live: usize, ran: &mut Ran) -> Result<(), String> {
     let wrong = ran.wrong.len();
     for (kind, request, session, index) in [
         ("compactable", ForkRequest::compactable(), FORK, 11),
@@ -1095,6 +1164,21 @@ async fn forked(harness: &Harness<'_>, ran: &mut Ran) -> Result<(), String> {
             ));
         }
     }
+    let summary = harness.wire.calls();
+    let compacted = harness
+        .turn(SEVENTH, false, 13, Compaction::Manual, settings(false))
+        .await?;
+    ran.opens += 1;
+    if let Some(difference) = harness.wire.summary_differs(live, summary) {
+        ran.wrong.push(format!(
+            "a summary under changed settings differs from the session's last request: {difference}"
+        ));
+    }
+    if !compacted.prefix.contains(SEVENTH_MARK) || compacted.prefix.contains(AUDIT) {
+        ran.wrong.push(
+            "a compaction under changed settings kept the old instructions or tools".to_owned(),
+        );
+    }
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::ForkDropsTemplate);
     let bare = harness.fork(ForkRequest::compactable(), BARE_FORK).await;
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
@@ -1119,7 +1203,7 @@ async fn forked(harness: &Harness<'_>, ran: &mut Ran) -> Result<(), String> {
             .push("a fork stored without a template compacted without instructions".to_owned());
     }
     if ran.wrong.len() == wrong {
-        ran.compactions += 3;
+        ran.compactions += 4;
     }
     Ok(())
 }
