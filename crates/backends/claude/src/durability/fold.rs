@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
+use nanocode_agent_core::compaction::InstalledCompaction;
 use nanocode_agent_core::input::{ImageDetail, Prompt, PromptInput, UserInput};
 use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
     Input, InputKind, Intent, IntentTarget, Marker, ModelOut, PENDING_AFTER, PackRead, Seen,
-    TurnStatus,
+    TailTurn, TurnStatus,
 };
 use nanocode_tool_host::{
     ToolOutput,
@@ -161,6 +162,10 @@ pub enum ClaudeDecision {
         container: Option<String>,
         #[serde(default)]
         lasting: Box<Lasting>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<Box<InstalledCompaction>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tail_turns: Vec<TailTurn>,
     },
     Splice {
         from: u32,
@@ -2509,6 +2514,8 @@ pub struct ClaudeFold {
     rounds: u8,
     #[serde(default, skip_serializing_if = "is_zero")]
     last_requested_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installed: Option<Box<InstalledCompaction>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     steers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2605,6 +2612,8 @@ pub struct Lasting {
     code_calls: CodeCalls,
     #[serde(default, skip_serializing_if = "is_zero")]
     rapid: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installed: Option<Box<InstalledCompaction>>,
 }
 
 impl Lasting {
@@ -2647,6 +2656,8 @@ pub(crate) struct Restored {
     pub(crate) requested_at: u64,
     pub(crate) prefix: Option<Arc<crate::durability::Prefix>>,
     pub(crate) settings: Option<String>,
+    pub(crate) installed: Option<InstalledCompaction>,
+    pub(crate) request: Option<(MessagesRequest, Option<FrozenWireProfile>)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2677,6 +2688,19 @@ pub(crate) struct Rendering {
     pub(crate) wire_profile: FrozenWireProfile,
 }
 
+impl ClaudeDecision {
+    pub(crate) fn sent_request(&self) -> Option<(MessagesRequest, Option<FrozenWireProfile>)> {
+        match self {
+            Self::Rendering {
+                request,
+                wire_profile,
+                ..
+            } => Some((request.clone(), Some(wire_profile.clone()))),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
@@ -2689,6 +2713,8 @@ enum Phase {
         messages: Vec<Message>,
         container: Option<String>,
         lasting: Box<Lasting>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<Box<InstalledCompaction>>,
     },
     Tools {
         model_out: u64,
@@ -3010,6 +3036,7 @@ impl ClaudeFold {
             rapid: self.rapid,
             rounds: self.rounds,
             last_requested_at: self.last_requested_at,
+            installed: self.installed.clone(),
             steers: self.steers.clone(),
             unplaced: self.unplaced.clone(),
             pending: self.pending.clone(),
@@ -3446,9 +3473,12 @@ impl ClaudeFold {
             .and_then(|kept| kept.owned())
     }
 
-    pub(crate) fn template_since(&self, other: &Self) -> Option<ClaudeDecision> {
-        let template = self.template.as_ref()?;
-        if other.template.as_ref() == Some(template) {
+    pub(crate) fn template_since(&self, other: &Self, main: bool) -> Option<ClaudeDecision> {
+        let mut template = self.template.clone()?;
+        if main && let Some(rendering) = &template.rendering {
+            template.request.model.clone_from(&rendering.policy.model);
+        }
+        if other.template.as_ref() == Some(&template) {
             return None;
         }
         let request = template.request.clone();
@@ -4365,6 +4395,16 @@ impl ClaudeFold {
                 .template
                 .as_ref()
                 .and_then(|template| template.settings.clone()),
+            installed: self.installed.as_deref().cloned(),
+            request: self.template.as_ref().map(|template| {
+                (
+                    template.request.clone(),
+                    template
+                        .rendering
+                        .as_ref()
+                        .map(|rendering| rendering.wire_profile.clone()),
+                )
+            }),
         }
     }
 
@@ -4444,6 +4484,7 @@ impl ClaudeFold {
             course,
             tasks,
             code_calls: self.code_calls.clone(),
+            installed: self.installed.clone(),
         }
     }
 
@@ -4459,10 +4500,12 @@ impl ClaudeFold {
             tasks,
             code_calls,
             rapid,
+            installed,
         } = lasting;
+        self.installed = installed;
         self.rapid = rapid;
         self.rounds = 0;
-        self.inputs = inputs;
+        let held = std::mem::replace(&mut self.inputs, inputs);
         self.nested = nested;
         self.abandoned = abandoned;
         self.open = open;
@@ -4478,18 +4521,14 @@ impl ClaudeFold {
             .iter()
             .filter_map(|item| item.steer.as_deref())
             .collect();
-        let placed: Vec<String> = self
-            .unplaced
-            .keys()
-            .filter(|id| !queued.contains(id.as_str()))
-            .cloned()
-            .collect();
-        for id in placed {
-            self.pending.remove(&id);
-            if let Some(input) = self.unplaced.remove(&id) {
+        for id in held.into_iter().filter_map(|item| item.steer) {
+            if !queued.contains(id.as_str())
+                && let Some(input) = self.unplaced.remove(&id)
+            {
                 self.steers.insert(id, input);
             }
         }
+        self.unplaced.retain(|id, _| queued.contains(id.as_str()));
         self.pending.retain(|id, _| self.unplaced.contains_key(id));
     }
 
@@ -4891,6 +4930,7 @@ impl ClaudeFold {
                 messages,
                 container,
                 lasting,
+                ticket,
             } => {
                 self.messages = FoldMessages::from_vec(
                     messages
@@ -4903,6 +4943,11 @@ impl ClaudeFold {
                 self.reset_cold();
                 self.container = container;
                 self.last(*lasting);
+                if ticket.is_some() && !crate::sim::mutated(crate::sim::Mutation::TicketUsageInTurn)
+                {
+                    self.installed = ticket;
+                    return Ok(());
+                }
                 let turn = if out.turn.is_empty() {
                     compaction_turn.as_deref().unwrap_or("")
                 } else {
@@ -5349,6 +5394,8 @@ impl ClaudeFold {
                     messages,
                     container,
                     lasting,
+                    ticket,
+                    tail_turns: _,
                 },
                 Phase::Ready,
             ) => {
@@ -5356,6 +5403,7 @@ impl ClaudeFold {
                     messages: messages.clone(),
                     container: container.clone(),
                     lasting: lasting.clone(),
+                    ticket: ticket.clone(),
                 };
                 Ok(())
             }

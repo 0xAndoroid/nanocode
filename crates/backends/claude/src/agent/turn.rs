@@ -382,56 +382,206 @@ pub(super) fn packed_tokens_with(
         .div_ceil(4)
 }
 
-const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
-const AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES: usize = 4;
-
-pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage], model: &str) -> Option<usize> {
-    auto_compact_retain_start_with(messages, model, ImageElision::Off)
+pub(super) enum SummaryScope<'a> {
+    Foreground {
+        cursor: &'a Cursor,
+        conversation: &'a Conversation,
+        step: &'a str,
+    },
+    Prepared(&'a SideRender),
 }
 
-pub(super) fn auto_compact_retain_start_with(
-    messages: &[HistoryMessage],
-    model: &str,
-    elision: ImageElision,
-) -> Option<usize> {
-    if messages.len() <= AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES {
-        return None;
-    }
-    let elide_end = match elision {
-        ImageElision::Off => 0,
-        ImageElision::FinishedTurns => history::finished_turns_end(messages),
-    };
-    let mut kept_tokens = 0_u64;
-    let mut assistant_best = None;
-    for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
-        let message = &messages[index];
-        kept_tokens = kept_tokens.saturating_add(
-            adjust_media_units_eliding(
-                model,
-                message.json_len() as u64,
-                message,
-                index < elide_end,
-            )
-            .div_ceil(4),
+pub(super) struct SummaryRequest<'a> {
+    pub(super) scope: SummaryScope<'a>,
+    pub(super) cancel: &'a Cancellation,
+    pub(super) template: MessagesRequest,
+    pub(super) wire_profile: Option<&'a crate::FrozenWireProfile>,
+    pub(super) origin: Option<Arc<str>>,
+    pub(super) boundary: CompactionBoundary,
+    pub(super) low_effort: bool,
+    pub(super) focus: Option<&'a str>,
+}
+
+pub(super) struct Summarized {
+    pub(super) response: crate::MessageResponse,
+    pub(super) summary: String,
+    pub(super) continued: String,
+    pub(super) stripped_thinking: bool,
+    pub(super) notices: Vec<String>,
+}
+
+pub(super) fn summarize_text<'a>(
+    state: &'a State,
+    mut request: SummaryRequest<'a>,
+    messages: &'a mut history::History,
+    usage: &'a mut CompactionUsage,
+) -> AgentFuture<'a, Result<Summarized>> {
+    Box::pin(async move {
+        let mut notices = Vec::new();
+        let mut request_only_tail = 1usize;
+        if request.low_effort && request.template.effort_updates {
+            messages.push(Message::effort(crate::Effort::Low).into());
+            request_only_tail += 1;
+        }
+        let prompt = request.focus.map_or_else(
+            || COMPACTION_INSTRUCTIONS.to_owned(),
+            |text| format!("{COMPACTION_INSTRUCTIONS}\n\n{text}"),
         );
-        if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
-            return assistant_best;
+        messages.push(Message::text(Role::User, prompt).into());
+        let mut response = None;
+        let mut stripped_thinking = false;
+        let mut stripped_binding = false;
+        let mut dropped_rounds = 0_u64;
+        for force_text in [false, true] {
+            let outcome = loop {
+                let forced;
+                let (scope, effect, container, previous_message_id) = match &request.scope {
+                    SummaryScope::Foreground {
+                        cursor,
+                        conversation,
+                        step,
+                    } => {
+                        let step = if force_text {
+                            forced = format!("{step}-text");
+                            forced.as_str()
+                        } else {
+                            step
+                        };
+                        usage.retry(state, request.cancel, conversation, cursor);
+                        let effect = cursor.effect(state, step).map(|effect| {
+                            let effect = if dropped_rounds == 0
+                                || crate::sim::mutated(crate::sim::Mutation::ReuseRecoveryScope)
+                            {
+                                effect
+                            } else {
+                                effect.scoped(&format!("drop-{dropped_rounds}"))
+                            };
+                            match (stripped_thinking, stripped_binding) {
+                                (true, true) => {
+                                    effect.scoped("unsigned-thinking-no-thinking-binding")
+                                }
+                                (true, false) => effect.scoped("unsigned-thinking"),
+                                (false, true) => effect.scoped("no-thinking-binding"),
+                                (false, false) => effect,
+                            }
+                        });
+                        (
+                            WireScope::Main(None),
+                            effect,
+                            conversation.container.as_deref(),
+                            conversation.previous_message_id.as_deref(),
+                        )
+                    }
+                    SummaryScope::Prepared(side) => (WireScope::Side(side), None, None, None),
+                };
+                let stored_len = messages.len().saturating_sub(request_only_tail);
+                let outcome = state
+                    .response(
+                        messages,
+                        None,
+                        request.cancel,
+                        None,
+                        0,
+                        ResponseContext {
+                            paid: Some(&mut usage.current),
+                            origin: request.origin.clone(),
+                            compaction: Some(request.boundary),
+                            force_text,
+                            container,
+                            previous_message_id,
+                            template: Some(&request.template),
+                            wire_profile: request.wire_profile,
+                            effect,
+                            journal: None,
+                            threaded: false,
+                            preempt: None,
+                            scope,
+                            stored: Some(&messages[..stored_len]),
+                        },
+                    )
+                    .await;
+                match outcome {
+                    Err(failure) if !stripped_thinking && unsigned_thinking(&failure.error) => {
+                        history::strip_thinking(messages);
+                        stripped_thinking = true;
+                    }
+                    Err(failure)
+                        if !stripped_binding
+                            && refused_thinking_binding(&failure.error)
+                            && strip_thinking_binding(&mut request.template.thinking) =>
+                    {
+                        stripped_binding = true;
+                    }
+                    Err(failure)
+                        if let SummaryScope::Foreground { cursor, .. } = &request.scope
+                            && failure.recovery.is_none()
+                            && request_too_large(&failure.error)
+                            && !crate::sim::mutated(crate::sim::Mutation::SkipRecoveryTrim)
+                            && history::trim_recovery_summary(messages, cursor) =>
+                    {
+                        dropped_rounds += 1;
+                        nanocode_trace::warn!(
+                            target: "nanocode_claude",
+                            session_id = %state.session_id,
+                            dropped_rounds,
+                            "Recovery summary too large; omitting the oldest exchange"
+                        );
+                    }
+                    outcome => break outcome.map_err(|failure| failure.error)?,
+                }
+            };
+            if let Some(upgrade) = outcome.upgrade {
+                notices.push(upgrade.notice);
+            }
+            let calls_tools = outcome
+                .message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
+            response = Some(outcome.message);
+            if !calls_tools {
+                break;
+            }
         }
-        if message.user_turn_start() {
-            return Some(index);
+        let response = response.ok_or_else(|| provider_error("compaction made no request"))?;
+        if response.stop_reason != Some(StopReason::EndTurn) || response.role != Role::Assistant {
+            return Err(provider_error("compaction summary did not end normally"));
         }
-        if message.role() == Role::Assistant && messages[index - 1].role() != Role::Assistant {
-            assistant_best = Some(index);
+        let summary = response
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text, .. } => Ok(Some(text.as_str())),
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => Ok(None),
+                _ => Err(provider_error("compaction returned a tool block")),
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("");
+        if summary.trim().is_empty() {
+            return Err(provider_error("compaction returned empty summary"));
         }
-    }
-    assistant_best
+        let continued = format!(
+            "{COMPACT_TOOLS_OPEN}{}{COMPACT_TOOLS_CLOSE}\n{}",
+            tools_used(messages),
+            compact_summary(&summary)
+        );
+        Ok(Summarized {
+            response,
+            summary,
+            continued,
+            stripped_thinking,
+            notices,
+        })
+    })
 }
 
 pub(super) fn summarize_locked<'a>(
     state: &'a State,
     context: &'a Conversation,
     cancel: &'a Cancellation,
-    mode: CompactionMode,
     cursor: &'a Cursor,
     step: &'a str,
     usage: &'a mut CompactionUsage,
@@ -463,30 +613,18 @@ pub(super) fn summarize_locked<'a>(
         if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
             state.render_round(operation, &messages).await?;
         }
-        let trigger = match mode {
-            CompactionMode::Manual => "manual",
-            _ => "auto",
-        };
         let outcome = state
             .lifecycle(
                 cursor,
                 cancel,
                 &format!("{step}-pre"),
                 crate::ClaudeLifecycleEvent::PreCompact {
-                    trigger: trigger.into(),
-                    custom_instructions: cursor.compact_instructions.clone().unwrap_or_default(),
+                    trigger: "auto".into(),
+                    custom_instructions: String::new(),
                 },
             )
             .await?;
-        match &outcome.decision {
-            crate::ClaudeLifecycleDecision::Block(reason)
-            | crate::ClaudeLifecycleDecision::Stop(reason) => {
-                return Err(unsupported(&format!(
-                    "PreCompact hook blocked compaction: {reason}"
-                )));
-            }
-            crate::ClaudeLifecycleDecision::Continue => {}
-        }
+        precompact_admits(&outcome)?;
 
         let split_round = context.pending_continuation || images::unread_tool_image(&messages);
         let mut retained = if split_round {
@@ -499,278 +637,82 @@ pub(super) fn summarize_locked<'a>(
                 })
                 .unwrap_or(messages.len());
             messages.vec_mut().split_off(start)
-        } else if matches!(mode, CompactionMode::Automatic) {
-            auto_compact_retain_start_with(&messages, &cursor.template.model, state.image_elision)
-                .map(|start| messages[start..].to_vec())
-                .unwrap_or_default()
         } else {
             Vec::new()
         };
         let retained_count = retained.len();
-        let mut notices = Vec::new();
-        let mut stripped_thinking = false;
         let mut template = cursor.template.clone();
-        if matches!(mode, CompactionMode::ContextRecovery) {
-            template.effort_updates = false;
-            match recovery_thinking(&template.model) {
-                RecoveryThinking::Disabled => {
-                    template.thinking = Some(json!({"type":"disabled"}));
-                    template.output_config = None;
-                }
-                RecoveryThinking::AdaptiveLow => {
-                    template.thinking = Some(json!({
-                        "type":"adaptive",
-                        "block_binding":{"prefix_mismatch_behavior":"drop_block"},
-                    }));
-                    template.output_config = Some(crate::OutputConfig {
-                        effort: Some(crate::Effort::Low),
-                        format: None,
-                    });
-                }
-                RecoveryThinking::BetweenTools => {
-                    template.thinking = Some(json!({"type":"between_tools"}));
-                    template.output_config = Some(crate::OutputConfig {
-                        effort: Some(crate::Effort::Low),
-                        format: None,
-                    });
-                }
+        template.effort_updates = false;
+        match recovery_thinking(&template.model) {
+            RecoveryThinking::Disabled => {
+                template.thinking = Some(json!({"type":"disabled"}));
+                template.output_config = None;
             }
-        } else if matches!(mode, CompactionMode::Automatic) {
-            if crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates) {
-                template.effort_updates = false;
+            RecoveryThinking::AdaptiveLow => {
+                template.thinking = Some(json!({
+                    "type":"adaptive",
+                    "block_binding":{"prefix_mismatch_behavior":"drop_block"},
+                }));
+                template.output_config = Some(crate::OutputConfig {
+                    effort: Some(crate::Effort::Low),
+                    format: None,
+                });
             }
-            if !template.effort_updates
-                && crate::sim::mutated(crate::sim::Mutation::CompactionLowersEffort)
-                && let Some(config) = &mut template.output_config
-            {
-                config.effort = Some(crate::Effort::Low);
+            RecoveryThinking::BetweenTools => {
+                template.thinking = Some(json!({"type":"between_tools"}));
+                template.output_config = Some(crate::OutputConfig {
+                    effort: Some(crate::Effort::Low),
+                    format: None,
+                });
             }
         }
-        let served = if cursor.compact_instructions.is_some()
-            || matches!(mode, CompactionMode::ContextRecovery)
-            || state.summary_refused.load(Ordering::SeqCst)
-            || state.holds_back_formats()
-            || template
-                .model
-                .parse::<ModelSelection>()
-                .ok()
-                .and_then(|model| model.as_claude())
-                .is_none()
-        {
-            None
-        } else {
-            let boundary = if split_round {
-                CompactionBoundary::End
-            } else {
-                CompactionBoundary::BeforeReply
-            };
-            state
-                .summarized_by_server(
-                    context,
-                    &messages,
-                    boundary,
-                    cancel,
-                    cursor,
-                    step,
-                    &template,
-                    &mut usage.current,
-                    &mut notices,
-                )
-                .await?
-        };
         let plain = state.summary_refused.load(Ordering::SeqCst);
         if plain {
             plain_summaries(&mut messages);
             plain_summaries(&mut retained);
         }
-        let (response, kept, continued, summary) = match served {
-            Some((response, block)) => {
-                let summary = match &block {
-                    ContentBlock::Compaction { content, .. } => content.clone(),
-                    _ => String::new(),
-                };
-                let mut content = vec![block];
-                if !matches!(mode, CompactionMode::Manual) {
-                    content.push(ContentBlock::text(COMPACT_RESUME));
-                }
-                if !retained.is_empty() {
-                    content.push(ContentBlock::text(COMPACT_KEPT));
-                }
-                let mut kept = vec![HistoryMessage::from(Message {
-                    role: Role::User,
-                    content,
-                    output_config: None,
-                })];
-                kept.append(&mut retained);
-                (response, kept, String::new(), summary)
-            }
-            None => {
-                if crate::sim::mutated(crate::sim::Mutation::CompactionDropsFallbackContext) {
-                    template.context_management = None;
-                }
-                if matches!(mode, CompactionMode::ContextRecovery)
-                    || crate::sim::mutated(crate::sim::Mutation::CompactionRewritesCachedMedia)
-                {
-                    history::media_placeholders(&mut messages);
-                }
-                let mut request_only_tail = 1usize;
-                if matches!(mode, CompactionMode::Automatic) && template.effort_updates {
-                    messages.push(Message::effort(crate::Effort::Low).into());
-                    request_only_tail += 1;
-                }
-                let prompt = cursor.compact_instructions.as_ref().map_or_else(
-                    || COMPACTION_INSTRUCTIONS.to_owned(),
-                    |text| format!("{COMPACTION_INSTRUCTIONS}\n\n{text}"),
-                );
-                messages.push(Message::text(Role::User, prompt).into());
-                let forced = format!("{step}-text");
-                let mut response = None;
-                let mut stripped_binding = false;
-                let mut dropped_rounds = 0_u64;
-                for (force_text, step) in [(false, step), (true, forced.as_str())] {
-                    let outcome = loop {
-                        let effect = cursor.effect(state, step).map(|effect| {
-                            if dropped_rounds == 0
-                                || crate::sim::mutated(crate::sim::Mutation::ReuseRecoveryScope)
-                            {
-                                effect
-                            } else {
-                                effect.scoped(&format!("drop-{dropped_rounds}"))
-                            }
-                        });
-                        usage.retry(state, cancel, context, cursor);
-                        let stored_len = messages.len().saturating_sub(request_only_tail);
-                        let outcome = state
-                            .response(
-                                &messages,
-                                None,
-                                cancel,
-                                None,
-                                0,
-                                ResponseContext {
-                                    paid: Some(&mut usage.current),
-                                    origin: cursor.host_context(state),
-                                    compaction: Some(if split_round {
-                                        CompactionBoundary::BeforeInstructions
-                                    } else {
-                                        CompactionBoundary::BeforeReply
-                                    }),
-                                    force_text,
-                                    container: context.container.as_deref(),
-                                    previous_message_id: context.previous_message_id.as_deref(),
-                                    template: Some(&template),
-                                    wire_profile: cursor.wire_profile.as_ref(),
-                                    effect: match (stripped_thinking, stripped_binding) {
-                                        (true, true) => effect.map(|effect| {
-                                            effect.scoped("unsigned-thinking-no-thinking-binding")
-                                        }),
-                                        (true, false) => {
-                                            effect.map(|effect| effect.scoped("unsigned-thinking"))
-                                        }
-                                        (false, true) => effect
-                                            .map(|effect| effect.scoped("no-thinking-binding")),
-                                        (false, false) => effect,
-                                    },
-                                    journal: None,
-                                    threaded: false,
-                                    preempt: None,
-                                    scope: WireScope::Main(None),
-                                    stored: Some(&messages[..stored_len]),
-                                },
-                            )
-                            .await;
-                        match outcome {
-                            Err(failure)
-                                if !stripped_thinking && unsigned_thinking(&failure.error) =>
-                            {
-                                history::strip_thinking(&mut messages);
-                                let mut held =
-                                    history::History::from(std::mem::take(&mut retained));
-                                history::strip_thinking(&mut held);
-                                retained = held.into_vec();
-                                stripped_thinking = true;
-                            }
-                            Err(failure)
-                                if !stripped_binding
-                                    && refused_thinking_binding(&failure.error)
-                                    && strip_thinking_binding(&mut template.thinking) =>
-                            {
-                                stripped_binding = true;
-                            }
-                            Err(failure)
-                                if matches!(mode, CompactionMode::ContextRecovery)
-                                    && failure.recovery.is_none()
-                                    && request_too_large(&failure.error)
-                                    && !crate::sim::mutated(
-                                        crate::sim::Mutation::SkipRecoveryTrim,
-                                    )
-                                    && history::trim_recovery_summary(&mut messages, cursor) =>
-                            {
-                                dropped_rounds += 1;
-                                nanocode_trace::warn!(
-                                    target: "nanocode_claude",
-                                    session_id = %state.session_id,
-                                    dropped_rounds,
-                                    "Recovery summary too large; omitting the oldest exchange"
-                                );
-                            }
-                            outcome => break outcome.map_err(|failure| failure.error)?,
-                        }
-                    };
-                    if let Some(upgrade) = outcome.upgrade {
-                        notices.push(upgrade.notice);
-                    }
-                    let calls_tools = outcome
-                        .message
-                        .content
-                        .iter()
-                        .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
-                    response = Some(outcome.message);
-                    if !calls_tools {
-                        break;
-                    }
-                }
-                let response =
-                    response.ok_or_else(|| provider_error("compaction made no request"))?;
-                if response.stop_reason != Some(StopReason::EndTurn)
-                    || response.role != Role::Assistant
-                {
-                    return Err(provider_error("compaction summary did not end normally"));
-                }
-                let summary = response
-                    .content
-                    .iter()
-                    .map(|block| match block {
-                        ContentBlock::Text { text, .. } => Ok(Some(text.as_str())),
-                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
-                            Ok(None)
-                        }
-                        _ => Err(provider_error("compaction returned a tool block")),
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join("");
-                if summary.trim().is_empty() {
-                    return Err(provider_error("compaction returned empty summary"));
-                }
-                let mut continued = format!(
-                    "{COMPACT_TOOLS_OPEN}{}{COMPACT_TOOLS_CLOSE}\n{}",
-                    tools_used(&messages),
-                    compact_summary(&summary)
-                );
-                if !matches!(mode, CompactionMode::Manual) {
-                    continued.push('\n');
-                    continued.push_str(COMPACT_RESUME);
-                }
-                if !retained.is_empty() {
-                    continued.push_str("\n\n");
-                    continued.push_str(COMPACT_KEPT);
-                }
-                (response, retained, continued, summary)
-            }
-        };
+        history::media_placeholders(&mut messages);
+        let Summarized {
+            response,
+            summary,
+            mut continued,
+            stripped_thinking,
+            notices,
+        } = summarize_text(
+            state,
+            SummaryRequest {
+                scope: SummaryScope::Foreground {
+                    cursor,
+                    conversation: context,
+                    step,
+                },
+                cancel,
+                template,
+                wire_profile: cursor.wire_profile.as_ref(),
+                origin: cursor.host_context(state),
+                boundary: if split_round {
+                    CompactionBoundary::BeforeInstructions
+                } else {
+                    CompactionBoundary::BeforeReply
+                },
+                low_effort: false,
+                focus: None,
+            },
+            &mut messages,
+            usage,
+        )
+        .await?;
+        if stripped_thinking {
+            let mut held = history::History::from(retained);
+            history::strip_thinking(&mut held);
+            retained = held.into_vec();
+        }
+        continued.push('\n');
+        continued.push_str(COMPACT_RESUME);
+        if !retained.is_empty() {
+            continued.push_str("\n\n");
+            continued.push_str(COMPACT_KEPT);
+        }
 
         drop(messages);
         let mut next = context.clone();
@@ -778,7 +720,7 @@ pub(super) fn summarize_locked<'a>(
         next.recovery_notices
             .drain(..context.recovery_notices.len());
         next.recovery_notices.extend(notices);
-        let mut replaced = std::mem::replace(&mut next.messages, kept.into());
+        let mut replaced = std::mem::replace(&mut next.messages, retained.into());
         if state.archives_compacted() {
             if plain {
                 plain_summaries(&mut replaced);
@@ -799,17 +741,21 @@ pub(super) fn summarize_locked<'a>(
         next.previous_message_id = Some(response.id.clone());
         next.summary = continued;
         next.context_step = 0;
-        next.rapid_compactions = match mode {
-            CompactionMode::Automatic if next.rounds_since_compaction < 3 => {
-                next.rapid_compactions.saturating_add(1)
-            }
-            CompactionMode::Automatic | CompactionMode::ContextRecovery => 1,
-            CompactionMode::Manual => 0,
-        };
+        next.rapid_compactions = 1;
         next.rounds_since_compaction = 0;
         next.auto_compaction_suppressed = true;
         Ok((next, summary, response))
     })
+}
+
+pub(super) fn precompact_admits(outcome: &crate::ClaudeLifecycleOutcome) -> Result<()> {
+    match &outcome.decision {
+        crate::ClaudeLifecycleDecision::Block(reason)
+        | crate::ClaudeLifecycleDecision::Stop(reason) => Err(unsupported(&format!(
+            "PreCompact hook blocked compaction: {reason}"
+        ))),
+        crate::ClaudeLifecycleDecision::Continue => Ok(()),
+    }
 }
 
 pub(super) fn carry_steers<'a>(
@@ -980,101 +926,4 @@ pub(super) fn accept_steer<'a>(
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         Ok(true)
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn user_msg(text: &str) -> HistoryMessage {
-        Message::text(Role::User, text).into()
-    }
-
-    fn asst_msg(text: &str) -> HistoryMessage {
-        Message::text(Role::Assistant, text).into()
-    }
-
-    fn tool_result_msg(id: &str, text: &str) -> HistoryMessage {
-        Message::tool_results(vec![ContentBlock::tool_result_content(
-            id,
-            ToolResultContent::Text(text.to_owned()),
-            false,
-        )])
-        .into()
-    }
-
-    #[test]
-    fn auto_compact_retain_start_keeps_recent_user_boundary_and_min_four_prefix() {
-        let short = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            user_msg("u2"),
-            asst_msg("a3"),
-        ];
-        assert_eq!(auto_compact_retain_start(&short, "claude-sonnet-4-6"), None);
-
-        let msgs = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            user_msg("u2"),
-            asst_msg("a3"),
-            user_msg("u4"),
-            asst_msg("a5"),
-            tool_result_msg("t1", "ok"),
-            asst_msg("a7"),
-        ];
-        assert_eq!(
-            auto_compact_retain_start(&msgs, "claude-sonnet-4-6"),
-            Some(4)
-        );
-    }
-
-    #[test]
-    fn auto_compact_retain_start_never_splits_on_tool_result_and_respects_budget() {
-        let only_tool_results = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            tool_result_msg("t1", "r1"),
-            asst_msg("a3"),
-            tool_result_msg("t2", "r2"),
-            asst_msg("a5"),
-        ];
-        assert_eq!(
-            auto_compact_retain_start(&only_tool_results[..5], "claude-sonnet-4-6"),
-            None
-        );
-        assert_eq!(
-            auto_compact_retain_start(&only_tool_results, "claude-sonnet-4-6"),
-            Some(5)
-        );
-        let single_turn_mid = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            tool_result_msg("t1", "r1"),
-            asst_msg("a3"),
-            tool_result_msg("t2", "r2"),
-            asst_msg("a5"),
-            tool_result_msg("t3", "r3"),
-        ];
-        assert_eq!(
-            auto_compact_retain_start(&single_turn_mid, "claude-sonnet-4-6"),
-            Some(5)
-        );
-
-        let big = "x".repeat(25_000 * 4);
-        let over_budget = vec![
-            user_msg("u0"),
-            asst_msg("a1"),
-            user_msg("u2"),
-            asst_msg("a3"),
-            user_msg(&big),
-            asst_msg("a5"),
-            user_msg("recent"),
-            asst_msg("done"),
-        ];
-        assert_eq!(
-            auto_compact_retain_start(&over_budget, "claude-sonnet-4-6"),
-            Some(6)
-        );
-    }
 }

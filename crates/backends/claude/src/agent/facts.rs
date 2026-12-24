@@ -522,36 +522,6 @@ impl State {
         Ok(())
     }
 
-    pub(super) async fn keep_sent_prefix(&self, template: &mut MessagesRequest) -> Result<()> {
-        let Some(facts) = self
-            .facts()
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::SummaryRepins))
-        else {
-            return Ok(());
-        };
-        let model = template.model.clone();
-        let code_only = self.code_only;
-        let sent = facts
-            .read(move |fold| {
-                fold.template()
-                    .filter(|(sent, ..)| {
-                        sent.model == model
-                            && (durable::is_code_only_catalog(&sent.tools) == code_only
-                                || crate::sim::mutated(
-                                    crate::sim::Mutation::SummaryKeepsPythonCatalog,
-                                ))
-                    })
-                    .map(|(sent, ..)| (sent.system.clone(), sent.tools.clone()))
-            })
-            .await?;
-        if let Some((system, tools)) = sent {
-            template.system = system;
-            template.tools = tools;
-            template.apply_cache_ttl();
-        }
-        Ok(())
-    }
-
     pub(super) async fn pin_facts(&self) -> Result<()> {
         let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
             return Ok(());
@@ -973,6 +943,7 @@ impl State {
         response: &crate::MessageResponse,
         context: &Conversation,
         manual: bool,
+        ticket: Option<(InstalledCompaction, Vec<TailTurn>)>,
     ) -> Result<()> {
         let Some(facts) = self.facts() else {
             return Ok(());
@@ -995,14 +966,21 @@ impl State {
             host_binding: cursor.host_binding.clone(),
         };
         let tasks = self.standing_tasks()?;
-        let mut lasting = facts
-            .read(move |fold| fold.lasting(rapid, course, tasks))
-            .await?;
-        lasting.record_compaction(turn, manual);
-        let decision = ClaudeDecision::Compacted {
-            messages: self.typed_messages(&replacement).await?,
-            container: container.map(str::to_owned),
-            lasting: Box::new(lasting),
+        let messages = self.typed_messages(&replacement).await?;
+        let container = container.map(str::to_owned);
+        let (ticket, tail_turns) = ticket.unzip();
+        let (ticket, tail_turns) = (ticket.map(Box::new), tail_turns.unwrap_or_default());
+        let operation = turn.to_owned();
+        let decision = move |fold: &ClaudeFold| {
+            let mut lasting = fold.lasting(rapid, course.clone(), tasks.clone());
+            lasting.record_compaction(&operation, manual);
+            ClaudeDecision::Compacted {
+                messages: messages.clone(),
+                container: container.clone(),
+                lasting: Box::new(lasting),
+                ticket: ticket.clone(),
+                tail_turns: tail_turns.clone(),
+            }
         };
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),

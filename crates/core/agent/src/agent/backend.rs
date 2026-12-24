@@ -488,6 +488,7 @@ pub mod sim {
         CancelledCounts,
         RefusedUncounted,
         TransientCompacts,
+        DroppedSessionCompacts,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

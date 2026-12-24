@@ -944,6 +944,9 @@ async fn check_claude(seed: u64, stats: &mut ColdResumeWireStats) -> Result<u64,
     .await?;
     run_prompt(&cw1, "cmp-t1", &format!("keep secret {sentinel}")).await?;
     run_prompt(&cw1, "cmp-t2", &format!("trigger compact {seed}")).await?;
+    if let Some(ticket) = cw1.open_compaction().map_err(|e| e.to_string())? {
+        ticket.receipt().await;
+    }
     drop(cw1);
     let cw2 = build_claude_agent(
         seed,

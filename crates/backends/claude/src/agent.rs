@@ -15,6 +15,7 @@ use nanocode_agent_core::{
         BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, CompactionStatus,
         ContextBudget, LifecycleBackend, StagedToolDescription, TurnBoundary,
     },
+    compaction::{CompactionOwner, Compactor, InstalledCompaction, TailTurn},
     events::{AgentEventKind, AgentEventPublisher, AgentOutput, EventPayload, TextDeltaRef},
     hedge::HedgeOutcome,
     input::Prompt,
@@ -26,6 +27,7 @@ use serde_json::{Value, json};
 mod assemble;
 mod async_tools;
 pub(crate) mod clearing;
+mod compaction;
 mod context;
 mod driver;
 mod durable;
@@ -271,30 +273,24 @@ fn tail_start(bytes: &[u8], side: usize) -> usize {
     0
 }
 
-pub fn media_history_for_sim(request: &MessagesRequest) -> (u64, Option<usize>) {
+pub fn media_history_for_sim(request: &MessagesRequest) -> u64 {
     media_history_eliding_for_sim(request, ImageElision::Off)
 }
 
 #[doc(hidden)]
-pub fn media_history_eliding_for_sim(
-    request: &MessagesRequest,
-    elision: ImageElision,
-) -> (u64, Option<usize>) {
+pub fn media_history_eliding_for_sim(request: &MessagesRequest, elision: ImageElision) -> u64 {
     let history = request
         .messages
         .iter()
         .cloned()
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
-    (
-        turn::packed_tokens_with(
-            &request.model,
-            request.system.as_ref(),
-            &request.tools,
-            &history,
-            elision,
-        ),
-        turn::auto_compact_retain_start_with(&history, &request.model, elision),
+    turn::packed_tokens_with(
+        &request.model,
+        request.system.as_ref(),
+        &request.tools,
+        &history,
+        elision,
     )
 }
 
@@ -1260,6 +1256,8 @@ pub struct ClaudeBuilder {
     folded_wire_body: Option<nanocode_sync::SectionBytes>,
     folded_image_elision: ImageElision,
     folded_system: Option<Arc<Value>>,
+    folded_compaction: Option<InstalledCompaction>,
+    folded_request: Option<side::SideRequest>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
     system_context: Option<(String, Option<String>)>,
@@ -1385,6 +1383,8 @@ impl ClaudeBuilder {
             folded_wire_body: None,
             folded_image_elision: ImageElision::Off,
             folded_system: None,
+            folded_compaction: None,
+            folded_request: None,
             lineage: None,
             conversation_id: None,
             system_context: None,
@@ -3671,16 +3671,15 @@ impl Conversation {
         rounds > Self::CODE_CALL_ROUNDS || (bytes > Self::CODE_CALL_BYTES as u64 && rounds > 0)
     }
 
-    fn should_auto_compact(
+    fn compaction_trigger(
         &self,
         threshold: u64,
-        incoming: u64,
         settings: &nanocode_home::SessionSettings,
-    ) -> bool {
-        self.active_context_tokens.saturating_add(incoming) >= threshold
-            && !self.auto_compaction_suppressed
+    ) -> Option<u64> {
+        (!self.auto_compaction_suppressed
             && settings.auto_compact != Some(false)
-            && (self.rapid_compactions < 2 || self.rounds_since_compaction >= 3)
+            && (self.rapid_compactions < 2 || self.rounds_since_compaction >= 3))
+            .then_some(threshold)
     }
 
     const fn advance_boundary(&mut self) {
@@ -3715,14 +3714,20 @@ impl Conversation {
         messages
     }
 
+    fn tells(messages: &[HistoryMessage], notice: &str) -> bool {
+        messages.iter().any(|message| {
+            !message.is_stored()
+                && message
+                    .view()
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == notice))
+        })
+    }
+
     fn append_recovery_notices(&self, messages: &mut history::History) {
         for notice in &self.recovery_notices {
-            if !messages.iter().any(|message| {
-                !message.is_stored()
-                    && message.view().content.iter().any(
-                        |block| matches!(block, ContentBlock::Text { text, .. } if text == notice),
-                    )
-            }) {
+            if !Self::tells(messages, notice) {
                 messages.push(Message::text(Role::User, notice).into());
             }
         }
@@ -4646,6 +4651,7 @@ struct State {
     side_view: Atom<Option<Arc<history::History>>>,
     side_spares: Slot<Vec<Arc<history::History>>>,
     side_request: Atom<Option<Arc<side::SideRequest>>>,
+    folded_request: Atom<Option<Arc<compaction::FoldedRequest>>>,
 
     kept: Atom<Option<Arc<keep::KeptRequest>>>,
     keeping: AtomicBool,
@@ -4675,8 +4681,9 @@ struct State {
     admission_order: AtomicU64,
 
     waiters: Atom<std::collections::BTreeSet<u64>>,
-    compaction_cancel: Atom<Option<Arc<Cancellation>>>,
-    session_events: AgentEventPublisher,
+    compactor: Compactor<Self>,
+    account: Atom<Option<String>>,
+    rendered_system: Atom<Option<String>>,
     #[cfg(not(target_family = "wasm"))]
     task_board: Option<Arc<crate::tools::tasks::ClaudeTasks>>,
     cancellations: Atom<HashMap<BackendTurnKey, Arc<Cancellation>>>,
@@ -4893,6 +4900,7 @@ impl Cancellation {
 struct Driver {
     state: Arc<State>,
     handle: AgentHandle,
+    _compactions: Arc<CompactionOwner<State>>,
 }
 
 struct AttemptGuard(Arc<State>);
@@ -5645,11 +5653,15 @@ impl State {
         }
     }
 }
-#[derive(Clone, Copy)]
-enum CompactionMode {
-    Automatic,
-    ContextRecovery,
-    Manual,
+enum Settling<'a> {
+    Recovery(&'a Usage),
+    Prepared {
+        ticket: InstalledCompaction,
+        turns: Vec<TailTurn>,
+        instructions: Option<String>,
+        idle: bool,
+        trigger: &'static str,
+    },
 }
 
 #[derive(Default)]
@@ -5746,6 +5758,7 @@ enum CompactionBoundary {
 struct SideRender {
     cache: crate::WireCache,
     elided_memo: Atom<HashMap<u64, HistoryMessage>>,
+    cut_off: Atom<Option<Usage>>,
 }
 
 #[derive(Clone, Copy)]
@@ -6392,6 +6405,7 @@ impl State {
     async fn stage_prefix(
         &self,
         cursor: &mut Cursor,
+        rendered: Option<&str>,
     ) -> Result<(SystemText, Option<StagedToolDescription>)> {
         let text = self.fresh_context();
         if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
@@ -6399,7 +6413,7 @@ impl State {
         }
         let code_only = durable::is_code_only_catalog(&cursor.template.tools);
         cursor.template.system = self
-            .build_system_from(&text.environment, text.instructions.as_deref())
+            .build_system_with(rendered, &text.environment, text.instructions.as_deref())
             .map(Arc::new);
         cursor.template.tools = self.fresh_tools();
         if code_only {
@@ -6627,6 +6641,7 @@ impl State {
         }
         let kept = self.kept_prefix.get();
         if let (false, Some(kept), Some(blocks)) = (exact, kept.as_ref(), &self.system_blocks)
+            && self.rendered_system.read(Option::is_none)
             && let Some(Value::Array(sent)) = kept.system.as_deref()
         {
             sections.extend(
@@ -6844,10 +6859,21 @@ impl State {
         )
     }
     fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
+        let rendered = self.rendered_system.get();
+        self.build_system_with(rendered.as_deref(), environment, instructions)
+    }
+    fn build_system_with(
+        &self,
+        rendered: Option<&str>,
+        environment: &str,
+        instructions: Option<&str>,
+    ) -> Option<Value> {
+        let system = rendered.unwrap_or(&self.system);
         if self.session_context.settings.exact_instructions {
-            return (!self.system.is_empty()).then(|| json!(self.system));
+            return (!system.is_empty()).then(|| json!(system));
         }
-        if let Some(blocks) = &self.system_blocks
+        if rendered.is_none()
+            && let Some(blocks) = &self.system_blocks
             && self.system_resolver.is_none()
         {
             let mut blocks = Vec::clone(blocks);
@@ -6863,13 +6889,15 @@ impl State {
             Some(instructions) => format!("{environment}\n\n{instructions}"),
             None => environment.to_owned(),
         };
-        if let Some(resolve) = &self.system_resolver {
+        if rendered.is_none()
+            && let Some(resolve) = &self.system_resolver
+        {
             return Some(json!(format!("{}\n\n{context}", resolve(&self.session_id))));
         }
-        Some(json!(if self.system.is_empty() {
+        Some(json!(if system.is_empty() {
             context
         } else {
-            format!("{}\n\n{context}", self.system)
+            format!("{system}\n\n{context}")
         }))
     }
 
@@ -7183,7 +7211,7 @@ impl State {
         &'a self,
         events: &'a AgentEventPublisher,
         after_model_call_index: u32,
-        compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode),
+        compaction: (&'a mut Conversation, &'a Cancellation),
         cursor: &'a mut Cursor,
         step: &'a str,
         spent: &'a mut Usage,
@@ -7202,18 +7230,17 @@ impl State {
         &self,
         events: &AgentEventPublisher,
         after_model_call_index: u32,
-        compaction: (&mut Conversation, &Cancellation, CompactionMode),
+        compaction: (&mut Conversation, &Cancellation),
         cursor: &mut Cursor,
         step: &str,
         spent: &mut Usage,
     ) -> Result<()> {
-        let (conversation, cancel, mode) = compaction;
+        let (conversation, cancel) = compaction;
         let was_fallback = !conversation.fallback_latch.is_main();
         let mut usage = CompactionUsage::new(after_model_call_index);
         usage.start(self, events, conversation, cursor);
         let result =
-            Box::pin(self.compact_locked(conversation, cancel, mode, cursor, step, &mut usage))
-                .await;
+            Box::pin(self.compact_locked(conversation, cancel, cursor, step, &mut usage)).await;
         let (kind, payload) = Self::compaction_finished(
             after_model_call_index,
             usage.started,
@@ -8058,6 +8085,7 @@ impl State {
         if events.attempt_gate().is_some() {
             self.kept.set(None);
         }
+        self.unpack_summary(conversation).await?;
         let (reasoning_mode, effort) = self.emit_run_started(&request);
         let notices_before = conversation.recovery_notices.len();
 
@@ -8176,6 +8204,10 @@ impl State {
             result = result.map_err(durable::reopen_on_retry);
         }
 
+        self.compactor.turn_ended(
+            request.request_id.as_deref().unwrap_or(events.request_id()),
+            conversation.messages.len(),
+        );
         if let Some(snapshot) = self.publish_round_boundary(conversation).await {
             result = result.map(|completed| self.retain_boundary(completed, snapshot));
         }
@@ -8413,7 +8445,6 @@ impl State {
         &self,
         context: &mut Conversation,
         cancel: &Cancellation,
-        mode: CompactionMode,
         cursor: &mut Cursor,
         step: &str,
         usage: &mut CompactionUsage,
@@ -8421,11 +8452,7 @@ impl State {
         let span = telemetry::compaction_span(&telemetry::CompactionLabels {
             session_id: &self.session_id,
             model: &cursor.template.model,
-            trigger: match mode {
-                CompactionMode::Automatic => "auto",
-                CompactionMode::ContextRecovery => "context_recovery",
-                CompactionMode::Manual => "manual",
-            },
+            trigger: "context_recovery",
             step,
             active_context_tokens: context.active_context_tokens,
             threshold: cursor.threshold,
@@ -8433,9 +8460,10 @@ impl State {
         let started = nanocode_platform::now();
         let result = async {
             let generated =
-                turn::summarize_locked(self, context, cancel, mode, cursor, step, usage).await?;
-            Box::pin(self.settle_compaction(context, cursor, generated, mode, step, &usage.total()))
-                .await
+                turn::summarize_locked(self, context, cancel, cursor, step, usage).await?;
+            let spent = usage.total();
+            let settling = Settling::Recovery(&spent);
+            Box::pin(self.settle_compaction(context, cursor, generated, settling, step)).await
         }
         .instrument(span.clone())
         .await;
@@ -8472,15 +8500,27 @@ impl State {
         context: &mut Conversation,
         cursor: &mut Cursor,
         (mut next, summary, response): (Conversation, String, crate::MessageResponse),
-        mode: CompactionMode,
+        settling: Settling<'_>,
         step: &str,
-        usage: &Usage,
     ) -> Result<(String, Option<StagedToolDescription>)> {
         next.fallback_latch = FallbackLatch::Main;
         let mut candidate = cursor.clone();
         self.apply_conversation_model(&mut candidate.template, &next);
-        let (text, staged) = self.stage_prefix(&mut candidate).await?;
-        if matches!(mode, CompactionMode::ContextRecovery) && candidate.size_retry.is_none() {
+        let (instructions, idle, trigger, ticket, spent) = match settling {
+            Settling::Recovery(spent) => (None, false, "auto", None, Some(spent)),
+            Settling::Prepared {
+                ticket,
+                turns,
+                instructions,
+                idle,
+                trigger,
+            } => (instructions, idle, trigger, Some((ticket, turns)), None),
+        };
+        let rendered = instructions.or_else(|| Option::clone(&self.rendered_system.get()));
+        let (text, staged) = self
+            .stage_prefix(&mut candidate, rendered.as_deref())
+            .await?;
+        if spent.is_some() && candidate.size_retry.is_none() {
             candidate.index += 1;
             next.messages.push(Message::text(
                 Role::User,
@@ -8497,17 +8537,18 @@ impl State {
         );
         self.retain_pending(&mut candidate, &packed);
         drop(packed);
-        add_usage(&mut candidate.usage, usage);
+        if let Some(spent) = spent {
+            add_usage(&mut candidate.usage, spent);
+        }
         let prefix = Arc::new(crate::durability::Prefix {
             system: candidate.template.system.clone(),
             tools: candidate.template.tools.clone(),
             host_binding: candidate.host_binding.clone(),
         });
-        let manual = matches!(mode, CompactionMode::Manual);
         if self.facts().is_some_and(|f| f.facts_only()) {
-            self.fact_compacted(&candidate, &response, &next, manual)
+            self.fact_compacted(&candidate, &response, &next, idle, ticket)
                 .await?;
-            if manual {
+            if idle {
                 if let (Some(policy), Some(id)) = (&self.policy, &candidate.operation)
                     && let Err(error) = policy.complete(id.clone(), Value::Null, Value::Null).await
                 {
@@ -8531,10 +8572,10 @@ impl State {
                 prefix: Some(Arc::clone(&prefix)),
                 settings: self.live_settings.clone(),
             };
-            Box::pin(self.commit_compaction_cursor(&mut next, &mut candidate, manual, persisted))
+            Box::pin(self.commit_compaction_cursor(&mut next, &mut candidate, idle, persisted))
                 .await?;
             if let Err(error) = self
-                .fact_compacted(&candidate, &response, &next, manual)
+                .fact_compacted(&candidate, &response, &next, idle, ticket)
                 .await
             {
                 next.recovery_notices.push(error.to_string());
@@ -8545,6 +8586,8 @@ impl State {
             self.discovered
                 .update(|d| d.retain(|name| references.contains(name.as_str())));
         }
+        self.rendered_system.set(rendered);
+        self.publish_side_request(&candidate.template, candidate.wire_profile.as_ref());
         self.install_compacted_prefix(prefix, text);
         *context = next;
         *cursor = candidate;
@@ -8552,7 +8595,7 @@ impl State {
             runtime.commit_compaction_mcp_description(&self.session_id, staged);
         }
         let event = crate::ClaudeLifecycleEvent::PostCompact {
-            trigger: if manual { "manual" } else { "auto" }.into(),
+            trigger: trigger.into(),
             compact_summary: summary.clone(),
         };
         match self
@@ -8569,44 +8612,37 @@ impl State {
         }
         Ok((summary, staged))
     }
-    #[allow(clippy::too_many_arguments)]
     async fn summarized_by_server(
         &self,
-        context: &Conversation,
+        request: &turn::SummaryRequest<'_>,
+        side: &SideRender,
         messages: &[HistoryMessage],
-        boundary: CompactionBoundary,
-        cancel: &Cancellation,
-        cursor: &Cursor,
-        step: &str,
-        template: &MessagesRequest,
         usage: &mut Usage,
-        notices: &mut Vec<String>,
     ) -> Result<Option<(crate::MessageResponse, ContentBlock)>> {
-        let mut template = template.clone();
+        let mut template = request.template.clone();
         template.compaction = Some(json!({"type":"summarize"}));
         template.context_management = None;
-        let step = format!("{step}-server");
         let outcome = self
             .response(
                 messages,
                 None,
-                cancel,
+                request.cancel,
                 None,
                 0,
                 ResponseContext {
                     paid: Some(usage),
-                    origin: cursor.host_context(self),
-                    compaction: Some(boundary),
+                    origin: request.origin.clone(),
+                    compaction: Some(request.boundary),
                     force_text: false,
-                    container: context.container.as_deref(),
-                    previous_message_id: context.previous_message_id.as_deref(),
+                    container: None,
+                    previous_message_id: None,
                     template: Some(&template),
-                    wire_profile: cursor.wire_profile.as_ref(),
-                    effect: cursor.effect(self, &step),
+                    wire_profile: request.wire_profile,
+                    effect: None,
                     journal: None,
                     threaded: false,
                     preempt: None,
-                    scope: WireScope::Main(None),
+                    scope: WireScope::Side(side),
                     stored: None,
                 },
             )
@@ -8627,9 +8663,6 @@ impl State {
             }
             Err(failure) => return Err(failure.error),
         };
-        if let Some(upgrade) = outcome.upgrade {
-            notices.push(upgrade.notice);
-        }
         let block = outcome
             .message
             .content
@@ -9695,7 +9728,9 @@ impl LifecycleBackend for Driver {
     }
 
     fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
-        Ok(nanocode_agent_core::compaction::CompactionPath::Blocking)
+        Ok(nanocode_agent_core::compaction::CompactionPath::prepared(
+            &self.state,
+        ))
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
@@ -9707,7 +9742,10 @@ impl LifecycleBackend for Driver {
         &self,
         instructions: Option<&str>,
     ) -> BackendFuture<Result<Option<CompactionResult>>> {
-        driver::compact(self, instructions.map(str::to_owned))
+        Box::pin(nanocode_agent_core::compaction::compact_with_result(
+            Arc::clone(&self.state),
+            instructions.map(str::to_owned),
+        ))
     }
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
         let state = self.state.clone();
@@ -9782,6 +9820,7 @@ impl LifecycleBackend for Driver {
         }
         let state = self.state.clone();
         Box::pin(async move {
+            state.compactor.close();
             if !state.admitted(|state| state.life.stop()).await? {
                 return Ok(());
             }
@@ -10155,7 +10194,6 @@ pub struct ClaudeParityProbe {
     pub headless_idle_keepalive_stopped: bool,
     pub upstream_prompts_preserved: bool,
     pub code_mode_bash_verbatim: bool,
-    pub single_turn_compact_retains_tail: bool,
     pub recovery_notice_appends_tail: bool,
     pub total_tokens_2_1_337_parity: bool,
 }
@@ -10437,6 +10475,8 @@ pub fn check_claude_parity(
         requested_at: 0,
         prefix: None,
         settings: None,
+        installed: None,
+        request: None,
     };
     let (restored_builder, _, _) = ClaudeBuilder::new(Claude::new(
         client.clone(),
@@ -10521,32 +10561,6 @@ pub fn check_claude_parity(
             .is_some_and(|desc| {
                 desc.as_str() == &*nanocode_backend_claude_tools::upstream::tool("Bash").description
             });
-    let tool_res = |id: &str, text: &str| -> HistoryMessage {
-        Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_use_id: id.to_owned(),
-                content: ToolResultContent::Text(text.to_owned()),
-                is_error: None,
-                extra: std::collections::BTreeMap::new(),
-            }],
-            output_config: None,
-        }
-        .into()
-    };
-    let single_turn_mid = vec![
-        Message::text(Role::User, "u0").into(),
-        Message::text(Role::Assistant, "a1").into(),
-        tool_res("t1", "r1"),
-        Message::text(Role::Assistant, "a3").into(),
-        tool_res("t2", "r2"),
-        Message::text(Role::Assistant, "a5").into(),
-        tool_res("t3", "r3"),
-    ];
-    let single_turn_compact_retains_tail =
-        turn::auto_compact_retain_start(&single_turn_mid, "claude-sonnet-4-6") == Some(5)
-            && turn::auto_compact_retain_start(&single_turn_mid[..5], "claude-sonnet-4-6")
-                .is_none();
     let mut conv = Conversation::default();
     conv.messages.push(Message::text(Role::User, "u0").into());
     conv.messages
@@ -10596,7 +10610,6 @@ pub fn check_claude_parity(
         headless_idle_keepalive_stopped,
         upstream_prompts_preserved,
         code_mode_bash_verbatim,
-        single_turn_compact_retains_tail,
         recovery_notice_appends_tail,
         total_tokens_2_1_337_parity,
     })

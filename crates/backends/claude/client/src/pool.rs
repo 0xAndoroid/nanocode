@@ -112,4 +112,8 @@ impl ClaudeAuthProvider for ClaudeAuthPool {
         let rotated = self.0.throttled(rejected, throttle_wait(response));
         Box::pin(async move { Ok(rotated) })
     }
+
+    fn account(&self) -> ClaudeAuthFuture<'_, Option<String>> {
+        Box::pin(async move { Some(self.0.active().to_string()) })
+    }
 }

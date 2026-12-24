@@ -514,11 +514,19 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                 .or_else(|| kept.template.as_deref().and_then(crate::durability::prefix))
         })
         .filter(|kept| durable::is_code_only_catalog(&kept.tools) == builder.code_only);
+    let mut folded_request = builder
+        .folded_request
+        .map(|request| Arc::new(super::compaction::FoldedRequest::new(request)));
     match (&mut restored.context, &mut restored.conversation.deferred) {
         (Some(kept), _) if kept_prefix.is_some() => kept.prefix.clone_from(&kept_prefix),
         (_, Some(deferred)) => deferred.strip_on_restore(),
-        _ => nanocode_trace::info_span!(target: "nanocode", "claude.build.strip")
-            .in_scope(|| strip_tool_changes(&mut restored.conversation.messages)),
+        _ => nanocode_trace::info_span!(target: "nanocode", "claude.build.strip").in_scope(|| {
+            let messages = &mut restored.conversation.messages;
+            match &mut folded_request {
+                Some(folded) => *folded = folded.strip(messages),
+                None => strip_tool_changes(messages),
+            }
+        }),
     }
 
     let accepted_turns = u64::from(
@@ -610,8 +618,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .and_then(crate::execution::ClaudeExecutionPolicy::memory_budget)
         .filter(nanocode_sync::Budget::is_bounded);
     let uses_subscription = builder.claude.client.uses_subscription();
+    let compactor = Compactor::new(session_id.as_str(), session_events);
+    compactor.restored(builder.folded_compaction);
     let state = Arc::new(State {
-        session_events,
         subagent_type: builder.subagent_type,
         subagent_type_resolver: builder.subagent_type_resolver,
         lifecycle_opened: Atom::default(),
@@ -839,6 +848,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         side_view: Atom::default(),
         side_spares: Slot::default(),
         side_request: Atom::default(),
+        folded_request: Atom::new(folded_request),
         kept: Atom::default(),
         keeping: AtomicBool::new(false),
         kept_changed: Arc::new(Notify::new()),
@@ -864,7 +874,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         attempts: std::sync::atomic::AtomicUsize::new(0),
         admission_order: AtomicU64::new(0),
         waiters: Atom::default(),
-        compaction_cancel: Atom::default(),
+        compactor,
+        account: Atom::default(),
+        rendered_system: Atom::default(),
         #[cfg(not(target_family = "wasm"))]
         task_board: builder.task_board,
         cancellations: Atom::default(),
@@ -910,6 +922,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let driver = Driver {
         state: Arc::clone(&state),
         handle,
+        _compactions: Arc::new(CompactionOwner::new(&state)),
     };
     let agent = runtime.bind(driver);
     for bound in &agent_bound {

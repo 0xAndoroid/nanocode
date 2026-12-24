@@ -1,4 +1,6 @@
+use super::compaction::{Live, Place, Sent};
 use super::*;
+use nanocode_agent_core::compaction::{AtBoundary, RefusalTrigger, TurnRefusal};
 use nanocode_agent_core::events::RefusalFallback;
 use serde_json::json;
 
@@ -25,6 +27,45 @@ pub(super) fn emit_fallback(
         },
     };
     state.emit(events, AgentEventKind::ModelRefusalFallback, course);
+}
+
+fn mark_refusal(
+    state: &State,
+    request: &BackendPrompt,
+    response: &crate::MessageResponse,
+    asked: &[HistoryMessage],
+    steers: u32,
+) {
+    let answers_tools = asked
+        .iter()
+        .rfind(|message| message.role() == Role::User)
+        .is_some_and(|message| {
+            let blocks = &message.view().content;
+            blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+        });
+    let details = response.stop_details.as_ref();
+    let refusal = TurnRefusal {
+        trigger: match (answers_tools, steers) {
+            (true, _) => RefusalTrigger::ToolResult,
+            (false, 0) => RefusalTrigger::Prompt,
+            (false, _) => RefusalTrigger::Steer,
+        },
+        category: details
+            .and_then(|details| details.get("category"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        fallback: refusal_fallback(&response.model, details).is_some(),
+    };
+    state.compactor.turn_refused(turn_name(request), &refusal);
+}
+
+fn turn_name(request: &BackendPrompt) -> &str {
+    request
+        .request_id
+        .as_deref()
+        .unwrap_or(request.events.request_id())
 }
 
 pub(super) fn run_rounds<'a>(
@@ -141,6 +182,7 @@ pub(super) fn run_rounds<'a>(
         let mut consecutive_pause_turns: u32 = 0;
         let mut consecutive_empty_pause_turns: u32 = 0;
         let mut batched = false;
+        let mut sent = None;
         for index in cursor.index..u32::MAX {
             if request.events.attempt_gate().is_some() && state.async_cells.is_some() {
                 while let Some(held) =
@@ -188,33 +230,48 @@ pub(super) fn run_rounds<'a>(
                     .is_none_or(|(at, _)| *at != index)
                     || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
                 && !conversation.messages.is_empty()
-                && conversation.should_auto_compact(
-                    cursor.threshold,
-                    0,
-                    &state.session_context.settings,
-                )
                 && !crate::sim::mutated(crate::sim::Mutation::StarveImageLoop)
             {
-                state.flush_journal(journal).await?;
-                state
-                    .compact_in_turn(
-                        &request.events,
+                let boundary = state
+                    .at_boundary(
+                        &mut Live {
+                            conversation,
+                            cursor: &mut cursor,
+                            journal,
+                            place: Place::Round {
+                                pending: &mut pending,
+                                sent,
+                            },
+                        },
+                        0,
+                        cancel,
+                    )
+                    .await?;
+                if boundary == AtBoundary::Overflow {
+                    recover_context(
+                        state,
+                        request,
                         index,
-                        (conversation, cancel, CompactionMode::Automatic),
+                        &"the next request does not fit the context window",
+                        cancel,
                         &mut cursor,
-                        &format!("compact-{index}"),
+                        conversation,
+                        &mut pending,
+                        &mut previous_message_id,
+                        journal,
                         usage,
                     )
                     .await?;
-                state.load_all(&[&conversation.messages]).await?;
-                pending = conversation.packed_messages();
-                pending.extend(state.tool_changes(&pending)?);
-                previous_message_id = conversation.previous_message_id.clone();
-                state.retain_pending(&mut cursor, &pending);
-                cursor.usage = usage.clone();
-                state
-                    .defer_cursor(&mut cursor, conversation, journal)
-                    .await?;
+                }
+                if boundary != AtBoundary::Unchanged {
+                    pending.extend(state.tool_changes(&pending)?);
+                    previous_message_id = conversation.previous_message_id.clone();
+                    state.retain_pending(&mut cursor, &pending);
+                    cursor.usage = usage.clone();
+                    state
+                        .defer_cursor(&mut cursor, conversation, journal)
+                        .await?;
+                }
             }
 
             if let Some(notice) = next_notice.take()
@@ -257,8 +314,6 @@ pub(super) fn run_rounds<'a>(
                         })
                     })
                     .await?;
-            state.publish_side_view(&pending, None);
-            state.publish_side_request(&cursor.template, cursor.wire_profile.as_ref());
             let step = format!("model-{}", index.saturating_add(cursor.model_step_offset));
             let mut stripped_thinking = false;
             let mut plain_summary = false;
@@ -266,6 +321,10 @@ pub(super) fn run_rounds<'a>(
             let mut fresh_tools = false;
             let mut attempted_scope = String::new();
             let response = loop {
+                state.publish_side_view(&pending, None);
+                state.publish_side_request(&cursor.template, cursor.wire_profile.as_ref());
+                sent = Sent::of(&pending);
+                let outgoing = pending.len();
                 if let Some((_, message)) =
                     cursor.unresolved.as_ref().filter(|(at, _)| *at == index)
                 {
@@ -362,14 +421,19 @@ pub(super) fn run_rounds<'a>(
                                 &mut stripped_binding,
                                 &mut plain_summary,
                                 &mut fresh_tools,
-                            ) => {}
+                            ) =>
+                    {
+                        if pending.len() < outgoing {
+                            state.compactor.cancel_open().await;
+                        }
+                    }
                     Err(failure)
                         if !cursor.context_recovery_attempted
                             && failure.recovery.is_none()
                             && state.session_context.settings.auto_compact != Some(false)
                             && request_too_large(&failure.error) =>
                     {
-                        compact_request_too_large(
+                        recover_context(
                             state,
                             request,
                             index,
@@ -500,6 +564,9 @@ pub(super) fn run_rounds<'a>(
             };
             let mut call_inputs = inputs.into_iter().map(Some).collect::<Vec<_>>();
             state.publish_side_view(&pending, Some(&assistant));
+            if response.stop_reason == Some(StopReason::Refusal) {
+                mark_refusal(state, request, &response, &pending, cursor.steers);
+            }
             if cursor.model_step_offset == 0 {
                 cursor.model_step_offset = 1;
                 cursor.model_receipt_start = Some(index.saturating_add(2));
@@ -1336,34 +1403,46 @@ fn prepare_turn_prompt<'a>(
             .flat_map(|message| message.content.iter())
             .filter_map(|block| images::prompt_tokens(&cursor.template.model, block))
             .fold(0u64, u64::saturating_add);
-        if (!conversation.messages.is_empty() || !conversation.summary.is_empty())
-            && conversation.should_auto_compact(
-                cursor.threshold,
-                incoming_tokens,
-                &state.session_context.settings,
-            )
-        {
-            state.stage_cursor(cursor, conversation, journal).await?;
-            state.flush_journal(journal).await?;
-            let compacted = state
-                .compact_in_turn(
-                    &request.events,
+        if !conversation.messages.is_empty() {
+            let boundary = state
+                .at_boundary(
+                    &mut Live {
+                        conversation,
+                        cursor,
+                        journal,
+                        place: Place::TurnStart,
+                    },
+                    incoming_tokens,
+                    cancel,
+                )
+                .await?;
+            if boundary == AtBoundary::Overflow {
+                state.stage_cursor(cursor, conversation, journal).await?;
+                let mut held = conversation.messages.clone();
+                let compacted = recover_context(
+                    state,
+                    request,
                     0,
-                    (conversation, cancel, CompactionMode::Automatic),
+                    &"the next request does not fit the context window",
+                    cancel,
                     cursor,
-                    "prepare-compact",
+                    conversation,
+                    &mut held,
+                    &mut None,
+                    journal,
                     usage,
                 )
                 .await;
-            if request.events.attempt_finished()
-                && let Err(error) = compacted
-            {
-                conversation
-                    .messages
-                    .extend(prompt.into_iter().map(HistoryMessage::from));
-                return Err(error);
+                if request.events.attempt_finished()
+                    && let Err(error) = compacted
+                {
+                    conversation
+                        .messages
+                        .extend(prompt.into_iter().map(HistoryMessage::from));
+                    return Err(error);
+                }
+                compacted?;
             }
-            compacted?;
         }
         let mut notices = state.context_notices(conversation);
         notices.extend(state.developer_notices.update(|queued| {
@@ -1391,6 +1470,9 @@ fn prepare_turn_prompt<'a>(
             state.load_all(&[&conversation.messages]).await?;
         }
         *pending = conversation.packed_into(state.round_lists.take().unwrap_or_default());
+        state
+            .compactor
+            .turn_started(turn_name(request), pending.len());
         if cursor.template.effort_updates {
             let pinned = match conversation.effort_pin {
                 EffortPin::Pinned(pinned) => pinned,
@@ -1618,14 +1700,15 @@ fn handle_non_tool_stop<'a>(
             cursor.usage = usage.clone();
             state.flush_journal(journal).await?;
             state
-                .compact_in_turn(
+                .compactor
+                .foreground(state.compact_in_turn(
                     &request.events,
                     index,
-                    (conversation, cancel, CompactionMode::ContextRecovery),
+                    (conversation, cancel),
                     cursor,
                     &format!("context-recovery-{index}"),
                     usage,
-                )
+                ))
                 .await?;
 
             *pending = conversation.packed_messages();
@@ -2145,11 +2228,11 @@ fn try_recover_refusal(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn compact_request_too_large<'a>(
+fn recover_context<'a>(
     state: &'a State,
     request: &'a BackendPrompt,
     index: u32,
-    error: &'a NanocodeError,
+    cause: &'a (dyn std::fmt::Display + Sync),
     cancel: &'a Cancellation,
     cursor: &'a mut Cursor,
     conversation: &'a mut Conversation,
@@ -2163,8 +2246,8 @@ fn compact_request_too_large<'a>(
             target: "nanocode_claude",
             session_id = %state.session_id,
             model_call_index = index.saturating_add(1),
-            error = %error,
-            "Claude refused the request as larger than the Messages API accepts; compacting earlier context and retrying"
+            %cause,
+            "the request is larger than Claude accepts; compacting earlier context before sending it"
         );
         cursor.context_recovery_attempted = true;
         cursor.size_retry = Some(durable::SizeRetry::Compacted);
@@ -2172,14 +2255,15 @@ fn compact_request_too_large<'a>(
         conversation.pending_continuation = false;
         state.flush_journal(journal).await?;
         state
-            .compact_in_turn(
+            .compactor
+            .foreground(state.compact_in_turn(
                 &request.events,
                 index,
-                (conversation, cancel, CompactionMode::ContextRecovery),
+                (conversation, cancel),
                 cursor,
                 &format!("size-recovery-{index}"),
                 usage,
-            )
+            ))
             .await?;
         state.load_all(&[&conversation.messages]).await?;
         *pending = conversation.packed_messages();

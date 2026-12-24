@@ -1335,6 +1335,23 @@ impl<B: PreparedCompaction> Compactions for Engine<B> {
     }
 }
 
+pub struct CompactionOwner<B: PreparedCompaction>(Arc<B>);
+
+impl<B: PreparedCompaction> CompactionOwner<B> {
+    #[must_use]
+    pub fn new(backend: &Arc<B>) -> Self {
+        Self(Arc::clone(backend))
+    }
+}
+
+impl<B: PreparedCompaction> Drop for CompactionOwner<B> {
+    fn drop(&mut self) {
+        if !mutated(Mutation::DroppedSessionCompacts) {
+            self.0.compactor().close();
+        }
+    }
+}
+
 #[doc(hidden)]
 pub enum CompactionPath {
     Prepared(Box<dyn Compactions>),

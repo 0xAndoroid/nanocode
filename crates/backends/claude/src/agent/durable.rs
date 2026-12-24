@@ -52,9 +52,13 @@ impl ClaudeBuilder {
             requested_at,
             prefix,
             settings,
+            installed,
+            request,
             ..
         } = restored;
         let mut this = self;
+        this.folded_compaction = installed;
+        this.folded_request = request;
         this.folded_route = model.clone().map(|model| (model, effort));
         this.folded_wire_seed = wire_seed;
         this.folded_wire_body = wire_body;
@@ -532,8 +536,6 @@ pub(super) enum SizeRetry {
 pub(super) struct Cursor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
-    #[serde(skip)]
-    pub(super) compact_instructions: Option<String>,
     #[serde(skip)]
     pub(super) recovered_code_index: Option<u32>,
     #[serde(skip)]
@@ -1040,7 +1042,13 @@ impl State {
             false => None,
         };
         if deferred.strip {
-            strip_tool_changes(&mut restored.messages);
+            match Option::clone(&self.folded_request.get()) {
+                Some(folded) => {
+                    let folded = folded.strip(&mut restored.messages);
+                    self.folded_request.set(Some(folded));
+                }
+                None => strip_tool_changes(&mut restored.messages),
+            }
         }
         let queued = self.developer_notices.get();
         let stopped = match texts {
@@ -1456,11 +1464,10 @@ impl State {
         if resumed_calls.is_none() {
             self.outlived_cache();
         }
-        let mut template = self.request_template(speed, conversation.effort_pin);
         if self.lineage.depth > 0 {
             conversation.fallback_latch = FallbackLatch::Main;
         }
-        self.apply_conversation_model(&mut template, conversation);
+        let template = self.standing_template(speed, conversation);
         let kept = self.kept_prefix.get();
         let dynamic = match self.dynamic_tools.is_empty() {
             true => HashSet::new(),
@@ -1503,7 +1510,6 @@ impl State {
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut cursor = Cursor {
             host_binding: self.host_binding(),
-            compact_instructions: None,
             recovered_code_index: None,
             unresolved: None,
             lifecycle_turn_id: candidate_id("lifecycle"),
@@ -1595,6 +1601,25 @@ impl State {
             cursor.usage = total.clone();
         }
         Ok(cursor)
+    }
+
+    pub(super) fn standing_template(
+        &self,
+        speed: Option<crate::Speed>,
+        conversation: &Conversation,
+    ) -> MessagesRequest {
+        let mut template = self.request_template(speed, conversation.effort_pin);
+        if conversation.escalated
+            && let Some(escalation) = &self.escalation
+        {
+            self.retarget_template_model(&mut template, &escalation.model);
+        }
+        if self.lineage.depth == 0
+            && let Some(model) = conversation.fallback_latch.model()
+        {
+            self.retarget_template_model(&mut template, model);
+        }
+        template
     }
 
     pub(super) async fn stage_cursor(

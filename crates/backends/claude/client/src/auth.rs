@@ -297,4 +297,13 @@ impl ClaudeAuthProvider for ClaudeAuthOrKey {
             self.first.recover_throttled(rejected, response).await
         })
     }
+
+    fn account(&self) -> ClaudeAuthFuture<'_, Option<String>> {
+        Box::pin(async move {
+            if Self::on_key(*self.signing.get()) && self.key.is_some() {
+                return Some("api-key".to_owned());
+            }
+            self.first.account().await
+        })
+    }
 }

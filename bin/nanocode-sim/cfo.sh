@@ -953,6 +953,7 @@ default_table='
 1 canary_compaction_ticket_cancelled_counts canary:8 --scenario compaction_ticket --mutation cancelled_counts
 1 canary_compaction_ticket_refused_uncounted canary:8 --scenario compaction_ticket --mutation refused_uncounted
 1 canary_compaction_ticket_transient_compacts canary:8 --scenario compaction_ticket --mutation transient_compacts
+1 canary_compaction_ticket_dropped_session_compacts canary:8 --scenario compaction_ticket --mutation dropped_session_compacts
 1 reopen_model pass --scenario reopen_model
 1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
 1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch
@@ -992,7 +993,6 @@ default_table='
 1 canary_prompt_pin_claude_fork_drops_template canary:8 --scenario prompt_pin --mutation claude_fork_drops_template
 1 canary_prompt_pin_claude_latest_fork_drops_template canary:8 --scenario prompt_pin --mutation claude_latest_fork_drops_template
 1 canary_prompt_pin_claude_summary_repins canary:8 --scenario prompt_pin --mutation claude_summary_repins
-1 canary_prompt_pin_claude_summary_keeps_python_catalog canary:8 --scenario prompt_pin --mutation claude_summary_keeps_python_catalog
 1 canary_prompt_pin_claude_planted_body_unchecked canary:8 --scenario prompt_pin --mutation claude_planted_body_unchecked
 1 pi_unlisted_tools pass --scenario pi_unlisted_tools
 1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped

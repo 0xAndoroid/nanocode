@@ -75,7 +75,6 @@ pub enum PromptPinMutation {
     ClaudeForkDropsTemplate,
     ClaudeLatestForkDropsTemplate,
     ClaudeSummaryRepins,
-    ClaudeSummaryKeepsPythonCatalog,
     ClaudePlantedBodyUnchecked,
 }
 
@@ -104,7 +103,6 @@ impl PromptPinMutation {
         Self::ClaudeForkDropsTemplate,
         Self::ClaudeLatestForkDropsTemplate,
         Self::ClaudeSummaryRepins,
-        Self::ClaudeSummaryKeepsPythonCatalog,
         Self::ClaudePlantedBodyUnchecked,
     ];
 
@@ -134,7 +132,6 @@ impl PromptPinMutation {
             Self::ClaudeForkDropsTemplate => "claude_fork_drops_template",
             Self::ClaudeLatestForkDropsTemplate => "claude_latest_fork_drops_template",
             Self::ClaudeSummaryRepins => "claude_summary_repins",
-            Self::ClaudeSummaryKeepsPythonCatalog => "claude_summary_keeps_python_catalog",
             Self::ClaudePlantedBodyUnchecked => "claude_planted_body_unchecked",
         }
     }
@@ -165,9 +162,6 @@ impl PromptPinMutation {
                 nanocode::claude::sim::Mutation::LatestForkDropsTemplate
             }
             Self::ClaudeSummaryRepins => nanocode::claude::sim::Mutation::SummaryRepins,
-            Self::ClaudeSummaryKeepsPythonCatalog => {
-                nanocode::claude::sim::Mutation::SummaryKeepsPythonCatalog
-            }
             _ => nanocode::claude::sim::Mutation::None,
         });
         nanocode_backend_claude_client::sim::mutate(match self {
@@ -860,6 +854,22 @@ impl Harness<'_> {
             .result()
             .await
             .map_err(|error| format!("turn {index} result: {error}"))?;
+        let open = agent
+            .open_compaction()
+            .map_err(|error| format!("compaction of turn {index}: {error}"))?;
+        if let Some(ticket) = open {
+            ticket.receipt().await;
+            agent
+                .prompt(
+                    PromptRequest::new(format!("after {index}"))
+                        .request_id(format!("after-{index}")),
+                )
+                .await
+                .map_err(|error| format!("turn after {index}: {error}"))?
+                .result()
+                .await
+                .map_err(|error| format!("turn after {index} result: {error}"))?;
+        }
         let calls = wire.calls() - from;
         match compaction {
             Compaction::No | Compaction::NoLong if calls != 1 => {

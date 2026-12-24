@@ -98,7 +98,6 @@ pub enum WireParityMutation {
     ForgetHttpRefusal,
     ReuseRecoveryScope,
     DecodeColdCheckpoint,
-    DropSingleTurnCompactionTail,
     PrependRecoveryNotice,
     StripSystemBeforeToolsMarker,
     CodexToolsMutatedInPlace,
@@ -167,7 +166,6 @@ impl WireParityMutation {
         Self::ForgetHttpRefusal,
         Self::ReuseRecoveryScope,
         Self::DecodeColdCheckpoint,
-        Self::DropSingleTurnCompactionTail,
         Self::PrependRecoveryNotice,
         Self::StripSystemBeforeToolsMarker,
         Self::CodexToolsMutatedInPlace,
@@ -237,7 +235,6 @@ impl WireParityMutation {
             "claude_forget_http_refusal" => Some(Self::ForgetHttpRefusal),
             "claude_reuse_recovery_scope" => Some(Self::ReuseRecoveryScope),
             "claude_decode_cold_checkpoint" => Some(Self::DecodeColdCheckpoint),
-            "drop_single_turn_compaction_tail" => Some(Self::DropSingleTurnCompactionTail),
             "prepend_recovery_notice" => Some(Self::PrependRecoveryNotice),
             "strip_system_before_tools_marker" => Some(Self::StripSystemBeforeToolsMarker),
             "codex_tools_mutated_in_place" => Some(Self::CodexToolsMutatedInPlace),
@@ -313,7 +310,6 @@ impl WireParityMutation {
             Self::ForgetHttpRefusal => "claude_forget_http_refusal",
             Self::ReuseRecoveryScope => "claude_reuse_recovery_scope",
             Self::DecodeColdCheckpoint => "claude_decode_cold_checkpoint",
-            Self::DropSingleTurnCompactionTail => "drop_single_turn_compaction_tail",
             Self::PrependRecoveryNotice => "prepend_recovery_notice",
             Self::StripSystemBeforeToolsMarker => "strip_system_before_tools_marker",
             Self::CodexToolsMutatedInPlace => "codex_tools_mutated_in_place",
@@ -1679,13 +1675,6 @@ fn check_extended_parity(
     if mutation == WireParityMutation::SpliceBashDescription || !probe.code_mode_bash_verbatim {
         return Err(format!(
             "Claude Bash tool description must remain verbatim upstream in code mode: {probe:?}"
-        ));
-    }
-    if mutation == WireParityMutation::DropSingleTurnCompactionTail
-        || !probe.single_turn_compact_retains_tail
-    {
-        return Err(format!(
-            "Claude single-turn auto-compaction must retain recent completed assistant/tool tail: {probe:?}"
         ));
     }
     if mutation == WireParityMutation::PrependRecoveryNotice || !probe.recovery_notice_appends_tail

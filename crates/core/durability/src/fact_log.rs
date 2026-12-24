@@ -135,6 +135,7 @@ pub struct Rewinding<'a, F> {
     pub current: &'a F,
     pub boundary: &'a F,
     pub tail: Option<usize>,
+    pub refusal: Option<&'a TurnRefusal>,
     pub requested: &'a F,
     pub dropped: &'a [(u64, StoredFact)],
     pub turn: &'a str,
@@ -186,6 +187,7 @@ struct Prompted {
     request_id: String,
     prompt: usize,
     tail: Option<usize>,
+    refusal: Option<TurnRefusal>,
     finished: Option<usize>,
 }
 
@@ -236,6 +238,7 @@ impl Replay {
                         request_id: input.turn.clone(),
                         prompt: index,
                         tail: None,
+                        refusal: None,
                         finished: None,
                     });
                 }
@@ -257,6 +260,7 @@ impl Replay {
                             request_id: turn.request_id,
                             prompt: installed,
                             tail: usize::try_from(turn.start).ok(),
+                            refusal: turn.refusal,
                             finished: turn.end.map(|_| index),
                         });
                     }
@@ -787,12 +791,19 @@ where
             .map(|turn| turn.request_id.clone())
             .collect();
         let tail_start = turns[start].tail;
+        let refusal = turns[start..]
+            .iter()
+            .filter_map(|turn| turn.refusal.as_ref())
+            .find(|refusal| refusal.fallback);
         let boundary = folded::<F>(replay.before(cut))?;
         let tail = replay.facts[cut..].to_vec();
-        let answered = tail
-            .iter()
-            .position(|(_, fact)| matches!(fact, Fact::ModelOut(_)))
-            .map_or(replay.facts.len(), |at| cut + at);
+        let answered = match tail_start {
+            Some(_) => cut,
+            None => tail
+                .iter()
+                .position(|(_, fact)| matches!(fact, Fact::ModelOut(_)))
+                .map_or(replay.facts.len(), |at| cut + at),
+        };
         let requested = folded::<F>(replay.before(answered))?;
         let current = folded::<F>(replay)?;
         let turn = rewind_turn(before);
@@ -800,6 +811,7 @@ where
             current: current.state(),
             boundary: boundary.state(),
             tail: tail_start,
+            refusal,
             requested: requested.state(),
             dropped: &tail,
             turn: &turn,

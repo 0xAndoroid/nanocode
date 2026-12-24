@@ -419,6 +419,10 @@ impl HomeMembers {
         false
     }
 
+    fn account(&self) -> Option<String> {
+        self.keys.get(self.pool.active()).cloned()
+    }
+
     fn issued(&self, rejected: &HeaderMap) -> bool {
         self.pool.member_of(rejected).is_some()
     }
@@ -636,6 +640,10 @@ impl ClaudeAuthProvider for HomeOnly {
             }
         })
     }
+
+    fn account(&self) -> ClaudeAuthFuture<'_, Option<String>> {
+        Box::pin(async move { self.members().await.ok().flatten()?.account() })
+    }
 }
 
 impl crate::ClaudeClient {
@@ -732,6 +740,15 @@ impl ClaudeAuthProvider for HomeFirst {
                     members.pool.recover_throttled(rejected, response).await
                 }
                 _ => self.fallback.recover_throttled(rejected, response).await,
+            }
+        })
+    }
+
+    fn account(&self) -> ClaudeAuthFuture<'_, Option<String>> {
+        Box::pin(async move {
+            match self.members().await.ok().flatten() {
+                Some(members) => members.account(),
+                None => self.fallback.account().await,
             }
         })
     }

@@ -221,6 +221,9 @@ impl State {
             self.side_request
                 .set(Some(Arc::new((template.clone(), wire_profile.cloned()))));
         }
+        if self.folded_request.read(Option::is_some) {
+            self.folded_request.set(None);
+        }
     }
 
     fn side_template(&self) -> SideRequest {
@@ -305,6 +308,7 @@ impl State {
         let render = super::SideRender {
             cache: self.wire_cache.fresh_empty(),
             elided_memo: Default::default(),
+            cut_off: Default::default(),
         };
         let response = self
             .response(

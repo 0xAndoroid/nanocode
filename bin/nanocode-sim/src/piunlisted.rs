@@ -726,6 +726,7 @@ fn reject_unmarked_rewind() -> Result<(), String> {
         current: &unmarked,
         boundary: &unmarked,
         tail: None,
+        refusal: None,
         requested: &unmarked,
         dropped: &[],
         turn: "old",

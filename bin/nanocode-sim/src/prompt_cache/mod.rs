@@ -973,6 +973,9 @@ pub(crate) fn check_rejected_compaction_usage(
             Ok(AgentEventData::Context(ContextEvent::CompactionFailed(_))) => {
                 receipts.push("failed without usage".to_owned());
             }
+            Ok(AgentEventData::Context(ContextEvent::TicketSettled(settled))) => {
+                receipts.push(settled.status.clone());
+            }
             _ => {}
         }
     }
@@ -996,6 +999,7 @@ pub(crate) fn check_compaction_usage(
             AgentEventKind::ModelCompactionStarted
                 | AgentEventKind::ModelCompactionCompleted
                 | AgentEventKind::ModelCompactionFailed
+                | AgentEventKind::CompactionSettled
         )
     }) {
         let data = event.data().map_err(|error| {
@@ -1005,23 +1009,40 @@ pub(crate) fn check_compaction_usage(
                 event.payload.get()
             )
         })?;
-        if let AgentEventData::Context(ContextEvent::CompactionCompleted(completed)) = data {
-            usages.push(completed.usage);
+        match data {
+            AgentEventData::Context(ContextEvent::CompactionCompleted(completed)) => {
+                usages.push(completed.usage.map(|usage| {
+                    let details = usage.input_tokens_details.unwrap_or_default();
+                    (
+                        usage.input_tokens,
+                        details.cached_tokens,
+                        details.cache_write_tokens,
+                        usage.output_tokens,
+                        usage.total_tokens,
+                    )
+                }));
+            }
+            AgentEventData::Context(ContextEvent::TicketSettled(settled)) => {
+                let usage = &settled.usage["exact"];
+                let count = |key: &str| usage[key].as_u64();
+                usages.push((|| {
+                    Some((
+                        count("input_tokens")?,
+                        count("cached_input_tokens")?,
+                        count("cache_write_input_tokens")?,
+                        count("output_tokens")?,
+                        count("total_tokens")?,
+                    ))
+                })());
+            }
+            _ => {}
         }
     }
-    let [Some(usage)] = usages.as_slice() else {
+    let [Some(reported)] = usages.as_slice() else {
         return Err(format!(
             "{label}: expected one compaction with usage, got {usages:?}"
         ));
     };
-    let details = usage.input_tokens_details.clone().unwrap_or_default();
-    let reported = (
-        usage.input_tokens,
-        details.cached_tokens,
-        details.cache_write_tokens,
-        usage.output_tokens,
-        usage.total_tokens,
-    );
     let wanted = (
         expected.input,
         expected.cached,
@@ -1029,7 +1050,7 @@ pub(crate) fn check_compaction_usage(
         expected.output,
         expected.input + expected.output,
     );
-    if reported != wanted {
+    if *reported != wanted {
         return Err(format!(
             "{label}: compaction usage (input, cached, cache_write, output, total) = {reported:?}, expected {wanted:?} in the model-call shape"
         ));

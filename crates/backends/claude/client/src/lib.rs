@@ -2792,6 +2792,10 @@ pub trait ClaudeAuthProvider: Send + Sync {
     ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async { Ok(false) })
     }
+
+    fn account(&self) -> ClaudeAuthFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
 }
 
 #[derive(Debug)]
@@ -3383,6 +3387,14 @@ impl ClaudeClient {
         let name = account.into();
         self.account = (!name.trim().is_empty()).then(|| Arc::from(name));
         self
+    }
+
+    pub async fn account(&self) -> Option<String> {
+        let serving = match &self.auth {
+            ClientAuth::Provider(provider) => provider.account().await,
+            ClientAuth::ApiKey(_) | ClientAuth::Headers(_) => None,
+        };
+        serving.or_else(|| self.account.as_deref().map(str::to_owned))
     }
 
     #[must_use]
@@ -6272,6 +6284,11 @@ impl MessageAccumulator {
             completed: BTreeMap::new(),
             stopped: false,
         })
+    }
+
+    #[must_use]
+    pub const fn usage(&self) -> &Usage {
+        &self.message.usage
     }
 
     #[must_use]

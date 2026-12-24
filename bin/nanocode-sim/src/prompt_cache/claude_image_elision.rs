@@ -1916,9 +1916,8 @@ fn check_elision_estimates(
         effort_updates: false,
     };
 
-    let (packed_off, _retain_off) =
-        claude_sim::media_history_eliding_for_sim(&req_ended, ImageElision::Off);
-    let (packed_elided, _retain_elided) =
+    let packed_off = claude_sim::media_history_eliding_for_sim(&req_ended, ImageElision::Off);
+    let packed_elided =
         claude_sim::media_history_eliding_for_sim(&req_ended, ImageElision::FinishedTurns);
     let image_visual_tokens = 4784u64;
     if packed_off.saturating_sub(packed_elided) != image_visual_tokens {

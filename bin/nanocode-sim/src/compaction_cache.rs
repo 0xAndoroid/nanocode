@@ -275,6 +275,9 @@ async fn exercise(
             .map_err(|e| e.to_string())?;
         prompt(&agent, format!("next-{seed}")).await?;
     }
+    if let Some(ticket) = agent.open_compaction().map_err(|e| e.to_string())? {
+        ticket.receipt().await;
+    }
     Ok(calls.get())
 }
 

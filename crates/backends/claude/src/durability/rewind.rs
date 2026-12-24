@@ -7,14 +7,8 @@ use crate::agent::{FallbackLatch, refusal_fallback};
 use crate::durability_rt::facts::{
     Decision, Fact, FoldError, InputKind, OwnedFact, Replay, Resolved, RewindError, Rewinding,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trigger {
-    Prompt,
-    Steer,
-    AgentMessage,
-    ToolResult,
-}
+pub use nanocode_durability_core::RefusalTrigger as Trigger;
+use nanocode_durability_core::TailTurn;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
@@ -35,21 +29,36 @@ struct Stopped {
 }
 
 #[derive(Deserialize)]
-struct Coursed {
+struct Decided {
+    #[serde(default)]
+    course: Option<ClaudeCourse>,
+    #[serde(default)]
+    compacted: Option<Installed>,
+}
+
+#[derive(Deserialize)]
+struct Installed {
+    #[serde(default)]
+    lasting: Course,
+    #[serde(default)]
+    tail_turns: Vec<TailTurn>,
+}
+
+#[derive(Default, Deserialize)]
+struct Course {
+    #[serde(default)]
     course: ClaudeCourse,
 }
 
 const COMPACTION: [&str; 2] = ["compacting", "compacted"];
 
-fn course(decision: &RawValue) -> Option<ClaudeCourse> {
-    serde_json::from_str::<Coursed>(decision.get())
-        .ok()
-        .map(|coursed| coursed.course)
-}
-
 fn index(at: usize) -> Result<u32, RewindError> {
     u32::try_from(at)
         .map_err(|_| RewindError::Refused("a Claude conversation outgrows u32 messages".into()))
+}
+
+fn decided(decision: &RawValue) -> Option<Decided> {
+    serde_json::from_str(decision.get()).ok()
 }
 
 impl ClaudeFold {
@@ -73,11 +82,14 @@ impl ClaudeFold {
         let Rewinding {
             current,
             boundary,
+            tail,
+            refusal,
             requested,
             turn,
             ..
         } = rewinding;
-        let (from, to) = (boundary.messages_len(), current.messages_len());
+        let from = tail.unwrap_or_else(|| boundary.messages_len());
+        let to = current.messages_len();
         if from > to {
             return Err(RewindError::Refused(
                 "the Claude context is shorter than it was before that turn".into(),
@@ -111,9 +123,12 @@ impl ClaudeFold {
             decisions.push(ClaudeDecision::Tasks(tasks));
         }
         if !crate::sim::mutated(crate::sim::Mutation::RewindKeepsFallbackCourse) {
-            decisions.extend(requested.template_since(current));
+            decisions.extend(requested.template_since(current, refusal.is_some()));
             let mut course = requested.course().clone();
             course.context_step = boundary.course().context_step;
+            if refusal.is_some() {
+                course.fallback_latch = FallbackLatch::Main;
+            }
             if &course != current.course() {
                 decisions.push(ClaudeDecision::Course(course));
             }
@@ -172,7 +187,7 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
             InputKind::Steer { .. } => trigger = Trigger::Steer,
             InputKind::AgentMessage(_) => trigger = Trigger::AgentMessage,
             InputKind::Harness => {
-                if let Some(course) = course(input.value) {
+                if let Some(course) = decided(input.value).and_then(|decided| decided.course) {
                     coursed(course, &mut episode);
                 }
             }
@@ -180,9 +195,34 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
         },
         Fact::EffectResult(_) => trigger = Trigger::ToolResult,
         Fact::Decision(Decision::Backend(decision)) => {
-            if let Some(course) = course(decision) {
+            let Some(Decided { course, compacted }) = decided(decision) else {
+                return;
+            };
+            if let Some(course) = course {
                 coursed(course, &mut episode);
             }
+            let Some(installed) = compacted else {
+                return;
+            };
+            (episode, latest) = (None, None);
+            for tail in installed.tail_turns {
+                if let Some(refused) = tail.refusal
+                    && !crate::sim::mutated(crate::sim::Mutation::TailRefusalUnread)
+                {
+                    let refusal = Refusal {
+                        turn: tail.request_id.clone(),
+                        trigger: refused.trigger,
+                        category: refused.category,
+                        latched: false,
+                    };
+                    if episode.is_none() && refused.fallback {
+                        episode = Some(refusal.clone());
+                    }
+                    latest = Some(refusal);
+                }
+                prompt = Some(tail.request_id);
+            }
+            coursed(installed.lasting.course, &mut episode);
         }
         Fact::ModelOut(out) => {
             let Ok(stopped) = serde_json::from_str::<Stopped>(out.response.get()) else {

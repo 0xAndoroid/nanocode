@@ -2281,15 +2281,6 @@ impl HistoryMessage {
         self.ensure_wire()
     }
 
-    pub(super) fn json_len(&self) -> usize {
-        if !self.is_cleared()
-            && let Some(len) = self.0.stored(Stored::length).filter(|len| *len > 0)
-        {
-            return len as usize;
-        }
-        self.with_json(str::len).unwrap_or(0)
-    }
-
     pub(super) fn with_json<R>(&self, read: impl FnOnce(&str) -> R) -> serde_json::Result<R> {
         if self.is_cleared() {
             return Ok(read(&serde_json::to_string(&*self.typed())?));

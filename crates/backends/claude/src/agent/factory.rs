@@ -218,11 +218,14 @@ pub(super) fn fork(
             },
             false => (recipe, false),
         };
-        if let (true, Some(template)) = (folded, template)
+        if let Some(template) = template
             && !crate::sim::mutated(crate::sim::Mutation::ForkDropsTemplate)
-            && let Some(facts) = recipe.policy.as_ref().and_then(|policy| policy.facts())
         {
-            facts.inherit(template).await?;
+            recipe.folded_request = template.sent_request();
+            if folded && let Some(facts) = recipe.policy.as_ref().and_then(|policy| policy.facts())
+            {
+                facts.inherit(template).await?;
+            }
         }
         if let Some(parent) = state.policy.as_ref().filter(|_| stored && !folded) {
             let child = nanocode_agent_core::SessionInfo::new(

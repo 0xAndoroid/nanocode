@@ -16,10 +16,10 @@ use nanocode_agent_core::{
         sim::{Mutation, mutate},
     },
     compaction::{
-        AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled, CompactionPath,
-        CompactionRun, CompactionTail, CompactionTicket, Compactions, Compactor, ContextLoad,
-        Install, Preparation, PreparedCompaction, RefusalTrigger, RenderInstructions, SummaryUsage,
-        Ticket, TurnMark, TurnRefusal,
+        AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
+        CompactionOwner, CompactionPath, CompactionRun, CompactionTail, CompactionTicket,
+        Compactions, Compactor, ContextLoad, Install, Preparation, PreparedCompaction,
+        RefusalTrigger, RenderInstructions, SummaryUsage, Ticket, TurnMark, TurnRefusal,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AttemptDecision},
 };
@@ -53,6 +53,7 @@ const MUTATIONS: &[(&str, Mutation)] = &[
     ("cancelled_counts", Mutation::CancelledCounts),
     ("refused_uncounted", Mutation::RefusedUncounted),
     ("transient_compacts", Mutation::TransientCompacts),
+    ("dropped_session_compacts", Mutation::DroppedSessionCompacts),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -784,6 +785,15 @@ async fn closed() -> Checked {
     Ok(())
 }
 
+async fn dropped_session() -> Checked {
+    let (mock, _events) = Mock::open(vec![1, 2, 3], true);
+    let owner = CompactionOwner::new(&mock);
+    let ticket = mock.begin(None).await?;
+    sleep(TICK).await;
+    drop(owner);
+    settled(&ticket, "cancelled", false).await
+}
+
 async fn stopped_turn() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
     let mut items = mock.lend().await;
@@ -1012,6 +1022,7 @@ fn run_checks(
         idle_error,
         unresolved_install,
         closed,
+        dropped_session,
         stopped_turn,
         lost_task,
         typed_refusals,

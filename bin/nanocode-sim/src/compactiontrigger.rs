@@ -129,6 +129,10 @@ enum Backend {
 }
 
 impl Backend {
+    const fn prepares(self) -> bool {
+        matches!(self, Self::Claude)
+    }
+
     const fn trigger(self) -> u64 {
         match self {
             Self::Gemini => 600_000,
@@ -308,7 +312,11 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
-async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
+async fn open(
+    backend: Backend,
+    wire: &Arc<Wire>,
+    kv: &SimSql,
+) -> Result<(nanocode::Agent, nanocode::AgentEvents), String> {
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let tools = || {
@@ -406,8 +414,7 @@ async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocod
         Backend::Pi => spawn.build().await,
     };
     let (agent, events) = opened.map_err(|error| format!("open: {error}"))?;
-    drop(events);
-    Ok(agent)
+    Ok((agent, events))
 }
 
 struct Ran {
@@ -424,8 +431,40 @@ async fn budget(agent: &nanocode::Agent) -> Result<nanocode::backend::ContextBud
         .map_err(|error| format!("context budget: {error}"))
 }
 
+async fn settled(
+    agent: &nanocode::Agent,
+    events: &mut nanocode::AgentEvents,
+) -> Result<Vec<Value>, String> {
+    let open = agent
+        .open_compaction()
+        .map_err(|error| format!("open compaction: {error}"))?;
+    if let Some(ticket) = open {
+        ticket.receipt().await;
+    }
+    let mut started = Vec::new();
+    while let Some(Some(event)) =
+        nanocode_sync::FutureExt::now_or_never(nanocode_sync::StreamExt::next(events))
+    {
+        let payload = || {
+            serde_json::from_str::<Value>(event.payload.get())
+                .map_err(|error| format!("compaction event: {error}"))
+        };
+        match event.kind {
+            AgentEventKind::CompactionStarted => started.push(payload()?),
+            AgentEventKind::CompactionSettled => {
+                let settled = payload()?;
+                if settled["status"] != "installed" {
+                    return Err(format!("a threshold ticket settled as {settled}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(started)
+}
+
 async fn run(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Ran, String> {
-    let agent = open(backend, wire, kv).await?;
+    let (agent, mut events) = open(backend, wire, kv).await?;
     let trigger = backend.trigger();
     let window = budget(&agent).await?.window;
     if trigger >= window {
@@ -482,6 +521,9 @@ async fn run(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Ran, Str
         }
         turn.await
             .map_err(|error| format!("turn {index} result: {error}"))?;
+        if backend.prepares() {
+            started.extend(settled(&agent, &mut events).await?);
+        }
         ran.turns += 1;
         ran.compactions += started.len() as u64;
         if started.len() != usize::from(compacts) {
@@ -496,7 +538,9 @@ async fn run(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Ran, Str
                 .get("auto_compact_token_limit")
                 .and_then(Value::as_u64);
             let active = event.get("active_context_tokens").and_then(Value::as_u64);
-            if limit != Some(trigger) || active.is_none_or(|active| active < trigger) {
+            if (limit != Some(trigger) && !backend.prepares())
+                || active.is_none_or(|active| active < trigger)
+            {
                 ran.wrong.push(format!(
                     "turn {index} compacted at {active:?} tokens against a limit of {limit:?}, not at {trigger}"
                 ));

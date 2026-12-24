@@ -568,6 +568,16 @@ async fn run_prompt(agent: &Agent, request: PromptRequest) -> Result<String, Str
     Ok(outcome.into_final_message())
 }
 
+async fn compacted(agent: &Agent) -> Result<(), String> {
+    let open = agent
+        .open_compaction()
+        .map_err(|error| format!("open compaction: {error}"))?;
+    if let Some(ticket) = open {
+        ticket.receipt().await;
+    }
+    Ok(())
+}
+
 fn record_wires(digest: &mut u64, requests: &[CapturedRequest]) {
     for req in requests {
         *digest = fnv(*digest, req.body.as_bytes());
@@ -2369,16 +2379,13 @@ fn check_compaction_usage(
             .map_err(|err| format!("build compaction usage agent: {err}"))?;
             run_prompt(&agent, PromptRequest::new(format!("cu1-{seed}"))).await?;
             run_prompt(&agent, PromptRequest::new(format!("cu2-{seed}"))).await?;
-            let mut turn = agent
-                .prompt(PromptRequest::new(format!("cu3-{seed}")))
-                .await
-                .map_err(|err| format!("prompt submit failed: {err}"))?;
+            let mut sub = agent.subscribe();
+            run_prompt(&agent, PromptRequest::new(format!("cu3-{seed}"))).await?;
+            compacted(&agent).await?;
             let mut events = Vec::new();
-            while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
+            while let Some(event) = sub.try_recv() {
                 events.push(event);
             }
-            turn.await
-                .map_err(|err| format!("compaction usage turn failed: {err}"))?;
             Ok((transport.captured(), events))
         }
     })?;
@@ -3071,14 +3078,11 @@ fn check_media_loop(seed: u64, png: &str) -> Result<(), String> {
             json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}),
         ];
         let agent = media_agent(seed, &transport, blocks, 4000)?;
-        let mut turn = agent
-            .prompt(PromptRequest::new("inspect"))
-            .await
-            .map_err(|err| err.to_string())?;
-        (&mut turn).await.map_err(|err| err.to_string())?;
+        let mut events = agent.subscribe();
+        run_prompt(&agent, PromptRequest::new("inspect")).await?;
         let mut starts = 0;
-        while let Some(event) = turn.try_next() {
-            if event.kind == AgentEventKind::ModelCompactionStarted {
+        while let Some(event) = events.try_recv() {
+            if event.kind == AgentEventKind::CompactionStarted {
                 starts += 1;
             }
         }
@@ -3542,13 +3546,10 @@ fn check_prompt_image(seed: u64) -> Result<(), String> {
             image_url: TINY_PNG_DATA_URL.to_owned(),
             detail: None,
         };
-        let mut turn = agent
-            .prompt(PromptRequest::new(Prompt::content(vec![image])))
-            .await
-            .map_err(|err| err.to_string())?;
-        (&mut turn).await.map_err(|err| err.to_string())?;
-        while let Some(event) = turn.try_next() {
-            if event.kind == AgentEventKind::ModelCompactionStarted {
+        let mut events = agent.subscribe();
+        run_prompt(&agent, PromptRequest::new(Prompt::content(vec![image]))).await?;
+        while let Some(event) = events.try_recv() {
+            if event.kind == AgentEventKind::CompactionStarted {
                 return Ok(());
             }
         }
@@ -3592,14 +3593,14 @@ fn check_media_history(png: &str, pdf: &str) -> Result<(), String> {
         json!({"model":MODEL_OPUS,"max_tokens":4096,"messages":history(png,pdf)}),
     )
     .map_err(|e| e.to_string())?;
-    let (packed, retain) = sim::media_history_for_sim(&request);
+    let packed = sim::media_history_for_sim(&request);
     let (resumed, appended) = sim::media_fold_for_sim(request)?;
     let visual = 4784 + 2 * (1568 + 3000);
     let expected = visual + envelope.div_ceil(4);
     let tail = visual + result.div_ceil(4);
-    if packed != expected || resumed != expected || appended != tail || retain != Some(4) {
+    if packed != expected || resumed != expected || appended != tail {
         return Err(format!(
-            "packed={packed} resumed={resumed} expected={expected} appended={appended} expected={tail} retain={retain:?} expected=4"
+            "packed={packed} resumed={resumed} expected={expected} appended={appended} expected={tail}"
         ));
     }
     Ok(())

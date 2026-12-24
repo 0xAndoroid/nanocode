@@ -131,7 +131,7 @@ impl Boundary {
 }
 
 fn sent_template(fold: &ClaudeFold) -> Option<super::ClaudeDecision> {
-    fold.template_since(&ClaudeFold::default())
+    fold.template_since(&ClaudeFold::default(), false)
         .filter(|head| matches!(head, super::ClaudeDecision::Rendering { .. }))
 }
 
@@ -625,20 +625,22 @@ impl ClaudeFacts {
         &self,
         turn: &str,
         head: super::ClaudeDecision,
-        cut: super::ClaudeDecision,
+        cut: impl Fn(&ClaudeFold) -> super::ClaudeDecision + Send + Sync + 'static,
         out: OwnedFact<super::ClaudeDecision>,
         synced: Vec<u64>,
     ) -> Result<()> {
-        let batch = vec![
-            decided(self.facts_only, turn, head)?,
-            decided(self.facts_only, turn, cut)?,
-            out,
-        ];
+        let head = decided(self.facts_only, turn, head)?;
+        let (facts_only, turn) = (self.facts_only, turn.to_owned());
+        let build = move |fold: &ClaudeFold| {
+            let cut = decided(facts_only, &turn, cut(fold))
+                .map_err(|error| FoldError::Encode(error.to_string()))?;
+            Ok(vec![head.clone(), cut, out.clone()])
+        };
         self.run(move |owner| {
             Box::pin(async move {
                 let folded = owner.taken().await?;
                 let folded = folded
-                    .commit_cut(&*owner.log, batch)
+                    .commit_cut_with(&*owner.log, build)
                     .await
                     .map_err(store_error)?;
                 owner.folded = Some(folded);

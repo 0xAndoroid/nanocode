@@ -132,6 +132,10 @@ pub enum Mutation {
     CompactionHedged,
     CompactionCachesTail,
     CompactionDropsFallbackContext,
+    SummaryCutOffExact,
+    TicketUsageInTurn,
+    InstallForgetsEffort,
+    TailRefusalUnread,
     CompactionUsageRaw,
     CompactionRejectedUsageDropped,
     EndAfterToolsIgnored,
@@ -179,7 +183,6 @@ pub enum Mutation {
     ForkDropsTemplate,
     LatestForkDropsTemplate,
     SummaryRepins,
-    SummaryKeepsPythonCatalog,
     StoredBodyOutlivesCut,
 }
 
@@ -223,6 +226,8 @@ pub fn claude_compacted_decision_for_sim(
         messages,
         container: None,
         lasting: Box::new(fold.lasting(0, Default::default(), None)),
+        ticket: None,
+        tail_turns: Vec::new(),
     }
 }
 

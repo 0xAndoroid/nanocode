@@ -256,6 +256,24 @@ fn process_stream_event(
     }
 }
 
+fn cut_off(
+    state: &State,
+    scope: WireScope<'_>,
+    request: &MessagesRequest,
+    started: Option<&MessageAccumulator>,
+) {
+    let WireScope::Side(side) = scope else {
+        return;
+    };
+    if crate::sim::mutated(crate::sim::Mutation::SummaryCutOffExact) {
+        return;
+    }
+    let mut usage = started.map_or_else(Usage::default, |started| started.usage().clone());
+    usage.estimated_cost = state.estimate_cost(Some(request), &usage);
+    side.cut_off
+        .update(|cut| add_usage(cut.get_or_insert_with(Usage::default), &usage));
+}
+
 pub(super) fn request_response<'a>(
     state: &'a State,
     messages: &'a [HistoryMessage],
@@ -332,6 +350,7 @@ pub(super) fn request_response<'a>(
 
         let policy = state.render_policy();
         let main = matches!(context.scope, WireScope::Main(_));
+        let apart = compacting && !main;
         let (cache, memo_store) = match context.scope {
             WireScope::Main(_) => (&state.wire_cache, &state.elided_memo),
             WireScope::Side(side) => (&side.cache, &side.elided_memo),
@@ -780,6 +799,7 @@ pub(super) fn request_response<'a>(
                     && (!compacting || crate::sim::mutated(crate::sim::Mutation::CompactionHedged))
             });
             let mut before_rate_limit = client.rate_limit_seq();
+            let sending = AtomicBool::new(cancel.attempts.is_none());
             let opening = async {
                 if let Some(host) = &cancel.attempts {
                     let opened = client
@@ -788,7 +808,12 @@ pub(super) fn request_response<'a>(
                                 before_rate_limit = client.rate_limit_seq();
                                 state.emit(host, AgentEventKind::RateLimitObserved, observed);
                             }
-                            host.before_attempt()
+                            let admission = host.before_attempt();
+                            async {
+                                let admitted = admission.await;
+                                sending.store(admitted, Ordering::Release);
+                                admitted
+                            }
                         })
                         .await;
                     return (HedgeOutcome::Unneeded, opened);
@@ -819,6 +844,9 @@ pub(super) fn request_response<'a>(
             let (hedge, opened) = nanocode_sync::select! {
                 () = cancel.cancelled() => {
                     telemetry::cancel_attempt(&attempt_span);
+                    if sending.load(Ordering::Acquire) {
+                        cut_off(state, context.scope, &request, None);
+                    }
                     return Err(ResponseFailure { error: NanocodeError::TurnCancelled, recovery });
                 }
                 () = steered(preempt.as_deref_mut().filter(|_| preemptible(recovery.as_ref()))) => {
@@ -857,14 +885,21 @@ pub(super) fn request_response<'a>(
                 let reach = nanocode_platform::elapsed(attempt_started);
                 send_ns = Some(u64::try_from(reach.as_nanos()).unwrap_or(u64::MAX));
                 keep_reach = Some(reach);
-                state.kept.set(None);
-                state.requested.set(Some(attempt_started));
-                state
-                    .requested_at
-                    .store(nanocode_platform::unix_millis() / 1000, Ordering::SeqCst);
+                if !apart {
+                    state.kept.set(None);
+                    state.requested.set(Some(attempt_started));
+                    state
+                        .requested_at
+                        .store(nanocode_platform::unix_millis() / 1000, Ordering::SeqCst);
+                }
             }
             let result = match opened {
-                Err(error) => Err(error),
+                Err(error) => {
+                    if matches!(&error, ClaudeError::Transport(error) if !error.is_unsent()) {
+                        cut_off(state, context.scope, &request, None);
+                    }
+                    Err(error)
+                }
                 Ok(mut stream) => {
                     accepted = true;
                     let cancelled = cancel.cancelled();
@@ -884,6 +919,7 @@ pub(super) fn request_response<'a>(
                         let mut next = nanocode_sync::select! {
                             () = &mut cancelled => {
                                 telemetry::cancel_attempt(&attempt_span);
+                                cut_off(state, context.scope, &request, accumulator.as_ref());
                                 return Err(ResponseFailure { error: NanocodeError::TurnCancelled, recovery });
                             }
                             () = steered(preempt.as_deref_mut().filter(|_| preemptible(recovery.as_ref()))) => {
@@ -891,6 +927,7 @@ pub(super) fn request_response<'a>(
                                 return Err(ResponseFailure { error: NanocodeError::TurnCancelled, recovery: None });
                             }
                             () = sleep(idle_limit) => {
+                                cut_off(state, context.scope, &request, accumulator.as_ref());
                                 break Err(ClaudeError::Transport(
                                     crate::transport::HttpError::Transport {
                                         detail: format!(
@@ -948,6 +985,9 @@ pub(super) fn request_response<'a>(
                                 .saturating_add(telemetry::elapsed_ns(flush_started));
                         }
                         if let Some(ended) = ended {
+                            if ended.is_err() {
+                                cut_off(state, context.scope, &request, accumulator.as_ref());
+                            }
                             break ended;
                         }
                     }
@@ -1012,11 +1052,13 @@ pub(super) fn request_response<'a>(
                     if let Some(shown) = shown.take() {
                         response.id = shown;
                     }
-                    state
-                        .client
-                        .clone()
-                        .for_session(&state.session_id)
-                        .clear_root_region();
+                    if !apart {
+                        state
+                            .client
+                            .clone()
+                            .for_session(&state.session_id)
+                            .clear_root_region();
+                    }
                     let mut record = None;
                     if let Some(effect) = active_effect
                         && !effect.hold(&response)
