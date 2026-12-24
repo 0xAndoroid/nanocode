@@ -496,7 +496,7 @@ default_table='
 1 canary_antigravity_cancel_admission_skips_attempt canary:8 --scenario antigravity_durable --mutation antigravity_cancel_admission_skips_attempt
 1 canary_antigravity_retry_hint_kept canary:8 --scenario antigravity_durable --mutation antigravity_retry_hint_kept
 1 canary_antigravity_model_retries_keeps_stale canary:8 --scenario antigravity_durable --mutation antigravity_model_retries_keeps_stale
-1 canary_antigravity_neon_alias_unresolved canary:8 --scenario antigravity_durable --mutation antigravity_neon_alias_unresolved
+1 canary_antigravity_subscription_variant_unresolved canary:8 --scenario antigravity_durable --mutation antigravity_subscription_variant_unresolved
 1 canary_antigravity_routed_session_id_dropped canary:8 --scenario antigravity_durable --mutation antigravity_routed_session_id_dropped
 1 canary_antigravity_user_rules_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dropped
 1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped

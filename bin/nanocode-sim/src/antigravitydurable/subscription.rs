@@ -5,6 +5,9 @@ use nanocode_http::types::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+const CARBON: &str = "gemini-4-carbon";
+const HYDROGEN: &str = "gemini-4-hydrogen";
+
 struct ModelSender {
     expected: &'static str,
     subscription: bool,
@@ -120,10 +123,30 @@ async fn run() -> Vec<String> {
         (MODEL, Some("HIGH"), "gemini-4-neon-high"),
         (MODEL, Some("XHIGH"), "gemini-4-neon-xhigh"),
         ("gemini-4-neon-low", None, "gemini-4-neon-low"),
+        (CARBON, None, "gemini-4-carbon-medium"),
+        (CARBON, Some("LOW"), "gemini-4-carbon-low"),
+        (CARBON, Some("MEDIUM"), "gemini-4-carbon-medium"),
+        (CARBON, Some("HIGH"), "gemini-4-carbon-high"),
+        (HYDROGEN, None, "gemini-4-hydrogen-high"),
+        (HYDROGEN, Some("XHIGH"), "gemini-4-hydrogen-xhigh"),
     ] {
         wrong.extend(check(model, level, expected, subscription.clone()).await);
     }
-    wrong.extend(check(MODEL, Some("XHIGH"), MODEL, Route::GeminiApi).await);
+    let refused = check(CARBON, Some("XHIGH"), "", subscription).await;
+    if refused.len() != 2
+        || !refused
+            .iter()
+            .all(|error| error.contains("supported levels: LOW, MEDIUM, HIGH"))
+    {
+        wrong.push(format!(
+            "{CARBON} at XHIGH must be refused before the request, got {refused:?}"
+        ));
+    }
+    for (model, level) in [(MODEL, "XHIGH"), (CARBON, "MEDIUM"), (HYDROGEN, "LOW")] {
+        for route in [Route::GeminiApi, Route::Gateway] {
+            wrong.extend(check(model, Some(level), model, route).await);
+        }
+    }
     wrong
 }
 

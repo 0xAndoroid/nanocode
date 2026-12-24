@@ -134,7 +134,7 @@ pub enum AntigravityMutation {
     CancelAdmissionSkipsAttempt,
     RetryHintKept,
     ModelRetriesKeepsStale,
-    NeonAliasUnresolved,
+    SubscriptionVariantUnresolved,
     RoutedSessionIdDropped,
     UserRulesDropped,
     UserRulesDedupeDropped,
@@ -213,7 +213,7 @@ impl AntigravityMutation {
         Self::CancelAdmissionSkipsAttempt,
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
-        Self::NeonAliasUnresolved,
+        Self::SubscriptionVariantUnresolved,
         Self::RoutedSessionIdDropped,
         Self::UserRulesDropped,
         Self::UserRulesDedupeDropped,
@@ -298,7 +298,7 @@ impl AntigravityMutation {
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
-            Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
+            Self::SubscriptionVariantUnresolved => "antigravity_subscription_variant_unresolved",
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
             Self::UserRulesDropped => "antigravity_user_rules_dropped",
             Self::UserRulesDedupeDropped => "antigravity_user_rules_dedupe_dropped",
@@ -374,7 +374,7 @@ impl AntigravityMutation {
             | Self::ReadPdfDropped
             | Self::NestedPdfHidden => Production::None,
             Self::RoutedSessionIdDropped
-            | Self::NeonAliasUnresolved
+            | Self::SubscriptionVariantUnresolved
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::Gemini4OffersNone
@@ -416,8 +416,8 @@ impl AntigravityMutation {
             Self::RetryHintKept => {
                 nanocode_backend_antigravity_client::sim::Mutation::RetryHintKept
             }
-            Self::NeonAliasUnresolved => {
-                nanocode_backend_antigravity_client::sim::Mutation::NeonAliasUnresolved
+            Self::SubscriptionVariantUnresolved => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionVariantUnresolved
             }
             Self::WebSearchUsesAgent => {
                 nanocode_backend_antigravity_client::sim::Mutation::WebSearchUsesAgent
@@ -497,7 +497,7 @@ impl AntigravityMutation {
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
-            | Self::NeonAliasUnresolved
+            | Self::SubscriptionVariantUnresolved
             | Self::RoutedSessionIdDropped
             | Self::UserRulesDropped
             | Self::UserRulesDedupeDropped

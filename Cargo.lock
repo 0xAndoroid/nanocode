@@ -356,6 +356,7 @@ dependencies = [
 name = "nanocode-backend-antigravity-client"
 version = "1.0.0"
 dependencies = [
+ "nanocode-agent-types",
  "nanocode-bytes",
  "nanocode-digest",
  "nanocode-google-auth",

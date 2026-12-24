@@ -5,6 +5,7 @@ use crate::sim::{Mutation, mutated};
 use crate::sse::SseDecoder;
 use crate::subscription::{SearchModelError, SubscriptionAuth};
 use crate::wire::{GenerateResponse, Part, Reply, merge_parts};
+use nanocode_agent_types::{HarnessFamily, ModelSelection, ModelTransport};
 use nanocode_google_auth::GoogleAuth;
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
@@ -1304,13 +1305,13 @@ impl Client {
             .entry("sessionId")
             .or_insert_with(|| Value::String(session));
         let request_id = subscription_request_id(request.get("labels"))?;
-        let model = if matches!(kind, GenerateKind::Agent) && is_neon_alias(model) {
-            neon_variant(request.get("generationConfig"))?
+        let model = if matches!(kind, GenerateKind::Agent) && has_subscription_variants(model) {
+            subscription_variant(model, request.get("generationConfig"))?
         } else {
-            model
+            model.to_owned()
         };
         Ok(PreparedBody::Subscription {
-            model: model.to_owned(),
+            model,
             request_id,
             kind,
             request: SubscriptionRequest::Json(Value::Object(request).to_string()),
@@ -1474,15 +1475,18 @@ impl Client {
                 return PreparedBody::contents(body);
             }
         };
-        let model = if is_neon_alias(model) {
+        let model = if has_subscription_variants(model) {
             let settings = body
                 .settings()
                 .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
-            neon_variant(settings.get("generationConfig"))?
+            Cow::Owned(subscription_variant(
+                model,
+                settings.get("generationConfig"),
+            )?)
         } else {
-            model
+            Cow::Borrowed(model)
         };
-        self.subscription_contents(model, body, facts)
+        self.subscription_contents(&model, body, facts)
     }
 
     fn subscription_contents(
@@ -1986,30 +1990,41 @@ fn subscription_request_id(labels: Option<&Value>) -> Result<String, ClientError
     Ok(request_id)
 }
 
-fn is_neon_alias(model: &str) -> bool {
-    model == "gemini-4-neon" && !crate::sim::mutated(crate::sim::Mutation::NeonAliasUnresolved)
+fn has_subscription_variants(model: &str) -> bool {
+    matches!(
+        model,
+        "gemini-4-neon" | "gemini-4-carbon" | "gemini-4-hydrogen"
+    ) && !mutated(Mutation::SubscriptionVariantUnresolved)
 }
 
-fn neon_variant(config: Option<&Value>) -> Result<&'static str, ClientError> {
-    let level = config
+fn subscription_variant(model: &str, config: Option<&Value>) -> Result<String, ClientError> {
+    let capabilities = ModelSelection::new(HarnessFamily::new("antigravity"), model)
+        .capabilities(ModelTransport::Native);
+    let Some(level) = config
         .and_then(|config| config.get("thinkingConfig"))
-        .and_then(|thinking| thinking.get("thinkingLevel"));
-    match level {
-        None => Ok("gemini-4-neon-high"),
-        Some(Value::String(level)) if level.eq_ignore_ascii_case("HIGH") => {
-            Ok("gemini-4-neon-high")
-        }
-        Some(Value::String(level)) if level.eq_ignore_ascii_case("LOW") => Ok("gemini-4-neon-low"),
-        Some(Value::String(level)) if level.eq_ignore_ascii_case("MEDIUM") => {
-            Ok("gemini-4-neon-medium")
-        }
-        Some(Value::String(level)) if level.eq_ignore_ascii_case("XHIGH") => {
-            Ok("gemini-4-neon-xhigh")
-        }
-        Some(level) => Err(ClientError::InvalidRequest(format!(
-            "Antigravity subscription model gemini-4-neon does not support thinkingLevel {level}; choose LOW, MEDIUM, HIGH or XHIGH"
-        ))),
+        .and_then(|thinking| thinking.get("thinkingLevel"))
+    else {
+        return Ok(format!(
+            "{model}-{}",
+            capabilities.default_thinking().as_str()
+        ));
+    };
+    let effort = level.as_str().and_then(|level| {
+        capabilities
+            .thinking()
+            .find(|effort| effort.as_str().eq_ignore_ascii_case(level))
+    });
+    if let Some(effort) = effort {
+        return Ok(format!("{model}-{}", effort.as_str()));
     }
+    let supported = capabilities
+        .thinking()
+        .map(|effort| effort.as_str().to_ascii_uppercase())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ClientError::InvalidRequest(format!(
+        "Antigravity subscription model {model} does not support thinkingLevel {level}; supported levels: {supported}"
+    )))
 }
 
 fn subscription_model(model: &str) -> Result<(), ClientError> {
