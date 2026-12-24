@@ -47,6 +47,7 @@ pub enum PromptCacheMutation {
     ClaudeCompactionRewritesCachedMedia,
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
+    ClaudeEvictUnseenImages,
     ClaudeSubscriptionDropsDefaultOneHourCache,
     ClaudeCompactionUsageRaw,
     ClaudeCompactionRejectedUsageDropped,
@@ -154,6 +155,7 @@ impl PromptCacheMutation {
         Self::ClaudeCompactionRewritesCachedMedia,
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
+        Self::ClaudeEvictUnseenImages,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
         Self::ClaudeCompactionUsageRaw,
         Self::ClaudeCompactionRejectedUsageDropped,
@@ -271,6 +273,7 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
             Self::ClaudeToolSchemaKeysUncanonicalized => "claude_tool_schema_keys_uncanonicalized",
             Self::ClaudeBlobImageSizeUsesUrlLen => "claude_blob_image_size_uses_url_len",
+            Self::ClaudeEvictUnseenImages => "claude_evict_unseen_images",
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
                 "claude_subscription_drops_default_one_hour_cache"
             }
@@ -532,6 +535,9 @@ impl PromptCacheMutation {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::BlobImageSizeUsesUrlLen,
                 );
+            }
+            Self::ClaudeEvictUnseenImages => {
+                nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::EvictUnseenImages);
             }
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
                 nanocode::claude::sim::mutate(

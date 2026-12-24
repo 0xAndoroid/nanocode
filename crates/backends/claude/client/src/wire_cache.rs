@@ -2114,8 +2114,8 @@ impl ImageCache {
         self.stamp
     }
 
-    pub fn last_non_zero(&self) -> usize {
-        self.non_zero.last().map_or(0, |&(_, count)| count as usize)
+    pub fn holders(&self) -> &[(usize, u32)] {
+        &self.non_zero
     }
 
     pub fn holder(&self, skipped: usize) -> Option<usize> {

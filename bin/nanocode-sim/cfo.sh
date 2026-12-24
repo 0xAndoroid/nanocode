@@ -1157,6 +1157,7 @@ default_table='
 1 canary_prompt_cache_pi_compaction_rejected_usage_dropped canary:8 --scenario prompt_cache --mutation pi_compaction_rejected_usage_dropped
 1 canary_prompt_cache_claude_tool_schema_keys_uncanonicalized canary:8 --scenario prompt_cache --mutation claude_tool_schema_keys_uncanonicalized
 1 canary_prompt_cache_claude_blob_image_size_uses_url_len canary:8 --scenario prompt_cache --mutation claude_blob_image_size_uses_url_len
+1 canary_prompt_cache_claude_evict_unseen_images canary:8 --scenario prompt_cache --mutation claude_evict_unseen_images
 1 canary_prompt_cache_codex_prompt_cache_retention_dropped canary:8 --scenario prompt_cache --mutation codex_prompt_cache_retention_dropped
 1 canary_prompt_cache_codex_unsorted_tool_schema_keys canary:8 --scenario prompt_cache --mutation codex_unsorted_tool_schema_keys
 1 canary_prompt_cache_codex_resumed_delta_cleared canary:8 --scenario prompt_cache --mutation codex_resumed_delta_cleared

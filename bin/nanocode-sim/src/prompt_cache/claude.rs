@@ -2738,91 +2738,122 @@ B={}",
     Ok(())
 }
 
-// 16. claude_blob_image_size_uses_url_len (BlobImageSizeUsesUrlLen)
+// 16. claude_blob_image_size_uses_url_len (BlobImageSizeUsesUrlLen), claude_evict_unseen_images (EvictUnseenImages)
 fn check_blob_image_eviction(
     seed: u64,
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
-    let clock = Clock::new();
-    // 5 images * 4,500,000 base64 bytes = 22,500,000 > ImageWindow::CLAUDE_MAX_BYTES (20,971,520),
-    // while image count (5) is far below ImageWindow::CLAUDE_MAX_COUNT (100).
-    let per_image_b64_len = 4_500_000usize;
-
-    let (image_count, placeholder_count, wire_len) =
-        run_sync(seed, "claude_blob_image_eviction", &clock, {
-            let clock = Arc::clone(&clock);
-            async move {
-                let blobs: SharedBlobStore = Arc::new(MemoryBlobStore::new());
-                let images = ImageHistory::default().with_blob_store(blobs);
-
-                let mut blob_urls = Vec::with_capacity(5);
-                for idx in 0..5u8 {
-                    let fill = (b'A' + ((seed as u8).wrapping_add(idx) % 26)) as char;
-                    let mut data_url = String::with_capacity(32 + per_image_b64_len);
-                    data_url.push_str("data:image/png;base64,");
-                    for _ in 0..per_image_b64_len {
-                        data_url.push(fill);
-                    }
-                    let stored = images
-                        .store(&data_url)
-                        .await
-                        .map_err(|err| format!("store blob image {idx}: {err}"))?
-                        .ok_or_else(|| format!("blob store returned None for image {idx}"))?;
-                    blob_urls.push(stored);
+    const SIM: &str = "http://claude.sim";
+    const API: &str = "https://api.anthropic.com/v1";
+    const SHOWN: &str = "image";
+    let older = "older images dropped together at this point: 1:";
+    let unseen =
+        "image 1 of 5 that arrived together, of which images 1 to 1 exceeded the limit of 20.0 MiB";
+    let cases: [(&str, &[usize], [&str; 5]); 3] = [
+        (SIM, &[1, 4], [older, SHOWN, SHOWN, SHOWN, SHOWN]),
+        (SIM, &[5], [unseen, SHOWN, SHOWN, SHOWN, SHOWN]),
+        (API, &[5], [SHOWN; 5]),
+    ];
+    for (base_url, batches, expected) in cases {
+        let sent = blob_batches_sent(seed, base_url, batches)?;
+        let matches = sent.len() == expected.len()
+            && sent.iter().zip(expected).all(|(sent, expected)| {
+                if expected == SHOWN {
+                    sent == SHOWN
+                } else {
+                    sent.contains(expected)
                 }
+            });
+        if !matches {
+            return Err(format!(
+                "claude_blob_image_eviction: batches {batches:?} of 4.5 MB images to {base_url} sent {sent:?}, expected {expected:?}"
+            ));
+        }
+        for block in &sent {
+            *digest = fnv(*digest, block.as_bytes());
+        }
+    }
+    stats.claude_checks += 1;
+    stats.cache_hits += 1;
+    Ok(())
+}
 
-                let transport = MockTransport::scripted(
-                    &clock,
-                    vec![
-                        ScriptedReply::Sse {
-                            status: 200,
-                            body: sse_tool_use(
-                                "msg_blob_1",
-                                MODEL_SONNET,
-                                None,
-                                "tu_blob_1",
-                                "emit_blobs",
-                                &json!({}),
-                            ),
-                        },
-                        ScriptedReply::Sse {
-                            status: 200,
-                            body: sse_text("msg_blob_2", MODEL_SONNET, "evicted_ok", 500, 12),
-                        },
-                    ],
+fn blob_batches_sent(seed: u64, base_url: &str, batches: &[usize]) -> Result<Vec<String>, String> {
+    let clock = Clock::new();
+    let per_image_b64_len = 4_500_000usize;
+    run_sync(seed, "claude_blob_image_eviction", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let blobs: SharedBlobStore = Arc::new(MemoryBlobStore::new());
+            let images = ImageHistory::default().with_blob_store(blobs);
+            let mut stored = Vec::new();
+            for idx in 0..batches.iter().sum::<usize>() {
+                let fill = (b'A' + (seed as u8).wrapping_add(idx as u8) % 26) as char;
+                let data_url = format!(
+                    "data:image/png;base64,{}",
+                    fill.to_string().repeat(per_image_b64_len)
                 );
+                let blob = images
+                    .store(&data_url)
+                    .await
+                    .map_err(|err| format!("store blob image {idx}: {err}"))?
+                    .ok_or_else(|| format!("blob store returned None for image {idx}"))?;
+                stored.push(json!({
+                    "type": "image",
+                    "source": { "type": "url", "url": blob }
+                }));
+            }
+            let mut stored = stored.into_iter();
+            let replies: Vec<Vec<Value>> = batches
+                .iter()
+                .map(|&batch| stored.by_ref().take(batch).collect())
+                .collect();
 
-                let def = ToolDefinition {
-                    name: "emit_blobs".into(),
-                    description: "returns 5 large blob images".into(),
-                    input_schema: json!({ "type": "object" }).into(),
-                    strict: None,
-                    defer_loading: false,
-                    cache_control: None,
-                };
-                let (agent, _events) = Claude::builder(
-                    sim_client(Arc::clone(&transport), "http://claude.sim")?,
+            let mut script: Vec<ScriptedReply> = (0..batches.len())
+                .map(|call| ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_tool_use(
+                        &format!("msg_blob_{call}"),
+                        MODEL_SONNET,
+                        None,
+                        &format!("tu_blob_{call}"),
+                        "emit_blobs",
+                        &json!({}),
+                    ),
+                })
+                .collect();
+            script.push(ScriptedReply::Sse {
+                status: 200,
+                body: sse_text("msg_blob_end", MODEL_SONNET, "evicted_ok", 500, 12),
+            });
+            let transport = MockTransport::scripted(&clock, script);
+
+            let def = ToolDefinition {
+                name: "emit_blobs".into(),
+                description: "returns the next batch of large blob images".into(),
+                input_schema: json!({ "type": "object" }).into(),
+                strict: None,
+                defer_loading: false,
+                cache_control: None,
+            };
+            let calls = Arc::new(AtomicU64::new(0));
+            let (agent, _events) =
+                Claude::builder(
+                    sim_client(Arc::clone(&transport), base_url)?,
                     MODEL_SONNET,
                     crate::context(),
                 )
                 .images(images)
                 .tools_factory(move |_| {
-                    let urls = blob_urls.clone();
+                    let replies = replies.clone();
+                    let calls = Arc::clone(&calls);
                     Ok(ClaudeTools::new().tool_with_context(
                         def.clone(),
                         move |_input: Value, _inv| {
-                            let urls = urls.clone();
+                            let call = calls.fetch_add(1, Ordering::Relaxed) as usize;
+                            let blocks = replies[call].clone();
                             async move {
-                                let blocks = urls
-                                    .into_iter()
-                                    .map(|url| {
-                                        json!({
-                                            "type": "image",
-                                            "source": { "type": "url", "url": url }
-                                        })
-                                    })
-                                    .collect();
                                 Ok(ClaudeToolReply::success(ToolResultContent::Blocks(blocks)))
                             }
                         },
@@ -2831,62 +2862,33 @@ fn check_blob_image_eviction(
                 .build()
                 .map_err(|err| format!("build blob image agent: {err}"))?;
 
-                run_prompt(&agent, PromptRequest::new(format!("check-blobs-{seed}"))).await?;
+            run_prompt(&agent, PromptRequest::new(format!("check-blobs-{seed}"))).await?;
 
-                let wires = transport.captured();
-                if wires.len() != 2 {
-                    return Err(format!(
-                        "claude_blob_image_eviction: expected 2 wire requests, got {}",
-                        wires.len()
-                    ));
-                }
-                let body = &wires[1].body;
-                let parsed = parse_wire(body, "blob_image_eviction")?;
-                let mut img_blocks = 0usize;
-                let mut placeholders = 0usize;
-                fn count_blocks(val: &Value, imgs: &mut usize, placeholders: &mut usize) {
-                    if let Some(arr) = val.as_array() {
-                        for item in arr {
-                            count_blocks(item, imgs, placeholders);
-                        }
-                    } else if let Some(obj) = val.as_object() {
-                        match obj.get("type").and_then(Value::as_str) {
-                            Some("image") => *imgs += 1,
-                            Some("text")
-                                if obj.get("text").and_then(Value::as_str).is_some_and(|t| {
-                                    t.contains("omitted")
-                                        || t.contains("evicted")
-                                        || t.contains("removed")
-                                }) =>
-                            {
-                                *placeholders += 1;
-                            }
-                            _ => {}
-                        }
-                        if let Some(content) = obj.get("content") {
-                            count_blocks(content, imgs, placeholders);
-                        }
-                    }
-                }
-                if let Some(messages) = parsed.get("messages") {
-                    count_blocks(messages, &mut img_blocks, &mut placeholders);
-                }
-                Ok((img_blocks, placeholders, body.len()))
+            let wires = transport.captured();
+            if wires.len() != batches.len() + 1 {
+                return Err(format!(
+                    "claude_blob_image_eviction: expected {} wire requests, got {}",
+                    batches.len() + 1,
+                    wires.len()
+                ));
             }
-        })?;
-
-    if image_count != 2 || placeholder_count != 3 {
-        return Err(format!(
-            "claude_blob_image_size_uses_url_len: expected 2 images + 3 placeholders after 10 MiB byte-budget eviction, got {image_count} (placeholders={placeholder_count}, wire_len={wire_len})"
-        ));
-    }
-
-    *digest = fnv(*digest, &(image_count as u64).to_le_bytes());
-    *digest = fnv(*digest, &(placeholder_count as u64).to_le_bytes());
-    *digest = fnv(*digest, &(wire_len as u64).to_le_bytes());
-    stats.claude_checks += 1;
-    stats.cache_hits += 1;
-    Ok(())
+            let last = parse_wire(&wires[batches.len()].body, "blob_image_eviction")?;
+            Ok(last["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .filter(|block| block["type"] == "tool_result")
+                .filter_map(|result| result["content"].as_array())
+                .flatten()
+                .map(|block| match block["type"].as_str() {
+                    Some("text") => block["text"].as_str().unwrap_or_default().to_owned(),
+                    kind => kind.unwrap_or_default().to_owned(),
+                })
+                .collect())
+        }
+    })
 }
 
 struct FallbackProvider;

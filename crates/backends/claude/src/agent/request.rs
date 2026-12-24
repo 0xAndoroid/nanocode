@@ -393,8 +393,12 @@ pub(super) fn request_response<'a>(
             )
             .await?;
         images::hydrate_blob_sizes(&state.images, &cleared.sent, blob_sizes).await?;
+        let window = request_images(&request.model, state.context_window_tokens);
         let render = Render {
-            images: request_images(&request.model, state.context_window_tokens),
+            images: match client.first_party() {
+                true => window.on_claude_api(),
+                false => window,
+            },
             cache,
             profile: client.wire_profile(),
             blob_sizes: Some(blob_sizes),

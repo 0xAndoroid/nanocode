@@ -34,7 +34,7 @@ pub use pixels::{Image, Pixels, RgbLayout};
 pub use resample::lanczos3;
 pub use thumbnail::thumbnail;
 pub use tool_text::{omit_image_data, omit_image_data_from_text};
-pub use window::ImageWindow;
+pub use window::{Evictions, ImageWindow};
 
 use nanocode_digest::Sha1;
 pub use nanocode_types_core::{FileDetail, ImageDetail};

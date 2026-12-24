@@ -112,6 +112,7 @@ pub enum Mutation {
     BlobImageSizeUsesUrlLen,
     MediaAsText,
     CompactUnreadToolImage,
+    EvictUnseenImages,
     StarveImageLoop,
     ReplayRejectedMedia,
     SubscriptionDropsDefaultOneHourCache,

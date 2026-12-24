@@ -3505,7 +3505,7 @@ impl ClaudeClient {
         }
     }
 
-    fn first_party(&self) -> bool {
+    pub fn first_party(&self) -> bool {
         nanocode_url::Url::parse(&self.endpoint)
             .is_ok_and(|endpoint| endpoint.host_str() == Some(FIRST_PARTY_HOST))
     }

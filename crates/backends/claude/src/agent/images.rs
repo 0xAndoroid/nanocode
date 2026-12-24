@@ -915,6 +915,26 @@ pub fn evict_images_counts_for_sim(
     (kept, total, evicted)
 }
 
+fn image_rounds(holders: &[(usize, u32)], messages: &[HistoryMessage]) -> Vec<usize> {
+    let mut rounds: Vec<usize> = Vec::new();
+    let mut previous = 0;
+    for &(holder, images) in holders {
+        let images = images as usize;
+        let answered = messages[previous..holder]
+            .iter()
+            .any(|message| message.role() == crate::Role::Assistant);
+        match rounds.last_mut() {
+            Some(round) if !answered => *round += images,
+            _ => rounds.push(images),
+        }
+        previous = holder;
+    }
+    if crate::sim::mutated(crate::sim::Mutation::EvictUnseenImages) {
+        return vec![1; rounds.iter().sum()];
+    }
+    rounds
+}
+
 pub(super) fn evict_images_cached(
     window: ImageWindow,
     messages: History,
@@ -959,8 +979,12 @@ pub(super) fn evict_images_cached_with(
         return (messages, [None, None], 0, 0);
     }
     let sizes = counted.sizes();
-    let evicted = window.evicted_sizes(sizes);
-    let earlier = window.evicted_sizes(&sizes[..total - counted.last_non_zero()]);
+    let rounds = image_rounds(counted.holders(), &messages);
+    let evictions = window.evictions(sizes, rounds.iter().copied());
+    let evicted = evictions.evicted();
+    let earlier = window
+        .evictions(sizes, rounds[..rounds.len() - 1].iter().copied())
+        .evicted();
     let kept = [
         (earlier < evicted)
             .then(|| counted.holder(earlier))
@@ -974,8 +998,9 @@ pub(super) fn evict_images_cached_with(
                 break;
             }
             rewrite(message, |source| {
+                let omitted = evictions.omitted(ordinal, &reference(source));
                 ordinal += 1;
-                (ordinal <= evicted).then(|| Rewrite::Omit(window.omitted(&reference(source))))
+                omitted.map(Rewrite::Omit)
             });
         }
         counted.set_stamp(None);
@@ -1240,5 +1265,34 @@ mod tests {
         assert_eq!(cached.stamp(), None);
         assert_eq!(cached.sizes().len(), 22);
         assert_eq!(cached.holder(11), Some(23));
+    }
+
+    #[test]
+    fn a_batch_reaches_the_model_before_any_of_it_is_evicted() {
+        let one_mib = 1024 * 1024;
+        let step = |history: &mut History, label: &str, images: usize| {
+            history.push(HistoryMessage::from(Message::text(Role::Assistant, label)));
+            for index in 0..images {
+                history.push(base64_image_message(&format!("{label}_{index}"), one_mib));
+            }
+        };
+        let omitted = |sent: &History| -> Vec<bool> {
+            sent.iter()
+                .filter(|message| message.role() == Role::User)
+                .map(|message| image_total(message) == 0)
+                .collect()
+        };
+        let mut history = History::default();
+        step(&mut history, "seen", 6);
+        step(&mut history, "unseen", 15);
+
+        let (sent, _, _, evicted) = evict_images_cached(ImageWindow::CLAUDE, history.clone(), None);
+        assert_eq!(evicted, 6);
+        assert_eq!(omitted(&sent), [vec![true; 6], vec![false; 15]].concat());
+
+        step(&mut history, "later", 6);
+        let (sent, _, _, evicted) = evict_images_cached(ImageWindow::CLAUDE, history, None);
+        assert_eq!(evicted, 17);
+        assert_eq!(omitted(&sent), [vec![true; 17], vec![false; 10]].concat());
     }
 }

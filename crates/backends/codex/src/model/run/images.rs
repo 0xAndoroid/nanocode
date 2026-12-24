@@ -132,7 +132,8 @@ pub(super) fn evict_images(history: &RequestHistory, model: Model) -> RequestHis
             None => *size,
         })
         .collect();
-    let evicted = limit.evicted_sizes(&sizes);
+    let evictions = limit.evictions(&sizes, std::iter::repeat_n(1, sizes.len()));
+    let evicted = evictions.evicted();
     let mut ordinal = 0;
     let mut changed = false;
     let replacement = full
@@ -140,12 +141,11 @@ pub(super) fn evict_images(history: &RequestHistory, model: Model) -> RequestHis
         .cloned()
         .map(|mut item| {
             rewrite(&mut item, |image| {
+                let rewrite = evictions
+                    .omitted(ordinal, image)
+                    .map(Rewrite::Omit)
+                    .or_else(|| bounded[ordinal].1.take());
                 ordinal += 1;
-                let rewrite = if ordinal <= evicted {
-                    Some(Rewrite::Omit(limit.omitted(image)))
-                } else {
-                    bounded[ordinal - 1].1.take()
-                };
                 changed |= rewrite.is_some();
                 rewrite
             });
