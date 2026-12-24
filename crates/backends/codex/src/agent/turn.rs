@@ -1,5 +1,10 @@
+use super::compactions::Compactions;
 use super::*;
-use nanocode_agent_core::backend::{CompactionResult, ContextBudget};
+use crate::model::run::Summary;
+use nanocode_agent_core::{
+    backend::ContextBudget,
+    compaction::{Captured, CompactionId, CompactionRun, Preparation, Ticket},
+};
 #[derive(Clone, Copy, Eq, PartialEq)]
 
 pub(super) struct TurnKey(pub(super) u64);
@@ -99,10 +104,17 @@ pub(super) enum Command {
         service_tier: ServiceTier,
         result: oneshot::Sender<Result<()>>,
     },
-    Compact {
-        instructions: Option<String>,
-        parent: Option<nanocode_trace::Span>,
-        result: oneshot::Sender<Result<Option<CompactionResult>>>,
+    CaptureCompaction {
+        result: oneshot::Sender<Result<Option<Captured<Compactions>>>>,
+    },
+    PrepareCompaction {
+        ticket: Arc<Ticket<Compactions>>,
+        run: CompactionRun,
+        result: oneshot::Sender<Preparation<Summary>>,
+    },
+    InstallCompaction {
+        ticket: CompactionId,
+        result: oneshot::Sender<Result<()>>,
     },
     AppendDeveloperMessage {
         text: String,

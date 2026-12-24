@@ -394,6 +394,53 @@ pub fn install_history_with_provenance(
     installed
 }
 
+#[must_use]
+pub fn install_prefix(
+    history: &[ResponseItem],
+    cut: usize,
+    initial_context: &[ResponseItem],
+    compaction: ResponseItem,
+    client_authored: &BTreeSet<String>,
+) -> (Vec<ResponseItem>, usize) {
+    let (prefix, tail) = history.split_at(cut);
+    let tail = if crate::sim::mutated(crate::sim::Mutation::TailDropsItem) {
+        tail.get(1..).unwrap_or_default()
+    } else if crate::sim::mutated(crate::sim::Mutation::TailRepeatsItem) {
+        &history[cut.saturating_sub(1)..]
+    } else {
+        tail
+    };
+    let (before, after) = if tail.iter().any(is_user_or_agent_message) {
+        (&[][..], initial_context)
+    } else {
+        (initial_context, &[][..])
+    };
+    let mut installed =
+        install_history_with_provenance(prefix, before, compaction, client_authored);
+    installed.extend_from_slice(after);
+    let start = installed.len();
+    installed.extend(tail.iter().filter(|item| in_tail(item)).cloned());
+    (installed, start)
+}
+
+pub(crate) fn in_tail(item: &ResponseItem) -> bool {
+    !matches!(item, ResponseItem::Reasoning { .. })
+        || crate::sim::mutated(crate::sim::Mutation::TailKeepsReasoning)
+}
+
+fn is_user_or_agent_message(item: &ResponseItem) -> bool {
+    match item {
+        ResponseItem::AgentMessage { content, .. } => !matches!(
+            content.first(),
+            Some(crate::client::responses::AgentMessageContent::InputText { text })
+                if text.starts_with("Message Type: FINAL_ANSWER\n")
+        ),
+        item => {
+            item.is_user_message() && !is_contextual_user_message(item) && !is_summary_message(item)
+        }
+    }
+}
+
 fn is_retained_agent_message(item: &ResponseItem) -> bool {
     let ResponseItem::AgentMessage {
         author,

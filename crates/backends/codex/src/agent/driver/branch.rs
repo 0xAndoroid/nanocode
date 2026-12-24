@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::compactions::LiveInstructions;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::agent) enum PromptCacheKeyMode {
@@ -10,6 +11,7 @@ pub(in crate::agent) enum PromptCacheKeyMode {
 pub(in crate::agent) struct BranchSpawner {
     pub(in crate::agent) transient: bool,
     pub(in crate::agent) config: Arc<ModelConfig>,
+    pub(in crate::agent) instructions: LiveInstructions,
     pub(in crate::agent) tools: ToolsConfiguration,
     pub(in crate::agent) spawn_factory: Option<Arc<dyn backend::AgentFactory>>,
     pub(in crate::agent) child_journal: Option<backend::ChildJournal>,
@@ -75,7 +77,8 @@ impl BranchSpawner {
 
     fn with_execution(&self, execution: ExecutionConfig) -> Self {
         Self {
-            config: Arc::clone(&self.config),
+            config: self.instructions.configured(&self.config),
+            instructions: LiveInstructions::default(),
             tools: self.tools.clone(),
             spawn_factory: self.spawn_factory.clone(),
 
@@ -494,7 +497,7 @@ impl BranchSpawner {
             crate::HarnessFamily::Codex,
             lineage.clone(),
         ))?;
-        let mut config = (*self.config).clone();
+        let mut config = (*self.instructions.configured(&self.config)).clone();
         config.retarget(model);
         if let Some((_, instructions)) = config
             .model_system_prompts
@@ -527,6 +530,7 @@ impl BranchSpawner {
             };
         let spawner = Self {
             config: Arc::new(config),
+            instructions: LiveInstructions::default(),
             tools: self.tools.clone(),
             spawn_factory: self.spawn_factory.clone(),
 

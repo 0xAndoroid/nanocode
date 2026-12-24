@@ -119,6 +119,11 @@ pub trait ExecutionPolicy: Send + Sync {
         None
     }
 
+    #[doc(hidden)]
+    fn last_compaction(&self) -> Option<nanocode_agent_core::compaction::InstalledCompaction> {
+        None
+    }
+
     fn branch(&self, _child: &crate::SessionInfo) -> Result<Option<Arc<dyn ExecutionPolicy>>> {
         Ok(None)
     }
@@ -518,28 +523,6 @@ pub(crate) enum AdmittedExecution {
     Cancelled,
 }
 
-#[derive(Serialize)]
-struct StandaloneCompactionInput {
-    kind: &'static str,
-    base_checkpoint: Option<StandaloneCompactionBase>,
-    model: &'static str,
-    effort: &'static str,
-    #[serde(
-        flatten,
-        serialize_with = "crate::service_tier_serde::serialize_admission"
-    )]
-    service_tier: ServiceTier,
-    workspace: Option<String>,
-}
-
-#[derive(Serialize)]
-struct StandaloneCompactionBase {
-    lineage_id: String,
-    prompt_cache_key: String,
-    workspace: String,
-    history: Vec<crate::client::responses::ResponseItem>,
-}
-
 impl Execution {
     pub(crate) async fn accepted_input(
         &self,
@@ -716,72 +699,16 @@ impl Execution {
             platform: self.platform.start_turn(prompt, effort, turn_id),
             policy: self.policy.clone(),
             operation_id,
-            operation_input: Some(ExecutionInput::Prompt(prompt.clone())),
+            operation_input: Some(prompt.clone()),
             outcome: ExecutionOutcome::Started,
         }
     }
 
-    pub(crate) async fn admit_compaction(
-        &self,
-        base_checkpoint: Option<&CommittedSession>,
-        model: crate::client::Model,
-        effort: crate::client::Thinking,
-        service_tier: ServiceTier,
-        workspace: Option<&str>,
-    ) -> Result<(Option<String>, Option<String>, AdmittedExecution)> {
-        let Some(policy) = &self.policy else {
-            return Ok((None, None, AdmittedExecution::Execute));
-        };
-        let base_checkpoint = base_checkpoint.map(|checkpoint| {
-            let mut history = checkpoint.model().snapshot_history();
-            for item in &mut history {
-                item.strip_unbound_id();
-            }
-            StandaloneCompactionBase {
-                lineage_id: checkpoint.lineage_id().to_owned(),
-                prompt_cache_key: checkpoint.model().prompt_cache_key().to_owned(),
-                workspace: checkpoint.model().workspace().to_owned(),
-                history,
-            }
-        });
-        let input = StandaloneCompactionInput {
-            kind: "standalone_compaction",
-            base_checkpoint,
-            model: model.as_str(),
-            effort: effort.as_str(),
-            service_tier,
-            workspace: workspace.map(str::to_owned),
-        };
-        let input_json = encode(&input)?;
-
-        let candidate_operation_id = format!(
-            "standalone-compaction-{}",
-            crate::session::SessionId::default()
-        );
-        let (operation_id, admission) = policy
-            .admit_automatic(candidate_operation_id, input_json.clone())
-            .await?;
-        Ok((
-            Some(operation_id),
-            Some(input_json),
-            map_admission(admission),
-        ))
-    }
-
-    #[cfg_attr(target_family = "wasm", allow(clippy::missing_const_for_fn))]
-    pub(crate) fn start_compaction(
-        &self,
-        effort: crate::client::Thinking,
-        operation_id: Option<String>,
-        operation_input: Option<String>,
-    ) -> ExecutionTurn {
-        ExecutionTurn {
-            platform: self.platform.start_compaction(effort),
-            policy: self.policy.clone(),
-            operation_id,
-            operation_input: operation_input.map(ExecutionInput::Encoded),
-            outcome: ExecutionOutcome::Started,
-        }
+    pub(crate) fn steps(&self, operation_id: &str) -> Option<ExecutionSteps> {
+        Some(ExecutionSteps {
+            policy: self.policy.clone()?,
+            operation_id: operation_id.to_owned(),
+        })
     }
 
     pub(crate) async fn persist(
@@ -801,23 +728,6 @@ impl Execution {
         Ok(())
     }
 
-    pub(crate) async fn persist_compaction(
-        &self,
-        checkpoint: &CommittedSession,
-        turn: ExecutionTurn,
-    ) -> Result<()> {
-        let ExecutionTurn {
-            platform,
-            policy,
-            operation_id,
-            operation_input,
-            outcome,
-        } = turn;
-        persist_operation(policy, operation_id, operation_input, outcome, checkpoint).await?;
-        self.platform.persist_compaction(checkpoint, platform).await;
-        Ok(())
-    }
-
     pub(crate) async fn commit_checkpoint(&self, checkpoint: &CommittedSession) -> Result<()> {
         if let Some(policy) = &self.policy {
             policy.commit_checkpoint(checkpoint.snapshot()).await?;
@@ -833,6 +743,14 @@ impl Execution {
         self.policy
             .as_ref()
             .is_some_and(|policy| policy.commits_initial())
+    }
+
+    pub(crate) fn last_compaction(
+        &self,
+    ) -> Option<nanocode_agent_core::compaction::InstalledCompaction> {
+        self.policy
+            .as_ref()
+            .and_then(|policy| policy.last_compaction())
     }
 
     pub(crate) fn logical_turn(&self) -> Option<(u64, Option<String>)> {
@@ -1201,25 +1119,11 @@ enum ExecutionOutcome {
     Failed { error: String, retryable: bool },
 }
 
-enum ExecutionInput {
-    Prompt(crate::client::Prompt),
-    Encoded(String),
-}
-
-impl ExecutionInput {
-    fn encode(&self) -> Result<String> {
-        match self {
-            Self::Prompt(prompt) => encode(prompt),
-            Self::Encoded(input) => Ok(input.clone()),
-        }
-    }
-}
-
 pub(crate) struct ExecutionTurn {
     platform: platform::Turn,
     policy: Option<Arc<dyn ExecutionPolicy>>,
     operation_id: Option<String>,
-    operation_input: Option<ExecutionInput>,
+    operation_input: Option<crate::client::Prompt>,
     outcome: ExecutionOutcome,
 }
 
@@ -1359,25 +1263,9 @@ impl ExecutionTurn {
         self
     }
 
-    #[cfg_attr(target_family = "wasm", allow(clippy::missing_const_for_fn))]
-    pub(crate) fn completed_without_message(mut self) -> Self {
-        self.platform = self.platform.completed_without_message();
-        self.outcome = ExecutionOutcome::Completed(ExecutionOutput {
-            final_message: String::new(),
-            usage: TurnUsage::default(),
-        });
-        self
-    }
-
     pub(crate) fn interrupted(mut self) -> Self {
         self.platform = self.platform.interrupted();
         self.outcome = ExecutionOutcome::Interrupted;
-        self
-    }
-
-    #[cfg_attr(target_family = "wasm", allow(clippy::missing_const_for_fn))]
-    pub(crate) const fn replaced(mut self) -> Self {
-        self.platform = self.platform.replaced();
         self
     }
 
@@ -1394,7 +1282,7 @@ impl ExecutionTurn {
 async fn persist_operation(
     policy: Option<Arc<dyn ExecutionPolicy>>,
     operation_id: Option<String>,
-    operation_input: Option<ExecutionInput>,
+    operation_input: Option<crate::client::Prompt>,
     outcome: ExecutionOutcome,
     checkpoint: &CommittedSession,
 ) -> Result<()> {
@@ -1411,10 +1299,7 @@ async fn persist_operation(
                 .await
         }
         ExecutionOutcome::Interrupted => {
-            let input = operation_input
-                .as_ref()
-                .map(ExecutionInput::encode)
-                .transpose()?;
+            let input = operation_input.as_ref().map(encode).transpose()?;
             cancel_with_reclaim(&policy, operation_id, input, Some(checkpoint.snapshot())).await
         }
         ExecutionOutcome::Failed { error, retryable } => {

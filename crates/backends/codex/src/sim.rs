@@ -72,6 +72,30 @@ pub enum Mutation {
     StoppedTurnInterrupted,
     CutCallKeepsResending,
     StoredImageSizeUsesUrlLen,
+    TailLosesEffort,
+    EmptySummaryInstalled,
+    InstallDropsPrompt,
+    SummaryUsesOpenedPrefix,
+    SummaryUsesOpenedEffort,
+    SummaryLogged,
+    ViolationKeepsSession,
+    SummaryUngated,
+    RenderedInstructionsDropped,
+    RenderedInstructionsForgotten,
+    InstallKeepsNotice,
+    RenderHoldsDriver,
+    UnresolvedKeepsDriver,
+    FailedTurnKeepsHistory,
+    InstallBehindFailedTurn,
+    CaptureBehindFailedTurn,
+    BlockedInstallCounts,
+    RefusedCompactionEndsTurn,
+    RefusalCompactsAgain,
+    TailRewindKeepsTurn,
+    FirstTurnUnmarked,
+    InstallKeepsForce,
+    InstallMovesDeadline,
+    InstallCompactsAgain,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -101,7 +125,7 @@ pub fn compaction_state_for_sim(
     check_steers: &[&str],
 ) -> (Option<String>, bool, Vec<String>, Vec<String>, usize) {
     let open = fold.open_turn().map(ToOwned::to_owned);
-    let unprepared = fold.unprepared();
+    let unprepared = fold.unprepared().is_some();
     let pending = fold
         .pending_steers()
         .into_iter()

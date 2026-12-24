@@ -113,8 +113,8 @@ pub mod __private {
                 shared_request_prefix,
             },
             state::{
-                ManagedSessionState, ManagedSessionStateError, RejectedRequestRepair,
-                RequestHistory,
+                HistoryBoundary, InstalledTail, ManagedSessionState, ManagedSessionStateError,
+                RejectedRequestRepair, RequestHistory,
             },
         },
         tower::attempt::{ResponsesAttemptFactory, TransportFallback},

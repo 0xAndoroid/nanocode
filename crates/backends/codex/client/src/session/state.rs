@@ -1,8 +1,14 @@
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::client::{ResponseItem, ResponsesError, Usage, responses::ResponseHistory};
+use crate::client::{
+    ResponseItem, ResponseItemId, ResponsesError, Usage, responses::ResponseHistory,
+};
 
 use super::{
     compaction,
@@ -107,6 +113,43 @@ impl From<nanocode_platform::UuidError> for SessionIdError {
     }
 }
 
+fn next_revision() -> u64 {
+    static REWRITES: AtomicU64 = AtomicU64::new(0);
+    REWRITES.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryBoundary {
+    rewrite: u64,
+    last: Option<ResponseItemId>,
+}
+
+#[doc(hidden)]
+pub struct InstalledTail {
+    cut: usize,
+    start: usize,
+    dropped: Vec<usize>,
+}
+
+impl InstalledTail {
+    #[must_use]
+    pub const fn cut(&self) -> usize {
+        self.cut
+    }
+
+    #[must_use]
+    pub const fn start(&self) -> usize {
+        self.start
+    }
+
+    #[must_use]
+    pub fn moved(&self, at: usize) -> usize {
+        assert!(at >= self.cut, "only items after the cut are in the tail");
+        self.start + (at - self.cut) - self.dropped.partition_point(|dropped| *dropped < at)
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct ManagedSessionState {
@@ -176,7 +219,7 @@ impl ManagedSessionState {
             if state.previous_response_id.is_some() {
                 state.reset_for_full_request();
             }
-            state.history_revision = state.history_revision.saturating_add(1);
+            state.history_revision = next_revision();
         }
         state.context.commit_tail();
         Ok(state)
@@ -238,7 +281,7 @@ impl ManagedSessionState {
             if state.previous_response_id.is_some() {
                 state.reset_for_full_request();
             }
-            state.history_revision = state.history_revision.saturating_add(1);
+            state.history_revision = next_revision();
         }
         state.context.commit_tail();
         Ok(state)
@@ -305,6 +348,18 @@ impl ManagedSessionState {
         });
         let start = (self.context.len() - trailing).max(self.delta_start);
         self.context.retain_from(start, |item| !superseded(item));
+    }
+
+    pub fn retire_client_authored(
+        &mut self,
+        items: usize,
+        retired: impl Fn(&ResponseItem) -> bool,
+    ) {
+        for item in self.context.iter().take(items).filter(|item| retired(item)) {
+            if let Some(id) = item.id() {
+                self.client_authored.remove(id.as_str());
+            }
+        }
     }
 
     #[must_use]
@@ -489,7 +544,7 @@ impl ManagedSessionState {
         }
         if changed > 0 {
             self.reset_for_full_request();
-            self.history_revision = self.history_revision.saturating_add(1);
+            self.history_revision = next_revision();
         }
         changed > 0
     }
@@ -515,7 +570,42 @@ impl ManagedSessionState {
         let provenance = std::mem::take(&mut self.client_authored);
         self.restore_client_authored(provenance);
         self.reset_for_full_request();
-        self.history_revision = self.history_revision.saturating_add(1);
+        self.history_revision = next_revision();
+    }
+
+    pub fn install_prepared(
+        &mut self,
+        cut: usize,
+        item: ResponseItem,
+        initial_context: &[ResponseItem],
+        request_prefix: &[ResponseItem],
+    ) -> InstalledTail {
+        let history = self.context.flattened_items();
+        let dropped = (cut..history.len())
+            .filter(|at| !compaction::in_tail(&history[*at]))
+            .collect();
+        let (installed, start) =
+            compaction::install_prefix(&history, cut, initial_context, item, &self.client_authored);
+        self.context
+            .replace_and_recompute(installed, request_prefix);
+        let provenance = std::mem::take(&mut self.client_authored);
+        self.restore_client_authored(provenance);
+        self.reset_for_full_request();
+        self.history_revision = next_revision();
+        InstalledTail {
+            cut,
+            start,
+            dropped,
+        }
+    }
+
+    #[must_use]
+    pub fn boundary(&self, items: usize) -> Option<HistoryBoundary> {
+        let after = self.context.len().checked_sub(items)?;
+        Some(HistoryBoundary {
+            rewrite: self.history_revision,
+            last: self.context.last_id(after).cloned(),
+        })
     }
 
     #[doc(hidden)]
@@ -523,7 +613,7 @@ impl ManagedSessionState {
         self.context.replace_and_recompute(history, &[]);
         self.context.commit_tail();
         self.reset_for_full_request();
-        self.history_revision = self.history_revision.saturating_add(1);
+        self.history_revision = next_revision();
     }
 
     pub fn apply_working_state(

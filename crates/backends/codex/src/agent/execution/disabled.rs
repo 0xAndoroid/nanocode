@@ -44,13 +44,7 @@ impl Execution {
         Turn
     }
 
-    pub(super) const fn start_compaction(&self, _effort: crate::client::Thinking) -> Turn {
-        Turn
-    }
-
     pub(super) async fn persist(&self, _checkpoint: &CommittedSession, _turn: Turn) {}
-
-    pub(super) async fn persist_compaction(&self, _checkpoint: &CommittedSession, _turn: Turn) {}
 
     pub(super) async fn shutdown(&self) -> Result<()> {
         Ok(())
@@ -64,15 +58,7 @@ impl Turn {
         self
     }
 
-    pub(super) const fn completed_without_message(self) -> Self {
-        self
-    }
-
     pub(super) const fn interrupted(self) -> Self {
-        self
-    }
-
-    pub(super) const fn replaced(self) -> Self {
         self
     }
 

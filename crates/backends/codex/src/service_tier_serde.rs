@@ -16,18 +16,6 @@ pub(crate) fn serialize<S: Serializer>(
     map.end()
 }
 
-pub(crate) fn serialize_admission<S: Serializer>(
-    tier: &ServiceTier,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut map = serializer.serialize_map(Some(1))?;
-    match tier {
-        ServiceTier::Ultrafast => map.serialize_entry("service_tier", tier)?,
-        _ => map.serialize_entry("fast_mode", &!matches!(tier, ServiceTier::Standard))?,
-    }
-    map.end()
-}
-
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ServiceTier, D::Error> {

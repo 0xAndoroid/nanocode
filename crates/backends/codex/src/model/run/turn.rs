@@ -2,6 +2,7 @@ use super::facts::StoppedCall;
 use super::*;
 use crate::agent::execution::ExecutionFuture;
 use crate::client::transport::layer::origin;
+use nanocode_agent_core::compaction::PreparedCompaction as _;
 
 async fn interruptible<T>(
     events: EventSink,
@@ -56,138 +57,6 @@ impl ModelRun {
             .duration_since(UNIX_EPOCH)
             .ok();
         self.elapsed_before_attempt = Duration::ZERO;
-    }
-
-    pub(crate) async fn compact(
-        &mut self,
-        requested_workspace: Option<Arc<str>>,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-        logical_turn: u64,
-        cancel: &mut nanocode_sync::oneshot::Receiver<()>,
-        execution_steps: Option<ExecutionSteps>,
-    ) -> Result<ModelCompactOutcome> {
-        let configured = (Arc::clone(&self.config), self.model);
-        let origin = origin::Origin {
-            context: self.host_context.clone(),
-            session: Some(Arc::from(self.events.request_id())),
-        };
-        let execution: ExecutionFuture<'_, Result<ModelCompactOutcome>> =
-            Box::pin(self.compact_inner(
-                requested_workspace,
-                thinking,
-                service_tier,
-                logical_turn,
-                cancel,
-                execution_steps,
-            ));
-        let outcome = origin.scope(execution).await;
-        self.restore_runtime(configured, logical_turn)?;
-        outcome
-    }
-
-    async fn compact_inner(
-        &mut self,
-        requested_workspace: Option<Arc<str>>,
-        thinking: Thinking,
-        service_tier: ServiceTier,
-        logical_turn: u64,
-        cancel: &mut nanocode_sync::oneshot::Receiver<()>,
-        execution_steps: Option<ExecutionSteps>,
-    ) -> Result<ModelCompactOutcome> {
-        self.execution_steps = execution_steps;
-        self.thinking = thinking;
-        self.service_tier = service_tier;
-        self.start_timing();
-        self.stats = RunStats::default();
-        self.transport_baseline = self.transport_stats.snapshot();
-        let restored = self
-            .restore_execution(requested_workspace.as_deref(), logical_turn)
-            .await?;
-        let resumed = restored.is_some();
-        let mut session = match restored {
-            Some((session, ExecutionPhase::Compact)) => session,
-            Some(_) => {
-                return Err(NanocodeError::InvalidExecutionPolicy(
-                    "invalid compaction continuation".into(),
-                ));
-            }
-            None => match self.session.take() {
-                Some(session) => session,
-                None => self.empty_session(requested_workspace.as_deref())?,
-            },
-        };
-        session.factory = session.factory.for_logical_turn(logical_turn);
-        if let Err(error) = session.validate_workspace(requested_workspace.as_deref()) {
-            let checkpoint =
-                Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
-            self.session = Some(session);
-            return Ok(ModelCompactOutcome::Failed { error, checkpoint });
-        }
-        session
-            .conversation
-            .prepare_request_policy(self.continuation_policy());
-
-        if !resumed {
-            self.retain_execution(&mut session, ExecutionPhase::Compact)
-                .await?;
-        }
-        let active_context_tokens = session.conversation.active_context_tokens();
-        let compacted = interruptible(
-            self.events.clone(),
-            cancel,
-            Arc::clone(&self.interrupt),
-            self.perform_compaction(
-                self.stats.model_calls,
-                session.conversation.managed.compaction_request(),
-                active_context_tokens,
-                self.auto_compact_token_limit(),
-                &session.factory,
-                self.compaction_effort(&session.conversation.reasoning),
-            ),
-        )
-        .await;
-        let Some(compacted) = compacted else {
-            session.conversation.reset_for_full_request();
-            let checkpoint =
-                Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
-            self.session = Some(session);
-            return Ok(ModelCompactOutcome::Cancelled(checkpoint));
-        };
-        let receipt = match compacted {
-            Ok(compacted) => compacted,
-            Err(error @ NanocodeError::UnresolvedCompaction { .. }) => return Err(error),
-            Err(error) => {
-                session
-                    .conversation
-                    .managed
-                    .repair_rejected_request(error.rejected_request_repair());
-                session.conversation.reset_for_full_request();
-                let checkpoint = Self::checkpoint_from_session(
-                    &session,
-                    false,
-                    self.global_instructions.clone(),
-                );
-                self.session = Some(session);
-                return Ok(ModelCompactOutcome::Failed { error, checkpoint });
-            }
-        };
-        let candidate = self.prepare_cut(&session, &receipt, None, false).await;
-        self.session = Some(session);
-        let (session, staged) = match candidate {
-            Ok(candidate) => candidate,
-            Err(error) => return Err(receipt.reject(&self.events, error)),
-        };
-        let checkpoint =
-            Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
-        Ok(ModelCompactOutcome::Completed(
-            checkpoint,
-            PendingCompact {
-                session,
-                staged,
-                receipt,
-            },
-        ))
     }
 
     pub(crate) fn emit_cancelled_before_start(
@@ -301,6 +170,7 @@ impl ModelRun {
         execution_steps: Option<ExecutionSteps>,
     ) -> Result<ModelTurnEnd> {
         self.execution_steps = execution_steps;
+        self.wrote_cut = false;
         self.instruction_revision = task.instruction_revision();
         self.thinking = thinking;
         self.service_tier = service_tier;
@@ -535,39 +405,11 @@ impl ModelRun {
         &mut self,
         session: &mut ModelSessionState,
         task: &Prompt,
-        cancel: &mut nanocode_sync::oneshot::Receiver<()>,
-    ) -> Result<bool> {
-        let compacted = interruptible(
-            self.events.clone(),
-            cancel,
-            Arc::clone(&self.interrupt),
-            self.maybe_compact(
-                self.stats.model_calls,
-                session,
-                CompactionPhase::PreTurn,
-                false,
-            ),
-        )
-        .await
-        .transpose()?;
-        let Some(compacted) = compacted else {
-            let user_content = self
-                .images
-                .prepare_user_input(&task.instruction)
-                .await
-                .map_err(nanocode_durability::agent_store_error)?;
-            session
-                .conversation
-                .append(prompt_messages(task, user_content));
-            return Ok(false);
-        };
-        if compacted || session.preserve_inherited_delta {
+    ) -> Result<()> {
+        if session.preserve_inherited_delta {
             session.preserve_inherited_delta = false;
         } else {
             session.conversation.clear_delta();
-        }
-        if compacted {
-            session.context.require_full_reinjection();
         }
         let current_context = session.context.capture(
             &session.tools.context_directory(),
@@ -642,7 +484,15 @@ impl ModelRun {
         session
             .conversation
             .append(prompt_messages(task, user_content));
-        Ok(true)
+        Ok(())
+    }
+
+    fn mark_turn(&self, start: usize) {
+        if let Some(steps) = &self.execution_steps {
+            self.compactions
+                .compactor()
+                .turn_started(steps.operation_id(), start);
+        }
     }
 
     pub(super) async fn execute_task(
@@ -742,6 +592,7 @@ impl ModelRun {
                 conversation,
                 context,
                 preserve_inherited_delta: false,
+                sent_prefix: None,
             };
             session
                 .conversation
@@ -764,22 +615,16 @@ impl ModelRun {
         }
         match phase {
             ExecutionPhase::PrepareTurn => {
-                match self
-                    .prepare_follow_on_turn(&mut session, &task, cancel)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.session = Some(session);
-                        return Ok(ModelTaskOutcome::Cancelled);
-                    }
-                    Err(error) => {
-                        self.session = Some(session);
-                        return Err(error);
-                    }
+                self.mark_turn(session.conversation.managed.history_len());
+                if let Err(error) = self.prepare_follow_on_turn(&mut session, &task).await {
+                    self.session = Some(session);
+                    return Err(error);
                 }
             }
             ExecutionPhase::Warmup => {
+                if !crate::sim::mutated(crate::sim::Mutation::FirstTurnUnmarked) {
+                    self.mark_turn(0);
+                }
                 let request_effort = session.conversation.reasoning.request_effort(
                     self.model,
                     self.thinking,
@@ -835,11 +680,6 @@ impl ModelRun {
                 }
             }
             ExecutionPhase::Generate => {}
-            ExecutionPhase::Compact => {
-                return Err(NanocodeError::InvalidExecutionPolicy(
-                    "invalid turn continuation".into(),
-                ));
-            }
         }
 
         let outcome = interruptible(
@@ -1011,6 +851,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            sent_prefix: session.sent_prefix.clone(),
             host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
@@ -1038,6 +879,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            sent_prefix: session.sent_prefix.clone(),
             host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
@@ -1129,7 +971,7 @@ impl ModelRun {
         let mut persistence_final = None;
         let mut commentary_only_loops = 0_usize;
         let mut acted = resumed;
-        let mut mid_turn_overflow_recoveries = 0_u8;
+        let mut replaced = false;
         loop {
             if self.events.attempt_finished() {
                 pending_steers.extend(steers.drain());
@@ -1147,6 +989,8 @@ impl ModelRun {
                     persistence_final = None;
                     session.tools.control().settle_preempt();
                 }
+                self.at_request_boundary(call_index, session, &mut replaced)
+                    .await?;
             }
 
             if first_batch && resumed {
@@ -1174,6 +1018,7 @@ impl ModelRun {
             first_batch = false;
             try_model_tool_contract(&session.tools, self.events.request_id())
                 .map_err(NanocodeError::InvalidRequest)?;
+            session.sent_prefix = None;
             Self::publish_fork_snapshot(session, fork_snapshots, self.global_instructions.as_ref());
             let called = {
                 let steered = std::pin::pin!(steered(&pending_steers, &steers, &mut preempt));
@@ -1203,7 +1048,7 @@ impl ModelRun {
                 files_omitted,
             } = match called {
                 Ok(Some(outcome)) => {
-                    mid_turn_overflow_recoveries = 0;
+                    replaced = false;
                     outcome
                 }
                 Ok(None) => continue,
@@ -1211,18 +1056,21 @@ impl ModelRun {
                     if error
                         .responses_error()
                         .is_some_and(ResponsesError::is_context_window_exceeded)
-                        && mid_turn_overflow_recoveries < 2
+                        && (!replaced
+                            || crate::sim::mutated(crate::sim::Mutation::RefusalCompactsAgain))
                         && self.auto_compact_token_limit().is_some() =>
                 {
-                    mid_turn_overflow_recoveries += 1;
                     nanocode_trace::warn!(
                         target: "nanocode",
                         model_call_index = call_index,
-                        attempt = mid_turn_overflow_recoveries,
                         "model call exceeded context window mid-turn; compacting and retrying"
                     );
-                    self.maybe_compact(call_index, session, CompactionPhase::MidTurn, true)
+                    replaced = self
+                        .compact_in_foreground(call_index, session, true)
                         .await?;
+                    if !replaced && !self.events.attempt_finished() {
+                        return Err(error);
+                    }
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -1316,8 +1164,6 @@ impl ModelRun {
                 }
                 if end_turn == Some(false) {
                     session.conversation.clear_delta();
-                    self.maybe_compact(call_index, session, CompactionPhase::MidTurn, false)
-                        .await?;
                     continue;
                 }
                 loop {
@@ -1338,8 +1184,6 @@ impl ModelRun {
                 if !pending_steers.is_empty() {
                     persistence_final = None;
                     session.conversation.clear_delta();
-                    self.maybe_compact(call_index, session, CompactionPhase::MidTurn, false)
-                        .await?;
                     continue;
                 }
                 let message = final_message.filter(|message| !message.trim().is_empty());
@@ -1583,8 +1427,6 @@ impl ModelRun {
             {
                 self.append_notice(&mut session.conversation, call_index, &notice)?;
             }
-            self.maybe_compact(call_index, session, CompactionPhase::MidTurn, false)
-                .await?;
         }
     }
 

@@ -168,6 +168,13 @@ impl ContextManager {
         truncated
     }
 
+    pub(super) fn last_id(&self, skipped: usize) -> Option<&ResponseItemId> {
+        self.items
+            .iter_rev()
+            .skip(skipped)
+            .find_map(ResponseItem::id)
+    }
+
     pub fn trailing(&self, run: impl Fn(&ResponseItem) -> bool) -> usize {
         self.items.iter_rev().take_while(|item| run(item)).count()
     }

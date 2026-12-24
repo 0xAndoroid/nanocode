@@ -226,6 +226,39 @@ impl ReasoningState {
         self.pin = ReasoningPin::Compacted;
         self.latest_override = None;
     }
+
+    pub(crate) fn compacted_before(&mut self, tail: &crate::client::__private::InstalledTail) {
+        match &mut self.latest_override {
+            Some(authored) if authored.history_index >= tail.cut() => {
+                authored.history_index = tail.moved(authored.history_index);
+            }
+            _ => self.compacted(),
+        }
+    }
+
+    pub(crate) fn before(&self, history: &[crate::client::responses::ResponseItem]) -> Self {
+        use crate::client::responses::ResponseItem;
+        let mut before = self.clone();
+        if self
+            .latest_override
+            .as_ref()
+            .is_some_and(|authored| authored.history_index >= history.len())
+        {
+            before.latest_override =
+                history
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(history_index, item)| match item {
+                        ResponseItem::ConfigurationUpdate { reasoning } => Some(AuthoredOverride {
+                            history_index,
+                            effort: reasoning.effort,
+                        }),
+                        _ => None,
+                    });
+        }
+        before
+    }
 }
 
 #[cfg(test)]

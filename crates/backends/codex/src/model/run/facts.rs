@@ -59,7 +59,7 @@ fn same_all(left: &[ResponseItem], right: &[ResponseItem]) -> bool {
             .all(|(left, right)| same(left, right))
 }
 
-fn index(at: usize) -> Result<u32> {
+pub(super) fn index(at: usize) -> Result<u32> {
     u32::try_from(at).map_err(|_| {
         NanocodeError::InvalidExecutionPolicy("a Codex history outgrows u32 items".into())
     })
@@ -299,7 +299,7 @@ pub(super) async fn fact_compaction(
     logical_turn: u64,
     settings: Option<Settings>,
     history: &RequestHistory,
-    pre_turn: bool,
+    idle: Option<ResponseHistory>,
     candidate: crate::durability::CutTemplate,
 ) -> Result<()> {
     let Some(steps) = steps else {
@@ -309,25 +309,33 @@ pub(super) async fn fact_compaction(
         return Ok(());
     };
     let turn = steps.operation_id().to_owned();
-    let compacting = facts
-        .read({
-            let turn = turn.clone();
-            move |fold| fold.staged_cut(candidate, logical_turn, turn, settings, pre_turn)
-        })
-        .await?;
     let output = history.full().iter().collect::<Vec<_>>();
-    let fact = Fact::ModelOut(ModelOut {
-        turn,
-        response: raw(&serde_json::json!({ "output": output }))?,
-        content: None,
-        duration_ns: None,
-        attempt: None,
-        time_to_first_event_ns: None,
-        time_to_first_output_ns: None,
-        replayed: false,
-    });
+    let response = raw(&serde_json::json!({ "output": output }))?;
     facts
-        .compaction(CodexDecision::Compacting(Box::new(compacting)), fact)
+        .compaction(move |fold| {
+            let compacting = fold.staged_cut(
+                candidate.clone(),
+                logical_turn,
+                turn.clone(),
+                settings,
+                idle.as_ref(),
+            )?;
+            Ok([
+                Fact::Decision(Decision::Backend(CodexDecision::Compacting(Box::new(
+                    compacting,
+                )))),
+                Fact::ModelOut(ModelOut {
+                    turn: turn.clone(),
+                    response: response.clone(),
+                    content: None,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                    replayed: false,
+                }),
+            ])
+        })
         .await
 }
 

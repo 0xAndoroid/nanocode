@@ -1,4 +1,10 @@
 use super::*;
+use crate::agent::compactions::{Compactions, IdleInstall};
+use nanocode_agent_core::compaction::{
+    AtBoundary, CompactionInstalled, CompactionTail, Compactor, ContextLoad, Install,
+    InstalledCompaction, PreparedCompaction as _,
+};
+use nanocode_durability_core::TailTurn;
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct WarmupExecution {
@@ -93,22 +99,32 @@ pub(super) enum ModelTaskOutcome {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum CompactionPhase {
-    PreTurn,
-    MidTurn,
-}
-
-#[derive(Clone, Copy)]
 pub(super) struct CompactionEffort {
     pub(super) request: Thinking,
     pub(super) effort: Thinking,
     pub(super) update: bool,
 }
 
-pub(crate) struct PendingCompact {
-    pub(super) session: ModelSessionState,
-    pub(super) staged: Option<StagedToolDescription>,
-    pub(super) receipt: AcceptedCompact,
+impl CompactionEffort {
+    pub(super) fn resolve(
+        config: &ModelConfig,
+        model: Model,
+        thinking: Thinking,
+        chosen: Option<Thinking>,
+        reasoning: &crate::reasoning::ReasoningState,
+    ) -> Self {
+        let supported = config.supports_reasoning_effort_updates(model);
+        let request = reasoning.request_effort(model, thinking, supported);
+        let current = reasoning.effective_effort(model, thinking, supported);
+        let effort = chosen
+            .filter(|effort| supported && model.supports_thinking(*effort))
+            .unwrap_or(current);
+        Self {
+            request,
+            effort,
+            update: effort != current,
+        }
+    }
 }
 
 pub(super) struct AcceptedCompact {
@@ -206,80 +222,122 @@ impl ModelRun {
         )
     }
 
-    pub(super) fn compaction_effort(
-        &self,
-        reasoning: &crate::reasoning::ReasoningState,
-    ) -> CompactionEffort {
-        let supported = self.config.supports_reasoning_effort_updates(self.model);
-        let request = reasoning.request_effort(self.model, self.thinking, supported);
-        let current = reasoning.effective_effort(self.model, self.thinking, supported);
-        let effort = self
-            .compaction_thinking
-            .filter(|effort| supported && self.model.supports_thinking(*effort))
-            .unwrap_or(current);
-        CompactionEffort {
-            request,
-            effort,
-            update: effort != current,
-        }
-    }
-
-    pub(super) async fn maybe_compact(
+    pub(super) async fn at_request_boundary(
         &mut self,
         index: u32,
         session: &mut ModelSessionState,
-        phase: CompactionPhase,
-        overflow: bool,
-    ) -> Result<bool> {
+        replaced: &mut bool,
+    ) -> Result<()> {
         if let Some(policy) = self.config.working_state {
             session.conversation.managed.apply_working_state(policy);
         }
-        let Some(limit) = self.auto_compact_token_limit() else {
-            return Ok(false);
+        let load = ContextLoad {
+            input: session.conversation.active_context_tokens(),
+            window: self.config.context_window_tokens,
+            trigger: self.auto_compact_token_limit(),
         };
-        let active = session.conversation.active_context_tokens();
-        if !overflow && !self.force_compaction && active < limit {
-            return Ok(false);
+        let at = if self.force_compaction && load.trigger.is_some() {
+            AtBoundary::Overflow
+        } else {
+            let compactions = Arc::clone(&self.compactions);
+            let stopped = self.stopped();
+            let mut live = LiveHistory {
+                run: self,
+                session,
+                idle: None,
+                replaced: false,
+            };
+            let at = Compactor::at_boundary(&compactions, &mut live, load, stopped).await?;
+            *replaced |= live.replaced;
+            self.release_interrupt()?;
+            at
+        };
+        if at == AtBoundary::Overflow && !*replaced {
+            *replaced = self.compact_in_foreground(index, session, false).await?;
         }
-        let receipt = match self
+        Ok(())
+    }
+
+    fn stopped(&self) -> impl Future<Output = ()> + Send + use<> {
+        let interrupt = Arc::clone(&self.interrupt);
+        std::future::poll_fn(move |_| match *interrupt.get() {
+            Interrupt::Latched => std::task::Poll::Ready(()),
+            Interrupt::Enabled | Interrupt::Settling => std::task::Poll::Pending,
+        })
+    }
+
+    fn release_interrupt(&self) -> Result<()> {
+        if *self.interrupt.get() == Interrupt::Latched {
+            return Err(NanocodeError::TurnCancelled);
+        }
+        self.interrupt.set(Interrupt::Enabled);
+        Ok(())
+    }
+
+    pub(super) async fn compact_in_foreground(
+        &mut self,
+        index: u32,
+        session: &mut ModelSessionState,
+        refused: bool,
+    ) -> Result<bool> {
+        let compactions = Arc::clone(&self.compactions);
+        let replaced = compactions
+            .compactor()
+            .foreground(self.replace_history(index, session, refused))
+            .await;
+        match replaced {
+            Ok(()) => {
+                self.release_interrupt()?;
+                Ok(true)
+            }
+            Err(NanocodeError::CompactionFailed { .. }) if self.events.attempt_finished() => {
+                Ok(false)
+            }
+            Err(NanocodeError::CompactionRefused(_))
+                if !crate::sim::mutated(crate::sim::Mutation::RefusedCompactionEndsTurn) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn replace_history(
+        &mut self,
+        index: u32,
+        session: &mut ModelSessionState,
+        refused: bool,
+    ) -> Result<()> {
+        let receipt = self
             .perform_compaction(
                 index,
                 session.conversation.managed.compaction_request(),
-                active,
-                Some(limit),
+                session.conversation.active_context_tokens(),
+                self.auto_compact_token_limit(),
                 &session.factory,
-                self.compaction_effort(&session.conversation.reasoning),
+                CompactionEffort::resolve(
+                    &self.config,
+                    self.model,
+                    self.thinking,
+                    self.compaction_thinking,
+                    &session.conversation.reasoning,
+                ),
             )
-            .await
-        {
-            Err(NanocodeError::CompactionFailed { .. }) if self.events.attempt_finished() => {
-                return Ok(false);
-            }
-            result => result?,
-        };
-        let result = self
-            .prepare_cut(session, &receipt, Some(phase), overflow)
-            .await;
-        match result {
+            .await?;
+        match self.foreground_cut(session, &receipt, refused).await {
             Ok((candidate, staged)) => {
                 *session = candidate;
-                self.publish_compaction(session, receipt, staged);
-                if *self.interrupt.get() == Interrupt::Latched {
-                    return Err(NanocodeError::TurnCancelled);
-                }
-                self.interrupt.set(Interrupt::Enabled);
-                Ok(true)
+                self.publish_compaction(session, &receipt, staged.as_ref());
+                Ok(())
             }
             Err(error) => Err(receipt.reject(&self.events, error)),
         }
     }
 
-    pub(super) async fn prepare_cut(
+    async fn repinned(
         &mut self,
         session: &ModelSessionState,
-        receipt: &AcceptedCompact,
-        phase: Option<CompactionPhase>,
-        overflow: bool,
+        instructions: Option<&str>,
     ) -> Result<(ModelSessionState, Option<StagedToolDescription>)> {
         let tools = &session.tools;
         let profile = session.factory.profile();
@@ -298,14 +356,18 @@ impl ModelRun {
                 profile.session_id(),
                 profile.prompt_cache_key(),
                 specs,
-                &self.config.base_system_prompt(),
+                instructions
+                    .filter(|_| {
+                        !crate::sim::mutated(crate::sim::Mutation::RenderedInstructionsDropped)
+                    })
+                    .unwrap_or(&self.live_config().base_system_prompt()),
                 self.model,
                 self.config.lean_custom_tool_arguments,
                 self.config.headless_tuning(),
             )?
             .shared_prefix()
         };
-        let mut next = ModelSessionState {
+        let next = ModelSessionState {
             workspace: session.workspace.clone(),
             tools: Arc::clone(tools),
             factory: session.factory.with_prefix(prefix),
@@ -317,55 +379,190 @@ impl ModelRun {
             conversation: session.conversation.clone(),
             context: session.context.clone(),
             preserve_inherited_delta: false,
+            sent_prefix: None,
         };
+        Ok((next, candidate.staged))
+    }
+
+    fn initial_context(
+        &self,
+        thinking: Thinking,
+        context: Option<&crate::session::ContextSnapshot>,
+        tools: &ToolRuntime,
+    ) -> Option<[ResponseItem; 2]> {
+        let settings = &self.context_source.session_context().settings;
+        let context = context.filter(|_| !settings.exact_instructions)?;
+        Some([
+            developer_context(&self.config, thinking, tools.contains("spawn_agent")),
+            context.full_item(),
+        ])
+    }
+
+    async fn foreground_cut(
+        &mut self,
+        session: &ModelSessionState,
+        receipt: &AcceptedCompact,
+        refused: bool,
+    ) -> Result<(ModelSessionState, Option<StagedToolDescription>)> {
+        let (mut next, staged) = self.repinned(session, None).await?;
+        let context = self.initial_context(self.thinking, next.context.snapshot(), &next.tools);
         let conversation = &mut next.conversation;
         conversation.observe_server_reasoning(receipt.response.server_reasoning_included);
-        let item = receipt.response.item.clone();
-        let prefix = next.factory.profile().prefix();
-        if matches!(phase, Some(CompactionPhase::MidTurn)) && !settings.exact_instructions {
-            let snapshot = next
-                .context
-                .snapshot()
-                .ok_or(NanocodeError::InvalidAttemptState {
-                    detail: "mid-turn compaction is missing its context snapshot",
-                })?;
-            let budget = self.turn_budget(conversation, BudgetPhase::Compact)?;
-            conversation.install_mid_turn_compaction(
-                item,
-                developer_context(&self.config, self.thinking, tools.contains("spawn_agent")),
-                snapshot.full_item(),
-                prefix,
-            );
-            if let Some(item) = budget {
-                conversation.append([item]);
-            }
-        } else {
-            conversation.install_pre_turn_compaction(item, prefix);
-            if !matches!(phase, Some(CompactionPhase::MidTurn)) {
-                next.context.require_full_reinjection();
-            }
-        }
+        let budget = match &context {
+            Some(_) => self.turn_budget(conversation, BudgetPhase::Compact)?,
+            None => None,
+        };
+        conversation.install_compaction(
+            receipt.response.item.clone(),
+            context,
+            next.factory.profile().prefix(),
+        );
+        conversation.append(budget);
         conversation.commit_tail();
         self.stats.last_response_id = None;
-        let rejected = overflow.then(|| model_step_id(receipt.index));
-        if self.facts_authoritative() {
-            if let (Some(steps), Some(step)) = (&self.execution_steps, rejected) {
-                steps
-                    .complete_model(step, &serde_json::json!({"refused": "context overflow"}))
+        let rejected = refused.then(|| model_step_id(receipt.index));
+        if self.facts_authoritative()
+            && let (Some(steps), Some(step)) = (&self.execution_steps, &rejected)
+        {
+            steps
+                .complete_model(
+                    step.clone(),
+                    &serde_json::json!({"refused": "context overflow"}),
+                )
+                .await?;
+        }
+        self.persist_cut(&mut next, rejected, None, Vec::new(), None)
+            .await?;
+        Ok((next, staged))
+    }
+
+    async fn persist_cut(
+        &mut self,
+        next: &mut ModelSessionState,
+        rejected: Option<String>,
+        installed: Option<InstalledCompaction>,
+        tail_turns: Vec<TailTurn>,
+        idle: Option<(&IdleInstall<'_>, ResponseHistory)>,
+    ) -> Result<()> {
+        let authoritative = self.facts_authoritative();
+        if !authoritative {
+            match &idle {
+                Some((idle, _)) => {
+                    idle.commit(Self::checkpoint_from_session(
+                        next,
+                        false,
+                        self.global_instructions.clone(),
+                    ))
                     .await?;
-            }
-            self.cut_facts(&next, phase).await?;
-        } else if let Some(phase) = phase {
-            let after = match phase {
-                CompactionPhase::PreTurn => ExecutionPhase::PrepareTurn,
-                CompactionPhase::MidTurn => ExecutionPhase::Generate,
-            };
-            self.retain_cut(&mut next, after, rejected).await?;
-            if let Err(error) = self.cut_facts(&next, Some(phase)).await {
-                nanocode_trace::warn!(%error, "Codex derivative fact write failed");
+                }
+                None => {
+                    self.retain_cut(next, ExecutionPhase::Generate, rejected)
+                        .await?;
+                }
             }
         }
-        Ok((next, candidate.staged))
+        let cut = self
+            .cut_facts(next, installed, tail_turns, idle.map(|(_, live)| live))
+            .await;
+        match cut {
+            Err(error) if !authoritative => {
+                nanocode_trace::warn!(%error, "Codex derivative fact write failed");
+                Ok(())
+            }
+            cut => {
+                self.wrote_cut |= authoritative && cut.is_ok();
+                cut
+            }
+        }
+    }
+
+    pub(super) async fn install_prepared(
+        &mut self,
+        session: &mut ModelSessionState,
+        install: Install<'_, Compactions>,
+        idle: Option<&IdleInstall<'_>>,
+    ) -> Result<CompactionInstalled> {
+        let Install {
+            installed,
+            cut,
+            snapshot,
+            summary,
+            instructions,
+            turns,
+            ..
+        } = install;
+        self.interrupt.set(Interrupt::Settling);
+        if let Some(idle) = idle {
+            self.execution_steps = idle.execution.steps(installed.id.as_str());
+            session.factory = session.factory.for_logical_turn(idle.logical_turn);
+        }
+        let open = match (idle, &self.execution_steps) {
+            (None, Some(steps)) => Some(steps.operation_id().to_owned()),
+            _ => None,
+        };
+        let (mut next, staged) = self.repinned(session, instructions.as_deref()).await?;
+        let context = self.initial_context(snapshot.thinking, snapshot.context(), &next.tools);
+        let conversation = &mut next.conversation;
+        conversation.observe_server_reasoning(summary.server_reasoning_included);
+        let tail = conversation.install_prepared(
+            cut.items,
+            summary.item,
+            context.as_ref().map_or(&[], |context| &context[..]),
+            next.factory.profile().prefix(),
+        );
+        conversation.commit_tail();
+        next.context
+            .restore_host_instructions(&next.conversation.managed, &self.config);
+        self.stats.last_response_id = None;
+        let kept = next.conversation.managed.history().skip(tail.start());
+        let kept = CompactionTail {
+            items: kept.len() as u64,
+            tokens: kept
+                .map(crate::client::session::estimate_item_tokens)
+                .fold(0, u64::saturating_add),
+        };
+        if idle.is_none()
+            && context.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::InstallMovesDeadline)
+            && self
+                .turn_budget(&next.conversation, BudgetPhase::Continue)?
+                .is_some()
+        {
+            let budget = self.turn_budget(&session.conversation, BudgetPhase::Compact)?;
+            next.conversation.append(budget);
+            next.conversation.commit_tail();
+        }
+        let tail_turns = turns
+            .into_iter()
+            .filter(|turn| {
+                turn.start.is_none()
+                    || turn.end.is_some()
+                    || open.as_ref() == Some(&turn.request_id)
+            })
+            .map(|turn| turn.placed(|at| super::facts::index(tail.moved(at))))
+            .collect::<Result<Vec<_>>>()?;
+        let idle = idle.map(|idle| (idle, session.conversation.shared_history()));
+        self.persist_cut(&mut next, None, Some(installed), tail_turns, idle)
+            .await?;
+        *session = next;
+        if !crate::sim::mutated(crate::sim::Mutation::InstallKeepsForce) {
+            self.force_compaction = false;
+        }
+        if let Some(instructions) = instructions {
+            self.compactions.instructions.set(instructions.into());
+        }
+        if let Some(description) = &staged {
+            session
+                .tools
+                .commit_compaction_mcp_description(self.events.request_id(), description);
+        }
+        Ok(CompactionInstalled {
+            tail: kept,
+            input_tokens: session.conversation.active_context_tokens(),
+            content: summary.content,
+            host_binding: staged,
+            refusal_fallback: None,
+        })
     }
 
     pub(crate) fn facts_authoritative(&self) -> bool {
@@ -378,7 +575,9 @@ impl ModelRun {
     async fn cut_facts(
         &mut self,
         session: &ModelSessionState,
-        phase: Option<CompactionPhase>,
+        installed: Option<InstalledCompaction>,
+        tail_turns: Vec<TailTurn>,
+        idle: Option<ResponseHistory>,
     ) -> Result<()> {
         if self
             .execution_steps
@@ -408,7 +607,7 @@ impl ModelRun {
                 &self.config,
             )
             .await?,
-            matches!(phase, Some(CompactionPhase::PreTurn)),
+            idle,
             crate::durability::CutTemplate {
                 snapshot: Self::checkpoint_from_session(
                     session,
@@ -424,6 +623,8 @@ impl ModelRun {
                     ),
                 ]),
                 tool_output_tokens: self.fact_tool_tokens(),
+                installed,
+                tail_turns,
             },
         )
         .await
@@ -432,45 +633,16 @@ impl ModelRun {
     fn publish_compaction(
         &mut self,
         session: &ModelSessionState,
-        receipt: AcceptedCompact,
-        staged: Option<StagedToolDescription>,
-    ) -> CompactionResult {
+        receipt: &AcceptedCompact,
+        staged: Option<&StagedToolDescription>,
+    ) {
         self.force_compaction = false;
-        if let Some(description) = &staged {
+        if let Some(description) = staged {
             session
                 .tools
                 .commit_compaction_mcp_description(self.events.request_id(), description);
         }
-        receipt.publish(&self.events, CompactionStatus::Completed, staged.as_ref());
-        CompactionResult {
-            status: CompactionStatus::Completed,
-            usage: receipt.usage,
-            content: receipt.content,
-            host_binding: staged,
-        }
-    }
-
-    pub(crate) async fn settle_manual(
-        &mut self,
-        pending: PendingCompact,
-        persisted: Result<()>,
-    ) -> Result<CompactionResult> {
-        let PendingCompact {
-            session,
-            staged,
-            receipt,
-        } = pending;
-        if !self.facts_authoritative() {
-            if let Err(error) = persisted {
-                return Err(receipt.reject(&self.events, error));
-            }
-            if let Err(error) = self.cut_facts(&session, None).await {
-                nanocode_trace::warn!(%error, "Codex derivative fact write failed");
-            }
-        }
-        let result = self.publish_compaction(&session, receipt, staged);
-        self.session = Some(session);
-        Ok(result)
+        receipt.publish(&self.events, CompactionStatus::Completed, staged);
     }
 
     pub(super) fn sends_warmup(&self) -> bool {
@@ -690,12 +862,6 @@ impl ModelRun {
         factory: &ResponsesAttemptFactory,
         effort: CompactionEffort,
     ) -> Result<AcceptedCompact> {
-        if let Some(text) = self.compact_instructions.take() {
-            history.push(ResponseItem::message(
-                MessageRole::Developer,
-                [ContentItem::input_text(text)],
-            ));
-        }
         let step_id = format!("compaction-{after_model_call_index}");
         let model = self.model;
         let service_tier = self.service_tier;
@@ -769,28 +935,22 @@ impl ModelRun {
                 previous_response_id: history.previous_response_id(),
             },
         )?;
-        let mut local = !compaction::remote_compaction(model.as_str());
-        let build = |history: &RequestHistory, use_local: bool| {
-            factory.compaction(
-                after_model_call_index,
-                history,
-                if use_local {
-                    compaction::local_trigger()
-                } else {
-                    compaction::trigger()
-                },
-                model,
-                effort.request,
-                service_tier,
-            )
+        let request = SummaryRequest {
+            factory,
+            images: &self.images,
+            call_index: after_model_call_index,
+            model,
+            effort: effort.request,
+            service_tier,
         };
         let span = compaction_span(
             after_model_call_index,
-            build(&history, local).input_item_count(),
+            request
+                .attempt(&history, !compaction::remote_compaction(model.as_str()))
+                .input_item_count(),
             effort.effort,
         );
         let trace = trace_content_enabled().then(|| span.clone());
-        let images = self.images.clone();
         let mut lifecycle = CompactionLifecycle {
             events: &self.events,
             stats: &mut self.stats,
@@ -821,68 +981,39 @@ impl ModelRun {
             let recorded_result = if let Some(output) = recovered {
                 output
             } else {
-                let mut history = history;
-                let success = loop {
-                    let sent = inline_images(&images, history.clone(), model).await?;
-                    let request = build(&sent, local).with_input_trace(trace.clone());
-                    match self.client.execute(request).instrument(span.clone()).await {
-                        Ok(success) => break success,
-                        Err(error) => {
-                            let error = NanocodeError::from(error);
-                            let Some(source) = error.responses_error() else {
-                                return Err(error);
-                            };
-                            if source.is_context_window_exceeded() && history.remove_first_item() {
-                                continue;
-                            }
-                            if source.retry_advice().is_some() {
-                                return Err(error);
-                            }
-                            if !local
-                                && !source.is_misalignment_policy_violation()
-                                && !error.requires_image_repair()
-                                && matches!(
-                                    source,
-                                    ResponsesError::HttpRejected {
-                                        status: 400 | 404 | 405 | 422 | 501,
-                                        ..
-                                    } | ResponsesError::GatewayUnsupported { .. }
+                let success = match request.send(&mut self.client, history, &span, trace).await {
+                    Ok(success) => success,
+                    Err(error) => {
+                        let Some(source) = error
+                            .responses_error()
+                            .filter(|source| source.retry_advice().is_none())
+                        else {
+                            return Err(error);
+                        };
+                        let requires_session_stop = source.is_misalignment_policy_violation();
+                        let recovery = if error.requires_image_repair() {
+                            crate::error::CompactionRecovery::ReplaceRejectedImages
+                        } else {
+                            crate::error::CompactionRecovery::None
+                        };
+                        let compaction_error = error.to_string();
+                        if let Some(steps) = &execution_steps {
+                            steps
+                                .complete(
+                                    &step_id,
+                                    &RecordedCompactionOutcome::Failure {
+                                        compaction_error: compaction_error.clone(),
+                                        requires_session_stop,
+                                        recovery,
+                                    },
                                 )
-                            {
-                                nanocode_trace::warn!(
-                                    target: "nanocode",
-                                    after_model_call_index,
-                                    error = %source,
-                                    "remote compaction endpoint rejected request; falling back to local compaction"
-                                );
-                                local = true;
-                                continue;
-                            }
-                            let requires_session_stop = source.is_misalignment_policy_violation();
-                            let recovery = if error.requires_image_repair() {
-                                crate::error::CompactionRecovery::ReplaceRejectedImages
-                            } else {
-                                crate::error::CompactionRecovery::None
-                            };
-                            let compaction_error = error.to_string();
-                            if let Some(steps) = &execution_steps {
-                                steps
-                                    .complete(
-                                        &step_id,
-                                        &RecordedCompactionOutcome::Failure {
-                                            compaction_error: compaction_error.clone(),
-                                            requires_session_stop,
-                                            recovery,
-                                        },
-                                    )
-                                    .await?;
-                            }
-                            return Err(NanocodeError::CompactionFailed {
-                                detail: compaction_error,
-                                requires_session_stop,
-                                recovery,
-                            });
+                                .await?;
                         }
+                        return Err(NanocodeError::CompactionFailed {
+                            detail: compaction_error,
+                            requires_session_stop,
+                            recovery,
+                        });
                     }
                 };
                 let attempt = success.attempt();
@@ -936,22 +1067,31 @@ impl ModelRun {
             lifecycle.stats.model_duration_ns += recorded_result.duration_ns;
             lifecycle.stats.compaction_duration_ns += recorded_result.duration_ns;
             span.record("model.response.id", recorded_result.response_id.as_str());
-            if let Some(content) = serialize_trace_content(&recorded_result.item) { record_span_content(&span, "model.output_item", &content); }
-            let content = match &recorded_result.item {
-                ResponseItem::Compaction { encrypted_content, .. } | ResponseItem::ContextCompaction { encrypted_content: Some(encrypted_content), .. } => CompactionContent::EncryptedCompaction(EncryptedCompaction { provider: "openai", byte_len: encrypted_content.len() }),
-                _ => CompactionContent::Summary(recorded_result.summary.clone()),
-            };
+            if let Some(content) = serialize_trace_content(&recorded_result.item) {
+                record_span_content(&span, "model.output_item", &content);
+            }
+            let content =
+                compaction_content(&recorded_result.item, recorded_result.summary.as_ref());
             let persisted = async {
                 validate_provider_response_id(&recorded_result.response_id)?;
-                if !replayed && let Some(steps) = &execution_steps { steps.complete(&step_id, &recorded_result).await?; }
+                if !replayed && let Some(steps) = &execution_steps {
+                    steps.complete(&step_id, &recorded_result).await?;
+                }
                 Ok(())
-            }.await;
-            let accepted = AcceptedCompact { index: after_model_call_index, response: recorded_result, content, usage: billed.turn_usage() };
+            }
+            .await;
+            let accepted = AcceptedCompact {
+                index: after_model_call_index,
+                response: recorded_result,
+                content,
+                usage: billed.turn_usage(),
+            };
             if let Err(error) = persisted {
                 return Err(accepted.reject(&self.events, error));
             }
             Ok(accepted)
-        }.await;
+        }
+        .await;
         if let Err(error) = &result
             && !lifecycle.finished
         {

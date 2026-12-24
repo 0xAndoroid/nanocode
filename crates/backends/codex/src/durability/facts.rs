@@ -269,22 +269,16 @@ impl CodexFacts {
 
     pub(crate) async fn compaction(
         &self,
-        cut: CodexDecision,
-        output: OwnedFact<CodexDecision>,
+        build: impl Fn(&CodexFold) -> std::result::Result<[OwnedFact<CodexDecision>; 2], FoldError>
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<()> {
         self.run(move |owner| {
             Box::pin(async move {
-                let current = owner.taken().await?;
-                let updated = current
-                    .commit_cut(
-                        &*owner.log,
-                        vec![
-                            nanocode_durability::facts::Fact::Decision(
-                                nanocode_durability::facts::Decision::Backend(cut),
-                            ),
-                            output,
-                        ],
-                    )
+                let folded = owner.taken().await?;
+                let updated = folded
+                    .commit_cut_with(&*owner.log, build)
                     .await
                     .map_err(store_error)?;
                 owner.folded = Some(updated);

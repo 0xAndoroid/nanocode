@@ -9,6 +9,7 @@ mod pdf;
 pub(crate) mod responses;
 mod side;
 mod state;
+mod summary;
 mod tool_calls;
 mod turn;
 
@@ -21,6 +22,8 @@ use pdf::*;
 use responses::*;
 pub(crate) use state::ContinuationPolicy;
 use state::*;
+use summary::*;
+pub(crate) use summary::{CompactionSnapshot, LiveHistory, Summary, SummaryPlace};
 use tool_calls::*;
 pub(crate) use turn::attempt_retries;
 
@@ -28,8 +31,9 @@ use std::{any::Any, collections::VecDeque, panic::AssertUnwindSafe, sync::Arc};
 
 use crate::client::{
     __private::{
-        EventSink, ManagedSessionState, ModelConfig, RequestHistory, ResponsesAttemptFactory,
-        TransportFallback, assign_missing_response_item_id, compaction, shared_request_prefix,
+        EventSink, InstalledTail, ManagedSessionState, ModelConfig, RequestHistory,
+        ResponsesAttemptFactory, TransportFallback, assign_missing_response_item_id, compaction,
+        shared_request_prefix,
     },
     Model, Prompt, Thinking,
     events::AgentEventKind,
@@ -72,8 +76,7 @@ use crate::{
     usage::TurnUsage,
 };
 use nanocode_agent_core::backend::{
-    CompactionContent, CompactionResult, CompactionStatus, ContextBudget, EncryptedCompaction,
-    StagedToolDescription,
+    CompactionContent, CompactionStatus, ContextBudget, EncryptedCompaction, StagedToolDescription,
 };
 use nanocode_code_mode::contract::{HistorySource, SharedHistory};
 use nanocode_tool_host::{
@@ -94,7 +97,8 @@ enum Interrupt {
 
 pub(crate) struct ModelRun {
     pub(crate) transient: bool,
-    pub(crate) compact_instructions: Option<String>,
+    pub(crate) wrote_cut: bool,
+    pub(crate) compactions: Arc<crate::agent::compactions::Compactions>,
     interrupt: Arc<nanocode_sync::Atom<Interrupt>>,
     events: EventSink,
     provider_session_id: Arc<str>,
@@ -174,15 +178,6 @@ pub(crate) enum ModelTurnOutcome {
     },
 }
 
-pub(crate) enum ModelCompactOutcome {
-    Completed(ModelCheckpoint, PendingCompact),
-    Cancelled(ModelCheckpoint),
-    Failed {
-        error: NanocodeError,
-        checkpoint: ModelCheckpoint,
-    },
-}
-
 pub(crate) struct CompletedModelTurn {
     pub(crate) final_message: String,
     pub(crate) usage: TurnUsage,
@@ -196,6 +191,7 @@ pub(crate) struct ModelCheckpoint {
     provider_session_id: Arc<str>,
     conversation: ConversationState,
     request_prefix: Arc<[ResponseItem]>,
+    sent_prefix: Option<Arc<[ResponseItem]>>,
     prefix_settings: Option<Arc<str>>,
     prompt_cache_key: Arc<str>,
     preserve_inherited_delta: bool,
@@ -340,6 +336,7 @@ impl ModelCheckpoint {
             provider_session_id,
             conversation,
             request_prefix,
+            sent_prefix: None,
             host_binding: None,
             prefix_settings: None,
             prompt_cache_key,
@@ -385,6 +382,7 @@ impl ModelCheckpoint {
             provider_session_id,
             conversation,
             request_prefix,
+            sent_prefix: None,
             host_binding: None,
             prefix_settings: None,
             prompt_cache_key,
@@ -410,6 +408,7 @@ impl ModelRun {
         prompt_cache: ModelPromptCache,
         context_source: ContextSource,
         host_context: Option<Arc<str>>,
+        compactions: Arc<crate::agent::compactions::Compactions>,
     ) -> Self {
         let model = config.model;
         let thinking = config.thinking;
@@ -452,7 +451,8 @@ impl ModelRun {
             finish_check: false,
             root: false,
             transient: false,
-            compact_instructions: None,
+            wrote_cut: false,
+            compactions,
             interrupt: Arc::default(),
             images: ImageHistory::default(),
             compaction_thinking: None,
@@ -473,6 +473,7 @@ impl ModelRun {
         prompt_cache: ModelPromptCache,
         prepared: PreparedCheckpoint,
         host_context: Option<Arc<str>>,
+        compactions: Arc<crate::agent::compactions::Compactions>,
     ) -> Self {
         let PreparedCheckpoint {
             checkpoint,
@@ -526,6 +527,7 @@ impl ModelRun {
                 conversation: checkpoint.conversation,
                 context,
                 preserve_inherited_delta: checkpoint.preserve_inherited_delta,
+                sent_prefix: checkpoint.sent_prefix,
             }),
             prepared: None,
             active_tools: Some(active_tools),
@@ -548,7 +550,8 @@ impl ModelRun {
             finish_check: false,
             root: false,
             transient: false,
-            compact_instructions: None,
+            wrote_cut: false,
+            compactions,
             interrupt: Arc::default(),
             images: ImageHistory::default(),
             compaction_thinking: None,
@@ -638,7 +641,7 @@ impl ModelRun {
         let session = self.session.as_ref()?;
         let changed = nanocode_agent_core::instructions_changed(
             prefix_instructions(session.factory.profile().prefix())?,
-            &self.config.base_system_prompt(),
+            &self.live_config().base_system_prompt(),
         )?;
         (crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
             || !self.developer_notice_current(nanocode_agent_core::INSTRUCTIONS_CHANGED, &changed))
@@ -653,19 +656,7 @@ impl ModelRun {
                     .conversation
                     .managed
                     .history()
-                    .filter_map(|item| match item {
-                        ResponseItem::Message {
-                            role: MessageRole::Developer,
-                            content,
-                            ..
-                        } => match content.as_slice() {
-                            [ContentItem::InputText { text }] if text.starts_with(prefix) => {
-                                Some(text)
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    })
+                    .filter_map(|item| notice(item, prefix))
                     .last()
             })
             .is_some_and(|latest| latest.ends_with(text))
@@ -700,19 +691,7 @@ impl ModelRun {
             session
                 .conversation
                 .managed
-                .supersede_client_authored(|item| {
-                    matches!(
-                        item,
-                        ResponseItem::Message {
-                            role: MessageRole::Developer,
-                            content,
-                            ..
-                        } if matches!(
-                            content.as_slice(),
-                            [ContentItem::InputText { text }] if text.starts_with(prefix)
-                        )
-                    )
-                });
+                .supersede_client_authored(|item| notice(item, prefix).is_some());
         }
         session.conversation.append_client([item]);
         session.conversation.commit_tail();
@@ -722,6 +701,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            sent_prefix: session.sent_prefix.clone(),
             host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
@@ -863,6 +843,7 @@ impl ModelRun {
             conversation: checkpoint.conversation,
             context,
             preserve_inherited_delta: checkpoint.preserve_inherited_delta,
+            sent_prefix: checkpoint.sent_prefix,
         })
     }
 
@@ -889,6 +870,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            sent_prefix: session.sent_prefix.clone(),
             host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
@@ -936,7 +918,12 @@ impl ModelRun {
             conversation: ConversationState::empty(canonical_context),
             context,
             preserve_inherited_delta: false,
+            sent_prefix: None,
         })
+    }
+
+    fn live_config(&self) -> Arc<ModelConfig> {
+        self.compactions.instructions.configured(&self.config)
     }
 
     fn attempt_factory(&self, tools: &ToolRuntime) -> Result<ResponsesAttemptFactory> {
@@ -948,7 +935,7 @@ impl ModelRun {
             self.model,
             tools,
             (
-                &self.config,
+                &self.live_config(),
                 &self.context_source.session_context().settings,
             ),
         )
@@ -1113,6 +1100,9 @@ pub(crate) fn prepare_resumed_checkpoint(
             session_id,
             &context_source.session_context().settings,
         );
+        checkpoint.sent_prefix = (!checkpoint.request_prefix.is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::SummaryUsesOpenedPrefix))
+        .then(|| Arc::clone(&checkpoint.request_prefix));
         checkpoint.request_prefix = request_profile(
             session_id,
             checkpoint.prompt_cache_key(),
@@ -1135,6 +1125,20 @@ pub(crate) fn prepare_resumed_checkpoint(
         context_source,
         selected_agents_md,
     })
+}
+
+fn notice<'a>(item: &'a ResponseItem, prefix: &str) -> Option<&'a str> {
+    match item {
+        ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+            ..
+        } => match content.as_slice() {
+            [ContentItem::InputText { text }] if text.starts_with(prefix) => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn prefix_instructions(prefix: &[ResponseItem]) -> Option<&str> {

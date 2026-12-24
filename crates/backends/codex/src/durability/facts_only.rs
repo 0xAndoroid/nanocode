@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use nanocode_agent_core::backend::ChildJournal;
+use nanocode_agent_core::compaction::InstalledCompaction;
 use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStatus};
 use nanocode_durability::{
     Admission, BeginStep, DurableSession, EncodedPayload, SharedStore, StateStore, StepRecovery,
@@ -44,6 +45,7 @@ struct Resumed {
     logical_turn: (u64, Option<String>),
     round: Option<Round>,
     steers: Vec<(String, String, u32)>,
+    last_compaction: Option<InstalledCompaction>,
 }
 
 struct Round {
@@ -219,6 +221,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         logical_turn,
         round,
         steers: fold.pending_steers(),
+        last_compaction: fold.last_compaction().cloned(),
     }))
 }
 
@@ -275,6 +278,7 @@ async fn opened(
         logical_turn,
         round,
         steers,
+        last_compaction,
     ) = match resumed {
         Some(resumed) => (
             Some(resumed.snapshot),
@@ -285,8 +289,19 @@ async fn opened(
             resumed.logical_turn,
             resumed.round,
             resumed.steers,
+            resumed.last_compaction,
         ),
-        None => (None, None, None, None, None, (0, None), None, Vec::new()),
+        None => (
+            None,
+            None,
+            None,
+            None,
+            None,
+            (0, None),
+            None,
+            Vec::new(),
+            None,
+        ),
     };
     let steps = round.map(|round| {
         facts.replay_model(round.model);
@@ -307,6 +322,7 @@ async fn opened(
         facts,
         open: SwapOption::empty(),
         logical_turn,
+        last_compaction,
         round: SwapOption::from_pointee(steps),
         in_process: nanocode_sync::Slot::new(None),
         pending: nanocode_sync::Slot::new(Some(steers)),
@@ -393,6 +409,7 @@ struct FactsExecution {
     facts: CodexFacts,
     open: SwapOption<String>,
     logical_turn: (u64, Option<String>),
+    last_compaction: Option<InstalledCompaction>,
     round: SwapOption<BTreeMap<String, RoundStep>>,
     in_process: nanocode_sync::Slot<(String, FactsContinuation)>,
     journal: DurableExecution,
@@ -562,6 +579,10 @@ impl ExecutionPolicy for FactsExecution {
             return None;
         }
         Some(self.logical_turn.clone())
+    }
+
+    fn last_compaction(&self) -> Option<InstalledCompaction> {
+        self.last_compaction.clone()
     }
 
     fn commit_checkpoint<'a>(

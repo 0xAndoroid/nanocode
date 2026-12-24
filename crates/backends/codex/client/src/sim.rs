@@ -23,6 +23,9 @@ pub enum Mutation {
     RetainedFileUncharged,
     RejectedRetried,
     ModelProgressDeadlineDisabled,
+    TailKeepsReasoning,
+    TailDropsItem,
+    TailRepeatsItem,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

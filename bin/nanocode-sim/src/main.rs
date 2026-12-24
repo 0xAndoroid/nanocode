@@ -14,6 +14,7 @@ mod capture;
 mod cellcalls;
 mod children;
 mod claudefacts;
+mod codexcompaction;
 mod cold_resume_wire;
 mod compaction_cache;
 mod compactionticket;
@@ -146,6 +147,7 @@ use crate::{
     board_sync::{SyncMutation as BoardSyncMutation, SyncStats as BoardSyncStats},
     cellcalls::{CellCallsMutation, CellCallsStats},
     children::ChildMutation,
+    codexcompaction::{CodexCompactionMutation, CodexCompactionStats},
     cold_resume_wire::{ColdResumeWireMutation, ColdResumeWireStats},
     compactionticket::{CompactionTicketMutation, CompactionTicketStats},
     compactiontrigger::{CompactionTriggerMutation, CompactionTriggerStats},
@@ -302,6 +304,7 @@ struct Args {
     cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
     compaction_cache: compaction_cache::Mutation,
+    codex_compaction: CodexCompactionMutation,
     compaction_trigger: CompactionTriggerMutation,
     compaction_ticket: CompactionTicketMutation,
     prepared_compaction: PreparedCompactionMutation,
@@ -556,6 +559,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
     let mut compaction_cache = compaction_cache::Mutation::NONE;
+    let mut codex_compaction = CodexCompactionMutation::None;
     let mut compaction_trigger = CompactionTriggerMutation::None;
     let mut compaction_ticket = CompactionTicketMutation::NONE;
     let mut prepared_compaction = PreparedCompactionMutation::NONE;
@@ -753,6 +757,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::CompactionCache, Some(name)) => {
             compaction_cache = compaction_cache::Mutation::parse(name)?;
         }
+        (Scenario::CodexCompaction, Some(name)) => {
+            codex_compaction = CodexCompactionMutation::parse(name)?;
+        }
         (Scenario::CompactionTrigger, Some(name)) => {
             compaction_trigger = CompactionTriggerMutation::parse(name)?;
         }
@@ -891,6 +898,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         compaction_cache,
         compaction_ticket,
         prepared_compaction,
+        codex_compaction,
         compaction_trigger,
         reopen_model,
         fork_boundary,
@@ -1073,6 +1081,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::CompactionCache {
         return args.compaction_cache.replay(seed);
+    }
+    if args.scenario == Scenario::CodexCompaction {
+        return codexcompaction::replay(seed, args.codex_compaction);
     }
     if args.scenario == Scenario::CompactionTrigger {
         return compactiontrigger::replay(seed, args.compaction_trigger);
@@ -1508,6 +1519,7 @@ fn mutations() -> ExitCode {
         CrossProviderParityMutation::names(),
     );
     add("pi_parity", PiParityMutation::names());
+    add("codex_compaction", CodexCompactionMutation::names());
     add("compaction_trigger", CompactionTriggerMutation::names());
     add("compaction_ticket", CompactionTicketMutation::names());
     add("prepared_compaction", PreparedCompactionMutation::names());
@@ -1619,6 +1631,7 @@ struct Totals {
     audit_parity_totals: AuditParityStats,
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
+    codex_compaction_totals: CodexCompactionStats,
     compaction_trigger_totals: CompactionTriggerStats,
     compaction_ticket_totals: CompactionTicketStats,
     prepared_compaction_totals: PreparedCompactionStats,
@@ -1710,6 +1723,8 @@ impl Totals {
         self.cross_provider_parity_totals
             .add(&other.cross_provider_parity_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
+        self.codex_compaction_totals
+            .add(&other.codex_compaction_totals);
         self.compaction_trigger_totals
             .add(&other.compaction_trigger_totals);
         self.compaction_ticket_totals
@@ -2123,6 +2138,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             &mut totals.pi_parity_totals,
         ),
         Scenario::CompactionCache => args.compaction_cache.judge(seed, args.twice),
+        Scenario::CodexCompaction => codexcompaction::judge(
+            seed,
+            args.codex_compaction,
+            args.twice,
+            args.options.verbose,
+            &mut totals.codex_compaction_totals,
+        ),
         Scenario::CompactionTrigger => compactiontrigger::judge(
             seed,
             args.compaction_trigger,
@@ -2531,6 +2553,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
         || (args.scenario == Scenario::CompactionCache
             && args.compaction_cache != compaction_cache::Mutation::NONE)
+        || (args.scenario == Scenario::CodexCompaction
+            && args.codex_compaction != CodexCompactionMutation::None)
         || (args.scenario == Scenario::CompactionTrigger
             && args.compaction_trigger != CompactionTriggerMutation::None)
         || (args.scenario == Scenario::CompactionTicket
@@ -2672,6 +2696,7 @@ fn main() -> ExitCode {
         audit_parity_totals,
         cross_provider_parity_totals,
         pi_parity_totals,
+        codex_compaction_totals,
         compaction_trigger_totals,
         compaction_ticket_totals,
         prepared_compaction_totals,
@@ -3185,6 +3210,16 @@ fn main() -> ExitCode {
         return args
             .compaction_cache
             .report(&args.seeds, passed, failed, args.twice);
+    }
+    if args.scenario == Scenario::CodexCompaction {
+        return codexcompaction::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.codex_compaction,
+            &codex_compaction_totals,
+        );
     }
     if args.scenario == Scenario::CompactionTrigger {
         return compactiontrigger::report(

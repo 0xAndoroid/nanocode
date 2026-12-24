@@ -40,10 +40,9 @@ use crate::{
 
 use crate::{
     model::run::{
-        CompletedModelTurn, HistoryCheckpoint, ModelCheckpoint, ModelCompactOutcome, ModelRun,
-        ModelTurnEnd, ModelTurnOutcome, PreparedCheckpoint, TurnEnding, TurnSteering,
-        attempt_retries, prepare_checkpoint, prepare_history_checkpoint,
-        prepare_resumed_checkpoint,
+        CompletedModelTurn, HistoryCheckpoint, ModelCheckpoint, ModelRun, ModelTurnEnd,
+        ModelTurnOutcome, PreparedCheckpoint, TurnEnding, TurnSteering, attempt_retries,
+        prepare_checkpoint, prepare_history_checkpoint, prepare_resumed_checkpoint,
     },
     session::{CommittedSession, SessionResume},
 };
@@ -160,6 +159,8 @@ pub mod backend;
 mod builder;
 
 pub mod checkpoint;
+
+pub(crate) mod compactions;
 
 mod context_source;
 

@@ -19,6 +19,7 @@ pub(super) struct ModelSessionState {
     pub(super) conversation: ConversationState,
     pub(super) context: ContextState,
     pub(super) preserve_inherited_delta: bool,
+    pub(super) sent_prefix: Option<Arc<[ResponseItem]>>,
 }
 
 struct ExecHistory(ResponseHistory);
@@ -220,33 +221,52 @@ impl ConversationState {
         self.managed.set_previous_response_id(response_id);
     }
 
-    pub(super) fn install_pre_turn_compaction(
+    pub(super) fn install_compaction(
         &mut self,
         item: ResponseItem,
+        initial_context: Option<[ResponseItem; 2]>,
         request_prefix: &[ResponseItem],
     ) {
-        self.managed.install_compaction(item, [], request_prefix);
-        self.reset_compaction_context();
-    }
-
-    pub(super) fn install_mid_turn_compaction(
-        &mut self,
-        item: ResponseItem,
-        canonical_developer_context: ResponseItem,
-        canonical_context: ResponseItem,
-        request_prefix: &[ResponseItem],
-    ) {
-        self.canonical_context = Arc::new(canonical_context.clone());
-        let initial_context = [canonical_developer_context, canonical_context];
-        self.managed
-            .install_compaction(item, initial_context, request_prefix);
-        self.reset_compaction_context();
-    }
-
-    fn reset_compaction_context(&mut self) {
+        if let Some([_, context]) = &initial_context {
+            self.canonical_context = Arc::new(context.clone());
+        }
+        self.retire_instruction_notices(self.managed.history_len());
+        self.managed.install_compaction(
+            item,
+            initial_context.into_iter().flatten(),
+            request_prefix,
+        );
         self.context_step = 0;
         if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsReasoning) {
             self.reasoning.compacted();
+        }
+    }
+
+    pub(super) fn install_prepared(
+        &mut self,
+        cut: usize,
+        item: ResponseItem,
+        initial_context: &[ResponseItem],
+        request_prefix: &[ResponseItem],
+    ) -> InstalledTail {
+        self.retire_instruction_notices(cut);
+        let tail = self
+            .managed
+            .install_prepared(cut, item, initial_context, request_prefix);
+        self.context_step = 0;
+        if crate::sim::mutated(crate::sim::Mutation::TailLosesEffort) {
+            self.reasoning.compacted();
+        } else if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsReasoning) {
+            self.reasoning.compacted_before(&tail);
+        }
+        tail
+    }
+
+    fn retire_instruction_notices(&mut self, items: usize) {
+        if !crate::sim::mutated(crate::sim::Mutation::InstallKeepsNotice) {
+            self.managed.retire_client_authored(items, |item| {
+                super::notice(item, nanocode_agent_core::INSTRUCTIONS_CHANGED).is_some()
+            });
         }
     }
 

@@ -2,6 +2,7 @@ mod branch;
 mod control;
 mod telemetry;
 
+use super::compactions::{Compactions, IdleInstall};
 use super::execution::{
     AdmittedExecution, ExecutionFuture, ExecutionTurn, SteerDelivery, SteerQueue, SteerReceipt,
     SteerSender,
@@ -12,9 +13,13 @@ pub(super) use branch::{AgentOrigin, BranchSpawner, PromptCacheKeyMode};
 pub(super) use control::DriverShutdown;
 use control::{
     TurnDefaults, begin_shutdown, cancel_queued_turn, handle_idle_command, model_change_locked,
-    queued_execution_operation, queued_prompt,
+    queued_execution_operation, queued_prompt, spawn_summary,
 };
-use telemetry::{ReasoningSettings, agent_compact_span, agent_turn_span, emit_replayed_terminal};
+use nanocode_agent_core::{
+    CompactionRefusal,
+    compaction::{Captured, PreparedCompaction as _},
+};
+use telemetry::{ReasoningSettings, agent_turn_span, emit_replayed_terminal};
 
 pub(super) struct AgentDriver {
     pub(super) shutdown: DriverShutdown,
@@ -32,6 +37,7 @@ pub(super) struct AgentDriver {
 
     pub(super) initial_persisted: Option<oneshot::Sender<Result<()>>>,
     pub(super) ending_turn: Arc<nanocode_sync::Atom<Option<u64>>>,
+    pub(super) compactions: Arc<Compactions>,
 }
 
 impl AgentDriver {
@@ -69,6 +75,7 @@ impl AgentDriver {
                 prompt_cache.clone(),
                 initial,
                 self.spawner.host_context.as_ref().map(Arc::clone),
+                Arc::clone(&self.compactions),
             )
         } else {
             ModelRun::new(
@@ -81,6 +88,7 @@ impl AgentDriver {
                 prompt_cache.clone(),
                 self.spawner.context_source.clone(),
                 self.spawner.host_context.as_ref().map(Arc::clone),
+                Arc::clone(&self.compactions),
             )
         });
         model.set_before_compaction(self.spawner.before_compaction.clone());
@@ -98,7 +106,7 @@ impl AgentDriver {
         let mut logical_turn_index = logical_seed.as_ref().map_or(0, |(turn, _)| *turn);
         let mut latest_fork_checkpoint = inherited_checkpoint;
         let mut queued_turns = VecDeque::new();
-        let mut pending_compact = None;
+        let mut pending_install: Option<(_, oneshot::Sender<Result<()>>)> = None;
         let mut pending_developer_messages: Vec<(String, super::turn::DeveloperMessageResult)> =
             Vec::new();
         let mut developer_checkpoint_ready = true;
@@ -161,6 +169,55 @@ impl AgentDriver {
         }
         loop {
             let command = loop {
+                if intake.is_open()
+                    && let Some((ticket, result)) = pending_install.take()
+                    && self
+                        .compactions
+                        .compactor()
+                        .open()
+                        .is_some_and(|open| *open.id() == ticket)
+                {
+                    if !developer_checkpoint_ready
+                        && !crate::sim::mutated(crate::sim::Mutation::InstallBehindFailedTurn)
+                    {
+                        drop(result.send(Err(unfinished_turn())));
+                        continue;
+                    }
+                    let install: ExecutionFuture<'_, Result<()>> = Box::pin(async {
+                        let settings = crate::durability::Settings::new(
+                            default_thinking,
+                            default_service_tier,
+                            self.spawner.config.reasoning_mode,
+                        );
+                        model.set_defaults(settings);
+                        let idle = IdleInstall {
+                            execution: &self.execution,
+                            lineage_id: &self.spawner.lineage_id,
+                            model: thread_model,
+                            thinking: default_thinking,
+                            service_tier: default_service_tier,
+                            reasoning_mode: self.spawner.config.reasoning_mode,
+                            logical_turn: logical_turn_index,
+                        };
+                        if let Some(checkpoint) = model.install_when_idle(&idle).await? {
+                            latest_fork_checkpoint = Some(Arc::new(idle.session(checkpoint)));
+                        }
+                        Ok(())
+                    });
+                    let installed = install.await;
+                    let reopen = outcome_requires_reopen(&installed);
+                    drop(result.send(installed));
+                    if reopen && !crate::sim::mutated(crate::sim::Mutation::UnresolvedKeepsDriver) {
+                        begin_shutdown(
+                            &mut self.commands,
+                            &mut queued_turns,
+                            default_thinking,
+                            default_service_tier,
+                        )
+                        .await;
+                        intake.close();
+                    }
+                }
                 if let Some(queued) = queued_turns.pop_front() {
                     match queued {
                         QueuedTurn::Pending {
@@ -344,14 +401,6 @@ impl AgentDriver {
                     }
                 }
 
-                if let Some((instructions, parent, result)) = pending_compact.take() {
-                    break Command::Compact {
-                        instructions,
-                        parent,
-                        result,
-                    };
-                }
-
                 if developer_checkpoint_ready && !pending_developer_messages.is_empty() {
                     let delivered: ExecutionFuture<'_, ()> = Box::pin(async {
                         let mut developer_messages = pending_developer_messages.drain(..);
@@ -392,6 +441,7 @@ impl AgentDriver {
                                         &self.spawner,
                                         &prompt_cache,
                                         latest_fork_checkpoint.as_deref(),
+                                        &self.compactions,
                                     );
                                     Err(error)
                                 }
@@ -610,6 +660,7 @@ impl AgentDriver {
                                             &self.spawner,
                                             &prompt_cache,
                                             latest_fork_checkpoint.as_deref(),
+                                            &self.compactions,
                                         );
                                         Err(error)
                                     }
@@ -681,606 +732,31 @@ impl AgentDriver {
                     }
                     continue;
                 }
-                if let Command::Compact {
-                    instructions,
-                    parent,
-                    result,
-                } = command
-                {
-                    let compaction: ExecutionFuture<'_, ()> = Box::pin(async {
-                        logical_turn_index = logical_turn_index.saturating_add(1);
-                        let span = agent_compact_span(
-                            parent.as_ref(),
-                            session_id.as_str(),
-                            self.spawner.lineage_id.as_ref(),
-                            &self.origin,
-                        );
-                        drop(parent);
-                        let compact_started = nanocode_platform::Instant::now();
-                        let compact_base_checkpoint = latest_fork_checkpoint.clone();
-                        let admitted = self
-                            .execution
-                            .admit_compaction(
-                                compact_base_checkpoint.as_deref(),
-                                thread_model,
-                                default_thinking,
-                                default_service_tier,
-                                self.workspace.as_deref(),
-                            )
-                            .await;
-                        let (compaction_operation_id, compaction_input, admission) = match admitted
-                        {
-                            Ok(admitted) => admitted,
-                            Err(error) => {
-                                let reopen = matches!(
-                                    error.execution_policy_disposition(),
-                                    Some(crate::ExecutionPolicyDisposition::Reopen)
-                                );
-                                span.record("status", "failed");
-                                span.record("otel.status_code", "ERROR");
-                                span.record(
-                                    "duration_ns",
-                                    u64::try_from(compact_started.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX),
-                                );
-                                drop(result.send(Err(error)));
-                                if reopen {
-                                    begin_shutdown(
-                                        &mut self.commands,
-                                        &mut queued_turns,
-                                        default_thinking,
-                                        default_service_tier,
-                                    )
-                                    .await;
-                                    intake.close();
-                                }
-                                return;
-                            }
-                        };
-                        if !matches!(
-                            admission,
-                            AdmittedExecution::Execute | AdmittedExecution::Resume
-                        ) {
-                            let error = NanocodeError::InvalidExecutionPolicy(
-                            "standalone compaction identity resolved to an unexpected terminal operation"
-                                .to_owned(),
-                        );
-                            span.record("status", "failed");
-                            span.record("otel.status_code", "ERROR");
-                            span.record(
-                                "duration_ns",
-                                u64::try_from(compact_started.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX),
-                            );
-                            drop(result.send(Err(error)));
-                            return;
-                        }
-                        let execution_turn = self.execution.start_compaction(
-                            default_thinking,
-                            compaction_operation_id.clone(),
-                            compaction_input,
-                        );
-                        if let Err(error) = execution_turn.begin(&[]).await {
-                            if let Some(operation_id) = &compaction_operation_id {
-                                self.execution.release_claim(operation_id).await;
-                            }
-                            let reopen = matches!(
-                                error.execution_policy_disposition(),
-                                Some(crate::ExecutionPolicyDisposition::Reopen)
-                            );
-                            span.record("status", "failed");
-                            span.record("otel.status_code", "ERROR");
-                            span.record(
-                                "duration_ns",
-                                u64::try_from(compact_started.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX),
-                            );
-                            drop(result.send(Err(error)));
-                            if reopen {
-                                begin_shutdown(
-                                    &mut self.commands,
-                                    &mut queued_turns,
-                                    default_thinking,
-                                    default_service_tier,
-                                )
-                                .await;
-                                intake.close();
-                            }
-                            return;
-                        }
-                        model.set_host_context(
-                            self.spawner
-                                .host_context
+                if let Command::InstallCompaction { ticket, result } = command {
+                    pending_install = Some((ticket, result));
+                    continue;
+                }
+                if let Command::CaptureCompaction { result } = command {
+                    let requested = TurnDefaults {
+                        model: thread_model,
+                        thinking: default_thinking,
+                        service_tier: default_service_tier,
+                    }
+                    .latest_request(&prompt_cache);
+                    let captured = match developer_checkpoint_ready
+                        || crate::sim::mutated(crate::sim::Mutation::CaptureBehindFailedTurn)
+                    {
+                        true => Ok(captured(
+                            latest_fork_checkpoint
                                 .as_ref()
-                                .map(Arc::clone)
-                                .or_else(|| compaction_operation_id.as_deref().map(Arc::from)),
-                        );
-                        let execution_steps = execution_turn.steps();
-                        let mut compact_replaced = false;
-                        let (cancel_compaction, mut cancel_compaction_rx) = oneshot::channel();
-                        let mut cancel_compaction = Some(cancel_compaction);
-                        model.compact_instructions = instructions;
-                        model.set_compaction_thinking(self.spawner.config.compaction_thinking);
-                        model.set_compaction_trigger(self.spawner.config.auto_compact_token_limit);
-                        model.transient = self.spawner.transient;
-                        model.set_defaults(crate::durability::Settings::new(
-                            default_thinking,
-                            default_service_tier,
-                            self.spawner.config.reasoning_mode,
-                        ));
-                        let mut execution: ExecutionFuture<'_, Result<ModelCompactOutcome>> =
-                            Box::pin(
-                                model
-                                    .compact(
-                                        self.workspace.clone(),
-                                        default_thinking,
-                                        default_service_tier,
-                                        logical_turn_index,
-                                        &mut cancel_compaction_rx,
-                                        execution_steps,
-                                    )
-                                    .instrument(span.clone()),
-                            );
-                        let completed = loop {
-                            if !intake.is_open() {
-                                break execution.as_mut().await;
-                            }
-                            nanocode_sync::select! {
-                                outcome = &mut execution => break outcome,
-                                command = self.commands.recv() => {
-                                    let mut reopen = false;
-                                    let command = match command {
-                                        Some(command) => match Box::pin(accept_execution_command(
-                                            &self.execution,
-                                            &self.checkpoints,
-                                            latest_fork_checkpoint.as_ref(),
-                                            &self.spawner.config,
-                                            default_thinking,
-                                            command,
-                                            &mut reopen,
-                                        )).await {
-                                            Some(command) => Some(command),
-                                            None if reopen => None,
-                                            None => continue,
-                                        },
-                                        None => None,
-                                    };
-                                    if reopen {
-                                        if let Some(cancel) = cancel_compaction.take() {
-                                            let _ = cancel.send(());
-                                        }
-                                        begin_shutdown(
-                                            &mut self.commands,
-                                            &mut queued_turns,
-                                            default_thinking,
-                                            default_service_tier,
-                                        )
-                                        .await;
-                                        intake.close();
-                                        break execution.as_mut().await;
-                                    }
-                                    match command {
-                                        Some(Command::Prompt {
-                                            key,
-                                            prompt,
-                                            carried_steers,
-                                            execution_operation,
-                                            accepted: _,
-                                            cancel_on_admission,
-                                            thinking: _,
-                                            service_tier: _,
-                                            parent,
-                                            events,
-                                            begun: _,
-                                            result,
-                                        }) => {
-                                            queued_turns.push_back(queued_prompt(
-                                                key,
-                                                prompt,
-                                                carried_steers,
-                                                execution_operation,
-                                                cancel_on_admission,
-                                                default_thinking,
-                                                default_service_tier,
-                                                parent,
-                                                events,
-                                                result,
-                                            ));
-                                        }
-                                        Some(command @ Command::RoutePrompt { .. }) => {
-                                            let mut reopen = false;
-                                            let Some(Command::Prompt {
-                                                key,
-                                                prompt,
-                                                carried_steers,
-                                                execution_operation,
-                                                accepted: _,
-                                                cancel_on_admission,
-                                                thinking: _,
-                                                service_tier: _,
-                                                parent,
-                                                events,
-                                                begun: _,
-                                                result,
-                                            }) = Box::pin(accept_idle_route(
-                                                &self.execution,
-                                                &self.checkpoints,
-                                                latest_fork_checkpoint.as_ref(),
-                                                &self.spawner.config,
-                                                default_thinking,
-                                                command,
-                                                &mut reopen,
-                                            ))
-                                            .await
-                                            else {
-                                                if reopen {
-                                                    if let Some(cancel) = cancel_compaction.take() {
-                                                        let _ = cancel.send(());
-                                                    }
-                                                    begin_shutdown(
-                                                        &mut self.commands,
-                                                        &mut queued_turns,
-                                                        default_thinking,
-                                                        default_service_tier,
-                                                    )
-                                                    .await;
-                                                    intake.close();
-                                                    break execution.as_mut().await;
-                                                }
-                                                continue;
-                                            };
-                                            queued_turns.push_back(queued_prompt(
-                                                key,
-                                                prompt,
-                                                carried_steers,
-                                                execution_operation,
-                                                cancel_on_admission,
-                                                default_thinking,
-                                                default_service_tier,
-                                                parent,
-                                                events,
-                                                result,
-                                            ));
-                                        }
-                                        Some(Command::Compact { instructions, parent, result }) => {
-                                            compact_replaced = true;
-                                            pending_compact = Some((instructions, parent, result));
-                                            if let Some(cancel) = cancel_compaction.take() {
-                                                let _ = cancel.send(());
-                                            }
-                                            break execution.as_mut().await;
-                                        }
-                                        Some(Command::CancelActive { result }) => {
-                                            drop(result.send(Err(NanocodeError::TurnNotCancellable)));
-                                        }
-                                        Some(Command::Cancel { key, result }) => {
-                                            let outcome = match queued_execution_operation(
-                                                &queued_turns,
-                                                key,
-                                            ) {
-                                                Some((operation, prompt)) => {
-                                                    let recovered = operation
-                                                        .as_ref()
-                                                        .is_some_and(ExecutionOperation::is_recovered);
-                                                    let (persisted, committed) = match operation.as_ref() {
-                                                        Some(operation) if !recovered => (
-                                                            Box::pin(self.execution.cancel_operation(
-                                                                    operation.id(),
-                                                                    &prompt,
-                                                                )).await,
-                                                            true,
-                                                        ),
-
-                                                        Some(operation) => (
-                                                            Ok(()),
-                                                            self.execution
-                                                                .cancel_unstarted(operation.id())
-                                                                .await,
-                                                        ),
-                                                        None => (Ok(()), false),
-                                                    };
-                                                    persisted.and_then(|()| {
-                                                        if settle_cancelled_queued_turn(
-                                                            &mut queued_turns,
-                                                            key,
-                                                            recovered,
-                                                            committed,
-                                                            &self.spawner.config,
-                                                        ) {
-                                                            Ok(())
-                                                        } else {
-                                                            Err(NanocodeError::TurnNotCancellable)
-                                                        }
-                                                    })
-                                                }
-                                                None => Err(NanocodeError::TurnNotCancellable),
-                                            };
-                                            let reopen = outcome_requires_reopen(&outcome);
-                                            drop(result.send(outcome));
-                                            if reopen {
-                                                if let Some(cancel) = cancel_compaction.take() {
-                                                    let _ = cancel.send(());
-                                                }
-                                                begin_shutdown(
-                                                    &mut self.commands,
-                                                    &mut queued_turns,
-                                                    default_thinking,
-                                                    default_service_tier,
-                                                )
-                                                .await;
-                                                intake.close();
-                                                break execution.as_mut().await;
-                                            }
-                                        }
-                                        Some(Command::WithdrawSteer { result, .. }) => {
-                                            drop(result.send(Ok(false)));
-                                        }
-                                        Some(Command::SteerWithId { result, .. } | Command::Steer { result, .. }) => {
-                                            drop(result.send(Err(NanocodeError::TurnNotSteerable)));
-                                        }
-                                        Some(command @ Command::SideQuestion { .. }) => {
-                                            handle_idle_command(
-                                                command,
-                                                latest_fork_checkpoint.as_ref(),
-                                                &self.spawner,
-                                                TurnDefaults {
-                                                    model: thread_model,
-                                                    thinking: default_thinking,
-                                                    service_tier: default_service_tier,
-                                                }
-                                                .latest_request(&prompt_cache),
-                                                session_id.as_str(),
-                                                self.workspace.clone(),
-                                                &self.execution,
-                                            );
-                                        }
-                                        Some(command @ (Command::ChildSnapshot { .. } | Command::Fork { .. } | Command::Spawn { .. } | Command::SpawnBatch { .. })) => {
-                                            handle_idle_command(
-                                                command,
-                                                latest_fork_checkpoint.as_ref(),
-                                                &self.spawner,
-                                                TurnDefaults {
-                                                    model: thread_model,
-                                                    thinking: default_thinking,
-                                                    service_tier: default_service_tier,
-                                                },
-                                                session_id.as_str(),
-                                                self.workspace.clone(),
-                                                &self.execution,
-                                            );
-                                        }
-                                        Some(Command::SetThinking { thinking, result }) => {
-                                            let outcome = validate_model_thinking(
-                                                thread_model,
-                                                thinking,
-                                            )
-                                            .map(|()| {
-                                                default_thinking = thinking;
-                                            });
-                                            drop(result.send(outcome));
-                                        }
-                                        Some(Command::Preconnect { result }) => {
-                                            drop(result.send(Ok(())));
-                                        }
-                                        Some(Command::SetAutoCompactTokenLimit { limit, result }) => {
-                                            drop(result.send(crate::model::run::set_compaction_trigger(&mut self.spawner.config, limit)));
-                                        }
-                                        Some(Command::SetCompactionThinking { thinking, result }) => {
-                                            let outcome = set_compaction_thinking(&mut self.spawner.config, thread_model, thinking);
-                                            drop(result.send(outcome));
-                                        }
-                                        Some(Command::SetServiceTier { service_tier, result }) => {
-                                            let outcome = crate::ModelSelection::Codex(thread_model)
-                                                .capabilities(crate::ModelTransport::Native)
-                                                .check_service_tier(service_tier)
-                                                .map(|()| default_service_tier = service_tier);
-                                            drop(result.send(outcome));
-                                        }
-                                        Some(Command::SetModel { result, .. }) => {
-                                            drop(result.send(Err(model_change_locked())));
-                                        }
-                                        Some(Command::AppendDeveloperMessage { text, result }) => {
-                                            pending_developer_messages.push((text, result));
-                                        }
-                                        Some(Command::Context { result }) => {
-                                            drop(result.send(agent_session_context(
-                                                latest_fork_checkpoint.as_deref(),
-                                                self.workspace.as_deref(),
-                                                &self.spawner.context_source,
-                                            )));
-                                        }
-                                        Some(Command::ContextBudget { result }) => {
-                                            drop(result.send(Ok(crate::model::run::context_budget(
-                                                &self.spawner.config,
-                                                thread_model,
-                                                &self.spawner.context_source.session_context().settings,
-                                                latest_fork_checkpoint.as_ref().map_or(0, |checkpoint| checkpoint.model().active_context_tokens()),
-                                            ))));
-                                        }
-                                        Some(Command::Shutdown) => {
-                                            if let Some(cancel) = cancel_compaction.take() {
-                                                let _ = cancel.send(());
-                                            }
-                                            begin_shutdown(
-                                                &mut self.commands,
-                                                &mut queued_turns,
-                                                default_thinking,
-                                                default_service_tier,
-                                            )
-                                            .await;
-                                            intake.close();
-                                            break execution.as_mut().await;
-                                        }
-                                        None => {
-                                            intake = Intake::Detached;
-                                            break execution.as_mut().await;
-                                        }
-                                    }
-                                }
-                            }
-                        };
-                        drop(execution);
-                        let mut compact_checkpoint_committed = false;
-                        let mut usage = None;
-                        let outcome = match completed {
-                            Ok(ModelCompactOutcome::Completed(checkpoint, pending)) => {
-                                let checkpoint = Arc::new(CommittedSession::new(
-                                    Arc::clone(&self.spawner.lineage_id),
-                                    thread_model,
-                                    default_thinking,
-                                    default_service_tier,
-                                    self.spawner.config.reasoning_mode,
-                                    checkpoint,
-                                ));
-                                let persisted = self
-                                    .execution
-                                    .persist_compaction(
-                                        &checkpoint,
-                                        execution_turn.completed_without_message(),
-                                    )
-                                    .await;
-                                match model.settle_manual(pending, persisted).await {
-                                    Ok(receipt) => {
-                                        usage = Some(receipt);
-                                        compact_checkpoint_committed = true;
-                                        latest_fork_checkpoint = Some(checkpoint);
-                                        Ok(())
-                                    }
-                                    Err(error) => Err(error),
-                                }
-                            }
-                            Ok(ModelCompactOutcome::Cancelled(checkpoint)) => {
-                                let checkpoint = Arc::new(CommittedSession::new(
-                                    Arc::clone(&self.spawner.lineage_id),
-                                    thread_model,
-                                    default_thinking,
-                                    default_service_tier,
-                                    self.spawner.config.reasoning_mode,
-                                    checkpoint,
-                                ));
-                                let execution_turn = execution_turn.interrupted();
-                                let execution_turn = if compact_replaced {
-                                    execution_turn.replaced()
-                                } else {
-                                    execution_turn
-                                };
-                                let persisted = Box::pin(
-                                    self.execution
-                                        .persist(&checkpoint, execution_turn)
-                                        .instrument(span.clone()),
-                                )
-                                .await;
-                                match persisted {
-                                    Ok(()) => {
-                                        compact_checkpoint_committed = true;
-                                        latest_fork_checkpoint = Some(checkpoint);
-                                        model.replace_client((self.spawner.service_factory)(
-                                            Arc::clone(&self.spawner.config),
-                                        ));
-                                        Err(NanocodeError::TurnCancelled)
-                                    }
-                                    Err(error) => Err(error),
-                                }
-                            }
-                            Ok(ModelCompactOutcome::Failed { error, checkpoint }) => {
-                                let checkpoint = Arc::new(CommittedSession::new(
-                                    Arc::clone(&self.spawner.lineage_id),
-                                    thread_model,
-                                    default_thinking,
-                                    default_service_tier,
-                                    self.spawner.config.reasoning_mode,
-                                    checkpoint,
-                                ));
-                                let persisted = Box::pin(
-                                    self.execution
-                                        .persist(
-                                            &checkpoint,
-                                            execution_turn.failed(
-                                                error.to_string(),
-                                                matches!(
-                                                    error.execution_policy_disposition(),
-                                                    Some(crate::ExecutionPolicyDisposition::Retry)
-                                                ),
-                                            ),
-                                        )
-                                        .instrument(span.clone()),
-                                )
-                                .await;
-                                match persisted {
-                                    Ok(()) => {
-                                        if error.execution_policy_disposition()
-                                            != Some(crate::ExecutionPolicyDisposition::Retry)
-                                        {
-                                            compact_checkpoint_committed = true;
-                                            latest_fork_checkpoint = Some(checkpoint);
-                                        }
-                                        Err(error)
-                                    }
-                                    Err(error) => Err(error),
-                                }
-                            }
-                            Err(error) => Err(error),
-                        };
-                        let outcome = self
-                            .execution
-                            .recover_failure(compaction_operation_id.as_deref(), outcome)
-                            .await;
-                        if !compact_checkpoint_committed
-                            && outcome.is_err()
-                            && !matches!(outcome, Err(NanocodeError::UnresolvedCompaction { .. }))
-                        {
-                            latest_fork_checkpoint = compact_base_checkpoint;
-                            *model = model_from_checkpoint(
-                                &self.events,
-                                &self.transport_stats,
-                                &self.tools,
-                                &self.spawner,
-                                &prompt_cache,
-                                latest_fork_checkpoint.as_deref(),
-                            );
-                        }
-                        span.record(
-                            "status",
-                            if matches!(&outcome, Err(NanocodeError::TurnCancelled)) {
-                                "cancelled"
-                            } else if outcome.is_ok() {
-                                "completed"
-                            } else {
-                                "failed"
-                            },
-                        );
-                        span.record(
-                            "otel.status_code",
-                            if outcome.is_ok() { "OK" } else { "ERROR" },
-                        );
-                        span.record(
-                            "duration_ns",
-                            u64::try_from(compact_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
-                        let reopen_after_compaction = outcome_requires_reopen(&outcome);
-                        developer_checkpoint_ready =
-                            compact_checkpoint_committed && !reopen_after_compaction;
-                        if !developer_checkpoint_ready && let Err(error) = &outcome {
-                            let detail = error.to_string();
-                            for (_, message_result) in pending_developer_messages.drain(..) {
-                                message_result.fail(NanocodeError::InvalidExecutionPolicy(format!(
-                                "developer message was not committed because the preceding compaction failed: {detail}"
-                            )));
-                            }
-                        }
-                        drop(result.send(outcome.map(|()| usage)));
-                        if intake.is_open() && reopen_after_compaction {
-                            begin_shutdown(
-                                &mut self.commands,
-                                &mut queued_turns,
-                                default_thinking,
-                                default_service_tier,
-                            )
-                            .await;
-                            intake.close();
-                        }
-                    });
-                    compaction.await;
+                                .map(|checkpoint| checkpoint.model().clone()),
+                            &self.spawner.config,
+                            requested,
+                            logical_turn_index,
+                        )),
+                        false => Err(unfinished_turn()),
+                    };
+                    drop(result.send(captured));
                     continue;
                 }
                 handle_idle_command(
@@ -1999,12 +1475,29 @@ impl AgentDriver {
                                     estimated_input,
                                 ))));
                             }
-                            Some(Command::Compact { instructions, parent, result }) => {
-                                pending_compact = Some((instructions, parent, result));
-                                if let Some(cancel) = cancel.take() {
-                                    let _ = cancel.send(());
-                                }
-                                break execution.as_mut().await;
+                            Some(Command::PrepareCompaction { ticket, run, result }) => {
+                                spawn_summary(&self.spawner, &session_id, ticket, run, result);
+                            }
+                            Some(Command::InstallCompaction { ticket, result }) => {
+                                pending_install = Some((ticket, result));
+                            }
+                            Some(Command::CaptureCompaction { result }) => {
+                                let requested = TurnDefaults {
+                                    model: thread_model,
+                                    thinking,
+                                    service_tier,
+                                };
+                                let checkpoint = fork_snapshot_rx.borrow().clone().or_else(|| {
+                                    latest_fork_checkpoint
+                                        .as_ref()
+                                        .map(|checkpoint| checkpoint.model().clone())
+                                });
+                                drop(result.send(Ok(captured(
+                                    checkpoint,
+                                    &self.spawner.config,
+                                    requested,
+                                    logical_turn_index,
+                                ))));
                             }
                             Some(Command::Shutdown) => {
                                 if let Some(cancel) = cancel.take() {
@@ -2190,6 +1683,15 @@ impl AgentDriver {
                 }
             };
 
+            if terminal_failure_committed
+                && let (Some(operation), Some(checkpoint)) =
+                    (&execution_operation, &latest_fork_checkpoint)
+            {
+                self.compactions
+                    .compactor()
+                    .turn_ended(operation, checkpoint.model().history().len());
+            }
+
             let terminal = match &outcome {
                 Ok(_) => "completed",
                 Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped) => "cancelled",
@@ -2220,10 +1722,13 @@ impl AgentDriver {
             {
                 shutdown_failures.push(error.to_string());
             }
+            let mut undone_cut = false;
             if outcome.is_err()
                 && !terminal_failure_committed
                 && let Some(base_checkpoint) = execution_base_checkpoint
             {
+                undone_cut = model.wrote_cut
+                    && !crate::sim::mutated(crate::sim::Mutation::FailedTurnKeepsHistory);
                 latest_fork_checkpoint = base_checkpoint.clone();
                 *model = model_from_checkpoint(
                     &self.events,
@@ -2232,6 +1737,7 @@ impl AgentDriver {
                     &self.spawner,
                     &prompt_cache,
                     base_checkpoint.as_deref(),
+                    &self.compactions,
                 );
             }
             model.set_events(self.events.clone());
@@ -2249,7 +1755,8 @@ impl AgentDriver {
                 "otel.status_code",
                 if outcome.is_ok() { "OK" } else { "ERROR" },
             );
-            let reopen_after_turn = requires_reopen_after_turn(provider_requires_stop, &outcome);
+            let reopen_after_turn =
+                undone_cut || requires_reopen_after_turn(provider_requires_stop, &outcome);
             if intake.is_open() && reopen_after_turn {
                 begin_shutdown(
                     &mut self.commands,
@@ -2359,7 +1866,7 @@ fn requires_reopen_after_turn<T>(provider_requires_stop: bool, outcome: &Result<
     provider_requires_stop || outcome_requires_reopen(outcome)
 }
 
-fn error_requires_stop(error: &NanocodeError) -> bool {
+pub(super) fn error_requires_stop(error: &NanocodeError) -> bool {
     match error {
         NanocodeError::CompactionFailed {
             requires_session_stop,
@@ -2433,6 +1940,26 @@ async fn accept_turn_steer(
     Ok(())
 }
 
+pub(super) const fn unfinished_turn() -> NanocodeError {
+    NanocodeError::CompactionRefused(CompactionRefusal::UnfinishedTurn)
+}
+
+fn captured(
+    checkpoint: Option<ModelCheckpoint>,
+    config: &Arc<ModelConfig>,
+    requested: TurnDefaults,
+    logical_turn: u64,
+) -> Option<Captured<Compactions>> {
+    checkpoint?.captured(
+        Arc::clone(config),
+        requested.model,
+        requested.thinking,
+        requested.service_tier,
+        config.compaction_thinking,
+        logical_turn,
+    )
+}
+
 async fn commit_developer_message(
     model: &mut ModelRun,
     execution: &Execution,
@@ -2466,6 +1993,7 @@ fn model_from_checkpoint(
     spawner: &BranchSpawner,
     prompt_cache: &ModelPromptCache,
     checkpoint: Option<&CommittedSession>,
+    compactions: &Arc<Compactions>,
 ) -> ModelRun {
     let client = (spawner.service_factory)(Arc::clone(&spawner.config));
     let mut model = if let Some(checkpoint) = checkpoint {
@@ -2484,6 +2012,7 @@ fn model_from_checkpoint(
             prompt_cache.clone(),
             prepared,
             spawner.host_context.as_ref().map(Arc::clone),
+            Arc::clone(compactions),
         )
     } else {
         ModelRun::new(
@@ -2496,6 +2025,7 @@ fn model_from_checkpoint(
             prompt_cache.clone(),
             spawner.context_source.clone(),
             spawner.host_context.as_ref().map(Arc::clone),
+            Arc::clone(compactions),
         )
     };
     model.set_before_compaction(spawner.before_compaction.clone());

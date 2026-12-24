@@ -195,8 +195,11 @@ fn clear_mutations() {
     apply_mutation(ColdResumeWireMutation::None);
 }
 
-struct MeteredGates {
+pub(crate) struct MeteredGates {
     inner: Arc<MemoryGates>,
+    pace: std::time::Duration,
+    crashes: Atom<Vec<Arc<MemoryGates>>>,
+    unanswered: AtomicBool,
     compacted: nanocode_sync::Slot<MemoryGates>,
     open_live_calls: AtomicU64,
     snapshot_hits: AtomicU64,
@@ -212,8 +215,15 @@ impl MeteredGates {
     }
 
     fn from_memory(inner: MemoryGates) -> Arc<Self> {
+        Self::paced(inner, std::time::Duration::ZERO)
+    }
+
+    pub(crate) fn paced(inner: MemoryGates, pace: std::time::Duration) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(inner),
+            pace,
+            crashes: Atom::default(),
+            unanswered: AtomicBool::new(false),
             compacted: nanocode_sync::Slot::default(),
             open_live_calls: AtomicU64::new(0),
             snapshot_hits: AtomicU64::new(0),
@@ -222,6 +232,19 @@ impl MeteredGates {
             gates_read: AtomicU64::new(0),
             min_seq_read: AtomicU64::new(u64::MAX),
         })
+    }
+
+    pub(crate) fn crashes(&self) -> Vec<MemoryGates> {
+        self.crashes
+            .read(|crashes| crashes.iter().map(|gates| gates.copied()).collect())
+    }
+
+    pub(crate) fn copied(&self) -> MemoryGates {
+        self.inner.copied()
+    }
+
+    pub(crate) fn stop_answering(&self) {
+        self.unanswered.store(true, Ordering::Release);
     }
 
     fn reset_read_window(&self) {
@@ -324,6 +347,9 @@ impl GateStore for MeteredGates {
     }
 
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        if self.unanswered.load(Ordering::Acquire) {
+            return Box::pin(async { Err(StoreError::Backend("no answer".to_owned())) });
+        }
         self.inner.tip(session)
     }
 
@@ -334,9 +360,20 @@ impl GateStore for MeteredGates {
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
+            if !self.pace.is_zero() {
+                nanocode_platform::sleep(self.pace).await;
+            }
             let next = self.inner.append(session, head, gate).await?;
+            if !self.pace.is_zero() {
+                let crashed = Arc::new(self.inner.copied());
+                self.crashes
+                    .update(|crashes| crashes.push(Arc::clone(&crashed)));
+            }
             if gate.header.kind == nanocode_gatelog::Kind::Compaction {
                 drop(self.compacted.put(self.inner.copied()));
+            }
+            if self.unanswered.load(Ordering::Acquire) {
+                return Err(GateError::Uncertain);
             }
             Ok(next)
         })

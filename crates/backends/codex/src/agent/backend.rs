@@ -63,6 +63,7 @@ pub(super) struct LocalLifecycle {
     pub(super) initial_ready: Arc<nanocode_sync::Slot<oneshot::Receiver<Result<()>>>>,
     pub(super) images: ImageHistory,
     pub(super) ending_turn: Arc<nanocode_sync::Atom<Option<u64>>>,
+    pub(super) compactions: Arc<super::compactions::Compactions>,
 }
 
 async fn store_prompt_images(images: &ImageHistory, prompt: &mut Prompt) -> Result<()> {
@@ -437,7 +438,9 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
-        Ok(nanocode_agent_core::compaction::CompactionPath::Blocking)
+        Ok(nanocode_agent_core::compaction::CompactionPath::prepared(
+            &self.compactions,
+        ))
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
@@ -449,19 +452,10 @@ impl LifecycleBackend for LocalLifecycle {
         &self,
         instructions: Option<&str>,
     ) -> BackendFuture<Result<Option<CompactionResult>>> {
-        let instructions = instructions.map(str::to_owned);
-        let commands = self.commands.clone();
-        let shutdown = self.shutdown.clone();
-        Box::pin(async move {
-            let parent = nanocode_trace::Span::current();
-            let parent = (!parent.is_disabled()).then_some(parent);
-            request_command(&commands, &shutdown, |result| Command::Compact {
-                instructions,
-                parent,
-                result,
-            })
-            .await
-        })
+        Box::pin(nanocode_agent_core::compaction::compact_with_result(
+            Arc::clone(&self.compactions),
+            instructions.map(str::to_owned),
+        ))
     }
 
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
@@ -629,10 +623,11 @@ impl LifecycleBackend for LocalLifecycle {
 
     fn shutdown(&self) -> BackendFuture<Result<()>> {
         let commands = self.commands.clone();
+        let compactions = Arc::clone(&self.compactions);
         let execution = self.execution.clone();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
-            if shutdown.request() && shutdown.send(&commands, Command::Shutdown).await.is_err() {
+            if shutdown.request() && compactions.shut_down(&commands).await.is_err() {
                 let outcome = match execution.shutdown().await {
                     Ok(()) => Err(NanocodeError::AgentStopped),
                     Err(error) => Err(error),

@@ -2,29 +2,6 @@ use super::*;
 
 use serde::Serialize;
 
-pub(super) fn agent_compact_span(
-    parent: Option<&nanocode_trace::Span>,
-    session_id: &str,
-    lineage_id: &str,
-    origin: &AgentOrigin,
-) -> nanocode_trace::Span {
-    let parent_id = parent.and_then(nanocode_trace::Span::id);
-    info_span!(
-        target: "nanocode",
-        parent: parent_id,
-        "agent.compact",
-        otel.kind = "internal",
-        otel.status_code = nanocode_trace::field::Empty,
-        status = nanocode_trace::field::Empty,
-        duration_ns = nanocode_trace::field::Empty,
-        session.id = session_id,
-        session.lineage_id = lineage_id,
-        parent.session.id = nanocode_trace::field::Empty,
-        agent.origin = origin.kind(),
-        agent.depth = origin.depth(),
-    )
-}
-
 pub(super) fn agent_turn_span(
     parent: Option<&nanocode_trace::Span>,
     session_id: &str,

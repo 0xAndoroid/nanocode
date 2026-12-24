@@ -1,4 +1,6 @@
+use super::compactions::{Compactions, LiveInstructions};
 use super::*;
+use nanocode_agent_core::compaction::{CompactionOwner, Compactor};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_agent(
@@ -138,6 +140,7 @@ pub(super) fn build_agent(
         BranchSpawner {
             transient: false,
             config,
+            instructions: LiveInstructions::default(),
             tools,
             spawn_factory: codex.spawn_factory,
             child_journal: codex.child_journal,
@@ -280,6 +283,13 @@ pub(super) fn spawn_agent_driver(
         spawner.config.reasoning_mode,
     ));
     let (initial_persisted, initial_ready) = oneshot::channel();
+    let compactions = Arc::new(Compactions {
+        compactor: Compactor::new(session_id_text.as_str(), runtime.events()),
+        commands: commands.downgrade(),
+        shutdown: shutdown.clone(),
+        instructions: spawner.instructions.clone(),
+    });
+    compactions.compactor.restored(execution.last_compaction());
     let ending_turn = Arc::new(nanocode_sync::Atom::new(None));
     let agent = runtime.bind(LocalLifecycle {
         child_handle,
@@ -290,6 +300,7 @@ pub(super) fn spawn_agent_driver(
         initial_ready: Arc::new(nanocode_sync::Slot::new(Some(initial_ready))),
         images: spawner.images.clone(),
         ending_turn: Arc::clone(&ending_turn),
+        compactions: Arc::clone(&compactions),
     });
 
     tools.start_providers();
@@ -308,9 +319,15 @@ pub(super) fn spawn_agent_driver(
         execution: execution.clone(),
         initial_persisted: Some(initial_persisted),
         ending_turn,
+        compactions: Arc::clone(&compactions),
     });
+    let owner = CompactionOwner::new(&compactions);
     let driver_task = async move {
         let outcome = driver.run().await;
+        drop(owner);
+        if let Some(open) = compactions.compactor.open() {
+            open.receipt().await;
+        }
         let outcome = outcome.and(execution.shutdown().await);
         if let Err(error) = &outcome {
             nanocode_trace::error!(

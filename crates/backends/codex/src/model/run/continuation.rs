@@ -184,7 +184,6 @@ pub(super) enum ExecutionPhase {
     Warmup,
     PrepareTurn,
     Generate,
-    Compact,
 }
 
 impl ModelRun {
@@ -205,7 +204,7 @@ impl ModelRun {
             };
             let unprepared = match steps.facts() {
                 Some(facts) => facts.read(crate::durability::CodexFold::unprepared).await?,
-                None => false,
+                None => None,
             };
             let mut session = match continuation {
                 Some(continuation) => {
@@ -224,8 +223,10 @@ impl ModelRun {
             session
                 .conversation
                 .prepare_request_policy(self.continuation_policy());
-            if unprepared {
-                session.context.require_full_reinjection();
+            if let Some(unprepared) = unprepared {
+                if !unprepared.holds_context {
+                    session.context.require_full_reinjection();
+                }
                 return Ok(Some((session, ExecutionPhase::PrepareTurn)));
             }
             return Ok(Some((session, ExecutionPhase::Generate)));
@@ -353,18 +354,14 @@ impl ModelRun {
                         .map(|id| (id, saved.delta_start))
                 })
                 .flatten();
-        session.conversation = if history.is_empty() && saved.phase == ExecutionPhase::Compact {
-            ConversationState::empty(saved.canonical_context)
-        } else {
-            ConversationState::resume(
-                saved.canonical_context,
-                history,
-                None,
-                restored_continuation,
-                Some(self.continuation_policy()),
-                saved.context_step,
-            )?
-        };
+        session.conversation = ConversationState::resume(
+            saved.canonical_context,
+            history,
+            None,
+            restored_continuation,
+            Some(self.continuation_policy()),
+            saved.context_step,
+        )?;
         session.conversation.restore_tool_prefix(&mut prefix);
         session.factory = session
             .factory

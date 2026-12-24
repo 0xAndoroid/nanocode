@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::session::ContextBaseline;
+use nanocode_agent_core::compaction::InstalledCompaction;
 use nanocode_durability_core::{
     Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
-    IntentTarget, Marker, ModelOut, PENDING_AFTER, Seen, TurnStatus,
+    IntentTarget, Marker, ModelOut, PENDING_AFTER, Seen, TailTurn, TurnStatus,
 };
 use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
@@ -80,11 +82,14 @@ impl Settings {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CutTemplate {
     pub(crate) snapshot: crate::model::run::ModelCheckpoint,
     pub(crate) render: RenderTemplate,
     pub(crate) request: Map<String, Value>,
     pub(crate) tool_output_tokens: usize,
+    pub(crate) installed: Option<InstalledCompaction>,
+    pub(crate) tail_turns: Vec<TailTurn>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -108,12 +113,18 @@ pub struct Compacting {
     placed_steers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pre_turn: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installed: Option<InstalledCompaction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tail_turns: Vec<TailTurn>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct CodexFold {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) baseline: Option<crate::session::ContextBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_compaction: Option<InstalledCompaction>,
     #[serde(
         default,
         skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
@@ -443,6 +454,10 @@ impl DurableFold for CodexFold {
     }
 }
 
+pub(crate) struct Unprepared {
+    pub(crate) holds_context: bool,
+}
+
 pub(crate) struct OpenCall {
     pub(crate) block: BlockRef,
     pub(crate) intended: bool,
@@ -574,17 +589,39 @@ impl CodexFold {
         }
     }
 
-    pub(crate) fn unprepared(&self) -> bool {
-        !crate::sim::mutated(crate::sim::Mutation::FactsContextUnreinjected)
-            && self.open_turn().is_some()
-            && matches!(self.phase, Phase::Ready)
-            && self.history.last().is_some_and(|item| {
+    pub(crate) fn unprepared(&self) -> Option<Unprepared> {
+        let compacted = || {
+            self.history.last().is_some_and(|item| {
                 matches!(
                     item,
                     ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
                 ) || crate::client::session::is_summary_message(item)
             })
-            && self.compaction_pre_turn.unwrap_or(true)
+        };
+        let unprepared = !crate::sim::mutated(crate::sim::Mutation::FactsContextUnreinjected)
+            && self.open_turn().is_some()
+            && matches!(self.phase, Phase::Ready)
+            && self.compaction_pre_turn.unwrap_or_else(compacted);
+        unprepared.then_some(Unprepared {
+            holds_context: matches!(self.baseline, Some(ContextBaseline::Known(_))),
+        })
+    }
+
+    fn unread_prompt(&self, live: &ResponseHistory) -> bool {
+        match (&self.phase, &self.open) {
+            (Phase::Prompting { .. }, _) => true,
+            (Phase::Ready, Some(open)) => {
+                let first = folded_item(
+                    ResponseItem::message(crate::client::MessageRole::User, []),
+                    self.tokens(),
+                    &format!("{open}:0"),
+                );
+                let id = first.as_ref().and_then(ResponseItem::id);
+                self.history.iter().any(|item| item.id() == id)
+                    && !live.iter().any(|item| item.id() == id)
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn pending_steers(&self) -> Vec<(String, String, u32)> {
@@ -1151,6 +1188,7 @@ impl CodexFold {
         let nanocode_durability_core::Rewinding {
             current,
             boundary,
+            tail,
             turn,
             ..
         } = rewinding;
@@ -1163,7 +1201,16 @@ impl CodexFold {
             u32::try_from(at)
                 .map_err(|_| RewindError::Refused("a Codex history outgrows u32 items".into()))
         };
-        let (from, to) = (boundary.history.len(), current.history.len());
+        let (from, to) = (
+            tail.filter(|_| !crate::sim::mutated(crate::sim::Mutation::TailRewindKeepsTurn))
+                .unwrap_or(boundary.history.len()),
+            current.history.len(),
+        );
+        let Some(kept) = boundary.history.get(..from) else {
+            return Err(RewindError::Refused(
+                "the compaction that kept that turn holds fewer items than its start".into(),
+            ));
+        };
         if from > to {
             return Err(RewindError::Refused(
                 "the Codex history is shorter than it was before that turn".into(),
@@ -1192,10 +1239,14 @@ impl CodexFold {
         if current.context_step != boundary.context_step {
             decisions.push(CodexDecision::ContextStep(boundary.context_step));
         }
-        if current.reasoning != boundary.reasoning
-            && let Some(reasoning) = &boundary.reasoning
+        let reasoning = boundary
+            .reasoning
+            .as_ref()
+            .map(|reasoning| reasoning.before(kept));
+        if current.reasoning != reasoning
+            && let Some(reasoning) = reasoning
         {
-            decisions.push(CodexDecision::Reasoning(reasoning.clone()));
+            decisions.push(CodexDecision::Reasoning(reasoning));
         }
         decisions
             .into_iter()
@@ -1259,6 +1310,8 @@ impl CodexFold {
             }),
             placed_steers: self.steers.keys().cloned().collect(),
             pre_turn: Some(pre_turn),
+            installed: None,
+            tail_turns: Vec::new(),
         }
     }
 
@@ -1268,13 +1321,17 @@ impl CodexFold {
         logical_turn: u64,
         owner: String,
         settings: Option<Settings>,
-        pre_turn: bool,
-    ) -> Compacting {
+        idle: Option<&ResponseHistory>,
+    ) -> Result<Compacting, FoldError> {
+        let pre_turn = idle.is_some_and(|live| self.unread_prompt(live))
+            && !crate::sim::mutated(crate::sim::Mutation::InstallDropsPrompt);
         let CutTemplate {
             snapshot,
             render,
             request,
             tool_output_tokens,
+            installed,
+            tail_turns,
         } = candidate;
         let logical_turn = if crate::sim::mutated(crate::sim::Mutation::CompactionTurnUncounted) {
             self.render
@@ -1283,7 +1340,7 @@ impl CodexFold {
         } else {
             logical_turn
         };
-        Compacting {
+        Ok(Compacting {
             baseline: Some(snapshot.context_baseline().clone()),
             settings: settings.or(self.settings),
             reasoning: Some(snapshot.reasoning().clone()),
@@ -1307,7 +1364,13 @@ impl CodexFold {
             }),
             placed_steers: self.steers.keys().cloned().collect(),
             pre_turn: Some(pre_turn),
-        }
+            installed,
+            tail_turns,
+        })
+    }
+
+    pub(crate) const fn last_compaction(&self) -> Option<&InstalledCompaction> {
+        self.last_compaction.as_ref()
     }
 
     fn install(
@@ -1331,6 +1394,8 @@ impl CodexFold {
             reasoning,
             placed_steers,
             pre_turn,
+            installed,
+            tail_turns: _,
         } = compacting;
         if pre_turn != Some(true) {
             self.phase = Phase::Ready;
@@ -1341,10 +1406,14 @@ impl CodexFold {
         self.settings = settings;
         self.reasoning = reasoning;
         if let Some(reasoning) = &mut self.reasoning
+            && installed.is_none()
             && reasoning.has_authored_override()
             && !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsReasoning)
         {
             reasoning.compacted();
+        }
+        if let Some(installed) = installed {
+            self.last_compaction = Some(installed);
         }
         self.template = template;
         self.prefix = prefix;

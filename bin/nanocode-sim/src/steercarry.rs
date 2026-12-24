@@ -83,7 +83,6 @@ pub enum CarryMutation {
     CodexFactsResumeExecutes,
     CodexFactsTurnUnseeded,
     CodexCompactionUnclassified,
-    CodexCompactionTurnUncounted,
     CodexSettingsUnrestored,
     CodexContinuationUnrestored,
     CodexResultUntruncated,
@@ -171,7 +170,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 97] = [
+    const ALL: [Self; 96] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -184,7 +183,6 @@ impl CarryMutation {
         Self::CodexFactsResumeExecutes,
         Self::CodexFactsTurnUnseeded,
         Self::CodexCompactionUnclassified,
-        Self::CodexCompactionTurnUncounted,
         Self::CodexSettingsUnrestored,
         Self::CodexContinuationUnrestored,
         Self::CodexResultUntruncated,
@@ -291,7 +289,6 @@ impl CarryMutation {
             Self::CodexFactsResumeExecutes => "codex_facts_resume_executes",
             Self::CodexFactsTurnUnseeded => "codex_facts_turn_unseeded",
             Self::CodexCompactionUnclassified => "codex_compaction_unclassified",
-            Self::CodexCompactionTurnUncounted => "codex_compaction_turn_uncounted",
             Self::CodexSettingsUnrestored => "codex_settings_unrestored",
             Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
             Self::CodexResultUntruncated => "codex_result_untruncated",
@@ -424,7 +421,6 @@ impl CarryMutation {
             | Self::CodexFactsResumeExecutes
             | Self::CodexFactsTurnUnseeded
             | Self::CodexCompactionUnclassified
-            | Self::CodexCompactionTurnUncounted
             | Self::CodexSettingsUnrestored
             | Self::CodexContinuationUnrestored
             | Self::CodexResultUntruncated
@@ -632,9 +628,6 @@ impl CarryMutation {
             }
             Self::CodexCompactionUnclassified => {
                 nanocode_backend_codex::sim::Mutation::CompactionUnclassified
-            }
-            Self::CodexCompactionTurnUncounted => {
-                nanocode_backend_codex::sim::Mutation::CompactionTurnUncounted
             }
             Self::CodexSettingsUnrestored => {
                 nanocode_backend_codex::sim::Mutation::SettingsUnrestored
@@ -1650,7 +1643,6 @@ async fn carry_turn(
         | CarryMutation::CodexFactsResumeExecutes
         | CarryMutation::CodexFactsTurnUnseeded
         | CarryMutation::CodexCompactionUnclassified
-        | CarryMutation::CodexCompactionTurnUncounted
         | CarryMutation::CodexSettingsUnrestored
         | CarryMutation::CodexContinuationUnrestored
         | CarryMutation::CodexResultUntruncated
@@ -2602,12 +2594,14 @@ fn simulate_case(
             ));
         }
         let opened = seen.explicit_from.get().unwrap_or(usize::MAX);
+        let summary =
+            |body: &str| case.backend == Backend::Codex && body.contains(case.backend.compaction());
         let unset = wire.bodies.read(|bodies| {
             bodies
                 .iter()
                 .take(opened)
                 .skip_while(|(body, _)| !body.contains(case.backend.compaction()))
-                .filter(|(body, _)| !body.contains(case.backend.set_effort()))
+                .filter(|(body, _)| !summary(body) && !body.contains(case.backend.set_effort()))
                 .count()
         });
         if unset > 0 {
@@ -2619,7 +2613,7 @@ fn simulate_case(
             bodies
                 .iter()
                 .skip(opened)
-                .filter(|(body, _)| !body.contains(case.backend.open_effort()))
+                .filter(|(body, _)| !summary(body) && !body.contains(case.backend.open_effort()))
                 .count()
         });
         if unopened > 0 {
@@ -2698,7 +2692,7 @@ fn gemini_call(body: &str) -> Option<u64> {
     id.rsplit('-').next()?.parse().ok()
 }
 
-fn logical_turn(body: &str) -> Option<u64> {
+pub(crate) fn logical_turn(body: &str) -> Option<u64> {
     let start = body.find(TURN_ID_KEY)? + TURN_ID_KEY.len();
     let id = body[start..]
         .trim_start_matches(['\\', '"', ':'])

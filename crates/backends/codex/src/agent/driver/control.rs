@@ -1,4 +1,6 @@
 use super::*;
+use crate::model::run::{Summary, SummaryPlace};
+use nanocode_agent_core::compaction::{CompactionRun, Preparation, SummaryUsage, Ticket};
 
 type SharedShutdownResult = std::result::Result<(), Arc<NanocodeError>>;
 
@@ -38,7 +40,7 @@ impl DriverShutdown {
     ) -> std::result::Result<(), ()> {
         let target = match &command {
             Command::Cancel { key, .. } => Some(*key),
-            Command::CancelActive { .. } | Command::Compact { .. } | Command::Shutdown => None,
+            Command::CancelActive { .. } | Command::Shutdown => None,
             _ => return commands.send(command).await.map_err(|_| ()),
         };
         let permit = commands.reserve().await.map_err(|_| ())?;
@@ -343,10 +345,10 @@ pub(super) async fn begin_shutdown(
             | Command::Preconnect { result } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
-            Command::Compact { result, .. } => {
-                drop(result.send(Err(NanocodeError::AgentStopped)));
-            }
-            Command::Shutdown => {}
+            Command::CaptureCompaction { .. }
+            | Command::PrepareCompaction { .. }
+            | Command::InstallCompaction { .. }
+            | Command::Shutdown => {}
         }
     }
     stop_queued_turns(queued_turns);
@@ -484,6 +486,44 @@ fn spawn_side_question(
     });
     if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
         nanocode_trace::warn!(target: "nanocode", %error, "side question could not start");
+    }
+}
+
+pub(super) fn spawn_summary(
+    spawner: &BranchSpawner,
+    session_id: &str,
+    ticket: Arc<Ticket<Compactions>>,
+    run: CompactionRun,
+    result: oneshot::Sender<Preparation<Summary>>,
+) {
+    let client = (spawner.service_factory)(Arc::clone(&ticket.snapshot().config));
+    let images = spawner.images.clone();
+    let before_compaction = spawner.before_compaction.clone();
+    let session_id = Arc::<str>::from(session_id);
+    let origin = crate::client::transport::layer::origin::Origin {
+        context: spawner
+            .host_context
+            .clone()
+            .or_else(|| Some(Arc::from(run.id().as_str()))),
+        session: Some(Arc::clone(&session_id)),
+    };
+    let task = origin.scope(async move {
+        let place = SummaryPlace {
+            images: &images,
+            before_compaction: before_compaction.as_deref(),
+            session_id: &session_id,
+        };
+        let prepared = nanocode_sync::select! {
+            prepared = ticket.snapshot().summarize(place, client, &run) => prepared,
+            () = run.cancelled() => Preparation {
+                usage: SummaryUsage::AtLeast(TurnUsage::default()),
+                summary: Err(NanocodeError::TurnCancelled),
+            },
+        };
+        drop(result.send(prepared));
+    });
+    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
+        nanocode_trace::warn!(target: "nanocode", %error, "a compaction summary could not start");
     }
 }
 
@@ -766,10 +806,14 @@ pub(super) fn handle_idle_command(
         Command::SetModel { result, .. } => {
             drop(result.send(Err(model_change_locked())));
         }
-        Command::Shutdown => {}
-        Command::Compact { result, .. } => {
-            drop(result.send(Err(NanocodeError::AgentStopped)));
-        }
+        Command::PrepareCompaction {
+            ticket,
+            run,
+            result,
+        } => spawn_summary(spawner, session_id, ticket, run, result),
+        Command::CaptureCompaction { .. }
+        | Command::InstallCompaction { .. }
+        | Command::Shutdown => {}
         Command::AppendDeveloperMessage { result, .. } => {
             result.fail(NanocodeError::AgentStopped);
         }
