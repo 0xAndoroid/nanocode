@@ -40,6 +40,7 @@ mod steers;
 
 pub use extract::CodexExtract;
 pub use facts::CodexFacts;
+pub(crate) use facts::StagedModel;
 pub(crate) use facts_only::open_child;
 pub(crate) use fold::CutTemplate;
 pub use fold::{CodexDecision, CodexFold, Settings};

@@ -1,10 +1,10 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, ops::Range, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_durability::facts::{
     FactLog, FoldError, Folded, OwnedFact, commit_fact, commit_fact_with, fold_facts,
 };
-use nanocode_sync::{Slot, future, mpsc, oneshot};
+use nanocode_sync::{Slot, SwapOption, future, mpsc, oneshot};
 
 use super::{CodexDecision, fold::CodexFold};
 
@@ -15,12 +15,18 @@ type Work<'a, R> = Pin<Box<dyn Future<Output = R> + 'a>>;
 
 type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 
+pub(crate) struct StagedModel {
+    pub(crate) recorded: String,
+    pub(crate) held: Range<usize>,
+    pub(crate) continuation: Option<(String, usize)>,
+}
+
 #[doc(hidden)]
 pub struct CodexFacts {
     jobs: mpsc::UnboundedSender<Job>,
     only: bool,
     reconciles: bool,
-    replay: Slot<String>,
+    staged: SwapOption<StagedModel>,
 }
 
 struct Owner {
@@ -182,7 +188,7 @@ impl CodexFacts {
             jobs,
             only: false,
             reconciles,
-            replay: Slot::new(None),
+            staged: SwapOption::empty(),
         })
     }
 
@@ -203,16 +209,16 @@ impl CodexFacts {
         self.reconciles
     }
 
-    pub(crate) fn replay_model(&self, recorded: String) {
-        drop(self.replay.put(recorded));
+    pub(crate) fn stage_model(&self, staged: Option<StagedModel>) {
+        self.staged.store(staged.map(Arc::new));
     }
 
-    pub(crate) fn take_replay(&self) -> Option<String> {
-        self.replay.take()
+    pub(crate) fn take_staged(&self) -> Option<Arc<StagedModel>> {
+        self.staged.swap(None)
     }
 
-    pub(crate) fn replays(&self) -> bool {
-        !self.replay.is_empty()
+    pub(crate) fn staged(&self) -> Option<Arc<StagedModel>> {
+        self.staged.load_full()
     }
 
     async fn run<R: Send + 'static>(

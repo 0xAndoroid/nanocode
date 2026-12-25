@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     fmt,
+    ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -492,6 +493,28 @@ impl ManagedSessionState {
         }
     }
 
+    pub fn replay_request(
+        &self,
+        held: Range<usize>,
+        continuation: Option<(String, usize)>,
+    ) -> Result<RequestHistory, ManagedSessionStateError> {
+        let mut full = self.context.shared_items();
+        if held.start > held.end || held.end > full.len() {
+            return Err(ManagedSessionStateError::ReplayOutsideHistory);
+        }
+        let later = full.iter_from(held.end).cloned().collect();
+        full.replace_suffix(held.start, later);
+        let (previous_response_id, incremental_start) = continuation
+            .filter(|_| self.previous_response_id.is_some())
+            .unzip();
+        Ok(RequestHistory {
+            incremental_start: incremental_start.unwrap_or(full.len()),
+            full,
+            previous_response_id,
+            repaired: true,
+        })
+    }
+
     pub fn complete_generation(
         &mut self,
         request: RequestHistory,
@@ -742,6 +765,8 @@ pub enum ManagedSessionStateError {
     MissingResponseId,
 
     ContinuationOutsideHistory,
+
+    ReplayOutsideHistory,
 }
 
 impl std::fmt::Display for ManagedSessionStateError {
@@ -755,6 +780,9 @@ impl std::fmt::Display for ManagedSessionStateError {
                 .write_str("conversation history contains an unmatched or misordered tool call"),
             Self::ContinuationOutsideHistory => {
                 formatter.write_str("a continuation starts past the end of the history")
+            }
+            Self::ReplayOutsideHistory => {
+                formatter.write_str("a replayed round lies outside the history that holds it")
             }
             Self::MissingResponseId => {
                 formatter.write_str("completed response did not have a response ID")

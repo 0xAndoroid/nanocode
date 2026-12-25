@@ -31,7 +31,7 @@ use crate::{
 };
 
 use super::{
-    CodexFacts, CodexFold, DurableExecution,
+    CodexFacts, CodexFold, DurableExecution, StagedModel,
     fold::{OpenRound, RoundStep},
     raw, steers,
 };
@@ -49,12 +49,12 @@ struct Resumed {
 }
 
 struct Round {
-    model: String,
+    model: StagedModel,
     steps: BTreeMap<String, RoundStep>,
 }
 
-fn replayed(round: OpenRound) -> (Vec<ResponseItem>, Option<(String, usize)>, Round) {
-    let model = serde_json::json!({
+fn replayed(round: OpenRound, held: usize) -> Round {
+    let recorded = serde_json::json!({
         "response": {
             "id": round.id,
             "status": "completed",
@@ -70,14 +70,14 @@ fn replayed(round: OpenRound) -> (Vec<ResponseItem>, Option<(String, usize)>, Ro
         "duration_ns": 0,
     })
     .to_string();
-    (
-        round.history,
-        round.continuation,
-        Round {
-            model,
-            steps: round.steps.into_iter().collect(),
+    Round {
+        model: StagedModel {
+            recorded,
+            held: round.history.len()..held,
+            continuation: round.continuation,
         },
-    )
+        steps: round.steps.into_iter().collect(),
+    }
 }
 
 fn invalid(reason: &str) -> NanocodeError {
@@ -90,15 +90,12 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         return Ok(None);
     }
     let open = fold.open_turn().map(str::to_owned);
-    let (history, continuation, round) = match fold.open_round().filter(|_| {
-        open.is_some() && !crate::sim::mutated(crate::sim::Mutation::FactsRoundUnreplayed)
-    }) {
-        Some(round) => {
-            let (history, continuation, round) = replayed(round);
-            (history, continuation, Some(round))
-        }
-        None => (history, fold.continuation(), None),
-    };
+    let round = fold
+        .open_round()
+        .filter(|_| {
+            open.is_some() && !crate::sim::mutated(crate::sim::Mutation::FactsRoundUnreplayed)
+        })
+        .map(|round| replayed(round, history.len()));
     let template = fold.template().map(|(template, _)| template);
     let model = template
         .and_then(|template| template.get("model"))
@@ -208,7 +205,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         )
         .with_cut(fold.host_binding().cloned(), fold.baseline.clone())
         .continuing(
-            continuation
+            fold.continuation()
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ContinuationUnrestored)),
         )
         .with_continuation_policy(continuation_policy),
@@ -304,7 +301,7 @@ async fn opened(
         ),
     };
     let steps = round.map(|round| {
-        facts.replay_model(round.model);
+        facts.stage_model(Some(round.model));
         round.steps
     });
     let scratch = DurableSession::open_scratch(
@@ -435,8 +432,8 @@ struct FactsExecution {
 
 impl FactsExecution {
     fn model_step(&self) -> ExecutionStepAdmission {
-        if let Some(model) = self.facts.take_replay() {
-            return ExecutionStepAdmission::Replay(model);
+        if let Some(model) = self.facts.take_staged() {
+            return ExecutionStepAdmission::Replay(model.recorded.clone());
         }
         self.round.store(None);
         ExecutionStepAdmission::Execute
@@ -521,12 +518,12 @@ impl FactsExecution {
         let completed = self.completed_model_calls(operation_id).await?;
         let model_calls = match resumed.round {
             Some(round) => {
-                self.facts.replay_model(round.model);
+                self.facts.stage_model(Some(round.model));
                 self.round.store(Some(Arc::new(round.steps)));
                 completed.saturating_sub(1)
             }
             None => {
-                let _ = self.facts.take_replay();
+                self.facts.stage_model(None);
                 self.round.store(None);
                 completed
             }
@@ -534,6 +531,14 @@ impl FactsExecution {
         self.model_calls.store(model_calls, Ordering::Release);
         self.open.store(Some(Arc::new(operation_id.to_owned())));
         Ok(Some(resumed.snapshot))
+    }
+
+    fn unstage(&self) {
+        self.facts.stage_model(None);
+        self.round.store(None);
+        self.open.store(None);
+        self.model_calls.store(0, Ordering::Release);
+        drop(self.pending.take());
     }
 
     async fn admission(
@@ -833,6 +838,7 @@ impl ExecutionPolicy for FactsExecution {
     ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionContinuation>>> {
         Box::pin(async move {
             if !self.resumes(&operation_id) {
+                self.unstage();
                 return Ok(None);
             }
             self.open.store(None);
@@ -974,8 +980,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use nanocode_agent_core::PromptRequest;
+    use nanocode_agent_core::{NanocodeError, PromptRequest};
     use nanocode_durability::{DurableAgentExt, DurableSession, SharedStore};
+    use nanocode_durability_core::{Fact, Marker, Outcome, TurnStatus};
     use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
     use nanocode_gates::{
         GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Tools as GateTools, Window,
@@ -984,15 +991,16 @@ mod tests {
         StatusCode,
         layer::{BoxFuture, Error as HttpError, Layer, Next, Request, Response},
     };
-    use nanocode_sync::{Atom, stream};
+    use nanocode_sync::{Atom, Notify, stream};
     use nanocode_tool_host::{
         Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult, Tools,
-        effects::EffectClass,
+        effects::{EffectCall, EffectClass, EffectGate},
+        embedded::HostFuture,
     };
     use nanocode_tools::ToolCallFuture;
 
     use crate::{
-        CodexBuilder, OpenAi,
+        Agent, CodexBuilder, OpenAi,
         client::{OpenAiAuth, transport::ResponsesTransport},
         durability::CodexExtract,
     };
@@ -1077,6 +1085,106 @@ mod tests {
         }
     }
 
+    struct HeldTool(Arc<Notify>);
+
+    impl Tool for HeldTool {
+        fn definition(&self) -> ToolDefinition {
+            CountedTool(Arc::default()).definition()
+        }
+
+        fn execute<'a, 'b, 'c>(
+            &'a self,
+            _: ToolInput,
+            _: ToolContext<'b>,
+        ) -> ToolCallFuture<'c, ToolResult>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            self.0.notify_one();
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct RefusedAbandon;
+
+    impl EffectGate for RefusedAbandon {
+        fn effect(&self, _: &str) -> EffectClass {
+            EffectClass::External
+        }
+
+        fn before<'a>(&'a self, _: EffectCall<'a>) -> HostFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn after<'a>(&'a self, _: &'a str, _: &'a ToolOutput) -> HostFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn abandon<'a>(&'a self, _: &'a str) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
+            Box::pin(async { Err("the store did not answer".to_owned()) })
+        }
+    }
+
+    fn only(tool: impl Tool + 'static) -> Tools {
+        Tools::builder()
+            .without_defaults()
+            .tool(tool)
+            .build()
+            .unwrap()
+    }
+
+    const SESSION: &str = "0190f5a2-7c1e-7000-8100-000000000001";
+
+    async fn open_agent(
+        gates: Arc<MemoryGates>,
+        tools: Tools,
+        layer: ScriptedLayer,
+    ) -> (Agent, Arc<GateFacts>) {
+        let facts = Arc::new(GateFacts::new(GateConfig {
+            store: gates as SharedGates,
+            policy: Policy {
+                codec: Codec::Plain,
+                at_risk: Default::default(),
+                seen: Window::Turns(8),
+                thinking: ThinkingRetention::Session,
+            },
+            extract: Arc::new(CodexExtract::new(false, vec!["probe".to_owned()])),
+            tools: Arc::new(NoEffects),
+            workspace: None,
+        }));
+        let store = SharedStore::new(GateStateStore::new(Arc::clone(&facts))).unwrap();
+        facts.log(SESSION).claim().await.unwrap();
+        let durable = DurableSession::open_shared(store, SESSION.to_owned(), None)
+            .await
+            .unwrap();
+        let openai = OpenAi::builder(OpenAiAuth::api_key("sk-test"))
+            .api_base_url("http://model.test/v1")
+            .transport(ResponsesTransport::Https)
+            .store(false)
+            .max_attempts(NonZeroU32::MIN)
+            .http_layer(layer)
+            .build()
+            .unwrap();
+        let session_context = Arc::new(nanocode_home::SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        ));
+        let (agent, _events) = CodexBuilder::new(openai, session_context)
+            .workspace(std::env::temp_dir())
+            .tools(tools)
+            .durability(durable)
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        (agent, facts)
+    }
+
     #[test]
     fn retry_same_request_after_tool_batch_resumes_from_facts() {
         nanocode_executor::Builder::new_current_thread()
@@ -1084,60 +1192,20 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let gates = Arc::new(MemoryGates::new());
-                let facts = Arc::new(GateFacts::new(GateConfig {
-                    store: gates as SharedGates,
-                    policy: Policy {
-                        codec: Codec::Plain,
-                        at_risk: Default::default(),
-                        seen: Window::Turns(8),
-                        thinking: ThinkingRetention::Session,
-                    },
-                    extract: Arc::new(CodexExtract::new(false, vec!["probe".to_owned()])),
-                    tools: Arc::new(NoEffects),
-                    workspace: None,
-                }));
-                let store = SharedStore::new(GateStateStore::new(Arc::clone(&facts))).unwrap();
-                let session_id = "0190f5a2-7c1e-7000-8100-000000000001";
-                facts.log(session_id).claim().await.unwrap();
-                let durable = DurableSession::open_shared(store, session_id.to_owned(), None)
-                    .await
-                    .unwrap();
                 let tool_calls = Arc::new(AtomicUsize::new(0));
                 let http_calls = Arc::new(AtomicUsize::new(0));
                 let fail_after_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
                 let bodies = Arc::new(Atom::new(Vec::new()));
-                let openai = OpenAi::builder(OpenAiAuth::api_key("sk-test"))
-                    .api_base_url("http://model.test/v1")
-                    .transport(ResponsesTransport::Https)
-                    .store(false)
-                    .max_attempts(NonZeroU32::MIN)
-                    .http_layer(ScriptedLayer {
+                let (agent, _facts) = open_agent(
+                    gates,
+                    only(CountedTool(Arc::clone(&tool_calls))),
+                    ScriptedLayer {
                         calls: Arc::clone(&http_calls),
                         fail_after_first: Arc::clone(&fail_after_first),
                         bodies: Arc::clone(&bodies),
-                    })
-                    .build()
-                    .unwrap();
-                let tools = Tools::builder()
-                    .without_defaults()
-                    .tool(CountedTool(Arc::clone(&tool_calls)))
-                    .build()
-                    .unwrap();
-                let session_context = Arc::new(nanocode_home::SessionContext::new(
-                    std::env::temp_dir(),
-                    nanocode_home::SessionSettings::default(),
-                    Vec::new(),
-                    nanocode_home::SessionShell::Disabled,
-                    None,
-                ));
-                let (agent, _events) = CodexBuilder::new(openai, session_context)
-                    .workspace(std::env::temp_dir())
-                    .tools(tools)
-                    .durability(durable)
-                    .await
-                    .unwrap()
-                    .build()
-                    .unwrap();
+                    },
+                )
+                .await;
 
                 let first = agent
                     .prompt(PromptRequest::new("run probe").request_id("req-1"))
@@ -1170,6 +1238,240 @@ mod tests {
                 assert!(
                     last.contains("tool-ok"),
                     "retry request must include settled tool output, got: {last}"
+                );
+            });
+    }
+
+    fn last_input(bodies: &Atom<Vec<String>>) -> Vec<serde_json::Value> {
+        let body: serde_json::Value =
+            serde_json::from_str(bodies.read(Clone::clone).last().unwrap()).unwrap();
+        body["input"].as_array().unwrap().clone()
+    }
+
+    fn position(input: &[serde_json::Value], kind: &str, text: &str) -> usize {
+        let found = input
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["type"] == kind && item.to_string().contains(text))
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "one {kind} with {text:?} in {input:?}");
+        found[0]
+    }
+
+    fn assert_unknown_round_before(input: &[serde_json::Value], prompt: &str) {
+        let call = position(input, "function_call", "probe");
+        let output = position(input, "function_call_output", "outcome unknown");
+        let prompt = position(input, "message", prompt);
+        assert!(
+            call < output && output < prompt,
+            "misplaced round: {input:?}"
+        );
+    }
+
+    async fn interrupt_first_request(gates: &Arc<MemoryGates>, layer: ScriptedLayer) {
+        let started = Arc::new(Notify::new());
+        let (agent, facts) = open_agent(
+            Arc::clone(gates),
+            only(HeldTool(Arc::clone(&started))),
+            layer,
+        )
+        .await;
+        let interrupted = agent
+            .prompt(PromptRequest::new("first prompt").request_id("req-1"))
+            .await
+            .unwrap();
+        started.notified().await;
+        agent.shutdown().await.unwrap();
+        assert!(interrupted.await.is_err());
+        facts.log(SESSION).ack().await.unwrap();
+    }
+
+    async fn next_request_after_interrupted_round(
+        cancel_interrupted: bool,
+    ) -> (Agent, Arc<Atom<Vec<String>>>) {
+        let gates = Arc::new(MemoryGates::new());
+        let http_calls = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(Atom::new(Vec::new()));
+        let layer = || ScriptedLayer {
+            calls: Arc::clone(&http_calls),
+            fail_after_first: Arc::default(),
+            bodies: Arc::clone(&bodies),
+        };
+        interrupt_first_request(&gates, layer()).await;
+
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let (agent, facts) = open_agent(
+            Arc::clone(&gates),
+            only(CountedTool(Arc::clone(&tool_calls))),
+            layer(),
+        )
+        .await;
+        if cancel_interrupted {
+            let cancelled = agent
+                .prompt(
+                    PromptRequest::new("first prompt")
+                        .request_id("req-1")
+                        .cancel_on_admission(),
+                )
+                .await
+                .unwrap()
+                .await;
+            assert!(matches!(cancelled, Err(NanocodeError::TurnCancelled)));
+        }
+        assert_eq!(http_calls.load(Ordering::Acquire), 1);
+
+        prompt(&agent, "second prompt", "req-2").await;
+        assert_eq!(http_calls.load(Ordering::Acquire), 2);
+        assert_unknown_round_before(&last_input(&bodies), "second prompt");
+        agent.shutdown().await.unwrap();
+        facts.log(SESSION).ack().await.unwrap();
+
+        let (agent, _facts) =
+            open_agent(gates, only(CountedTool(Arc::clone(&tool_calls))), layer()).await;
+        prompt(&agent, "third prompt", "req-3").await;
+        assert_unknown_round_before(&last_input(&bodies), "second prompt");
+        assert_eq!(tool_calls.load(Ordering::Acquire), 0);
+        (agent, bodies)
+    }
+
+    async fn prompt(agent: &Agent, text: &str, id: &str) {
+        let answered = agent
+            .prompt(PromptRequest::new(text).request_id(id))
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(answered.final_message, "done");
+    }
+
+    #[test]
+    fn cancelled_request_leaves_its_round_settled_for_the_next() {
+        nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                next_request_after_interrupted_round(true).await;
+            });
+    }
+
+    #[test]
+    fn request_after_reopen_settles_another_requests_round() {
+        nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (agent, bodies) = next_request_after_interrupted_round(false).await;
+                prompt(&agent, "first prompt", "req-1").await;
+                let last = last_input(&bodies).pop().unwrap();
+                assert!(last.to_string().contains("first prompt"), "got: {last}");
+            });
+    }
+
+    #[test]
+    fn round_left_by_a_live_failure_stays_in_the_next_requests_history() {
+        nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let gates = Arc::new(MemoryGates::new());
+                let http_calls = Arc::new(AtomicUsize::new(0));
+                let bodies = Arc::new(Atom::new(Vec::new()));
+                let layer = || ScriptedLayer {
+                    calls: Arc::clone(&http_calls),
+                    fail_after_first: Arc::default(),
+                    bodies: Arc::clone(&bodies),
+                };
+                let started = Arc::new(Notify::new());
+                let tools = Tools::builder()
+                    .without_defaults()
+                    .tool(HeldTool(Arc::clone(&started)))
+                    .effect_gate(Arc::new(RefusedAbandon))
+                    .build()
+                    .unwrap();
+                let (agent, facts) = open_agent(Arc::clone(&gates), tools, layer()).await;
+                let failed = agent
+                    .prompt(PromptRequest::new("first prompt").request_id("req-1"))
+                    .await
+                    .unwrap();
+                started.notified().await;
+                drop(failed.cancel().await);
+                let failed = failed.await;
+                assert!(
+                    matches!(failed, Err(NanocodeError::InvalidExecutionPolicy(_))),
+                    "the turn must fail inside its round, got: {failed:?}"
+                );
+                facts
+                    .log(SESSION)
+                    .append_at_tip(Box::new(|_, sink| {
+                        let last = sink.next().saturating_sub(1);
+                        sink.append(Fact::Marker(Marker::Status {
+                            turn: "req-1".to_owned(),
+                            status: TurnStatus::Finished {
+                                last,
+                                outcome: Outcome::Failed,
+                                result: serde_json::value::to_raw_value(&()).unwrap(),
+                                cost_usd: None,
+                            },
+                        }))
+                    }))
+                    .await
+                    .unwrap();
+                let cancelled = agent
+                    .prompt(
+                        PromptRequest::new("first prompt")
+                            .request_id("req-1")
+                            .cancel_on_admission(),
+                    )
+                    .await
+                    .unwrap()
+                    .await;
+                assert!(matches!(cancelled, Err(NanocodeError::TurnCancelled)));
+
+                prompt(&agent, "second prompt", "req-2").await;
+                assert_eq!(http_calls.load(Ordering::Acquire), 2);
+                assert_unknown_round_before(&last_input(&bodies), "second prompt");
+                agent.shutdown().await.unwrap();
+                facts.log(SESSION).ack().await.unwrap();
+
+                let (agent, _facts) =
+                    open_agent(gates, only(CountedTool(Arc::default())), layer()).await;
+                prompt(&agent, "third prompt", "req-3").await;
+                assert_unknown_round_before(&last_input(&bodies), "second prompt");
+            });
+    }
+
+    #[test]
+    fn resumed_request_replays_its_round_once_after_a_developer_message() {
+        nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let gates = Arc::new(MemoryGates::new());
+                let http_calls = Arc::new(AtomicUsize::new(0));
+                let bodies = Arc::new(Atom::new(Vec::new()));
+                let layer = || ScriptedLayer {
+                    calls: Arc::clone(&http_calls),
+                    fail_after_first: Arc::default(),
+                    bodies: Arc::clone(&bodies),
+                };
+                interrupt_first_request(&gates, layer()).await;
+
+                let tool_calls = Arc::new(AtomicUsize::new(0));
+                let (agent, _facts) =
+                    open_agent(gates, only(CountedTool(Arc::clone(&tool_calls))), layer()).await;
+                agent.append_developer_message("host note").await.unwrap();
+                prompt(&agent, "first prompt", "req-1").await;
+                assert_eq!(http_calls.load(Ordering::Acquire), 2);
+                assert_eq!(tool_calls.load(Ordering::Acquire), 1);
+                let input = last_input(&bodies);
+                assert_eq!(
+                    position(&input, "message", "host note") + 1,
+                    position(&input, "function_call", "probe")
+                );
+                assert_eq!(
+                    position(&input, "function_call_output", "tool-ok") + 1,
+                    input.len()
                 );
             });
     }

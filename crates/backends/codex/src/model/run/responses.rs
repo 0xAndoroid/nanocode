@@ -131,7 +131,16 @@ impl ModelRun {
         let thinking = self.thinking;
         let reasoning_mode = self.config.reasoning_mode;
         let service_tier = self.service_tier;
-        let request_history = conversation.managed.generation_request();
+        let execution_steps = self.execution_steps.clone();
+        let facts = execution_steps.as_ref().and_then(ExecutionSteps::facts);
+        let staged = facts.and_then(crate::durability::CodexFacts::staged);
+        let request_history = match &staged {
+            Some(staged) => conversation
+                .managed
+                .replay_request(staged.held.clone(), staged.continuation.clone())
+                .map_err(|error| NanocodeError::InvalidExecutionPolicy(error.to_string()))?,
+            None => conversation.managed.generation_request(),
+        };
         let sent = sent_history(&self.images, &request_history, model, &self.config).await?;
         let previous_response_id = sent.previous_response_id();
         let started_at = Instant::now();
@@ -174,10 +183,8 @@ impl ModelRun {
             build(&sent).input_item_count(),
         );
         let trace = trace_content_enabled().then(|| span.clone());
-        let execution_steps = self.execution_steps.clone();
-        let facts = execution_steps.as_ref().and_then(ExecutionSteps::facts);
         let history_tokens = self.fact_tool_tokens();
-        if let Some(facts) = facts.filter(|facts| !facts.replays()) {
+        if let Some(facts) = facts.filter(|_| staged.is_none()) {
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(model.as_str()));
             template.insert("service_tier".into(), Value::from(service_tier.as_str()));
