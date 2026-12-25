@@ -2444,7 +2444,7 @@ impl Inner {
         let mut batched = false;
         let mut told = crate::sim::mutated(crate::sim::Mutation::TurnUnchecked);
 
-        let outcome = loop {
+        let outcome = 'turn: loop {
             if resuming_turn && let Some(text) = resumed_completed_text {
                 self.commit_pi_fact(Fact::Decision(Decision::Backend(
                     PiDecision::TurnFinished {
@@ -2562,7 +2562,7 @@ impl Inner {
             }
             while self.has_pending_steers() {
                 if cancel.is_fired() {
-                    return Err(NanocodeError::TurnCancelled);
+                    break 'turn Err(NanocodeError::TurnCancelled);
                 }
                 let Some(mut steer) = self.next_steer() else {
                     break;
@@ -2724,7 +2724,7 @@ impl Inner {
                     }))
                     .await?
                 }
-                Err(error) => return Err(NanocodeError::InvalidRequest(error.to_string())),
+                Err(error) => break Err(NanocodeError::InvalidRequest(error.to_string())),
             };
 
             let is_output_truncated = stop_lower.as_deref().is_some_and(output_limit);

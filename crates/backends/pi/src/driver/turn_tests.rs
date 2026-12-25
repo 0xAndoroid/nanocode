@@ -1548,6 +1548,7 @@ struct StagedGates {
     gates: Arc<MemoryGates>,
     hold: Slot<Arc<HeldAppend>>,
     refuse: Slot<()>,
+    watch: Slot<Box<dyn Fn() + Send + Sync>>,
 }
 
 type Stored<T> = std::result::Result<T, StoreError>;
@@ -1568,6 +1569,10 @@ impl GateStore for StagedGates {
         gate: &'a Encoded,
     ) -> StoreFuture<'a, std::result::Result<Head, GateError>> {
         Box::pin(async move {
+            if let Some(watch) = self.watch.take() {
+                watch();
+                self.watch.put(watch);
+            }
             if self.refuse.take().is_some() {
                 let refused = StoreError::NotCommitted("the store refused the gate".into());
                 return Err(GateError::Backend(refused));
@@ -1705,6 +1710,46 @@ fn a_rewind_refuses_a_turn_that_two_compactions_summarized() {
             matches!(rewound, Err(RewindError::Refused(_))),
             "the second summary keeps the turn, yet the rewind returned {:?}",
             rewound.map(|(_, dropped)| dropped)
+        );
+    });
+}
+
+#[test]
+fn cancel_between_steers_finishes_the_turn() {
+    run(async {
+        let store = Arc::new(StagedGates::default());
+        let tool = Arc::new(HeldTool::default());
+        let mut cfg = config(|_| Some(tool_calls(&["call"])));
+        cfg.auto_compact_window = None;
+        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()], session_context());
+        let (driver, agent, _) = open_driver(cfg, gates(store.clone())).await;
+        let mut turn = agent.prompt("question").await.unwrap();
+        tool.started.wait().await;
+        for steer in ["taken", "left"] {
+            turn.steer(steer).await.unwrap();
+        }
+        let inner = Arc::downgrade(&driver.inner);
+        store.watch.put(Box::new(move || {
+            let inner = inner.upgrade().unwrap();
+            inner.active.read(|active| {
+                if let Some(turn) = active.as_ref().filter(|turn| turn.steers.len() == 1) {
+                    turn.cancel.fire();
+                }
+            });
+        }));
+        tool.release.fire();
+
+        let mut events = Vec::new();
+        while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
+            events.push(event.kind);
+        }
+        assert!(matches!(turn.await, Err(NanocodeError::TurnCancelled)));
+        assert!(events.ends_with(&[AgentEventKind::RunError, AgentEventKind::RunFailed]));
+        let fork = driver.inner.fork_point(false).await.unwrap();
+        let payload = PiCheckpointPayload::from_value(fork.payload().decode().unwrap()).unwrap();
+        assert_eq!(
+            payload.messages.last(),
+            Some(&PiMessage::user_text("taken"))
         );
     });
 }
