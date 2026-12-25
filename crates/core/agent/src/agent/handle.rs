@@ -1661,11 +1661,6 @@ impl Agent {
         compacted.await
     }
 
-    pub async fn compact_with_usage(&self) -> Result<Option<TurnUsage>> {
-        let compacted = self.compact_with_result(None).await?;
-        Ok(compacted.map(|result| result.usage))
-    }
-
     pub async fn preconnect(&self) -> Result<()> {
         self.backend.preconnect().await
     }

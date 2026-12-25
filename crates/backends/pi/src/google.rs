@@ -881,49 +881,6 @@ pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelRes
     state.finish()
 }
 
-pub async fn run_stream(
-    sender: &dyn Sender,
-    endpoint: &GoogleEndpoint,
-    model: &str,
-    body: &Value,
-    events: &AgentEventPublisher,
-) -> Result<PiModelResponse> {
-    run_stream_round(sender, endpoint, model, body, 0, events).await
-}
-
-pub async fn run_stream_round(
-    sender: &dyn Sender,
-    endpoint: &GoogleEndpoint,
-    model: &str,
-    body: &Value,
-    round: usize,
-    events: &AgentEventPublisher,
-) -> Result<PiModelResponse> {
-    run_stream_round_call(sender, endpoint, model, body, round, 0, events).await
-}
-
-pub async fn run_stream_round_call(
-    sender: &dyn Sender,
-    endpoint: &GoogleEndpoint,
-    model: &str,
-    body: &Value,
-    round: usize,
-    model_call_index: u32,
-    events: &AgentEventPublisher,
-) -> Result<PiModelResponse> {
-    let thinking = &body["generationConfig"]["thinkingConfig"];
-    let (mode, effort) = if let Some(level) = thinking["thinkingLevel"].as_str() {
-        ("level", level.to_ascii_lowercase())
-    } else if let Some(budget) = thinking["thinkingBudget"].as_i64().filter(|n| *n != 0) {
-        ("budget", budget.to_string())
-    } else {
-        ("disabled", "none".to_owned())
-    };
-    let mut call = Call::new(model_call_index, events, model, mode, &effort);
-    let response = stream(sender, endpoint, model, body, round, &mut call).await?;
-    call.complete(response)
-}
-
 pub(crate) async fn stream(
     sender: &dyn Sender,
     endpoint: &GoogleEndpoint,

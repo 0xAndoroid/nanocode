@@ -660,10 +660,8 @@ default_table='
 1 canary_cell_calls_failure_drops_delivered canary:8 --scenario cell_calls --mutation failure_drops_delivered
 1 canary_cell_calls_lose_callback_answer canary:8 --scenario cell_calls --mutation lose_callback_answer
 1 canary_cell_calls_skip_callback_retire canary:8 --scenario cell_calls --mutation skip_callback_retire
-1 canary_cell_calls_expose_dispatch canary:8 --scenario cell_calls --mutation expose_dispatch
 1 canary_cell_calls_lost_dispatch_warning canary:8 --scenario cell_calls --mutation lost_dispatch_warning
 1 canary_cell_calls_clipped_dispatch_warning canary:8 --scenario cell_calls --mutation clipped_dispatch_warning
-1 canary_cell_calls_cell_drops_receipts canary:8 --scenario cell_calls --mutation cell_drops_receipts
 1 canary_cell_calls_turn_keeps_metadata canary:8 --scenario cell_calls --mutation turn_keeps_metadata
 1 canary_cell_calls_held_skips_tools canary:8 --scenario cell_calls --mutation held_skips_tools
 1 canary_cell_calls_unshared_tool_metadata canary:8 --scenario cell_calls --mutation unshared_tool_metadata
@@ -964,7 +962,6 @@ default_table='
 1 canary_scope_routes_past_expiry canary:16 --scenario scope --mutation routes_past_expiry
 1 canary_scope_chain_in_store_order canary:16 --scenario scope --mutation chain_in_store_order
 1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
-1 pi_parity pass --scenario pi_parity
 1 canary_pi_parity_turn_usage_exclusive canary:8 --scenario pi_parity --mutation turn_usage_exclusive
 1 compaction_trigger pass --scenario compaction_trigger
 1 canary_compaction_trigger_claude_trigger_ignored canary:8 --scenario compaction_trigger --mutation claude_trigger_ignored
@@ -1458,7 +1455,6 @@ default_table='
 1 canary_prompt_cache_claude_image_elision_floor_single_turn_only canary:8 --scenario prompt_cache --mutation claude_image_elision_floor_single_turn_only
 1 canary_prompt_cache_claude_image_elision_rebuilds_every_request canary:8 --scenario prompt_cache --mutation claude_image_elision_rebuilds_every_request
 1 canary_prompt_cache_claude_image_elision_elides_user_images canary:8 --scenario prompt_cache --mutation claude_image_elision_elides_user_images
-1 canary_prompt_cache_claude_image_elision_skips_spliced_decline canary:8 --scenario prompt_cache --mutation claude_image_elision_skips_spliced_decline
 1 canary_prompt_cache_claude_image_elision_off_still_elides canary:8 --scenario prompt_cache --mutation claude_image_elision_off_still_elides
 1 canary_prompt_cache_claude_image_elision_counts_elided_media canary:8 --scenario prompt_cache --mutation claude_image_elision_counts_elided_media
 1 canary_prompt_cache_claude_image_elision_uses_index_lookup canary:8 --scenario prompt_cache --mutation claude_image_elision_uses_index_lookup

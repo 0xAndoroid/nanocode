@@ -22,7 +22,6 @@ pub struct SimPythonHost {
     mode: EmbeddedToolMode,
     controls: Arc<Atom<HashMap<String, SessionControl>>>,
     drop_receipts: bool,
-    expose_dispatch: bool,
 }
 
 impl SimPythonHost {
@@ -31,7 +30,6 @@ impl SimPythonHost {
             mode: EmbeddedToolMode::Code,
             controls: Arc::default(),
             drop_receipts: false,
-            expose_dispatch: false,
         }
     }
 
@@ -44,11 +42,6 @@ impl SimPythonHost {
 
     pub(crate) const fn with_receipt_loss(mut self, drop_receipts: bool) -> Self {
         self.drop_receipts = drop_receipts;
-        self
-    }
-
-    pub(crate) const fn with_exposed_dispatch(mut self, expose: bool) -> Self {
-        self.expose_dispatch = expose;
         self
     }
 
@@ -119,7 +112,6 @@ impl SimPythonHost {
             receipts: Vec::new(),
             seq: 0,
             dispatched: 0,
-            expose_dispatch: self.expose_dispatch,
             started,
             tools: &tools,
             context,
@@ -305,7 +297,6 @@ struct EvalState<'t, 'c, 'o> {
     receipts: Vec<Arc<dyn ToolReceipt>>,
     seq: u64,
     dispatched: u64,
-    expose_dispatch: bool,
     started: std::time::Instant,
     tools: &'t [Arc<dyn Tool>],
     context: ToolContext<'c>,
@@ -467,7 +458,7 @@ impl EvalState<'_, '_, '_> {
                 "TOOL_NOT_AVAILABLE: Tool \"{name}\" is not available"
             )));
         };
-        let visible = route == NestedToolRoute::Direct || self.expose_dispatch;
+        let visible = route == NestedToolRoute::Direct;
         let call_id = if visible {
             self.seq += 1;
             format!("{}/code-{}", self.context.call_id(), self.seq)

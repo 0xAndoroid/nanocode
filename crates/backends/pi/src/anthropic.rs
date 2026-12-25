@@ -956,47 +956,6 @@ fn publish_json(events: &AgentEventPublisher, kind: AgentEventKind, payload: Val
     }
 }
 
-pub async fn run_stream(
-    sender: &dyn Sender,
-    endpoint: &AnthropicEndpoint,
-    body: &Value,
-    tools: &[PiToolSpec],
-    events: &AgentEventPublisher,
-) -> Result<PiModelResponse> {
-    run_stream_call(sender, endpoint, body, tools, 0, events).await
-}
-
-pub async fn run_stream_call(
-    sender: &dyn Sender,
-    endpoint: &AnthropicEndpoint,
-    body: &Value,
-    tools: &[PiToolSpec],
-    model_call_index: u32,
-    events: &AgentEventPublisher,
-) -> Result<PiModelResponse> {
-    let model = body["model"].as_str().unwrap_or("unknown");
-    let thinking = &body["thinking"];
-    let (mode, effort) = match thinking["type"].as_str() {
-        Some("adaptive") => (
-            "adaptive",
-            body["output_config"]["effort"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_owned(),
-        ),
-        Some("enabled") => (
-            "budget",
-            thinking["budget_tokens"]
-                .as_u64()
-                .map_or_else(|| "unknown".to_owned(), |tokens| tokens.to_string()),
-        ),
-        _ => ("disabled", "none".to_owned()),
-    };
-    let mut call = Call::new(model_call_index, events, model, mode, &effort);
-    let response = stream(sender, endpoint, body, tools, &mut call).await?;
-    call.complete(response)
-}
-
 pub(crate) async fn stream(
     sender: &dyn Sender,
     endpoint: &AnthropicEndpoint,

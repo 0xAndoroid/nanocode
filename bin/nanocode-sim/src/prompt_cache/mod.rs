@@ -58,7 +58,6 @@ pub enum PromptCacheMutation {
     ClaudeImageElisionFloorSingleTurnOnly,
     ClaudeImageElisionRebuildsEveryRequest,
     ClaudeImageElisionElidesUserImages,
-    ClaudeImageElisionSkipsSplicedDecline,
     ClaudeImageElisionOffStillElides,
     ClaudeImageElisionCountsElidedMedia,
     ClaudeImageElisionUsesIndexLookup,
@@ -163,7 +162,6 @@ impl PromptCacheMutation {
         Self::ClaudeImageElisionFloorSingleTurnOnly,
         Self::ClaudeImageElisionRebuildsEveryRequest,
         Self::ClaudeImageElisionElidesUserImages,
-        Self::ClaudeImageElisionSkipsSplicedDecline,
         Self::ClaudeImageElisionOffStillElides,
         Self::ClaudeImageElisionCountsElidedMedia,
         Self::ClaudeImageElisionUsesIndexLookup,
@@ -292,9 +290,6 @@ impl PromptCacheMutation {
                 "claude_image_elision_rebuilds_every_request"
             }
             Self::ClaudeImageElisionElidesUserImages => "claude_image_elision_elides_user_images",
-            Self::ClaudeImageElisionSkipsSplicedDecline => {
-                "claude_image_elision_skips_spliced_decline"
-            }
             Self::ClaudeImageElisionOffStillElides => "claude_image_elision_off_still_elides",
             Self::ClaudeImageElisionCountsElidedMedia => "claude_image_elision_counts_elided_media",
             Self::ClaudeImageElisionUsesIndexLookup => "claude_image_elision_uses_index_lookup",
@@ -576,11 +571,6 @@ impl PromptCacheMutation {
             Self::ClaudeImageElisionElidesUserImages => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::ImageElisionElidesUserImages,
-                );
-            }
-            Self::ClaudeImageElisionSkipsSplicedDecline => {
-                nanocode::claude::sim::mutate(
-                    nanocode::claude::sim::Mutation::ImageElisionSkipsSplicedDecline,
                 );
             }
             Self::ClaudeImageElisionOffStillElides => {

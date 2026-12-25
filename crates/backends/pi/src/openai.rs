@@ -563,36 +563,6 @@ pub fn build_request_body_with_retention(
     Value::Object(body)
 }
 
-pub async fn run_stream(
-    sender: &dyn Sender,
-    endpoint: &OpenAiEndpoint,
-    session_id: &str,
-    body: &Value,
-    events: &AgentEventPublisher,
-) -> Result<PiModelResponse> {
-    run_stream_call(sender, endpoint, session_id, body, 0, events).await
-}
-
-pub async fn run_stream_call(
-    sender: &dyn Sender,
-    endpoint: &OpenAiEndpoint,
-    session_id: &str,
-    body: &Value,
-    model_call_index: u32,
-    events: &AgentEventPublisher,
-) -> Result<PiModelResponse> {
-    let model = body["model"].as_str().unwrap_or("unknown");
-    let effort = body["reasoning"]["effort"].as_str().unwrap_or("none");
-    let mode = if effort == "none" {
-        "disabled"
-    } else {
-        "standard"
-    };
-    let mut call = Call::new(model_call_index, events, model, mode, effort);
-    let response = stream(sender, endpoint, session_id, body, &mut call).await?;
-    call.complete(response)
-}
-
 pub(crate) async fn stream(
     sender: &dyn Sender,
     endpoint: &OpenAiEndpoint,
@@ -1700,11 +1670,16 @@ mod tests {
             end,
             metadata: endpoint.provider_routing.is_some(),
         };
-        let body = json!({"model":"deepseek/deepseek-v4.1-flash-1214"});
+        let model = "deepseek/deepseek-v4.1-flash-1214";
+        let body = json!({"model": model});
+        let mut call = Call::new(0, &publisher, model, "disabled", "none");
         let _ = nanocode_executor::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(run_stream(&sender, &endpoint, "s", &body, &publisher));
+            .block_on(async {
+                let response = stream(&sender, &endpoint, "s", &body, &mut call).await?;
+                call.complete(response)
+            });
         while let Some(event) = events.try_recv() {
             if event.kind == AgentEventKind::ModelCallCompleted {
                 let payload = serde_json::to_value(&event.payload).unwrap();

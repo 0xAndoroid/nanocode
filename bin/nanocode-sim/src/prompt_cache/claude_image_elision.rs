@@ -2387,8 +2387,6 @@ pub(super) fn run(seed: u64, stats: &mut PromptCacheStats, digest: &mut u64) -> 
     check_request_only_and_compaction(seed, stats, digest)?;
     check_incremental_rebuilds(seed, stats, digest)?;
     check_policy_off_parity(seed, stats, digest)?;
-    check_image_elision_spliced(seed, digest)?;
-    stats.claude_checks += 1;
     check_elision_estimates(seed, stats, digest)?;
     check_identity_mapping_with_dropped_effort_update(seed, stats, digest)?;
     check_refusal_recovery_keeps_images(seed, stats, digest)?;

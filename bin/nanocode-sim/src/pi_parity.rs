@@ -2139,10 +2139,11 @@ fn check_pi_terminal_usage(
                 .await
                 .map_err(|e| e.to_string())?;
             let compacted = agent
-                .compact_with_usage()
+                .compact_with_result(None)
                 .await
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Pi manual compaction found nothing to compact".to_owned())?;
+                .ok_or_else(|| "Pi manual compaction found nothing to compact".to_owned())?
+                .usage;
             inclusive_usage(
                 "manual compaction",
                 (

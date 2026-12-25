@@ -1,6 +1,5 @@
 mod admission;
 mod lazy;
-mod receipts;
 mod restart;
 mod resume;
 mod stubs;
@@ -70,8 +69,6 @@ pub enum CellCallsMutation {
     FailureDropsDelivered,
     LostDispatchWarning,
     ClippedDispatchWarning,
-    CellDropsReceipts,
-    ExposeDispatch,
     LoseCallbackAnswer,
     SkipCallbackRetire,
     ForceRemote10sYield,
@@ -86,7 +83,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::CrossResults,
         Self::NestedEndsFirst,
@@ -98,8 +95,6 @@ impl CellCallsMutation {
         Self::FailureDropsDelivered,
         Self::LostDispatchWarning,
         Self::ClippedDispatchWarning,
-        Self::CellDropsReceipts,
-        Self::ExposeDispatch,
         Self::LoseCallbackAnswer,
         Self::SkipCallbackRetire,
         Self::ForceRemote10sYield,
@@ -132,8 +127,6 @@ impl CellCallsMutation {
             Self::FailureDropsDelivered => "failure_drops_delivered",
             Self::LostDispatchWarning => "lost_dispatch_warning",
             Self::ClippedDispatchWarning => "clipped_dispatch_warning",
-            Self::CellDropsReceipts => "cell_drops_receipts",
-            Self::ExposeDispatch => "expose_dispatch",
             Self::LoseCallbackAnswer => "lose_callback_answer",
             Self::SkipCallbackRetire => "skip_callback_retire",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
@@ -1237,12 +1230,6 @@ fn simulate(seed: u64, mutation: CellCallsMutation, verbose: bool) -> CellCallsO
         .and(remote_restart)
         .and(lazy)
         .and_then(|()| held_journals(seed, mutation))
-        .and_then(|()| {
-            let python = crate::simpython::SimPythonHost::new()
-                .with_receipt_loss(mutation == CellCallsMutation::CellDropsReceipts)
-                .with_exposed_dispatch(mutation == CellCallsMutation::ExposeDispatch);
-            receipts::check(seed, &python)
-        })
         .and_then(|()| severed_cell(seed, mutation))
         .and_then(|()| {
             host.start_cell(

@@ -1,5 +1,5 @@
 use crate::anthropic::{self, AnthropicEndpoint};
-use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
+use crate::durability::{FAMILY, PiCheckpointPayload, prompt_messages};
 use crate::fold::ContextSteps;
 use crate::fold::{
     ENDED_AFTER_TOOLS, ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT,
@@ -3869,16 +3869,6 @@ impl LifecycleBackend for Driver {
     fn is_stopped(&self) -> bool {
         self.inner.life() == STOPPED
     }
-}
-
-#[must_use]
-pub fn decode_checkpoint_messages(checkpoint: &SessionCheckpoint) -> Vec<PiMessage> {
-    checkpoint
-        .payload()
-        .decode::<Value>()
-        .ok()
-        .map(|val| decode_messages(&val))
-        .unwrap_or_default()
 }
 
 fn utc_date_ymd(unix_ms: u64) -> String {
