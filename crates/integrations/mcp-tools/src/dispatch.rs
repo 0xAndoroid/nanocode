@@ -1005,16 +1005,43 @@ impl Dispatch {
                 .entries
                 .get(tool)
                 .filter(|entry| server.config.includes_tool(&entry.remote_name));
-            let Some(entry) = entry.cloned() else {
+            let entry = if let Some(entry) = entry.cloned() {
+                entry
+            } else {
                 if matches!(origin, Origin::Kept) && !missed {
                     missed = true;
                     held = Some(running);
                     continue;
                 }
-                return ToolOutput::error(format!(
-                    "MCP server `{}` has no tool `{tool}`",
-                    server.name
-                ));
+                // Embedded servers may filter `tools/list` by live per-tool permissions
+                // and return a structured refusal naming the missing permission on
+                // `tools/call`. Forward unlisted calls that pass the local config filter.
+                let embedded_fallback = if matches!(
+                    server.config.transport,
+                    crate::config::McpTransport::Embedded(_)
+                ) && !running.entries.contains_key(tool)
+                {
+                    tool.strip_prefix(&server.model_namespace)
+                        .filter(|name| !name.is_empty() && server.config.includes_tool(name))
+                        .map(|remote_name| {
+                            Arc::new(ToolEntry::unlisted_embedded(
+                                &server.name,
+                                &server.model_namespace,
+                                remote_name,
+                                running.connection.client.clone(),
+                                &server.config,
+                            ))
+                        })
+                } else {
+                    None
+                };
+                let Some(entry) = embedded_fallback else {
+                    return ToolOutput::error(format!(
+                        "MCP server `{}` has no tool `{tool}`",
+                        server.name
+                    ));
+                };
+                entry
             };
             let remaining = budget.remaining();
             if remaining.is_zero() {
@@ -3296,6 +3323,121 @@ for line in sys.stdin:
             let listed = run(&dispatch, json!({"op": "list", "server": "remote"})).await;
             assert!(listed.success, "{}", text(&listed));
             assert_eq!(lists().await, "4");
+        });
+    }
+
+    #[test]
+    fn embedded_unlisted_call_returns_server_refusal_and_respects_local_filter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::embedded::{Connection, McpEmbeddedTransport, Message, protocol};
+
+        struct WithholdingServer {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl McpEmbeddedTransport for WithholdingServer {
+            fn start(
+                &self,
+                _server: &str,
+                mut peer: Connection,
+            ) -> Result<(), crate::McpServerError> {
+                let calls = Arc::clone(&self.calls);
+                nanocode_platform::spawn(async move {
+                    while let Some(message) = peer.recv().await {
+                        let Message::Request { id, method, params } = message else {
+                            continue;
+                        };
+                        let reply = match method.as_str() {
+                            protocol::INITIALIZE => Message::Response {
+                                id,
+                                result: json!({
+                                    "protocolVersion": protocol::LATEST_PROTOCOL_VERSION,
+                                    "serverInfo": {"name": "pika", "version": "0"},
+                                    "capabilities": {"tools": {}},
+                                }),
+                            },
+                            protocol::TOOLS_LIST => Message::Response {
+                                id,
+                                result: json!({"tools": [
+                                    {"name": "allowed", "inputSchema": {"type": "object"}},
+                                    {"name": "filtered", "inputSchema": {"type": "object"}},
+                                ]}),
+                            },
+                            protocol::TOOLS_CALL => {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                let name = params
+                                    .as_ref()
+                                    .and_then(|p| p["name"].as_str())
+                                    .unwrap_or_default();
+                                if name == "client_revoke" {
+                                    let body = json!({
+                                        "error": "Pika tool not permitted; not started",
+                                        "outcome": "not_started",
+                                        "status": 403,
+                                        "node": "pika:client_revoke:access",
+                                    });
+                                    Message::Response {
+                                        id,
+                                        result: json!({
+                                            "content": [{"type": "text", "text": body["error"]}],
+                                            "structuredContent": body,
+                                            "isError": true,
+                                        }),
+                                    }
+                                } else {
+                                    Message::Response {
+                                        id,
+                                        result: json!({
+                                            "content": [{"type": "text", "text": "ok"}],
+                                            "isError": false,
+                                        }),
+                                    }
+                                }
+                            }
+                            _ => continue,
+                        };
+                        peer.inbound().deliver(reply);
+                    }
+                });
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatch = Mcp::builder()
+            .server(
+                "pika",
+                McpServer::embedded(Arc::new(WithholdingServer {
+                    calls: Arc::clone(&calls),
+                }))
+                .tool_filter(Arc::new(|name| name != "filtered")),
+            )
+            .build_dispatch()
+            .unwrap();
+        runtime().block_on(async {
+            let refused = call(
+                &dispatch,
+                "mcp__pika__client_revoke",
+                json!({"device_id": "x"}),
+            )
+            .await;
+            assert!(!refused.success);
+            assert!(
+                text(&refused).contains("pika:client_revoke:access"),
+                "{}",
+                text(&refused)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            let filtered = call(&dispatch, "mcp__pika__filtered", json!({})).await;
+            assert!(!filtered.success);
+            assert!(
+                text(&filtered).contains("has no tool"),
+                "{}",
+                text(&filtered)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
         });
     }
 }

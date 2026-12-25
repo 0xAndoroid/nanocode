@@ -539,6 +539,35 @@ impl ToolEntry {
         entries
     }
 
+    pub(crate) fn unlisted_embedded(
+        server_name: &str,
+        namespace: &str,
+        remote_name: &str,
+        client: Client,
+        config: &McpServer,
+    ) -> Self {
+        let mut input_schema = Map::new();
+        input_schema.insert("type".to_owned(), Value::String("object".to_owned()));
+        let tool = McpTool {
+            name: remote_name.to_owned(),
+            title: None,
+            description: None,
+            input_schema,
+            output_schema: None,
+            annotations: None,
+            meta: None,
+        };
+        Self::new(
+            server_name,
+            namespace,
+            remote_name.to_owned(),
+            remote_name.to_owned(),
+            &tool,
+            client,
+            config,
+        )
+    }
+
     pub(crate) fn unfiltered(
         server_name: &str,
         namespace: &str,
