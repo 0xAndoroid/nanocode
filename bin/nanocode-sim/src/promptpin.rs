@@ -1,4 +1,4 @@
-use std::{ops::Range, path::Path, process::ExitCode, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use nanocode::{ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools};
 use nanocode_gatelog::MemoryGates;
@@ -189,18 +189,6 @@ impl PromptPinMutation {
             Self::ReopenForgetsSource => "reopen_forgets_source",
             Self::ReopenForgetsText => "reopen_forgets_text",
         }
-    }
-
-    pub fn names() -> String {
-        Self::ALL
-            .iter()
-            .map(|entry| entry.name())
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|entry| entry.name() == raw)
     }
 
     fn apply(self) {
@@ -1463,7 +1451,10 @@ fn distant_edits() -> Option<String> {
     })
 }
 
-fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinStats), String> {
+pub(crate) fn run_checks(
+    seed: u64,
+    mutation: PromptPinMutation,
+) -> Result<(u64, PromptPinStats), String> {
     mutation.apply();
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
@@ -1524,69 +1515,5 @@ fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinS
         Ok((digest, stats))
     } else {
         Err(wrong.join(" | "))
-    }
-}
-
-pub fn judge(
-    seed: u64,
-    mutation: PromptPinMutation,
-    twice: bool,
-    verbose: bool,
-    totals: &mut PromptPinStats,
-) -> Option<String> {
-    let (digest, stats) = match run_checks(seed, mutation) {
-        Ok(first) => first,
-        Err(error) => return Some(format!("prompt_pin :: {error}")),
-    };
-    totals.add(&stats);
-    if verbose {
-        println!("seed {seed} digest {digest:016x} prompt_pin stats={stats:?}");
-    }
-    if !twice {
-        return None;
-    }
-    match run_checks(seed, mutation) {
-        Ok((second, _)) if second == digest => None,
-        Ok((second, _)) => Some(format!(
-            "prompt_pin :: nondeterminism: digest {digest:016x} then {second:016x}"
-        )),
-        Err(error) => Some(format!("prompt_pin :: {error}")),
-    }
-}
-
-pub fn replay(seed: u64, mutation: PromptPinMutation) -> String {
-    let mut command = format!("nanocode-sim --scenario prompt_pin --seed {seed}");
-    if mutation != PromptPinMutation::None {
-        command.push_str(" --mutation ");
-        command.push_str(mutation.name());
-    }
-    command
-}
-
-pub fn report(
-    seeds: &Range<u64>,
-    passed: u64,
-    failed: u64,
-    twice: bool,
-    mutation: PromptPinMutation,
-    totals: &PromptPinStats,
-) -> ExitCode {
-    println!(
-        "RESULT seeds={}..{} scenario=prompt_pin mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
-        seeds.start,
-        seeds.end,
-        mutation.name()
-    );
-    match mutation {
-        PromptPinMutation::None if failed == 0 => ExitCode::SUCCESS,
-        PromptPinMutation::None => ExitCode::FAILURE,
-        _ if failed > 0 => {
-            println!("MUTATION {} caught by {failed} seeds", mutation.name());
-            ExitCode::SUCCESS
-        }
-        _ => {
-            println!("MUTATION {} NOT caught", mutation.name());
-            ExitCode::FAILURE
-        }
     }
 }

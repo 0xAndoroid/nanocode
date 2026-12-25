@@ -1,4 +1,4 @@
-use std::{ops::Range, process::ExitCode, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use nanocode::{
     PromptRequest, Tools,
@@ -793,7 +793,7 @@ async fn check_rewound_context_avoids_compaction(
     Ok(fnv(FNV_OFFSET, wire.as_bytes()))
 }
 
-fn run_seed(seed: u64, mutation: RewindMutation) -> Result<(u64, RewindStats), String> {
+pub(crate) fn run_seed(seed: u64, mutation: RewindMutation) -> Result<(u64, RewindStats), String> {
     let clock = Arc::new(Clock::new());
     host::entered(seed, &clock, || {
         apply_mutation(mutation);
@@ -830,73 +830,4 @@ fn run_seed(seed: u64, mutation: RewindMutation) -> Result<(u64, RewindStats), S
             .into_inner()
             .unwrap_or_else(|| Err("rewind task did not complete".to_owned()))
     })
-}
-
-pub fn judge(
-    seed: u64,
-    mutation: RewindMutation,
-    twice: bool,
-    verbose: bool,
-    totals: &mut RewindStats,
-) -> Option<String> {
-    match run_seed(seed, mutation) {
-        Ok((digest, stats)) => {
-            totals.add(&stats);
-            if verbose {
-                println!("seed {seed} digest {digest:016x} rewind stats={stats:?}");
-            }
-            if !twice {
-                return None;
-            }
-            match run_seed(seed, mutation) {
-                Ok((second, _)) if second == digest => None,
-                Ok((second, _)) => Some(format!(
-                    "rewind :: nondeterminism: digest {digest:016x} then {second:016x}"
-                )),
-                Err(error) => Some(format!("rewind :: {error}")),
-            }
-        }
-        Err(error) => Some(format!("rewind :: {error}")),
-    }
-}
-
-pub fn replay(seed: u64, mutation: RewindMutation) -> String {
-    let mut command = format!("nanocode-sim --scenario rewind --seed {seed}");
-    if mutation != RewindMutation::None {
-        command.push_str(" --mutation ");
-        command.push_str(mutation.name());
-    }
-    command
-}
-
-pub fn report(
-    seeds: &Range<u64>,
-    passed: u64,
-    failed: u64,
-    twice: bool,
-    mutation: RewindMutation,
-    totals: &RewindStats,
-) -> ExitCode {
-    println!(
-        "RESULT seeds={}..{} scenario=rewind mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
-        seeds.start,
-        seeds.end,
-        mutation.name()
-    );
-    if mutation != RewindMutation::None {
-        use std::io::{self, Write};
-
-        let name = mutation.name();
-        if failed > 0 {
-            let _ = writeln!(io::stdout(), "MUTATION {name} caught by {failed} seeds");
-            return ExitCode::SUCCESS;
-        }
-        let _ = writeln!(io::stdout(), "MUTATION {name} NOT caught");
-        return ExitCode::FAILURE;
-    }
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
 }

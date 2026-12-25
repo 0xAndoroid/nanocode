@@ -4,8 +4,6 @@ mod stage;
 use std::{
     collections::BTreeMap,
     future::Future,
-    ops::Range,
-    process::ExitCode,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -240,17 +238,8 @@ impl PreparedCompactionMutation {
         }
     }
 
-    pub fn names() -> String {
-        MUTATIONS
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        let found = MUTATIONS.iter().find(|(name, _)| *name == raw)?;
-        Some(Self(Some(*found)))
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        MUTATIONS.iter().copied().map(|found| Self(Some(found)))
     }
 
     fn apply(self) {
@@ -2519,7 +2508,7 @@ fn resent_turn(seed: u64) -> Checked<u64> {
     })
 }
 
-fn run_checks(
+pub(crate) fn run_checks(
     seed: u64,
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
@@ -2716,70 +2705,5 @@ fn run_checks(
     match wrong.is_empty() {
         true => Ok((digest, stats)),
         false => Err(wrong.join(" | ")),
-    }
-}
-
-pub fn judge(
-    seed: u64,
-    mutation: PreparedCompactionMutation,
-    twice: bool,
-    verbose: bool,
-    totals: &mut PreparedCompactionStats,
-) -> Option<String> {
-    let (digest, stats) = match run_checks(seed, mutation) {
-        Ok(first) => first,
-        Err(error) => return Some(format!("prepared_compaction :: {error}")),
-    };
-    totals.add(&stats);
-    if verbose {
-        println!("seed {seed} digest {digest:016x} prepared_compaction stats={stats:?}");
-    }
-    if !twice {
-        return None;
-    }
-    match run_checks(seed, mutation) {
-        Ok((second, _)) if second == digest => None,
-        Ok((second, _)) => Some(format!(
-            "prepared_compaction :: nondeterminism: digest {digest:016x} then {second:016x}"
-        )),
-        Err(error) => Some(format!("prepared_compaction :: {error}")),
-    }
-}
-
-pub fn replay(seed: u64, mutation: PreparedCompactionMutation) -> String {
-    let mut command = format!("nanocode-sim --scenario prepared_compaction --seed {seed}");
-    if mutation != PreparedCompactionMutation::NONE {
-        command.push_str(" --mutation ");
-        command.push_str(mutation.name());
-    }
-    command
-}
-
-pub fn report(
-    seeds: &Range<u64>,
-    passed: u64,
-    failed: u64,
-    twice: bool,
-    mutation: PreparedCompactionMutation,
-    totals: &PreparedCompactionStats,
-) -> ExitCode {
-    println!(
-        "RESULT seeds={}..{} scenario=prepared_compaction mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
-        seeds.start,
-        seeds.end,
-        mutation.name()
-    );
-    if mutation == PreparedCompactionMutation::NONE {
-        return match failed {
-            0 => ExitCode::SUCCESS,
-            _ => ExitCode::FAILURE,
-        };
-    }
-    if failed > 0 {
-        println!("MUTATION {} caught by {failed} seeds", mutation.name());
-        ExitCode::SUCCESS
-    } else {
-        println!("MUTATION {} NOT caught", mutation.name());
-        ExitCode::FAILURE
     }
 }

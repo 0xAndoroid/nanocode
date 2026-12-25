@@ -1,6 +1,4 @@
 use std::{
-    ops::Range,
-    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -800,7 +798,7 @@ fn check_crash_after_served_tool_intent_replays_settled(
     Ok(fnv(FNV_OFFSET, wire.as_bytes()))
 }
 
-fn run_seed(
+pub(crate) fn run_seed(
     seed: u64,
     mutation: RefusalFallbackMutation,
 ) -> Result<(u64, RefusalFallbackStats), String> {
@@ -853,73 +851,4 @@ fn run_seed(
         clear_mutations();
         result.map(|()| (digest, stats))
     })
-}
-
-pub fn judge(
-    seed: u64,
-    mutation: RefusalFallbackMutation,
-    twice: bool,
-    verbose: bool,
-    totals: &mut RefusalFallbackStats,
-) -> Option<String> {
-    match run_seed(seed, mutation) {
-        Ok((digest, stats)) => {
-            totals.add(&stats);
-            if verbose {
-                println!("seed {seed} digest {digest:016x} refusal_fallback stats={stats:?}");
-            }
-            if !twice {
-                return None;
-            }
-            match run_seed(seed, mutation) {
-                Ok((second, _)) if second == digest => None,
-                Ok((second, _)) => Some(format!(
-                    "refusal_fallback :: nondeterminism: digest {digest:016x} then {second:016x}"
-                )),
-                Err(error) => Some(format!("refusal_fallback :: {error}")),
-            }
-        }
-        Err(error) => Some(format!("refusal_fallback :: {error}")),
-    }
-}
-
-pub fn replay(seed: u64, mutation: RefusalFallbackMutation) -> String {
-    let mut command = format!("nanocode-sim --scenario refusal_fallback --seed {seed}");
-    if mutation != RefusalFallbackMutation::None {
-        command.push_str(" --mutation ");
-        command.push_str(mutation.name());
-    }
-    command
-}
-
-pub fn report(
-    seeds: &Range<u64>,
-    passed: u64,
-    failed: u64,
-    twice: bool,
-    mutation: RefusalFallbackMutation,
-    totals: &RefusalFallbackStats,
-) -> ExitCode {
-    println!(
-        "RESULT seeds={}..{} scenario=refusal_fallback mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
-        seeds.start,
-        seeds.end,
-        mutation.name()
-    );
-    if mutation != RefusalFallbackMutation::None {
-        use std::io::{self, Write};
-
-        let name = mutation.name();
-        if failed > 0 {
-            let _ = writeln!(io::stdout(), "MUTATION {name} caught by {failed} seeds");
-            return ExitCode::SUCCESS;
-        }
-        let _ = writeln!(io::stdout(), "MUTATION {name} NOT caught");
-        return ExitCode::FAILURE;
-    }
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
 }

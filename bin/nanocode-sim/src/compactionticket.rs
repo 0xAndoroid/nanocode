@@ -1,8 +1,6 @@
 mod overflow;
 
 use std::{
-    ops::Range,
-    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -128,17 +126,8 @@ impl CompactionTicketMutation {
         }
     }
 
-    pub fn names() -> String {
-        mutations()
-            .map(|(name, _)| name)
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        mutations()
-            .find(|(name, _)| *name == raw)
-            .map(|found| Self(Some(found)))
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        mutations().map(|found| Self(Some(found)))
     }
 
     fn apply(self) {
@@ -1279,7 +1268,7 @@ fn check(
     }
 }
 
-fn run_checks(
+pub(crate) fn run_checks(
     seed: u64,
     mutation: CompactionTicketMutation,
 ) -> Checked<(u64, CompactionTicketStats)> {
@@ -1349,70 +1338,5 @@ fn run_checks(
     match wrong.is_empty() {
         true => Ok((digest, stats)),
         false => Err(wrong.join(" | ")),
-    }
-}
-
-pub fn judge(
-    seed: u64,
-    mutation: CompactionTicketMutation,
-    twice: bool,
-    verbose: bool,
-    totals: &mut CompactionTicketStats,
-) -> Option<String> {
-    let (digest, stats) = match run_checks(seed, mutation) {
-        Ok(first) => first,
-        Err(error) => return Some(format!("compaction_ticket :: {error}")),
-    };
-    totals.add(&stats);
-    if verbose {
-        println!("seed {seed} digest {digest:016x} compaction_ticket stats={stats:?}");
-    }
-    if !twice {
-        return None;
-    }
-    match run_checks(seed, mutation) {
-        Ok((second, _)) if second == digest => None,
-        Ok((second, _)) => Some(format!(
-            "compaction_ticket :: nondeterminism: digest {digest:016x} then {second:016x}"
-        )),
-        Err(error) => Some(format!("compaction_ticket :: {error}")),
-    }
-}
-
-pub fn replay(seed: u64, mutation: CompactionTicketMutation) -> String {
-    let mut command = format!("nanocode-sim --scenario compaction_ticket --seed {seed}");
-    if mutation != CompactionTicketMutation::NONE {
-        command.push_str(" --mutation ");
-        command.push_str(mutation.name());
-    }
-    command
-}
-
-pub fn report(
-    seeds: &Range<u64>,
-    passed: u64,
-    failed: u64,
-    twice: bool,
-    mutation: CompactionTicketMutation,
-    totals: &CompactionTicketStats,
-) -> ExitCode {
-    println!(
-        "RESULT seeds={}..{} scenario=compaction_ticket mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
-        seeds.start,
-        seeds.end,
-        mutation.name()
-    );
-    if mutation == CompactionTicketMutation::NONE {
-        return match failed {
-            0 => ExitCode::SUCCESS,
-            _ => ExitCode::FAILURE,
-        };
-    }
-    if failed > 0 {
-        println!("MUTATION {} caught by {failed} seeds", mutation.name());
-        ExitCode::SUCCESS
-    } else {
-        println!("MUTATION {} NOT caught", mutation.name());
-        ExitCode::FAILURE
     }
 }

@@ -1,8 +1,7 @@
 use std::{
     future::Future,
-    ops::Range,
+    path::PathBuf,
     pin::Pin,
-    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -10,19 +9,11 @@ use std::{
     time::Duration,
 };
 
-use nanocode::{
-    Agent, ClaudeClient, Nanocode, PromptRequest, PromptRoute, Tools, Turn,
-    antigravity::GoogleBuilder,
-    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    pi::{AnthropicEndpoint, PiBuilder, PiExtract, PiHarness},
-};
+use nanocode::{Agent, Nanocode, PromptRequest, PromptRoute, Tools, Turn};
 use nanocode_durability_core::{Fact, FactLog, Input, InputKind, Marker, ModelOut, TurnStatus};
-use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
-use nanocode_http::{
-    layer::{BoxFuture, Error as LayerError, Request, Response, Sender},
-    types::StatusCode,
-};
+use nanocode_gatelog::MemoryGates;
+use nanocode_gates::{GateFacts, SharedGates};
+use nanocode_http::types::StatusCode;
 use nanocode_sync::Atom;
 use nanocode_types_core::{Prompt, UserInput};
 use serde_json::{Value, json};
@@ -30,15 +21,18 @@ use serde_json::{Value, json};
 use crate::{
     cold_resume_wire::MeteredGates,
     executor::{Clock, Ended, Executor, Task},
+    mocks::{
+        Backend, CLAUDE_MODEL, Durability, ExternalEffects, GEMINI_MODEL, RuntimeConfig,
+        WireResponse, anthropic_text_sse, anthropic_tool_use_sse, build_runtime,
+        codex_function_call, codex_message, codex_output_sse, gate_facts_with, gemini_sse,
+        scripted, spawn_default,
+    },
     rng::{FNV_OFFSET, Rng, fnv},
-    steercarry::{HELD_IMAGE, event_stream, json_headers},
+    steercarry::HELD_IMAGE,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000900e0e01";
-const BASE_URL: &str = "http://model.sim/v1";
-const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const PI_MODEL: &str = "claude-opus-5-5";
-const GEMINI_MODEL: &str = "gemini-4-neon";
 const TOOL: &str = "probe";
 const TOOLS: &str = "PROBE-THE-LEDGER";
 const COMPACTS: &str = "\"type\":\"compaction_trigger\"";
@@ -84,18 +78,6 @@ impl QueuedPromptMutation {
             Self::CodexWritesQueued => "codex_writes_queued",
             Self::GeminiWritesQueued => "gemini_writes_queued",
         }
-    }
-
-    pub fn names() -> String {
-        Self::ALL
-            .iter()
-            .map(|entry| entry.name())
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|entry| entry.name() == raw)
     }
 
     fn apply(self) {
@@ -147,14 +129,6 @@ impl QueuedPromptStats {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Claude,
-    Codex,
-    Gemini,
-    Pi,
-}
-
 const BACKENDS: [Backend; 4] = [
     Backend::Claude,
     Backend::Codex,
@@ -173,181 +147,71 @@ struct Model {
     tool_held: AtomicBool,
 }
 
-#[derive(Clone)]
-struct Wire(Backend, Arc<Model>);
-
 async fn until(done: impl Fn() -> bool) {
     while !done() {
         nanocode_platform::sleep(POLL).await;
     }
 }
 
-fn sse(events: &[Value]) -> String {
-    events
-        .iter()
-        .map(|event| {
-            format!(
-                "event: {}\ndata: {event}\n\n",
-                event["type"].as_str().unwrap_or_default()
-            )
-        })
-        .collect()
-}
-
-impl Wire {
-    async fn reply(&self, body: String) -> (StatusCode, String) {
-        let probed = body.matches(RESULT).count() < body.matches(TOOLS).count();
-        let number = self.1.sent.update(|sent| {
-            sent.push(body.clone());
-            sent.len()
-        });
-        if self.1.hold_model.load(Ordering::Acquire) {
-            self.1.model_held.store(true, Ordering::Release);
-            until(|| !self.1.hold_model.load(Ordering::Acquire)).await;
-        }
-        if self.1.failing.load(Ordering::Acquire) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"type": "error", "error": {
-                    "type": "api_error", "code": 500, "status": "INTERNAL",
-                    "message": "simulated outage",
-                }})
-                .to_string(),
-            );
-        }
-        let compacts = body.contains(COMPACTS);
-        (StatusCode::OK, self.answer(number, probed, compacts))
-    }
-
-    fn answer(&self, number: usize, probed: bool, compacts: bool) -> String {
-        let text = format!("answer-{number}.");
-        let call = format!("call_{number}");
-        match self.0 {
-            Backend::Claude | Backend::Pi => {
-                let model = match self.0 {
-                    Backend::Pi => PI_MODEL,
-                    _ => CLAUDE_MODEL,
-                };
-                let (block, delta, stop) = match probed {
-                    true => (
-                        json!({"type": "tool_use", "id": call, "name": TOOL, "input": {}}),
-                        json!({"type": "input_json_delta", "partial_json": "{}"}),
-                        "tool_use",
-                    ),
-                    false => (
-                        json!({"type": "text", "text": ""}),
-                        json!({"type": "text_delta", "text": text}),
-                        "end_turn",
-                    ),
-                };
-                sse(&[
-                    json!({"type": "message_start", "message": {
-                        "id": format!("msg_{number}"), "type": "message", "role": "assistant",
-                        "model": model, "content": [],
-                        "usage": {"input_tokens": 100, "output_tokens": 1},
-                    }}),
-                    json!({"type": "content_block_start", "index": 0, "content_block": block}),
-                    json!({"type": "content_block_delta", "index": 0, "delta": delta}),
-                    json!({"type": "content_block_stop", "index": 0}),
-                    json!({"type": "message_delta", "delta": {"stop_reason": stop},
-                           "usage": {"output_tokens": 7}}),
-                    json!({"type": "message_stop"}),
-                ])
-            }
-            Backend::Codex => {
-                let id = format!("resp_{number}");
-                let item = match probed {
-                    _ if compacts => json!({
-                        "type": "compaction", "id": format!("cmp_{number}"),
-                        "encrypted_content": text,
-                    }),
-                    true => json!({
-                        "type": "function_call", "id": format!("fc_{number}"), "call_id": call,
-                        "name": TOOL, "arguments": "{}",
-                    }),
-                    false => json!({
-                        "type": "message", "id": format!("msg_{number}"), "role": "assistant",
-                        "content": [{"type": "output_text", "text": text}],
-                    }),
-                };
-                sse(&[
-                    json!({"type": "response.created", "response": {"id": id}}),
-                    json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-                    json!({"type": "response.completed", "response": {
-                        "id": id, "status": "completed", "output": [],
-                        "usage": {"input_tokens": 100, "output_tokens": 7, "total_tokens": 107},
-                    }}),
-                ])
-            }
-            Backend::Gemini => {
-                let part = match probed {
-                    true => json!({"functionCall": {"id": call, "name": TOOL, "args": {}}}),
-                    false => json!({"text": text}),
-                };
-                let chunk = json!({
-                    "candidates": [{
-                        "content": {"role": "model", "parts": [part]}, "finishReason": "STOP",
-                    }],
-                    "usageMetadata": {
-                        "promptTokenCount": 100, "candidatesTokenCount": 7, "totalTokenCount": 107,
-                    },
-                    "modelVersion": GEMINI_MODEL,
-                });
-                format!("data: {chunk}\n\n")
-            }
-        }
-    }
-}
-
-impl HttpTransport for Wire {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            let (status, reply) = self.reply(request.body.to_string()).await;
-            let headers = match status {
-                StatusCode::OK => event_stream(),
-                _ => json_headers(),
+fn answer(backend: Backend, number: usize, probed: bool, compacts: bool) -> String {
+    let text = format!("answer-{number}.");
+    let call = format!("call_{number}");
+    match backend {
+        Backend::Claude | Backend::Pi => {
+            let model = match backend {
+                Backend::Pi => PI_MODEL,
+                _ => CLAUDE_MODEL,
             };
-            Ok(HttpResponse::new(
-                status,
-                headers,
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(reply.into_bytes())
-                })),
-            ))
-        })
-    }
-}
-
-impl Sender for Wire {
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, LayerError>> {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            let (status, reply) = self
-                .reply(String::from_utf8_lossy(&body).into_owned())
-                .await;
-            let headers = match status {
-                StatusCode::OK => event_stream(),
-                _ => json_headers(),
+            let id = format!("msg_{number}");
+            match probed {
+                true => anthropic_tool_use_sse(&id, model, &call, TOOL, 100, 7),
+                false => anthropic_text_sse(&id, model, &text, 100, 7),
+            }
+        }
+        Backend::Codex => {
+            let id = format!("resp_{number}");
+            let item = match probed {
+                _ if compacts => json!({
+                    "type": "compaction", "id": format!("cmp_{number}"),
+                    "encrypted_content": text,
+                }),
+                true => codex_function_call(&format!("fc_{number}"), &call, TOOL, "{}"),
+                false => codex_message(&format!("msg_{number}"), &text),
             };
-            Ok(Response::new(
-                status,
-                headers,
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(reply.into_bytes())
-                })),
-            ))
-        })
+            codex_output_sse(&id, item, 100)
+        }
+        Backend::Gemini => {
+            let part = match probed {
+                true => json!({"functionCall": {"id": call, "name": TOOL, "args": {}}}),
+                false => json!({"text": text}),
+            };
+            gemini_sse(part, 100, Some(GEMINI_MODEL))
+        }
     }
 }
 
-impl nanocode::http::Layer for Wire {
-    fn send<'a>(
-        &'a self,
-        request: Request,
-        _next: nanocode::http::Next<'a>,
-    ) -> BoxFuture<'a, Result<Response, LayerError>> {
-        Sender::send(self, request)
+async fn reply(backend: Backend, model: Arc<Model>, body: Vec<u8>) -> WireResponse {
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let probed = body.matches(RESULT).count() < body.matches(TOOLS).count();
+    let number = model.sent.update(|sent| {
+        sent.push(body.clone());
+        sent.len()
+    });
+    if model.hold_model.load(Ordering::Acquire) {
+        model.model_held.store(true, Ordering::Release);
+        until(|| !model.hold_model.load(Ordering::Acquire)).await;
     }
+    if model.failing.load(Ordering::Acquire) {
+        return WireResponse::Status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"type": "error", "error": {
+                "type": "api_error", "code": 500, "status": "INTERNAL",
+                "message": "simulated outage",
+            }}),
+        );
+    }
+    let compacts = body.contains(COMPACTS);
+    WireResponse::Sse(answer(backend, number, probed, compacts))
 }
 
 struct Probe(Arc<Model>);
@@ -370,39 +234,6 @@ impl nanocode::FunctionHandler for Probe {
     }
 }
 
-struct ExternalEffects;
-
-impl nanocode_gates::Tools for ExternalEffects {
-    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
-        nanocode_tool_host::effects::EffectClass::External
-    }
-}
-
-fn gate_facts(backend: Backend, gates: &Arc<MeteredGates>) -> Arc<GateFacts> {
-    let tools = vec![TOOL.to_owned()];
-    Arc::new(GateFacts::new(GateConfig {
-        store: Arc::clone(gates) as SharedGates,
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: Default::default(),
-            seen: Window::Turns(16),
-            thinking: ThinkingRetention::Session,
-        },
-        extract: match backend {
-            Backend::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools)),
-            Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-                false, tools,
-            )),
-            Backend::Gemini => {
-                Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(tools))
-            }
-            Backend::Pi => Arc::new(PiExtract::new(tools)),
-        },
-        tools: Arc::new(ExternalEffects),
-        workspace: None,
-    }))
-}
-
 fn failed<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
     move |error| format!("{what}: {error}")
 }
@@ -419,9 +250,17 @@ struct Session {
 impl Session {
     async fn open(backend: Backend, gates: MemoryGates, fresh: bool) -> Result<Self, String> {
         let model = Arc::new(Model::default());
-        let wire = Wire(backend, Arc::clone(&model));
+        let wire = {
+            let model = Arc::clone(&model);
+            scripted(move |_url, body| reply(backend, Arc::clone(&model), body))
+        };
         let gates = MeteredGates::paced(gates, PACE);
-        let facts = gate_facts(backend, &gates);
+        let facts = gate_facts_with(
+            backend,
+            Arc::clone(&gates) as SharedGates,
+            Arc::new(ExternalEffects),
+            vec![TOOL.to_owned()],
+        );
         let tools = Tools::builder()
             .without_defaults()
             .tool(nanocode::FunctionTool::new(
@@ -432,96 +271,18 @@ impl Session {
             ))
             .build()
             .map_err(failed("tools"))?;
-        let builder = Nanocode::builder(crate::context())
-            .runner_management(false)
-            .workspace(std::env::temp_dir())
-            .tools(tools)
-            .gates(Arc::clone(&facts));
-        let runtime = match backend {
-            Backend::Claude => {
-                let client = ClaudeClient::messages_api(
-                    BASE_URL,
-                    "sk-sim",
-                    Duration::from_secs(10),
-                    Duration::from_secs(600),
-                )
-                .map_err(failed("claude client"))?
-                .with_transport(wire);
-                builder.claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
-            }
-            Backend::Codex => {
-                let client =
-                    nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                        .api_base_url(BASE_URL)
-                        .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                        .http_layer(wire)
-                        .model(nanocode::codex::Model::Luna)
-                        .store(false)
-                        .build()
-                        .map_err(failed("codex client"))?;
-                builder.openai(nanocode::CodexHarness::new(client).direct_tools_for(|_| true))
-            }
-            Backend::Gemini => builder.google(
-                nanocode::antigravity::AntigravityHarness::new()
-                    .direct_tools_for(|_| true)
-                    .endpoint(nanocode::antigravity::Endpoint {
-                        base_url: BASE_URL.into(),
-                        auth: nanocode::antigravity::Auth::ApiKey("sim".into()),
-                        user_agent: "sim".into(),
-                        route: nanocode::antigravity::Route::GeminiApi,
-                        notice: None,
-                    })
-                    .sender(Arc::new(wire))
-                    .app_data("/workspace"),
-            ),
-            Backend::Pi => builder.pi(PiHarness::new()
-                .anthropic(AnthropicEndpoint {
-                    base_url: BASE_URL.into(),
-                    api_key: Some("sk-sim".into()),
-                    subscription: false,
-                })
-                .anthropic_sender(Arc::new(wire))),
-        }
-        .build()
-        .map_err(failed("runtime"))?;
-        let opened = match (fresh, backend) {
-            (false, _) => runtime.open_session(SESSION).await,
-            (true, Backend::Claude) => {
-                runtime
-                    .spawn()
-                    .session_id(SESSION)
-                    .backend::<nanocode::Claude>()
-                    .model(nanocode::ClaudeModel::Haiku55)
-                    .build()
-                    .await
-            }
-            (true, Backend::Codex) => {
-                runtime
-                    .spawn()
-                    .session_id(SESSION)
-                    .backend::<nanocode::Codex>()
-                    .model(nanocode::codex::Model::Luna)
-                    .build()
-                    .await
-            }
-            (true, Backend::Gemini) => {
-                runtime
-                    .spawn()
-                    .session_id(SESSION)
-                    .backend::<crate::antigravitydurable::Gemini>()
-                    .model(GEMINI_MODEL)
-                    .build()
-                    .await
-            }
-            (true, Backend::Pi) => {
-                runtime
-                    .spawn()
-                    .session_id(SESSION)
-                    .backend::<nanocode::pi::Pi>()
-                    .model(PI_MODEL.to_owned())
-                    .build()
-                    .await
-            }
+        let mut config = RuntimeConfig::new(
+            Durability::Gates(Arc::clone(&facts)),
+            PathBuf::from("/workspace"),
+        );
+        config.tools = Some(tools);
+        config.direct_tools = Some(true);
+        config.codex_store = Some(false);
+        config.pi_model = PI_MODEL.to_owned();
+        let runtime = build_runtime(backend, wire, config)?;
+        let opened = match fresh {
+            false => runtime.open_session(SESSION).await,
+            true => spawn_default(&runtime, backend, SESSION).await,
         };
         let (agent, events) = opened.map_err(failed("open"))?;
         drop(events);
@@ -1079,7 +840,7 @@ fn epoch(
     }
 }
 
-fn run_checks(
+pub(crate) fn run_checks(
     seed: u64,
     mutation: QueuedPromptMutation,
 ) -> Result<(u64, QueuedPromptStats), String> {
@@ -1103,69 +864,5 @@ fn run_checks(
     match wrong.is_empty() {
         true => Ok((digest, stats)),
         false => Err(wrong.join(" | ")),
-    }
-}
-
-pub fn judge(
-    seed: u64,
-    mutation: QueuedPromptMutation,
-    twice: bool,
-    verbose: bool,
-    totals: &mut QueuedPromptStats,
-) -> Option<String> {
-    let (digest, stats) = match run_checks(seed, mutation) {
-        Ok(first) => first,
-        Err(error) => return Some(format!("queued_prompt :: {error}")),
-    };
-    totals.add(&stats);
-    if verbose {
-        println!("seed {seed} digest {digest:016x} queued_prompt stats={stats:?}");
-    }
-    if !twice {
-        return None;
-    }
-    match run_checks(seed, mutation) {
-        Ok((second, _)) if second == digest => None,
-        Ok((second, _)) => Some(format!(
-            "queued_prompt :: nondeterminism: digest {digest:016x} then {second:016x}"
-        )),
-        Err(error) => Some(format!("queued_prompt :: {error}")),
-    }
-}
-
-pub fn replay(seed: u64, mutation: QueuedPromptMutation) -> String {
-    let mut command = format!("nanocode-sim --scenario queued_prompt --seed {seed}");
-    if mutation != QueuedPromptMutation::None {
-        command.push_str(" --mutation ");
-        command.push_str(mutation.name());
-    }
-    command
-}
-
-pub fn report(
-    seeds: &Range<u64>,
-    passed: u64,
-    failed: u64,
-    twice: bool,
-    mutation: QueuedPromptMutation,
-    totals: &QueuedPromptStats,
-) -> ExitCode {
-    println!(
-        "RESULT seeds={}..{} scenario=queued_prompt mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
-        seeds.start,
-        seeds.end,
-        mutation.name()
-    );
-    match mutation {
-        QueuedPromptMutation::None if failed == 0 => ExitCode::SUCCESS,
-        QueuedPromptMutation::None => ExitCode::FAILURE,
-        _ if failed > 0 => {
-            println!("MUTATION {} caught by {failed} seeds", mutation.name());
-            ExitCode::SUCCESS
-        }
-        _ => {
-            println!("MUTATION {} NOT caught", mutation.name());
-            ExitCode::FAILURE
-        }
     }
 }

@@ -1,4 +1,4 @@
-use std::{ops::Range, process::ExitCode, sync::Arc};
+use std::sync::Arc;
 
 use nanocode::{
     ForkRequest, HarnessFamily, ModelSelection, Nanocode, NanocodeError, PromptRequest, Tools,
@@ -68,18 +68,6 @@ impl ForkTransientMutation {
             Self::PiPersists => "pi_transient_fork_persists",
             Self::PiChangesCacheKey => "pi_transient_fork_changes_cache_key",
         }
-    }
-
-    pub fn names() -> String {
-        Self::ALL
-            .iter()
-            .map(|entry| entry.name())
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|entry| entry.name() == raw)
     }
 
     fn apply(self) {
@@ -548,7 +536,7 @@ fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<usize, String
     }
 }
 
-fn run_checks(
+pub(crate) fn run_checks(
     seed: u64,
     mutation: ForkTransientMutation,
 ) -> Result<(u64, ForkTransientStats), String> {
@@ -579,69 +567,5 @@ fn run_checks(
         Ok((digest, stats))
     } else {
         Err(wrong.join(" | "))
-    }
-}
-
-pub fn judge(
-    seed: u64,
-    mutation: ForkTransientMutation,
-    twice: bool,
-    verbose: bool,
-    totals: &mut ForkTransientStats,
-) -> Option<String> {
-    let (digest, stats) = match run_checks(seed, mutation) {
-        Ok(first) => first,
-        Err(error) => return Some(format!("fork_transient :: {error}")),
-    };
-    totals.add(&stats);
-    if verbose {
-        println!("seed {seed} digest {digest:016x} fork_transient stats={stats:?}");
-    }
-    if !twice {
-        return None;
-    }
-    match run_checks(seed, mutation) {
-        Ok((second, _)) if second == digest => None,
-        Ok((second, _)) => Some(format!(
-            "fork_transient :: nondeterminism: digest {digest:016x} then {second:016x}"
-        )),
-        Err(error) => Some(format!("fork_transient :: {error}")),
-    }
-}
-
-pub fn replay(seed: u64, mutation: ForkTransientMutation) -> String {
-    let mut command = format!("nanocode-sim --scenario fork_transient --seed {seed}");
-    if mutation != ForkTransientMutation::None {
-        command.push_str(" --mutation ");
-        command.push_str(mutation.name());
-    }
-    command
-}
-
-pub fn report(
-    seeds: &Range<u64>,
-    passed: u64,
-    failed: u64,
-    twice: bool,
-    mutation: ForkTransientMutation,
-    totals: &ForkTransientStats,
-) -> ExitCode {
-    println!(
-        "RESULT seeds={}..{} scenario=fork_transient mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
-        seeds.start,
-        seeds.end,
-        mutation.name()
-    );
-    match mutation {
-        ForkTransientMutation::None if failed == 0 => ExitCode::SUCCESS,
-        ForkTransientMutation::None => ExitCode::FAILURE,
-        _ if failed > 0 => {
-            println!("MUTATION {} caught by {failed} seeds", mutation.name());
-            ExitCode::SUCCESS
-        }
-        _ => {
-            println!("MUTATION {} NOT caught", mutation.name());
-            ExitCode::FAILURE
-        }
     }
 }

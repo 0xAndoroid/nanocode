@@ -51,6 +51,7 @@ pub enum WireResponse {
     Sse(String),
     SseWithId(String, &'static str),
     Rejected(Value),
+    Status(StatusCode, Value),
     Split {
         head: String,
         on_head: Box<dyn FnOnce() + Send>,
@@ -86,6 +87,9 @@ impl WireResponse {
             Self::Rejected(error) => {
                 claude_response(StatusCode::BAD_REQUEST, json_headers(), error.to_string())
             }
+            Self::Status(status, error) => {
+                claude_response(status, json_headers(), error.to_string())
+            }
             Self::Split {
                 head,
                 on_head,
@@ -105,6 +109,7 @@ impl WireResponse {
                 http_response(StatusCode::OK, event_stream_with_id(id), sse)
             }
             Self::Rejected(error) => rejected(error),
+            Self::Status(status, error) => http_response(status, json_headers(), error.to_string()),
             Self::Split {
                 head,
                 on_head,
@@ -549,12 +554,17 @@ pub fn claude_client_with_timeout(
 pub fn openai_client(
     layer: impl nanocode::http::Layer + 'static,
     model: nanocode::codex::Model,
+    store: Option<bool>,
 ) -> Result<nanocode::OpenAi, String> {
-    nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+    let mut builder = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
         .api_base_url(BASE_URL)
         .transport(nanocode::codex::transport::ResponsesTransport::Https)
         .http_layer(layer)
-        .model(model)
+        .model(model);
+    if let Some(store) = store {
+        builder = builder.store(store);
+    }
+    builder
         .build()
         .map_err(|error| format!("openai client: {error}"))
 }
@@ -632,6 +642,7 @@ pub struct RuntimeConfig {
     pub direct_tools: Option<bool>,
     pub claude: Option<Box<dyn FnOnce(nanocode::ClaudeHarness) -> nanocode::ClaudeHarness>>,
     pub codex_model: nanocode::codex::Model,
+    pub codex_store: Option<bool>,
     pub gemini_app_data: PathBuf,
     pub pi_model: String,
     pub pi_openai: bool,
@@ -651,6 +662,7 @@ impl RuntimeConfig {
             direct_tools: None,
             claude: None,
             codex_model: nanocode::codex::Model::Luna,
+            codex_store: None,
             gemini_app_data,
             pi_model: CLAUDE_MODEL.to_owned(),
             pi_openai: false,
@@ -700,7 +712,7 @@ where
             builder.claude(harness).build()
         }
         Backend::Codex => {
-            let openai = openai_client(transport, config.codex_model)?;
+            let openai = openai_client(transport, config.codex_model, config.codex_store)?;
             let mut harness = nanocode::CodexHarness::new(openai);
             if let Some(direct) = direct {
                 harness = harness.direct_tools_for(move |_| direct);

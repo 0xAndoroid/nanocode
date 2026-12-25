@@ -1,10 +1,6 @@
-use std::{
-    ops::Range,
-    process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use nanocode::{Agent, AgentEvents, Nanocode, NanocodeError, PromptRequest};
@@ -64,18 +60,6 @@ impl ReopenModelMutation {
             Self::AntigravityKeepsRecordedModel => "antigravity_keeps_recorded_model",
             Self::PiKeepsRecordedModel => "pi_keeps_recorded_model",
         }
-    }
-
-    pub fn names() -> String {
-        Self::ALL
-            .iter()
-            .map(|entry| entry.name())
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|entry| entry.name() == raw)
     }
 
     fn apply(self) {
@@ -375,7 +359,10 @@ fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<(Ran, usize),
     }
 }
 
-fn run_checks(seed: u64, mutation: ReopenModelMutation) -> Result<(u64, ReopenModelStats), String> {
+pub(crate) fn run_checks(
+    seed: u64,
+    mutation: ReopenModelMutation,
+) -> Result<(u64, ReopenModelStats), String> {
     mutation.apply();
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
@@ -407,69 +394,5 @@ fn run_checks(seed: u64, mutation: ReopenModelMutation) -> Result<(u64, ReopenMo
         Ok((digest, stats))
     } else {
         Err(wrong.join(" | "))
-    }
-}
-
-pub fn judge(
-    seed: u64,
-    mutation: ReopenModelMutation,
-    twice: bool,
-    verbose: bool,
-    totals: &mut ReopenModelStats,
-) -> Option<String> {
-    let (digest, stats) = match run_checks(seed, mutation) {
-        Ok(first) => first,
-        Err(error) => return Some(format!("reopen_model :: {error}")),
-    };
-    totals.add(&stats);
-    if verbose {
-        println!("seed {seed} digest {digest:016x} reopen_model stats={stats:?}");
-    }
-    if !twice {
-        return None;
-    }
-    match run_checks(seed, mutation) {
-        Ok((second, _)) if second == digest => None,
-        Ok((second, _)) => Some(format!(
-            "reopen_model :: nondeterminism: digest {digest:016x} then {second:016x}"
-        )),
-        Err(error) => Some(format!("reopen_model :: {error}")),
-    }
-}
-
-pub fn replay(seed: u64, mutation: ReopenModelMutation) -> String {
-    let mut command = format!("nanocode-sim --scenario reopen_model --seed {seed}");
-    if mutation != ReopenModelMutation::None {
-        command.push_str(" --mutation ");
-        command.push_str(mutation.name());
-    }
-    command
-}
-
-pub fn report(
-    seeds: &Range<u64>,
-    passed: u64,
-    failed: u64,
-    twice: bool,
-    mutation: ReopenModelMutation,
-    totals: &ReopenModelStats,
-) -> ExitCode {
-    println!(
-        "RESULT seeds={}..{} scenario=reopen_model mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
-        seeds.start,
-        seeds.end,
-        mutation.name()
-    );
-    match mutation {
-        ReopenModelMutation::None if failed == 0 => ExitCode::SUCCESS,
-        ReopenModelMutation::None => ExitCode::FAILURE,
-        _ if failed > 0 => {
-            println!("MUTATION {} caught by {failed} seeds", mutation.name());
-            ExitCode::SUCCESS
-        }
-        _ => {
-            println!("MUTATION {} NOT caught", mutation.name());
-            ExitCode::FAILURE
-        }
     }
 }
