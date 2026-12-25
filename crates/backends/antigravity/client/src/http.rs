@@ -13,10 +13,8 @@ use nanocode_http::layer::{Request, RequestBody, Sender};
 use nanocode_sync::StreamExt;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 pub const USER_AGENT_GATEWAY: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=gateway)";
@@ -893,66 +891,11 @@ pub enum StreamEvent<'a> {
     },
 }
 
-pub struct RequestBudget {
-    remaining: AtomicU32,
-}
-
-impl RequestBudget {
-    #[must_use]
-    pub const fn new(limit: NonZeroU32) -> Self {
-        Self {
-            remaining: AtomicU32::new(limit.get()),
-        }
-    }
-
-    fn try_acquire(&self) -> bool {
-        self.remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-    }
-}
-
-struct BudgetedSender {
-    inner: Arc<dyn Sender>,
-    budget: Arc<RequestBudget>,
-}
-
-impl Sender for BudgetedSender {
-    fn send_once(&self, request: Request) -> SendFuture<'_> {
-        self.dispatch(request, true)
-    }
-
-    fn send(&self, request: Request) -> SendFuture<'_> {
-        self.dispatch(request, false)
-    }
-}
-
-type SendFuture<'a> = nanocode_http::layer::BoxFuture<
-    'a,
-    Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
->;
-
-impl BudgetedSender {
-    fn dispatch(&self, request: Request, once: bool) -> SendFuture<'_> {
-        if self.budget.try_acquire() {
-            return if once {
-                self.inner.send_once(request)
-            } else {
-                self.inner.send(request)
-            };
-        }
-        Box::pin(async {
-            Err(nanocode_http::layer::Error::new("model request budget exhausted").unsent(true))
-        })
-    }
-}
-
 #[derive(Clone)]
 pub struct Client {
     endpoint: Endpoint,
     sender: Arc<dyn Sender>,
     retry: RetryPolicy,
-    budget: Option<Arc<RequestBudget>>,
     subscription_session: Option<String>,
 }
 
@@ -963,6 +906,12 @@ enum GenerateKind {
     Agent,
     WebSearch,
 }
+
+#[cfg(not(target_family = "wasm"))]
+type SendFuture<'a> = nanocode_http::layer::BoxFuture<
+    'a,
+    Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
+>;
 
 #[cfg(not(target_family = "wasm"))]
 struct NativeSender(nanocode_http::Client);
@@ -1001,7 +950,6 @@ impl Client {
             endpoint,
             sender,
             retry: RetryPolicy::default(),
-            budget: None,
             subscription_session,
         }
     }
@@ -1039,22 +987,6 @@ impl Client {
     pub const fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
         self
-    }
-
-    #[must_use]
-    pub fn with_request_budget(mut self, budget: Arc<RequestBudget>) -> Self {
-        self.sender = Arc::new(BudgetedSender {
-            inner: self.sender,
-            budget: Arc::clone(&budget),
-        });
-        self.budget = Some(budget);
-        self
-    }
-
-    pub fn budget_exhausted(&self) -> bool {
-        self.budget
-            .as_ref()
-            .is_some_and(|budget| budget.remaining.load(Ordering::Relaxed) == 0)
     }
 
     pub const fn endpoint(&self) -> &Endpoint {

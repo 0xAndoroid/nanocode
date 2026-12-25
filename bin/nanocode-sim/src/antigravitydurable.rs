@@ -1,4 +1,3 @@
-mod budget;
 mod cancel;
 mod clearing;
 mod close;
@@ -145,8 +144,6 @@ pub enum AntigravityMutation {
     ReadImageStructuredDropped,
     ReadPdfDropped,
     NestedPdfHidden,
-    RequestBudgetIgnored,
-    BudgetExhaustedRetryable,
     FactsPersistAdvances,
     PreparedTailDropped,
     TailTurnsUnmarked,
@@ -182,7 +179,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 102] = [
+    const ALL: [Self; 100] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -251,8 +248,6 @@ impl AntigravityMutation {
         Self::ReadImageStructuredDropped,
         Self::ReadPdfDropped,
         Self::NestedPdfHidden,
-        Self::RequestBudgetIgnored,
-        Self::BudgetExhaustedRetryable,
         Self::FactsPersistAdvances,
         Self::PreparedTailDropped,
         Self::TailTurnsUnmarked,
@@ -363,8 +358,6 @@ impl AntigravityMutation {
             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
             Self::ReadPdfDropped => "antigravity_read_pdf_dropped",
             Self::NestedPdfHidden => "antigravity_nested_pdf_hidden",
-            Self::RequestBudgetIgnored => "antigravity_request_budget_ignored",
-            Self::BudgetExhaustedRetryable => "antigravity_budget_exhausted_retryable",
             Self::FactsPersistAdvances => "antigravity_facts_persist_advances",
             Self::PreparedTailDropped => "antigravity_prepared_tail_dropped",
             Self::TailTurnsUnmarked => "antigravity_tail_turns_unmarked",
@@ -412,8 +405,6 @@ impl AntigravityMutation {
             Self::RevisionForgotten => Production::RevisionForgotten,
             Self::OriginMissing => Production::OriginMissing,
             Self::CompactionOriginMissing => Production::CompactionOriginMissing,
-            Self::RequestBudgetIgnored => Production::RequestBudgetIgnored,
-            Self::BudgetExhaustedRetryable => Production::BudgetExhaustedRetryable,
             Self::FactsPersistAdvances => Production::FactsPersistAdvances,
             Self::PreparedTailDropped => Production::TailDropped,
             Self::TailTurnsUnmarked => Production::TailTurnsUnmarked,
@@ -659,8 +650,6 @@ impl AntigravityMutation {
             | Self::ReadImageStructuredDropped
             | Self::ReadPdfDropped
             | Self::NestedPdfHidden
-            | Self::RequestBudgetIgnored
-            | Self::BudgetExhaustedRetryable
             | Self::FactsPersistAdvances
             | Self::PreparedTailDropped
             | Self::TailTurnsUnmarked
@@ -1860,12 +1849,6 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     wrong.extend(errors);
     let (calls, errors) = retry::simulate(seed);
     stats.cases += 1;
-    stats.epochs += 1;
-    stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
-    wrong.extend(errors);
-    let (calls, errors) = budget::simulate(seed);
-    stats.cases += 3;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());

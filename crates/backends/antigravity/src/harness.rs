@@ -6,11 +6,9 @@ use nanocode_agent_core::{
     BackendId, HarnessFamily, Lineage, ModelSelection, NanocodeError, Result, ServiceTier,
     Thinking, backend::BackendFuture,
 };
-use nanocode_backend_antigravity_client::RequestBudget;
 use nanocode_backend_antigravity_client::{Endpoint, GoogleConfig, RetryPolicy, Sender};
 use nanocode_durability::CheckpointFormat;
 use nanocode_process_contracts::ShellExecutor;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,7 +44,6 @@ pub struct AntigravityHarness {
     endpoint: Option<Endpoint>,
     google: Google,
     retry: Option<RetryPolicy>,
-    max_requests: Option<NonZeroU32>,
     model: Option<String>,
     workspace: Option<Arc<Path>>,
     app_data: Option<std::path::PathBuf>,
@@ -65,7 +62,6 @@ pub struct AntigravityHarness {
 struct Connection {
     sender: Arc<dyn Sender>,
     endpoint: Endpoint,
-    budget: Option<Arc<RequestBudget>>,
 }
 
 impl From<GoogleConfig> for AntigravityHarness {
@@ -104,13 +100,6 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = Some(retry);
-        self
-    }
-
-    #[must_use]
-    pub fn max_requests(mut self, limit: NonZeroU32) -> Self {
-        self.max_requests = Some(limit);
-        self.connection = Arc::default();
         self
     }
 
@@ -346,15 +335,9 @@ impl AntigravityHarness {
         let connection = self
             .connection
             .get_or_try_init(|| async {
-                if self.max_requests.is_some() && self.endpoint.is_none() {
-                    return Err(invalid("a request limit requires a pinned endpoint".into()));
-                }
                 fresh = true;
                 let sender = match self.sender.clone() {
                     Some(sender) => sender,
-                    #[cfg(not(target_family = "wasm"))]
-                    None if self.max_requests.is_some() => Client::bounded_native_sender()
-                        .map_err(|error| invalid(error.to_string()))?,
                     None => native_sender()?,
                 };
                 let endpoint = match self.endpoint.clone() {
@@ -380,21 +363,12 @@ impl AntigravityHarness {
                         .map_err(invalid)?
                     }
                 };
-                let budget = self.max_requests.map(|n| Arc::new(RequestBudget::new(n)));
-                Ok::<_, NanocodeError>(Connection {
-                    sender,
-                    endpoint,
-                    budget,
-                })
+                Ok::<_, NanocodeError>(Connection { sender, endpoint })
             })
             .await?
             .clone();
         let notice = connection.endpoint.notice.clone().filter(|_| fresh);
-        let Connection {
-            sender,
-            endpoint,
-            budget,
-        } = connection;
+        let Connection { sender, endpoint } = connection;
         if endpoint.route.is_vertex() && model.as_str().to_ascii_lowercase().starts_with("claude") {
             return Err(invalid(format!(
                 "{model} on Vertex AI is served by Anthropic's Model Garden publisher (streamRawPredict with the Messages API), not the Gemini generateContent API the antigravity harness speaks; run it with --harness claude and CLAUDE_CODE_USE_VERTEX=1 (ANTHROPIC_VERTEX_PROJECT_ID, CLOUD_ML_REGION), which uses the same Application Default Credentials",
@@ -402,13 +376,7 @@ impl AntigravityHarness {
             )));
         }
         let mut client = Client::new(endpoint, sender);
-        let retry = self.retry.or(budget.is_some().then_some(RetryPolicy::NONE));
-        if let Some(budget) = budget
-            && !crate::sim::mutated(crate::sim::Mutation::RequestBudgetIgnored)
-        {
-            client = client.with_request_budget(budget);
-        }
-        if let Some(retry) = retry {
+        if let Some(retry) = self.retry {
             client = client.with_retry(retry);
         }
         let initial_notice = self.initial_notice(&spec, &settings, services.as_ref());

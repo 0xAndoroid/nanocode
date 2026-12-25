@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -53,7 +52,6 @@ pub struct OpenOptions {
     pub compaction_trigger: Option<u64>,
     pub before_compaction_attempt: Option<super::BeforeAttempt>,
     pub instructions_source: Option<super::InstructionsSource>,
-    pub max_model_requests: Option<NonZeroU32>,
     pub settings: SessionSettings,
     pub image_elision: nanocode::claude::ImageElision,
     pub env: HashMap<String, String>,
@@ -332,11 +330,6 @@ impl OpenOptions {
         google: &GoogleOptions,
     ) -> Result<(EmbedClients, Option<nanocode::antigravity::GoogleConfig>)> {
         let antigravity = model.family().as_str() == nanocode::antigravity::FAMILY;
-        if self.max_model_requests.is_some() && !(antigravity && mode == AuthMode::ApiKey) {
-            return Err(
-                "max_model_requests requires antigravity with api-key authentication".into(),
-            );
-        }
         let pi = model.family().as_str() == nanocode::pi::FAMILY;
         if self.base_url.is_some() && (!pi || mode == AuthMode::Plan) {
             return Err(
@@ -385,12 +378,10 @@ impl OpenOptions {
                     .require_explicit_api_key()?,
             );
         } else if antigravity {
-            let mut harness = nanocode::antigravity::AntigravityHarness::new()
-                .app_data(self.home.join("antigravity"));
-            if let Some(limit) = self.max_model_requests {
-                harness = harness.max_requests(limit);
-            }
-            clients.antigravity = Some(harness);
+            clients.antigravity = Some(
+                nanocode::antigravity::AntigravityHarness::new()
+                    .app_data(self.home.join("antigravity")),
+            );
         }
         if let Some(dispatch) = &self.mcp {
             clients = clients.mcp_dispatch(dispatch.clone());

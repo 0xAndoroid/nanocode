@@ -511,8 +511,6 @@ default_table='
 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
 1 canary_antigravity_read_pdf_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_pdf_dropped
 1 canary_antigravity_nested_pdf_hidden canary:8 --scenario antigravity_durable --mutation antigravity_nested_pdf_hidden
-1 canary_antigravity_request_budget_ignored canary:8 --scenario antigravity_durable --mutation antigravity_request_budget_ignored
-1 canary_antigravity_budget_exhausted_retryable canary:8 --scenario antigravity_durable --mutation antigravity_budget_exhausted_retryable
 1 canary_antigravity_facts_persist_advances canary:8 --scenario antigravity_durable --mutation antigravity_facts_persist_advances
 1 canary_antigravity_prepared_tail_dropped canary:8 --scenario antigravity_durable --mutation antigravity_prepared_tail_dropped
 1 canary_antigravity_tail_turns_unmarked canary:8 --scenario antigravity_durable --mutation antigravity_tail_turns_unmarked

@@ -99,8 +99,6 @@ pub enum Mutation {
     SettingsChangeKeepsPin,
     TransientForkOwnIdentity,
     TransientForkWritesLogs,
-    RequestBudgetIgnored,
-    BudgetExhaustedRetryable,
     FactsPersistAdvances,
     TailDropped,
     TailTurnsUnmarked,
