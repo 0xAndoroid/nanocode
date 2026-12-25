@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::PathBuf, sync::Arc};
 
 use crate::{
@@ -93,9 +95,17 @@ pub(super) fn install(
     let guard = Arc::new(RuntimeGuard {
         control: runtime.control(),
         #[cfg(not(target_family = "wasm"))]
-        cancel_on_drop: !tools.has_code_mode_host(),
+        owes_cancel: AtomicBool::new(!tools.has_code_mode_host()),
     });
     let mut native = ClaudeTools::new();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let owed = Arc::clone(&guard);
+        native.shutdown_cancel.push(Arc::new(move || {
+            let guard = Arc::clone(&owed);
+            Box::pin(async move { guard.cancel().await })
+        }));
+    }
     if cfg!(target_family = "wasm") || tools.has_code_mode_host() {
         let shutdown = Arc::clone(&guard);
         native = native.adapter_shutdown(move || {
@@ -732,13 +742,27 @@ enum Call {
 struct RuntimeGuard {
     control: nanocode_tool_host::runtime::ToolRuntimeControl,
     #[cfg(not(target_family = "wasm"))]
-    cancel_on_drop: bool,
+    owes_cancel: AtomicBool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl RuntimeGuard {
+    async fn cancel(&self) {
+        if !self.owes_cancel.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::ShutdownCancelHeld) {
+            crate::sim::hold_cancel(self.control.clone());
+            return;
+        }
+        self.control.cancel().await;
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for RuntimeGuard {
     fn drop(&mut self) {
-        if !self.cancel_on_drop {
+        if !*self.owes_cancel.get_mut() {
             return;
         }
         let control = self.control.clone();

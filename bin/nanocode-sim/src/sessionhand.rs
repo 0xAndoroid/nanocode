@@ -2,7 +2,8 @@ mod stage;
 
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
-use nanocode::CodeModeExecutors;
+use nanocode::{CodeModeExecutors, claude::sim::Mutation as Claude};
+use nanocode_agent_core::backend::sim::Mutation as Agent;
 use nanocode_agent_host::sim::Mutation as AgentHost;
 use nanocode_code_mode::{
     ToolContext,
@@ -37,6 +38,8 @@ enum Broken {
     ToolRuntime(ToolRuntime),
     Embed(Embed),
     AgentHost(AgentHost),
+    Agent(Agent),
+    Claude(Claude),
 }
 
 const MUTATIONS: &[(&str, &[Broken])] = &[
@@ -119,6 +122,14 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
         "first_listener_kept",
         &[Broken::AgentHost(AgentHost::FirstListenerKept)],
     ),
+    (
+        "reopen_detaches_shutdown",
+        &[Broken::Agent(Agent::ReopenDetachesShutdown)],
+    ),
+    (
+        "shutdown_cancel_held",
+        &[Broken::Claude(Claude::ShutdownCancelHeld)],
+    ),
 ];
 
 pub fn names() -> String {
@@ -135,6 +146,8 @@ fn apply(broken: &[Broken]) {
     nanocode_tool_runtime::remote::sim::mutate(ToolRuntime::None);
     nanocode_embed::sim::mutate(Embed::None);
     nanocode_agent_host::sim::mutate(AgentHost::None);
+    nanocode_agent_core::backend::sim::mutate(Agent::None);
+    nanocode::claude::sim::mutate(Claude::None);
     for broken in broken {
         match broken {
             Broken::CodeMode(mutation) => nanocode_code_mode::sim::mutate(*mutation),
@@ -144,6 +157,8 @@ fn apply(broken: &[Broken]) {
             }
             Broken::Embed(mutation) => nanocode_embed::sim::mutate(*mutation),
             Broken::AgentHost(mutation) => nanocode_agent_host::sim::mutate(*mutation),
+            Broken::Agent(mutation) => nanocode_agent_core::backend::sim::mutate(*mutation),
+            Broken::Claude(mutation) => nanocode::claude::sim::mutate(*mutation),
         }
     }
 }
@@ -499,7 +514,20 @@ async fn reopened_after_a_provider_failure(harness: Harness) -> Checked {
     let id = session.id().to_owned();
     stage.close(session).await?;
     let mut session = stage.open(&machine.serve(TWO).await?, Some(id)).await?;
-    stage.turn(&mut session, "after the failure").await?;
+    let marker = machine.marker();
+    let call = stage.hold_next(Move::Call(stage.running(&format!(
+        "true; echo $$ > {}; sleep 6; echo reopened",
+        marker.display()
+    ))));
+    let sent = stage.sent();
+    let turn = stage
+        .start_gated(&mut session)
+        .await
+        .map_err(|error| format!("start a gated turn: {error}"))?;
+    call.asked().await;
+    nanocode::claude::sim::held_cancels().await;
+    call.release();
+    stage.settled(turn).await?;
     let named = stage
         .last()
         .matches(&format!("Hands connected: {TWO} "))
@@ -507,6 +535,31 @@ async fn reopened_after_a_provider_failure(harness: Harness) -> Checked {
     require(named == 1, || {
         format!("{TWO} is named {named} times after a provider failure")
     })?;
+    require(marker.exists(), || {
+        format!(
+            "the command after a provider failure did not run: {}",
+            stage.answer()
+        )
+    })?;
+    require(stage.sent() == sent + 2, || {
+        format!(
+            "the turn after a provider failure sent {} requests",
+            stage.sent() - sent
+        )
+    })?;
+    ended(&pid(&marker)?).await?;
+    let receipts = session
+        .drain_foreground()
+        .await
+        .map_err(|error| format!("drain after a provider failure: {error}"))?;
+    let outputs = receipts
+        .iter()
+        .map(|receipt| receipt.output.as_str())
+        .collect::<Vec<_>>();
+    require(
+        matches!(outputs[..], [output] if output.contains("reopened")),
+        || format!("the drain after a provider failure returned {outputs:?}"),
+    )?;
     stage.close(session).await
 }
 

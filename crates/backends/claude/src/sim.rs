@@ -205,9 +205,27 @@ pub enum Mutation {
     StoredBodyOutlivesCut,
     QueuedPromptWritten,
     LateEndKeepsSteers,
+    ShutdownCancelHeld,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+#[cfg(not(target_family = "wasm"))]
+static HELD_CANCELS: std::sync::LazyLock<
+    nanocode_sync::Atom<Vec<nanocode_tool_host::runtime::ToolRuntimeControl>>,
+> = std::sync::LazyLock::new(nanocode_sync::Atom::default);
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn hold_cancel(control: nanocode_tool_host::runtime::ToolRuntimeControl) {
+    HELD_CANCELS.update(|held| held.push(control.clone()));
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub async fn held_cancels() {
+    for control in HELD_CANCELS.update(std::mem::take) {
+        control.cancel().await;
+    }
+}
 
 #[doc(hidden)]
 pub use crate::agent::images::{evict_images_counts_for_sim, evict_images_for_sim};

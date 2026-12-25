@@ -615,6 +615,7 @@ pub struct ClaudeTools {
     custom_tool_search: bool,
     adapter_cleanup: Vec<ToolCleanup>,
     pub(crate) adapter_shutdown: Vec<ToolCleanup>,
+    pub(crate) shutdown_cancel: Vec<ToolCleanup>,
     pub(crate) code_turn_cleanup: Vec<CodeTurnCleanup>,
     pub(crate) code_turn_preempt: Vec<ToolCleanup>,
     pub(crate) code_turn_settle: Vec<ToolCleanup>,
@@ -669,6 +670,7 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
             }
             self.adapter_shutdown.extend(replacement.adapter_shutdown);
             self.shared_shutdown = replacement.shared_shutdown;
+            self.shutdown_cancel = replacement.shutdown_cancel;
             self.shared_tool_names = replacement.shared_tool_names;
             self.code_turn_cleanup = replacement.code_turn_cleanup;
             self.code_turn_preempt = replacement.code_turn_preempt;
@@ -4507,6 +4509,7 @@ struct State {
     tool_runtime: Option<Arc<nanocode_tool_host::runtime::ToolRuntime>>,
     adapter_cleanup: Vec<ToolCleanup>,
     adapter_shutdown: Vec<ToolCleanup>,
+    shutdown_cancel: Vec<ToolCleanup>,
     code_turn_cleanup: Vec<CodeTurnCleanup>,
     code_turn_preempt: Vec<ToolCleanup>,
     code_turn_settle: Vec<ToolCleanup>,

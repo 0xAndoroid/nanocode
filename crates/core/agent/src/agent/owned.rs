@@ -251,12 +251,17 @@ impl Shared {
         self.probe.store(agent.ownership.clone().map(Arc::new));
         self.life.turn(Life::Stale, Life::Live);
         forward_events(agent_events, self.events.clone());
+        let (stopped, shutdown) = nanocode_sync::oneshot::channel();
         spawn_detached(async move {
             let _ = previous.shutdown().await;
+            let _ = stopped.send(());
         });
         let mut turns = self.interrupted.resumable(agent.interrupted.take_turns());
         let Some(retry) = retry else {
             self.interrupted.replace(turns);
+            if !mutated(Mutation::ReopenDetachesShutdown) {
+                let _ = shutdown.await;
+            }
             return Ok(backend);
         };
         let mut prompts = Vec::with_capacity(turns.len());

@@ -172,6 +172,8 @@ default_table='
 1 canary_session_hand_ended_only_by_failure canary --scenario session_hand --mutation ended_only_by_failure
 1 canary_session_hand_ended_only_by_disconnect canary --scenario session_hand --mutation ended_only_by_disconnect
 1 canary_session_hand_first_listener_kept canary --scenario session_hand --mutation first_listener_kept
+1 canary_session_hand_reopen_detaches_shutdown canary --scenario session_hand --mutation reopen_detaches_shutdown
+1 canary_session_hand_shutdown_cancel_held canary --scenario session_hand --mutation shutdown_cancel_held
 1 shell_memory pass --scenario shell_memory
 1 canary_shell_memory_own_budget canary --scenario shell_memory --mutation own_budget
 # archive_drops_events: TurnLog-only (--policy turnlog); GateLog is the only durability design.

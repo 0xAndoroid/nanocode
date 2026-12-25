@@ -197,7 +197,7 @@ pub(super) fn shutdown(this: &Driver) -> BackendFuture<Result<()>> {
             ticket.receipt().await;
         }
         let admitted = Arc::clone(&state);
-        state
+        let stopped = state
             .session()
             .admit(move || {
                 Box::pin(async move {
@@ -232,7 +232,11 @@ pub(super) fn shutdown(this: &Driver) -> BackendFuture<Result<()>> {
                 })
             })
             .await
-            .and_then(std::convert::identity)
+            .and_then(std::convert::identity);
+        for cancel in &state.shutdown_cancel {
+            cancel().await;
+        }
+        stopped
     })
 }
 

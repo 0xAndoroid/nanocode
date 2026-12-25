@@ -109,6 +109,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let mut custom_tool_search = false;
     let mut adapter_cleanup = Vec::new();
     let mut adapter_shutdown = Vec::new();
+    let mut shutdown_cancel = Vec::new();
     let mut code_turn_cleanup = Vec::new();
     let mut code_turn_preempt = Vec::new();
     let mut code_turn_settle = Vec::new();
@@ -142,6 +143,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         builder.tools_ready.extend(native.tools_ready);
         adapter_cleanup.extend(native.adapter_cleanup);
         adapter_shutdown.extend(native.adapter_shutdown);
+        shutdown_cancel.extend(native.shutdown_cancel);
         code_turn_cleanup.extend(native.code_turn_cleanup);
         code_turn_preempt.extend(native.code_turn_preempt);
         code_turn_settle.extend(native.code_turn_settle);
@@ -351,6 +353,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             custom_tool_search: false,
             adapter_cleanup: Vec::new(),
             adapter_shutdown: Vec::new(),
+            shutdown_cancel: Vec::new(),
             code_turn_cleanup: Vec::new(),
             code_turn_preempt: Vec::new(),
             code_turn_settle: Vec::new(),
@@ -385,6 +388,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         builder.tools_ready.extend(adapted.tools_ready);
         adapter_cleanup.extend(adapted.adapter_cleanup);
         adapter_shutdown.extend(adapted.adapter_shutdown);
+        shutdown_cancel.extend(adapted.shutdown_cancel);
         code_turn_cleanup.extend(adapted.code_turn_cleanup);
         code_turn_preempt.extend(adapted.code_turn_preempt);
         code_turn_settle.extend(adapted.code_turn_settle);
@@ -783,6 +787,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         tools: definitions,
         adapter_cleanup,
         adapter_shutdown,
+        shutdown_cancel,
         code_turn_cleanup,
         code_turn_preempt,
         code_turn_settle,
