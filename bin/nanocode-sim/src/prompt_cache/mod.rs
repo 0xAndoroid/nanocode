@@ -48,6 +48,7 @@ pub enum PromptCacheMutation {
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeEvictUnseenImages,
+    ClaudeApiImageBudgetIgnored,
     ClaudeSubscriptionDropsDefaultOneHourCache,
     ClaudeImageElisionMidTurnSteerMovesBoundary,
     ClaudeImageElisionIncludesRequestOnly,
@@ -153,6 +154,7 @@ impl PromptCacheMutation {
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeEvictUnseenImages,
+        Self::ClaudeApiImageBudgetIgnored,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
         Self::ClaudeImageElisionMidTurnSteerMovesBoundary,
         Self::ClaudeImageElisionIncludesRequestOnly,
@@ -268,6 +270,7 @@ impl PromptCacheMutation {
             Self::ClaudeToolSchemaKeysUncanonicalized => "claude_tool_schema_keys_uncanonicalized",
             Self::ClaudeBlobImageSizeUsesUrlLen => "claude_blob_image_size_uses_url_len",
             Self::ClaudeEvictUnseenImages => "claude_evict_unseen_images",
+            Self::ClaudeApiImageBudgetIgnored => "claude_api_image_budget_ignored",
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
                 "claude_subscription_drops_default_one_hour_cache"
             }
@@ -527,6 +530,11 @@ impl PromptCacheMutation {
             }
             Self::ClaudeEvictUnseenImages => {
                 nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::EvictUnseenImages);
+            }
+            Self::ClaudeApiImageBudgetIgnored => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ApiImageBudgetIgnored,
+                );
             }
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
                 nanocode::claude::sim::mutate(

@@ -111,6 +111,7 @@ pub enum Mutation {
     MediaAsText,
     CompactUnreadToolImage,
     EvictUnseenImages,
+    ApiImageBudgetIgnored,
     StarveImageLoop,
     ReplayRejectedMedia,
     SubscriptionDropsDefaultOneHourCache,

@@ -414,9 +414,12 @@ pub(super) fn request_response<'a>(
         let blob_sizes = images::stored_sizes(&state.images, &cleared.sent).await?;
         let window = request_images(&request.model, state.context_window_tokens);
         let render = Render {
-            images: match client.first_party() {
-                true => window.on_claude_api(),
-                false => window,
+            images: if client.first_party()
+                && !crate::sim::mutated(crate::sim::Mutation::ApiImageBudgetIgnored)
+            {
+                window.on_claude_api()
+            } else {
+                window
             },
             cache,
             profile: client.wire_profile(),

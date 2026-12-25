@@ -2801,7 +2801,7 @@ B={}",
     Ok(())
 }
 
-// 16. claude_blob_image_size_uses_url_len (BlobImageSizeUsesUrlLen), claude_evict_unseen_images (EvictUnseenImages)
+// 16. claude_blob_image_size_uses_url_len (BlobImageSizeUsesUrlLen), claude_evict_unseen_images (EvictUnseenImages), claude_api_image_budget_ignored (ApiImageBudgetIgnored)
 fn check_blob_image_eviction(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -2813,9 +2813,10 @@ fn check_blob_image_eviction(
     let older = "older images dropped together at this point: 1:";
     let unseen =
         "image 1 of 5 that arrived together, of which images 1 to 1 exceeded the limit of 20.0 MiB";
-    let cases: [(&str, &[usize], [&str; 5]); 3] = [
+    let cases: [(&str, &[usize], [&str; 5]); 4] = [
         (SIM, &[1, 4], [older, SHOWN, SHOWN, SHOWN, SHOWN]),
         (SIM, &[5], [unseen, SHOWN, SHOWN, SHOWN, SHOWN]),
+        (API, &[1, 4], [SHOWN; 5]),
         (API, &[5], [SHOWN; 5]),
     ];
     for (base_url, batches, expected) in cases {

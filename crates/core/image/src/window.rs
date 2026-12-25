@@ -4,7 +4,6 @@ use std::ops::Range;
 pub struct ImageWindow {
     images: Option<usize>,
     bytes: Option<usize>,
-    unseen_bytes: Option<usize>,
 }
 
 impl ImageWindow {
@@ -20,19 +19,13 @@ impl ImageWindow {
     const IMAGES_PER_BUDGET: usize = 8;
 
     const fn limited(images: Option<usize>, bytes: Option<usize>) -> Self {
-        Self {
-            images,
-            bytes,
-            unseen_bytes: bytes,
-        }
+        Self { images, bytes }
     }
 
     #[must_use]
     pub const fn on_claude_api(self) -> Self {
         Self {
-            unseen_bytes: Some(
-                Self::CLAUDE_API_REQUEST_BYTES - Self::CLAUDE_API_OTHER_CONTENT_BYTES,
-            ),
+            bytes: Some(Self::CLAUDE_API_REQUEST_BYTES - Self::CLAUDE_API_OTHER_CONTENT_BYTES),
             ..self
         }
     }
@@ -95,9 +88,9 @@ impl ImageWindow {
                     |evicted, _| end - evicted > images,
                 );
             }
-            if let Some(unseen) = self.unseen_bytes {
-                replay.evict_while(sizes, Limit::Bytes(unseen), arrived, |_, bytes| {
-                    bytes > unseen
+            if let Some(budget) = over_budget {
+                replay.evict_while(sizes, Limit::Bytes(budget), arrived, |_, bytes| {
+                    bytes > budget
                 });
             }
         }
@@ -237,13 +230,15 @@ mod tests {
         let ten_mb = 10_000_000;
         let window = ImageWindow::CLAUDE_LONG_CONTEXT.on_claude_api();
 
+        assert_eq!(window.evictions(&[ten_mb; 9], [2, 7]).evicted(), 0);
+
         let seen_then_unseen = window.evictions(&[ten_mb; 11], [2, 9]);
         assert_eq!(seen_then_unseen.evicted(), 2);
         assert_eq!(
             seen_then_unseen
                 .omitted(1, "data:image/png;base64,AAAA")
                 .unwrap(),
-            "[image omitted from this request by the limit of 20.0 MiB of image data; older images dropped together at this point: 2: inline image/png]"
+            "[image omitted from this request by the limit of 91.6 MiB of image data; older images dropped together at this point: 2: inline image/png]"
         );
 
         let oversized = window.evictions(&[ten_mb; 14], [2, 12]);
