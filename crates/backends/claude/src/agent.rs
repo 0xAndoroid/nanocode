@@ -7208,6 +7208,7 @@ impl State {
         spent: &mut Usage,
     ) -> Result<()> {
         let (conversation, cancel, mode) = compaction;
+        let was_fallback = !conversation.fallback_latch.is_main();
         let mut usage = CompactionUsage::new(after_model_call_index);
         usage.start(self, events, conversation, cursor);
         let result =
@@ -7220,6 +7221,9 @@ impl State {
             &result,
         );
         self.emit(events, kind, payload);
+        if result.is_ok() && was_fallback && cursor.prepared {
+            rounds::emit_fallback(self, events, &conversation.fallback_latch, None);
+        }
         let total = usage.total();
         if result.is_ok() || events.attempt_finished() && total != Usage::default() {
             add_usage(spent, &total);
@@ -8444,6 +8448,25 @@ impl State {
         telemetry::finish_compaction(&span, telemetry::elapsed_ns(started), result.as_ref().err());
         result
     }
+    pub(super) fn apply_conversation_model(
+        &self,
+        template: &mut MessagesRequest,
+        conversation: &Conversation,
+    ) {
+        let model = if let Some(fallback) = conversation.fallback_latch.model() {
+            fallback.to_owned()
+        } else if conversation.escalated
+            && let Some(escalation) = &self.escalation
+        {
+            escalation.model.clone()
+        } else {
+            self.model()
+        };
+        if template.model != model {
+            self.retarget_template_model(template, &model);
+        }
+    }
+
     async fn settle_compaction(
         &self,
         context: &mut Conversation,
@@ -8453,7 +8476,9 @@ impl State {
         step: &str,
         usage: &Usage,
     ) -> Result<(String, Option<StagedToolDescription>)> {
+        next.fallback_latch = FallbackLatch::Main;
         let mut candidate = cursor.clone();
+        self.apply_conversation_model(&mut candidate.template, &next);
         let (text, staged) = self.stage_prefix(&mut candidate).await?;
         if matches!(mode, CompactionMode::ContextRecovery) && candidate.size_retry.is_none() {
             candidate.index += 1;

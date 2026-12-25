@@ -71,6 +71,12 @@ impl Continuation for ClaudeFold {
                 ClaudeDecision::Rewound { .. } => {
                     return Err(invalid("source rewound Claude history after the fork cut"));
                 }
+                ClaudeDecision::Course(course)
+                    if course.fallback_latch != target.course.fallback_latch =>
+                {
+                    course.fallback_latch = target.course.fallback_latch.clone();
+                    *raw = to_raw_value(&decision).map_err(invalid)?;
+                }
                 _ => {}
             }
         }
@@ -81,8 +87,10 @@ impl Continuation for ClaudeFold {
 impl ClaudeFold {
     fn standing_seed(&self, target: &Self) -> Result<Vec<ClaudeDecision>> {
         let mut seed = Vec::new();
-        if self.course != target.course {
-            seed.push(ClaudeDecision::Course(self.course.clone()));
+        let mut course = self.course.clone();
+        course.fallback_latch = target.course.fallback_latch.clone();
+        if course != target.course {
+            seed.push(ClaudeDecision::Course(course));
         }
         if self.tasks != target.tasks {
             let tasks = self
@@ -188,4 +196,73 @@ fn renders_first(suffix: &[HistoryFact]) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::FallbackLatch;
+
+    #[test]
+    fn carry_of_latched_source_keeps_compacted_fork_unlatched() {
+        let mut source = ClaudeFold::default();
+        source.course.fallback_latch = FallbackLatch::Latched("claude-opus-4-8".into());
+        source.course.tool_error_streak = 2;
+
+        let target = ClaudeFold::default();
+
+        let seed = source.standing_seed(&target).expect("standing seed");
+        assert_eq!(seed.len(), 1);
+        let ClaudeDecision::Course(seeded) = &seed[0] else {
+            panic!("expected course seed, got {:?}", seed[0]);
+        };
+        assert_eq!(seeded.fallback_latch, FallbackLatch::Main);
+        assert_eq!(seeded.tool_error_streak, 2);
+
+        let mut source_only_latch = ClaudeFold::default();
+        source_only_latch.course.fallback_latch = FallbackLatch::Latched("claude-opus-4-8".into());
+        assert!(
+            source_only_latch
+                .standing_seed(&target)
+                .expect("standing seed")
+                .is_empty(),
+            "a latched-only source emits no course seed onto an unlatched fork"
+        );
+    }
+
+    #[test]
+    fn carry_prepare_strips_source_latch_from_post_cut_course_facts() {
+        let mut source = ClaudeFold::default();
+        source.course.fallback_latch = FallbackLatch::Latched("claude-opus-4-8".into());
+
+        let target = ClaudeFold::default();
+
+        let mut post_cut_course = source.course.clone();
+        post_cut_course.tool_error_streak = 3;
+        let decision = ClaudeDecision::Course(post_cut_course);
+        let mut suffix = vec![Fact::Decision(Decision::Backend(
+            to_raw_value(&decision).expect("encode decision"),
+        ))];
+
+        source
+            .prepare(&target, &mut suffix)
+            .expect("prepare suffix");
+
+        let courses: Vec<crate::durability::ClaudeCourse> = suffix
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::Decision(Decision::Backend(raw)) => Some(raw),
+                Fact::Input(input) if input.kind == InputKind::Harness => Some(&input.value),
+                _ => None,
+            })
+            .filter_map(|raw| serde_json::from_str::<ClaudeDecision>(raw.get()).ok())
+            .filter_map(|dec| match dec {
+                ClaudeDecision::Course(course) => Some(course),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(courses.len(), 1);
+        assert_eq!(courses[0].fallback_latch, FallbackLatch::Main);
+        assert_eq!(courses[0].tool_error_streak, 3);
+    }
 }

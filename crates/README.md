@@ -86,7 +86,7 @@ Neither marker implies visible output. A final reasoning token count alone suppl
 
 The first `model.refusal_fallback` event of each Claude turn restates the current course, including on reopen. Later events in that turn report transitions. Only a refusal transition can carry a `category`.
 
-`main` and `returned` route requests to the selected model. `serving` routes one request to the fallback `model`; `latched` keeps routing subsequent requests there.
+`main` and `returned` route requests to the selected model. `serving` routes one request to the fallback `model`; `latched` keeps routing subsequent requests there until a compaction, fork, or rewind resets the latch to `main`.
 
 ### Text boundaries
 

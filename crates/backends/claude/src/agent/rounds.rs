@@ -2,7 +2,7 @@ use super::*;
 use nanocode_agent_core::events::RefusalFallback;
 use serde_json::json;
 
-fn emit_fallback(
+pub(super) fn emit_fallback(
     state: &State,
     events: &AgentEventPublisher,
     latch: &FallbackLatch,

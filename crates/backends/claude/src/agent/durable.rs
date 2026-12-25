@@ -1460,14 +1460,7 @@ impl State {
         if self.lineage.depth > 0 {
             conversation.fallback_latch = FallbackLatch::Main;
         }
-        if conversation.escalated
-            && let Some(escalation) = &self.escalation
-        {
-            self.retarget_template_model(&mut template, &escalation.model);
-        }
-        if let Some(model) = conversation.fallback_latch.model() {
-            self.retarget_template_model(&mut template, model);
-        }
+        self.apply_conversation_model(&mut template, conversation);
         let kept = self.kept_prefix.get();
         let dynamic = match self.dynamic_tools.is_empty() {
             true => HashSet::new(),
