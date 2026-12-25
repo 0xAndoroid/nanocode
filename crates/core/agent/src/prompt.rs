@@ -58,6 +58,107 @@ pub fn settings_repin(pinned: Option<&str>, live: Option<&str>) -> bool {
     live.is_some_and(|live| pinned != Some(live))
 }
 
+struct Edit {
+    pinned: std::ops::Range<usize>,
+    live: std::ops::Range<usize>,
+}
+
+fn unique_lines<'a>(
+    lines: &[&'a str],
+    range: std::ops::Range<usize>,
+) -> std::collections::HashMap<&'a str, Option<usize>> {
+    let mut unique = std::collections::HashMap::new();
+    for at in range {
+        unique
+            .entry(lines[at])
+            .and_modify(|seen| *seen = None)
+            .or_insert(Some(at));
+    }
+    unique
+}
+
+fn kept_lines(pinned: &[&str], live: &[&str], edit: &Edit) -> Vec<(usize, usize)> {
+    let before = unique_lines(pinned, edit.pinned.clone());
+    let after = unique_lines(live, edit.live.clone());
+    let common = edit
+        .live
+        .clone()
+        .filter_map(|at| {
+            let line = live[at];
+            (*after.get(line)?)?;
+            Some(((*before.get(line)?)?, at))
+        })
+        .collect::<Vec<_>>();
+    let mut ends = Vec::<usize>::new();
+    let mut previous = vec![None; common.len()];
+    for (at, (line, _)) in common.iter().enumerate() {
+        let length = ends.partition_point(|end| common[*end].0 < *line);
+        previous[at] = length.checked_sub(1).map(|shorter| ends[shorter]);
+        if length == ends.len() {
+            ends.push(at);
+        } else {
+            ends[length] = at;
+        }
+    }
+    let mut kept = std::iter::successors(ends.last().copied(), |at| previous[*at])
+        .map(|at| common[at])
+        .collect::<Vec<_>>();
+    kept.reverse();
+    kept
+}
+
+fn edits(pinned: &[&str], live: &[&str]) -> Vec<Edit> {
+    let mut found = Vec::new();
+    let mut pending = vec![Edit {
+        pinned: 0..pinned.len(),
+        live: 0..live.len(),
+    }];
+    while let Some(mut edit) = pending.pop() {
+        let head = pinned[edit.pinned.clone()]
+            .iter()
+            .zip(&live[edit.live.clone()])
+            .take_while(|(pinned, live)| pinned == live)
+            .count();
+        edit.pinned.start += head;
+        edit.live.start += head;
+        let tail = pinned[edit.pinned.clone()]
+            .iter()
+            .rev()
+            .zip(live[edit.live.clone()].iter().rev())
+            .take_while(|(pinned, live)| pinned == live)
+            .count();
+        edit.pinned.end -= tail;
+        edit.live.end -= tail;
+        if edit.pinned.is_empty() && edit.live.is_empty() {
+            continue;
+        }
+        let kept = if sim::mutated(sim::Mutation::NoticeSpansEdits) {
+            Vec::new()
+        } else {
+            kept_lines(pinned, live, &edit)
+        };
+        if kept.is_empty() {
+            found.push(edit);
+            continue;
+        }
+        let mut gaps = Vec::with_capacity(kept.len() + 1);
+        let (mut before, mut after) = (edit.pinned.start, edit.live.start);
+        for (old, new) in kept {
+            gaps.push(Edit {
+                pinned: before..old,
+                live: after..new,
+            });
+            (before, after) = (old + 1, new + 1);
+        }
+        gaps.push(Edit {
+            pinned: before..edit.pinned.end,
+            live: after..edit.live.end,
+        });
+        pending.extend(gaps.into_iter().rev());
+    }
+    found
+}
+
 #[must_use]
 pub fn instructions_changed(pinned: &str, live: &str) -> Option<String> {
     if pinned == live {
@@ -65,30 +166,36 @@ pub fn instructions_changed(pinned: &str, live: &str) -> Option<String> {
     }
     let pinned = pinned.lines().collect::<Vec<_>>();
     let live = live.lines().collect::<Vec<_>>();
-    let head = pinned
-        .iter()
-        .zip(&live)
-        .take_while(|(pinned, live)| pinned == live)
-        .count();
-    let tail = pinned[head..]
-        .iter()
-        .rev()
-        .zip(live[head..].iter().rev())
-        .take_while(|(pinned, live)| pinned == live)
-        .count();
-    let added = live[head..live.len() - tail].join("\n");
-    let removed = pinned[head..pinned.len() - tail].join("\n");
-    Some(match (added.trim().is_empty(), removed.trim().is_empty()) {
-        (false, true) => format!("{INSTRUCTIONS_CHANGED}:\n{}", added.trim()),
-        (false, false) => format!(
-            "{INSTRUCTIONS_CHANGED}:\n{}\n\nThis replaces:\n{}",
-            added.trim(),
-            removed.trim()
-        ),
-        (true, false) => format!(
-            "{INSTRUCTIONS_CHANGED}; these lines no longer apply:\n{}",
-            removed.trim()
-        ),
-        (true, true) => format!("{INSTRUCTIONS_CHANGED}."),
+    let sections = edits(&pinned, &live)
+        .into_iter()
+        .filter_map(|edit| {
+            let place = live[..edit.live.start]
+                .iter()
+                .rfind(|line| line.starts_with('#'))
+                .map_or_else(
+                    || "Before the first heading".to_owned(),
+                    |heading| format!("Under \"{heading}\""),
+                );
+            let added = live[edit.live].join("\n");
+            let removed = pinned[edit.pinned].join("\n");
+            match (added.trim().is_empty(), removed.trim().is_empty()) {
+                (false, true) => Some(format!("{place}, added:\n{}", added.trim())),
+                (false, false) => Some(format!(
+                    "{place}:\n{}\n\nThis replaces:\n{}",
+                    added.trim(),
+                    removed.trim()
+                )),
+                (true, false) => Some(format!(
+                    "{place}, these lines no longer apply:\n{}",
+                    removed.trim()
+                )),
+                (true, true) => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(if sections.is_empty() {
+        format!("{INSTRUCTIONS_CHANGED}.")
+    } else {
+        format!("{INSTRUCTIONS_CHANGED}:\n{}", sections.join("\n\n"))
     })
 }

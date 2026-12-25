@@ -71,6 +71,7 @@ pub enum PromptPinMutation {
     PiSettingsChangeKeepsPin,
     FingerprintMapOrder,
     RepinWithoutSettings,
+    NoticeSpansEdits,
     ClaudeForkDropsTemplate,
     ClaudeLatestForkDropsTemplate,
     ClaudeSummaryRepins,
@@ -99,6 +100,7 @@ impl PromptPinMutation {
         Self::PiSettingsChangeKeepsPin,
         Self::FingerprintMapOrder,
         Self::RepinWithoutSettings,
+        Self::NoticeSpansEdits,
         Self::ClaudeForkDropsTemplate,
         Self::ClaudeLatestForkDropsTemplate,
         Self::ClaudeSummaryRepins,
@@ -128,6 +130,7 @@ impl PromptPinMutation {
             Self::PiSettingsChangeKeepsPin => "pi_settings_change_keeps_pin",
             Self::FingerprintMapOrder => "fingerprint_map_order",
             Self::RepinWithoutSettings => "repin_without_settings",
+            Self::NoticeSpansEdits => "notice_spans_edits",
             Self::ClaudeForkDropsTemplate => "claude_fork_drops_template",
             Self::ClaudeLatestForkDropsTemplate => "claude_latest_fork_drops_template",
             Self::ClaudeSummaryRepins => "claude_summary_repins",
@@ -219,6 +222,7 @@ impl PromptPinMutation {
             Self::RepinWithoutSettings => {
                 nanocode_agent_core::backend::sim::Mutation::RepinWithoutSettings
             }
+            Self::NoticeSpansEdits => nanocode_agent_core::backend::sim::Mutation::NoticeSpansEdits,
             _ => nanocode_agent_core::backend::sim::Mutation::None,
         });
     }
@@ -1247,6 +1251,38 @@ fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<(Ran, usize),
     }
 }
 
+fn distant_edits() -> Option<String> {
+    let bundle = |ask: &str, card: &str| {
+        let unchanged = |name: &str| {
+            (0..400)
+                .map(|line| format!("- {name} rule {line} stays as it was.\n\n"))
+                .collect::<String>()
+        };
+        format!(
+            "# Memory\n{}## Current state\n- {ask}\n{}# Board\n{}## Todo\n- {card}\n{}",
+            unchanged("memory"),
+            unchanged("skill"),
+            unchanged("review"),
+            unchanged("done"),
+        )
+    };
+    let expected = format!(
+        "{}:\nUnder \"## Current state\":\n- Ask: ship the fix.\n\nThis replaces:\n- Ask: find the cause.\n\nUnder \"## Todo\":\n- #7 [desc]\n\nThis replaces:\n- #7",
+        nanocode_agent_core::INSTRUCTIONS_CHANGED
+    );
+    let notice = nanocode_agent_core::instructions_changed(
+        &bundle("Ask: find the cause.", "#7"),
+        &bundle("Ask: ship the fix.", "#7 [desc]"),
+    );
+    (notice.as_deref() != Some(expected.as_str())).then(|| {
+        format!(
+            "two distant edits did not send exactly their own sections: {} bytes, not {}",
+            notice.map_or(0, |notice| notice.len()),
+            expected.len()
+        )
+    })
+}
+
 fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinStats), String> {
     mutation.apply();
     let clock = Clock::new();
@@ -1262,6 +1298,7 @@ fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinS
             "the settings fingerprint is not the fixed field order: {fingerprint:?}"
         ));
     }
+    wrong.extend(distant_edits());
     scoped.hidden_tools = vec![
         "update_plan".into(),
         "TodoWrite".into(),

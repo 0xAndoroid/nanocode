@@ -973,6 +973,7 @@ default_table='
 1 canary_prompt_pin_pi_settings_change_keeps_pin canary:8 --scenario prompt_pin --mutation pi_settings_change_keeps_pin
 1 canary_prompt_pin_fingerprint_map_order canary:8 --scenario prompt_pin --mutation fingerprint_map_order
 1 canary_prompt_pin_repin_without_settings canary:8 --scenario prompt_pin --mutation repin_without_settings
+1 canary_prompt_pin_notice_spans_edits canary:8 --scenario prompt_pin --mutation notice_spans_edits
 1 canary_prompt_pin_claude_fork_drops_template canary:8 --scenario prompt_pin --mutation claude_fork_drops_template
 1 canary_prompt_pin_claude_latest_fork_drops_template canary:8 --scenario prompt_pin --mutation claude_latest_fork_drops_template
 1 canary_prompt_pin_claude_summary_repins canary:8 --scenario prompt_pin --mutation claude_summary_repins

@@ -469,6 +469,7 @@ pub mod sim {
         TriggerOverWindowAccepted,
         FingerprintMapOrder,
         RepinWithoutSettings,
+        NoticeSpansEdits,
         UnansweredTurnsKept,
         ReopenedTurnsKept,
     }
