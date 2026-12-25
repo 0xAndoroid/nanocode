@@ -1,6 +1,13 @@
 use nanocode_http::types::header::{HeaderMap, header_f64, header_str, header_u64};
 use nanocode_types_core::events::{RateLimitBucket, RateLimitObserved};
 
+const WINDOWS: [(&str, &str, Option<&str>); 4] = [
+    ("5h", "five_hour", None),
+    ("7d", "seven_day", None),
+    ("7d_sonnet", "seven_day_sonnet", Some("sonnet")),
+    ("7d_oi", "seven_day_overage_included", None),
+];
+
 fn parse_window_bucket(
     headers: &HeaderMap,
     prefix: &str,
@@ -36,34 +43,22 @@ pub fn parse_unified_rate_limit(
     let top_status =
         header_str(headers, "anthropic-ratelimit-unified-status").map(str::to_ascii_lowercase);
     let representative_claim =
-        header_str(headers, "anthropic-ratelimit-unified-representative-claim").map(str::to_owned);
+        header_str(headers, "anthropic-ratelimit-unified-representative-claim").map(|claim| {
+            WINDOWS
+                .iter()
+                .find_map(|(prefix, bucket_id, _)| (*prefix == claim).then_some(*bucket_id))
+                .unwrap_or(claim)
+        });
     let top_reset = header_u64(headers, "anthropic-ratelimit-unified-reset");
 
-    let mut buckets = Vec::new();
-    if let Some(bucket) = parse_window_bucket(headers, "5h", "five_hour", None) {
-        buckets.push(bucket);
-    }
-    if let Some(bucket) = parse_window_bucket(headers, "7d", "seven_day", None) {
-        buckets.push(bucket);
-    }
-    if let Some(bucket) =
-        parse_window_bucket(headers, "7d_sonnet", "seven_day_sonnet", Some("sonnet"))
-    {
-        buckets.push(bucket);
-    }
-    if let Some(bucket) = parse_window_bucket(headers, "7d_oi", "seven_day_overage_included", None)
-    {
-        buckets.push(bucket);
-    }
+    let mut buckets: Vec<_> = WINDOWS
+        .iter()
+        .filter_map(|(prefix, bucket_id, model_group)| {
+            parse_window_bucket(headers, prefix, bucket_id, *model_group)
+        })
+        .collect();
 
-    let claimed = match representative_claim.as_deref() {
-        Some("5h") => Some("five_hour"),
-        Some("7d") => Some("seven_day"),
-        Some("7d_sonnet") => Some("seven_day_sonnet"),
-        Some("7d_oi") => Some("seven_day_overage_included"),
-        Some(claim) => Some(claim),
-        None => buckets.is_empty().then_some("unified"),
-    };
+    let claimed = representative_claim.or_else(|| buckets.is_empty().then_some("unified"));
     if let Some(reset) = top_reset
         && let Some(claimed) = claimed
     {
@@ -94,7 +89,7 @@ pub fn parse_unified_rate_limit(
         provider: "claude".to_owned(),
         account: account.map(str::to_owned),
         status: top_status,
-        representative_claim,
+        representative_claim: representative_claim.map(str::to_owned),
         buckets,
     })
 }
@@ -267,6 +262,35 @@ mod tests {
             ]);
             assert_eq!(parse_unified_rate_limit(&headers, None), None);
         }
+    }
+
+    #[test]
+    fn normalizes_short_representative_claims_only_when_header_is_present() {
+        for (raw, expected) in [
+            ("5h", "five_hour"),
+            ("7d", "seven_day"),
+            ("7d_sonnet", "seven_day_sonnet"),
+            ("7d_oi", "seven_day_overage_included"),
+            ("five_hour", "five_hour"),
+            ("custom_window", "custom_window"),
+        ] {
+            let headers = headers_from(&[
+                ("anthropic-ratelimit-unified-representative-claim", raw),
+                ("anthropic-ratelimit-unified-reset", "1766500000"),
+            ]);
+            let observed = parse_unified_rate_limit(&headers, None).expect("observed");
+            assert_eq!(observed.representative_claim.as_deref(), Some(expected));
+            assert_eq!(observed.buckets.len(), 1);
+            assert_eq!(observed.buckets[0].bucket_id, expected);
+        }
+
+        let absent = headers_from(&[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-reset", "1766500000"),
+        ]);
+        let observed = parse_unified_rate_limit(&absent, None).expect("observed");
+        assert_eq!(observed.representative_claim, None);
+        assert_eq!(observed.buckets[0].bucket_id, "unified");
     }
 
     #[test]
