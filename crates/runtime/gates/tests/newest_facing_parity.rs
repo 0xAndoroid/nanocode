@@ -17,6 +17,7 @@ use nanocode_gates::{
     GateConfig, GateFacts, GateStateStore, Messages, Policy, SharedGates, Tools, Window,
 };
 use nanocode_store_sqlite::{Sqlite, Synchronous};
+use nanocode_sync::Atom;
 use nanocode_tool_host::effects::EffectClass;
 use serde_json::json;
 
@@ -89,7 +90,21 @@ impl GateStore for RecordsOnly {
     }
 }
 
-struct TextSql(Arc<Sqlite>);
+type RecordedQuery = (&'static str, Vec<String>);
+
+struct TextSql {
+    sql: Arc<Sqlite>,
+    newest_facing: Atom<Vec<RecordedQuery>>,
+}
+
+impl TextSql {
+    fn new(sql: Arc<Sqlite>) -> Self {
+        Self {
+            sql,
+            newest_facing: Atom::default(),
+        }
+    }
+}
 
 impl Sql for TextSql {
     fn transaction<'a>(
@@ -97,7 +112,7 @@ impl Sql for TextSql {
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        self.0.transaction(operation, statements)
+        self.sql.transaction(operation, statements)
     }
 
     fn call_bound(&self) -> Option<Duration> {
@@ -110,7 +125,15 @@ impl Sql for TextSql {
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        self.0.run(access, operation, statements)
+        if operation == "mws_newest_facing" {
+            self.newest_facing.update(|queries| {
+                queries.extend(statements.iter().map(|statement| {
+                    let params = statement.params.iter().map(|param| (*param).to_owned());
+                    (statement.sql, params.collect())
+                }));
+            });
+        }
+        self.sql.run(access, operation, statements)
     }
 }
 
@@ -211,7 +234,7 @@ async fn make_store(tag: &str, mode: &str) -> (SharedGates, Option<TempDb>) {
         "hex" => {
             let (db, sql) = TempDb::open(&format!("{tag}-hex"));
             let store: SharedGates = Arc::new(
-                SqlGates::sole(Arc::new(TextSql(sql)))
+                SqlGates::sole(Arc::new(TextSql::new(sql)))
                     .await
                     .expect("sole hex"),
             );
@@ -388,79 +411,27 @@ fn newest_facing_cursor_skips_runs_of_malformed_rows() {
 fn newest_facing_queries_use_mws_facing_index() {
     runtime().block_on(async {
         let (db, sql) = TempDb::open("eqp");
-        let _store = SqlGates::sole(Arc::clone(&sql)).await.expect("sole");
-        macro_rules! facing_where {
-            () => {
-                concat!(
-                    "CASE WHEN digest>=x'006e616e6f636f64652d73657373696f6e00' ",
-                    "AND digest<x'006e616e6f636f64652d73657373696f6e01' ",
-                    "THEN CASE WHEN instr(body,x'00')=0 AND json_valid(body||'') THEN ",
-                    "json_type(body||'','$.attributes')='object' ",
-                    "AND json_type(body||'','$.value')='text' ",
-                    "AND json_type(body||'','$.updated_at_ms')='integer' ",
-                    "AND body||''->'updated_at_ms'>='0' ",
-                    "AND(length(body||''->'updated_at_ms'),body||''->'updated_at_ms')<=(20,'18446744073709551615') ",
-                    "AND(body||''->>'$.attributes.origin' IN('root','fork','branch') ",
-                    "OR(body||''->'$.attributes.origin' IS NULL AND body||''->>'parent' IS NULL)) END END"
-                )
-            };
-        }
-        macro_rules! facing_order {
-            () => {
-                "length(body||''->'updated_at_ms') DESC,body||''->'updated_at_ms' DESC,digest"
-            };
-        }
-        const INITIAL_BIN: &str = concat!(
-            "EXPLAIN QUERY PLAN SELECT digest, body, body||''->'updated_at_ms' FROM mws_template WHERE ",
-            facing_where!(),
-            " ORDER BY ",
-            facing_order!(),
-            " LIMIT 1"
-        );
-        const CURSOR_BIN: &str = concat!(
-            "EXPLAIN QUERY PLAN SELECT digest, body, body||''->'updated_at_ms' FROM mws_template WHERE ",
-            facing_where!(),
-            " AND length(body||''->'updated_at_ms')<=length(?1)",
-            " AND (length(body||''->'updated_at_ms')<length(?1)",
-            " OR body||''->'updated_at_ms'<?1",
-            " OR (body||''->'updated_at_ms'=?1 AND digest>?2)) ORDER BY ",
-            facing_order!(),
-            " LIMIT 16"
-        );
-        const CURSOR_HEX: &str = concat!(
-            "EXPLAIN QUERY PLAN SELECT hex(digest), hex(body), body||''->'updated_at_ms' FROM mws_template WHERE ",
-            facing_where!(),
-            " AND length(body||''->'updated_at_ms')<=length(?1)",
-            " AND (length(body||''->'updated_at_ms')<length(?1)",
-            " OR body||''->'updated_at_ms'<?1",
-            " OR (body||''->'updated_at_ms'=?1 AND digest>unhex(?2))) ORDER BY ",
-            facing_order!(),
-            " LIMIT 16"
-        );
-
-        let version = sql
-            .run(
-                SqlAccess::Read,
-                "sqlite_version",
-                &[SqlStatement {
-                    sql: "SELECT sqlite_version()",
-                    params: Vec::new(),
-                }],
-            )
+        let recorder = Arc::new(TextSql::new(Arc::clone(&sql)));
+        let store = SqlGates::sole(Arc::clone(&recorder)).await.expect("sole");
+        let malformed =
+            b"{\"attributes\":{},\"updated_at_ms\":2,\"value\":\"{}\",\"title\":\"\xff\"}";
+        store
+            .put_record(&Session::new("bad"), malformed)
             .await
             .unwrap();
-        println!("SQLite {}", version[0][0][0].as_deref().unwrap_or("?"));
+        assert!(store.newest_facing().await.unwrap().is_none());
 
-        for (label, query, params) in [
-            ("initial_bin", INITIAL_BIN, Vec::<&str>::new()),
-            ("cursor_bin", CURSOR_BIN, vec!["1050", "616263"]),
-            ("cursor_hex", CURSOR_HEX, vec!["1050", "616263"]),
-        ] {
+        let queries = recorder.newest_facing.get();
+        assert_eq!(queries.len(), 2, "{queries:?}");
+        for (query, params) in queries.iter() {
             let rows = sql
                 .run(
                     SqlAccess::Read,
                     "eqp",
-                    &[SqlStatement { sql: query, params }],
+                    &[SqlStatement {
+                        sql: format!("EXPLAIN QUERY PLAN {query}").leak(),
+                        params: params.iter().map(String::as_str).collect(),
+                    }],
                 )
                 .await
                 .unwrap();
@@ -468,14 +439,13 @@ fn newest_facing_queries_use_mws_facing_index() {
                 .iter()
                 .filter_map(|row| row.get(3).and_then(Option::as_deref))
                 .collect();
-            println!("EQP {label}: {details:?}");
             assert!(
                 details.iter().any(|d| d.contains("USING INDEX mws_facing")),
-                "{label} did not use mws_facing: {details:?}"
+                "{query} did not use mws_facing: {details:?}"
             );
             assert!(
                 !details.iter().any(|d| d.contains("TEMP B-TREE")),
-                "{label} used temp B-tree: {details:?}"
+                "{query} used temp B-tree: {details:?}"
             );
         }
 

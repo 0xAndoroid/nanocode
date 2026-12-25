@@ -14,7 +14,29 @@ use nanocode_mpp::tempo_id::{self, DeviceLogin};
 use nanocode_sync::mpsc::{Receiver, UnboundedSender, WeakSender, channel, unbounded_channel};
 use nanocode_tui::transcript::NoticeLevel;
 
-use crate::app::{App, AppEvent};
+use crate::{
+    app::{App, AppEvent},
+    host::Error,
+    quota::{PlanError, QuotaHarness},
+};
+
+pub(crate) fn name_command(error: Error) -> Error {
+    let Some(PlanError::LoginRequired {
+        provider, account, ..
+    }) = error.downcast_ref()
+    else {
+        return error;
+    };
+    let provider = match provider {
+        QuotaHarness::Antigravity => "antigravity",
+        QuotaHarness::Claude => "claude",
+        QuotaHarness::Codex => "codex",
+    };
+    match account.as_deref().filter(|name| *name != "default") {
+        Some(name) => format!("{error}; run `nc login {provider} --account {name}`").into(),
+        None => format!("{error}; run `nc login {provider}`").into(),
+    }
+}
 
 impl App {
     pub(crate) fn login(&mut self, argument: &str) {

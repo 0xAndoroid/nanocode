@@ -572,15 +572,14 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             #[cfg(unix)]
             Some(Command::Update) => update::update().await,
             Some(Command::Setup(args)) => setup::setup(args, &home).await,
-            Some(Command::Quota(args)) => {
-                quota::run(
-                    args.harness,
-                    args.account.as_deref().or(cli.session.account.as_deref()),
-                    &home,
-                    args.json,
-                )
-                .await
-            }
+            Some(Command::Quota(args)) => quota::run(
+                args.harness,
+                args.account.as_deref().or(cli.session.account.as_deref()),
+                &home,
+                args.json,
+            )
+            .await
+            .map_err(login::name_command),
             Some(Command::Login(args)) => match args.command {
                 LoginCommand::Claude {
                     account,

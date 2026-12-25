@@ -4,6 +4,8 @@ pub use nanocode_tools::{
 pub use nanocode_types::ImageDetail;
 
 pub mod apply_patch;
+#[cfg(not(target_family = "wasm"))]
+mod bounded_file;
 pub mod code_mode_policy;
 mod host;
 pub mod jobs;

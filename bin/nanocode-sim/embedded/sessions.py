@@ -1348,7 +1348,9 @@ print('x' * 9000)
         self.assertIn("reset", error)
         self.reply(followup, responses("print(globals().get('v', 'fresh'))", call_id="after"))
         self.reply(self.request(), responses())
-        self.assertEqual(self.body["input"][-1]["output"].strip(), "fresh")
+        notice, _, output = self.body["input"][-1]["output"].partition("\n")
+        self.assertIn("interpreter was replaced", notice)
+        self.assertEqual(output.strip(), "fresh")
         self.terminal()
 
     def test_python_ignores_fractional_timeout_cap(self):

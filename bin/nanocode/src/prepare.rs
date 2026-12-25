@@ -145,7 +145,8 @@ pub(super) fn prepare<'a>(
             &args.google,
             &home,
             &std::env::vars().collect::<Vec<_>>(),
-        )?;
+        )
+        .map_err(login::name_command)?;
         let mut clients = clients;
         let (embed, google_override) = auth_mode::apply(resolved_auth, &home, clients.embed)?;
         clients.embed = embed;

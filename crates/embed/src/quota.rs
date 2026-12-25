@@ -1,11 +1,13 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nanocode::antigravity::{Client, SubscriptionStore, antigravity_account_file_in};
+use nanocode::claude::subscription::{ClaudeSubscription, ClaudeSubscriptionStatus};
 use nanocode::codex::transport::rate_limit::bucket_id_for_window;
+use nanocode::codex::{OpenAiAuthError, auth::chatgpt_account_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
-use crate::host::Result;
+use crate::host::{self, Result};
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
@@ -17,6 +19,63 @@ pub enum QuotaHarness {
     Antigravity,
     Claude,
     Codex,
+}
+
+#[derive(Debug)]
+pub enum PlanError {
+    LoginRequired {
+        provider: QuotaHarness,
+        account: Option<String>,
+        path: PathBuf,
+    },
+    Http {
+        provider: QuotaHarness,
+        status: u16,
+    },
+    Other(host::Error),
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoginRequired {
+                provider,
+                account: Some(account),
+                path,
+            } => write!(
+                f,
+                "{provider:?} account {account:?} is not signed in at {}",
+                path.display()
+            ),
+            Self::LoginRequired {
+                provider,
+                account: None,
+                path,
+            } => write!(
+                f,
+                "no {provider:?} subscription login found at {}",
+                path.display()
+            ),
+            Self::Http { provider, status } => {
+                write!(f, "{provider:?} quota endpoint returned HTTP {status}")
+            }
+            Self::Other(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+impl From<host::Error> for PlanError {
+    fn from(error: host::Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<&'static str> for PlanError {
+    fn from(error: &'static str) -> Self {
+        Self::Other(error.into())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -92,23 +151,18 @@ pub async fn fetch(
     harness: QuotaHarness,
     account: Option<&str>,
     home: &Path,
-) -> Result<QuotaReport> {
+) -> std::result::Result<QuotaReport, PlanError> {
     let account_label = account_label(account);
     let account = Some(account_label);
     match harness {
         QuotaHarness::Antigravity => {
-            let path = antigravity_account_file_in(home, account)?;
+            let path = antigravity_account_file_in(home, account).map_err(host::Error::from)?;
             if !path.is_file() {
-                return Err(format!(
-                    "Antigravity account {account_label:?} is not signed in at {}; run `nc login antigravity{}`",
-                    path.display(),
-                    if account_label == "default" {
-                        String::new()
-                    } else {
-                        format!(" --account {account_label}")
-                    }
-                )
-                .into());
+                return Err(PlanError::LoginRequired {
+                    provider: harness,
+                    account: account.map(str::to_owned),
+                    path,
+                });
             }
             let sender =
                 Client::native_sender().map_err(|_| "Antigravity quota client unavailable")?;
@@ -124,12 +178,18 @@ pub async fn fetch(
         }
         QuotaHarness::Claude => Ok(fetch_claude_quota(account_label, home).await?.report),
         QuotaHarness::Codex => {
+            let path = chatgpt_account_file(home, account_label).map_err(host::Error::from)?;
+            let auth_error = |error| match error {
+                OpenAiAuthError::LoginRequired(_) => PlanError::LoginRequired {
+                    provider: harness,
+                    account: account.map(str::to_owned),
+                    path: path.clone(),
+                },
+                _ => "Codex quota auth failed".into(),
+            };
             let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, account)
-                .map_err(|_| "Codex quota account is not signed in")?;
-            let snapshot = auth
-                .snapshot()
-                .await
-                .map_err(|_| "Codex quota auth failed")?;
+                .map_err(auth_error)?;
+            let snapshot = auth.snapshot().await.map_err(auth_error)?;
             nanocode::codex::transport::install_default_rustls_crypto_provider();
             let mut request = nanocode_http::client()
                 .get(CODEX_USAGE_URL)
@@ -147,7 +207,7 @@ pub async fn fetch(
                 .await
                 .map(nanocode_http::decode_flate_response)
                 .map_err(|_| "Codex quota request failed")?;
-            let body = usage_body("Codex", response).await?;
+            let body = usage_body(harness, response).await?;
             let payload = usage_json("Codex", &body)?;
             let now_secs = nanocode_platform::unix_millis() / 1000;
             Ok(parse_codex_usage_quota(&payload, account_label, now_secs))
@@ -158,14 +218,36 @@ pub async fn fetch(
 pub async fn fetch_claude_with_evidence(
     account: Option<&str>,
     home: &Path,
-) -> Result<ClaudeQuotaEvidence> {
+) -> std::result::Result<ClaudeQuotaEvidence, PlanError> {
     fetch_claude_quota(account_label(account), home).await
 }
 
-async fn fetch_claude_quota(account: &str, home: &Path) -> Result<ClaudeQuotaEvidence> {
-    let token = nanocode::claude::claude_home_access_token_at(home, Some(account))
-        .await
-        .map_err(|_| "Claude quota auth failed")?;
+async fn claude_auth_error(account: &str, home: &Path) -> PlanError {
+    let status = match ClaudeSubscription::home_account(home, account) {
+        Ok(subscription) => subscription.status().await,
+        Err(error) => Err(error),
+    };
+    match status {
+        Ok(
+            ClaudeSubscriptionStatus::SignedOut
+            | ClaudeSubscriptionStatus::Pending { .. }
+            | ClaudeSubscriptionStatus::Expired,
+        ) => PlanError::LoginRequired {
+            provider: QuotaHarness::Claude,
+            account: Some(account.to_owned()),
+            path: home.join("claude.json"),
+        },
+        _ => "Claude quota auth failed".into(),
+    }
+}
+
+async fn fetch_claude_quota(
+    account: &str,
+    home: &Path,
+) -> std::result::Result<ClaudeQuotaEvidence, PlanError> {
+    let Ok(token) = nanocode::claude::claude_home_access_token_at(home, Some(account)).await else {
+        return Err(claude_auth_error(account, home).await);
+    };
     nanocode::codex::transport::install_default_rustls_crypto_provider();
     let response = nanocode_http::client()
         .get(CLAUDE_USAGE_URL)
@@ -180,23 +262,25 @@ async fn fetch_claude_quota(account: &str, home: &Path) -> Result<ClaudeQuotaEvi
         .await
         .map(nanocode_http::decode_flate_response)
         .map_err(|_| "Claude quota request failed")?;
-    let body = usage_body("Claude", response).await?;
-    parse_claude_usage_quota_with_evidence(&body, account)
+    let body = usage_body(QuotaHarness::Claude, response).await?;
+    Ok(parse_claude_usage_quota_with_evidence(&body, account)?)
 }
 
-async fn usage_body(provider: &str, response: nanocode_http::Response) -> Result<String> {
+async fn usage_body(
+    provider: QuotaHarness,
+    response: nanocode_http::Response,
+) -> std::result::Result<String, PlanError> {
     let status = response.status();
     if !status.is_success() {
-        return Err(format!(
-            "{provider} quota endpoint returned HTTP {}",
-            status.as_u16()
-        )
-        .into());
+        return Err(PlanError::Http {
+            provider,
+            status: status.as_u16(),
+        });
     }
     response
         .text()
         .await
-        .map_err(|_| format!("{provider} quota response read failed").into())
+        .map_err(|_| PlanError::Other(format!("{provider:?} quota response read failed").into()))
 }
 
 fn usage_json(provider: &str, body: &str) -> Result<Value> {
@@ -845,9 +929,9 @@ mod tests {
             .block_on(async {
                 nanocode::codex::transport::install_default_rustls_crypto_provider();
                 let response = nanocode_http::client().get(url).send().await.unwrap();
-                let error = usage_body("Codex", response).await.unwrap_err().to_string();
-                assert!(error.contains("403"));
-                assert!(!error.contains("privatebody"));
+                let error = usage_body(QuotaHarness::Codex, response).await.unwrap_err();
+                assert!(matches!(error, PlanError::Http { status: 403, .. }));
+                assert!(!error.to_string().contains("privatebody"));
             });
         server.join().unwrap();
     }
@@ -871,7 +955,57 @@ mod tests {
                     let error = fetch(QuotaHarness::Codex, account, &home)
                         .await
                         .unwrap_err();
-                    assert!(error.to_string().contains("not signed in"));
+                    assert!(matches!(
+                        error,
+                        PlanError::LoginRequired {
+                            provider: QuotaHarness::Codex,
+                            ..
+                        }
+                    ));
+                }
+            });
+        std::fs::remove_dir_all(home).unwrap();
+    }
+    #[test]
+    fn a_missing_or_ended_claude_login_is_login_required() {
+        let home = std::env::temp_dir().join(format!("quota-{}", nanocode_platform::uuid_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let ended = json!({
+            "version": 1,
+            "binding": "VRaMPVzLo8ZuzmpeFENCOPBz_-s6XHPye6-AwLFu2rw",
+            "state": {
+                "kind": "Ready",
+                "token": {
+                    "access": "fixture",
+                    "refresh": "fixture",
+                    "expires_at": 1,
+                    "scopes": ["user:inference"],
+                    "refresh_expires_at": 1
+                },
+                "identity": {"account": "acct", "organization": "org"}
+            }
+        });
+        let entries = json!({"claude/ended": {"revision": 1, "payload": ended.to_string()}});
+        std::fs::write(home.join("claude.json"), entries.to_string()).unwrap();
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for account in ["ended", "missing"] {
+                    let error = fetch_claude_with_evidence(Some(account), &home)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            error,
+                            PlanError::LoginRequired {
+                                provider: QuotaHarness::Claude,
+                                ..
+                            }
+                        ),
+                        "{account}: {error}"
+                    );
                 }
             });
         std::fs::remove_dir_all(home).unwrap();

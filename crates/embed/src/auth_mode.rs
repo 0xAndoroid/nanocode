@@ -7,12 +7,16 @@ use nanocode::{
         antigravity_account_file_in, antigravity_signed_in_accounts,
     },
     claude::{ANTHROPIC_MESSAGES_URL, ClaudeClient, claude_home_accounts},
-    codex::OpenAiAuth,
+    codex::{
+        OpenAiAuth, OpenAiAuthError,
+        auth::{chatgpt_account_file, chatgpt_auth_file, load_chatgpt_home_account_from},
+    },
 };
 
 use crate::{
     config::{AuthMode, GoogleAuth, GoogleOptions},
-    host::{EmbedClients, Result},
+    host::{self, EmbedClients, Result},
+    quota::{PlanError, QuotaHarness},
 };
 
 pub const OPENAI_FIRST_PARTY_BASE_URL: &str = "https://api.openai.com/v1";
@@ -196,39 +200,42 @@ pub fn validate_and_resolve(
             let family = model.family();
             if family == HarnessFamily::Claude {
                 let accounts = claude_home_accounts(home)?;
-                match account {
-                    Some(name) => {
-                        if !accounts.iter().any(|existing| existing == name) {
-                            return Err(format!(
-                                "--auth-mode plan: Claude account {name:?} is not signed in at {}; run `nc login claude --account {name}`",
-                                home.join("claude.json").display()
-                            )
-                            .into());
-                        }
+                let signed_in = match account {
+                    Some(name) => accounts.iter().any(|existing| existing == name),
+                    None => !accounts.is_empty(),
+                };
+                if !signed_in {
+                    return Err(PlanError::LoginRequired {
+                        provider: QuotaHarness::Claude,
+                        account: account.map(str::to_owned),
+                        path: home.join("claude.json"),
                     }
-                    None => {
-                        if accounts.is_empty() {
-                            return Err(format!(
-                                "--auth-mode plan: no Claude subscription login found in {}; run `nc login claude`",
-                                home.join("claude.json").display()
-                            )
-                            .into());
-                        }
-                    }
+                    .into());
                 }
                 return Ok(ResolvedAuth::ClaudePlan {
                     account: account.map(str::to_owned),
                 });
             }
             if family == HarnessFamily::Codex {
-                nanocode::codex::auth::load_chatgpt_home_account_from(home, account).map_err(
-                    |error| {
-                        format!(
+                let path = match account {
+                    Some(name) => chatgpt_account_file(home, name)?,
+                    None => chatgpt_auth_file(home),
+                };
+                load_chatgpt_home_account_from(home, account).map_err(|error| -> host::Error {
+                    match error {
+                        OpenAiAuthError::LoginRequired(_) => PlanError::LoginRequired {
+                            provider: QuotaHarness::Codex,
+                            account: account.map(str::to_owned),
+                            path,
+                        }
+                        .into(),
+                        error => format!(
                             "--auth-mode plan: no ChatGPT subscription login available in {}: {error}",
                             home.display()
                         )
-                    },
-                )?;
+                        .into(),
+                    }
+                })?;
                 return Ok(ResolvedAuth::CodexPlan {
                     account: account.map(str::to_owned),
                 });
@@ -251,10 +258,11 @@ pub fn validate_and_resolve(
                     }
                     let state = antigravity_account_file_in(home, Some(name))?;
                     if !state.is_file() {
-                        return Err(format!(
-                            "--auth-mode plan: Antigravity account {name:?} is not signed in at {}; run `nc login antigravity --account {name}`",
-                            state.display()
-                        )
+                        return Err(PlanError::LoginRequired {
+                            provider: QuotaHarness::Antigravity,
+                            account: Some(name.to_owned()),
+                            path: state,
+                        }
                         .into());
                     }
                     return Ok(ResolvedAuth::AntigravityPlan {
@@ -286,10 +294,11 @@ pub fn validate_and_resolve(
                         } else if let Some(named) = first_named_sub() {
                             (AuthMethod::Antigravity, named)
                         } else {
-                            return Err(format!(
-                                "--auth-mode plan: no Antigravity subscription login found at {}; run `nc login antigravity`",
-                                sub_path.display()
-                            )
+                            return Err(PlanError::LoginRequired {
+                                provider: QuotaHarness::Antigravity,
+                                account: None,
+                                path: sub_path,
+                            }
                             .into());
                         }
                     }
@@ -360,8 +369,7 @@ pub fn apply(
             Ok((clients, None))
         }
         ResolvedAuth::CodexPlan { account } => {
-            let auth =
-                nanocode::codex::auth::load_chatgpt_home_account_from(home, account.as_deref())?;
+            let auth = load_chatgpt_home_account_from(home, account.as_deref())?;
             clients = clients.openai(move || OpenAi::builder(auth.clone()));
             Ok((clients, None))
         }
@@ -623,7 +631,14 @@ mod tests {
                 &home,
                 &keys_env,
             )
-            .is_err()
+            .is_err_and(|error| matches!(
+                error.downcast_ref(),
+                Some(PlanError::LoginRequired {
+                    provider: QuotaHarness::Claude,
+                    account: Some(account),
+                    ..
+                }) if account == "missing"
+            ))
         );
 
         std::fs::write(home.join(SUBSCRIPTION_STATE_FILE), b"{}").expect("write sub file");

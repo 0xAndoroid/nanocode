@@ -1,217 +1,202 @@
 use super::*;
 use crate::client::responses::{FunctionOutputContent, InputAudioFormat};
 
-enum AudioRewrite {
-    Omit(String),
-    CanonicalUrl(Box<str>),
+pub(super) trait MediaPart {
+    fn audio(&mut self) -> Option<(&mut Box<str>, Option<&InputAudioFormat>)>;
+    fn file(&mut self) -> Option<(&mut Box<str>, &mut Option<Box<str>>)>;
+    fn omit(&mut self, notice: String);
 }
 
-fn audio_items(item: &ResponseItem) -> Vec<(&str, Option<&InputAudioFormat>)> {
-    match item {
-        ResponseItem::Message { content, .. } => content
-            .iter()
-            .filter_map(|part| match part {
-                ContentItem::InputAudio { audio_url, format } => {
-                    Some((&**audio_url, format.as_ref()))
+macro_rules! media_part {
+    ($part:ident) => {
+        impl MediaPart for $part {
+            fn audio(&mut self) -> Option<(&mut Box<str>, Option<&InputAudioFormat>)> {
+                match self {
+                    Self::InputAudio { audio_url, format } => Some((audio_url, format.as_ref())),
+                    _ => None,
                 }
-                _ => None,
-            })
-            .collect(),
-        ResponseItem::FunctionCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
+            }
+
+            fn file(&mut self) -> Option<(&mut Box<str>, &mut Option<Box<str>>)> {
+                match self {
+                    Self::InputFile {
+                        file_data,
+                        filename,
+                        ..
+                    } => Some((file_data, filename)),
+                    _ => None,
+                }
+            }
+
+            fn omit(&mut self, notice: String) {
+                *self = Self::InputText {
+                    text: notice.into(),
+                };
+            }
         }
-        | ResponseItem::CustomToolCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        } => content
-            .iter()
-            .filter_map(|part| match part {
-                FunctionOutputContent::InputAudio { audio_url, format } => {
-                    Some((&**audio_url, format.as_ref()))
+    };
+}
+
+media_part!(ContentItem);
+media_part!(FunctionOutputContent);
+
+fn parts(items: &mut [ResponseItem]) -> Vec<&mut dyn MediaPart> {
+    let mut parts: Vec<&mut dyn MediaPart> = Vec::new();
+    for item in items {
+        match item {
+            ResponseItem::Message { content, .. } => {
+                parts.extend(content.iter_mut().map(|part| part as &mut dyn MediaPart));
+            }
+            ResponseItem::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => parts.extend(content.iter_mut().map(|part| part as &mut dyn MediaPart)),
+            _ => {}
+        }
+    }
+    parts
+}
+
+pub(super) struct Normalized {
+    pub(super) bytes: u64,
+    pub(super) rewritten: bool,
+}
+
+pub(super) struct Media {
+    pub(super) before: fn(&ResponseHistory, usize) -> (usize, Option<usize>),
+    pub(super) holds: fn(&mut dyn MediaPart) -> bool,
+    pub(super) normalize: fn(&mut dyn MediaPart) -> Option<std::result::Result<Normalized, String>>,
+    pub(super) budget: u64,
+    pub(super) unsupported: &'static str,
+    pub(super) over_budget: &'static str,
+    pub(super) rejected: &'static str,
+}
+
+impl Media {
+    pub(super) fn evict(&self, history: &RequestHistory, supported: bool) -> RequestHistory {
+        let full = history.full();
+        let (_, Some(start)) = (self.before)(full, full.len()) else {
+            return history.clone();
+        };
+        if !supported {
+            return self.omit_from(history, start, self.unsupported, true);
+        }
+        let (sent_before, _) = (self.before)(full, history.incremental_start());
+        let mut items: Vec<ResponseItem> = full.iter_from(start).cloned().collect();
+        let mut changed = false;
+        let mut sizes = Vec::new();
+        let mut found = Vec::new();
+        for part in parts(&mut items) {
+            let bytes = match (self.normalize)(part) {
+                None => continue,
+                Some(Ok(normalized)) => {
+                    changed |= normalized.rewritten;
+                    normalized.bytes
                 }
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+                Some(Err(notice)) => {
+                    part.omit(notice);
+                    changed = true;
+                    0
+                }
+            };
+            sizes.push(bytes);
+            found.push(part);
+        }
+        let evicted = evicted_count(&sizes, self.budget);
+        for (part, &bytes) in found.into_iter().zip(&sizes).take(evicted) {
+            if bytes > 0 {
+                part.omit(self.over_budget.to_owned());
+                changed = true;
+            }
+        }
+        if !changed {
+            return history.clone();
+        }
+        let prefix = &sizes[..sent_before.min(sizes.len())];
+        let continued = evicted_count(prefix, self.budget) == evicted;
+        let mut sent = history.clone();
+        sent.replace_from(start, items, continued);
+        sent
+    }
+
+    pub(super) fn omit_rejected(&self, history: &RequestHistory) -> Option<RequestHistory> {
+        let full = history.full();
+        let start = (self.before)(full, full.len()).1?;
+        Some(self.omit_from(history, start, self.rejected, false))
+    }
+
+    fn omit_from(
+        &self,
+        history: &RequestHistory,
+        start: usize,
+        notice: &str,
+        continued: bool,
+    ) -> RequestHistory {
+        let mut items: Vec<ResponseItem> = history.full().iter_from(start).cloned().collect();
+        for part in parts(&mut items) {
+            if (self.holds)(part) {
+                part.omit(notice.to_owned());
+            }
+        }
+        let mut sent = history.clone();
+        sent.replace_from(start, items, continued);
+        sent
     }
 }
 
-fn rewrite_audio(
-    item: &mut ResponseItem,
-    mut replace: impl FnMut(&str, Option<&InputAudioFormat>) -> Option<AudioRewrite>,
-) {
-    match item {
-        ResponseItem::Message { content, .. } => {
-            for part in content {
-                let replacement = match part {
-                    ContentItem::InputAudio { audio_url, format } => {
-                        replace(audio_url, format.as_ref())
-                    }
-                    _ => continue,
-                };
-                match (replacement, part) {
-                    (Some(AudioRewrite::Omit(text)), part) => {
-                        *part = ContentItem::InputText { text: text.into() };
-                    }
-                    (
-                        Some(AudioRewrite::CanonicalUrl(url)),
-                        ContentItem::InputAudio { audio_url, .. },
-                    ) => {
-                        *audio_url = url;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        ResponseItem::FunctionCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        }
-        | ResponseItem::CustomToolCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        } => {
-            for part in content {
-                let replacement = match part {
-                    FunctionOutputContent::InputAudio { audio_url, format } => {
-                        replace(audio_url, format.as_ref())
-                    }
-                    _ => continue,
-                };
-                match (replacement, part) {
-                    (Some(AudioRewrite::Omit(text)), part) => {
-                        *part = FunctionOutputContent::InputText { text: text.into() };
-                    }
-                    (
-                        Some(AudioRewrite::CanonicalUrl(url)),
-                        FunctionOutputContent::InputAudio { audio_url, .. },
-                    ) => {
-                        *audio_url = url;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn evicted_audio_count(decoded_sizes: &[u64], budget: u64) -> usize {
+pub(super) fn evicted_count(sizes: &[u64], budget: u64) -> usize {
     let mut total = 0u64;
-    for (reverse_index, &size) in decoded_sizes.iter().rev().enumerate() {
+    for (reverse_index, &size) in sizes.iter().rev().enumerate() {
         if size == 0 {
             continue;
         }
         let next = total.saturating_add(size);
         if next > budget {
-            return decoded_sizes.len() - reverse_index;
+            return sizes.len() - reverse_index;
         }
         total = next;
     }
     0
 }
 
-pub(super) fn evict_audio(history: &RequestHistory, config: &ModelConfig) -> RequestHistory {
-    let full = history.full();
-    let (_, Some(start)) = full.audio_before(full.len()) else {
-        return history.clone();
-    };
-    let (sent_before, _) = full.audio_before(history.incremental_start());
-
-    if !config.supports_audio_input() {
-        let replacement = full
-            .iter_from(start)
-            .cloned()
-            .map(|mut item| {
-                rewrite_audio(&mut item, |_, _| {
-                    Some(AudioRewrite::Omit(
-                        "[audio omitted: model does not support audio input]".to_owned(),
-                    ))
-                });
-                item
-            })
-            .collect();
-        let mut sent = history.clone();
-        sent.replace_from(start, replacement, true);
-        return sent;
-    }
-
-    let mut validated: Vec<(u64, Option<AudioRewrite>)> = full
-        .iter_from(start)
-        .flat_map(audio_items)
-        .map(
-            |(url, format)| match nanocode_audio::validate_audio_data_url(url, format) {
-                Ok(info) => {
-                    let rewrite = nanocode_audio::canonicalize_audio_data_url(url, info.media_type)
-                        .map(|canonical| AudioRewrite::CanonicalUrl(canonical.into_boxed_str()));
-                    (info.decoded_bytes, rewrite)
-                }
-                Err(error) => (
-                    0,
-                    Some(AudioRewrite::Omit(format!("[audio omitted: {error}]"))),
-                ),
-            },
+const AUDIO: Media = Media {
+    before: ResponseHistory::audio_before,
+    holds: |part| part.audio().is_some(),
+    normalize: |part| {
+        let (url, format) = part.audio()?;
+        Some(
+            nanocode_audio::validate_audio_data_url(url, format)
+                .map(|info| {
+                    let canonical =
+                        nanocode_audio::canonicalize_audio_data_url(url, info.media_type);
+                    let rewritten = canonical.is_some();
+                    if let Some(canonical) = canonical {
+                        *url = canonical.into_boxed_str();
+                    }
+                    Normalized {
+                        bytes: info.decoded_bytes,
+                        rewritten,
+                    }
+                })
+                .map_err(|error| format!("[audio omitted: {error}]")),
         )
-        .collect();
-    let decoded_sizes: Vec<u64> = validated.iter().map(|(bytes, _)| *bytes).collect();
-    let evicted = evicted_audio_count(&decoded_sizes, nanocode_audio::MAX_AUDIO_DECODED_BYTES);
+    },
+    budget: nanocode_audio::MAX_AUDIO_DECODED_BYTES,
+    unsupported: "[audio omitted: model does not support audio input]",
+    over_budget: "[audio omitted to stay within the 64 MiB per-request decoded audio limit]",
+    rejected: "[audio omitted after the provider rejected its data]",
+};
 
-    let mut ordinal = 0usize;
-    let mut changed = false;
-    let replacement = full
-        .iter_from(start)
-        .cloned()
-        .map(|mut item| {
-            rewrite_audio(&mut item, |_, _| {
-                ordinal += 1;
-                let entry = &mut validated[ordinal - 1];
-                let rewrite = if entry.0 > 0 && ordinal <= evicted {
-                    Some(AudioRewrite::Omit(
-                        "[audio omitted to stay within the 64 MiB per-request decoded audio limit]"
-                            .to_owned(),
-                    ))
-                } else {
-                    entry.1.take()
-                };
-                changed |= rewrite.is_some();
-                rewrite
-            });
-            item
-        })
-        .collect();
-
-    if !changed {
-        return history.clone();
-    }
-    let prefix_len = sent_before.min(decoded_sizes.len());
-    let continued = evicted_audio_count(
-        &decoded_sizes[..prefix_len],
-        nanocode_audio::MAX_AUDIO_DECODED_BYTES,
-    ) == evicted;
-    let mut sent = history.clone();
-    sent.replace_from(start, replacement, continued);
-    sent
+pub(super) fn evict_audio(history: &RequestHistory, config: &ModelConfig) -> RequestHistory {
+    AUDIO.evict(history, config.supports_audio_input())
 }
 
 pub(super) fn omit_audio(history: &RequestHistory) -> Option<RequestHistory> {
-    let full = history.full();
-    let start = full.audio_before(full.len()).1?;
-    let replacement = full
-        .iter_from(start)
-        .cloned()
-        .map(|mut item| {
-            rewrite_audio(&mut item, |_, _| {
-                Some(AudioRewrite::Omit(
-                    "[audio omitted after the provider rejected its data]".to_owned(),
-                ))
-            });
-            item
-        })
-        .collect();
-    let mut sent = history.clone();
-    sent.replace_from(start, replacement, false);
-    Some(sent)
+    AUDIO.omit_rejected(history)
 }
 
 #[cfg(test)]

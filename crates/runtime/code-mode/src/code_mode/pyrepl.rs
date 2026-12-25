@@ -300,9 +300,7 @@ mod native {
                     ));
                 }
             };
-            cmd.arg("--report-directory")
-                .arg("--max-output")
-                .arg(usize::MAX.to_string());
+            cmd.arg("--report-directory");
             if let Some(gate) = &context.cell_gate
                 && let Err(error) = gate.gate().await
             {

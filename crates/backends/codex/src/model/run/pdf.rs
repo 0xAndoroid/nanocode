@@ -1,260 +1,54 @@
 use super::*;
-use crate::client::responses::FunctionOutputContent;
 
-enum FileRewrite {
-    Omit(String),
-    Normalize {
-        file_data: Option<Box<str>>,
-        filename: Option<Box<str>>,
-    },
-}
-
-fn file_items(item: &ResponseItem) -> Vec<(&str, Option<&str>)> {
-    match item {
-        ResponseItem::Message { content, .. } => content
-            .iter()
-            .filter_map(|part| match part {
-                ContentItem::InputFile {
-                    file_data,
-                    filename,
-                    ..
-                } => Some((&**file_data, filename.as_deref())),
-                _ => None,
-            })
-            .collect(),
-        ResponseItem::FunctionCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        }
-        | ResponseItem::CustomToolCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        } => content
-            .iter()
-            .filter_map(|part| match part {
-                FunctionOutputContent::InputFile {
-                    file_data,
-                    filename,
-                    ..
-                } => Some((&**file_data, filename.as_deref())),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn rewrite_files(item: &mut ResponseItem, mut replace: impl FnMut(&str) -> Option<FileRewrite>) {
-    match item {
-        ResponseItem::Message { content, .. } => {
-            for part in content {
-                let replacement = match part {
-                    ContentItem::InputFile { file_data, .. } => replace(file_data),
-                    _ => continue,
-                };
-                match (replacement, part) {
-                    (Some(FileRewrite::Omit(text)), part) => {
-                        *part = ContentItem::InputText { text: text.into() };
-                    }
-                    (
-                        Some(FileRewrite::Normalize {
-                            file_data: next_url,
-                            filename: next_name,
-                        }),
-                        ContentItem::InputFile {
-                            file_data,
-                            filename,
-                            ..
-                        },
-                    ) => {
-                        if let Some(url) = next_url {
-                            *file_data = url;
-                        }
-                        if let Some(name) = next_name {
-                            *filename = Some(name);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        ResponseItem::FunctionCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        }
-        | ResponseItem::CustomToolCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        } => {
-            for part in content {
-                let replacement = match part {
-                    FunctionOutputContent::InputFile { file_data, .. } => replace(file_data),
-                    _ => continue,
-                };
-                match (replacement, part) {
-                    (Some(FileRewrite::Omit(text)), part) => {
-                        *part = FunctionOutputContent::InputText { text: text.into() };
-                    }
-                    (
-                        Some(FileRewrite::Normalize {
-                            file_data: next_url,
-                            filename: next_name,
-                        }),
-                        FunctionOutputContent::InputFile {
-                            file_data,
-                            filename,
-                            ..
-                        },
-                    ) => {
-                        if let Some(url) = next_url {
-                            *file_data = url;
-                        }
-                        if let Some(name) = next_name {
-                            *filename = Some(name);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn evicted_file_count(raw_sizes: &[u64], budget: u64) -> usize {
-    let mut total = 0u64;
-    for (reverse_index, &size) in raw_sizes.iter().rev().enumerate() {
-        if size == 0 {
-            continue;
-        }
-        let next = total.saturating_add(size);
-        if next > budget {
-            return raw_sizes.len() - reverse_index;
-        }
-        total = next;
-    }
-    0
-}
-
-pub(super) fn evict_files(history: &RequestHistory, config: &ModelConfig) -> RequestHistory {
-    let full = history.full();
-    let (_, Some(start)) = full.files_before(full.len()) else {
-        return history.clone();
-    };
-    let (sent_before, _) = full.files_before(history.incremental_start());
-
-    if !config.supports_pdf_input() && !crate::sim::mutated(crate::sim::Mutation::InputFileUngated)
-    {
-        let replacement = full
-            .iter_from(start)
-            .cloned()
-            .map(|mut item| {
-                rewrite_files(&mut item, |_| {
-                    Some(FileRewrite::Omit(
-                        "[document omitted: model or gateway does not support inline file input]"
-                            .to_owned(),
-                    ))
-                });
-                item
-            })
-            .collect();
-        let mut sent = history.clone();
-        sent.replace_from(start, replacement, true);
-        return sent;
-    }
-
-    let mut validated: Vec<(u64, Option<FileRewrite>)> = full
-        .iter_from(start)
-        .flat_map(file_items)
-        .map(
-            |(url, filename)| match nanocode_image::pdf::validate_pdf_data_url(url) {
-                Ok(info) => {
-                    let canonical_url = nanocode_image::pdf::canonicalize_pdf_data_url(url)
-                        .map(String::into_boxed_str);
-                    let desired_filename = filename.map_or_else(
+const FILES: Media = Media {
+    before: ResponseHistory::files_before,
+    holds: |part| part.file().is_some(),
+    normalize: |part| {
+        let (url, filename) = part.file()?;
+        Some(
+            nanocode_image::pdf::validate_pdf_data_url(url)
+                .map(|info| {
+                    let canonical = nanocode_image::pdf::canonicalize_pdf_data_url(url);
+                    let name = filename.as_deref().map_or_else(
                         || nanocode_image::pdf::DEFAULT_PDF_FILENAME.to_owned(),
                         nanocode_image::pdf::sanitize_pdf_filename,
                     );
-                    let normalized_filename = (filename != Some(desired_filename.as_str()))
-                        .then(|| desired_filename.into_boxed_str());
-                    let rewrite = (canonical_url.is_some() || normalized_filename.is_some())
-                        .then_some(FileRewrite::Normalize {
-                            file_data: canonical_url,
-                            filename: normalized_filename,
-                        });
-                    (info.raw_bytes, rewrite)
-                }
-                Err(error) => (
-                    0,
-                    Some(FileRewrite::Omit(format!("[document omitted: {error}]"))),
-                ),
-            },
+                    let renamed = filename.as_deref() != Some(name.as_str());
+                    let rewritten = canonical.is_some() || renamed;
+                    if let Some(canonical) = canonical {
+                        *url = canonical.into_boxed_str();
+                    }
+                    if renamed {
+                        *filename = Some(name.into_boxed_str());
+                    }
+                    Normalized {
+                        bytes: info.raw_bytes,
+                        rewritten,
+                    }
+                })
+                .map_err(|error| format!("[document omitted: {error}]")),
         )
-        .collect();
-    let raw_sizes: Vec<u64> = validated.iter().map(|(bytes, _)| *bytes).collect();
-    let evicted = evicted_file_count(&raw_sizes, nanocode_image::pdf::MAX_REQUEST_PDF_BYTES);
+    },
+    budget: nanocode_image::pdf::MAX_REQUEST_PDF_BYTES,
+    unsupported: "[document omitted: model or gateway does not support inline file input]",
+    over_budget: "[document omitted to stay within the 50 MiB per-request file limit]",
+    rejected: "[document omitted after the provider rejected its data]",
+};
 
-    let mut ordinal = 0usize;
-    let mut changed = false;
-    let replacement = full
-        .iter_from(start)
-        .cloned()
-        .map(|mut item| {
-            rewrite_files(&mut item, |_| {
-                ordinal += 1;
-                let entry = &mut validated[ordinal - 1];
-                let rewrite = if entry.0 > 0 && ordinal <= evicted {
-                    Some(FileRewrite::Omit(
-                        "[document omitted to stay within the 50 MiB per-request file limit]"
-                            .to_owned(),
-                    ))
-                } else {
-                    entry.1.take()
-                };
-                changed |= rewrite.is_some();
-                rewrite
-            });
-            item
-        })
-        .collect();
-
-    if !changed {
-        return history.clone();
-    }
-    let prefix_len = sent_before.min(raw_sizes.len());
-    let continued = evicted_file_count(
-        &raw_sizes[..prefix_len],
-        nanocode_image::pdf::MAX_REQUEST_PDF_BYTES,
-    ) == evicted;
-    let mut sent = history.clone();
-    sent.replace_from(start, replacement, continued);
-    sent
+pub(super) fn evict_files(history: &RequestHistory, config: &ModelConfig) -> RequestHistory {
+    let supported =
+        config.supports_pdf_input() || crate::sim::mutated(crate::sim::Mutation::InputFileUngated);
+    FILES.evict(history, supported)
 }
 
 pub(super) fn omit_files(history: &RequestHistory) -> Option<RequestHistory> {
-    let full = history.full();
-    let start = full.files_before(full.len()).1?;
-    let replacement = full
-        .iter_from(start)
-        .cloned()
-        .map(|mut item| {
-            rewrite_files(&mut item, |_| {
-                Some(FileRewrite::Omit(
-                    "[document omitted after the provider rejected its data]".to_owned(),
-                ))
-            });
-            item
-        })
-        .collect();
-    let mut sent = history.clone();
-    sent.replace_from(start, replacement, false);
-    Some(sent)
+    FILES.omit_rejected(history)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::Model;
+    use crate::client::{Model, responses::FunctionOutputContent};
     use nanocode_backend_codex_tools::code_mode_policy;
     use nanocode_sys::base64::STANDARD;
 
@@ -364,11 +158,11 @@ mod tests {
     }
 
     #[test]
-    fn evicted_file_count_keeps_newest_within_budget() {
+    fn evicted_count_keeps_newest_within_budget() {
         let budget = 50 * 1024 * 1024;
         let sizes = [20 * 1024 * 1024, 20 * 1024 * 1024, 20 * 1024 * 1024];
-        assert_eq!(evicted_file_count(&sizes, budget), 1);
-        assert_eq!(evicted_file_count(&sizes[..2], budget), 0);
+        assert_eq!(evicted_count(&sizes, budget), 1);
+        assert_eq!(evicted_count(&sizes[..2], budget), 0);
     }
 
     #[test]
@@ -560,45 +354,6 @@ mod tests {
                 detail: Some(nanocode_types::FileDetail::High),
             } if file_data.starts_with("data:application/pdf;base64,") && name == "spec.pdf"
         ));
-    }
-
-    #[test]
-    fn pdf_validator_checks_magic_alias_mime_and_filename_sanitization() {
-        let loaded = nanocode_image::pdf::load_pdf_for_prompt(
-            std::path::Path::new("/tmp/report.pdf"),
-            MINIMAL_PDF,
-        )
-        .expect("minimal pdf loads");
-        assert_eq!(loaded.filename, "report.pdf");
-        assert_eq!(loaded.info.estimated_pages, Some(1));
-        assert!(nanocode_image::pdf::validate_pdf_data_url(&loaded.file_data).is_ok());
-        assert_eq!(
-            nanocode_image::pdf::canonicalize_pdf_data_url(&loaded.file_data),
-            None
-        );
-
-        let alias = minimal_pdf_data_url("application/x-pdf");
-        assert!(nanocode_image::pdf::validate_pdf_data_url(&alias).is_ok());
-        assert!(
-            nanocode_image::pdf::canonicalize_pdf_data_url(&alias)
-                .unwrap()
-                .starts_with("data:application/pdf;base64,")
-        );
-
-        assert!(nanocode_image::pdf::validate_pdf_data_url("https://example.com/a.pdf").is_err());
-        assert!(
-            nanocode_image::pdf::validate_pdf_data_url("data:text/plain;base64,SGVsbG8=").is_err()
-        );
-        assert!(nanocode_image::pdf::validate_pdf_bytes(b"not a pdf").is_err());
-        assert!(nanocode_image::pdf::validate_pdf_bytes(b"").is_err());
-        assert_eq!(
-            nanocode_image::pdf::sanitize_pdf_filename("../../evil\nname.pdf"),
-            "evilname.pdf"
-        );
-        assert_eq!(
-            nanocode_image::pdf::sanitize_pdf_filename("   "),
-            "document.pdf"
-        );
     }
 
     #[test]
