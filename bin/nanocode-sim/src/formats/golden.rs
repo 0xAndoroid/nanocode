@@ -36,11 +36,11 @@ pub(super) struct Family {
 }
 
 const FAMILIES: [Family; 9] = [
+    schema::FAMILY,
     state::FAMILY,
     session::FAMILY,
     antigravity::FAMILY,
     antigravity_tail::FAMILY,
-    schema::FAMILY,
     fold_cold::FAMILY,
     gatelog::FAMILY,
     gatelog::LOG,
