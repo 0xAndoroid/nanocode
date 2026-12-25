@@ -44,7 +44,6 @@ nanocode-process.workspace = true
 
 [features]
 local-cells = []
-local-cells-builtins = ["local-cells"]
 
 [lints]
 workspace = true

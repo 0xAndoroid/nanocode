@@ -43,7 +43,6 @@ name = "mcp_hand"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
-nanocode-agent.workspace = true
 nanocode-sys.workspace = true
 nanocode = { path = "../../crates/nanocode", version = "1.0.0", default-features = false, features = ["antigravity", "code-mode", "codex", "pi", "subagents"] }
 nanocode-agent-host = { path = "../../crates/integrations/agent-host", version = "1.0.0", features = ["cua"] }
@@ -74,9 +73,6 @@ nanocode-compression.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nanocode-psh-embedded.workspace = true
-
-[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-nanocode-websocket.workspace = true
 
 [lints]
 workspace = true

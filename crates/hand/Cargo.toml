@@ -11,14 +11,10 @@ publish.workspace = true
 description = "Nanocode Hand runtime: configured workspace tools and remote Hand listener without LLM client or SQLite dependencies"
 
 [dependencies]
-nanocode-code-mode.workspace = true
 nanocode-home.workspace = true
 nanocode-platform.workspace = true
-nanocode-sync.workspace = true
-nanocode-sys.workspace = true
 nanocode-tool-runtime.workspace = true
 nanocode-tools.workspace = true
-nanocode-types-core.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-backend-antigravity-tools.workspace = true
@@ -28,8 +24,9 @@ nanocode-backend-pi-tools.workspace = true
 nanocode-process.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-code-mode.workspace = true
 nanocode-executor.workspace = true
-serde_json.workspace = true
+nanocode-sync.workspace = true
 
 [lints]
 workspace = true

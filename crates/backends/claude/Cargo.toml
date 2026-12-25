@@ -42,7 +42,6 @@ nanocode-trace.workspace = true
 nanocode-durability.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-nanocode-io.workspace = true
 nanocode-process.workspace = true
 nanocode-executor.workspace = true
 

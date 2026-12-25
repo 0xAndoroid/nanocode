@@ -201,7 +201,6 @@ dependencies = [
  "nanocode-log-query-runtime",
  "nanocode-mcp-events",
  "nanocode-platform",
- "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-psh",
  "nanocode-psh-embedded",
@@ -409,7 +408,6 @@ dependencies = [
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
- "nanocode-io",
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
@@ -508,7 +506,6 @@ dependencies = [
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
- "nanocode-io",
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
@@ -711,7 +708,6 @@ name = "nanocode-cli"
 version = "1.0.0"
 dependencies = [
  "nanocode",
- "nanocode-agent",
  "nanocode-agent-host",
  "nanocode-arguments",
  "nanocode-compression",
@@ -1046,11 +1042,8 @@ dependencies = [
  "nanocode-platform",
  "nanocode-process",
  "nanocode-sync",
- "nanocode-sys",
  "nanocode-tool-runtime",
  "nanocode-tools",
- "nanocode-types-core",
- "serde_json",
 ]
 
 [[package]]
