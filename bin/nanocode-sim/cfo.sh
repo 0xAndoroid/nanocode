@@ -1034,12 +1034,9 @@ default_table='
 1 canary_codex_compaction_started_turn_moves_last canary:8 --scenario codex_compaction --mutation started_turn_moves_last
 1 canary_codex_compaction_resumed_turn_marked canary:8 --scenario codex_compaction --mutation resumed_turn_marked
 1 canary_codex_compaction_tail_turns_unread canary:8 --scenario codex_compaction --mutation tail_turns_unread
-1 canary_codex_compaction_cut_built_before_append canary:8 --scenario codex_compaction --mutation cut_built_before_append
-1 canary_codex_compaction_facts_context_unreinjected canary:8 --scenario codex_compaction --mutation facts_context_unreinjected
 1 canary_codex_compaction_tail_loses_effort canary:8 --scenario codex_compaction --mutation tail_loses_effort
 1 canary_codex_compaction_tail_rewind_keeps_turn canary:8 --scenario codex_compaction --mutation tail_rewind_keeps_turn
 1 canary_codex_compaction_empty_summary_installed canary:8 --scenario codex_compaction --mutation empty_summary_installed
-1 canary_codex_compaction_install_drops_prompt canary:8 --scenario codex_compaction --mutation install_drops_prompt
 1 canary_codex_compaction_summary_uses_opened_prefix canary:8 --scenario codex_compaction --mutation summary_uses_opened_prefix
 1 canary_codex_compaction_summary_uses_opened_effort canary:8 --scenario codex_compaction --mutation summary_uses_opened_effort
 1 canary_codex_compaction_summary_logged canary:8 --scenario codex_compaction --mutation summary_logged

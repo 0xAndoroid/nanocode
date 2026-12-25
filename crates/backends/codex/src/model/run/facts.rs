@@ -299,7 +299,6 @@ pub(super) async fn fact_compaction(
     logical_turn: u64,
     settings: Option<Settings>,
     history: &RequestHistory,
-    idle: Option<ResponseHistory>,
     candidate: crate::durability::CutTemplate,
 ) -> Result<()> {
     let Some(steps) = steps else {
@@ -313,13 +312,8 @@ pub(super) async fn fact_compaction(
     let response = raw(&serde_json::json!({ "output": output }))?;
     facts
         .compaction(move |fold| {
-            let compacting = fold.staged_cut(
-                candidate.clone(),
-                logical_turn,
-                turn.clone(),
-                settings,
-                idle.as_ref(),
-            )?;
+            let compacting =
+                fold.staged_cut(candidate.clone(), logical_turn, turn.clone(), settings)?;
             Ok([
                 Fact::Decision(Decision::Backend(CodexDecision::Compacting(Box::new(
                     compacting,

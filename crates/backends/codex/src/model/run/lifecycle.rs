@@ -442,12 +442,12 @@ impl ModelRun {
         rejected: Option<String>,
         installed: Option<InstalledCompaction>,
         tail_turns: Vec<TailTurn>,
-        idle: Option<(&IdleInstall<'_>, ResponseHistory)>,
+        idle: Option<&IdleInstall<'_>>,
     ) -> Result<()> {
         let authoritative = self.facts_authoritative();
         if !authoritative {
-            match &idle {
-                Some((idle, _)) => {
+            match idle {
+                Some(idle) => {
                     idle.commit(Self::checkpoint_from_session(
                         next,
                         false,
@@ -461,9 +461,7 @@ impl ModelRun {
                 }
             }
         }
-        let cut = self
-            .cut_facts(next, installed, tail_turns, idle.map(|(_, live)| live))
-            .await;
+        let cut = self.cut_facts(next, installed, tail_turns).await;
         match cut {
             Err(error) if !authoritative => {
                 nanocode_trace::warn!(%error, "Codex derivative fact write failed");
@@ -541,7 +539,6 @@ impl ModelRun {
             })
             .map(|turn| turn.placed(|at| super::facts::index(tail.moved(at))))
             .collect::<Result<Vec<_>>>()?;
-        let idle = idle.map(|idle| (idle, session.conversation.shared_history()));
         self.persist_cut(&mut next, None, Some(installed), tail_turns, idle)
             .await?;
         *session = next;
@@ -577,7 +574,6 @@ impl ModelRun {
         session: &ModelSessionState,
         installed: Option<InstalledCompaction>,
         tail_turns: Vec<TailTurn>,
-        idle: Option<ResponseHistory>,
     ) -> Result<()> {
         if self
             .execution_steps
@@ -607,7 +603,6 @@ impl ModelRun {
                 &self.config,
             )
             .await?,
-            idle,
             crate::durability::CutTemplate {
                 snapshot: Self::checkpoint_from_session(
                     session,

@@ -144,12 +144,9 @@ mutations! {
     StartedTurnMovesLast => "started_turn_moves_last", agent;
     ResumedTurnMarked => "resumed_turn_marked", turns;
     TailTurnsUnread => "tail_turns_unread", log;
-    CutBuiltBeforeAppend => "cut_built_before_append", log;
-    FactsContextUnreinjected => "facts_context_unreinjected", codex;
     TailLosesEffort => "tail_loses_effort", codex;
     TailRewindKeepsTurn => "tail_rewind_keeps_turn", codex;
     EmptySummaryInstalled => "empty_summary_installed", codex;
-    InstallDropsPrompt => "install_drops_prompt", codex;
     SummaryUsesOpenedPrefix => "summary_uses_opened_prefix", codex;
     SummaryUsesOpenedEffort => "summary_uses_opened_effort", codex;
     SummaryLogged => "summary_logged", codex;

@@ -609,23 +609,6 @@ impl CodexFold {
         })
     }
 
-    fn unread_prompt(&self, live: &ResponseHistory) -> bool {
-        match (&self.phase, &self.open) {
-            (Phase::Prompting { .. }, _) => true,
-            (Phase::Ready, Some(open)) => {
-                let first = folded_item(
-                    ResponseItem::message(crate::client::MessageRole::User, []),
-                    self.tokens(),
-                    &format!("{open}:0"),
-                );
-                let id = first.as_ref().and_then(ResponseItem::id);
-                self.history.iter().any(|item| item.id() == id)
-                    && !live.iter().any(|item| item.id() == id)
-            }
-            _ => false,
-        }
-    }
-
     pub(crate) fn pending_steers(&self) -> Vec<(String, String, u32)> {
         let Some(open) = self.open_turn() else {
             return Vec::new();
@@ -1324,10 +1307,7 @@ impl CodexFold {
         logical_turn: u64,
         owner: String,
         settings: Option<Settings>,
-        idle: Option<&ResponseHistory>,
     ) -> Result<Compacting, FoldError> {
-        let pre_turn = idle.is_some_and(|live| self.unread_prompt(live))
-            && !crate::sim::mutated(crate::sim::Mutation::InstallDropsPrompt);
         let CutTemplate {
             snapshot,
             render,
@@ -1366,7 +1346,7 @@ impl CodexFold {
                 owner: Some(owner),
             }),
             placed_steers: self.steers.keys().cloned().collect(),
-            pre_turn: Some(pre_turn),
+            pre_turn: Some(false),
             earlier: self.last_compaction.clone().filter(|_| installed.is_none()),
             installed,
             tail_turns,

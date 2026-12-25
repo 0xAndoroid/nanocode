@@ -74,7 +74,6 @@ pub enum Mutation {
     StoredImageSizeUsesUrlLen,
     TailLosesEffort,
     EmptySummaryInstalled,
-    InstallDropsPrompt,
     SummaryUsesOpenedPrefix,
     SummaryUsesOpenedEffort,
     SummaryLogged,
