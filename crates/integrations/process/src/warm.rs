@@ -124,7 +124,6 @@ impl Idle {
                     .map(|status| status.map(process::Completion::piped))
             },
             pid,
-            true,
         )?;
         if !ready {
             let mut marker = [0_u8; 1];

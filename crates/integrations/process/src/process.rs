@@ -67,9 +67,21 @@ pub(super) struct Exit {
     uncertain: AtomicBool,
     tracked: AtomicBool,
     waiters: std::sync::OnceLock<Arc<nanocode_sync::Notify>>,
+    #[cfg(unix)]
+    pid: Option<u32>,
 }
 
 impl Exit {
+    fn for_pid(pid: u32) -> Self {
+        #[cfg(not(unix))]
+        let _ = pid;
+        Self {
+            #[cfg(unix)]
+            pid: Some(pid),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn track(&self) {
         self.tracked.store(true, Ordering::Release);
     }
@@ -101,6 +113,24 @@ impl Exit {
 
     pub(super) fn get(&self) -> bool {
         self.done.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn observed(&self) -> bool {
+        if self.get() {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            loop {
+                match nanocode_sys::unix::peek_exit(pid) {
+                    Ok(Some(_)) => return true,
+                    Ok(None) => return self.get(),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return self.get(),
+                }
+            }
+        }
+        false
     }
 
     pub(super) async fn wait(&self) {
@@ -153,10 +183,7 @@ impl ProcessChild {
     pub(super) fn new(
         try_wait: impl FnMut() -> io::Result<Option<Completion>> + Send + 'static,
         pid: u32,
-        io_driver_available: bool,
     ) -> io::Result<Self> {
-        #[cfg(not(unix))]
-        let _ = io_driver_available;
         let (commands, mut received) = mpsc::unbounded_channel();
         let process_group = SharedProcessGroup(commands);
         let mut guard = ProcessGroupGuard::new(pid);
@@ -164,25 +191,21 @@ impl ProcessChild {
         let pinned = Arc::new(nanocode_sync::Slot::default());
         #[cfg(unix)]
         let owner = Arc::clone(&pinned);
-        let exited = Arc::new(Exit::default());
+        let exited = Arc::new(Exit::for_pid(pid));
         let reaped = Arc::clone(&exited);
         let wait = nanocode_platform::spawn_task(async move {
             #[cfg(not(unix))]
             let mut try_wait = try_wait;
             let mut listening = true;
             #[cfg(unix)]
-            let mut exited = if io_driver_available {
-                match nanocode_executor::signal::unix::signal(
-                    nanocode_executor::signal::unix::SignalKind::child(),
-                ) {
-                    Ok(signal) => Some(signal),
-                    Err(error) => {
-                        nanocode_trace::warn!(%error, "shell exit notifications unavailable; using polling");
-                        None
-                    }
+            let mut exited = match nanocode_executor::signal::unix::signal(
+                nanocode_executor::signal::unix::SignalKind::child(),
+            ) {
+                Ok(signal) => Some(signal),
+                Err(error) => {
+                    nanocode_trace::warn!(%error, "shell exit notifications unavailable; using polling");
+                    None
                 }
-            } else {
-                None
             };
             loop {
                 while let Ok(command) = received.try_recv() {
@@ -204,6 +227,7 @@ impl ProcessChild {
                             };
                             if leader.guard.guarded.is_some() {
                                 owner.put(leader);
+                                reaped.mark();
                                 drop(received);
                                 if let Ok(group) = i32::try_from(pid) {
                                     let pinned = Arc::downgrade(&owner);
@@ -227,6 +251,8 @@ impl ProcessChild {
                                     reaped.group.fire();
                                 }
                             } else {
+                                reaped.mark();
+                                drop(leader);
                                 reaped.group.fire();
                             }
                         }
@@ -234,8 +260,8 @@ impl ProcessChild {
                         {
                             guard.disarm();
                             reaped.group.fire();
+                            reaped.mark();
                         }
-                        reaped.mark();
                         return Ok(status);
                     }
 
@@ -805,7 +831,6 @@ fn spawn_command(
     let child = ProcessChild::new(
         move || child.try_wait().map(|status| status.map(Completion::piped)),
         pid,
-        true,
     )?;
     Ok(SpawnedProcess {
         stdin: None,
@@ -847,12 +872,11 @@ fn spawn_pty(
     let reader = std::fs::File::from(controller.try_clone()?);
     let child = ProcessChild::new(
         move || {
-            child.try_wait().map(|status| {
-                status.map(|status| Completion::native(status, exit_code(status)))
-            })
+            child
+                .try_wait()
+                .map(|status| status.map(|status| Completion::native(status, exit_code(status))))
         },
         pid,
-        false,
     )?;
 
     Ok(SpawnedProcess {
@@ -1118,6 +1142,42 @@ mod tests {
     }
 
     #[test]
+    fn observed_reports_exited_child_before_reaper_marks_done() -> io::Result<()> {
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let mut live = std::process::Command::new("python3")
+                .args(["-c", "import os; os.read(0, 1)"])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .spawn()?;
+            let mut input = live.stdin.take().expect("stdin");
+            let pid = live.id();
+            let fd = nanocode_sys::unix::signal::pidfd_open(pid)?;
+            let process = nanocode_executor::Source::new(fd)?;
+            assert!(!Exit::for_pid(pid).observed());
+
+            input.write_all(b"x")?;
+            drop(input);
+            let _ = process.ready(nanocode_executor::Direction::Read).await;
+
+            let mut child = ProcessChild::new(
+                move || live.try_wait().map(|status| status.map(Completion::piped)),
+                pid,
+            )?;
+            let exited = child.exited();
+            assert!(!exited.get());
+            assert!(exited.observed());
+
+            assert_eq!(child.wait().await?, 0);
+            assert!(exited.get());
+            assert!(exited.observed());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn failed_directory_entry_is_not_an_empty_group() {
         let error = io::ErrorKind::PermissionDenied;
         assert!(group_members(1, [Err(error.into())]).is_err_and(|e| e.kind() == error));
@@ -1161,7 +1221,6 @@ mod tests {
                         .map(|status| status.map(Completion::piped))
                 },
                 pid,
-                true,
             )?;
             let workload = Workload::new(&child, None);
             assert_eq!(child.wait().await?, 0);
@@ -1219,7 +1278,6 @@ mod tests {
                     Ok(status.map(Completion::piped))
                 },
                 pid,
-                true,
             )?;
             assert_eq!(child.wait().await?, 0);
             assert!(

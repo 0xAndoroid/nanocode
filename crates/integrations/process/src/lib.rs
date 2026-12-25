@@ -1242,7 +1242,7 @@ impl Session {
 
 impl ForegroundHandle for Session {
     fn interactive(&self) -> bool {
-        self.tty && !self.exited.get()
+        self.tty && !self.exited.observed()
     }
     fn drain(
         &self,
