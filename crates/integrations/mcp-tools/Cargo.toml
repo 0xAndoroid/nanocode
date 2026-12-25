@@ -32,7 +32,6 @@ nanocode-tls.workspace = true
 nanocode-tool-provider.workspace = true
 nanocode-process.workspace = true
 nanocode-executor.workspace = true
-nanocode-process-contracts.workspace = true
 
 [lints]
 workspace = true

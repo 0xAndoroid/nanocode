@@ -193,29 +193,7 @@ pub(crate) fn may_have_media(words: u32) -> bool {
     words & super::history::word_bits(&["image", "document"]) != 0
 }
 
-const PDF_TEXT_TOKENS_PER_PAGE: u64 = 3000;
-const PDF_MAX_PAGES: u64 = 600;
 const READ_WHOLE_PDF_PAGES: u64 = 10;
-
-fn pdf_pages(data: &[u8]) -> Option<u64> {
-    use memchr::memmem;
-    data.split(|byte| *byte == b'>')
-        .filter_map(|part| {
-            let dict = &part[memmem::rfind(part, b"<<")? + 2..];
-            let page_type = &dict[memmem::find(dict, b"/Type")? + b"/Type".len()..];
-            if !page_type.trim_ascii_start().starts_with(b"/Pages") {
-                return None;
-            }
-            let field = &dict[memmem::find(dict, b"/Count")? + b"/Count".len()..];
-            let digits = field
-                .trim_ascii_start()
-                .split(|b| !b.is_ascii_digit())
-                .next()?;
-            let pages = std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?;
-            (1..=PDF_MAX_PAGES).contains(&pages).then_some(pages)
-        })
-        .max()
-}
 
 fn visual_payload<'a>(model: &str, source: &'a Value, document: bool) -> Option<(&'a str, u64)> {
     let payload = match source["type"].as_str()? {
@@ -229,9 +207,11 @@ fn visual_payload<'a>(model: &str, source: &'a Value, document: bool) -> Option<
             .then(|| nanocode_sys::base64::STANDARD.decode(payload).ok())
             .flatten()
             .as_deref()
-            .and_then(pdf_pages)
-            .unwrap_or(READ_WHOLE_PDF_PAGES);
-        pages * (PDF_TEXT_TOKENS_PER_PAGE + u64::from(ImageResolution::STANDARD_TOKENS))
+            .and_then(nanocode_image::pdf_pages)
+            .map_or(READ_WHOLE_PDF_PAGES, |pages| pages as u64);
+        pages
+            * (nanocode_image::PDF_PAGE_TEXT_TOKENS as u64
+                + u64::from(ImageResolution::STANDARD_TOKENS))
     } else {
         u64::from(ImageResolution::of(model).max_tokens)
     };

@@ -78,10 +78,6 @@ pub(crate) enum StdioEnvironment {
     Cleared,
 }
 
-pub trait McpStderrSink: Send + Sync {
-    fn line(&self, server: &str, text: &str);
-}
-
 pub trait McpNotificationObserver: Send + Sync {
     fn opened(&self) -> Arc<dyn nanocode_mcp::NotificationObserver>;
 }
@@ -483,12 +479,11 @@ impl McpServer {
         &self,
         server_name: &str,
         resolver: Option<&Arc<dyn McpSecrets>>,
-    ) -> Result<(Self, Vec<String>), String> {
+    ) -> Result<Self, String> {
         let mut resolved = self.clone();
         resolved.secrets = Vec::new();
-        let mut values = Vec::with_capacity(self.secrets.len());
         if self.secrets.is_empty() {
-            return Ok((resolved, values));
+            return Ok(resolved);
         }
         let resolver = resolver.ok_or_else(|| {
             format!("MCP server `{server_name}` names secrets but the host gave no secret resolver")
@@ -504,10 +499,10 @@ impl McpServer {
             }
             match (usage, &mut resolved.transport) {
                 (SecretUse::Env(variable), McpTransport::Stdio { env, .. }) => {
-                    env.insert(variable.clone(), value.clone());
+                    env.insert(variable.clone(), value);
                 }
                 (SecretUse::Bearer, McpTransport::StreamableHttp { bearer, .. }) => {
-                    *bearer = Some(SecretSource::Value(value.clone()));
+                    *bearer = Some(SecretSource::Value(value));
                 }
                 (_, McpTransport::Embedded(_))
                 | (SecretUse::Env(_), McpTransport::StreamableHttp { .. })
@@ -517,9 +512,8 @@ impl McpServer {
                     ));
                 }
             }
-            values.push(value);
         }
-        Ok((resolved, values))
+        Ok(resolved)
     }
 
     pub(crate) fn conflicting_secret(&self) -> Option<&'static str> {

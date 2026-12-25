@@ -16,11 +16,12 @@ pub fn spawn(
     mut command: Command,
     outgoing: Outgoing,
     inbound: Inbound,
+    stderr: Stdio,
 ) -> io::Result<Option<ChildStderr>> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(stderr)
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);

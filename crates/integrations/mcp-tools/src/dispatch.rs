@@ -25,10 +25,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Hooks, McpBuildError, McpCallEffect, McpCallError, McpControlError, NamedServer,
+    McpBuildError, McpCallEffect, McpCallError, McpControlError, NamedServer,
     catalog::{DEFAULT_SEARCH_LIMIT, SearchIndex, ToolEntry},
     client::{self, Client, ToolListing},
-    config::{McpServer, McpToolExposure, McpTransport, StdioEnvironment},
+    config::{McpSecrets, McpServer, McpToolExposure, McpTransport, StdioEnvironment},
     handle_mcp_task,
     pagination::CatalogPass,
     result_output, tools_list_entry,
@@ -72,7 +72,7 @@ struct Dispatch {
 struct Routes {
     servers: Arc<[NamedServer]>,
     withheld: BTreeMap<String, String>,
-    hooks: Hooks,
+    secrets: Option<Arc<dyn McpSecrets>>,
     start_wait: Option<Duration>,
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
 }
@@ -282,7 +282,7 @@ impl McpDispatch {
     pub(crate) fn new(
         servers: BTreeMap<String, McpServer>,
         withheld: BTreeMap<String, String>,
-        hooks: Hooks,
+        secrets: Option<Arc<dyn McpSecrets>>,
         start_wait: Option<Duration>,
     ) -> Result<Self, McpBuildError> {
         for name in servers.keys().chain(withheld.keys()) {
@@ -320,7 +320,7 @@ impl McpDispatch {
         let routes = Routes {
             servers: named.into(),
             withheld,
-            hooks,
+            secrets,
             start_wait,
             oauth_metadata: Arc::default(),
         };
@@ -583,7 +583,7 @@ impl Routes {
         Self {
             servers: Arc::clone(&self.servers),
             withheld: self.withheld.clone(),
-            hooks: self.hooks.clone(),
+            secrets: self.secrets.clone(),
             start_wait: self.start_wait,
             oauth_metadata: Arc::default(),
         }
@@ -759,19 +759,19 @@ impl Dispatch {
             mcp.server = %name,
             status = nanocode_trace::field::Empty,
         );
-        let connect = || {
+        let connect = || async {
+            let config = config
+                .with_secrets(name, self.routes.secrets.as_ref())
+                .await?;
             client::connect(
                 name,
-                config,
-                client::ConnectOptions {
-                    session: None,
-                    oauth_store: None,
-                    oauth_metadata: Arc::clone(&self.routes.oauth_metadata),
-                    secrets: self.routes.hooks.secrets.as_ref(),
-                    stderr: self.routes.hooks.stderr.clone(),
-                },
+                &config,
+                None,
+                None,
+                Arc::clone(&self.routes.oauth_metadata),
                 &span,
             )
+            .await
         };
         let (reuse, connected) = match reuse {
             Some(connection) => {
@@ -1248,6 +1248,7 @@ impl Tool for DispatchTool {
 mod tests {
     use std::{
         collections::BTreeSet,
+        fmt::Write as _,
         fs,
         io::{BufRead, BufReader},
         path::PathBuf,
@@ -1261,12 +1262,17 @@ mod tests {
 
     use nanocode_sync::mpsc;
     use nanocode_tools::{ToolContext, ToolInput, ToolOutput, ToolOutputBody, ToolOutputContent};
+    use nanocode_trace::{
+        Event, Metadata, Subscriber,
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+    };
     use serde_json::{Value, json, value::RawValue};
 
     use super::{McpDispatch, ToolListing};
     use crate::{
         BearerConnection, BearerError, BearerSource, Mcp, McpBuildError, McpControlError,
-        McpSecrets, McpServer, McpStderrSink, McpToolExposure,
+        McpSecrets, McpServer, McpToolExposure,
     };
     use nanocode_tool_provider::DynamicToolProvider;
 
@@ -1328,7 +1334,8 @@ for line in sys.stdin:
             result = text(arguments["text"])
         elif name == "environment":
             result = text(json.dumps({"names": sorted(os.environ),
-                                      "token": os.environ.get("FIXTURE_TOKEN") == sys.argv[1]}))
+                                      "token": os.environ.get("FIXTURE_TOKEN") == sys.argv[1],
+                                      "null_stderr": os.path.samestat(os.fstat(2), os.stat(os.devnull))}))
         elif name == "flood":
             sys.stdout.write("x" * (8 * 1024 * 1024 + 2) + "\n")
             sys.stdout.flush()
@@ -1647,12 +1654,38 @@ server.serve_forever()
         }
     }
 
-    struct Stderr(mpsc::UnboundedSender<(String, String)>);
+    struct TraceLog(mpsc::UnboundedSender<String>);
 
-    impl McpStderrSink for Stderr {
-        fn line(&self, server: &str, text: &str) {
-            let _ = self.0.send((server.to_owned(), text.to_owned()));
+    struct Fields(String);
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, " {}={value:?}", field.name());
         }
+    }
+
+    impl Subscriber for TraceLog {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            let _ = self.0.send(fields.0);
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
     }
 
     struct Scratch(PathBuf);
@@ -1840,13 +1873,11 @@ server.serve_forever()
     #[test]
     fn stdio_servers_start_on_first_reference_with_a_cleared_environment_and_resolved_secrets() {
         let scratch = Scratch::new("lazy");
-        let (lines, mut stderr) = mpsc::unbounded_channel();
         let dispatch = Mcp::builder()
             .server("alpha", scratch.server("alpha"))
             .server("beta", scratch.server("beta"))
             .withhold("gamma", "the owner has not approved it")
             .secrets(std::sync::Arc::new(Secrets))
-            .stderr_sink(std::sync::Arc::new(Stderr(lines)))
             .build_dispatch()
             .expect("dispatcher");
         let description = dispatch.code_mode_tools()[0]
@@ -1887,14 +1918,46 @@ server.serve_forever()
                 let name = name.as_str().expect("name");
                 assert!(allowed.contains(name), "{name} leaked into the server");
             }
+        });
+    }
 
-            let (server, line) = nanocode_platform::timeout(Duration::from_secs(10), stderr.recv())
+    #[test]
+    fn dispatch_servers_get_a_null_stderr_that_never_reaches_the_trace_log() {
+        let (events, mut log) = mpsc::unbounded_channel();
+        nanocode_trace::subscriber::set_global_default(TraceLog(events)).expect("trace log");
+        let scratch = Scratch::new("stderr");
+        let dispatch = alpha(&scratch);
+        let traced = Mcp::builder()
+            .server(
+                "beta",
+                McpServer::stdio("python3")
+                    .arg("-I")
+                    .arg(scratch.0.join("server.py").display().to_string())
+                    .env("MARKER", scratch.0.join("beta").display().to_string()),
+            )
+            .build()
+            .expect("provider");
+        runtime().block_on(async {
+            let reported = call(&dispatch, "mcp__alpha__environment", json!({})).await;
+            let reported: Value = serde_json::from_str(&text(&reported)).expect("env report");
+            assert_eq!(reported["null_stderr"], true);
+
+            traced
+                .prepared_snapshot(Duration::from_secs(10))
                 .await
-                .expect("stderr line")
-                .expect("stderr sink open");
-            assert_eq!(server, "alpha");
-            assert!(line.starts_with("token="), "{line}");
-            assert!(!line.contains(SECRET), "{line}");
+                .expect("beta starts");
+            let printed = nanocode_platform::timeout(Duration::from_secs(10), async {
+                loop {
+                    let event = log.recv().await.expect("trace log open");
+                    assert!(!event.contains(SECRET), "{event}");
+                    if event.contains("token=") {
+                        return event;
+                    }
+                }
+            })
+            .await
+            .expect("a server outside the dispatcher is traced");
+            assert!(printed.contains("server=beta"), "{printed}");
         });
     }
 
@@ -2634,6 +2697,28 @@ server.serve_forever()
             )),
             Some("build:start_wait".to_owned())
         );
+    }
+
+    #[test]
+    fn servers_built_outside_the_dispatcher_refuse_secrets_that_a_traced_stderr_could_print() {
+        let secret_env = McpServer::stdio("python3").secret_env("TOKEN", "token");
+        let bearer = McpServer::http("http://127.0.0.1").bearer_secret("token");
+        for (builder, refused) in [
+            (
+                Mcp::builder()
+                    .server("a", McpServer::stdio("python3"))
+                    .secrets(Arc::new(Secrets)),
+                "secrets",
+            ),
+            (Mcp::builder().server("a", secret_env), "secret_env"),
+            (Mcp::builder().server("a", bearer), "bearer_secret"),
+        ] {
+            assert!(matches!(
+                builder.build().map(drop),
+                Err(McpBuildError::UnsupportedBuildOption { build: "build", option })
+                    if option == refused
+            ));
+        }
     }
 
     #[test]

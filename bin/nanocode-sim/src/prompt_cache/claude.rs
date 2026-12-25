@@ -3664,7 +3664,7 @@ pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String
     let png = STANDARD.encode(encode_png(&image));
     let pdf = STANDARD.encode(
         format!(
-            "%PDF-1.4\n1 0 obj << /Type /Pages /Count 2 /Kids [2 0 R 3 0 R] >> endobj\n%{}\n%%EOF",
+            "%PDF-1.4\n1 0 obj << /Type /Pages /Count 2 /Kids [2 0 R 3 0 R] >> endobj\n2 0 obj << /Type /Page >> endobj\n3 0 obj << /Type /Page >> endobj\n%{}\n%%EOF",
             "x".repeat(150_000)
         )
         .as_bytes(),

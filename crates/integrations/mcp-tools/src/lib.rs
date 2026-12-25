@@ -57,7 +57,7 @@ use serde_json::{Value, json};
 
 pub use config::{
     McpNotificationObserver, McpPaymentManagement, McpPaymentProvider, McpPendingPayment,
-    McpSecrets, McpServer, McpStderrSink, McpToolExposure,
+    McpSecrets, McpServer, McpToolExposure,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use dispatch::{CommitDescriptionFn, CompactionDescriptionFn, McpCatalogObserver, McpDispatch};
@@ -89,17 +89,8 @@ pub struct Mcp {
 
     #[cfg(not(target_family = "wasm"))]
     session: Arc<OnceLock<SessionEnvironment>>,
-    #[cfg(not(target_family = "wasm"))]
-    hooks: Hooks,
     launcher: Arc<Launcher>,
     on_demand: bool,
-}
-
-#[cfg(not(target_family = "wasm"))]
-#[derive(Clone, Default)]
-pub(crate) struct Hooks {
-    secrets: Option<Arc<dyn McpSecrets>>,
-    stderr: Option<Arc<dyn McpStderrSink>>,
 }
 
 pub(crate) struct Launcher {
@@ -113,8 +104,6 @@ pub(crate) struct Launcher {
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     #[cfg(not(target_family = "wasm"))]
     session: Arc<OnceLock<SessionEnvironment>>,
-    #[cfg(not(target_family = "wasm"))]
-    hooks: Hooks,
     started: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     startup_tasks: OnceLock<nanocode_executor::JoinSet<()>>,
@@ -142,7 +131,7 @@ pub struct McpBuilder {
     discovery_timeout: Option<Duration>,
     on_demand: bool,
     #[cfg(not(target_family = "wasm"))]
-    hooks: Hooks,
+    secrets: Option<Arc<dyn McpSecrets>>,
     #[cfg(not(target_family = "wasm"))]
     withheld: BTreeMap<String, String>,
     #[cfg(not(target_family = "wasm"))]
@@ -157,7 +146,6 @@ pub struct McpHandle {
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
     session: Arc<OnceLock<SessionEnvironment>>,
-    hooks: Hooks,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -388,7 +376,6 @@ impl Mcp {
             oauth_store: self.oauth_store.clone(),
             oauth_metadata: Arc::clone(&self.oauth_metadata),
             session: Arc::clone(&self.session),
-            hooks: self.hooks.clone(),
         }
     }
 
@@ -638,14 +625,7 @@ impl McpBuilder {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn secrets(mut self, secrets: Arc<dyn McpSecrets>) -> Self {
-        self.hooks.secrets = Some(secrets);
-        self
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[must_use]
-    pub fn stderr_sink(mut self, sink: Arc<dyn McpStderrSink>) -> Self {
-        self.hooks.stderr = Some(sink);
+        self.secrets = Some(secrets);
         self
     }
 
@@ -705,7 +685,7 @@ impl McpBuilder {
                 option,
             });
         }
-        McpDispatch::new(self.servers, self.withheld, self.hooks, self.start_wait)
+        McpDispatch::new(self.servers, self.withheld, self.secrets, self.start_wait)
     }
 
     pub fn build(self) -> Result<Mcp, McpBuildError> {
@@ -717,9 +697,24 @@ impl McpBuilder {
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            let named = |wanted: fn(&config::SecretUse) -> bool| {
+                self.servers
+                    .values()
+                    .flat_map(|server| &server.secrets)
+                    .any(|(usage, _)| wanted(usage))
+            };
             let ignored = [
                 (!self.withheld.is_empty(), "withhold"),
                 (self.start_wait.is_some(), "start_wait"),
+                (self.secrets.is_some(), "secrets"),
+                (
+                    named(|usage| matches!(usage, config::SecretUse::Env(_))),
+                    "secret_env",
+                ),
+                (
+                    named(|usage| matches!(usage, config::SecretUse::Bearer)),
+                    "bearer_secret",
+                ),
             ];
             if let Some((_, option)) = ignored.into_iter().find(|(set, _)| *set) {
                 return Err(McpBuildError::UnsupportedBuildOption {
@@ -770,8 +765,6 @@ impl McpBuilder {
             http_sender: self.http_sender.clone(),
             #[cfg(not(target_family = "wasm"))]
             session: Arc::clone(&session),
-            #[cfg(not(target_family = "wasm"))]
-            hooks: self.hooks.clone(),
             started: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             startup_tasks: OnceLock::new(),
@@ -789,8 +782,6 @@ impl McpBuilder {
             http_sender: self.http_sender,
             #[cfg(not(target_family = "wasm"))]
             session,
-            #[cfg(not(target_family = "wasm"))]
-            hooks: self.hooks,
             launcher,
             on_demand: self.on_demand,
         })
@@ -849,13 +840,9 @@ impl McpHandle {
         let result = client::connect(
             server_name,
             &server.config,
-            client::ConnectOptions {
-                session: self.session.get(),
-                oauth_store: self.oauth_store.clone(),
-                oauth_metadata: Arc::clone(&self.oauth_metadata),
-                secrets: self.hooks.secrets.as_ref(),
-                stderr: self.hooks.stderr.clone(),
-            },
+            self.session.get(),
+            self.oauth_store.clone(),
+            Arc::clone(&self.oauth_metadata),
             parent,
         )
         .await;
@@ -1029,8 +1016,6 @@ impl Launcher {
             let oauth_metadata = Arc::clone(&self.oauth_metadata);
             #[cfg(not(target_family = "wasm"))]
             let session = self.session.get().cloned();
-            #[cfg(not(target_family = "wasm"))]
-            let hooks = self.hooks.clone();
             #[cfg(target_family = "wasm")]
             let sender = self.http_sender.clone();
             let span = info_span!(
@@ -1048,13 +1033,9 @@ impl Launcher {
                 let connected = client::connect(
                     &name,
                     &config,
-                    client::ConnectOptions {
-                        session: session.as_ref(),
-                        oauth_store,
-                        oauth_metadata,
-                        secrets: hooks.secrets.as_ref(),
-                        stderr: hooks.stderr.clone(),
-                    },
+                    session.as_ref(),
+                    oauth_store,
+                    oauth_metadata,
                     &span,
                 )
                 .await;

@@ -398,15 +398,20 @@ class Embedded(unittest.TestCase):
         return child, followup, start
 
     def test_closed_fds_group_lifetime(self):
+        rt = self.measure_codex_python_rt()
+        cap_s = max(0.8, round(4 * rt, 2))
+        cap_ms = round(cap_s * 1000)
+        margin = max(0.7, round(2 * rt, 2))
+        io_timeout = cap_s + 2.0
         for harness in ("claude", "codex"):
             for stop in ("close", "timeout"):
-                with self.subTest(harness=harness, stop=stop), self.session(harness, tool_timeout_max_ms=800):
+                with self.subTest(harness=harness, stop=stop), self.session(harness, tool_timeout_max_ms=cap_ms):
                     request = self.request()
                     listener = socket.socket()
                     self.addCleanup(listener.close)
                     listener.bind(("127.0.0.1", 0))
                     listener.listen()
-                    listener.settimeout(2)
+                    listener.settimeout(io_timeout)
                     child = ("import socket; s=socket.create_connection("
                              f"{listener.getsockname()!r}); s.sendall(b'r'); s.recv(1)")
                     command = ("exec python3 -c 'import subprocess,sys; "
@@ -417,7 +422,7 @@ class Embedded(unittest.TestCase):
                                else responses(tool="exec_command", cmd=command, shell="/bin/sh", login=False))
                     probe, _ = listener.accept()
                     self.addCleanup(probe.close)
-                    probe.settimeout(2)
+                    probe.settimeout(io_timeout)
                     http = self.request()
                     self.assertEqual(probe.recv(1), b"r")
                     self.assertFalse(select.select([probe], [], [], 0)[0])
@@ -428,10 +433,10 @@ class Embedded(unittest.TestCase):
                     self.assertEqual(probe.recv(1), b"")
                     elapsed = time.monotonic() - start
                     if stop == "timeout":
-                        self.assertGreaterEqual(elapsed, 0.75)
-                        self.assertLess(elapsed, 1.5)
+                        self.assertGreaterEqual(elapsed, cap_s - 0.05)
+                        self.assertLess(elapsed, cap_s + margin)
                     else:
-                        self.assertLess(elapsed, 0.8)
+                        self.assertLess(elapsed, cap_s)
 
     def uncapped_group(self, harness):
         listener = socket.socket()

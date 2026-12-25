@@ -52,11 +52,6 @@ impl McpBuilder {
     }
 
     #[must_use]
-    pub fn stderr_sink(self, sink: Arc<dyn McpStderrSink>) -> Self {
-        Self(self.0.stderr_sink(sink))
-    }
-
-    #[must_use]
     pub fn withhold(self, name: impl Into<String>, reason: impl Into<String>) -> Self {
         Self(self.0.withhold(name, reason))
     }
