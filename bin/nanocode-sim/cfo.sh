@@ -997,6 +997,7 @@ default_table='
 1 canary_prepared_compaction_install_forgets_effort canary:8 --scenario prepared_compaction --mutation install_forgets_effort
 1 canary_prepared_compaction_ticket_usage_in_turn canary:8 --scenario prepared_compaction --mutation ticket_usage_in_turn
 1 canary_prepared_compaction_tail_refusal_unread canary:8 --scenario prepared_compaction --mutation tail_refusal_unread
+1 canary_prepared_compaction_rewound_tail_refusal_read canary:8 --scenario prepared_compaction --mutation rewound_tail_refusal_read
 1 canary_prepared_compaction_summary_cut_off_exact canary:8 --scenario prepared_compaction --mutation summary_cut_off_exact
 1 canary_prepared_compaction_summary_repins canary:8 --scenario prepared_compaction --mutation summary_repins
 1 canary_prepared_compaction_render_forgotten canary:8 --scenario prepared_compaction --mutation render_forgotten

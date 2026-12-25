@@ -74,6 +74,10 @@ const MUTATIONS: &[(&str, Broken)] = &[
         Broken::Claude(Claude::TailRefusalUnread),
     ),
     (
+        "rewound_tail_refusal_read",
+        Broken::Claude(Claude::RewoundTailRefusalRead),
+    ),
+    (
         "summary_cut_off_exact",
         Broken::Claude(Claude::SummaryCutOffExact),
     ),
@@ -1372,6 +1376,16 @@ fn tail_refusal(seed: u64) -> Checked<u64> {
         let sent = history(&body)?;
         require(model(&body)? == MAIN_MODEL && sent == ["sum", "p4"], || {
             format!("after the rewind {:?} received {sent:?}", model(&body))
+        })?;
+        let stale = run.act("refusal after the rewind", async {
+            let facts = facts(gates);
+            let replay = FactLog::replay(&*facts.log(SESSION))
+                .await
+                .map_err(|error| format!("replay: {error}"))?;
+            refusal(&replay).map_err(|error| format!("refusal: {error}"))
+        })?;
+        require(stale.is_none(), || {
+            format!("a refusal the rewind dropped still reads as {stale:?}")
         })?;
         Ok(wire.calls.get().len() as u64)
     })

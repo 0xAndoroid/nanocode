@@ -167,6 +167,11 @@ const fn fresh_tasks() -> Option<Value> {
 }
 
 pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
+    let live = replay.prompt_turns();
+    let rewound = |turn: &str| {
+        !live.iter().any(|held| held.request_id == turn)
+            && !crate::sim::mutated(crate::sim::Mutation::RewoundTailRefusalRead)
+    };
     let mut prompt: Option<String> = None;
     let mut trigger = Trigger::Prompt;
     let mut latch = FallbackLatch::Main;
@@ -207,6 +212,7 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
             (episode, latest) = (None, None);
             for tail in installed.tail_turns {
                 if let Some(refused) = tail.refusal
+                    && !rewound(&tail.request_id)
                     && !crate::sim::mutated(crate::sim::Mutation::TailRefusalUnread)
                 {
                     let refusal = Refusal {
