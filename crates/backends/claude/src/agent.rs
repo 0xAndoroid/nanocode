@@ -15,7 +15,7 @@ use nanocode_agent_core::{
         BackendTurn, BackendTurnKey, BuilderBackend, CompactionStatus, ContextBudget,
         LifecycleBackend, StagedToolDescription, TurnBoundary,
     },
-    compaction::{CompactionOwner, Compactor, InstalledCompaction, TailTurn},
+    compaction::{CompactionOwner, Compactor, InstalledCompaction, LiveInstructions, TailTurn},
     events::{AgentEventKind, AgentEventPublisher, AgentOutput, EventPayload, TextDeltaRef},
     hedge::HedgeOutcome,
     input::Prompt,
@@ -4341,9 +4341,16 @@ impl ClaudeNativeFactory {
         Ok(state)
     }
     fn recipe(&self) -> ClaudeBuilder {
-        let recipe = self.recipe.clone();
-        #[cfg(not(target_family = "wasm"))]
-        let mut recipe = recipe;
+        let mut recipe = self.recipe.clone();
+        if let Some(instructions) = self
+            .state
+            .get()
+            .upgrade()
+            .and_then(|state| state.compactor.instructions())
+            && !crate::sim::mutated(crate::sim::Mutation::ForkForgetsInstructions)
+        {
+            recipe = recipe.system(&*instructions);
+        }
         #[cfg(not(target_family = "wasm"))]
         if recipe.task_board.is_some() {
             let names = crate::tools::tasks::ClaudeTasks::definitions()
@@ -4622,7 +4629,6 @@ struct State {
     child_workspace_init: Option<ChildWorkspaceInit>,
     system_resolver: Option<WorkspaceResolver>,
     host_context: Option<Arc<str>>,
-    system: String,
     system_blocks: Option<Arc<Vec<Value>>>,
     tools: Vec<ToolDefinition>,
     dynamic_tools: Vec<DynamicToolsFactory>,
@@ -4699,8 +4705,8 @@ struct State {
 
     waiters: Atom<std::collections::BTreeSet<u64>>,
     compactor: Compactor<Self>,
+    told: Slot<Told>,
     account: Atom<Option<String>>,
-    rendered_system: Atom<Option<String>>,
     #[cfg(not(target_family = "wasm"))]
     task_board: Option<Arc<crate::tools::tasks::ClaudeTasks>>,
     cancellations: Atom<HashMap<BackendTurnKey, Arc<Cancellation>>>,
@@ -5675,7 +5681,6 @@ enum Settling<'a> {
     Prepared {
         ticket: InstalledCompaction,
         turns: Vec<TailTurn>,
-        instructions: Option<String>,
         idle: bool,
         trigger: &'static str,
     },
@@ -5893,6 +5898,7 @@ struct ResponseContext<'a> {
     scope: WireScope<'a>,
     stored: Option<&'a [HistoryMessage]>,
 }
+const DEVELOPER_NOTICE: &str = "<system-reminder>";
 const DEVELOPER_NOTICE_OPEN: &str = "<system-reminder>\n";
 const REFUSAL_RECOVERY: &str = "Your response above was stopped by a safety classifier \u{2014} this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded.";
 const REFUSAL_CONTINUATION: &str = "Your previous response was also stopped by a safety classifier. Continue the task: do the parts of it that you can do, take a different approach where one exists, and state plainly any part that you will not do.";
@@ -6177,27 +6183,91 @@ fn refused_tool_changes(error: &NanocodeError) -> bool {
         .any(|name| text.contains(name))
 }
 
-fn delivered_notice(conversation: &Conversation, by: &str, prefix: &str) -> Option<String> {
-    conversation
-        .messages
-        .iter()
-        .rev()
-        .filter(|message| message.role() == Role::User && message.mentions(by))
-        .find_map(|message| {
-            message
-                .view()
-                .content
-                .iter()
-                .rev()
-                .find_map(|block| match block {
-                    ContentBlock::Text { text, .. } => text
-                        .strip_prefix(DEVELOPER_NOTICE_OPEN)?
-                        .strip_suffix(DEVELOPER_NOTICE_CLOSE)?
-                        .strip_prefix(prefix)
-                        .map(str::to_owned),
-                    _ => None,
-                })
-        })
+#[derive(Default)]
+struct Told {
+    read: Option<(crate::WireStamp, usize)>,
+    date: Option<String>,
+    sections: Option<String>,
+    drift: Option<String>,
+}
+
+impl Told {
+    fn read(&mut self, messages: &history::History) {
+        let known = self
+            .read
+            .filter(|(stamp, len)| messages.shares(*stamp, *len) == Some(*len))
+            .map(|(_, len)| len);
+        if known.is_none() && !crate::sim::mutated(crate::sim::Mutation::ToldOutlivesHistory) {
+            *self = Self::default();
+        }
+        self.read = Some((messages.wire_stamp(), messages.len()));
+        for message in messages.iter().skip(known.unwrap_or_default()) {
+            if message.role() == Role::User
+                && (!message.is_unloaded()
+                    || crate::sim::mutated(crate::sim::Mutation::UnloadedNoticesRead))
+                && !(message.is_stored()
+                    && crate::sim::mutated(crate::sim::Mutation::StoredNoticesUnread))
+                && message.mentions(DEVELOPER_NOTICE)
+            {
+                for block in &message.view().content {
+                    if let ContentBlock::Text { text, .. } = block
+                        && let Some(notice) = text
+                            .strip_prefix(DEVELOPER_NOTICE_OPEN)
+                            .and_then(|notice| notice.strip_suffix(DEVELOPER_NOTICE_CLOSE))
+                    {
+                        self.told(notice);
+                    }
+                }
+            }
+        }
+    }
+
+    fn told(&mut self, notice: &str) {
+        if let Some(date) = notice
+            .strip_prefix(DATE_CHANGED)
+            .and_then(|rest| rest.strip_suffix(DATE_CHANGED_END))
+        {
+            self.date = Some(date.to_owned());
+        }
+        let Some(sections) = notice.strip_prefix(INSTRUCTIONS_CHANGED) else {
+            return;
+        };
+        let fence = match crate::sim::mutated(crate::sim::Mutation::QuotedTitleRead) {
+            true => "",
+            false => "```\n",
+        };
+        let opening = format!("{fence}{}", nanocode_agent_core::INSTRUCTIONS_CHANGED);
+        let drift = match sections.starts_with(&opening) {
+            true => Some(0),
+            false => sections.rfind(&opening),
+        }
+        .map(|at| at + fence.len());
+        if let Some(drift) = drift.and_then(|at| sections[at..].strip_suffix("\n```")) {
+            self.drift = Some(drift.to_owned());
+        }
+        let sections = match drift {
+            Some(_) if crate::sim::mutated(crate::sim::Mutation::CombinedNoticeUnread) => None,
+            Some(at) => sections[..at]
+                .strip_suffix("```\n")
+                .and_then(|sections| sections.strip_suffix(INSTRUCTIONS_SECTION)),
+            None => Some(sections),
+        };
+        if let Some(sections) = sections {
+            self.sections = Some(sections.to_owned());
+        }
+    }
+}
+
+fn system_text(system: Option<&Value>) -> String {
+    match system {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    }
 }
 
 fn latest_developer_notice(snapshot: &Snapshot, prefix: &str) -> Option<String> {
@@ -6434,7 +6504,6 @@ impl State {
     async fn stage_prefix(
         &self,
         cursor: &mut Cursor,
-        rendered: Option<&str>,
     ) -> Result<(SystemText, Option<StagedToolDescription>)> {
         let text = self.fresh_context();
         if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
@@ -6442,7 +6511,7 @@ impl State {
         }
         let code_only = durable::is_code_only_catalog(&cursor.template.tools);
         cursor.template.system = self
-            .build_system_with(rendered, &text.environment, text.instructions.as_deref())
+            .build_system_from(&text.environment, text.instructions.as_deref())
             .map(Arc::new);
         cursor.template.tools = self.fresh_tools();
         if code_only {
@@ -6620,57 +6689,75 @@ impl State {
             ..current
         }
     }
-    fn system_drift(&self) -> Option<String> {
-        let kept = self.kept_prefix.get();
-        let Some(Value::String(sent)) = (*kept).as_ref()?.system.as_deref() else {
-            return None;
-        };
-        let Some(Value::String(live)) = self.build_system() else {
-            return None;
-        };
-        if crate::sim::mutated(crate::sim::Mutation::SystemDriftSilent) {
+    async fn ask_instructions(&self, cancel: &Cancellation) -> Result<bool> {
+        let opened = self.compactor.instructions();
+        self.compactor.ask_instructions(cancel.cancelled()).await?;
+        let unsent = self.requested_at.load(Ordering::SeqCst) == 0
+            && self.compactor.instructions() != opened
+            && !crate::sim::mutated(crate::sim::Mutation::UnsentPromptKept);
+        if unsent {
+            self.context.set(None);
+            self.sent_prefix.update(SentPrefix::clear);
+        }
+        Ok(unsent)
+    }
+    fn system_drift(&self, told: &Told) -> Option<String> {
+        let text = self.compactor.instructions();
+        if (text.is_none() && self.system_resolver.is_none())
+            || crate::sim::mutated(crate::sim::Mutation::SystemDriftSilent)
+        {
             return None;
         }
-        nanocode_agent_core::instructions_changed(sent, &live)
+        let sent = system_text(self.current_system().as_deref());
+        let live = system_text(self.build_system().as_ref());
+        let told = told
+            .drift
+            .as_deref()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats));
+        nanocode_agent_core::instructions_changed((&sent, &live), text.as_deref(), told)
     }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
-        let exact = self.session_context.settings.exact_instructions;
-        let drift = self.system_drift();
-        if exact && drift.is_none() {
-            return Vec::new();
+        let mut told = self.told.take().unwrap_or_default();
+        told.read(&conversation.messages);
+        if crate::sim::mutated(crate::sim::Mutation::StoredWordsTrusted)
+            && !self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN])
+        {
+            told = Told::default();
         }
+        let mut notices = match self.session_context.settings.exact_instructions {
+            true => Vec::new(),
+            false => self.section_notices(conversation, &told),
+        };
+        notices.extend(
+            self.system_drift(&told)
+                .map(|drift| format!("{INSTRUCTIONS_CHANGED}```\n{drift}\n```")),
+        );
+        self.told.put(told);
+        notices
+    }
+    fn section_notices(&self, conversation: &Conversation, told: &Told) -> Vec<String> {
         let resolved = self.resolved();
         let context = &resolved.text;
-        let noticed = self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN]);
-        let delivered = |prefix: &str| {
-            noticed
-                .then(|| delivered_notice(conversation, DEVELOPER_NOTICE_OPEN, prefix))
-                .flatten()
-        };
         let mut notices = Vec::new();
         let upstream_date = self
             .upstream_context
             .then(|| extract_upstream_date(&conversation.messages))
             .flatten();
         let shown = upstream_date.as_deref().unwrap_or(context.date.as_str());
-        if !exact && !self.fixed_date && !shown.is_empty() {
+        if !self.fixed_date && !shown.is_empty() {
             let today = crate::environment::current_date();
-            let sent = delivered(DATE_CHANGED);
-            let told = sent
-                .as_deref()
-                .and_then(|rest| rest.strip_suffix(DATE_CHANGED_END))
-                .unwrap_or(shown);
+            let told = told.date.as_deref().unwrap_or(shown);
             if told != today {
                 notices.push(format!("{DATE_CHANGED}{today}{DATE_CHANGED_END}"));
             }
         }
         let mut sections = Vec::new();
-        if !exact && context.fresh_key != context.key {
+        if context.fresh_key != context.key {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
         let kept = self.kept_prefix.get();
-        if let (false, Some(kept), Some(blocks)) = (exact, kept.as_ref(), &self.system_blocks)
-            && self.rendered_system.read(Option::is_none)
+        if let (Some(kept), Some(blocks)) = (kept.as_ref(), &self.system_blocks)
+            && self.compactor.instructions().is_none()
             && let Some(Value::Array(sent)) = kept.system.as_deref()
         {
             sections.extend(
@@ -6680,14 +6767,7 @@ impl State {
                     .filter(|text| !sent.iter().any(|sent| sent["text"].as_str() == Some(*text))),
             );
         }
-        let told = match drift {
-            Some(_) if !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats) => {
-                delivered_notice(conversation, INSTRUCTIONS_CHANGED, INSTRUCTIONS_CHANGED)
-            }
-            _ => delivered(INSTRUCTIONS_CHANGED),
-        };
-        sections.extend(drift.as_deref());
-        if !exact && told.is_some() && sections.is_empty() {
+        if told.sections.is_some() && sections.is_empty() {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
         if !sections.is_empty() {
@@ -6696,7 +6776,7 @@ impl State {
                 .map(|section| format!("```\n{section}\n```"))
                 .collect::<Vec<_>>()
                 .join(INSTRUCTIONS_SECTION);
-            if told.as_deref() != Some(now.as_str()) {
+            if told.sections.as_deref() != Some(now.as_str()) {
                 notices.push(format!("{INSTRUCTIONS_CHANGED}{now}"));
             }
         }
@@ -6897,20 +6977,12 @@ impl State {
         )
     }
     fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
-        let rendered = self.rendered_system.get();
-        self.build_system_with(rendered.as_deref(), environment, instructions)
-    }
-    fn build_system_with(
-        &self,
-        rendered: Option<&str>,
-        environment: &str,
-        instructions: Option<&str>,
-    ) -> Option<Value> {
-        let system = rendered.unwrap_or(&self.system);
+        let text = self.compactor.instructions();
+        let system = text.as_deref().unwrap_or_default();
         if self.session_context.settings.exact_instructions {
             return (!system.is_empty()).then(|| json!(system));
         }
-        if rendered.is_none()
+        if text.is_none()
             && let Some(blocks) = &self.system_blocks
             && self.system_resolver.is_none()
         {
@@ -6927,7 +6999,7 @@ impl State {
             Some(instructions) => format!("{environment}\n\n{instructions}"),
             None => environment.to_owned(),
         };
-        if rendered.is_none()
+        if text.is_none()
             && let Some(resolve) = &self.system_resolver
         {
             return Some(json!(format!("{}\n\n{context}", resolve(&self.session_id))));
@@ -8522,20 +8594,16 @@ impl State {
         if let Some(own) = self.unlatched_model(context, &next) {
             self.retarget_template_model(&mut candidate.template, &own);
         }
-        let (instructions, idle, trigger, ticket, spent) = match settling {
-            Settling::Recovery(spent) => (None, false, "auto", None, Some(spent)),
+        let (idle, trigger, ticket, spent) = match settling {
+            Settling::Recovery(spent) => (false, "auto", None, Some(spent)),
             Settling::Prepared {
                 ticket,
                 turns,
-                instructions,
                 idle,
                 trigger,
-            } => (instructions, idle, trigger, Some((ticket, turns)), None),
+            } => (idle, trigger, Some((ticket, turns)), None),
         };
-        let rendered = instructions.or_else(|| Option::clone(&self.rendered_system.get()));
-        let (text, staged) = self
-            .stage_prefix(&mut candidate, rendered.as_deref())
-            .await?;
+        let (text, staged) = self.stage_prefix(&mut candidate).await?;
         if spent.is_some() && candidate.size_retry.is_none() {
             candidate.index += 1;
             next.messages.push(Message::text(
@@ -8610,8 +8678,6 @@ impl State {
             self.discovered
                 .update(|d| d.retain(|name| references.contains(name.as_str())));
         }
-        self.rendered_system
-            .set(rendered.filter(|_| !crate::sim::mutated(crate::sim::Mutation::RenderForgotten)));
         self.publish_side_request(&candidate.template, candidate.wire_profile.as_ref());
         self.install_compacted_prefix(prefix, text);
         *context = next;

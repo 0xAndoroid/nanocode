@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct PreparedSession {
     pub(super) workspace: String,
     pub(super) config: Arc<ModelConfig>,
+    pub(super) instructions: Option<Arc<str>>,
     pub(super) model: Model,
     pub(super) request_id: String,
     pub(super) catalog: Vec<u64>,

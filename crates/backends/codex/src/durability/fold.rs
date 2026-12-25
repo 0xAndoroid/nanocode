@@ -1050,6 +1050,7 @@ impl CodexFold {
             }
             CodexDecision::Items(items) => {
                 self.place(items);
+                self.notices(items);
                 self.record(items.iter().cloned(), &format!("{seq}"));
                 Ok(())
             }
@@ -1062,6 +1063,7 @@ impl CodexFold {
             } => self.compacted(seq, item, initial_context),
             CodexDecision::Splice { from, to, items } => {
                 self.place(items);
+                self.notices(items);
                 self.splice(seq, *from, *to, items)
             }
             CodexDecision::Prefix(items) => {
@@ -1463,6 +1465,17 @@ impl CodexFold {
             self.discontinue();
         }
         Ok(())
+    }
+
+    fn notices(&mut self, items: &[ResponseItem]) {
+        if crate::sim::mutated(crate::sim::Mutation::NoticeReadAsHost) {
+            return;
+        }
+        let notices = items.iter().filter(|item| {
+            crate::model::run::notice(item, nanocode_agent_core::INSTRUCTIONS_CHANGED).is_some()
+        });
+        self.client_authored
+            .extend(notices.filter_map(|item| Some(item.id()?.to_string())));
     }
 
     fn client_items(&mut self, seq: u64, items: &[ResponseItem]) -> Result<(), FoldError> {

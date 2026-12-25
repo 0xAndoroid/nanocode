@@ -625,7 +625,14 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .and_then(crate::execution::ClaudeExecutionPolicy::memory_budget)
         .filter(nanocode_sync::Budget::is_bounded);
     let uses_subscription = builder.claude.client.uses_subscription();
-    let compactor = Compactor::new(session_id.as_str(), session_events);
+    let opened = (settings.exact_instructions
+        || (system_blocks.is_none() && builder.system_resolver.is_none()))
+    .then(|| Arc::from(builder.system));
+    let compactor = Compactor::new(
+        session_id.as_str(),
+        session_events,
+        LiveInstructions::new(opened),
+    );
     let stored_context = kept_context
         .clone()
         .filter(|_| !crate::sim::mutated(crate::sim::Mutation::CheckpointDropsPin))
@@ -772,7 +779,6 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         child_workspace_init: builder.child_workspace_init,
         system_resolver: builder.system_resolver,
         host_context: builder.host_context,
-        system: builder.system,
         system_blocks,
         tools: definitions,
         adapter_cleanup,
@@ -896,8 +902,8 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         admission_order: AtomicU64::new(0),
         waiters: Atom::default(),
         compactor,
+        told: Slot::default(),
         account: Atom::default(),
-        rendered_system: Atom::default(),
         #[cfg(not(target_family = "wasm"))]
         task_board: builder.task_board,
         cancellations: Atom::default(),

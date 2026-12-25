@@ -1,6 +1,6 @@
-use super::compactions::{Compactions, LiveInstructions};
+use super::compactions::Compactions;
 use super::*;
-use nanocode_agent_core::compaction::{CompactionOwner, Compactor};
+use nanocode_agent_core::compaction::{CompactionOwner, Compactor, LiveInstructions};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_agent(
@@ -139,8 +139,8 @@ pub(super) fn build_agent(
     spawn_agent_driver(
         BranchSpawner {
             transient: false,
+            instructions: LiveInstructions::new(config.system_prompt.clone()),
             config,
-            instructions: LiveInstructions::default(),
             tools,
             spawn_factory: codex.spawn_factory,
             child_journal: codex.child_journal,
@@ -284,10 +284,13 @@ pub(super) fn spawn_agent_driver(
     ));
     let (initial_persisted, initial_ready) = oneshot::channel();
     let compactions = Arc::new(Compactions {
-        compactor: Compactor::new(session_id_text.as_str(), runtime.events()),
+        compactor: Compactor::new(
+            session_id_text.as_str(),
+            runtime.events(),
+            spawner.instructions.clone(),
+        ),
         commands: commands.downgrade(),
         shutdown: shutdown.clone(),
-        instructions: spawner.instructions.clone(),
     });
     compactions.compactor.restored(execution.last_compaction());
     let ending_turn = Arc::new(nanocode_sync::Atom::new(None));

@@ -1,5 +1,4 @@
 use crate::driver::Inner;
-use crate::fold::PinnedTemplate;
 use crate::harness::{AntigravityHarness, FAMILY};
 use nanocode_agent_config::HarnessRequest;
 use nanocode_agent_config::configuration::{
@@ -126,9 +125,15 @@ impl AntigravityFactory {
     }
 
     async fn build(&self, parent: AgentHandle, child: Child) -> Result<(Agent, AgentEvents)> {
-        let inherited_fast = child.model.supports_fast_mode() && self.owner()?.fast_mode();
+        let owner = self.owner()?;
+        let inherited_fast = child.model.supports_fast_mode() && owner.fast_mode();
         let durable_state = self.durable(&child).await?;
         let recipe = &self.recipe;
+        let mut settings = recipe.settings.clone();
+        if !crate::sim::mutated(crate::sim::Mutation::ForkForgetsInstructions) {
+            settings.instructions = owner.compactor.instructions().or(settings.instructions);
+        }
+        drop(owner);
         let request = RuntimeRequest {
             request: HarnessRequest {
                 model: child.model,
@@ -140,7 +145,7 @@ impl AntigravityFactory {
                 durable_state,
                 spawn_factory: Arc::clone(&recipe.routed),
             },
-            settings: recipe.settings.clone(),
+            settings,
             defaults: recipe.defaults.clone(),
             workspace: Arc::clone(&recipe.workspace),
             subagents: recipe.subagents.clone(),
@@ -305,8 +310,8 @@ impl AgentFactory for AntigravityFactory {
                     true => session.clone(),
                     false => inner.config.ids.cascade.clone(),
                 },
-                live: PinnedTemplate::clone(&inner.live.get()),
-                notice: inner.pending_system_notice.get().as_ref().clone(),
+                live: inner.live_template(),
+                layout: inner.config.system.clone(),
             });
             let child = Child {
                 model: inner.config.model.clone(),

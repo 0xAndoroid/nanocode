@@ -12,8 +12,8 @@ use std::{
 use nanocode::{
     Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools, Turn,
     compaction::{
-        CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket,
-        RenderInstructions, Stale, SummaryUsage,
+        CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket, Stale,
+        SummaryUsage,
     },
     gates::PiFold,
     pi::{AnthropicEndpoint, GoogleEndpoint, Pi, PiBuilder, PiExtract, PiHarness},
@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
+    hosttext::{Host, Render},
     rng::{FNV_OFFSET, fnv},
     steercarry::{epoch, event_stream, json_headers},
 };
@@ -50,6 +51,8 @@ const LARGE: &str = "LARGE";
 const RESULT: &str = "tool-result";
 const NEXT: &str = "mark-next";
 const RENDERED: &str = "rendered-instructions";
+const CALLED: &str = "called-instructions";
+const UNDONE: &str = "applies as it is written";
 const FILLER_CHARS: usize = 90_000;
 const TURN_INPUT: u64 = 100;
 const SUMMARY_INPUT: u64 = 1_000;
@@ -127,8 +130,11 @@ mutations! {
     SummaryLogged => "summary_logged", pi;
     AttemptUngated => "attempt_ungated", pi;
     PromptRefusedAtInstall => "prompt_refused_at_install", pi;
-    RenderedInstructionsDropped => "rendered_instructions_dropped", pi;
-    RenderedInstructionsNotLive => "rendered_instructions_not_live", pi;
+    RenderedInstructionsDropped => "rendered_instructions_dropped", agent;
+    EarlierAnswerWins => "earlier_answer_wins", agent;
+    ReopenForgetsSource => "reopen_forgets_source", agent;
+    StandingNoticeWithdrawn => "standing_notice_withdrawn", agent;
+    ToldBeforeInstall => "told_before_install", pi;
     IdleRefoldErrorDropped => "idle_refold_error_dropped", pi;
     UnresolvedInstallKeepsDriver => "unresolved_install_keeps_driver", pi;
     ShutdownLeavesTicket => "shutdown_leaves_ticket", pi;
@@ -589,6 +595,7 @@ struct Session {
     facts: Arc<GateFacts>,
     gates: Arc<MemoryGates>,
     wire: Arc<Wire>,
+    host: Host,
 }
 
 fn failed<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
@@ -698,6 +705,7 @@ impl Session {
             .map_err(failed("open"))?;
         drop(events);
         Ok(Self {
+            host: Host::of(&agent, instructions.unwrap_or_default())?,
             runtime,
             agent,
             facts,
@@ -749,9 +757,12 @@ impl Session {
         Ok(())
     }
 
-    async fn begin(&self, render: Option<RenderInstructions>) -> Result<CompactionTicket, String> {
+    async fn begin(&self, render: Option<&Render>) -> Result<CompactionTicket, String> {
+        if let Some(render) = render {
+            self.host.answer_install(render);
+        }
         self.agent
-            .begin_compaction(None, render)
+            .begin_compaction(None)
             .await
             .map_err(failed("begin"))?
             .ok_or_else(|| "begin found nothing to compact".to_owned())
@@ -763,6 +774,20 @@ impl Session {
         let ticket = self.begin(None).await?;
         until(|| self.wire.asked_summaries() > asked).await;
         Ok(ticket)
+    }
+
+    fn told(&self, turn: &str, pinned: bool, expected: [usize; 2]) -> Result<(), String> {
+        let sent = self.wire.last_turn();
+        let conversation = self.wire.conversation(&sent);
+        let told = [nanocode_agent_core::INSTRUCTIONS_CHANGED, UNDONE]
+            .map(|text| conversation.matches(text).count());
+        let system = sent["system"].to_string();
+        match told == expected && system.contains(RENDERED) == pinned {
+            true => Ok(()),
+            false => Err(format!(
+                "{turn} carries {told:?} notices, not {expected:?}, beside {system}"
+            )),
+        }
     }
 
     async fn release_summary(&self) {
@@ -1695,19 +1720,13 @@ async fn prompt_during(held: Held) -> Result<(), String> {
         .wire
         .hold_specs
         .store(held == Held::Install, Ordering::Release);
-    let rendering = Arc::new(AtomicBool::new(false));
-    let rendered = Arc::new(AtomicBool::new(held == Held::Install));
-    let (started, finish) = (Arc::clone(&rendering), Arc::clone(&rendered));
-    let render: RenderInstructions = Box::new(move || {
-        Box::pin(async move {
-            started.store(true, Ordering::Release);
-            until(|| finish.load(Ordering::Acquire)).await;
-            Ok(RENDERED.to_owned())
-        })
-    });
-    let ticket = session.begin(Some(render)).await?;
+    let render = Render::held(RENDERED);
+    if held == Held::Install {
+        render.answer();
+    }
+    let ticket = session.begin(Some(&render)).await?;
     until(|| match held {
-        Held::Render => rendering.load(Ordering::Acquire),
+        Held::Render => render.is_asked(),
         Held::Install => session.wire.specs_held.load(Ordering::Acquire),
     })
     .await;
@@ -1716,7 +1735,7 @@ async fn prompt_during(held: Held) -> Result<(), String> {
         nanocode_platform::sleep(SETTLED).await;
         let waited = session.wire.requests() == asked;
         session.wire.hold_specs.store(false, Ordering::Release);
-        rendered.store(true, Ordering::Release);
+        render.answer();
         waited
     };
     let (turn, waited) = both(session.ask("mark-during"), release).await;
@@ -1760,6 +1779,67 @@ async fn prompt_during(held: Held) -> Result<(), String> {
         marks.extend(&tail[..at]);
         marks.push("mark-rewound");
         ordered(&conversation, &marks, &tail[at..])?;
+    }
+    session.close().await
+}
+
+async fn edited_during_render() -> Result<(), String> {
+    let session = Session::fresh(Wire::new(false), None).await?;
+    session.large(["mark-old", "mark-edge"]).await?;
+    let render = Render::held(RENDERED);
+    let ticket = session.begin(Some(&render)).await?;
+    render.asked().await;
+    session.host.edit(CALLED);
+    let release = async {
+        nanocode_platform::sleep(SETTLED).await;
+        render.answer();
+    };
+    let (turn, ()) = both(session.ask("mark-first"), release).await;
+    turn?;
+    installed(&*ticket.receipt().await)?;
+    session.host.edit(CALLED);
+    for turn in ["mark-first", "mark-second"] {
+        if turn == "mark-second" {
+            session.ask(turn).await?;
+        }
+        let sent = session.wire.last_turn();
+        let system = sent["system"].to_string();
+        let told = session
+            .wire
+            .conversation(&sent)
+            .matches(nanocode_agent_core::INSTRUCTIONS_CHANGED)
+            .count();
+        if !system.contains(CALLED) || told != 0 {
+            return Err(format!(
+                "a turn asked during the render left {told} notices beside {system}"
+            ));
+        }
+    }
+    session.close().await
+}
+
+async fn instructions_told_in_the_tail(text: &'static str, undone: usize) -> Result<(), String> {
+    let session = Session::fresh(Wire::new(false), None).await?;
+    session.large(["mark-old", "mark-edge"]).await?;
+    let asked = session.wire.asked_summaries();
+    session.wire.hold_summary(asked);
+    let ticket = session.begin(Some(&Render::now(text))).await?;
+    until(|| session.wire.asked_summaries() > asked).await;
+    session.host.edit(CALLED);
+    session.ask("mark-tail").await?;
+    session.release_summary().await;
+    installed(&*ticket.receipt().await)?;
+    for turn in ["mark-next", "mark-later"] {
+        session.ask(turn).await?;
+        let sent = session.wire.last_turn();
+        let conversation = session.wire.conversation(&sent);
+        let told = [nanocode_agent_core::INSTRUCTIONS_CHANGED, UNDONE]
+            .map(|text| conversation.matches(text).count());
+        if told != [1 + undone, undone] || !sent["system"].to_string().contains(text) {
+            return Err(format!(
+                "a notice kept by an install of {text} left {told:?} notices"
+            ));
+        }
     }
     session.close().await
 }
@@ -1869,6 +1949,43 @@ async fn unresolved_install(applied: bool) -> Result<(), String> {
         )?,
     }
     session.same_when_reopened(true).await?;
+    session.close().await
+}
+
+async fn unresolved_instructions(applied: bool) -> Result<(), String> {
+    let store = Arc::new(Store::default());
+    let session = Session::on_store(&store).await?;
+    session.large(["mark-old", "mark-edge"]).await?;
+    store.lost.put(applied);
+    let render = Render::now(RENDERED);
+    let receipt = session.begin(Some(&render)).await?.receipt().await;
+    if receipt.status() != "unresolved" {
+        return Err(format!(
+            "an install whose append lost its answer ended {}",
+            status(&receipt)
+        ));
+    }
+    store.down.store(false, Ordering::Release);
+    for turn in ["mark-after", "mark-later"] {
+        session.ask(turn).await?;
+        session.told(turn, applied, [usize::from(!applied), 0])?;
+    }
+    session.close().await
+}
+
+async fn notice_lost_with_its_turn() -> Result<(), String> {
+    let store = Arc::new(Store::default());
+    let session = Session::on_store(&store).await?;
+    session.ask("mark-first").await?;
+    session.host.edit(RENDERED);
+    store.refusals.store(1, Ordering::Release);
+    if session.ask("mark-lost").await.is_ok() {
+        return Err("a turn ended though the store refused its append".to_owned());
+    }
+    for turn in ["mark-after", "mark-later"] {
+        session.ask(turn).await?;
+        session.told(turn, false, [1, 0])?;
+    }
     session.close().await
 }
 
@@ -2058,6 +2175,15 @@ const CASES: &[Case] = &[
     ("prompt during the install", || {
         Box::pin(prompt_during(Held::Install))
     }),
+    ("instructions set during the render", || {
+        Box::pin(edited_during_render())
+    }),
+    ("a kept notice that still holds", || {
+        Box::pin(instructions_told_in_the_tail(CALLED, 0))
+    }),
+    ("a kept notice an install undoes", || {
+        Box::pin(instructions_told_in_the_tail(RENDERED, 1))
+    }),
     ("prompt during an install without a gate log", || {
         Box::pin(prompt_during_state_install())
     }),
@@ -2066,6 +2192,15 @@ const CASES: &[Case] = &[
     }),
     ("unresolved install, lost", || {
         Box::pin(unresolved_install(false))
+    }),
+    ("instructions of an unresolved install, applied", || {
+        Box::pin(unresolved_instructions(true))
+    }),
+    ("instructions of an unresolved install, lost", || {
+        Box::pin(unresolved_instructions(false))
+    }),
+    ("a notice lost with its turn", || {
+        Box::pin(notice_lost_with_its_turn())
     }),
     ("idle refold error", || Box::pin(idle_refold_error())),
     ("shutdown under a ticket", || {

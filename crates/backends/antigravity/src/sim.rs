@@ -125,14 +125,15 @@ pub enum Mutation {
     UnfinishedInstallUnread,
     EmptySummaryInstalled,
     UnreportedSpendExact,
-    InstallKeepsNotice,
     UnsentUncounted,
     InstalledUnsentCountedTwice,
-    RenderedNotLive,
     ShutdownKeepsTicket,
     UnresolvedInstallKeepsDriver,
     InstallCompactsAgain,
     ForegroundForgetsInstall,
+    ForkForgetsInstructions,
+    UnsentPromptKept,
+    TurnUnchecked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

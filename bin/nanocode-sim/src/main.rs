@@ -51,6 +51,7 @@ mod harness_bisect;
 mod heldawait;
 mod host;
 mod hostinterrupt;
+mod hosttext;
 mod httpd;
 mod httpserver;
 mod inboxstress;

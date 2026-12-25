@@ -264,7 +264,7 @@ impl RuntimeBackend for AntigravityHarness {
 pub(crate) struct Transient {
     pub(crate) cascade: String,
     pub(crate) live: crate::fold::PinnedTemplate,
-    pub(crate) notice: Option<String>,
+    pub(crate) layout: crate::prompts::Layout,
 }
 
 impl AntigravityHarness {
@@ -757,12 +757,12 @@ impl AntigravityHarness {
             Some(transient) => (
                 Some(transient.cascade),
                 (!crate::sim::mutated(crate::sim::Mutation::TransientForkOwnIdentity))
-                    .then_some((transient.live, transient.notice)),
+                    .then_some((transient.live, transient.layout)),
             ),
             None => (None, None),
         };
-        let (live, source_notice) = match source {
-            Some((live, notice)) => (live, Some(notice)),
+        let (live, layout) = match source {
+            Some(source) => source,
             None => (
                 crate::fold::PinnedTemplate {
                     host_binding: nano.runtime.current_host_binding(&session),
@@ -771,19 +771,15 @@ impl AntigravityHarness {
                     clearing: self.tool_result_clearing,
                     settings: nanocode_agent_core::pinned_settings(&session_context.settings),
                 },
-                None,
+                layout,
             ),
         };
-        let (pinned_template, replaced_template, pending_system_notice) =
-            match resumed_pinned.or(fork_pinned) {
-                Some(pinned) if pinned.matches_settings(&live, &session_context.settings) => {
-                    let notice = source_notice.unwrap_or_else(|| {
-                        nanocode_agent_core::instructions_changed(&pinned.system, &live.system)
-                    });
-                    (pinned, None, notice)
-                }
-                replaced => (live.clone(), replaced, None),
-            };
+        let (pinned_template, replaced_template) = match resumed_pinned.or(fork_pinned) {
+            Some(pinned) if pinned.matches_settings(&live, &session_context.settings) => {
+                (pinned, None)
+            }
+            replaced => (live.clone(), replaced),
+        };
         let logs = (durable.is_none()
             && (cascade.is_none()
                 || crate::sim::mutated(crate::sim::Mutation::TransientForkWritesLogs)))
@@ -832,7 +828,7 @@ impl AntigravityHarness {
             replaced_template,
             live,
             system: layout,
-            pending_system_notice,
+            instructions: settings.instructions,
             session_context,
         });
         driver.inner.set_fast_mode(fast_mode)?;

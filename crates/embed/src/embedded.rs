@@ -19,8 +19,8 @@ pub use events::{LogPage, LoggedEvent};
 pub use nanocode;
 pub use nanocode::compaction::{
     CompactionFailure, CompactionId, CompactionInstalled, CompactionOutcome, CompactionReceipt,
-    CompactionTail, CompactionTicket, CompactionTrigger, InstalledCompaction, RenderInstructions,
-    Stale, SummaryUsage,
+    CompactionTail, CompactionTicket, CompactionTrigger, InstalledCompaction, InstructionsFor,
+    InstructionsSource, Stale, SummaryUsage,
 };
 use nanocode::{
     Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
@@ -589,6 +589,9 @@ async fn open_agent(
         }
         if let Some(gate) = launch.before_compaction_attempt {
             agent.set_compaction_gate(Some(gate))?;
+        }
+        if let Some(source) = launch.instructions_source {
+            agent.set_instructions_source(source)?;
         }
         Ok(())
     }

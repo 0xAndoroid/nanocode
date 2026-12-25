@@ -366,7 +366,6 @@ impl PreparedCompaction for Inner {
                 installed,
                 cut,
                 summary,
-                instructions,
                 turns,
                 ..
             } = install;
@@ -394,8 +393,7 @@ impl PreparedCompaction for Inner {
             }
             next.installed = Some(installed);
             self.write_transcript(live.state).await;
-            let opened = self.live.get();
-            let staged = self.repin(&mut next, instructions.as_deref()).await?;
+            let staged = self.repin(&mut next).await?;
             let input_tokens = self.estimated_input(&next);
             next.prompt_tokens =
                 match crate::sim::mutated(crate::sim::Mutation::InstalledUnsentCountedTwice) {
@@ -404,15 +402,6 @@ impl PreparedCompaction for Inner {
                 };
             if !crate::sim::mutated(crate::sim::Mutation::InstallUncommitted) {
                 self.commit_compaction(&next, turn, turns).await?;
-            }
-            if let Some(text) = instructions
-                && !crate::sim::mutated(crate::sim::Mutation::RenderedNotLive)
-            {
-                self.live.update(|live| {
-                    if live.system == opened.system {
-                        live.system = self.config.system.render(Some(&text));
-                    }
-                });
             }
             self.compacted(live.state, next, staged.as_ref());
             if turn.is_none() {

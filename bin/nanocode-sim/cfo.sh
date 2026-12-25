@@ -528,8 +528,6 @@ default_table='
 1 canary_antigravity_turn_waits_for_summary canary:8 --scenario antigravity_durable --mutation antigravity_turn_waits_for_summary
 1 canary_antigravity_empty_summary_installed canary:8 --scenario antigravity_durable --mutation antigravity_empty_summary_installed
 1 canary_antigravity_unreported_spend_exact canary:8 --scenario antigravity_durable --mutation antigravity_unreported_spend_exact
-1 canary_antigravity_install_keeps_notice canary:8 --scenario antigravity_durable --mutation antigravity_install_keeps_notice
-1 canary_antigravity_rendered_not_live canary:8 --scenario antigravity_durable --mutation antigravity_rendered_not_live
 1 canary_antigravity_shutdown_keeps_ticket canary:8 --scenario antigravity_durable --mutation antigravity_shutdown_keeps_ticket
 1 canary_antigravity_unresolved_install_keeps_driver canary:8 --scenario antigravity_durable --mutation antigravity_unresolved_install_keeps_driver
 1 canary_antigravity_dropped_session_compacts canary:8 --scenario antigravity_durable --mutation antigravity_dropped_session_compacts
@@ -841,6 +839,7 @@ default_table='
 1 canary_write_set_codex_children_prompt_twice canary:16 --scenario write_set --subject codex_children --mutation codex_children_prompt_twice
 1 canary_write_set_codex_children_batch_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_batch_in_memory
 1 canary_write_set_codex_children_model_unrestored canary:16 --scenario write_set --subject codex_children --mutation codex_children_model_unrestored
+1 canary_write_set_codex_children_text_unrestored canary:16 --scenario write_set --subject codex_children --mutation codex_children_text_unrestored
 1 canary_write_set_codex_children_fork_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_in_memory
 1 canary_write_set_codex_children_deferred_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_deferred_in_memory
 1 canary_write_set_codex_children_fork_over_history canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_over_history
@@ -987,6 +986,10 @@ default_table='
 1 canary_compaction_ticket_started_turn_moves_last canary:8 --scenario compaction_ticket --mutation started_turn_moves_last
 1 canary_compaction_ticket_transient_compacts canary:8 --scenario compaction_ticket --mutation transient_compacts
 1 canary_compaction_ticket_dropped_session_compacts canary:8 --scenario compaction_ticket --mutation dropped_session_compacts
+1 canary_compaction_ticket_rendered_instructions_dropped canary:8 --scenario compaction_ticket --mutation rendered_instructions_dropped
+1 canary_compaction_ticket_failed_answer_ignored canary:8 --scenario compaction_ticket --mutation failed_answer_ignored
+1 canary_compaction_ticket_earlier_answer_wins canary:8 --scenario compaction_ticket --mutation earlier_answer_wins
+1 canary_compaction_ticket_equal_answer_counts canary:8 --scenario compaction_ticket --mutation equal_answer_counts
 1 prepared_compaction pass --scenario prepared_compaction
 1 canary_prepared_compaction_install_drops_tail canary:8 --scenario prepared_compaction --mutation install_drops_tail
 1 canary_prepared_compaction_install_forgets_effort canary:8 --scenario prepared_compaction --mutation install_forgets_effort
@@ -997,7 +1000,8 @@ default_table='
 1 canary_prepared_compaction_recovery_forgets_install canary:8 --scenario prepared_compaction --mutation recovery_forgets_install
 1 canary_prepared_compaction_summary_cut_off_exact canary:8 --scenario prepared_compaction --mutation summary_cut_off_exact
 1 canary_prepared_compaction_summary_repins canary:8 --scenario prepared_compaction --mutation summary_repins
-1 canary_prepared_compaction_render_forgotten canary:8 --scenario prepared_compaction --mutation render_forgotten
+1 canary_prepared_compaction_rendered_instructions_dropped canary:8 --scenario prepared_compaction --mutation rendered_instructions_dropped
+1 canary_prepared_compaction_earlier_answer_wins canary:8 --scenario prepared_compaction --mutation earlier_answer_wins
 1 canary_prepared_compaction_tail_turns_unread canary:8 --scenario prepared_compaction --mutation tail_turns_unread
 1 canary_prepared_compaction_cut_built_before_append canary:8 --scenario prepared_compaction --mutation cut_built_before_append
 1 canary_prepared_compaction_stale_installed canary:8 --scenario prepared_compaction --mutation stale_installed
@@ -1040,6 +1044,7 @@ default_table='
 1 canary_codex_compaction_rendered_instructions_dropped canary:8 --scenario codex_compaction --mutation rendered_instructions_dropped
 1 canary_codex_compaction_rendered_instructions_forgotten canary:8 --scenario codex_compaction --mutation rendered_instructions_forgotten
 1 canary_codex_compaction_install_keeps_notice canary:8 --scenario codex_compaction --mutation install_keeps_notice
+1 canary_codex_compaction_notice_read_as_host canary:8 --scenario codex_compaction --mutation notice_read_as_host
 1 canary_codex_compaction_render_holds_driver canary:8 --scenario codex_compaction --mutation render_holds_driver
 1 canary_codex_compaction_retried_turn_counted canary:8 --scenario codex_compaction --mutation retried_turn_counted
 1 canary_codex_compaction_admission_holds_turn canary:8 --scenario codex_compaction --mutation admission_holds_turn
@@ -1060,6 +1065,12 @@ default_table='
 1 canary_codex_compaction_tail_keeps_reasoning canary:8 --scenario codex_compaction --mutation tail_keeps_reasoning
 1 canary_codex_compaction_tail_drops_item canary:8 --scenario codex_compaction --mutation tail_drops_item
 1 canary_codex_compaction_tail_repeats_item canary:8 --scenario codex_compaction --mutation tail_repeats_item
+1 canary_prepared_compaction_told_outlives_history canary:8 --scenario prepared_compaction --mutation told_outlives_history
+1 canary_prepared_compaction_standing_notice_withdrawn canary:8 --scenario prepared_compaction --mutation standing_notice_withdrawn
+1 canary_prepared_compaction_stored_notices_unread canary:8 --scenario prepared_compaction --mutation stored_notices_unread
+1 canary_prepared_compaction_stored_words_trusted canary:8 --scenario prepared_compaction --mutation stored_words_trusted
+1 canary_prepared_compaction_combined_notice_unread canary:8 --scenario prepared_compaction --mutation combined_notice_unread
+1 canary_prepared_compaction_unloaded_notices_read canary:8 --scenario prepared_compaction --mutation unloaded_notices_read
 1 reopen_model pass --scenario reopen_model
 1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
 1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch
@@ -1093,7 +1104,10 @@ default_table='
 1 canary_pi_compaction_attempt_ungated canary:8 --scenario pi_compaction --mutation attempt_ungated
 1 canary_pi_compaction_prompt_refused_at_install canary:8 --scenario pi_compaction --mutation prompt_refused_at_install
 1 canary_pi_compaction_rendered_instructions_dropped canary:8 --scenario pi_compaction --mutation rendered_instructions_dropped
-1 canary_pi_compaction_rendered_instructions_not_live canary:8 --scenario pi_compaction --mutation rendered_instructions_not_live
+1 canary_pi_compaction_earlier_answer_wins canary:8 --scenario pi_compaction --mutation earlier_answer_wins
+1 canary_pi_compaction_reopen_forgets_source canary:8 --scenario pi_compaction --mutation reopen_forgets_source
+1 canary_pi_compaction_told_before_install canary:8 --scenario pi_compaction --mutation told_before_install
+1 canary_pi_compaction_standing_notice_withdrawn canary:8 --scenario pi_compaction --mutation standing_notice_withdrawn
 1 canary_pi_compaction_idle_refold_error_dropped canary:8 --scenario pi_compaction --mutation idle_refold_error_dropped
 1 canary_pi_compaction_unresolved_install_keeps_driver canary:8 --scenario pi_compaction --mutation unresolved_install_keeps_driver
 1 canary_pi_compaction_shutdown_leaves_ticket canary:8 --scenario pi_compaction --mutation shutdown_leaves_ticket
@@ -1110,6 +1124,7 @@ default_table='
 1 canary_prompt_pin_claude_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation claude_pin_drops_on_settings
 1 canary_prompt_pin_claude_system_drift_silent canary:8 --scenario prompt_pin --mutation claude_system_drift_silent
 1 canary_prompt_pin_claude_drift_notice_repeats canary:8 --scenario prompt_pin --mutation claude_drift_notice_repeats
+1 canary_prompt_pin_claude_quoted_title_read canary:8 --scenario prompt_pin --mutation claude_quoted_title_read
 1 canary_prompt_pin_codex_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation codex_pin_drops_on_settings
 1 canary_prompt_pin_codex_drift_notice_repeats canary:8 --scenario prompt_pin --mutation codex_drift_notice_repeats
 1 canary_prompt_pin_gemini_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation gemini_pin_drops_on_settings
@@ -1131,6 +1146,22 @@ default_table='
 1 canary_prompt_pin_claude_latest_fork_drops_template canary:8 --scenario prompt_pin --mutation claude_latest_fork_drops_template
 1 canary_prompt_pin_claude_summary_repins canary:8 --scenario prompt_pin --mutation claude_summary_repins
 1 canary_prompt_pin_claude_planted_body_unchecked canary:8 --scenario prompt_pin --mutation claude_planted_body_unchecked
+1 canary_prompt_pin_claude_fork_forgets_instructions canary:8 --scenario prompt_pin --mutation claude_fork_forgets_instructions
+1 canary_prompt_pin_claude_unsent_prompt_kept canary:8 --scenario prompt_pin --mutation claude_unsent_prompt_kept
+1 canary_prompt_pin_pi_fork_forgets_instructions canary:8 --scenario prompt_pin --mutation pi_fork_forgets_instructions
+1 canary_prompt_pin_codex_turn_unchecked canary:8 --scenario prompt_pin --mutation codex_turn_unchecked
+1 canary_prompt_pin_codex_unsent_prompt_kept canary:8 --scenario prompt_pin --mutation codex_unsent_prompt_kept
+1 canary_prompt_pin_codex_rendered_instructions_forgotten canary:8 --scenario prompt_pin --mutation codex_rendered_instructions_forgotten
+1 canary_prompt_pin_gemini_turn_unchecked canary:8 --scenario prompt_pin --mutation gemini_turn_unchecked
+1 canary_prompt_pin_gemini_unsent_prompt_kept canary:8 --scenario prompt_pin --mutation gemini_unsent_prompt_kept
+1 canary_prompt_pin_gemini_fork_forgets_instructions canary:8 --scenario prompt_pin --mutation gemini_fork_forgets_instructions
+1 canary_prompt_pin_pi_turn_unchecked canary:8 --scenario prompt_pin --mutation pi_turn_unchecked
+1 canary_prompt_pin_standing_notice_withdrawn canary:8 --scenario prompt_pin --mutation standing_notice_withdrawn
+1 canary_prompt_pin_failed_answer_ignored canary:8 --scenario prompt_pin --mutation failed_answer_ignored
+1 canary_prompt_pin_reopen_forgets_source canary:8 --scenario prompt_pin --mutation reopen_forgets_source
+1 canary_prompt_pin_reopen_forgets_text canary:8 --scenario prompt_pin --mutation reopen_forgets_text
+1 canary_prompt_pin_undone_instructions_silent canary:8 --scenario prompt_pin --mutation undone_instructions_silent
+1 canary_prompt_pin_earlier_notice_stands canary:8 --scenario prompt_pin --mutation earlier_notice_stands
 1 pi_unlisted_tools pass --scenario pi_unlisted_tools
 1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
 1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread

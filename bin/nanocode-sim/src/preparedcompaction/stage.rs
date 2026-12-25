@@ -18,12 +18,12 @@ use nanocode::{
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_gatelog::{
     ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink, MemoryGates,
-    Session as GateSession, ThinkingRetention, Tip,
+    Session as GateSession, SnapshotRows, SnapshotSink, ThinkingRetention, Tip,
 };
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_http::types::StatusCode;
 use nanocode_platform::sleep;
-use nanocode_sync::{Atom, Signal};
+use nanocode_sync::{Atom, Budget, Signal};
 use nanocode_types_core::events::AgentEventKind;
 use serde_json::{Value, json};
 
@@ -43,6 +43,7 @@ pub(super) const REST: Duration = Duration::from_secs(1);
 const BASE_URL: &str = "http://model.sim/v1";
 const CUE: &str = "Your task is to create a detailed summary of the conversation so far";
 const TURN_TOKENS: u64 = 100;
+const BOUND: u64 = 16_384;
 const PROBE: &str = "probe";
 const BILLING: &str = "x-anthropic-billing-header:";
 const AUDIT: &str = "mcp__ledger__audit";
@@ -521,9 +522,45 @@ pub(super) struct PacedGates {
     inner: MemoryGates,
     pace: Atom<Option<Rng>>,
     pub(super) lost: AtomicBool,
+    snapshots: bool,
 }
 
 impl GateStore for PacedGates {
+    fn keeps_snapshots(&self) -> bool {
+        self.snapshots
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        session: &'a GateSession,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_snapshot(session, body)
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        session: &'a GateSession,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.snapshot(session)
+    }
+
+    fn put_snapshot_rows<'a>(
+        &'a self,
+        session: &'a GateSession,
+        write: SnapshotRows<'a>,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.inner.put_snapshot_rows(session, write)
+    }
+
+    fn snapshot_rows<'a>(
+        &'a self,
+        session: &'a GateSession,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.snapshot_rows(session, sink)
+    }
+
     fn claim<'a>(&'a self, session: &'a GateSession) -> StoreFuture<'a, Result<Head, StoreError>> {
         self.inner.claim(session)
     }
@@ -597,29 +634,33 @@ impl GateStore for PacedGates {
 pub(super) enum Store {
     Gates,
     Sql,
+    Bounded,
+    Snapshots,
 }
 
 pub(super) enum Medium {
     Gates(Arc<PacedGates>),
-    Sql(SimSql),
+    Sql(SimSql, Budget),
 }
 
 impl Medium {
     pub(super) fn new(store: Store, seed: u64, clock: &Arc<Clock>, pace: Option<Rng>) -> Self {
         match store {
-            Store::Gates => Self::Gates(Arc::new(PacedGates {
+            Store::Gates | Store::Snapshots => Self::Gates(Arc::new(PacedGates {
                 inner: MemoryGates::new(),
                 pace: Atom::new(pace),
                 lost: AtomicBool::new(false),
+                snapshots: store == Store::Snapshots,
             })),
-            Store::Sql => Self::Sql(SimSql::open(seed, clock)),
+            Store::Sql => Self::Sql(SimSql::open(seed, clock), Budget::unbounded()),
+            Store::Bounded => Self::Sql(SimSql::open(seed, clock), Budget::bounded(BOUND)),
         }
     }
 
     pub(super) fn gates(&self) -> Checked<&Arc<PacedGates>> {
         match self {
             Self::Gates(gates) => Ok(gates),
-            Self::Sql(_) => Err("the case needs a gate log".to_owned()),
+            Self::Sql(..) => Err("the case needs a gate log".to_owned()),
         }
     }
 }
@@ -649,6 +690,7 @@ pub(super) enum Login {
 pub(super) struct Options {
     pub(super) model: ClaudeModel,
     pub(super) instructions: &'static str,
+    pub(super) project: Option<&'static str>,
     pub(super) thinking: Thinking,
     pub(super) audit: bool,
     pub(super) login: Login,
@@ -706,9 +748,10 @@ pub(super) async fn open(
     let mut held = None;
     let builder = match medium {
         Medium::Gates(gates) => builder.gates(Arc::clone(held.insert(facts(gates)))),
-        Medium::Sql(kv) => builder.durability(
+        Medium::Sql(kv, budget) => builder.durability(
             nanocode::session_store(kv.store())
-                .map_err(|error| format!("session store: {error}"))?,
+                .map_err(|error| format!("session store: {error}"))?
+                .with_memory_budget(budget.clone()),
         ),
     };
     let client = ClaudeClient::messages_api(
@@ -735,6 +778,12 @@ pub(super) async fn open(
                 Some(window) => builder.context_window_tokens(window),
                 None => builder,
             };
+            let builder = match options.project {
+                Some(project) => builder.environment(
+                    nanocode::claude::ClaudeEnvironment::new().project_instructions(project),
+                ),
+                None => builder,
+            };
             Ok(match options.searches {
                 true => builder.server_tool(ServerToolDefinition::web_search_basic(5)),
                 false => builder,
@@ -745,8 +794,8 @@ pub(super) async fn open(
         .build()
         .map_err(|error| format!("runtime: {error}"))?;
     let (agent, events) = match medium {
-        Medium::Sql(_) if !fresh => runtime.open_session(SESSION).await,
-        Medium::Gates(_) | Medium::Sql(_) => {
+        Medium::Sql(..) if !fresh => runtime.open_session(SESSION).await,
+        Medium::Gates(_) | Medium::Sql(..) => {
             runtime
                 .spawn()
                 .session_id(SESSION)
@@ -798,7 +847,7 @@ impl Session {
     pub(super) async fn compact(&self) -> Checked<nanocode::compaction::CompactionTicket> {
         let ticket = self
             .agent
-            .begin_compaction(None, None)
+            .begin_compaction(None)
             .await
             .map_err(|error| format!("begin a compaction: {error}"))?
             .ok_or_else(|| "a session with history had nothing to compact".to_owned())?;

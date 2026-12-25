@@ -2,10 +2,7 @@ use std::{sync::Arc, time::Instant};
 
 use nanocode_agent::NanocodeError;
 
-use super::{
-    CompactionReceipt, CompactionTicket, Error, InstalledCompaction, RenderInstructions, Session,
-    save,
-};
+use super::{CompactionReceipt, CompactionTicket, Error, InstalledCompaction, Session, save};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseCompaction {
@@ -29,11 +26,10 @@ impl Session {
     pub async fn begin_compaction(
         &self,
         focus: Option<String>,
-        render: Option<RenderInstructions>,
     ) -> Result<Option<CompactionTicket>, Error> {
         self.stored().map_err(Error::Host)?;
         self.agent
-            .begin_compaction(focus, render)
+            .begin_compaction(focus)
             .await
             .map_err(|error| match error {
                 NanocodeError::CompactionRefused(refusal) => Error::CompactionRefused(refusal),

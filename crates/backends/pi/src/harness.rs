@@ -81,10 +81,11 @@ impl AgentFactory for PiFactory {
             };
             let transient = request.is_transient();
             harness.transient = transient;
-            let snapshot = owner
-                .ok_or(NanocodeError::AgentStopped)?
-                .fork_point(policy, transient)
-                .await?;
+            let owner = owner.ok_or(NanocodeError::AgentStopped)?;
+            if !crate::sim::mutated(crate::sim::Mutation::ForkForgetsInstructions) {
+                harness.instructions = owner.instructions();
+            }
+            let snapshot = owner.fork_point(policy, transient).await?;
             let session_id = request.requested_session_id().map_or_else(
                 || format!("pi-{}", nanocode_platform::uuid_v7()),
                 str::to_owned,

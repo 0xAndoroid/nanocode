@@ -14,6 +14,7 @@ pub struct Environment<'a> {
     pub messaging: bool,
 }
 
+#[derive(Clone)]
 pub(crate) enum Layout {
     Exact,
     Around { before: String, after: String },

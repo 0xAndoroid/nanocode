@@ -53,17 +53,19 @@ pub enum Mutation {
     PromptTwice,
     BatchInMemory,
     ModelUnrestored,
+    TextUnrestored,
     ForkInMemory,
     DeferredInMemory,
     ForkOverHistory,
     ChildUnrecorded,
 }
 
-pub const ALL: [Mutation; 8] = [
+pub const ALL: [Mutation; 9] = [
     Mutation::ChildInMemory,
     Mutation::PromptTwice,
     Mutation::BatchInMemory,
     Mutation::ModelUnrestored,
+    Mutation::TextUnrestored,
     Mutation::ForkInMemory,
     Mutation::DeferredInMemory,
     Mutation::ForkOverHistory,
@@ -79,6 +81,7 @@ impl Mutation {
             Self::PromptTwice => "codex_children_prompt_twice",
             Self::BatchInMemory => "codex_children_batch_in_memory",
             Self::ModelUnrestored => "codex_children_model_unrestored",
+            Self::TextUnrestored => "codex_children_text_unrestored",
             Self::ForkInMemory => "codex_children_fork_in_memory",
             Self::DeferredInMemory => "codex_children_deferred_in_memory",
         }
@@ -90,7 +93,7 @@ impl Mutation {
             Self::ChildInMemory => Invariant::D5,
             Self::PromptTwice => Invariant::D2,
             Self::BatchInMemory => Invariant::D1,
-            Self::ModelUnrestored => Invariant::D5,
+            Self::ModelUnrestored | Self::TextUnrestored => Invariant::D5,
             Self::ForkInMemory | Self::DeferredInMemory => Invariant::D1,
         }
     }
@@ -101,6 +104,7 @@ impl Mutation {
             Self::PromptTwice => nanocode_backend_codex::sim::Mutation::HistoryDiffedStale,
             Self::BatchInMemory => nanocode_backend_codex::sim::Mutation::FactsBatchInMemory,
             Self::ModelUnrestored => nanocode_backend_codex::sim::Mutation::FactsModelUnrestored,
+            Self::TextUnrestored => nanocode_backend_codex::sim::Mutation::FactsTextUnrestored,
             Self::ForkInMemory => nanocode_backend_codex::sim::Mutation::FactsForkInMemory,
             Self::DeferredInMemory => {
                 nanocode_backend_codex::sim::Mutation::FactsDeferredChildInMemory
@@ -122,6 +126,7 @@ const MARK: &str = "CHILDTURN ";
 const PARENT_PROMPT: &str = "PARENTTURN";
 const PARENT_TURN: &str = "codex-parent-turn";
 const ARMS: u64 = 3;
+const MODEL_RULES: [(Model, &str); 2] = [(Model::Luna, "Luna rules."), (Model::Sol, "Sol rules.")];
 const NOTICE: &str = "Runner mounts currently available: /sim-runner (mode: Alongside, tools: 1).";
 const TURNS: (u64, u64) = (2, 4);
 const ROUNDS: u64 = 3;
@@ -427,11 +432,17 @@ async fn deferred_parent(
 ) -> Result<(nanocode_agent::Runtime<Announcing>, Agent), String> {
     let sessions = nanocode::session_store(GateStateStore::new(Arc::clone(gates)))
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = nanocode_agent::Runtime::<Announcing>::builder(crate::context())
+    let mut runtime = nanocode_agent::Runtime::<Announcing>::builder(crate::context())
         .tools(catalog(shared).map_err(|error| format!("tools: {error}"))?)
         .workspace(std::env::temp_dir())
         .durability(sessions)
-        .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
+        .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true));
+    if shared.arm != Arm::Fork {
+        for (model, rules) in MODEL_RULES {
+            runtime = runtime.model_instructions(nanocode::ModelSelection::Codex(model), rules);
+        }
+    }
+    let runtime = runtime
         .build()
         .map_err(|error| format!("runtime build: {error}"))?;
     let (parent, events) = runtime
@@ -478,7 +489,13 @@ async fn child(
                 .map_err(|error| format!("open the parent session: {error}"))?;
             let kept = Arc::clone(&host);
             let tooled = Arc::clone(&shared);
-            let parent = nanocode_backend_codex::CodexBuilder::new(openai, crate::context())
+            let mut parent = nanocode_backend_codex::CodexBuilder::new(openai, crate::context());
+            if shared.arm != Arm::Fork {
+                for (model, rules) in MODEL_RULES {
+                    parent = parent.model_instructions(model, rules);
+                }
+            }
+            let parent = parent
                 .tools_factory(move |handle| {
                     if handle.session_id() == ROOT {
                         kept.put(handle.clone());

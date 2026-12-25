@@ -19,7 +19,7 @@ use nanocode_agent_core::{
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
         CompactionOwner, CompactionRun, CompactionTail, CompactionTicket, Compactions, Compactor,
-        ContextLoad, Install, Preparation, PreparedCompaction, RefusalTrigger, RenderInstructions,
+        ContextLoad, Install, LiveInstructions, Preparation, PreparedCompaction, RefusalTrigger,
         SummaryUsage, Ticket, TurnMark, TurnRefusal, prepared,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AttemptDecision},
@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::{
     executor::{Clock, Ended},
+    hosttext::{Host, Render},
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::epoch,
 };
@@ -40,6 +41,9 @@ use crate::{
 const SUMMARY: u64 = 1_000_000;
 const PAID: u64 = 7;
 const TURN_LOG: &str = "0190f5a2-7c1e-7000-8000-0000000c0de5";
+const OPENED: &str = "opened";
+const RENDERED: &str = "rendered";
+const CALLED: &str = "called";
 const TICK: Duration = Duration::from_millis(1);
 const WAIT: Duration = Duration::from_millis(30);
 
@@ -62,6 +66,13 @@ const MUTATIONS: &[(&str, Mutation)] = &[
     ("started_turn_moves_last", Mutation::StartedTurnMovesLast),
     ("transient_compacts", Mutation::TransientCompacts),
     ("dropped_session_compacts", Mutation::DroppedSessionCompacts),
+    (
+        "rendered_instructions_dropped",
+        Mutation::RenderedInstructionsDropped,
+    ),
+    ("failed_answer_ignored", Mutation::FailedAnswerIgnored),
+    ("earlier_answer_wins", Mutation::EarlierAnswerWins),
+    ("equal_answer_counts", Mutation::EqualAnswerCounts),
 ];
 
 const TURN_LOG_MUTATIONS: &[(&str, gate_log_sim::Mutation)] = &[
@@ -148,7 +159,7 @@ impl CompactionTicketStats {
 type Checked<T = ()> = std::result::Result<T, String>;
 
 struct Installed {
-    instructions: Option<String>,
+    instructions: Option<Arc<str>>,
     turns: Vec<TurnMark>,
 }
 
@@ -193,7 +204,11 @@ impl Mock {
     fn open(items: Vec<u64>, precise: bool) -> (Arc<Self>, AgentEvents) {
         let (events, stream) = AgentEventPublisher::channel("compaction-ticket".to_owned());
         let mock = Self {
-            compactor: Compactor::new("compaction-ticket", events),
+            compactor: Compactor::new(
+                "compaction-ticket",
+                events,
+                LiveInstructions::new(Some(Arc::from(OPENED))),
+            ),
             resting: Atom::new(Some(items)),
             freed: Notify::new(),
             model: Atom::new("first".to_owned()),
@@ -248,19 +263,22 @@ impl Mock {
         prepared(self)
     }
 
-    async fn begin(
-        self: &Arc<Self>,
-        render: Option<RenderInstructions>,
-    ) -> Checked<CompactionTicket> {
+    fn host(self: &Arc<Self>) -> Host {
+        let host = Host::new(OPENED);
+        self.engine().set_instructions_source(Some(host.source()));
+        host
+    }
+
+    async fn begin(self: &Arc<Self>) -> Checked<CompactionTicket> {
         self.engine()
-            .begin(None, render)
+            .begin(None)
             .await
             .map_err(|error| format!("begin: {error}"))?
             .ok_or_else(|| "a session with history had nothing to compact".to_owned())
     }
 
     async fn refused(self: &Arc<Self>) -> Checked<NanocodeError> {
-        match self.engine().begin(None, None).await {
+        match self.engine().begin(None).await {
             Ok(_) => Err("a host compaction began where the engine must refuse it".to_owned()),
             Err(error) => Ok(error),
         }
@@ -355,7 +373,7 @@ impl PreparedCompaction for Mock {
             live.0.push(install.summary);
             live.0.extend(&tail);
             let mut installed = Some(Arc::new(Installed {
-                instructions: install.instructions,
+                instructions: self.compactor.instructions(),
                 turns: install.turns,
             }));
             self.installed
@@ -420,7 +438,7 @@ async fn outcomes() -> Checked {
     for (status, exact) in [("installed", true), ("failed", true), ("cancelled", false)] {
         let (mock, mut events) = Mock::open(vec![1, 2, 3], true);
         mock.provider_fails.set(status == "failed");
-        let ticket = mock.begin(None).await?;
+        let ticket = mock.begin().await?;
         sleep(TICK).await;
         match status {
             "cancelled" => ticket.cancel(),
@@ -610,7 +628,7 @@ async fn written_turns() -> Checked {
         && runs(&turns, "second").await?
         && runs(&turns, "third").await?;
     expect(ran, || "the turn log admitted a wrong turn".to_owned())?;
-    let ticket = mock.begin(None).await?;
+    let ticket = mock.begin().await?;
     let mut items = mock.lend().await;
     mock.compactor.turn_started("first", 3);
     items.push(4);
@@ -831,21 +849,11 @@ async fn waits() -> Checked {
     )
 }
 
-fn render(started: &Arc<AtomicU64>, go: &Arc<Signal>) -> RenderInstructions {
-    let (started, go) = (Arc::clone(started), Arc::clone(go));
-    Box::new(move || {
-        Box::pin(async move {
-            started.fetch_add(1, Ordering::SeqCst);
-            go.wait().await;
-            Ok("rendered".to_owned())
-        })
-    })
-}
-
 async fn stop_during_render() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
-    let (renders, go) = (Arc::new(AtomicU64::new(0)), Arc::new(Signal::new()));
-    let ticket = mock.begin(Some(render(&renders, &go))).await?;
+    let (host, render) = (mock.host(), Render::held(RENDERED));
+    host.answer_install(&render);
+    let ticket = mock.begin().await?;
     let mut items = mock.lend().await;
     mock.answer.fire();
     sleep(TICK).await;
@@ -859,7 +867,7 @@ async fn stop_during_render() -> Checked {
     expect(dropped.is_err(), || {
         "a boundary installed before the instructions were rendered".to_owned()
     })?;
-    go.fire();
+    render.answer();
     mock.rest(items);
     settled(&ticket, "installed", true).await?;
     let instructions = mock.installed.read(|installs| {
@@ -869,19 +877,106 @@ async fn stop_during_render() -> Checked {
             .collect::<Vec<_>>()
     });
     expect(
-        instructions == [Some("rendered".to_owned())] && renders.load(Ordering::SeqCst) == 1,
+        instructions == [Some(Arc::from(RENDERED))] && host.installs() == 1,
         || {
             format!(
                 "{} renders installed the instructions {instructions:?}",
-                renders.load(Ordering::SeqCst)
+                host.installs()
             )
         },
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Asked {
+    Never,
+    BeforeTheInstall,
+    DuringTheRender,
+    DuringTheRenderUnchanged,
+}
+
+async fn answers() -> Checked {
+    for (asked, pinned) in [
+        (Asked::Never, OPENED),
+        (Asked::BeforeTheInstall, RENDERED),
+        (Asked::DuringTheRender, CALLED),
+        (Asked::DuringTheRenderUnchanged, RENDERED),
+    ] {
+        let (mock, _events) = Mock::open(vec![1, 2, 3], true);
+        let render = Render::held(RENDERED);
+        let host = match asked {
+            Asked::Never => None,
+            _ => Some(mock.host()),
+        };
+        if let Some(host) = &host {
+            host.answer_install(&render);
+        }
+        let turn = async |text: &str| {
+            if let Some(host) = &host {
+                host.edit(text);
+            }
+            mock.compactor
+                .ask_instructions(std::future::pending())
+                .await
+                .map_err(|error| format!("a turn's ask: {error}"))
+        };
+        if matches!(asked, Asked::Never | Asked::BeforeTheInstall) {
+            turn(CALLED).await?;
+        }
+        let ticket = mock.begin().await?;
+        mock.answer.fire();
+        sleep(TICK).await;
+        match asked {
+            Asked::Never | Asked::BeforeTheInstall => {}
+            Asked::DuringTheRender => turn(CALLED).await?,
+            Asked::DuringTheRenderUnchanged => turn(OPENED).await?,
+        }
+        render.answer();
+        settled(&ticket, "installed", true).await?;
+        let installed = mock.installed.read(|installs| {
+            installs
+                .iter()
+                .map(|installed| installed.instructions.clone())
+                .collect::<Vec<_>>()
+        });
+        let left = mock.compactor.instructions();
+        expect(
+            installed == [Some(Arc::from(pinned))] && left.as_deref() == Some(pinned),
+            || format!("asked {asked:?}, {installed:?} was installed and {left:?} left"),
+        )?;
+    }
+    Ok(())
+}
+
+async fn failed_answers() -> Checked {
+    let (mock, _events) = Mock::open(vec![1, 2, 3], true);
+    let host = mock.host();
+    host.fail(true);
+    let turn = mock.compactor.ask_instructions(std::future::pending());
+    expect(turn.await.is_err(), || {
+        "a turn began though the host could not answer".to_owned()
+    })?;
+    mock.answer.fire();
+    settled(&mock.begin().await?, "failed", true).await?;
+    let items = mock.lend().await;
+    expect(
+        items == [1, 2, 3] && mock.compactor.instructions().as_deref() == Some(OPENED),
+        || format!("a failed answer left {items:?}"),
+    )?;
+    host.fail(false);
+    let held = Render::held(CALLED);
+    host.answer_turn(&held);
+    let stopped = mock.compactor.ask_instructions(sleep(TICK));
+    let stopped = nanocode_platform::timeout(WAIT, stopped).await;
+    expect(
+        matches!(stopped, Ok(Err(NanocodeError::TurnCancelled))),
+        || "a stopped turn waited for the host's answer".to_owned(),
+    )
+}
+
 async fn stale() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
-    let ticket = mock.begin(None).await?;
+    let ticket = mock.begin().await?;
     let mut items = mock.lend().await;
     items[1] = 9;
     mock.answer.fire();
@@ -889,14 +984,13 @@ async fn stale() -> Checked {
     settled(&ticket, "stale", true).await?;
 
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
-    let (renders, go) = (Arc::new(AtomicU64::new(0)), Arc::new(Signal::new()));
-    let ticket = mock.begin(Some(render(&renders, &go))).await?;
+    let render = Render::held(RENDERED);
+    mock.host().answer_install(&render);
+    let ticket = mock.begin().await?;
     mock.answer.fire();
-    while renders.load(Ordering::SeqCst) == 0 {
-        sleep(TICK).await;
-    }
+    render.asked().await;
     mock.model.set("second".to_owned());
-    go.fire();
+    render.answer();
     settled(&ticket, "stale", true).await
 }
 
@@ -906,9 +1000,9 @@ async fn idle_error() -> Checked {
         NanocodeError::InvalidRequest("the lane was lost".into())
     }));
     mock.answer.fire();
-    settled(&mock.begin(None).await?, "failed", true).await?;
+    settled(&mock.begin().await?, "failed", true).await?;
     mock.idle_refused.set(None);
-    settled(&mock.begin(None).await?, "installed", true).await
+    settled(&mock.begin().await?, "installed", true).await
 }
 
 fn reopens(error: &NanocodeError) -> bool {
@@ -928,7 +1022,7 @@ async fn unresolved_install() -> Checked {
         } else {
             mock.commit_unresolved.set(true);
             mock.answer.fire();
-            settled(&mock.begin(None).await?, "unresolved", true).await?;
+            settled(&mock.begin().await?, "unresolved", true).await?;
         }
         let begun = mock.refused().await?;
         let mut items = mock.lend().await;
@@ -954,7 +1048,7 @@ async fn closed() -> Checked {
     for open in [false, true] {
         let (mock, _events) = Mock::open(vec![1, 2, 3], true);
         let held = match open {
-            true => Some(mock.begin(None).await?),
+            true => Some(mock.begin().await?),
             false => None,
         };
         sleep(TICK).await;
@@ -981,7 +1075,7 @@ async fn closed() -> Checked {
 async fn dropped_session() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
     let owner = CompactionOwner::new(&mock);
-    let ticket = mock.begin(None).await?;
+    let ticket = mock.begin().await?;
     sleep(TICK).await;
     drop(owner);
     settled(&ticket, "cancelled", false).await
@@ -1000,7 +1094,7 @@ async fn stopped_turn() -> Checked {
 
 async fn lost_task() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
-    let ticket = mock.begin(None).await?;
+    let ticket = mock.begin().await?;
     drop(crate::host::spawned());
     let receipt = nanocode_platform::timeout(WAIT, ticket.receipt())
         .await
@@ -1010,17 +1104,17 @@ async fn lost_task() -> Checked {
         || format!("a lost ticket settled as {}", receipt.status()),
     )?;
     mock.answer.fire();
-    settled(&mock.begin(None).await?, "installed", true).await
+    settled(&mock.begin().await?, "installed", true).await
 }
 
 async fn typed_refusals() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
-    let ticket = mock.begin(None).await?;
+    let ticket = mock.begin().await?;
     let open = mock.refused().await?;
     let engine = mock.engine();
     let running = mock
         .compactor
-        .foreground(async { engine.begin(None, None).await.map(|_| ()) })
+        .foreground(async { engine.begin(None).await.map(|_| ()) })
         .await;
     expect(
         matches!(
@@ -1036,7 +1130,7 @@ async fn typed_refusals() -> Checked {
     )?;
     settled(&ticket, "cancelled", false).await?;
     let (empty, _events) = Mock::open(Vec::new(), true);
-    let nothing = empty.engine().begin(None, None).await;
+    let nothing = empty.engine().begin(None).await;
     expect(matches!(nothing, Ok(None)), || {
         "an empty session did not answer that it has nothing to compact".to_owned()
     })
@@ -1047,10 +1141,7 @@ async fn hosts(mock: Arc<Mock>, mut rng: Rng, done: Arc<Signal>, left: Arc<Atomi
         mock.provider_fails.set(rng.below(5) == 0);
         mock.latency
             .set(Some(Duration::from_micros(rng.below(4_000))));
-        let go = Arc::new(Signal::new());
-        go.fire();
-        let rendered = (rng.below(2) == 0).then(|| render(&Arc::default(), &go));
-        let begun = mock.engine().begin(None, rendered).await;
+        let begun = mock.engine().begin(None).await;
         sleep(Duration::from_micros(rng.below(6_000))).await;
         if let Ok(Some(ticket)) = begun {
             if rng.below(3) == 0 {
@@ -1081,6 +1172,7 @@ fn whole(items: &[u64], next: u64) -> Checked {
 async fn schedules(seed: u64) -> Checked<(u64, u64)> {
     let mut rng = Rng::derive(seed, "compaction_ticket turns");
     let (mock, mut events) = Mock::open((0..10).collect(), true);
+    let _host = (rng.below(2) == 0).then(|| mock.host());
     let done = Arc::new(Signal::new());
     let left = Arc::new(AtomicU64::new(2));
     for host in 0..2 {
@@ -1210,6 +1302,8 @@ fn run_checks(
         summary_fails_over_window,
         waits,
         stop_during_render,
+        answers,
+        failed_answers,
         stale,
         idle_error,
         unresolved_install,

@@ -1,5 +1,6 @@
 use super::*;
-use crate::agent::compactions::LiveInstructions;
+use crate::agent::compactions::configured;
+use nanocode_agent_core::compaction::LiveInstructions;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::agent) enum PromptCacheKeyMode {
@@ -76,9 +77,10 @@ impl BranchSpawner {
     }
 
     fn with_execution(&self, execution: ExecutionConfig) -> Self {
+        let config = configured(&self.config, self.instructions.text());
         Self {
-            config: self.instructions.configured(&self.config),
-            instructions: LiveInstructions::default(),
+            instructions: LiveInstructions::new(config.system_prompt.clone()),
+            config,
             tools: self.tools.clone(),
             spawn_factory: self.spawn_factory.clone(),
 
@@ -443,6 +445,9 @@ impl BranchSpawner {
         }
         validate_model_thinking(config.model, config.thinking)?;
         validate_model_reasoning_mode(config.model, config.reasoning_mode)?;
+        if !crate::sim::mutated(crate::sim::Mutation::FactsTextUnrestored) {
+            self.instructions = LiveInstructions::new(config.system_prompt.clone());
+        }
         self.config = Arc::new(config);
         self.restored_snapshot = Some(snapshot.clone());
         let resume = snapshot.into_resume()?;
@@ -497,7 +502,7 @@ impl BranchSpawner {
             crate::HarnessFamily::Codex,
             lineage.clone(),
         ))?;
-        let mut config = (*self.instructions.configured(&self.config)).clone();
+        let mut config = (*configured(&self.config, self.instructions.text())).clone();
         config.retarget(model);
         if let Some((_, instructions)) = config
             .model_system_prompts
@@ -529,8 +534,8 @@ impl BranchSpawner {
                 }
             };
         let spawner = Self {
+            instructions: LiveInstructions::new(config.system_prompt.clone()),
             config: Arc::new(config),
-            instructions: LiveInstructions::default(),
             tools: self.tools.clone(),
             spawn_factory: self.spawn_factory.clone(),
 

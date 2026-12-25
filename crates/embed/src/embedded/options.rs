@@ -53,6 +53,7 @@ pub struct OpenOptions {
     pub context_window: Option<u64>,
     pub compaction_trigger: Option<u64>,
     pub before_compaction_attempt: Option<super::BeforeAttempt>,
+    pub instructions_source: Option<super::InstructionsSource>,
     pub max_model_requests: Option<NonZeroU32>,
     pub settings: SessionSettings,
     pub finish_check: Option<bool>,
@@ -79,6 +80,7 @@ pub(super) struct Launch {
     pub(super) tier: ServiceTier,
     pub(super) compaction_trigger: Option<u64>,
     pub(super) before_compaction_attempt: Option<super::BeforeAttempt>,
+    pub(super) instructions_source: Option<super::InstructionsSource>,
     pub(super) hand: Option<(Hand, PathBuf)>,
 }
 
@@ -274,6 +276,7 @@ impl OpenOptions {
                 tier,
                 compaction_trigger: self.compaction_trigger,
                 before_compaction_attempt: self.before_compaction_attempt,
+                instructions_source: self.instructions_source,
                 hand: self.hand.map(|hand| (hand, self.cwd.into())),
             },
         })

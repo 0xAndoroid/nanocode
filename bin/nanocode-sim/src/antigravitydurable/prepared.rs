@@ -405,7 +405,7 @@ impl Session {
 
     async fn begin(&self) -> Result<CompactionTicket, String> {
         self.agent
-            .begin_compaction(None, None)
+            .begin_compaction(None)
             .await
             .map_err(failed("begin"))?
             .ok_or_else(|| "nothing to compact".to_owned())
@@ -846,7 +846,7 @@ async fn stale(world: &World) -> Result<(), String> {
 }
 
 async fn unfinished_refused(session: &Session) -> Result<(), String> {
-    match session.agent.begin_compaction(None, None).await {
+    match session.agent.begin_compaction(None).await {
         Err(NanocodeError::CompactionRefused(CompactionRefusal::UnfinishedTurn)) => Ok(()),
         Err(error) => Err(format!(
             "a compaction beside an unfinished turn was refused as {error:?}"
@@ -1741,15 +1741,10 @@ async fn stored_template(world: &World, changed: Host, rendered: bool) -> Result
     session.close().await?;
     let sent = world.last()?;
     let session = world.open(false, changed).await?;
-    let render = rendered.then(|| -> nanocode::compaction::RenderInstructions {
-        Box::new(|| Box::pin(async { Ok("RULERENDERED be exact".to_owned()) }))
-    });
-    let ticket = session
-        .agent
-        .begin_compaction(None, render)
-        .await
-        .map_err(failed("begin"))?
-        .ok_or("nothing to compact")?;
+    if rendered {
+        crate::hosttext::Host::of(&session.agent, "RULERENDERED be exact")?;
+    }
+    let ticket = session.begin().await?;
     receipt_is(&*ticket.receipt().await, "installed", true)?;
     let asked = world
         .script

@@ -559,7 +559,7 @@ impl Opened {
 
     async fn begin_compaction(&self) -> Result<CompactionTicket, String> {
         self.agent
-            .begin_compaction(None, None)
+            .begin_compaction(None)
             .await
             .map_err(|e| format!("begin compaction: {e}"))?
             .ok_or_else(|| "a session with turns found nothing to compact".to_owned())

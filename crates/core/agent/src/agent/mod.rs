@@ -25,6 +25,7 @@ use std::{
 pub mod backend;
 pub mod compaction;
 mod handle;
+mod instructions;
 mod owned;
 mod session_context;
 mod turn;

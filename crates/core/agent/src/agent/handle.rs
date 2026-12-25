@@ -1,7 +1,7 @@
 use super::backend::{
     BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey, LifecycleBackend,
 };
-use super::compaction::{CompactionTicket, InstalledCompaction, RenderInstructions};
+use super::compaction::{CompactionTicket, InstalledCompaction, InstructionsSource};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use nanocode_types::events::{AttemptGate, BeforeAttempt};
@@ -1566,9 +1566,8 @@ impl Agent {
     pub async fn begin_compaction(
         &self,
         focus: Option<String>,
-        render: Option<RenderInstructions>,
     ) -> Result<Option<CompactionTicket>> {
-        let begun = self.backend.compactions()?.begin(focus, render);
+        let begun = self.backend.compactions()?.begin(focus);
         begun.await
     }
 
@@ -1582,6 +1581,13 @@ impl Agent {
 
     pub fn set_compaction_gate(&self, gate: Option<BeforeAttempt>) -> Result<()> {
         self.backend.compactions()?.set_attempt_gate(gate);
+        Ok(())
+    }
+
+    pub fn set_instructions_source(&self, source: InstructionsSource) -> Result<()> {
+        self.backend
+            .compactions()?
+            .set_instructions_source(Some(source));
         Ok(())
     }
 

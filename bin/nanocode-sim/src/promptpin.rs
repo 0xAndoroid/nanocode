@@ -1,4 +1,4 @@
-use std::{ops::Range, process::ExitCode, sync::Arc, time::Duration};
+use std::{ops::Range, path::Path, process::ExitCode, sync::Arc, time::Duration};
 
 use nanocode::{
     ClaudeClient, ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools,
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
+    hosttext::{Host, Render},
     rng::{FNV_OFFSET, fnv},
     steercarry::{epoch, event_stream, json_headers},
 };
@@ -23,6 +24,8 @@ const BARE_FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c03";
 const LATEST_FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c04";
 const PYTHON_ONLY: &str = "0190f5a2-7c1e-7000-8000-0000000d1c05";
 const DIRECT_TOOLS: &str = "0190f5a2-7c1e-7000-8000-0000000d1c06";
+const OPEN: &str = "0190f5a2-7c1e-7000-8000-0000000d1c07";
+const UNSENT: &str = "0190f5a2-7c1e-7000-8000-0000000d1c08";
 const BASE_URL: &str = "http://model.sim/v1";
 const PI_MODEL: &str = "claude-haiku-5-5";
 const GEMINI_MODEL: &str = "gemini-4-neon";
@@ -33,6 +36,7 @@ const FOURTH: &str = "You keep the ledger.\nPINLINE_D keep entries signed.\nAnsw
 const FIFTH: &str = "You keep the ledger.\nPINLINE_E keep entries audited.\nAnswer in one word.";
 const SIXTH: &str = "You keep the ledger.\nPINLINE_F keep entries indexed.\nAnswer in one word.";
 const SEVENTH: &str = "You keep the ledger.\nPINLINE_G keep entries sealed.\nAnswer in one word.";
+const QUOTED: &str = "You keep the ledger.\nPINLINE_H keep \"Updated session context (preserving cached system prefix)\" short.\nAnswer in one word.";
 const FIRST_MARK: &str = "PINLINE_A";
 const SECOND_MARK: &str = "PINLINE_B";
 const THIRD_MARK: &str = "PINLINE_C";
@@ -40,6 +44,7 @@ const FOURTH_MARK: &str = "PINLINE_D";
 const FIFTH_MARK: &str = "PINLINE_E";
 const SIXTH_MARK: &str = "PINLINE_F";
 const SEVENTH_MARK: &str = "PINLINE_G";
+const QUOTED_MARK: &str = "PINLINE_H";
 const FINGERPRINT: &str = r#"{"exact_instructions":false,"no_subagents":null,"disable_background_tasks_tool":null,"web_fetch_command":null,"web_search_command":null,"load_project_instructions":false,"load_user_settings":false,"python_only":null,"shell_commands":"background"}"#;
 const REPLY: &str = "<summary>done</summary>";
 const SUMMARY_CUE: &str = "Your task is to create a detailed summary of the conversation so far";
@@ -47,6 +52,8 @@ const CODEX_COMPACTION: &str = "\"type\":\"compaction_trigger\"";
 const FILLER: &str = "The ledger lists every entry in order. ";
 const PROBE: &str = "ledger_probe";
 const AUDIT: &str = "ledger_audit";
+const UNDONE: &str = "applies as it is written";
+const SUPERSEDED: &str = "This replaces every earlier update";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PromptPinMutation {
@@ -55,6 +62,7 @@ pub enum PromptPinMutation {
     ClaudePinDropsOnSettings,
     ClaudeSystemDriftSilent,
     ClaudeDriftNoticeRepeats,
+    ClaudeQuotedTitleRead,
     CodexPinDropsOnSettings,
     CodexDriftNoticeRepeats,
     GeminiPinDropsOnSettings,
@@ -76,6 +84,22 @@ pub enum PromptPinMutation {
     ClaudeLatestForkDropsTemplate,
     ClaudeSummaryRepins,
     ClaudePlantedBodyUnchecked,
+    ClaudeForkForgetsInstructions,
+    ClaudeUnsentPromptKept,
+    CodexTurnUnchecked,
+    CodexUnsentPromptKept,
+    CodexRenderedInstructionsForgotten,
+    GeminiTurnUnchecked,
+    GeminiUnsentPromptKept,
+    GeminiForkForgetsInstructions,
+    PiForkForgetsInstructions,
+    PiTurnUnchecked,
+    UndoneInstructionsSilent,
+    EarlierNoticeStands,
+    StandingNoticeWithdrawn,
+    FailedAnswerIgnored,
+    ReopenForgetsSource,
+    ReopenForgetsText,
 }
 
 impl PromptPinMutation {
@@ -83,6 +107,7 @@ impl PromptPinMutation {
         Self::ClaudePinDropsOnSettings,
         Self::ClaudeSystemDriftSilent,
         Self::ClaudeDriftNoticeRepeats,
+        Self::ClaudeQuotedTitleRead,
         Self::CodexPinDropsOnSettings,
         Self::CodexDriftNoticeRepeats,
         Self::GeminiPinDropsOnSettings,
@@ -104,6 +129,22 @@ impl PromptPinMutation {
         Self::ClaudeLatestForkDropsTemplate,
         Self::ClaudeSummaryRepins,
         Self::ClaudePlantedBodyUnchecked,
+        Self::ClaudeForkForgetsInstructions,
+        Self::ClaudeUnsentPromptKept,
+        Self::CodexTurnUnchecked,
+        Self::CodexUnsentPromptKept,
+        Self::CodexRenderedInstructionsForgotten,
+        Self::GeminiTurnUnchecked,
+        Self::GeminiUnsentPromptKept,
+        Self::GeminiForkForgetsInstructions,
+        Self::PiForkForgetsInstructions,
+        Self::PiTurnUnchecked,
+        Self::UndoneInstructionsSilent,
+        Self::EarlierNoticeStands,
+        Self::StandingNoticeWithdrawn,
+        Self::FailedAnswerIgnored,
+        Self::ReopenForgetsSource,
+        Self::ReopenForgetsText,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -112,6 +153,7 @@ impl PromptPinMutation {
             Self::ClaudePinDropsOnSettings => "claude_pin_drops_on_settings",
             Self::ClaudeSystemDriftSilent => "claude_system_drift_silent",
             Self::ClaudeDriftNoticeRepeats => "claude_drift_notice_repeats",
+            Self::ClaudeQuotedTitleRead => "claude_quoted_title_read",
             Self::CodexPinDropsOnSettings => "codex_pin_drops_on_settings",
             Self::CodexDriftNoticeRepeats => "codex_drift_notice_repeats",
             Self::GeminiPinDropsOnSettings => "gemini_pin_drops_on_settings",
@@ -133,6 +175,22 @@ impl PromptPinMutation {
             Self::ClaudeLatestForkDropsTemplate => "claude_latest_fork_drops_template",
             Self::ClaudeSummaryRepins => "claude_summary_repins",
             Self::ClaudePlantedBodyUnchecked => "claude_planted_body_unchecked",
+            Self::ClaudeForkForgetsInstructions => "claude_fork_forgets_instructions",
+            Self::ClaudeUnsentPromptKept => "claude_unsent_prompt_kept",
+            Self::CodexTurnUnchecked => "codex_turn_unchecked",
+            Self::CodexUnsentPromptKept => "codex_unsent_prompt_kept",
+            Self::CodexRenderedInstructionsForgotten => "codex_rendered_instructions_forgotten",
+            Self::GeminiTurnUnchecked => "gemini_turn_unchecked",
+            Self::GeminiUnsentPromptKept => "gemini_unsent_prompt_kept",
+            Self::GeminiForkForgetsInstructions => "gemini_fork_forgets_instructions",
+            Self::PiForkForgetsInstructions => "pi_fork_forgets_instructions",
+            Self::PiTurnUnchecked => "pi_turn_unchecked",
+            Self::UndoneInstructionsSilent => "undone_instructions_silent",
+            Self::EarlierNoticeStands => "earlier_notice_stands",
+            Self::StandingNoticeWithdrawn => "standing_notice_withdrawn",
+            Self::FailedAnswerIgnored => "failed_answer_ignored",
+            Self::ReopenForgetsSource => "reopen_forgets_source",
+            Self::ReopenForgetsText => "reopen_forgets_text",
         }
     }
 
@@ -153,6 +211,7 @@ impl PromptPinMutation {
             Self::ClaudePinDropsOnSettings => nanocode::claude::sim::Mutation::PinDropsOnSettings,
             Self::ClaudeSystemDriftSilent => nanocode::claude::sim::Mutation::SystemDriftSilent,
             Self::ClaudeDriftNoticeRepeats => nanocode::claude::sim::Mutation::DriftNoticeRepeats,
+            Self::ClaudeQuotedTitleRead => nanocode::claude::sim::Mutation::QuotedTitleRead,
             Self::ClaudeCompactionKeepsPin => nanocode::claude::sim::Mutation::CompactionKeepsPin,
             Self::ClaudeSettingsChangeKeepsPin => {
                 nanocode::claude::sim::Mutation::SettingsChangeKeepsPin
@@ -162,6 +221,10 @@ impl PromptPinMutation {
                 nanocode::claude::sim::Mutation::LatestForkDropsTemplate
             }
             Self::ClaudeSummaryRepins => nanocode::claude::sim::Mutation::SummaryRepins,
+            Self::ClaudeForkForgetsInstructions => {
+                nanocode::claude::sim::Mutation::ForkForgetsInstructions
+            }
+            Self::ClaudeUnsentPromptKept => nanocode::claude::sim::Mutation::UnsentPromptKept,
             _ => nanocode::claude::sim::Mutation::None,
         });
         nanocode_backend_claude_client::sim::mutate(match self {
@@ -183,6 +246,11 @@ impl PromptPinMutation {
             Self::CodexSettingsChangeKeepsPin => {
                 nanocode_backend_codex::sim::Mutation::SettingsChangeKeepsPin
             }
+            Self::CodexTurnUnchecked => nanocode_backend_codex::sim::Mutation::TurnUnchecked,
+            Self::CodexUnsentPromptKept => nanocode_backend_codex::sim::Mutation::UnsentPromptKept,
+            Self::CodexRenderedInstructionsForgotten => {
+                nanocode_backend_codex::sim::Mutation::RenderedInstructionsForgotten
+            }
             _ => nanocode_backend_codex::sim::Mutation::None,
         });
         nanocode_backend_antigravity::sim::mutate(match self {
@@ -198,6 +266,13 @@ impl PromptPinMutation {
             Self::GeminiSettingsChangeKeepsPin => {
                 nanocode_backend_antigravity::sim::Mutation::SettingsChangeKeepsPin
             }
+            Self::GeminiTurnUnchecked => nanocode_backend_antigravity::sim::Mutation::TurnUnchecked,
+            Self::GeminiUnsentPromptKept => {
+                nanocode_backend_antigravity::sim::Mutation::UnsentPromptKept
+            }
+            Self::GeminiForkForgetsInstructions => {
+                nanocode_backend_antigravity::sim::Mutation::ForkForgetsInstructions
+            }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         });
         nanocode_backend_pi::sim::mutate(match self {
@@ -207,6 +282,10 @@ impl PromptPinMutation {
             Self::PiSettingsChangeKeepsPin => {
                 nanocode_backend_pi::sim::Mutation::SettingsChangeKeepsPin
             }
+            Self::PiForkForgetsInstructions => {
+                nanocode_backend_pi::sim::Mutation::ForkForgetsInstructions
+            }
+            Self::PiTurnUnchecked => nanocode_backend_pi::sim::Mutation::TurnUnchecked,
             _ => nanocode_backend_pi::sim::Mutation::None,
         });
         nanocode_agent_core::backend::sim::mutate(match self {
@@ -217,6 +296,24 @@ impl PromptPinMutation {
                 nanocode_agent_core::backend::sim::Mutation::RepinWithoutSettings
             }
             Self::NoticeSpansEdits => nanocode_agent_core::backend::sim::Mutation::NoticeSpansEdits,
+            Self::UndoneInstructionsSilent => {
+                nanocode_agent_core::backend::sim::Mutation::UndoneInstructionsSilent
+            }
+            Self::EarlierNoticeStands => {
+                nanocode_agent_core::backend::sim::Mutation::EarlierNoticeStands
+            }
+            Self::StandingNoticeWithdrawn => {
+                nanocode_agent_core::backend::sim::Mutation::StandingNoticeWithdrawn
+            }
+            Self::FailedAnswerIgnored => {
+                nanocode_agent_core::backend::sim::Mutation::FailedAnswerIgnored
+            }
+            Self::ReopenForgetsSource => {
+                nanocode_agent_core::backend::sim::Mutation::ReopenForgetsSource
+            }
+            Self::ReopenForgetsText => {
+                nanocode_agent_core::backend::sim::Mutation::ReopenForgetsText
+            }
             _ => nanocode_agent_core::backend::sim::Mutation::None,
         });
     }
@@ -553,21 +650,20 @@ fn sim_context(settings: nanocode_home::SessionSettings) -> Arc<nanocode_home::S
 }
 
 fn runtime(
-    backend: Backend,
-    wire: &Arc<Wire>,
+    harness: &Harness<'_>,
     facts: Arc<GateFacts>,
     instructions: &str,
     audit: bool,
-    python: bool,
     settings: nanocode_home::SessionSettings,
 ) -> Result<Nanocode, String> {
+    let wire = harness.wire;
     let builder = Nanocode::builder(sim_context(settings))
         .runner_management(false)
-        .workspace(std::env::temp_dir())
+        .workspace(harness.workspace)
         .instructions(instructions)
-        .tools(tools(audit, python)?)
+        .tools(tools(audit, harness.python)?)
         .gates(facts);
-    match backend {
+    match harness.backend {
         Backend::Claude => {
             let client = ClaudeClient::messages_api(
                 BASE_URL,
@@ -616,7 +712,7 @@ fn runtime(
                     subscription: false,
                 })
                 .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
-                .workspace(std::env::temp_dir()))
+                .workspace(harness.workspace))
             .for_backend::<nanocode::pi::Pi>()
             .model(PI_MODEL.to_owned())
             .build(),
@@ -749,6 +845,7 @@ struct Harness<'a> {
     wire: &'a Arc<Wire>,
     gates: &'a Arc<MemoryGates>,
     session: &'a str,
+    workspace: &'a Path,
     thinking: Option<Thinking>,
     python: bool,
 }
@@ -757,12 +854,10 @@ impl Harness<'_> {
     async fn fork(&self, request: ForkRequest, child: &str) -> Result<(), String> {
         let facts = facts(self.backend, self.gates);
         let runtime = runtime(
-            self.backend,
-            self.wire,
+            self,
             Arc::clone(&facts),
             SIXTH,
             true,
-            self.python,
             nanocode_home::SessionSettings::default(),
         )?;
         let (agent, events) = spawn(&runtime, self.backend, self.session, self.thinking)
@@ -805,15 +900,7 @@ impl Harness<'_> {
     ) -> Result<Sent, String> {
         let (backend, wire, gates) = (self.backend, self.wire, self.gates);
         let facts = facts(backend, gates);
-        let runtime = runtime(
-            backend,
-            wire,
-            Arc::clone(&facts),
-            instructions,
-            audit,
-            self.python,
-            settings,
-        )?;
+        let runtime = runtime(self, Arc::clone(&facts), instructions, audit, settings)?;
         let (agent, events) = spawn(&runtime, backend, self.session, self.thinking)
             .await
             .map_err(|error| format!("open {index}: {error}"))?;
@@ -921,6 +1008,343 @@ impl Harness<'_> {
     }
 }
 
+struct Open<'a> {
+    harness: &'a Harness<'a>,
+    runtime: Nanocode,
+    agent: nanocode::Agent,
+    facts: Arc<GateFacts>,
+    host: Host,
+}
+
+impl<'a> Open<'a> {
+    async fn new(harness: &'a Harness<'a>, instructions: &str) -> Result<Self, String> {
+        let facts = facts(harness.backend, harness.gates);
+        let runtime = runtime(
+            harness,
+            Arc::clone(&facts),
+            instructions,
+            false,
+            settings(false),
+        )?;
+        let (agent, events) = spawn(&runtime, harness.backend, harness.session, None)
+            .await
+            .map_err(|error| format!("open {instructions:?}: {error}"))?;
+        drop(events);
+        Ok(Self {
+            host: Host::of(&agent, instructions)?,
+            harness,
+            runtime,
+            agent,
+            facts,
+        })
+    }
+
+    async fn claimed(self) -> Result<Self, String> {
+        self.facts
+            .log(self.harness.session)
+            .claim()
+            .await
+            .map_err(|error| format!("claim: {error}"))?;
+        Ok(self)
+    }
+
+    async fn ask(&self, agent: &nanocode::Agent, index: usize) -> Result<Sent, String> {
+        let asked = format!("open turn {index}.");
+        agent
+            .prompt(PromptRequest::new(asked.clone()).request_id(format!("open-{index}")))
+            .await
+            .map_err(|error| format!("{asked} {error}"))?
+            .result()
+            .await
+            .map_err(|error| format!("{asked} result: {error}"))?;
+        let body = self
+            .harness
+            .wire
+            .last()
+            .ok_or_else(|| format!("{asked} sent nothing"))?;
+        let sent = split(self.harness.backend, &body);
+        match sent.conversation.contains(&asked) {
+            true => Ok(sent),
+            false => Err(format!("the last request does not carry {asked}")),
+        }
+    }
+
+    async fn close(self) -> Result<(), String> {
+        self.agent
+            .flush()
+            .await
+            .map_err(|error| format!("flush: {error}"))?;
+        self.facts
+            .log(self.harness.session)
+            .ack()
+            .await
+            .map_err(|error| format!("ack: {error}"))?;
+        self.agent
+            .shutdown()
+            .await
+            .map_err(|error| format!("shutdown agent: {error}"))?;
+        self.runtime
+            .shutdown()
+            .await
+            .map_err(|error| format!("shutdown runtime: {error}"))
+    }
+}
+
+fn told(sent: &Sent) -> [usize; 3] {
+    [
+        nanocode_agent_core::INSTRUCTIONS_CHANGED,
+        SUPERSEDED,
+        UNDONE,
+    ]
+    .map(|text| sent.conversation.matches(text).count())
+}
+
+async fn edited_open(harness: &Harness<'_>, ran: &mut Ran) -> Result<(), String> {
+    let unsent = Harness {
+        session: UNSENT,
+        workspace: Path::new("."),
+        ..*harness
+    };
+    let open = Open::new(&unsent, FIRST).await?.claimed().await?;
+    open.agent
+        .preconnect()
+        .await
+        .map_err(|error| format!("preconnect: {error}"))?;
+    open.host.edit(SECOND);
+    let sent = open.ask(&open.agent, 0).await?;
+    if !sent.prefix.contains(SECOND_MARK) || told(&sent) != [0, 0, 0] {
+        ran.wrong.push(format!(
+            "instructions set before the first request sent {:?} notices beside {}",
+            told(&sent),
+            sent.prefix
+        ));
+    }
+    open.close().await?;
+
+    let harness = Harness {
+        session: OPEN,
+        ..*harness
+    };
+    let mut expect = |what: &str, sent: &Sent, prefix: &Sent, mark: &str, notices: [usize; 3]| {
+        if sent.prefix != prefix.prefix {
+            ran.wrong.push(format!(
+                "{what} rebuilt the cached prefix: {}",
+                differ(&prefix.prefix, &sent.prefix)
+            ));
+        }
+        if told(sent) != notices || !sent.conversation.contains(mark) {
+            ran.wrong.push(format!(
+                "{what} left {:?} changes, superseding and undone notices, not {notices:?} with {mark}",
+                told(sent)
+            ));
+        }
+    };
+    let open = Open::new(&harness, FIRST).await?.claimed().await?;
+    let first = open.ask(&open.agent, 0).await?;
+    open.host.edit(FIRST);
+    let sent = open.ask(&open.agent, 1).await?;
+    expect("the opening text again", &sent, &first, "", [0, 0, 0]);
+    open.host.edit(THIRD);
+    open.host.edit(SECOND);
+    let sent = open.ask(&open.agent, 2).await?;
+    expect("a first edit", &sent, &first, SECOND_MARK, [1, 0, 0]);
+    open.host.edit(SECOND);
+    let sent = open.ask(&open.agent, 3).await?;
+    expect("the same edit again", &sent, &first, SECOND_MARK, [1, 0, 0]);
+    open.host.edit(THIRD);
+    for index in [4, 12] {
+        let sent = open.ask(&open.agent, index).await?;
+        expect("a second edit", &sent, &first, THIRD_MARK, [2, 1, 0]);
+    }
+    open.host.edit(FIRST);
+    for index in [5, 6] {
+        let sent = open.ask(&open.agent, index).await?;
+        expect("an undone edit", &sent, &first, THIRD_MARK, [3, 2, 1]);
+    }
+    open.host.edit(FOURTH);
+    let sent = open.ask(&open.agent, 7).await?;
+    expect(
+        "an edit after an undone one",
+        &sent,
+        &first,
+        FOURTH_MARK,
+        [4, 3, 1],
+    );
+    let (child, events) = open
+        .agent
+        .fork(ForkRequest::latest().transient())
+        .await
+        .map_err(|error| format!("fork: {error}"))?;
+    drop(events);
+    let asks = open.host.turns();
+    let sent = open.ask(&child, 8).await?;
+    expect("a fork", &sent, &first, FOURTH_MARK, [4, 3, 1]);
+    if open.host.turns() != asks {
+        return Err("a transient fork asked the host for its instructions".to_owned());
+    }
+    child
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown the fork: {error}"))?;
+    open.host.edit(FIFTH);
+    open.agent
+        .reopen()
+        .await
+        .map_err(|error| format!("reopen in place: {error}"))?;
+    let sent = open.ask(&open.agent, 9).await?;
+    expect(
+        "an edit before a reopen in place",
+        &sent,
+        &first,
+        FIFTH_MARK,
+        [5, 4, 1],
+    );
+    open.agent
+        .reopen()
+        .await
+        .map_err(|error| format!("reopen after a told edit: {error}"))?;
+    let (child, events) = open
+        .agent
+        .fork(ForkRequest::latest().transient())
+        .await
+        .map_err(|error| format!("fork after a reopen in place: {error}"))?;
+    drop(events);
+    let sent = open.ask(&child, 12).await?;
+    expect(
+        "a fork after a reopen in place",
+        &sent,
+        &first,
+        FIFTH_MARK,
+        [5, 4, 1],
+    );
+    child
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown the second fork: {error}"))?;
+    let calls = harness.wire.calls();
+    open.host.fail(true);
+    if open.ask(&open.agent, 14).await.is_ok() {
+        return Err("a turn ran though the host could not answer".to_owned());
+    }
+    open.host.fail(false);
+    let held = Render::held(FIFTH);
+    open.host.answer_turn(&held);
+    let request = PromptRequest::new("open turn 15.").request_id("open-15");
+    let stopped = open
+        .agent
+        .prompt(request)
+        .await
+        .map_err(|error| format!("a turn to stop: {error}"))?;
+    held.asked().await;
+    stopped
+        .cancel()
+        .await
+        .map_err(|error| format!("stop a turn that waits for the host: {error}"))?;
+    if !matches!(stopped.result().await, Err(NanocodeError::TurnCancelled)) {
+        return Err("a turn stopped beside the host's answer did not end cancelled".to_owned());
+    }
+    if harness.wire.calls() != calls {
+        return Err("a turn without the host's answer sent a request".to_owned());
+    }
+    held.answer();
+    let sent = open.ask(&open.agent, 16).await?;
+    expect(
+        "a turn after a failed and a stopped one",
+        &sent,
+        &first,
+        FIFTH_MARK,
+        [5, 4, 1],
+    );
+    open.host.edit(SIXTH);
+    open.close().await?;
+
+    let open = Open::new(&harness, SIXTH).await?;
+    let sent = open.ask(&open.agent, 10).await?;
+    expect(
+        "an edit before a reopen",
+        &sent,
+        &first,
+        SIXTH_MARK,
+        [6, 5, 1],
+    );
+    open.close().await?;
+    let open = Open::new(&harness, FIRST).await?;
+    let sent = open.ask(&open.agent, 11).await?;
+    expect(
+        "an edit undone at a reopen",
+        &sent,
+        &first,
+        SIXTH_MARK,
+        [7, 6, 2],
+    );
+    open.host.edit(SEVENTH);
+    open.agent
+        .compact_with_result(None)
+        .await
+        .map_err(|error| format!("compact: {error}"))?
+        .ok_or("the open session held nothing to compact")?;
+    let compacted = open.ask(&open.agent, 13).await?;
+    if !compacted.prefix.contains(SEVENTH_MARK) || compacted.conversation.contains(SEVENTH_MARK) {
+        ran.wrong.push(format!(
+            "a compaction after an edit pinned {}",
+            compacted.prefix
+        ));
+    }
+    open.host.edit(QUOTED);
+    for index in [17, 18] {
+        let sent = open.ask(&open.agent, index).await?;
+        let told = sent.conversation.matches(QUOTED_MARK).count();
+        if told != 1 {
+            ran.wrong.push(format!(
+                "an edit that quotes a notice's title was told {told} times by turn {index}"
+            ));
+        }
+    }
+    open.close().await
+}
+
+const EDITS: [(&str, &str); 6] = [
+    ("head\nold\ntail", "head\nnew\ntail"),
+    ("head\nkept\ntail", "head\nabove\nkept\nbelow\ntail"),
+    ("head\ntail", "head\nadded\ntail"),
+    ("head\nremoved\ntail", "head\ntail"),
+    ("old", "new\ntext"),
+    ("same\nhead\nsame", "head\nsame"),
+];
+
+fn kept_notices(wrong: &mut Vec<String>) {
+    let told = |pinned: &str, live: &str, notice: Option<&str>| {
+        nanocode_agent_core::instructions_changed((pinned, live), Some(live), notice)
+    };
+    for (before, after) in EDITS {
+        let notice = told(before, after, None);
+        let undone = told(before, before, notice.as_deref());
+        if notice.is_none() || !undone.as_deref().is_some_and(|text| text.contains(UNDONE)) {
+            wrong.push(format!("{before:?} after {notice:?} is told {undone:?}"));
+        }
+        for (pinned, live, last) in [
+            (before, before, &None),
+            (before, after, &notice),
+            (after, after, &notice),
+            (before, before, &undone),
+        ] {
+            let again = told(pinned, live, last.as_deref());
+            if again.is_some() {
+                wrong.push(format!(
+                    "{live:?} over {pinned:?} after {last:?} is told {again:?}"
+                ));
+            }
+        }
+        let old = notice
+            .as_deref()
+            .and_then(|notice| notice.split_once("\n\nSession context version: "))
+            .map(|(old, _)| old);
+        if told(before, after, old).is_some() {
+            wrong.push(format!("{old:?}, told by an older build, is told again"));
+        }
+    }
+}
+
 fn settings(user: bool) -> nanocode_home::SessionSettings {
     nanocode_home::SessionSettings {
         load_project_instructions: Some(false),
@@ -931,11 +1355,13 @@ fn settings(user: bool) -> nanocode_home::SessionSettings {
 
 async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
     let gates = Arc::new(MemoryGates::new());
+    let workspace = std::env::temp_dir();
     let harness = Harness {
         backend,
         wire,
         gates: &gates,
         session: SESSION,
+        workspace: &workspace,
         thinking: None,
         python: false,
     };
@@ -946,6 +1372,7 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         compactions: 0,
         repins: 0,
     };
+    edited_open(&harness, &mut ran).await?;
     let first = harness
         .turn(FIRST, false, 0, Compaction::No, settings(false))
         .await?;
@@ -1296,10 +1723,18 @@ fn distant_edits() -> Option<String> {
         nanocode_agent_core::INSTRUCTIONS_CHANGED
     );
     let notice = nanocode_agent_core::instructions_changed(
-        &bundle("Ask: find the cause.", "#7"),
-        &bundle("Ask: ship the fix.", "#7 [desc]"),
+        (
+            &bundle("Ask: find the cause.", "#7"),
+            &bundle("Ask: ship the fix.", "#7 [desc]"),
+        ),
+        None,
+        None,
     );
-    (notice.as_deref() != Some(expected.as_str())).then(|| {
+    let sections = notice
+        .as_deref()
+        .and_then(|notice| notice.split_once("\n\nSession context version: "))
+        .map(|(sections, _)| sections);
+    (sections != Some(expected.as_str())).then(|| {
         format!(
             "two distant edits did not send exactly their own sections: {} bytes, not {}",
             notice.map_or(0, |notice| notice.len()),
@@ -1338,6 +1773,7 @@ fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinS
     if nanocode_agent_core::pinned_settings(&scoped) == hidden {
         wrong.push("Python environment did not change the settings fingerprint".into());
     }
+    kept_notices(&mut wrong);
     for backend in [
         Backend::Claude,
         Backend::Codex,

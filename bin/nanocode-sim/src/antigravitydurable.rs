@@ -174,8 +174,6 @@ pub enum AntigravityMutation {
     TurnWaitsForSummary,
     EmptySummaryInstalled,
     UnreportedSpendExact,
-    InstallKeepsNotice,
-    RenderedNotLive,
     ShutdownKeepsTicket,
     UnresolvedInstallKeepsDriver,
     DroppedSessionCompacts,
@@ -188,7 +186,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 109] = [
+    const ALL: [Self; 107] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -287,8 +285,6 @@ impl AntigravityMutation {
         Self::TurnWaitsForSummary,
         Self::EmptySummaryInstalled,
         Self::UnreportedSpendExact,
-        Self::InstallKeepsNotice,
-        Self::RenderedNotLive,
         Self::ShutdownKeepsTicket,
         Self::UnresolvedInstallKeepsDriver,
         Self::DroppedSessionCompacts,
@@ -409,8 +405,6 @@ impl AntigravityMutation {
             Self::TicketUsageDropped => "antigravity_ticket_usage_dropped",
             Self::TurnWaitsForSummary => "antigravity_turn_waits_for_summary",
             Self::UnreportedSpendExact => "antigravity_unreported_spend_exact",
-            Self::InstallKeepsNotice => "antigravity_install_keeps_notice",
-            Self::RenderedNotLive => "antigravity_rendered_not_live",
             Self::ShutdownKeepsTicket => "antigravity_shutdown_keeps_ticket",
             Self::UnresolvedInstallKeepsDriver => "antigravity_unresolved_install_keeps_driver",
             Self::DroppedSessionCompacts => "antigravity_dropped_session_compacts",
@@ -459,10 +453,8 @@ impl AntigravityMutation {
             Self::ForegroundForgetsInstall => Production::ForegroundForgetsInstall,
             Self::UnfinishedInstallUnread => Production::UnfinishedInstallUnread,
             Self::UnreportedSpendExact => Production::UnreportedSpendExact,
-            Self::InstallKeepsNotice => Production::InstallKeepsNotice,
             Self::UnsentUncounted => Production::UnsentUncounted,
             Self::InstalledUnsentCountedTwice => Production::InstalledUnsentCountedTwice,
-            Self::RenderedNotLive => Production::RenderedNotLive,
             Self::ShutdownKeepsTicket => Production::ShutdownKeepsTicket,
             Self::UnresolvedInstallKeepsDriver => Production::UnresolvedInstallKeepsDriver,
             Self::EmptySummaryInstalled => Production::EmptySummaryInstalled,
@@ -707,8 +699,6 @@ impl AntigravityMutation {
             | Self::TurnWaitsForSummary
             | Self::EmptySummaryInstalled
             | Self::UnreportedSpendExact
-            | Self::InstallKeepsNotice
-            | Self::RenderedNotLive
             | Self::ShutdownKeepsTicket
             | Self::UnresolvedInstallKeepsDriver
             | Self::DroppedSessionCompacts

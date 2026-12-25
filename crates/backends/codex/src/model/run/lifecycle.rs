@@ -337,7 +337,6 @@ impl ModelRun {
     async fn repinned(
         &mut self,
         session: &ModelSessionState,
-        instructions: Option<&str>,
     ) -> Result<(ModelSessionState, Option<StagedToolDescription>)> {
         let tools = &session.tools;
         let profile = session.factory.profile();
@@ -356,11 +355,7 @@ impl ModelRun {
                 profile.session_id(),
                 profile.prompt_cache_key(),
                 specs,
-                instructions
-                    .filter(|_| {
-                        !crate::sim::mutated(crate::sim::Mutation::RenderedInstructionsDropped)
-                    })
-                    .unwrap_or(&self.live_config().base_system_prompt()),
+                &self.live_config().base_system_prompt(),
                 self.model,
                 self.config.lean_custom_tool_arguments,
                 self.config.headless_tuning(),
@@ -404,7 +399,7 @@ impl ModelRun {
         receipt: &AcceptedCompact,
         refused: bool,
     ) -> Result<(ModelSessionState, Option<StagedToolDescription>)> {
-        let (mut next, staged) = self.repinned(session, None).await?;
+        let (mut next, staged) = self.repinned(session).await?;
         let context = self.initial_context(self.thinking, next.context.snapshot(), &next.tools);
         let conversation = &mut next.conversation;
         conversation.observe_server_reasoning(receipt.response.server_reasoning_included);
@@ -485,7 +480,6 @@ impl ModelRun {
             cut,
             snapshot,
             summary,
-            instructions,
             turns,
             ..
         } = install;
@@ -498,7 +492,7 @@ impl ModelRun {
             (None, Some(steps)) => Some(steps.operation_id().to_owned()),
             _ => None,
         };
-        let (mut next, staged) = self.repinned(session, instructions.as_deref()).await?;
+        let (mut next, staged) = self.repinned(session).await?;
         let context = self.initial_context(snapshot.thinking, snapshot.context(), &next.tools);
         let conversation = &mut next.conversation;
         conversation.observe_server_reasoning(summary.server_reasoning_included);
@@ -544,9 +538,6 @@ impl ModelRun {
         *session = next;
         if !crate::sim::mutated(crate::sim::Mutation::InstallKeepsForce) {
             self.force_compaction = false;
-        }
-        if let Some(instructions) = instructions {
-            self.compactions.instructions.set(instructions.into());
         }
         if let Some(description) = &staged {
             session

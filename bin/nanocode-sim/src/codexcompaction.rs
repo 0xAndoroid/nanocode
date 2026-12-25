@@ -14,8 +14,8 @@ use nanocode::{
     Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, PromptRoute, Thinking, Tools, Turn,
     codex::Model,
     compaction::{
-        CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket,
-        RenderInstructions, Stale, SummaryUsage,
+        CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket, Stale,
+        SummaryUsage,
     },
     gates::CodexFold,
 };
@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use crate::{
     cold_resume_wire::MeteredGates,
     executor::{Clock, Ended},
+    hosttext::{Host, Render},
     rng::{FNV_OFFSET, fnv},
     steercarry::{epoch, event_stream, json_headers},
 };
@@ -152,9 +153,10 @@ mutations! {
     SummaryLogged => "summary_logged", codex;
     ViolationKeepsSession => "violation_keeps_session", codex;
     SummaryUngated => "summary_ungated", codex;
-    RenderedInstructionsDropped => "rendered_instructions_dropped", codex;
+    RenderedInstructionsDropped => "rendered_instructions_dropped", agent;
     RenderedInstructionsForgotten => "rendered_instructions_forgotten", codex;
     InstallKeepsNotice => "install_keeps_notice", codex;
+    NoticeReadAsHost => "notice_read_as_host", codex;
     RenderHoldsDriver => "render_holds_driver", codex;
     RetriedTurnCounted => "retried_turn_counted", codex;
     AdmissionHoldsTurn => "admission_holds_turn", codex;
@@ -648,6 +650,7 @@ struct Session {
     gates: Arc<MeteredGates>,
     wire: Arc<Wire>,
     open: Open,
+    host: Host,
 }
 
 fn failed<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
@@ -724,6 +727,7 @@ impl Session {
         let (agent, events) = spawn.build().await.map_err(failed("open"))?;
         drop(events);
         Ok(Self {
+            host: Host::of(&agent, open.instructions)?,
             runtime,
             agent,
             facts,
@@ -770,9 +774,12 @@ impl Session {
             .to_owned())
     }
 
-    async fn begin(&self, render: Option<RenderInstructions>) -> Result<CompactionTicket, String> {
+    async fn begin(&self, render: Option<&Render>) -> Result<CompactionTicket, String> {
+        if let Some(render) = render {
+            self.host.answer_install(render);
+        }
         self.agent
-            .begin_compaction(None, render)
+            .begin_compaction(None)
             .await
             .map_err(failed("begin"))?
             .ok_or_else(|| "begin found nothing to compact".to_owned())
@@ -929,6 +936,10 @@ impl Session {
     }
 
     async fn same_when_reopened(&self) -> Result<Sent, String> {
+        self.same_after(NEXT).await
+    }
+
+    async fn same_after(&self, next: &str) -> Result<Sent, String> {
         self.flushed().await?;
         self.facts
             .settled_history(SESSION, None)
@@ -942,8 +953,8 @@ impl Session {
                 reopened.last_installed()?
             ));
         }
-        reopened.ask(NEXT).await?;
-        self.ask(NEXT).await?;
+        reopened.ask(next).await?;
+        self.ask(next).await?;
         let (live, stored) = (self.wire.last_turn(), reopened.wire.last_turn());
         same("a reopened session's next request", &live, &stored)?;
         let kept = live.input().len() - 1;
@@ -1100,10 +1111,6 @@ fn instructed(what: &str, sent: &Sent, text: &str) -> Result<(), String> {
         )),
         false => Ok(()),
     }
-}
-
-fn render(text: &'static str) -> RenderInstructions {
-    Box::new(move || Box::pin(async move { Ok(text.to_owned()) }))
 }
 
 fn installed(receipt: &CompactionReceipt) -> Result<u64, String> {
@@ -2014,37 +2021,6 @@ async fn waits_when_full() -> Result<(), String> {
     session.close().await
 }
 
-struct HeldRender {
-    asked: Arc<AtomicBool>,
-    answered: Arc<AtomicBool>,
-}
-
-impl HeldRender {
-    fn new() -> (Self, RenderInstructions) {
-        let held = Self {
-            asked: Arc::default(),
-            answered: Arc::default(),
-        };
-        let (asked, answered) = (Arc::clone(&held.asked), Arc::clone(&held.answered));
-        let render: RenderInstructions = Box::new(move || {
-            Box::pin(async move {
-                asked.store(true, Ordering::Release);
-                until(|| answered.load(Ordering::Acquire)).await;
-                Ok(RENDERED.to_owned())
-            })
-        });
-        (held, render)
-    }
-
-    async fn asked(&self) {
-        until(|| self.asked.load(Ordering::Acquire)).await;
-    }
-
-    fn answer(&self) {
-        self.answered.store(true, Ordering::Release);
-    }
-}
-
 async fn within<T>(what: &str, work: impl Future<Output = T>) -> Result<T, String> {
     use nanocode_sync::future::{Either, select};
     let (work, late) = (
@@ -2059,8 +2035,8 @@ async fn within<T>(what: &str, work: impl Future<Output = T>) -> Result<T, Strin
 
 async fn prompt_during_install() -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
-    let (held, render) = HeldRender::new();
-    let ticket = session.begin(Some(render)).await?;
+    let held = Render::held(RENDERED);
+    let ticket = session.begin(Some(&held)).await?;
     held.asked().await;
     within(
         "a setting changed while the host renders",
@@ -2125,9 +2101,9 @@ async fn prompt_beside_install(
         ..Open::default()
     })
     .await?;
-    let (held, render) = HeldRender::new();
+    let held = Render::held(RENDERED);
     session.wire.hold_summary(0);
-    let ticket = session.begin(Some(render)).await?;
+    let ticket = session.begin(Some(&held)).await?;
     session.ask("mark-tail").await?;
     session.wire.release_summary();
     held.asked().await;
@@ -2264,8 +2240,8 @@ async fn refused_transient_fork() -> Result<(), String> {
 
 async fn cancelled_beside_install(answered: Option<Duration>) -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
-    let (held, render) = HeldRender::new();
-    let ticket = session.begin(Some(render)).await?;
+    let held = Render::held(RENDERED);
+    let ticket = session.begin(Some(&held)).await?;
     held.asked().await;
     session.wire.hold_turn.store(true, Ordering::Release);
     let turn = session.prompt("mark-stopped", "mark-stopped").await?;
@@ -2313,8 +2289,8 @@ async fn cancelled_at_install() -> Result<(), String> {
 
 async fn unanswered_install(during_turn: bool) -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
-    let (held, render) = HeldRender::new();
-    let ticket = session.begin(Some(render)).await?;
+    let held = Render::held(RENDERED);
+    let ticket = session.begin(Some(&held)).await?;
     held.asked().await;
     let turn = match during_turn {
         true => Some(session.prompt("mark-held", "mark-held").await?),
@@ -2367,8 +2343,8 @@ async fn unanswered_install(during_turn: bool) -> Result<(), String> {
 
 async fn failed_after_install(tools: bool) -> Result<(), String> {
     let mut session = Session::started(Open::default()).await?;
-    let (held, render) = HeldRender::new();
-    let ticket = session.begin(Some(render)).await?;
+    let held = Render::held(RENDERED);
+    let ticket = session.begin(Some(&held)).await?;
     held.asked().await;
     session.wire.hold_tool.store(tools, Ordering::Release);
     session.wire.failing.store(!tools, Ordering::Release);
@@ -2534,7 +2510,7 @@ async fn ready_behind_failed_turn() -> Result<(), String> {
         ));
     }
     spent(&receipt, 1, true)?;
-    let refused = session.agent.begin_compaction(None, None).await;
+    let refused = session.agent.begin_compaction(None).await;
     if !matches!(
         refused,
         Err(NanocodeError::CompactionRefused(
@@ -2643,13 +2619,13 @@ async fn rendered_instructions(during_turn: bool) -> Result<(), String> {
             session.wire.hold_tool.store(true, Ordering::Release);
             let turn = session.prompt("mark-tools TOOLS", "mark-tools").await?;
             until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
-            let ticket = session.begin(Some(render(RENDERED))).await?;
+            let ticket = session.begin(Some(&Render::now(RENDERED))).await?;
             nanocode_platform::sleep(SETTLED).await;
             session.wire.hold_tool.store(false, Ordering::Release);
             turn.result().await.map_err(failed("turn"))?;
             ticket
         }
-        false => session.begin(Some(render(RENDERED))).await?,
+        false => session.begin(Some(&Render::now(RENDERED))).await?,
     };
     installed(&*ticket.receipt().await)?;
     session.ask("mark-a").await?;
@@ -2676,14 +2652,14 @@ async fn rendered_instructions(during_turn: bool) -> Result<(), String> {
             .map_err(failed(mark))?;
         instructed("a fork's turn", &session.wire.last_turn(), RENDERED)?;
         let ticket = child
-            .begin_compaction(None, None)
+            .begin_compaction(None)
             .await
             .map_err(failed("begin in the fork"))?
             .ok_or("the fork found nothing to compact")?;
         installed(&*ticket.receipt().await)?;
     }
     child.shutdown().await.map_err(failed("shutdown fork"))?;
-    let ticket = session.begin(Some(render(RENDERED_AGAIN))).await?;
+    let ticket = session.begin(Some(&Render::now(RENDERED_AGAIN))).await?;
     installed(&*ticket.receipt().await)?;
     session.open.instructions = RENDERED_AGAIN;
     let sent = session.same_when_reopened().await?;
@@ -2708,14 +2684,14 @@ async fn changed_instructions(repin: Repin) -> Result<(), String> {
     let mut reopened = session.reopened(session.gates.copied(), changed).await?;
     session.close().await?;
     reopened.ask("mark-noticed").await?;
-    ordered(&reopened.wire.last_turn(), &[CHANGED, "mark-noticed"], &[])?;
-    let render = match repin {
-        Repin::Rendered => Some(render(RENDERED)),
-        Repin::Opened | Repin::Foreground => None,
-    };
+    ordered(&reopened.wire.last_turn(), &["mark-noticed", CHANGED], &[])?;
+    reopened.same_after("mark-told").await?;
     match repin {
         Repin::Rendered | Repin::Opened => {
-            let ticket = reopened.begin(render).await?;
+            if repin == Repin::Rendered {
+                reopened.host.edit(RENDERED);
+            }
+            let ticket = reopened.begin(None).await?;
             installed(&*ticket.receipt().await)?;
         }
         Repin::Foreground => reopened.wire.overflows.store(1, Ordering::Release),

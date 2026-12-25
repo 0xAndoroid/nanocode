@@ -16,6 +16,8 @@ use super::backend::{
     StagedToolDescription, TurnMarks,
     sim::{Mutation, mutated},
 };
+use super::instructions::{Answer, Asking};
+pub use super::instructions::{InstructionsFor, InstructionsSource, LiveInstructions};
 use super::*;
 use crate::CompactionRefusal;
 
@@ -23,8 +25,6 @@ use crate::CompactionRefusal;
 pub type CompactionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
 pub type CompactionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-
-pub type RenderInstructions = Box<dyn FnOnce() -> BackendFuture<Result<String>> + Send>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -225,8 +225,8 @@ fn millis(duration: std::time::Duration) -> u64 {
 }
 
 struct Instructions {
-    render: Slot<RenderInstructions>,
-    rendered: Slot<Result<String>>,
+    render: Slot<Asking>,
+    rendered: Slot<Result<Answer>>,
     ended: Signal,
 }
 
@@ -249,7 +249,7 @@ impl TicketState {
         id: CompactionId,
         trigger: CompactionTrigger,
         gate: Option<Arc<AttemptGate>>,
-        render: Option<RenderInstructions>,
+        render: Option<Asking>,
     ) -> Self {
         Self {
             id,
@@ -340,7 +340,7 @@ impl TicketState {
                 .is_none_or(|instructions| instructions.ended.is_fired())
     }
 
-    fn instructions(&self) -> Result<Option<String>> {
+    fn instructions(&self) -> Result<Option<Answer>> {
         self.instructions
             .as_ref()
             .map(|instructions| {
@@ -518,7 +518,6 @@ pub struct Install<'a, B: PreparedCompaction> {
     pub cut: &'a CompactionCut<B::Revision>,
     pub snapshot: &'a B::Snapshot,
     pub summary: B::Summary,
-    pub instructions: Option<String>,
     pub turns: Vec<TurnMark>,
 }
 
@@ -681,11 +680,16 @@ pub struct Compactor<B: PreparedCompaction> {
     attempted: Atom<Option<CompactionCut<B::Revision>>>,
     turns: Atom<Vec<TurnMark>>,
     last: Atom<Option<InstalledCompaction>>,
+    instructions: LiveInstructions,
 }
 
 impl<B: PreparedCompaction> Compactor<B> {
     #[must_use]
-    pub fn new(session_id: impl Into<String>, events: AgentEventPublisher) -> Self {
+    pub fn new(
+        session_id: impl Into<String>,
+        events: AgentEventPublisher,
+        instructions: LiveInstructions,
+    ) -> Self {
         Self {
             session_id: session_id.into(),
             events,
@@ -697,7 +701,17 @@ impl<B: PreparedCompaction> Compactor<B> {
             attempted: Atom::new(None),
             turns: Atom::new(Vec::new()),
             last: Atom::new(None),
+            instructions,
         }
+    }
+
+    #[must_use]
+    pub fn instructions(&self) -> Option<Arc<str>> {
+        self.instructions.text()
+    }
+
+    pub async fn ask_instructions(&self, cancelled: impl Future<Output = ()>) -> Result<()> {
+        self.instructions.ask_turn(cancelled).await
     }
 
     pub fn restored(&self, last: Option<InstalledCompaction>) {
@@ -844,10 +858,12 @@ impl<B: PreparedCompaction> Compactor<B> {
         trigger: CompactionTrigger,
         captured: Captured<B>,
         focus: Option<String>,
-        render: Option<RenderInstructions>,
     ) -> Result<CompactionTicket> {
         let this = backend.compactor();
         let id = CompactionId::new();
+        let render = this
+            .instructions
+            .asking(InstructionsFor::Install(id.clone()));
         let gate = Option::clone(&this.gate.get()).map(|check| {
             Arc::new(AttemptGate::new(
                 this.session_id.clone(),
@@ -1079,13 +1095,16 @@ impl<B: PreparedCompaction> Compactor<B> {
             return Ok(None);
         }
         let state = Arc::clone(&ticket.state);
-        let instructions = match state.instructions() {
-            Ok(instructions) => instructions,
+        match state.instructions() {
+            Ok(Some(answer)) if !mutated(Mutation::RenderedInstructionsDropped) => {
+                this.instructions.accept(answer);
+            }
+            Ok(_) => {}
             Err(error) => {
                 claim.finish(CompactionOutcome::Failed(CompactionFailure::Install(error)));
                 return Ok(None);
             }
-        };
+        }
         let install = Install {
             installed: InstalledCompaction {
                 id: state.id.clone(),
@@ -1097,7 +1116,6 @@ impl<B: PreparedCompaction> Compactor<B> {
             summary: summary
                 .take()
                 .expect("a ready compaction holds its summary until it installs"),
-            instructions,
             turns: this.turns.read(|turns| {
                 turns
                     .iter()
@@ -1147,7 +1165,7 @@ impl<B: PreparedCompaction> Compactor<B> {
             && !this.attempted(backend, live)
             && let Some(captured) = backend.capture(live)
         {
-            let begun = Self::begin(backend, CompactionTrigger::Threshold, captured, None, None);
+            let begun = Self::begin(backend, CompactionTrigger::Threshold, captured, None);
             if let Err(error) = begun
                 && error.execution_policy_disposition().is_some()
             {
@@ -1321,11 +1339,7 @@ impl<B: PreparedCompaction> Drop for Claim<'_, B> {
 
 #[doc(hidden)]
 pub trait Compactions: Send + Sync + 'static {
-    fn begin(
-        &self,
-        focus: Option<String>,
-        render: Option<RenderInstructions>,
-    ) -> BackendFuture<Result<Option<CompactionTicket>>>;
+    fn begin(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionTicket>>>;
 
     fn compact(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionResult>>>;
 
@@ -1337,6 +1351,12 @@ pub trait Compactions: Send + Sync + 'static {
 
     fn set_attempt_gate(&self, gate: Option<BeforeAttempt>);
 
+    fn instructions(&self) -> LiveInstructions;
+
+    fn carry_instructions(&self, from: &LiveInstructions);
+
+    fn set_instructions_source(&self, source: Option<InstructionsSource>);
+
     fn never_compact(&self);
 
     fn turn_writing<'a>(&'a self, request_id: &'a str) -> CompactionFuture<'a, ()>;
@@ -1347,19 +1367,18 @@ pub trait Compactions: Send + Sync + 'static {
 async fn begin_host<B: PreparedCompaction>(
     backend: &Arc<B>,
     focus: Option<String>,
-    render: Option<RenderInstructions>,
 ) -> Result<Option<CompactionTicket>> {
     let Some(captured) = Arc::clone(backend).capture_last_boundary().await? else {
         return Ok(None);
     };
-    Compactor::begin(backend, CompactionTrigger::Host, captured, focus, render).map(Some)
+    Compactor::begin(backend, CompactionTrigger::Host, captured, focus).map(Some)
 }
 
 async fn compact_with_result<B: PreparedCompaction>(
     backend: Arc<B>,
     focus: Option<String>,
 ) -> Result<Option<CompactionResult>> {
-    let Some(ticket) = begin_host(&backend, focus, None).await? else {
+    let Some(ticket) = begin_host(&backend, focus).await? else {
         return Ok(None);
     };
     drop(backend);
@@ -1389,13 +1408,9 @@ async fn compact_with_result<B: PreparedCompaction>(
 struct Engine<B>(Arc<B>);
 
 impl<B: PreparedCompaction> Compactions for Engine<B> {
-    fn begin(
-        &self,
-        focus: Option<String>,
-        render: Option<RenderInstructions>,
-    ) -> BackendFuture<Result<Option<CompactionTicket>>> {
+    fn begin(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionTicket>>> {
         let backend = Arc::clone(&self.0);
-        Box::pin(async move { begin_host(&backend, focus, render).await })
+        Box::pin(async move { begin_host(&backend, focus).await })
     }
 
     fn compact(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionResult>>> {
@@ -1416,6 +1431,18 @@ impl<B: PreparedCompaction> Compactions for Engine<B> {
 
     fn set_attempt_gate(&self, gate: Option<BeforeAttempt>) {
         self.0.compactor().gate.set(gate);
+    }
+
+    fn instructions(&self) -> LiveInstructions {
+        self.0.compactor().instructions.clone()
+    }
+
+    fn carry_instructions(&self, from: &LiveInstructions) {
+        self.0.compactor().instructions.carry(from);
+    }
+
+    fn set_instructions_source(&self, source: Option<InstructionsSource>) {
+        self.0.compactor().instructions.set_source(source);
     }
 
     fn never_compact(&self) {

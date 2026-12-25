@@ -47,6 +47,7 @@ use crate::client::{
     },
     transport::{ResponsesError, ResponsesTransport, TransportStats, TransportStatsSnapshot},
 };
+use nanocode_agent_core::compaction::PreparedCompaction as _;
 use nanocode_platform::{Duration, Instant, UNIX_EPOCH};
 use nanocode_sync::watch;
 use nanocode_sync::{FutureExt, StreamExt, stream::FuturesOrdered};
@@ -637,15 +638,29 @@ impl ModelRun {
         }
     }
 
-    pub(crate) fn instructions_drift(&self) -> Option<String> {
-        let session = self.session.as_ref()?;
+    fn tell_instructions(&self, session: &mut ModelSessionState) {
+        let Some(pinned) = prefix_instructions(session.factory.profile().prefix()) else {
+            return;
+        };
+        let conversation = &session.conversation.managed;
+        let told = conversation
+            .history()
+            .filter_map(|item| notice(item, nanocode_agent_core::INSTRUCTIONS_CHANGED))
+            .last()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats));
         let changed = nanocode_agent_core::instructions_changed(
-            prefix_instructions(session.factory.profile().prefix())?,
-            &self.live_config().base_system_prompt(),
-        )?;
-        (crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
-            || !self.developer_notice_current(nanocode_agent_core::INSTRUCTIONS_CHANGED, &changed))
-        .then_some(changed)
+            (pinned, &self.live_config().base_system_prompt()),
+            self.compactions.compactor().instructions().as_deref(),
+            told,
+        );
+        if let Some(changed) = changed {
+            session.conversation.append_client([ResponseItem::message(
+                MessageRole::Developer,
+                [ContentItem::InputText {
+                    text: changed.into_boxed_str(),
+                }],
+            )]);
+        }
     }
 
     pub(crate) fn developer_notice_current(&self, prefix: &str, text: &str) -> bool {
@@ -714,6 +729,8 @@ impl ModelRun {
     fn prepared_matches(&self, prepared: &PreparedSession, workspace: &str) -> bool {
         prepared.workspace == workspace
             && Arc::ptr_eq(&prepared.config, &self.config)
+            && (prepared.instructions == self.compactions.compactor().instructions()
+                || crate::sim::mutated(crate::sim::Mutation::UnsentPromptKept))
             && prepared.model == self.model
             && prepared.request_id == self.events.request_id()
             && self.tools.catalog_revision().as_ref() == Some(&prepared.catalog)
@@ -753,6 +770,7 @@ impl ModelRun {
             self.prepared = Some(PreparedSession {
                 workspace,
                 config: Arc::clone(&self.config),
+                instructions: self.compactions.compactor().instructions(),
                 model: self.model,
                 request_id: self.events.request_id().to_owned(),
                 catalog,
@@ -923,7 +941,10 @@ impl ModelRun {
     }
 
     fn live_config(&self) -> Arc<ModelConfig> {
-        self.compactions.instructions.configured(&self.config)
+        crate::agent::compactions::configured(
+            &self.config,
+            self.compactions.compactor().instructions(),
+        )
     }
 
     fn attempt_factory(&self, tools: &ToolRuntime) -> Result<ResponsesAttemptFactory> {
@@ -1127,7 +1148,7 @@ pub(crate) fn prepare_resumed_checkpoint(
     })
 }
 
-fn notice<'a>(item: &'a ResponseItem, prefix: &str) -> Option<&'a str> {
+pub(crate) fn notice<'a>(item: &'a ResponseItem, prefix: &str) -> Option<&'a str> {
     match item {
         ResponseItem::Message {
             role: MessageRole::Developer,

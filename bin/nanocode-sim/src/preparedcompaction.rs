@@ -15,7 +15,7 @@ use nanocode::{
         durability::{ClaudeFold, Trigger, refusal},
         sim::Mutation as Claude,
     },
-    compaction::{CompactionReceipt, CompactionTicket, RenderInstructions},
+    compaction::{CompactionReceipt, CompactionTicket},
 };
 use nanocode_agent::gate_log_sim::Mutation as TurnLog;
 use nanocode_agent_core::{CompactionRefusal, backend::sim::Mutation as Engine};
@@ -25,13 +25,14 @@ use nanocode_types_core::events::AgentEventKind;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use stage::{
-    Answer, BATCHES, Checked, FALLBACK_MODEL, Gate, HOLD, HUGE, Login, Medium, Options, PacedGates,
+    Answer, BATCHES, Checked, FALLBACK_MODEL, HOLD, HUGE, Login, Medium, Options, PacedGates,
     REFUSE, RELEASE, REST, SEARCH, SESSION, SIZE, SPENT, Session, Store, TOO_LONG, TOOLS, UNSIGNED,
     Wire, facts, marks, open,
 };
 
 use crate::{
     executor::{Clock, Ended},
+    hosttext::{Host, Render},
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::epoch,
 };
@@ -44,8 +45,14 @@ const CACHE_LOOKBACK: usize = 20;
 const WIDE: u64 = 22;
 const LONG: usize = 12;
 const TINY_WINDOW: u64 = 100;
+const SEALED: usize = 1_400;
 const RULES_A: &str = "You keep the ledger.\nRULE_A keep entries short.";
 const RULES_B: &str = "You keep the ledger.\nRULE_B keep entries terse.";
+const UNDONE: &str = "applies as it is written";
+const SECTIONS_CHANGED: &str = "The following changed since it was first sent in this conversation. The earlier text above stays as sent; where they differ, the current version below is the one in effect.\nA section of your instructions was updated:\n";
+const SECTION_CHANGED: &str = "\nA section of your instructions was updated:\n";
+const PROJECT_A: &str = "PROJECT_A keep the ledger in one file.";
+const PROJECT_B: &str = "PROJECT_B keep the ledger in two files.";
 const RULES_C: &str = "You keep the ledger.\nRULE_C keep entries dated.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +97,38 @@ const MUTATIONS: &[(&str, Broken)] = &[
         Broken::Claude(Claude::SummaryCutOffExact),
     ),
     ("summary_repins", Broken::Claude(Claude::SummaryRepins)),
-    ("render_forgotten", Broken::Claude(Claude::RenderForgotten)),
+    (
+        "rendered_instructions_dropped",
+        Broken::Engine(Engine::RenderedInstructionsDropped),
+    ),
+    (
+        "earlier_answer_wins",
+        Broken::Engine(Engine::EarlierAnswerWins),
+    ),
+    (
+        "told_outlives_history",
+        Broken::Claude(Claude::ToldOutlivesHistory),
+    ),
+    (
+        "standing_notice_withdrawn",
+        Broken::Engine(Engine::StandingNoticeWithdrawn),
+    ),
+    (
+        "stored_notices_unread",
+        Broken::Claude(Claude::StoredNoticesUnread),
+    ),
+    (
+        "stored_words_trusted",
+        Broken::Claude(Claude::StoredWordsTrusted),
+    ),
+    (
+        "combined_notice_unread",
+        Broken::Claude(Claude::CombinedNoticeUnread),
+    ),
+    (
+        "unloaded_notices_read",
+        Broken::Claude(Claude::UnloadedNoticesRead),
+    ),
     ("tail_turns_unread", Broken::Facts(Facts::TailTurnsUnread)),
     (
         "cut_built_before_append",
@@ -853,6 +891,7 @@ fn script(seed: u64, name: &str, after: &[Shape], flight: bool) -> Checked<u64> 
         options: Options {
             model,
             instructions: RULES_A,
+            project: None,
             thinking: Thinking::High,
             audit: false,
             login: Login::Key,
@@ -1047,6 +1086,7 @@ fn cached(seed: u64, name: &str, reopen: Option<Reopen>, running: bool) -> Check
             ClaudeModel::Haiku55,
         ][rng.pick(3)],
         instructions: RULES_A,
+        project: None,
         thinking: Thinking::High,
         audit: true,
         login: Login::Key,
@@ -1155,6 +1195,7 @@ const fn sonnet() -> Options {
     Options {
         model: ClaudeModel::Sonnet46,
         instructions: RULES_A,
+        project: None,
         thinking: Thinking::High,
         audit: false,
         login: Login::Key,
@@ -1399,10 +1440,6 @@ fn tail_refusal(seed: u64) -> Checked<u64> {
     })
 }
 
-fn rendering(text: &'static str) -> RenderInstructions {
-    Box::new(move || Box::pin(async move { Ok(text.to_owned()) }))
-}
-
 fn instructions(seed: u64) -> Checked<u64> {
     run(seed, "instructions".to_owned(), |run| {
         let server = seed.is_multiple_of(2);
@@ -1422,15 +1459,11 @@ fn instructions(seed: u64) -> Checked<u64> {
         };
         run.act("fresh", async {
             let session = open(&wire, &medium, sonnet(), true).await?;
+            let host = Host::of(&session.agent, RULES_A)?;
             session.turn("p0", "").await?;
             pinned("RULE_A", None)?;
-            let ticket = session
-                .agent
-                .begin_compaction(None, Some(rendering(RULES_B)))
-                .await
-                .map_err(|error| format!("begin: {error}"))?
-                .ok_or("nothing to compact")?;
-            receipt(&ticket, "installed").await?;
+            host.answer_install(&Render::now(RULES_B));
+            receipt(&session.compact().await?, "installed").await?;
             session.turn("p1", "").await?;
             pinned("RULE_B", None)?;
             receipt(&session.compact().await?, "installed").await?;
@@ -1450,6 +1483,182 @@ fn instructions(seed: u64) -> Checked<u64> {
             session.turn("p4", "").await?;
             pinned("RULE_C", None)?;
             session.close().await
+        })?;
+        run.act("edited", async {
+            let options = Options {
+                instructions: RULES_C,
+                ..sonnet()
+            };
+            let session = open(&wire, &medium, options, false).await?;
+            let (host, render) = (Host::of(&session.agent, RULES_C)?, Render::held(RULES_B));
+            host.answer_install(&render);
+            let during = session.compact().await?;
+            host.edit(RULES_A);
+            let waiting = session.begun("p5", "").await?;
+            sleep(REST).await;
+            render.answer();
+            receipt(&during, "installed").await?;
+            waiting
+                .result()
+                .await
+                .map_err(|error| format!("the waiting turn: {error}"))?;
+            pinned("RULE_A", None)?;
+            host.edit(RULES_A);
+            session.turn("p6", "").await?;
+            pinned("RULE_A", None)?;
+            wire.tools.close();
+            let running = session.begun("p7", &format!("{TOOLS}2")).await?;
+            sleep(REST).await;
+            host.edit(RULES_B);
+            wire.tools.open();
+            running
+                .result()
+                .await
+                .map_err(|error| format!("the running turn: {error}"))?;
+            pinned("RULE_A", None)?;
+            session.turn("p8", "").await?;
+            pinned("RULE_A", Some("RULE_B"))?;
+            receipt(&session.compact().await?, "installed").await?;
+            for (at, edited, rendered, pinned, undone) in [
+                (9, RULES_A, RULES_A, "RULE_A", 0),
+                (12, RULES_B, RULES_C, "RULE_C", 1),
+            ] {
+                wire.summary.close();
+                let ticket = session.compact().await?;
+                host.edit(edited);
+                for turn in [at, at + 1] {
+                    session.turn(&format!("p{turn}"), "").await?;
+                }
+                host.answer_install(&Render::now(rendered));
+                wire.summary.open();
+                receipt(&ticket, "installed").await?;
+                session.turn(&format!("p{}", at + 2), "").await?;
+                let body = parsed(&wire.last(false)?)?;
+                let messages = body["messages"].to_string();
+                let told = [nanocode_agent_core::INSTRUCTIONS_CHANGED, UNDONE]
+                    .map(|text| messages.matches(text).count());
+                let system = body["system"].to_string();
+                require(
+                    told == [1 + undone, undone] && system.contains(pinned),
+                    || format!("a notice kept by an install left {told:?} beside {system}"),
+                )?;
+            }
+            session.close().await
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn notices(seed: u64, store: Store) -> Checked<u64> {
+    run(seed, format!("notices {store:?}"), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(store, false);
+        let told = |what: &str, expected: [usize; 4]| {
+            let body = parsed(&wire.last(false)?)?;
+            let (prefix, messages) = (body["system"].to_string(), body["messages"].to_string());
+            let told =
+                ["RULE_B", UNDONE, PROJECT_B, PROJECT_A].map(|text| messages.matches(text).count());
+            require(
+                told == expected && prefix.contains("RULE_A") && prefix.contains(PROJECT_A),
+                || format!("{what} left {told:?} notices, not {expected:?}, beside {prefix}"),
+            )
+        };
+        let (turns, asks) = match store {
+            Store::Snapshots => (6, format!("{TOOLS}1 {}", "sealed ".repeat(SEALED))),
+            Store::Gates | Store::Sql | Store::Bounded => (3, format!("{TOOLS}1")),
+        };
+        for (at, instructions, project, expected) in [
+            (0, RULES_A, PROJECT_A, [0, 0, 0, 0]),
+            (1, RULES_B, PROJECT_B, [1, 0, 1, 0]),
+            (2, RULES_B, PROJECT_B, [1, 0, 1, 0]),
+            (3, RULES_A, PROJECT_B, [1, 1, 1, 0]),
+            (4, RULES_A, PROJECT_A, [1, 1, 1, 1]),
+            (5, RULES_A, PROJECT_A, [1, 1, 1, 1]),
+        ] {
+            let options = Options {
+                instructions,
+                project: Some(project),
+                ..sonnet()
+            };
+            run.act("open", async {
+                let session = open(&wire, &medium, options, at == 0).await?;
+                for turn in 0..turns {
+                    let id = format!("p{at}-{turn}");
+                    session.turn(&id, &asks).await?;
+                    told(&id, expected)?;
+                }
+                session.close().await
+            })?;
+        }
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn summarized_notice(seed: u64) -> Checked<u64> {
+    run(seed, "summarized notice".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium([Store::Gates, Store::Sql][usize::from(seed % 4 > 1)], false);
+        run.act("open", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            let host = Host::of(&session.agent, RULES_A)?;
+            session.turn("p0", "").await?;
+            for (turn, rules) in [("p1", RULES_B), ("p2", RULES_A)] {
+                host.edit(rules);
+                if turn == "p2" {
+                    session.turn("quiet", "").await?;
+                    receipt(&session.compact().await?, "installed").await?;
+                }
+                session.turn(turn, "").await?;
+            }
+            session.close().await
+        })?;
+        let body = parsed(&wire.last(false)?)?;
+        let messages = body["messages"].to_string();
+        require(
+            !messages.contains(nanocode_agent_core::INSTRUCTIONS_CHANGED)
+                && body["system"].to_string().contains("RULE_A"),
+            || format!("a notice that a summary replaced is still answered: {messages}"),
+        )?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
+fn combined_notice(seed: u64) -> Checked<u64> {
+    run(seed, "combined notice".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, false);
+        let change =
+            nanocode_agent_core::instructions_changed((RULES_A, RULES_B), Some(RULES_B), None)
+                .ok_or("changed rules read as unchanged")?;
+        let notice = format!(
+            "{SECTIONS_CHANGED}```\n# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{PROJECT_B}\n</INSTRUCTIONS>\n```{SECTION_CHANGED}```\n{change}\n```"
+        );
+        for (at, instructions, project) in [(0, RULES_A, PROJECT_A), (1, RULES_B, PROJECT_B)] {
+            let options = Options {
+                instructions,
+                project: Some(project),
+                ..sonnet()
+            };
+            run.act("open", async {
+                let session = open(&wire, &medium, options, at == 0).await?;
+                session.turn(&format!("p{at}"), "").await?;
+                if at == 0 {
+                    session
+                        .agent
+                        .append_developer_message(notice.as_str())
+                        .await
+                        .map_err(|error| format!("developer message: {error}"))?;
+                    session.turn("noticed", "").await?;
+                }
+                session.close().await
+            })?;
+        }
+        let body = parsed(&wire.last(false)?)?;
+        let messages = body["messages"].to_string();
+        let told = [SECTION_CHANGED.trim(), PROJECT_B, "RULE_B"]
+            .map(|text| messages.matches(text).count());
+        require(told == [2, 1, 1], || {
+            format!("a session that was told both changes at once carries {told:?} of them")
         })?;
         Ok(wire.calls.get().len() as u64)
     })
@@ -1597,7 +1806,7 @@ fn transient_fork(seed: u64) -> Checked<u64> {
             require(summaries == 0, || {
                 format!("a transient fork asked for {summaries} summaries")
             })?;
-            match child.begin_compaction(None, None).await {
+            match child.begin_compaction(None).await {
                 Err(NanocodeError::CompactionRefused(CompactionRefusal::TransientSession)) => {}
                 Err(error) => return Err(format!("a transient fork refused with {error}")),
                 Ok(_) => return Err("a transient fork began a compaction".to_owned()),
@@ -1624,25 +1833,17 @@ fn admitted(seed: u64, waits: Waits) -> Checked<u64> {
         let mut rng = Rng::derive(seed, &format!("prepared_compaction {waits:?}"));
         let wire = Wire::new(seed.is_multiple_of(2));
         let medium = run.medium(Store::Gates, waits == Waits::ForTheIdleInstall);
-        let rendered = Arc::new(Gate::new());
+        let rendered = Render::held(RULES_A);
         run.act("turns", async {
             let session = open(&wire, &medium, sonnet(), true).await?;
             session.turn("p0", "").await?;
             wire.summary.close();
-            let render: Option<RenderInstructions> = (waits == Waits::ForTheRender).then(|| {
-                rendered.close();
-                let rendered = Arc::clone(&rendered);
-                let render: RenderInstructions = Box::new(move || {
-                    Box::pin(async move {
-                        rendered.passed().await;
-                        Ok(RULES_A.to_owned())
-                    })
-                });
-                render
-            });
+            if waits == Waits::ForTheRender {
+                Host::of(&session.agent, RULES_A)?.answer_install(&rendered);
+            }
             let ticket = session
                 .agent
-                .begin_compaction(None, render)
+                .begin_compaction(None)
                 .await
                 .map_err(|error| format!("begin: {error}"))?
                 .ok_or("nothing to compact")?;
@@ -1654,7 +1855,7 @@ fn admitted(seed: u64, waits: Waits) -> Checked<u64> {
                     sleep(REST).await;
                     let next = session.begun("p2", "").await?;
                     sleep(REST).await;
-                    rendered.open();
+                    rendered.answer();
                     next
                 }
                 Waits::ForTheIdleInstall => {
@@ -1870,7 +2071,7 @@ fn unfinished_turn(seed: u64, store: Store) -> Checked<u64> {
             require(!stopped(&session).await, || {
                 "an install that met an unfinished turn stopped the session".to_owned()
             })?;
-            let begun = session.agent.begin_compaction(None, None).await;
+            let begun = session.agent.begin_compaction(None).await;
             let summaries = wire.paid.load(Ordering::SeqCst);
             require(
                 matches!(
@@ -2052,18 +2253,11 @@ fn recovered_behind_install(seed: u64, store: Store) -> Checked<u64> {
             let installed = run.act("crash", async {
                 let session = open(&wire, &medium, sonnet(), true).await?;
                 session.turn("p0", "").await?;
-                let rendered = Arc::new(Gate::new());
-                rendered.close();
-                let held = Arc::clone(&rendered);
-                let render: RenderInstructions = Box::new(move || {
-                    Box::pin(async move {
-                        held.passed().await;
-                        Ok(RULES_A.to_owned())
-                    })
-                });
+                let rendered = Render::held(RULES_A);
+                Host::of(&session.agent, RULES_A)?.answer_install(&rendered);
                 let ticket = session
                     .agent
-                    .begin_compaction(None, Some(render))
+                    .begin_compaction(None)
                     .await
                     .map_err(|error| format!("begin: {error}"))?
                     .ok_or("nothing to compact")?;
@@ -2071,7 +2265,7 @@ fn recovered_behind_install(seed: u64, store: Store) -> Checked<u64> {
                 wire.summary.close();
                 let _turn = session.begun("p1", HUGE).await?;
                 sleep(REST).await;
-                rendered.open();
+                rendered.answer();
                 receipt(&ticket, "installed").await?;
                 sleep(REST).await;
                 wire.hangs.store(true, Ordering::Release);
@@ -2315,7 +2509,7 @@ fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 49] = [
+    let cases: [(&str, Checked<u64>); 55] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2370,6 +2564,18 @@ fn run_checks(
         ("threshold once", threshold_once(seed)),
         ("tail refusal", tail_refusal(seed)),
         ("instructions", instructions(seed)),
+        ("summarized notice", summarized_notice(seed)),
+        ("combined notice", combined_notice(seed)),
+        ("notices", notices(seed, Store::Gates)),
+        ("notices in a checkpoint store", notices(seed, Store::Sql)),
+        (
+            "notices in a stored snapshot",
+            notices(seed, Store::Snapshots),
+        ),
+        (
+            "notices in an unloaded history",
+            notices(seed, Store::Bounded),
+        ),
         (
             "race with a turn's end",
             race(seed, Writer::TurnEnd, Store::Gates),

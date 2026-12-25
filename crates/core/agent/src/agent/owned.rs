@@ -237,6 +237,9 @@ impl Shared {
         }
         if let (Ok(failed), Ok(next)) = (self.backend().compactions(), backend.compactions()) {
             next.set_attempt_gate(failed.attempt_gate());
+            if !mutated(Mutation::ReopenForgetsSource) {
+                next.carry_instructions(&failed.instructions());
+            }
         }
         let previous = self.inner.swap(Arc::new(Arc::clone(&backend)));
         self.probe.store(agent.ownership.clone().map(Arc::new));

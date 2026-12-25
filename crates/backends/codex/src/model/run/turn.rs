@@ -508,6 +508,24 @@ impl ModelRun {
             .restore_execution(requested_workspace.as_deref(), logical_turn)
             .await?;
         let resumed = restored.is_some();
+        if !matches!(restored, Some((_, ExecutionPhase::Generate))) {
+            let compactions = Arc::clone(&self.compactions);
+            let cancelled = async { drop((&mut *cancel).await) };
+            match compactions.compactor().ask_instructions(cancelled).await {
+                Ok(()) => {}
+                Err(NanocodeError::TurnCancelled) => {
+                    let (fired, latched) = nanocode_sync::oneshot::channel();
+                    let _ = fired.send(());
+                    *cancel = latched;
+                }
+                Err(error) => {
+                    if let Some((session, _)) = restored {
+                        self.session = Some(session);
+                    }
+                    return Err(error);
+                }
+            }
+        }
         let phase;
         let mut session = if let Some((session, saved_phase)) = restored {
             phase = saved_phase;
@@ -991,6 +1009,9 @@ impl ModelRun {
                 }
                 self.at_request_boundary(call_index, session, &mut replaced)
                     .await?;
+                if first_batch && !crate::sim::mutated(crate::sim::Mutation::TurnUnchecked) {
+                    self.tell_instructions(session);
+                }
             }
 
             if first_batch && resumed {

@@ -553,7 +553,6 @@ impl State {
         let settling = Settling::Prepared {
             ticket: install.installed,
             turns,
-            instructions: install.instructions,
             idle: matches!(live.place, Place::Rest),
             trigger: trigger_name(install.trigger),
         };

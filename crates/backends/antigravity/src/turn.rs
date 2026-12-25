@@ -1234,7 +1234,7 @@ impl Inner {
             next.progress.calls += 1;
         }
         let settled = async {
-            let staged = self.repin(&mut next, None).await?;
+            let staged = self.repin(&mut next).await?;
             self.commit_compaction(&next, Some((turn, step)), Vec::new())
                 .await?;
             Ok(staged)
@@ -1282,13 +1282,6 @@ impl Inner {
     ) {
         *state = next;
         self.restore_pin(state);
-        if !crate::sim::mutated(crate::sim::Mutation::InstallKeepsNotice) {
-            let notice = nanocode_agent_core::instructions_changed(
-                &self.pinned.get().template.system,
-                &self.live.get().system,
-            );
-            self.pending_system_notice.set(notice);
-        }
         self.save(state);
         if let Some(staged) = staged {
             self.config
@@ -1514,23 +1507,51 @@ impl Inner {
             settings.as_deref(),
         ))];
         parts.extend(attachments);
-        if let Some(notice) = self
-            .pending_system_notice
-            .update(Option::take)
-            .map(|notice| system_message(&notice))
-            .filter(|notice| {
-                crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
-                    || latest_drift_notice(&state.contents) != Some(notice.as_str())
-            })
-        {
-            parts.push(Part::text(notice));
-        }
         state.push(Content::user(parts));
         state.progress = Progress {
             instruction_revision: prompt.instruction_revision(),
             ..Progress::default()
         };
         state.operation = self.config.durable.as_ref().map(|_| id.to_owned());
+        Ok(())
+    }
+
+    async fn ask_instructions(&self, state: &mut State, turn: &Turn) -> Result<()> {
+        let opened = self.compactor.instructions();
+        let stopped = async {
+            nanocode_sync::select! {
+                () = turn.cancel.wait() => {}
+                () = turn.stop.wait() => {}
+            }
+        };
+        self.compactor.ask_instructions(stopped).await?;
+        if state.contents.is_empty()
+            && self.compactor.instructions() != opened
+            && !crate::sim::mutated(crate::sim::Mutation::UnsentPromptKept)
+            && let Some(pinned) = &mut state.pinned_template
+        {
+            pinned.system = self.live_template().system;
+            self.restore_pin(state);
+        }
+        Ok(())
+    }
+
+    async fn tell_instructions(&self, state: &mut State) -> Result<()> {
+        let told = latest_drift_notice(&state.contents)
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats));
+        let changed = nanocode_agent_core::instructions_changed(
+            (
+                &self.pinned.get().template.system,
+                &self.live_template().system,
+            ),
+            self.compactor.instructions().as_deref(),
+            told,
+        );
+        if let Some(changed) = changed {
+            state.step += 1;
+            state.push(Content::user(vec![Part::text(system_message(&changed))]));
+            self.persist(state).await?;
+        }
         Ok(())
     }
 
@@ -1545,6 +1566,7 @@ impl Inner {
         self.notice(events);
         let mut recovering = state.operation.as_deref() == Some(id);
         if !recovering {
+            self.ask_instructions(&mut state, turn).await?;
             self.compactor
                 .turn_started(id, crate::compaction::items(&state.contents));
             self.open(&mut state, prompt, id).await?;
@@ -1591,7 +1613,6 @@ impl Inner {
     pub(crate) async fn repin(
         &self,
         state: &mut State,
-        instructions: Option<&str>,
     ) -> Result<Option<nanocode_agent_core::backend::StagedToolDescription>> {
         let candidate = self
             .config
@@ -1606,18 +1627,15 @@ impl Inner {
                 self.profile.get().claude_read_file,
                 self.config.session_context.settings.shell_commands,
             );
-            let live = self.live.get();
+            let live = self.live_template();
             state.pinned_template = Some(crate::fold::PinnedTemplate {
                 host_binding: candidate
                     .staged
                     .clone()
                     .or_else(|| self.pinned.get().template.host_binding.clone()),
-                system: instructions.map_or_else(
-                    || live.system.clone(),
-                    |text| self.config.system.render(Some(text)),
-                ),
+                system: live.system,
                 declarations: catalog.declarations,
-                settings: live.settings.clone(),
+                settings: live.settings,
                 clearing: live.clearing,
             });
         }
@@ -1773,6 +1791,11 @@ impl Inner {
             if !answered {
                 if let Some(step) = self.cut_step(state, turn).await? {
                     self.compact_at_boundary(state, turn, step).await?;
+                }
+                if state.progress.calls == 0
+                    && !crate::sim::mutated(crate::sim::Mutation::TurnUnchecked)
+                {
+                    self.tell_instructions(state).await?;
                 }
                 let outcome = match self.reply(state, turn, advance).await {
                     Ok(outcome) => outcome,
@@ -2404,13 +2427,18 @@ fn intact_tool_results(contents: &[Content], turn_id: &str, prev_call: u64) -> V
 fn latest_drift_notice(contents: &[Content]) -> Option<&str> {
     let changed = nanocode_agent_core::INSTRUCTIONS_CHANGED;
     let marked = system_message(changed);
-    let opening = &marked[..marked.find(changed)? + changed.len()];
+    let (open, close) = marked.split_once(changed)?;
     contents
         .iter()
         .rev()
         .flat_map(|content| content.parts.iter().rev())
-        .filter_map(|part| part.text.as_deref())
-        .find(|text| text.starts_with(opening))
+        .filter_map(|part| {
+            part.text
+                .as_deref()?
+                .strip_prefix(open)?
+                .strip_suffix(close)
+        })
+        .find(|notice| notice.starts_with(changed))
 }
 
 #[cfg(test)]

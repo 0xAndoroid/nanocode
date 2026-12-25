@@ -159,6 +159,9 @@ pub(super) fn run_rounds<'a>(
         super::async_tools::revive(state, &pending, &request.events, &cursor);
         let mut next_notice = (!cursor.prepared).then_some(RoundNotice::Prompt);
         if !cursor.prepared {
+            if state.ask_instructions(cancel).await? {
+                cursor.template = state.standing_template(speed, conversation);
+            }
             prepare_turn_prompt(
                 state,
                 request,

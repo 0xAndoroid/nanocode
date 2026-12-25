@@ -30,6 +30,7 @@ pub enum Mutation {
     FactsStaleFoldKept,
     FactsBatchInMemory,
     FactsModelUnrestored,
+    FactsTextUnrestored,
     FactsForkInMemory,
     FactsDeferredChildInMemory,
     FactsForkOverHistory,
@@ -79,7 +80,6 @@ pub enum Mutation {
     SummaryLogged,
     ViolationKeepsSession,
     SummaryUngated,
-    RenderedInstructionsDropped,
     RenderedInstructionsForgotten,
     InstallKeepsNotice,
     RenderHoldsDriver,
@@ -99,6 +99,9 @@ pub enum Mutation {
     InstallMovesDeadline,
     InstallCompactsAgain,
     ForegroundForgetsInstall,
+    TurnUnchecked,
+    UnsentPromptKept,
+    NoticeReadAsHost,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

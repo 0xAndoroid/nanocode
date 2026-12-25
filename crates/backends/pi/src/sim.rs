@@ -71,8 +71,6 @@ pub enum Mutation {
     SummaryLogged,
     AttemptUngated,
     PromptRefusedAtInstall,
-    RenderedInstructionsDropped,
-    RenderedInstructionsNotLive,
     IdleRefoldErrorDropped,
     UnresolvedInstallKeepsDriver,
     ShutdownLeavesTicket,
@@ -80,6 +78,9 @@ pub enum Mutation {
     NoteClosesOpenTurn,
     UnstartedPromptUnheld,
     RefusedAppendRetried,
+    ForkForgetsInstructions,
+    TurnUnchecked,
+    ToldBeforeInstall,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

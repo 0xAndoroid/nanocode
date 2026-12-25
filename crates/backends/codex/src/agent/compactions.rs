@@ -10,30 +10,21 @@ use nanocode_agent_core::{
     },
 };
 
-#[derive(Clone, Default)]
-pub(crate) struct LiveInstructions(Arc<nanocode_sync::Atom<Option<Arc<str>>>>);
-
-impl LiveInstructions {
-    pub(crate) fn set(&self, text: Arc<str>) {
-        self.0.set(Some(text));
+pub(crate) fn configured(config: &Arc<ModelConfig>, live: Option<Arc<str>>) -> Arc<ModelConfig> {
+    let mut config = Arc::clone(config);
+    if let Some(text) = live
+        && config.system_prompt.as_ref() != Some(&text)
+        && !crate::sim::mutated(crate::sim::Mutation::RenderedInstructionsForgotten)
+    {
+        Arc::make_mut(&mut config).system_prompt = Some(text);
     }
-
-    pub(crate) fn configured(&self, config: &Arc<ModelConfig>) -> Arc<ModelConfig> {
-        let mut config = Arc::clone(config);
-        if let Some(text) = &*self.0.get()
-            && !crate::sim::mutated(crate::sim::Mutation::RenderedInstructionsForgotten)
-        {
-            Arc::make_mut(&mut config).system_prompt = Some(Arc::clone(text));
-        }
-        config
-    }
+    config
 }
 
 pub(crate) struct Compactions {
     pub(super) compactor: Compactor<Self>,
     pub(super) commands: mpsc::WeakSender<Command>,
     pub(super) shutdown: super::driver::DriverShutdown,
-    pub(crate) instructions: LiveInstructions,
 }
 
 pub(crate) struct IdleInstall<'a> {

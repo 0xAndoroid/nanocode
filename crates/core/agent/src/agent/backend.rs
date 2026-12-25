@@ -501,6 +501,15 @@ pub mod sim {
         TransientRefusalEscapes,
         OvertakenCounts,
         StartedTurnMovesLast,
+        UndoneInstructionsSilent,
+        EarlierNoticeStands,
+        StandingNoticeWithdrawn,
+        EarlierAnswerWins,
+        EqualAnswerCounts,
+        FailedAnswerIgnored,
+        RenderedInstructionsDropped,
+        ReopenForgetsSource,
+        ReopenForgetsText,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

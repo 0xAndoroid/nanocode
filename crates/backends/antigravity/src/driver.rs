@@ -9,7 +9,7 @@ use nanocode_agent_core::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         ContextBudget, LifecycleBackend, ParkedCall, TurnBoundary,
     },
-    compaction::{CompactionOwner, Compactor, InstalledCompaction},
+    compaction::{CompactionOwner, Compactor, InstalledCompaction, LiveInstructions},
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AgentOutput, EventPayload},
     input::{Prompt, PromptInput},
 };
@@ -53,7 +53,7 @@ pub struct Config {
     pub replaced_template: Option<crate::fold::PinnedTemplate>,
     pub live: crate::fold::PinnedTemplate,
     pub(crate) system: crate::prompts::Layout,
-    pub pending_system_notice: Option<String>,
+    pub instructions: Option<Arc<str>>,
     pub session_context: Arc<nanocode_home::SessionContext>,
 }
 
@@ -167,10 +167,8 @@ pub(crate) struct Inner {
     pub(crate) life: AtomicU8,
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
-    pub(crate) pending_system_notice: Atom<Option<String>>,
     pub(crate) pinned: Atom<Pinned>,
     pub(crate) replaced_pin: Atom<Option<Pinned>>,
-    pub(crate) live: Atom<crate::fold::PinnedTemplate>,
     pub(crate) compactor: Compactor<Self>,
     pub(crate) admissions: crate::admission::Admissions,
     pub(crate) initialized: AtomicBool,
@@ -385,12 +383,22 @@ impl Inner {
         let settings = &self.config.session_context.settings;
         let mut state = State::restored_in(payload, settings, &self.config.workspace)?;
         if let Some(template) = &mut state.pinned_template
-            && !template.matches_settings(&self.live.get(), settings)
+            && !template.matches_settings(&self.config.live, settings)
         {
-            template.clone_from(&self.live.get());
+            *template = self.live_template();
         }
         self.restore_pin(&mut state);
         Ok(state)
+    }
+
+    pub(crate) fn live_template(&self) -> crate::fold::PinnedTemplate {
+        crate::fold::PinnedTemplate {
+            system: self
+                .config
+                .system
+                .render(self.compactor.instructions().as_deref()),
+            ..self.config.live.clone()
+        }
     }
 
     pub(crate) fn restore_pin(&self, state: &mut State) {
@@ -621,11 +629,13 @@ impl Driver {
         });
         let profile = config.profile.clone();
         let thinking = config.thinking;
-        let pending_system_notice = config.pending_system_notice.clone();
         let pinned = Pinned::new(config.pinned_template.clone());
         let replaced_pin = config.replaced_template.clone().map(Pinned::new);
-        let live = config.live.clone();
-        let compactor = Compactor::new(config.session.clone(), config.events.clone());
+        let compactor = Compactor::new(
+            config.session.clone(),
+            config.events.clone(),
+            LiveInstructions::new(config.instructions.clone()),
+        );
         let fresh = State {
             pinned_template: Some(config.pinned_template.clone()),
             transcript: config.logs.is_some().then(Vec::new),
@@ -642,10 +652,8 @@ impl Driver {
             jobs,
             steer_jobs,
             life: AtomicU8::new(OPEN),
-            pending_system_notice: Atom::new(pending_system_notice),
             pinned: Atom::new(pinned),
             replaced_pin: Atom::new(replaced_pin),
-            live: Atom::new(live),
             compactor,
             admissions: crate::admission::Admissions::default(),
             noticed: AtomicBool::new(false),

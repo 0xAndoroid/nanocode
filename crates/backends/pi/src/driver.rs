@@ -33,8 +33,8 @@ use nanocode_agent_core::{
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
         CompactionOwner, CompactionRun, CompactionTail, CompactionTrigger, Compactions, Compactor,
-        ContextLoad, Install, InstalledCompaction, Preparation, PreparedCompaction, SummaryUsage,
-        Ticket, TurnMark, prepared,
+        ContextLoad, Install, InstalledCompaction, LiveInstructions, Preparation,
+        PreparedCompaction, SummaryUsage, Ticket, TurnMark, prepared,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
@@ -59,7 +59,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 const OPEN: u8 = 0;
 const CLOSING: u8 = 1;
@@ -402,6 +402,8 @@ pub fn validate_compaction_response(response: &PiModelResponse, label: &str) -> 
     Ok(text)
 }
 const EMPTY_RESPONSE: &str = "Pi model returned an empty response with no tool calls";
+const NOTICE_OPEN: &str = "<system-reminder>\n";
+const NOTICE_CLOSE: &str = "\n</system-reminder>";
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
 const INCOMPLETE_TURN_NUDGE_PROMPT: &str = "You indicated work is still unfinished or unverified. Diagnose the blocker and complete and verify the remaining work before finishing.";
 
@@ -587,7 +589,6 @@ pub struct Inner {
     life: AtomicU8,
     occupant: watch::Sender<Occupant>,
     compactor: Compactor<Self>,
-    instructions: Atom<Option<String>>,
     thinking: Atom<Thinking>,
     trigger: Atom<Option<u64>>,
     messages: Atom<Vec<PiMessage>>,
@@ -605,7 +606,6 @@ pub struct Inner {
     cache_retention: CacheRetention,
     pinned_template: Atom<Option<PiPinnedTemplate>>,
     last_announced_date: Atom<Option<String>>,
-    template_drift_checked: AtomicBool,
     google_round_seq: AtomicU64,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
 }
@@ -623,19 +623,21 @@ impl Driver {
         let messages = config.initial_messages.clone();
         let initial_round = u64::try_from(messages.len()).unwrap_or(0);
         let folded = config.initial_fold.take();
-        let compactor = Compactor::new(config.session_id.clone(), config.events.clone());
+        let compactor = Compactor::new(
+            config.session_id.clone(),
+            config.events.clone(),
+            LiveInstructions::new(config.append_system_prompt.take().map(Arc::from)),
+        );
         compactor.restored(
             folded
                 .as_ref()
                 .and_then(|folded: &Folded<PiFold>| folded.state().installed.clone()),
         );
-        let instructions = config.append_system_prompt.clone();
         let completed = config.initial_completed.take();
         let initial_template = config.initial_template.take();
         let initial_date = initial_template
             .as_ref()
             .and_then(|template| template.date.clone());
-        let drift_checked = initial_template.is_none();
         let initial_input_tokens = config.initial_last_input_tokens;
         let initial_est_tokens = config.initial_last_est_tokens;
         let initial_last_request_ms = config.initial_last_request_unix_ms;
@@ -649,7 +651,6 @@ impl Driver {
             life: AtomicU8::new(OPEN),
             occupant: watch::Sender::new(Occupant::Idle),
             compactor,
-            instructions: Atom::new(instructions),
             thinking: Atom::new(thinking),
             trigger: Atom::new(None),
             messages: Atom::new(messages),
@@ -666,7 +667,6 @@ impl Driver {
             cache_retention,
             pinned_template: Atom::new(initial_template),
             last_announced_date: Atom::new(initial_date),
-            template_drift_checked: AtomicBool::new(drift_checked),
             google_round_seq: AtomicU64::new(initial_round),
             deadline,
         });
@@ -1529,11 +1529,40 @@ impl Inner {
         )
     }
 
-    fn system_prompt(&self, specs: &[PiToolSpec]) -> String {
-        self.prompted(specs, (*self.instructions.get()).clone())
+    pub(crate) fn instructions(&self) -> Option<String> {
+        self.compactor.instructions().as_deref().map(str::to_owned)
     }
 
-    fn prompted(&self, specs: &[PiToolSpec], instructions: Option<String>) -> String {
+    async fn tell_instructions(&self, messages: &mut Vec<PiMessage>) -> Result<()> {
+        let pinned = self.pinned_template.get();
+        let Some(pinned) = pinned.as_ref() else {
+            return Ok(());
+        };
+        let told = latest_drift_notice(messages)
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats));
+        let Some(changed) = nanocode_agent_core::instructions_changed(
+            (&pinned.system_prompt, &self.system_prompt(&pinned.tools)),
+            self.compactor.instructions().as_deref(),
+            told,
+        ) else {
+            return Ok(());
+        };
+        let content = vec![PiContent::Text {
+            text: format!("{NOTICE_OPEN}{changed}{NOTICE_CLOSE}"),
+        }];
+        messages.push(PiMessage::User {
+            content: content.clone(),
+        });
+        self.messages.set(messages.clone());
+        self.commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::UserMessage {
+            content,
+        })))
+        .await?;
+        Ok(())
+    }
+
+    fn system_prompt(&self, specs: &[PiToolSpec]) -> String {
+        let instructions = self.instructions();
         if self.config.session_context.settings.exact_instructions {
             return instructions.unwrap_or_default();
         }
@@ -1941,7 +1970,7 @@ impl Inner {
         let outcome = async {
             let summary = generated?;
             let staged = self
-                .replace(&mut live, &cut, &summary, None, None, Vec::new())
+                .replace(&mut live, &cut, &summary, None, Vec::new())
                 .await?;
             Ok((summary, staged))
         }
@@ -2208,7 +2237,6 @@ impl Inner {
         live: &mut Live<'_>,
         cut: &CompactionCut<Hash>,
         summary: &str,
-        instructions: Option<String>,
         installed: Option<InstalledCompaction>,
         turns: Vec<TurnMark>,
     ) -> Result<Option<StagedToolDescription>> {
@@ -2236,10 +2264,7 @@ impl Inner {
                             .runtime
                             .current_host_binding(&self.config.session_id)
                     }),
-                system_prompt: match &instructions {
-                    Some(rendered) => self.prompted(&specs, Some(rendered.clone())),
-                    None => self.system_prompt(&specs),
-                },
+                system_prompt: self.system_prompt(&specs),
                 tools: specs,
                 provider: Some(self.provider_kind()),
                 prompt_cache_key: Some(self.config.session_id.clone()),
@@ -2315,14 +2340,8 @@ impl Inner {
         let Some(template) = template else {
             return Ok(None);
         };
-        if instructions.is_some()
-            && !crate::sim::mutated(crate::sim::Mutation::RenderedInstructionsNotLive)
-        {
-            self.instructions.set(instructions);
-        }
         self.pinned_template.set(Some(template));
         self.last_announced_date.set(Some(today));
-        self.template_drift_checked.store(false, Ordering::Release);
         if let Some(staged) = &staged {
             self.config
                 .runtime
@@ -2448,7 +2467,14 @@ impl Inner {
         let (resuming_turn, resumed_completed_text) =
             self.refold_for_turn(prompt.request_id.as_deref()).await?;
 
-        if cancel.is_fired() || self.life() != OPEN {
+        let ready = if cancel.is_fired() || self.life() != OPEN {
+            Err(NanocodeError::TurnCancelled)
+        } else if resuming_turn {
+            Ok(())
+        } else {
+            self.compactor.ask_instructions(cancel.wait()).await
+        };
+        if let Err(error) = ready {
             if resuming_turn && self.life() == OPEN {
                 self.commit_pi_fact(Fact::Decision(Decision::Backend(
                     PiDecision::TurnFinished {
@@ -2463,21 +2489,24 @@ impl Inner {
             emit_event(
                 &events,
                 AgentEventKind::RunError,
-                json!({ "message": NanocodeError::TurnCancelled.to_string() }),
+                json!({ "message": error.to_string() }),
             );
             emit_event(
                 &events,
                 AgentEventKind::RunFailed,
                 json!({
-                    "status": "cancelled",
-                    "reason_code": NanocodeError::TurnCancelled.failure_reason(),
+                    "status": match error {
+                        NanocodeError::TurnCancelled => "cancelled",
+                        _ => "failed",
+                    },
+                    "reason_code": error.failure_reason(),
                     "model": self.model_name(),
                     "transport": provider.transport_label(),
                     "orchestration": FAMILY,
                     "duration_ns": elapsed_ns,
                 }),
             );
-            return Err(NanocodeError::TurnCancelled);
+            return Err(error);
         }
 
         let accepted_turn_id = events.turn_id().unwrap_or(events.request_id()).to_owned();
@@ -2559,6 +2588,7 @@ impl Inner {
         let mut last_tool_error: Option<String> = None;
         let mut consecutive_tool_errors: usize = 0;
         let mut batched = false;
+        let mut told = crate::sim::mutated(crate::sim::Mutation::TurnUnchecked);
 
         let outcome = loop {
             if resuming_turn && let Some(text) = resumed_completed_text {
@@ -2620,28 +2650,27 @@ impl Inner {
             let refresh = crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
                 && settings.overrides_prefix();
             let live_settings = nanocode_agent_core::pinned_settings(settings);
-            let (mut system_prompt, mut specs, mut pinned_cache_key) = if crate::sim::mutated(
-                crate::sim::Mutation::ResumeRebuildsPrefix,
-            ) || refresh
-            {
-                (self.system_prompt(&live_specs), live_specs, None)
-            } else if let Some(pinned) = (*self.pinned_template.get()).clone()
-                && (crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
-                    || !nanocode_agent_core::settings_repin(
-                        pinned.settings.as_deref(),
-                        live_settings.as_deref(),
-                    ))
-            {
-                if !self.template_drift_checked.swap(true, Ordering::AcqRel)
-                    && let Some(changed) = nanocode_agent_core::instructions_changed(
-                        &pinned.system_prompt,
-                        &self.system_prompt(&pinned.tools),
-                    )
+            let (mut system_prompt, mut specs, mut pinned_cache_key) =
+                if crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix) || refresh {
+                    (self.system_prompt(&live_specs), live_specs, None)
+                } else if let Some(pinned) = (*self.pinned_template.get()).clone()
+                    && (crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+                        || !nanocode_agent_core::settings_repin(
+                            pinned.settings.as_deref(),
+                            live_settings.as_deref(),
+                        ))
                 {
-                    let notice = format!("<system-reminder>\n{changed}\n</system-reminder>");
-                    if crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
-                        || latest_drift_notice(&messages) != Some(notice.as_str())
+                    if crate::sim::mutated(crate::sim::Mutation::ToldBeforeInstall)
+                        && !std::mem::replace(&mut told, true)
                     {
+                        self.tell_instructions(&mut messages).await?;
+                    }
+                    let prev_date = (*self.last_announced_date.get()).clone();
+                    let date_ref = prev_date.as_deref().or(pinned.date.as_deref());
+                    if date_ref.is_some_and(|date| date != today) {
+                        self.last_announced_date.set(Some(today.clone()));
+                        let notice =
+                            format!("{NOTICE_OPEN}Current UTC date is now {today}.{NOTICE_CLOSE}");
                         let content = vec![PiContent::Text { text: notice }];
                         messages.push(PiMessage::User {
                             content: content.clone(),
@@ -2652,52 +2681,33 @@ impl Inner {
                         )))
                         .await?;
                     }
-                }
-                let prev_date = (*self.last_announced_date.get()).clone();
-                let date_ref = prev_date.as_deref().or(pinned.date.as_deref());
-                if date_ref.is_some_and(|date| date != today) {
-                    self.last_announced_date.set(Some(today.clone()));
-                    let notice = format!(
-                        "<system-reminder>\nCurrent UTC date is now {today}.\n</system-reminder>"
-                    );
-                    let content = vec![PiContent::Text { text: notice }];
-                    messages.push(PiMessage::User {
-                        content: content.clone(),
-                    });
-                    self.messages.set(messages.clone());
-                    self.commit_pi_fact(Fact::Decision(Decision::Backend(
-                        PiDecision::UserMessage { content },
-                    )))
+                    (pinned.system_prompt, pinned.tools, pinned.prompt_cache_key)
+                } else {
+                    let live_prompt = self.system_prompt(&live_specs);
+                    let pinned = PiPinnedTemplate {
+                        host_binding: self
+                            .config
+                            .runtime
+                            .current_host_binding(&self.config.session_id),
+                        system_prompt: live_prompt.clone(),
+                        tools: live_specs.clone(),
+                        provider: Some(provider),
+                        prompt_cache_key: Some(self.config.session_id.clone()),
+                        date: Some(today.clone()),
+                        settings: live_settings,
+                    };
+                    self.pinned_template.set(Some(pinned.clone()));
+                    self.last_announced_date.set(Some(today));
+                    self.commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Template(
+                        pinned,
+                    ))))
                     .await?;
-                }
-                (pinned.system_prompt, pinned.tools, pinned.prompt_cache_key)
-            } else {
-                let live_prompt = self.system_prompt(&live_specs);
-                let pinned = PiPinnedTemplate {
-                    host_binding: self
-                        .config
-                        .runtime
-                        .current_host_binding(&self.config.session_id),
-                    system_prompt: live_prompt.clone(),
-                    tools: live_specs.clone(),
-                    provider: Some(provider),
-                    prompt_cache_key: Some(self.config.session_id.clone()),
-                    date: Some(today.clone()),
-                    settings: live_settings,
+                    (
+                        live_prompt,
+                        live_specs,
+                        Some(self.config.session_id.clone()),
+                    )
                 };
-                self.pinned_template.set(Some(pinned.clone()));
-                self.last_announced_date.set(Some(today));
-                self.template_drift_checked.store(true, Ordering::Release);
-                self.commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Template(
-                    pinned,
-                ))))
-                .await?;
-                (
-                    live_prompt,
-                    live_specs,
-                    Some(self.config.session_id.clone()),
-                )
-            };
 
             let pending_steers = self
                 .active
@@ -2785,6 +2795,9 @@ impl Inner {
 
             if cancel.is_fired() {
                 break Err(NanocodeError::TurnCancelled);
+            }
+            if !std::mem::replace(&mut told, true) {
+                self.tell_instructions(&mut messages).await?;
             }
             let thinking = self.thinking();
             let model_started = nanocode_platform::now();
@@ -3610,18 +3623,14 @@ impl PreparedCompaction for Inner {
                 trigger,
                 cut,
                 summary,
-                instructions,
                 turns,
                 ..
             } = install;
-            let instructions = instructions.filter(|_| {
-                !crate::sim::mutated(crate::sim::Mutation::RenderedInstructionsDropped)
-            });
             if trigger == CompactionTrigger::Threshold {
                 self.check_reduced(live, cut.items, &summary)?;
             }
             let host_binding = self
-                .replace(live, cut, &summary, instructions, Some(installed), turns)
+                .replace(live, cut, &summary, Some(installed), turns)
                 .await?;
             let model = self.model_name();
             let tail = &live.messages[1..];
@@ -4042,13 +4051,12 @@ fn utc_date_ymd(unix_ms: u64) -> String {
 }
 
 fn latest_drift_notice(messages: &[PiMessage]) -> Option<&str> {
-    let opening = format!(
-        "<system-reminder>\n{}",
-        nanocode_agent_core::INSTRUCTIONS_CHANGED
-    );
     messages.iter().rev().find_map(|message| match message {
         PiMessage::User { content } => match content.as_slice() {
-            [PiContent::Text { text }] if text.starts_with(&opening) => Some(text.as_str()),
+            [PiContent::Text { text }] => text
+                .strip_prefix(NOTICE_OPEN)?
+                .strip_suffix(NOTICE_CLOSE)
+                .filter(|notice| notice.starts_with(nanocode_agent_core::INSTRUCTIONS_CHANGED)),
             _ => None,
         },
         _ => None,

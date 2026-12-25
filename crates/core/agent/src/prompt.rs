@@ -1,6 +1,10 @@
 use crate::agent::backend::sim;
 
 pub const INSTRUCTIONS_CHANGED: &str = "Updated session context (preserving cached system prefix)";
+const SUPERSEDES: &str = "\n\nThis replaces every earlier update of the session context.";
+const AS_WRITTEN: &str =
+    ": the session context at the start of this conversation applies as it is written.";
+const VERSION: &str = "\n\nSession context version: ";
 
 const SERIALIZES: &str = "a struct of bools, string lists and a unit enum serializes";
 
@@ -159,8 +163,49 @@ fn edits(pinned: &[&str], live: &[&str]) -> Vec<Edit> {
     found
 }
 
+fn version(text: Option<&str>) -> String {
+    let digest = nanocode_digest::blake3(text.unwrap_or_default().as_bytes());
+    let digest = digest.as_bytes()[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("{VERSION}{digest}.")
+}
+
+fn said(notice: &str) -> &str {
+    let said = notice.rsplit_once(VERSION).map_or(notice, |(said, _)| said);
+    said.strip_suffix(SUPERSEDES).unwrap_or(said)
+}
+
 #[must_use]
-pub fn instructions_changed(pinned: &str, live: &str) -> Option<String> {
+pub fn instructions_changed(
+    (pinned, live): (&str, &str),
+    text: Option<&str>,
+    told: Option<&str>,
+) -> Option<String> {
+    let version = version(text);
+    let change = instructions_change(pinned, live);
+    let mut notice = match (change, told) {
+        (None, None) => return None,
+        (None, Some(told))
+            if (told.ends_with(&version)
+                && !sim::mutated(sim::Mutation::StandingNoticeWithdrawn))
+                || sim::mutated(sim::Mutation::UndoneInstructionsSilent) =>
+        {
+            return None;
+        }
+        (None, Some(_)) => format!("{INSTRUCTIONS_CHANGED}{AS_WRITTEN}{SUPERSEDES}"),
+        (Some(change), Some(told)) if said(told) == change => return None,
+        (Some(change), Some(_)) if !sim::mutated(sim::Mutation::EarlierNoticeStands) => {
+            format!("{change}{SUPERSEDES}")
+        }
+        (Some(change), Some(_) | None) => change,
+    };
+    notice.push_str(&version);
+    Some(notice)
+}
+
+fn instructions_change(pinned: &str, live: &str) -> Option<String> {
     if pinned == live {
         return None;
     }

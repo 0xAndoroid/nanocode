@@ -149,11 +149,7 @@ impl AgentDriver {
         let mut intake = Intake::Open;
         let mut shutdown_failures = Vec::new();
         let mut initial_notices = Ok(());
-        let drift = model.instructions_drift();
-        for text in std::mem::take(&mut self.spawner.initial_developer_messages)
-            .into_iter()
-            .chain(drift)
-        {
+        for text in std::mem::take(&mut self.spawner.initial_developer_messages) {
             match model.append_developer_message(text, None, self.workspace.as_deref()) {
                 Ok(snapshot) => {
                     latest_fork_checkpoint = Some(Arc::new(CommittedSession::new(
