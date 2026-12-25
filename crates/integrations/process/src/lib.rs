@@ -64,7 +64,7 @@ pub use nanocode_process_contracts::{
 };
 
 #[must_use]
-pub fn managed_environment(context: &SessionContext) -> Vec<(OsString, OsString)> {
+pub(crate) fn managed_environment(context: &SessionContext) -> Vec<(OsString, OsString)> {
     process::sanitized_environment(context, &[], &[]).0
 }
 

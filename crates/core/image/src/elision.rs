@@ -68,7 +68,7 @@ pub fn finished_turns_end(kinds: &[ElisionMessageKind]) -> usize {
 }
 
 #[must_use]
-pub fn elision_placeholder(source: &ToolImageSource<'_>, tool_use_id: &str) -> String {
+fn elision_placeholder(source: &ToolImageSource<'_>, tool_use_id: &str) -> String {
     let history = "if you saw it then, its absence here is no reason to doubt what you said then";
     let text = match source {
         ToolImageSource::Path(path) => format!(

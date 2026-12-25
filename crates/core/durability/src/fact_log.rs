@@ -815,19 +815,6 @@ where
         Ok((folded, dropped))
     }
 
-    pub async fn commit_cut(
-        self,
-        log: &dyn FactLog,
-        facts: Vec<OwnedFact<F::Decision>>,
-    ) -> Result<Self, StoreError>
-    where
-        F::Decision: Sync,
-    {
-        let facts: std::sync::Arc<[_]> = facts.into();
-        self.commit_cut_with(log, move |_| Ok(std::sync::Arc::clone(&facts)))
-            .await
-    }
-
     pub async fn commit_cut_with<B, P>(
         self,
         log: &dyn FactLog,

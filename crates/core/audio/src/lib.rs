@@ -15,10 +15,10 @@ use std::sync::LazyLock;
 
 pub const MAX_AUDIO_DATA_URL_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_AUDIO_DECODED_BYTES: u64 = 64 * 1024 * 1024;
-pub const MIN_AUDIO_DURATION_SECONDS: f64 = 0.025;
-pub const MAX_AUDIO_DURATION_SECONDS: f64 = 1200.0;
-pub const MIN_PCM_SAMPLE_RATE: u32 = 8_000;
-pub const MAX_PCM_SAMPLE_RATE: u32 = 48_000;
+const MIN_AUDIO_DURATION_SECONDS: f64 = 0.025;
+const MAX_AUDIO_DURATION_SECONDS: f64 = 1200.0;
+const MIN_PCM_SAMPLE_RATE: u32 = 8_000;
+const MAX_PCM_SAMPLE_RATE: u32 = 48_000;
 pub const MAX_AUDIO_RAW_BYTES: usize =
     (MAX_AUDIO_DATA_URL_BYTES - "data:audio/mpeg;base64,".len()) / 4 * 3;
 
@@ -52,7 +52,7 @@ impl AudioMediaType {
     }
 
     #[must_use]
-    pub fn from_mime(mime: &str) -> Option<Self> {
+    fn from_mime(mime: &str) -> Option<Self> {
         let mime = mime.trim();
         if mime.eq_ignore_ascii_case("audio/wav")
             || mime.eq_ignore_ascii_case("audio/x-wav")
@@ -80,7 +80,7 @@ impl AudioMediaType {
     }
 
     #[must_use]
-    pub const fn from_extension(extension: &str) -> Option<Self> {
+    const fn from_extension(extension: &str) -> Option<Self> {
         if extension.eq_ignore_ascii_case("wav") {
             Some(Self::Wav)
         } else if extension.eq_ignore_ascii_case("mp3") {

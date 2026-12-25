@@ -282,7 +282,7 @@ async fn ask(
 ) -> Result<String, String> {
     if host == Host::Prepares {
         runtime
-            .prepare_serial_turn(agent, message)
+            .prepare_serial_turn_with_status(agent, message)
             .await
             .map_err(failed("prepare"))?;
     }

@@ -27,7 +27,7 @@ pub use decode::{
 };
 pub use elision::{
     ElidedImage, ElisionMessage, ElisionMessageKind, ElisionPlan, ToolImage, ToolImageSource,
-    elision_placeholder, finished_turns_end, plan_elision,
+    finished_turns_end, plan_elision,
 };
 pub use pdf::{PDF_PAGE_TEXT_TOKENS, pdf_pages};
 pub use pixels::{Image, Pixels, RgbLayout};
@@ -1088,7 +1088,7 @@ pub async fn prepare_file(
     .await
 }
 
-pub async fn prepare_data_url(mut url: String, detail: ImageDetail) -> Result<String, String> {
+async fn prepare_data_url(mut url: String, detail: ImageDetail) -> Result<String, String> {
     prepare(move || match prepare_image(&mut url, detail) {
         Ok(()) | Err(ImagePreparationError::UnknownFormat(_)) => Ok(url),
         Err(error) => Err(error.to_string()),

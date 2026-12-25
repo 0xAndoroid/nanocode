@@ -395,7 +395,7 @@ pub fn install_history_with_provenance(
 }
 
 #[must_use]
-pub fn install_prefix(
+pub(crate) fn install_prefix(
     history: &[ResponseItem],
     cut: usize,
     initial_context: &[ResponseItem],

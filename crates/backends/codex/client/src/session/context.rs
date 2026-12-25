@@ -345,11 +345,11 @@ impl ContextManager {
         replaced
     }
 
-    pub fn replace_rejected_audio(&mut self) -> usize {
+    pub(crate) fn replace_rejected_audio(&mut self) -> usize {
         self.replace_rejected(AUDIO)
     }
 
-    pub fn replace_rejected_files(&mut self) -> usize {
+    pub(crate) fn replace_rejected_files(&mut self) -> usize {
         self.replace_rejected(FILES)
     }
 

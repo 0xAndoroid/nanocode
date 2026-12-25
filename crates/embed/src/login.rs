@@ -113,18 +113,14 @@ fn lookup_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub async fn terminal_antigravity(
-    home: &Path,
-    account: Option<&str>,
-    open_browser: bool,
-) -> Result<String> {
+async fn terminal_antigravity(home: &Path, account: Option<&str>) -> Result<()> {
     eprintln!("{ANTIGRAVITY_WARNING}");
     let target_path = antigravity_account_file_in(home, account)?;
     let login = SubscriptionLogin::new(SUBSCRIPTION_REDIRECT_URI.to_owned())?;
     let url = login.authorization_url()?;
     eprintln!(
         "{}",
-        browse_if("Antigravity subscription sign-in", &url, open_browser)
+        browser_notice("Antigravity subscription sign-in", &url, false)
     );
     let callback = ask_terminal("Paste the authorization code or full callback URL:".to_owned())
         .await
@@ -134,7 +130,6 @@ pub async fn terminal_antigravity(
         )?;
     let sender = Client::native_sender()?;
     let credentials = login.exchange(&callback, Arc::clone(&sender)).await?;
-    let project = credentials.project.clone();
     let store = SubscriptionStore::locate(Some(target_path), &lookup_env)?;
     store.save(&credentials).await?;
     match account {
@@ -146,7 +141,7 @@ pub async fn terminal_antigravity(
             "Saved Antigravity subscription credentials separately from Google Cloud Application Default Credentials."
         ),
     }
-    Ok(project)
+    Ok(())
 }
 
 pub async fn login_at(home: &Path, provider: QuotaHarness, account: Option<&str>) -> Result<()> {
@@ -157,10 +152,7 @@ pub async fn login_at(home: &Path, provider: QuotaHarness, account: Option<&str>
     match provider {
         QuotaHarness::Claude => cli_claude(home, account, true).await,
         QuotaHarness::Codex => cli_codex(home, account, true).await,
-        QuotaHarness::Antigravity => {
-            terminal_antigravity(home, account.as_deref(), false).await?;
-            Ok(())
-        }
+        QuotaHarness::Antigravity => terminal_antigravity(home, account.as_deref()).await,
     }
 }
 

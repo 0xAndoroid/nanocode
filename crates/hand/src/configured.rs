@@ -30,7 +30,6 @@ pub struct HandWorkspace {
     pub home: PathBuf,
     pub nanocode_home: PathBuf,
     pub project_instructions: Option<String>,
-    pub user_instructions: Option<String>,
     pub skills: Vec<(String, PathBuf)>,
 }
 
@@ -121,9 +120,6 @@ pub async fn listen_configured(
         let project_instructions = (context.settings.load_project_instructions != Some(false))
             .then(|| project.read_instructions().combined())
             .flatten();
-        let user_instructions = (context.settings.load_user_settings != Some(false))
-            .then(|| agent.global_instructions().combined())
-            .flatten();
         let mut roots = if context.settings.load_user_settings == Some(false) {
             Vec::new()
         } else {
@@ -149,7 +145,6 @@ pub async fn listen_configured(
                 home,
                 nanocode_home: agent.nanocode_home().to_owned(),
                 project_instructions,
-                user_instructions,
                 skills,
             },
         ))

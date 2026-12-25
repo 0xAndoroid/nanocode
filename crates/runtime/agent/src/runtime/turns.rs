@@ -197,16 +197,6 @@ impl AgentRuntime {
         gated.turns(session_id).await.map(Some)
     }
 
-    pub async fn prepare_serial_turn(
-        &self,
-        agent: &Agent,
-        request_id: &str,
-    ) -> Result<(), NanocodeError> {
-        self.prepare_serial_turn_with_status(agent, request_id)
-            .await
-            .map(drop)
-    }
-
     pub async fn prepare_serial_turn_with_status(
         &self,
         agent: &Agent,

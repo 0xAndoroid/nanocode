@@ -110,7 +110,7 @@ impl Runner {
         self.naming = Naming::Alias;
         self
     }
-    pub const fn require_advertised_name(mut self) -> Self {
+    const fn require_advertised_name(mut self) -> Self {
         self.naming = Naming::Advertised;
         self
     }

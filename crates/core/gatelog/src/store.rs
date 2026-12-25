@@ -292,7 +292,7 @@ pub const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
 
 pub const CELLS_PREFIX: &[u8] = b"\0nanocode-cells\0";
 
-pub const FORK_CUT_PREFIX: &[u8] = b"\0nanocode-fork-cut\0";
+const FORK_CUT_PREFIX: &[u8] = b"\0nanocode-fork-cut\0";
 
 #[must_use]
 pub fn fork_cut_key(id: &str) -> Vec<u8> {

@@ -315,7 +315,7 @@ fn parse_timestamp(value: &Value) -> Option<u64> {
     None
 }
 
-pub fn parse_rfc3339_unix_secs(input: &str) -> Option<u64> {
+fn parse_rfc3339_unix_secs(input: &str) -> Option<u64> {
     rfc3339_unix_secs(input, false)
 }
 
@@ -395,7 +395,7 @@ fn rfc3339_unix_secs(input: &str, strict: bool) -> Option<u64> {
     u64::try_from(secs).ok()
 }
 
-pub fn parse_antigravity_quota(payload: &Value, account: &str) -> QuotaReport {
+fn parse_antigravity_quota(payload: &Value, account: &str) -> QuotaReport {
     let groups = payload.get("groups").and_then(Value::as_array);
     let mut buckets = groups
         .into_iter()

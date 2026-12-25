@@ -505,7 +505,6 @@ fn incremental_vacuum_shrinks_fresh_db_and_rejects_active_txn() {
             .incremental_vacuum(10_000)
             .await
             .expect("incremental vacuum");
-        assert!(vac.auto_vacuum_enabled);
         assert!(vac.pages_freed > 0, "expected freed pages, got {vac:?}");
         assert_eq!(vac.remaining_freelist, 0);
 
@@ -549,7 +548,6 @@ fn incremental_vacuum_is_clean_noop_on_legacy_auto_vacuum_none_db() {
             .incremental_vacuum(100)
             .await
             .expect("legacy incremental_vacuum succeeds cleanly");
-        assert!(!vac.auto_vacuum_enabled);
         assert_eq!(vac.pages_freed, 0);
         db.close().await.expect("close legacy db");
     });

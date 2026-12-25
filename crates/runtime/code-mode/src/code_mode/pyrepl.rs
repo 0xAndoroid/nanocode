@@ -945,7 +945,7 @@ mod native {
         }
     }
 
-    pub fn resolve_lease_path(
+    fn resolve_lease_path(
         session_context: &nanocode_home::SessionContext,
         session_id: &str,
     ) -> Result<PathBuf, String> {
@@ -1168,6 +1168,6 @@ mod wasm {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use native::interrupted_timeout;
 #[cfg(not(target_family = "wasm"))]
-pub use native::{PyReplEngine, discover_pyrepl_bin, resolve_lease_path, retire_lease};
+pub use native::{PyReplEngine, discover_pyrepl_bin, retire_lease};
 #[cfg(target_family = "wasm")]
 pub use wasm::PyReplEngine;

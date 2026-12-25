@@ -219,7 +219,7 @@ impl SubscriptionStore {
         self.load_auth_held(sender, None).await
     }
 
-    pub async fn load_auth_held(
+    pub(crate) async fn load_auth_held(
         &self,
         sender: Arc<dyn Sender>,
         subject: Option<String>,

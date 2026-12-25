@@ -195,7 +195,7 @@ impl EmbedClients {
         })
     }
 
-    pub fn listing_windows(&self) -> Option<Listing> {
+    fn listing_windows(&self) -> Option<Listing> {
         match &self.models {
             Some(Served::Listed(_, listing)) => Some(Arc::clone(listing)),
             _ => None,

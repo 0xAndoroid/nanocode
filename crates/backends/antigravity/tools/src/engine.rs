@@ -465,7 +465,7 @@ impl Engine {
         self.outcome(&session, None, name, args, next_step()).await
     }
 
-    pub async fn run_with_content(
+    pub(crate) async fn run_with_content(
         &self,
         environment: &SessionEnvironment,
         name: &str,

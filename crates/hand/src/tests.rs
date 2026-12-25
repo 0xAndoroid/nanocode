@@ -44,7 +44,6 @@ fn python_only_configured_hand_advertises_mcp_resolves_workspace_binds_pyrepl_an
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::create_dir_all(&skill_dir).expect("create skill dir");
     std::fs::write(workspace.join("CLAUDE.md"), "Project rule: alpha").expect("write project md");
-    std::fs::write(nanocode_home.join("AGENTS.md"), "User rule: beta").expect("write user md");
     std::fs::write(
         skill_dir.join("SKILL.md"),
         "---
@@ -125,14 +124,6 @@ Use demo skill.
                 .is_some_and(|text| text.contains("Project rule: alpha")),
             "missing project instructions: {:?}",
             resolved.project_instructions
-        );
-        assert!(
-            resolved
-                .user_instructions
-                .as_deref()
-                .is_some_and(|text| text.contains("User rule: beta")),
-            "missing user instructions: {:?}",
-            resolved.user_instructions
         );
         assert!(
             resolved

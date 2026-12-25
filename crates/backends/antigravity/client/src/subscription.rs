@@ -312,7 +312,7 @@ impl SubscriptionAuth {
         Self::discover_held(configured, None, lookup, sender).await
     }
 
-    pub async fn discover_held(
+    pub(crate) async fn discover_held(
         configured: Option<PathBuf>,
         subject: Option<String>,
         lookup: &(dyn Fn(&str) -> Option<String> + Sync),

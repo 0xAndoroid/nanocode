@@ -93,7 +93,6 @@ const RESERVE_ROOT: &str = "INSERT INTO mws_root (session, slot, root, id) VALUE
 const PRUNE_ROOT: &str = "DELETE FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root < 0 RETURNING CAST(root = -1 AS TEXT)";
 
 pub const SESSION_IDS: &str = "SELECT id FROM mws_root WHERE root >= 0 ORDER BY id";
-pub const HAS_SESSION: &str = "SELECT 1 FROM mws_root WHERE session = ?1 AND id = ?2 AND root >= 0";
 
 const CHANGES: &str = "SELECT CAST(changes() AS TEXT)";
 

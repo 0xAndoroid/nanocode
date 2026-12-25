@@ -382,7 +382,7 @@ pub struct HandCapability {
 
 pub const MOVE_CAPABILITY: &str = "move";
 pub const MCP_FORWARDING_CAPABILITY: &str = "mcp_forwarding";
-pub const KEEPS_RUNTIME_CAPABILITY: &str = "keeps_runtime";
+const KEEPS_RUNTIME_CAPABILITY: &str = "keeps_runtime";
 
 #[must_use]
 pub fn mcp_forwarding_capability() -> HandCapability {
@@ -395,7 +395,7 @@ pub fn mcp_forwarding_capability() -> HandCapability {
 }
 
 #[must_use]
-pub fn keeps_runtime_capability() -> HandCapability {
+pub(crate) fn keeps_runtime_capability() -> HandCapability {
     HandCapability {
         name: KEEPS_RUNTIME_CAPABILITY.to_owned(),
         description:

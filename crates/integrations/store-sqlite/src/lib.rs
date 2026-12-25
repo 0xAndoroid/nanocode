@@ -103,7 +103,6 @@ const ROLLBACK: &str = "ROLLBACK";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VacuumOutcome {
-    pub auto_vacuum_enabled: bool,
     pub pages_freed: u64,
     pub remaining_freelist: u64,
 }
@@ -603,7 +602,6 @@ fn run_incremental_vacuum(
     let freelist_before = free()?;
     if auto_vacuum != 2 || max_pages == 0 || freelist_before == 0 {
         return Ok(VacuumOutcome {
-            auto_vacuum_enabled: auto_vacuum == 2,
             pages_freed: 0,
             remaining_freelist: freelist_before,
         });
@@ -626,7 +624,6 @@ fn run_incremental_vacuum(
     transaction.commit().map_err(backend)?;
     let remaining_freelist = free()?;
     Ok(VacuumOutcome {
-        auto_vacuum_enabled: true,
         pages_freed,
         remaining_freelist,
     })
