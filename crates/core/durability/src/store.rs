@@ -390,9 +390,7 @@ pub fn prompt_text(input: &serde_json::Value) -> Option<String> {
                 }
                 object.values().find_map(|value| find(value, depth + 1))
             }
-            serde_json::Value::Array(items) => {
-                items.iter().find_map(|value| find(value, depth + 1))
-            }
+            serde_json::Value::Array(items) => items.iter().find_map(|value| find(value, depth + 1)),
             _ => None,
         }
     }

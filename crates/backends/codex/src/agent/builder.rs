@@ -105,6 +105,7 @@ impl CodexCompatibility {
         }
     }
 }
+
 impl<F> CodexBuilder<F> {
     pub(crate) const fn session_context(&self) -> &Arc<nanocode_home::SessionContext> {
         self.codex.context.session_context()

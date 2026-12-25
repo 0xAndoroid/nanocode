@@ -28,7 +28,7 @@ mod federation;
 mod home;
 pub mod openai_responses;
 mod pool;
-pub mod rate_limit;
+mod rate_limit;
 mod root_region;
 pub mod sim;
 mod subscription_identity;
@@ -52,7 +52,6 @@ pub use home::{
 };
 pub use openai_responses::is_openai_model;
 pub use pool::ClaudeAuthPool;
-pub use rate_limit::{parse_unified_rate_limit, unified_reset_unix_secs};
 pub use root_region::{RegionError, RootRegion, checksum as root_region_checksum};
 pub use thread::{
     CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
@@ -1514,7 +1513,7 @@ impl MessageLayout {
         if self.cache.invalid_message().is_some() {
             return None;
         }
-        let breakpoints = u32::from(self.cache.breakpoints);
+        let breakpoints = u32::try_from(self.cache.breakpoints).ok()?;
         let last = match self.cache.last_eligible() {
             None => 0,
             Some(None) => 1,
@@ -4416,7 +4415,7 @@ struct Joined {
 }
 
 impl Joined {
-    const fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.head.len() + self.messages_len + self.tail.len()
     }
 
@@ -4548,7 +4547,7 @@ struct JoinedParts {
 type PartPoll =
     std::task::Poll<Option<Result<transport::layer::BodyPart, transport::layer::Error>>>;
 
-const fn ready_part(bytes: nanocode_bytes::Bytes, cache_id: Option<u64>) -> PartPoll {
+fn ready_part(bytes: nanocode_bytes::Bytes, cache_id: Option<u64>) -> PartPoll {
     std::task::Poll::Ready(Some(Ok(transport::layer::BodyPart { bytes, cache_id })))
 }
 
@@ -4711,7 +4710,8 @@ fn spawn_joined_pipeline(
             let workers = std::thread::available_parallelism()
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1)
-                .clamp(1, 12);
+                .min(12)
+                .max(1);
             let batch_limit = 64_usize;
             let (batch_tx, mut batch_rx) = nanocode_sync::mpsc::channel::<PrefetchItem>(1);
             let reader_joined = Arc::clone(&joined);
@@ -5483,8 +5483,7 @@ fn api_body<M: WireMessage>(
     }
     let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
     let Some(cache) = cache else {
-        let mut whole =
-            String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
+        let mut whole = String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
         opening.iter().for_each(|part| whole.push_str(part));
         whole.push_str(OPEN);
         let mut read_hash = nanocode_digest::Blake3::new();

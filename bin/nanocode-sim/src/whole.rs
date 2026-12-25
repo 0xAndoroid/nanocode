@@ -146,9 +146,7 @@ impl JournalMutation {
     const ALL: [Self; 1] = [Self::SubagentJournalKeepsRevision];
 
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|mutation| mutation.name() == name)
+        Self::ALL.into_iter().find(|mutation| mutation.name() == name)
     }
 
     pub const fn name(self) -> &'static str {
@@ -209,6 +207,7 @@ struct Shape {
     children: ChildMode,
     child_faults: ChildFaults,
 }
+
 
 impl Shape {
     fn of(seed: u64, options: WholeOptions) -> Self {
@@ -451,7 +450,9 @@ fn gate_policy() -> nanocode_gates::Policy {
 }
 
 impl Durable {
-    async fn session_store(&self) -> Result<(SessionStore, Option<GateLogParts>), String> {
+    async fn session_store(
+        &self,
+    ) -> Result<(SessionStore, Option<GateLogParts>), String> {
         let store = match self.kind {
             StoreKind::Memory => MemoryStore::new()
                 .map_err(|error| format!("MemoryStore::new failed: {error}"))
@@ -459,12 +460,7 @@ impl Durable {
                     nanocode::session_store(store)
                         .map_err(|error| format!("session store: {error}"))
                 }),
-            StoreKind::Sql => nanocode::session_store(
-                self.sql
-                    .as_ref()
-                    .expect("a sql seed has a sql store")
-                    .store(),
-            )
+            StoreKind::Sql => nanocode::session_store(self.sql.as_ref().expect("a sql seed has a sql store").store())
             .map_err(|error| format!("session store: {error}")),
             StoreKind::GateLog => {
                 let facts = Arc::new(
@@ -1407,14 +1403,10 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CloseByPrompt);
     }
     if options.mutation == WireMutation::ResumedOrderLost {
-        nanocode_agent::backend::sim::mutate(
-            nanocode_agent::backend::sim::Mutation::ResumedOrderLost,
-        );
+        nanocode_agent::backend::sim::mutate(nanocode_agent::backend::sim::Mutation::ResumedOrderLost);
     }
     if options.mutation == WireMutation::PromptUnacked {
-        nanocode_agent::gate_log::sim::mutate(
-            nanocode_agent::gate_log::sim::Mutation::PromptUnacked,
-        );
+        nanocode_agent::gate_log::sim::mutate(nanocode_agent::gate_log::sim::Mutation::PromptUnacked);
     }
     nanocode_agent::gate_log::sim::set_crash_window(CRASH_HORIZON_MS / (ROOTS_MAX * TURNS_MAX));
     if options.mutation == WireMutation::ReopenForgetsAgents {
@@ -1438,19 +1430,13 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsTreeUnreopened);
     }
     if options.child_mutation == ChildMutation::RemoteCallsUnlogged {
-        nanocode_subagents::sim::mutate(
-            nanocode_subagents::sim::Mutation::FactsRemoteCallsUnlogged,
-        );
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteCallsUnlogged);
     }
     if options.child_mutation == ChildMutation::RemoteSendsUnlogged {
-        nanocode_subagents::sim::mutate(
-            nanocode_subagents::sim::Mutation::FactsRemoteSendsUnlogged,
-        );
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteSendsUnlogged);
     }
     if options.child_mutation == ChildMutation::QueuedSpawnUnlogged {
-        nanocode_subagents::sim::mutate(
-            nanocode_subagents::sim::Mutation::FactsQueuedSpawnUnlogged,
-        );
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsQueuedSpawnUnlogged);
     }
     if options.child_mutation == ChildMutation::LastOutputDropped {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsLastOutputDropped);

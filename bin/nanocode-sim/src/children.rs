@@ -358,16 +358,11 @@ impl ChildDisk {
                 let Some(running) = child.running.take() else {
                     continue;
                 };
-                let request = child
-                    .aliases
-                    .remove(&running)
-                    .unwrap_or_else(|| running.clone());
+                let request = child.aliases.remove(&running).unwrap_or_else(|| running.clone());
                 let mut cut = vec![running, request];
                 cut.extend(child.queued.drain(..));
                 child.inputs.retain(|input| !cut.contains(&input.request));
-                world.trace(&format!(
-                    "child {session} loses turns {cut:?} with its parent"
-                ));
+                world.trace(&format!("child {session} loses turns {cut:?} with its parent"));
                 for request in cut {
                     disk.cut.insert((Arc::clone(session), request));
                 }

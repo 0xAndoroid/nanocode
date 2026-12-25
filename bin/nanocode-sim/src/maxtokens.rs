@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     rng::Rng,
-    sqlstore::SimSql,
     steercarry::{epoch, event_stream},
+    sqlstore::SimSql,
 };
 
 const SESSION_RECOVER: &str = "0190f5a2-7c1e-7000-8000-0000007a4101";

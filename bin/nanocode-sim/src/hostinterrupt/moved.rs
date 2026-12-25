@@ -320,7 +320,8 @@ fn ended(phase: &str, run: (Ended, Option<Result<(), String>>)) -> Option<String
 /// Gatelog variant: the same moved-operation test with a gatelog-backed runtime.
 pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
     use nanocode::{
-        ClaudeClient, Nanocode, PromptRequest, Thinking, Tools, claude::transport::SenderTransport,
+        ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
+        claude::transport::SenderTransport,
     };
     use nanocode_gatelog::{Codec, MemoryGates};
     use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};

@@ -489,9 +489,7 @@ fn cut_middle(output: &str, limit: usize, unit: OutputUnit) -> String {
             "{} tokens",
             output.len().saturating_sub(limit).saturating_add(3) / BYTES_PER_TOKEN
         ),
-        OutputUnit::Chars => {
-            format!("{} chars", output[prefix_end..suffix_start].chars().count())
-        }
+        OutputUnit::Chars => format!("{} chars", output[prefix_end..suffix_start].chars().count()),
     };
     format!(
         "{}…{removed} truncated…{}",

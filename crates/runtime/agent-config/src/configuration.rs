@@ -5,9 +5,9 @@ use std::{
     sync::Arc,
 };
 
+use nanocode_agent_core::{AgentHandle, BackendId, ModelSelection, Result, backend::BackendFuture};
 #[cfg(nanocode_gates_only)]
 use crate::gates_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
-use nanocode_agent_core::{AgentHandle, BackendId, ModelSelection, Result, backend::BackendFuture};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
 use nanocode_tool_host::{Tools, ToolsBuildError, image::ImageHistory};

@@ -34,8 +34,8 @@ pub use uuid::{Simple, Uuid, UuidError, Variant};
 
 mod zone;
 pub use zone::{
-    civil_from_days, days_from_civil, local_date, parse_utc_date_time, time_zone_name, utc_date,
-    utc_date_time, utc_offset_seconds,
+    civil_from_days, days_from_civil, local_date, parse_utc_date_time, time_zone_name, utc_date, utc_date_time,
+    utc_offset_seconds,
 };
 
 #[cfg(not(target_family = "wasm"))]

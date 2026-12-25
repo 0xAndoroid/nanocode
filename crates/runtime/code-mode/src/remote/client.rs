@@ -1,7 +1,7 @@
 mod callbacks;
 
 use self::callbacks::{Callbacks, Epoch, Invocation};
-use super::callbacks::{Limits, RETIRED, SOCKET_MESSAGE_BYTES, origin};
+use super::callbacks::{Limits, SOCKET_MESSAGE_BYTES, origin};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -1548,7 +1548,7 @@ impl Client {
                 }
             }
             Frame::CallbackCancel { id } => {
-                self.cancel_callback(id, None);
+                self.cancel_callback(id, false);
             }
             Frame::DetachedUpdate {
                 session_id,
@@ -1776,13 +1776,14 @@ impl Client {
                     } else {
                         let failure = Frame::CallbackResult {
                             id,
-                            result: Err(format!(
+                            result: encode_output(ToolOutput::outcome_unknown(format!(
                                 "{issue}; the brain callback's result was not sent"
-                            )),
+                            )))
+                            .map_err(|issue| issue.to_string()),
                         };
                         match failure.encode(limit) {
                             Ok(text) => client.complete(id, failure, text.len(), delivery),
-                            Err(_) => client.cancel_callback(id, Some(RETIRED)),
+                            Err(_) => client.cancel_callback(id, true),
                         }
                     }
                 }

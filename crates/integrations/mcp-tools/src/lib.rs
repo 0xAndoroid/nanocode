@@ -1399,10 +1399,10 @@ async fn result_output(entry: &ToolEntry, result: CallToolResult) -> ToolOutput 
             .await
             .map_err(|error| error.to_string())
             .and_then(|output| output.map_err(|error| error.to_string()))
-            .unwrap_or_else(ToolOutput::error);
+            .unwrap_or_else(ToolOutput::outcome_unknown);
     }
     tool_output(result, &entry.server_name, &entry.remote_name).unwrap_or_else(|error| {
-        ToolOutput::error(format!("failed to encode MCP tool result: {error}"))
+        ToolOutput::outcome_unknown(format!("failed to encode MCP tool result: {error}"))
     })
 }
 

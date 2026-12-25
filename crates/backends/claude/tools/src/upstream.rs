@@ -71,10 +71,7 @@ const fn scan(json: &[u8], fields: &mut [Fields], decoded: &mut [u8]) -> Shape {
         tools: 0,
         decoded_bytes: 0,
     };
-    assert!(
-        json[0] == b'[',
-        "the upstream Claude tools are a JSON array"
-    );
+    assert!(json[0] == b'[', "the upstream Claude tools are a JSON array");
     let mut index = 1;
     if json[index] == b']' {
         assert!(index + 1 == json.len());
@@ -91,28 +88,14 @@ const fn scan(json: &[u8], fields: &mut [Fields], decoded: &mut [u8]) -> Shape {
             index += 1;
             continue;
         }
-        assert!(
-            json[index] == b']',
-            "the upstream Claude tools separate entries with commas"
-        );
-        assert!(
-            index + 1 == json.len(),
-            "the upstream Claude tools are one JSON array"
-        );
+        assert!(json[index] == b']', "the upstream Claude tools separate entries with commas");
+        assert!(index + 1 == json.len(), "the upstream Claude tools are one JSON array");
         return shape;
     }
 }
 
-const fn entry(
-    json: &[u8],
-    mut index: usize,
-    decoded: &mut [u8],
-    at: &mut usize,
-) -> (Fields, usize) {
-    assert!(
-        json[index] == b'{',
-        "an upstream Claude tool is a JSON object"
-    );
+const fn entry(json: &[u8], mut index: usize, decoded: &mut [u8], at: &mut usize) -> (Fields, usize) {
+    assert!(json[index] == b'{', "an upstream Claude tool is a JSON object");
     index += 1;
     let mut fields = Fields {
         name: ABSENT,
@@ -121,44 +104,29 @@ const fn entry(
     };
     let mut seen = [false; 3];
     loop {
-        assert!(
-            json[index] == b'"',
-            "an upstream Claude tool key is a string"
-        );
+        assert!(json[index] == b'"', "an upstream Claude tool key is a string");
         let key = Span {
             start: index + 1,
             end: string_end(json, index + 1) - 1,
         };
         index = key.end + 1;
-        assert!(
-            json[index] == b':',
-            "an upstream Claude tool key precedes a colon"
-        );
+        assert!(json[index] == b':', "an upstream Claude tool key precedes a colon");
         index += 1;
         let start = index;
         if is(json, key, b"name") {
             assert!(!seen[0], "an upstream Claude tool has one name");
             seen[0] = true;
-            assert!(
-                json[index] == b'"',
-                "an upstream Claude tool name is a string"
-            );
+            assert!(json[index] == b'"', "an upstream Claude tool name is a string");
             index = string_end(json, index + 1);
             fields.name = Span {
                 start: start + 1,
                 end: index - 1,
             };
-            assert!(
-                unescaped(json, fields.name),
-                "an upstream Claude tool name has no escapes"
-            );
+            assert!(unescaped(json, fields.name), "an upstream Claude tool name has no escapes");
         } else if is(json, key, b"description") {
             assert!(!seen[1], "an upstream Claude tool has one description");
             seen[1] = true;
-            assert!(
-                json[index] == b'"',
-                "an upstream Claude tool description is a string"
-            );
+            assert!(json[index] == b'"', "an upstream Claude tool description is a string");
             let first = *at;
             index = decode(json, index + 1, decoded, at);
             fields.description = Span {
@@ -177,10 +145,7 @@ const fn entry(
             index += 1;
             continue;
         }
-        assert!(
-            json[index] == b'}',
-            "an upstream Claude tool separates members with commas"
-        );
+        assert!(json[index] == b'}', "an upstream Claude tool separates members with commas");
         assert!(seen[0], "an upstream Claude tool has a name");
         assert!(seen[1], "an upstream Claude tool has a description");
         assert!(seen[2], "an upstream Claude tool has an input schema");
@@ -335,14 +300,8 @@ const fn unicode(json: &[u8], index: usize, decoded: &mut [u8], at: &mut usize) 
     }
     assert!(code < SURROGATE_LOW, "a JSON surrogate pair starts high");
     let escape = index + HEX_DIGITS;
-    assert!(
-        json[escape] == b'\\',
-        "a JSON high surrogate precedes a low one"
-    );
-    assert!(
-        json[escape + 1] == b'u',
-        "a JSON high surrogate precedes a low one"
-    );
+    assert!(json[escape] == b'\\', "a JSON high surrogate precedes a low one");
+    assert!(json[escape + 1] == b'u', "a JSON high surrogate precedes a low one");
     let low = hex(json, escape + ESCAPE_BYTES);
     assert!(low >= SURROGATE_LOW, "a JSON surrogate pair ends low");
     assert!(low < SURROGATE_END, "a JSON surrogate pair ends low");
@@ -383,3 +342,4 @@ pub fn tool_value(name: &str) -> Value {
     let tool = tool(name);
     json!({"name": tool.name, "description": &*tool.description, "input_schema": tool.input_schema().as_value()})
 }
+

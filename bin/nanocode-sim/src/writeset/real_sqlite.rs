@@ -453,7 +453,9 @@ impl Statement {
             Self::Chunked
         } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.ends_with("DESC LIMIT 1") {
             Self::LiveTip
-        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("m.root), CAST(?3") {
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot")
+            && sql.contains("m.root), CAST(?3")
+        {
             if sql.contains("?4") {
                 Self::LiveRange
             } else {
@@ -461,9 +463,7 @@ impl Statement {
             }
         } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("?4") {
             Self::GatesAfter
-        } else if sql.starts_with("SELECT CAST(g.id - m.slot")
-            && sql.contains("NOT EXISTS (SELECT 1 FROM mws_template")
-        {
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("NOT EXISTS (SELECT 1 FROM mws_template") {
             Self::LiveIfNoSnap
         } else if sql.starts_with("SELECT CAST(g.id - m.slot") {
             Self::Live
@@ -498,7 +498,11 @@ impl Statement {
     }
 
     const fn writes(self) -> bool {
-        self.writes_rows() || matches!(self, Self::WriteFormat | Self::Enrol)
+        self.writes_rows()
+            || matches!(
+                self,
+                Self::WriteFormat | Self::Enrol
+            )
     }
 
     const fn writes_rows(self) -> bool {
@@ -724,10 +728,7 @@ impl Tables {
                     return Ok(Vec::new());
                 }
                 let bytes = params.int(if below { 2 } else { 3 });
-                let spilled = matches!(
-                    kind,
-                    Statement::RetireSpilled | Statement::RetireSpilledBelow
-                );
+                let spilled = matches!(kind, Statement::RetireSpilled | Statement::RetireSpilledBelow);
                 let retired: Vec<i64> = self
                     .gates
                     .range(from..to)
@@ -972,8 +973,7 @@ impl State {
         settle: Option<Settle>,
         statements: &[(&'static str, Params<'_>)],
     ) -> Result<Vec<Vec<Vec<Cell>>>, StoreError> {
-        let gate =
-            matches!(operation, "mws_gate" | "mws_claim_gate").then(|| self.gate_of(statements));
+        let gate = matches!(operation, "mws_gate" | "mws_claim_gate").then(|| self.gate_of(statements));
         if operation == "mws_gate"
             && let Some((seq, kind, _)) = &gate
             && *kind != Kind::Compaction
@@ -1040,10 +1040,8 @@ impl State {
             }
         }
         let trace = &mut self.traces[conn];
-        if matches!(
-            operation,
-            "mws_tip" | "mws_claim" | "mws_live" | "mws_open_live"
-        ) && trace.unresolved.take().is_some()
+        if matches!(operation, "mws_tip" | "mws_claim" | "mws_live" | "mws_open_live")
+            && trace.unresolved.take().is_some()
         {
             self.points.insert("sqlite_head_read");
         }
@@ -1477,9 +1475,11 @@ impl Sim<'_> {
         self.run.checked(Invariant::D2);
         let enrolled = i64::from_ne_bytes(key.to_ne_bytes());
         let floor = self.db.with(|state| {
-            state.tables.roots.get(&enrolled).map_or(1, |root| {
-                u64::try_from(state.tables.root_of(root).max(1)).expect("a positive root")
-            })
+            state
+                .tables
+                .roots
+                .get(&enrolled)
+                .map_or(1, |root| u64::try_from(state.tables.root_of(root).max(1)).expect("a positive root"))
         });
         let index = |seq: u64| {
             seq.checked_sub(floor)

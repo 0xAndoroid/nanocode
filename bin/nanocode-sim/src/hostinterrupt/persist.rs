@@ -114,11 +114,11 @@ impl HostTransport for Wire {
 
 /// Gatelog variant: the same persistence-reply test with a gatelog-backed runtime.
 pub(super) fn simulate_case(seed: u64, follow_up: FollowUp) -> (Vec<String>, u64) {
+    use std::sync::Arc;
     use nanocode::{Nanocode, PromptRequest, Thinking, Tools};
     use nanocode_gatelog::{Codec, MemoryGates};
     use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
     use nanocode_turnlog::EffectClass;
-    use std::sync::Arc;
 
     struct GateEffects;
     impl nanocode_gates::Tools for GateEffects {

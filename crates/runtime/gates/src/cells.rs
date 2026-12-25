@@ -672,12 +672,7 @@ async fn cells_many<S: GateStore + ?Sized>(
     if crate::sim::mutated(crate::sim::Mutation::CellSlotsReadEach) {
         let mut bodies = Vec::with_capacity(sessions.len());
         for session in sessions {
-            bodies.push(
-                store
-                    .cells(session)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
+            bodies.push(store.cells(session).await.map_err(|error| error.to_string())?);
         }
         return Ok(bodies);
     }

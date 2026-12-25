@@ -850,6 +850,7 @@ fn spawn_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
+
     let mut child = command.spawn()?;
     drop(command);
     let pid = child
@@ -904,9 +905,9 @@ fn spawn_pty(
     let reader = std::fs::File::from(controller.try_clone()?);
     let child = ProcessChild::new(
         move || {
-            child
-                .try_wait()
-                .map(|status| status.map(|status| Completion::native(status, exit_code(status))))
+            child.try_wait().map(|status| {
+                status.map(|status| Completion::native(status, exit_code(status)))
+            })
         },
         pid,
         false,

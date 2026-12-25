@@ -418,7 +418,9 @@ async fn turn(
         .await
         .map_err(|error| format!("start session {session} turn {at}: {error}"))?;
     let running = agent
-        .prompt(PromptRequest::new(prompt(session, at)).request_id(&request))
+        .prompt(
+            PromptRequest::new(prompt(session, at)).request_id(&request),
+        )
         .await
         .map_err(|error| format!("prompt session {session} turn {at}: {error}"))?;
     let text = running
@@ -710,11 +712,7 @@ fn titles_wrong(
     for session in 0..plan.sessions {
         let named = plan.named[usize::try_from(session).expect("few sessions")];
         let first = named.then(|| chosen(session));
-        let last = Some(if named {
-            chosen(session)
-        } else {
-            generated(session)
-        });
+        let last = Some(if named { chosen(session) } else { generated(session) });
         let (reopened, kept) = second.titles.get(&session).cloned().unwrap_or_default();
         if reopened != first {
             wrong.push(format!(
@@ -726,10 +724,7 @@ fn titles_wrong(
                 "a generated title of session {session} answered {kept:?}, not {last:?}"
             ));
         }
-        let listed = third
-            .get(usize::try_from(session).expect("few sessions"))
-            .cloned()
-            .flatten();
+        let listed = third.get(usize::try_from(session).expect("few sessions")).cloned().flatten();
         if listed != last {
             wrong.push(format!(
                 "session {session} lists title {listed:?} after a restart, not {last:?}"
@@ -768,11 +763,7 @@ fn transcripts_wrong(
         let done = turns.get(&session).copied().unwrap_or(0);
         let expected: Vec<String> = (0..done).map(|at| prompt(session, at)).collect();
         let crashed = prompt(session, done);
-        let read = second
-            .transcripts
-            .get(&session)
-            .cloned()
-            .unwrap_or_default();
+        let read = second.transcripts.get(&session).cloned().unwrap_or_default();
         let kept = read.len() >= expected.len() && read[..expected.len()] == expected[..];
         let extra = &read[expected.len().min(read.len())..];
         let allowed = session == plan.crash && plan.after && extra == [crashed.clone()];
@@ -892,10 +883,9 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     nanocode_gates::sim::mutate(
         mutation.map_or(nanocode_gates::sim::Mutation::None, Mutation::gates),
     );
-    nanocode_agent::gate_log_sim::mutate(mutation.map_or(
-        nanocode_agent::gate_log_sim::Mutation::None,
-        Mutation::runtime,
-    ));
+    nanocode_agent::gate_log_sim::mutate(
+        mutation.map_or(nanocode_agent::gate_log_sim::Mutation::None, Mutation::runtime),
+    );
     let scenario = scenario(run);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     nanocode_agent::gate_log_sim::mutate(nanocode_agent::gate_log_sim::Mutation::None);

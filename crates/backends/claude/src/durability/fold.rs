@@ -4855,8 +4855,9 @@ impl ClaudeFold {
                 .parse::<nanocode_agent_core::ClaudeModel>()
                 .ok()
                 .or_else(|| template_model.and_then(|model| model.parse().ok()));
-            usage.estimated_cost = model
-                .and_then(|model| model.estimate_cost(usage.tokens(ttl), usage.served_fast(speed)));
+            usage.estimated_cost = model.and_then(|model| {
+                model.estimate_cost(usage.tokens(ttl), usage.served_fast(speed))
+            });
         }
         usage
     }

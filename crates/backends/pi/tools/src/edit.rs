@@ -217,15 +217,9 @@ pub fn apply_edits(raw_content: &str, path: &str, edits: &[EditItem]) -> Result<
     apply_resolved_edits(raw_content, path, &resolved)
 }
 
-fn apply_resolved_edits(
-    raw_content: &str,
-    path: &str,
-    edits: &[ResolvedEdit],
-) -> Result<String, String> {
+fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -> Result<String, String> {
     if edits.is_empty() {
-        return Err(
-            "Edit tool input is invalid. edits must contain at least one replacement.".to_owned(),
-        );
+        return Err("Edit tool input is invalid. edits must contain at least one replacement.".to_owned());
     }
 
     let (bom, content) = strip_bom(raw_content);
@@ -282,13 +276,9 @@ fn apply_resolved_edits(
                 };
                 if fuzzy_indices.is_empty() {
                     return Err(if edits.len() == 1 {
-                        format!(
-                            "Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines."
-                        )
+                        format!("Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines.")
                     } else {
-                        format!(
-                            "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
-                        )
+                        format!("Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines.")
                     });
                 }
                 use_fuzzy_base = true;
@@ -308,26 +298,18 @@ fn apply_resolved_edits(
         let occurrences = count_occurrences(&fuzzy_content, &fuzzy_old);
         if occurrences > 1 {
             return Err(if edits.len() == 1 {
-                format!(
-                    "Found {occurrences} occurrences of the text in {path}. The text must be unique. Please provide more context to make it unique."
-                )
+                format!("Found {occurrences} occurrences of the text in {path}. The text must be unique. Please provide more context to make it unique.")
             } else {
-                format!(
-                    "Found {occurrences} occurrences of edits[{index}] in {path}. Each oldText must be unique. Please provide more context to make it unique."
-                )
+                format!("Found {occurrences} occurrences of edits[{index}] in {path}. Each oldText must be unique. Please provide more context to make it unique.")
             });
         }
 
         let found = fuzzy_find_text(&normalized_content, &normalized_old);
         if !found.found {
             return Err(if edits.len() == 1 {
-                format!(
-                    "Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines."
-                )
+                format!("Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines.")
             } else {
-                format!(
-                    "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
-                )
+                format!("Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines.")
             });
         }
 
@@ -409,9 +391,7 @@ fn apply_resolved_edits(
 
     if updated == base_content {
         return Err(if edits.len() == 1 {
-            format!(
-                "No changes made to {path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
-            )
+            format!("No changes made to {path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.")
         } else {
             format!("No changes made to {path}. The replacements produced identical content.")
         });
@@ -435,10 +415,7 @@ pub async fn run(
         .ok_or_else(|| format!("File not found: {raw_path}"))?;
     let updated = apply_resolved_edits(&raw_content, &raw_path, &edits)?;
     files.write(&absolute_path, &updated).await?;
-    Ok(format!(
-        "Successfully replaced {} block(s) in {raw_path}.",
-        edits.len()
-    ))
+    Ok(format!("Successfully replaced {} block(s) in {raw_path}.", edits.len()))
 }
 
 #[cfg(test)]
@@ -455,8 +432,8 @@ mod tests {
             ]
         }))
         .expect("parse replaceAll edit");
-        let updated =
-            apply_resolved_edits("foo baz foo\nfoo", "a.txt", &edits).expect("apply replaceAll");
+        let updated = apply_resolved_edits("foo baz foo\nfoo", "a.txt", &edits)
+            .expect("apply replaceAll");
         assert_eq!(updated, "bar baz bar\nbar");
 
         let (_, snake_edits) = prepare_resolved_edits(&json!({

@@ -1013,10 +1013,7 @@ pub(crate) async fn reopened_facts(
                 contract,
                 Some(super::durable::Spawned {
                     session: child.of.parent.clone(),
-                    call: child
-                        .nested
-                        .clone()
-                        .unwrap_or_else(|| child.of.call.clone()),
+                    call: child.nested.clone().unwrap_or_else(|| child.of.call.clone()),
                 }),
                 unstarted,
                 resume,
@@ -1072,9 +1069,8 @@ pub(crate) async fn reopened_facts(
             .resend_message(
                 &sent.parent,
                 &sent.call,
-                sent.id.filter(|_| {
-                    !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)
-                }),
+                sent.id
+                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)),
                 agent_id,
                 priority,
                 purpose,
@@ -1430,11 +1426,12 @@ async fn enqueue_child(
         None => admit_options(&registry.spawn_policy(), &policy_parent, options.clone())?,
     };
     registry.admit_spawn(session_id).await?;
-    let ledger =
-        match nested && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedSpawnUnlogged) {
-            true => registry.facts_spawns(session_id).await?,
-            false => None,
-        };
+    let ledger = match nested
+        && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedSpawnUnlogged)
+    {
+        true => registry.facts_spawns(session_id).await?,
+        false => None,
+    };
     let reservation = registry.reserve(session_id).await?;
     let id = reservation.id;
     let host_context = match host_context {

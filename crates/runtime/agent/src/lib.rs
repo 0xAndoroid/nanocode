@@ -1,17 +1,17 @@
 pub use nanocode_agent_config::configuration;
-#[cfg(nanocode_gates_only)]
-pub use nanocode_agent_config::gates_durability as durability;
 pub use nanocode_agent_core::Agent;
 pub use nanocode_agent_core::*;
+#[cfg(nanocode_gates_only)]
+pub use nanocode_agent_config::gates_durability as durability;
 #[cfg(not(nanocode_gates_only))]
 pub use nanocode_durability as durability;
 #[cfg(feature = "full")]
 mod delegates;
 #[cfg(feature = "full")]
 mod gate_children;
-mod gate_holds;
 pub mod gate_log;
 mod gate_wakes;
+mod gate_holds;
 #[cfg(not(nanocode_gates_only))]
 mod handoff;
 mod log_common;
@@ -28,9 +28,9 @@ mod turn_inbox;
 pub mod turn_log;
 #[cfg(feature = "full")]
 pub use gate_children::gate_children;
-pub use gate_holds::GateHolds;
 pub use gate_log::{GateLog, GateTurns, SyncTurnFacts, TurnFacts, sim as gate_log_sim};
 pub use gate_wakes::GateWakes;
+pub use gate_holds::GateHolds;
 #[cfg(not(nanocode_gates_only))]
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
@@ -44,12 +44,12 @@ pub use remote::{
 pub use router::{
     CheckpointFormats, Harness, HarnessBuilder, HarnessRequest, NoFormats, session_store,
 };
-#[cfg(feature = "full")]
-pub use runtime::SubagentUpdates;
 pub use runtime::{
     AgentRuntime, DurableOutcome, PromptRejection, Runtime, RuntimeBuilder, SpawnBuilder,
     Unselected, admit_prompt,
 };
+#[cfg(feature = "full")]
+pub use runtime::SubagentUpdates;
 pub use session_events::{EventSink, SessionEvent, SessionEvents};
 pub use session_log::{
     ImportedTurn, LogEntry, LogPage, LoggedEvent, Replaced, SessionLog, Started, Submission,

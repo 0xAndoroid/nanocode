@@ -2548,6 +2548,7 @@ pub(crate) fn logical_turn(body: &str) -> Option<u64> {
     id.rsplit(':').next()?.parse().ok()
 }
 
+
 fn check_read(seed: u64, clock: &Arc<Clock>, media: &Media, store: Store) -> Option<bool> {
     let seen = Atom::new(None);
     let (_, result) = epoch(seed, clock, "steer_carry read", async {

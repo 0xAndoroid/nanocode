@@ -256,15 +256,8 @@ impl SessionContext {
     }
 
     #[must_use]
-    pub fn bash_timeout_ms(&self) -> Option<u64> {
-        self.settings.tool_timeout_max_ms.or_else(|| {
-            self.var_os("NANOCODE_TOOL_TIMEOUT_MAX_MS")?
-                .to_str()?
-                .trim()
-                .parse()
-                .ok()
-                .filter(|ms| *ms > 0)
-        })
+    pub const fn bash_timeout_ms(&self) -> Option<u64> {
+        self.settings.tool_timeout_max_ms
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -1174,15 +1174,13 @@ impl NoticeOutcome {
                 }
                 AgentEventKind::ModelCallCompleted if carrying_call.is_some() => {
                     if let Ok(call) = event.decode_payload::<ModelCallCompleted>()
-                        && carrying_call.as_ref().is_some_and(|(idx, tid)| {
-                            *idx == call.call_index && tid == &call.turn_id
-                        })
+                        && carrying_call
+                            .as_ref()
+                            .is_some_and(|(idx, tid)| *idx == call.call_index && tid == &call.turn_id)
                     {
                         let received = carried.iter().any(|(cid, tid)| {
                             tid == &call.turn_id && call.tool_results.iter().any(|id| id == cid)
-                        }) || crate::sim::mutated(
-                            crate::sim::Mutation::WaitReadsOmittedCarrier,
-                        );
+                        }) || crate::sim::mutated(crate::sim::Mutation::WaitReadsOmittedCarrier);
                         if received {
                             return Self::Read;
                         }
@@ -2971,10 +2969,9 @@ impl RegistryState {
         })?;
         self.next_access = self.next_access.wrapping_add(1);
         target.last_used = self.next_access;
-        let message =
-            scope
-                .messages
-                .prepare(from, to, priority, purpose, in_reply_to, body, minted)?;
+        let message = scope
+            .messages
+            .prepare(from, to, priority, purpose, in_reply_to, body, minted)?;
         Ok(PreparedMessage {
             root_session_id,
             message,
@@ -3500,11 +3497,7 @@ pub fn completion_coalesce_delay_for_sim(elapsed: Duration) -> Duration {
 
 const IDLE_WAIT_LIMIT: u32 = 2;
 
-fn board_status(
-    board: &crate::coordination::BoardAgents,
-    id: AgentId,
-    status: &mut AgentStatus,
-) -> bool {
+fn board_status(board: &crate::coordination::BoardAgents, id: AgentId, status: &mut AgentStatus) -> bool {
     if matches!(
         status,
         AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
@@ -3651,10 +3644,7 @@ impl Registry {
         }
     }
 
-    pub fn set_coordination(
-        &self,
-        coordination: Option<Arc<dyn crate::coordination::Coordination>>,
-    ) {
+    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::coordination::Coordination>>) {
         if let (Some(next), Some(this)) = (&coordination, self.this.get()) {
             next.attach(Weak::clone(this));
         }
@@ -3913,7 +3903,7 @@ impl Registry {
             revision,
         )
         .await
-        .map_err(std::io::Error::other)
+            .map_err(std::io::Error::other)
     }
 
     fn facts_remote(&self, session_id: &str) {
@@ -6983,7 +6973,9 @@ impl Registry {
         }
         match self.store_for(root) {
             Some(store) => store.pending_turn(session_id).await,
-            None => Ok(self.claims.update(|claims| claims.open.remove(session_id))),
+            None => Ok(self
+                .claims
+                .update(|claims| claims.open.remove(session_id))),
         }
     }
 
@@ -8671,7 +8663,8 @@ impl Registry {
             && let Some(host) = self
                 .claims
                 .read(|claims| claims.hosts.get(root_session_id).cloned())
-            && let Err(error) = crate::facts::record_dropped(&*host.logs, to, id.value()).await
+            && let Err(error) =
+                crate::facts::record_dropped(&*host.logs, to, id.value()).await
         {
             nanocode_trace::warn!(%error, root_session_id, %id, "could not record a dropped subagent message");
         }
@@ -9936,10 +9929,7 @@ impl SubagentControl {
         self.registry.set_queued_spawns(queued);
     }
 
-    pub fn set_coordination(
-        &self,
-        coordination: Option<Arc<dyn crate::coordination::Coordination>>,
-    ) {
+    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::coordination::Coordination>>) {
         self.registry.set_coordination(coordination);
     }
 
@@ -9973,11 +9963,7 @@ impl SubagentControl {
         self.registry.keep_facts(root_session_id, host);
     }
 
-    pub async fn reopen_facts(
-        &self,
-        root_session_id: &str,
-        resume: bool,
-    ) -> std::io::Result<usize> {
+    pub async fn reopen_facts(&self, root_session_id: &str, resume: bool) -> std::io::Result<usize> {
         let parent = self.facts_parent(root_session_id)?;
         let tree = if resume {
             crate::tools::reopen_facts(&parent, &self.registry, root_session_id).await

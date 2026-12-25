@@ -119,7 +119,6 @@ impl Case {
                 "HOME",
                 "PATH",
                 "TMPDIR",
-                "NANOCODE_TOOL_TIMEOUT_MAX_MS",
                 "UV_OFFLINE",
                 "UV_CACHE_DIR",
                 "UV_PYTHON_INSTALL_DIR",

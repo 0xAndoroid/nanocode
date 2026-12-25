@@ -36,6 +36,8 @@ pub const CALL_CANCELLED: &str = "the call or its session was cancelled while it
 
 const CALLBACK_DROPPED: &str = "the hand's connection to its brain dropped while the callback ran; its outcome is unknown and it was not retried";
 
+const CALLBACK_UNSENT: &str = "the call was not sent: the hand is not connected to its brain or the cell that made the call has ended";
+
 const NO_CELLS: &str = "this hand has no cells for the session: it restarted or reconnected since the cell started, so the cell's outcome is unknown";
 
 const DEFAULT_CALLBACK_HOLD: Duration = Duration::from_secs(60);
@@ -1063,6 +1065,7 @@ struct CallbackAnswer {
 struct PendingCallback {
     wake: Arc<Signal>,
     phase: PendingPhase,
+    sent: Arc<AtomicBool>,
     origin: Arc<LastActivity>,
     _slot: Arc<nanocode_sync::Reservation>,
 }
@@ -1094,8 +1097,8 @@ impl CallbackBus {
         });
     }
 
-    fn take_held(&self) -> Vec<(u64, PendingCallback)> {
-        let mut frames = self.pending.update(|pending| {
+    fn resend(&self) -> Result<(), CodeModeHostError> {
+        let mut entries = self.pending.update(|pending| {
             pending.holding = None;
             let mut frames = Vec::new();
             for (id, entry) in pending.requests.iter_mut() {
@@ -1107,8 +1110,18 @@ impl CallbackBus {
             }
             frames
         });
-        frames.sort_unstable_by_key(|(id, _)| *id);
-        frames
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        for (id, entry) in entries {
+            if self
+                .pending
+                .read(|pending| pending.requests.contains_key(&id))
+                && let PendingPhase::Waiting { frame, .. } = entry.phase
+            {
+                entry.sent.store(true, Ordering::SeqCst);
+                self.outgoing.push_shared(frame)?;
+            }
+        }
+        Ok(())
     }
 
     fn fail_pending(&self, connection: Option<u64>) {
@@ -1195,7 +1208,9 @@ async fn callback(
         return Err(error("expected callback"));
     };
     let key = origin(&context.call_id).to_owned();
-    let activity = catalog.activity(&key).ok_or_else(|| error(RETIRED))?;
+    let activity = catalog
+        .activity(&key)
+        .ok_or_else(|| error(CALLBACK_UNSENT))?;
     let live = || {
         catalog
             .activity(&key)
@@ -1208,8 +1223,17 @@ async fn callback(
     );
     let wake = Arc::new(Signal::new());
     let wire = bus.outgoing.wire.get();
+    let sent = Arc::new(AtomicBool::new(false));
+    let unanswered = |message: &str| {
+        if sent.load(Ordering::SeqCst) {
+            Ok(ToolOutput::outcome_unknown(message))
+        } else {
+            Err(error(CALLBACK_UNSENT))
+        }
+    };
     let pending = PendingCallback {
         wake: wake.clone(),
+        sent: sent.clone(),
         phase: PendingPhase::Waiting {
             frame: text.clone(),
             held: wire.is_none(),
@@ -1230,7 +1254,7 @@ async fn callback(
     let _guard = CallbackPending { catalog, id };
     bus.pending.modify(|state| {
         if !live() {
-            return Err(error(RETIRED));
+            return Err(error(CALLBACK_UNSENT));
         }
         if (wire.is_none() && state.holding.is_none())
             || !Arc::ptr_eq(&wire, &bus.outgoing.wire.get())
@@ -1242,34 +1266,39 @@ async fn callback(
     })?;
     if let Some(wire) = &*wire {
         if !bus.pending.read(|state| state.requests.contains_key(&id)) {
-            return Err(error(RETIRED));
+            return unanswered(RETIRED);
         }
-        wire.send_shared(text.clone())?;
+        if let Err(issue) = wire.send_shared(text.clone()) {
+            return unanswered(issue.message());
+        }
+        sent.store(true, Ordering::SeqCst);
     }
     drop(frame);
     drop(pending);
     drop(wire);
     drop(text);
     match bus.timeout {
-        Some(deadline) => nanocode_platform::timeout(deadline, wake.wait())
-            .await
-            .map_err(|_| error("brain callback deadline elapsed; outcome unknown"))?,
+        Some(deadline) => {
+            if nanocode_platform::timeout(deadline, wake.wait())
+                .await
+                .is_err()
+            {
+                return unanswered("brain callback deadline elapsed; outcome unknown");
+            }
+        }
         None => wake.wait().await,
+    }
+    let Some(entry) = bus.pending.update(|pending| pending.requests.remove(&id)) else {
+        return unanswered(CALLBACK_DROPPED);
     };
-    let entry = bus
-        .pending
-        .update(|pending| pending.requests.remove(&id))
-        .ok_or_else(|| error(CALLBACK_DROPPED))?;
     let PendingPhase::Answered(answer) = entry.phase else {
-        return Err(error(RETIRED));
+        return unanswered(RETIRED);
     };
-    let value = answer
-        .take()
-        .ok_or_else(|| error(RETIRED))?
-        .result
-        .map_err(error)?;
-    output_from_wire(value)
-        .map_err(|_| error("brain callback reply could not be decoded; outcome unknown"))
+    let Some(answer) = answer.take() else {
+        return unanswered(RETIRED);
+    };
+    output_from_wire(answer.result.map_err(error)?)
+        .or_else(|_| unanswered("brain callback reply could not be decoded; outcome unknown"))
 }
 
 struct CallbackTool {
@@ -2567,16 +2596,7 @@ impl State {
         if let Some(timer) = self.hold.take() {
             timer.abort();
         }
-        for (id, entry) in self.bus.take_held() {
-            if self
-                .bus
-                .pending
-                .read(|pending| pending.requests.contains_key(&id))
-                && let PendingPhase::Waiting { frame, .. } = entry.phase
-            {
-                self.outgoing.push_shared(frame)?;
-            }
-        }
+        self.bus.resend()?;
         self.outgoing.flush()?;
         let wanted = pending.iter().copied().collect::<HashSet<_>>();
         let forgotten = self
@@ -3388,5 +3408,103 @@ impl Drop for State {
         self.retire_callbacks();
         self.activity.report(self.busy, false);
         self.activity.detach(&self.board);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> CallbackCatalog {
+        let catalog = CallbackCatalog {
+            session_id: "session".into(),
+            state: Arc::default(),
+            bus: Arc::new(CallbackBus {
+                outgoing: Outgoing::new(),
+                pending: Atom::default(),
+                next: AtomicU64::new(0),
+                timeout: None,
+                limits: Limits::default(),
+                incoming: super::super::wire::CallbackWindow::default(),
+            }),
+        };
+        catalog
+            .register("cell", "cell", None, Vec::new())
+            .expect("a fresh origin");
+        catalog
+    }
+
+    fn link(catalog: &CallbackCatalog) -> mpsc::UnboundedReceiver<String> {
+        let (wire, frames) = mpsc::unbounded_channel();
+        catalog.bus.outgoing.connect(OutboundWire::Owned(wire));
+        frames
+    }
+
+    async fn outcome(catalog: &CallbackCatalog, during: impl FnOnce()) -> (String, Value) {
+        let call = execute_callback(
+            catalog,
+            "nanocode_mcp".into(),
+            json!({}),
+            false,
+            RemoteContext::new("session".into(), "cell/code-1".into(), None),
+        );
+        let (answer, ()) = nanocode_sync::join!(call, async { during() });
+        match answer {
+            Ok(mut output) => {
+                assert!(!output.success);
+                let structured = output.take_structured_result();
+                let nanocode_tool_contracts::ToolOutputBody::Text(text) = output.output else {
+                    panic!("a failed callback answers text");
+                };
+                (text, structured["outcome"].clone())
+            }
+            Err(issue) => (issue.to_string(), Value::Null),
+        }
+    }
+
+    #[test]
+    fn only_a_sent_callback_has_an_unknown_outcome() {
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("executor")
+            .block_on(async {
+                let offline = catalog();
+                assert_eq!(
+                    outcome(&offline, || {}).await,
+                    (BRAIN_DISCONNECTED.into(), Value::Null)
+                );
+
+                let held = catalog();
+                held.bus.hold(1);
+                assert_eq!(
+                    outcome(&held, || held.bus.fail_pending(Some(1))).await,
+                    (CALLBACK_UNSENT.into(), Value::Null)
+                );
+
+                let resent = catalog();
+                resent.bus.hold(1);
+                let dropped = || {
+                    let mut frames = link(&resent);
+                    resent.bus.resend().expect("the link is up");
+                    assert!(frames.try_recv().is_ok());
+                    resent.bus.fail_pending(None);
+                };
+                assert_eq!(
+                    outcome(&resent, dropped).await,
+                    (CALLBACK_DROPPED.into(), json!("unknown"))
+                );
+
+                let sent = catalog();
+                let mut frames = link(&sent);
+                let dropped = || {
+                    assert!(frames.try_recv().is_ok());
+                    sent.bus.fail_pending(None);
+                };
+                assert_eq!(
+                    outcome(&sent, dropped).await,
+                    (CALLBACK_DROPPED.into(), json!("unknown"))
+                );
+            });
     }
 }

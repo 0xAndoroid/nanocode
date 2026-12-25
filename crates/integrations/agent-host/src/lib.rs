@@ -512,14 +512,17 @@ fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinF
                     match F::home_gates(home) {
                         Some(open) => open.await,
                         None => Err(nanocode_durability::StoreError::Backend(
-                            "no default gate store: give the runtime builder durability".to_owned(),
+                            "no default gate store: give the runtime builder durability"
+                                .to_owned(),
                         )),
                     }
                 })
             })
             .join()
             .map_err(|_| {
-                nanocode_durability::StoreError::Backend("opening the gate log panicked".to_owned())
+                nanocode_durability::StoreError::Backend(
+                    "opening the gate log panicked".to_owned(),
+                )
             })?
     })?;
     let (_, logs) = gate_sessions(gates, first);

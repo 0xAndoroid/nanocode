@@ -145,12 +145,13 @@ impl Request<'_> {
                 )]))
             }
             LabelsMode::Full => {
-                let trajectory_source =
-                    (!crate::sim::mutated(crate::sim::Mutation::GatewayTrajectorySourceOmitted))
-                        .then_some((
-                            "trajectory_source",
-                            Json::str("CORTEX_TRAJECTORY_SOURCE_CLI"),
-                        ));
+                let trajectory_source = (!crate::sim::mutated(
+                    crate::sim::Mutation::GatewayTrajectorySourceOmitted,
+                ))
+                .then_some((
+                    "trajectory_source",
+                    Json::str("CORTEX_TRAJECTORY_SOURCE_CLI"),
+                ));
                 Some(Json::Object(
                     [("cascade_id", Json::str(self.ids.cascade.clone()))]
                         .into_iter()

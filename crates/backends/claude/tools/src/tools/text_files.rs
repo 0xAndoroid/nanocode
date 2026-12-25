@@ -426,7 +426,12 @@ impl<'a> Edit<'a> {
         self.replace_exact(content, old, new)
     }
 
-    fn replace_fuzzy(&self, content: &str, old: &str, new: &str) -> Option<(String, usize)> {
+    fn replace_fuzzy(
+        &self,
+        content: &str,
+        old: &str,
+        new: &str,
+    ) -> Option<(String, usize)> {
         let (wanted, _) = normalize_fuzzy_mapped(old);
         if wanted.is_empty() {
             return None;
@@ -769,22 +774,13 @@ mod tests {
     #[test]
     fn missing_edit_keeps_prefix_and_appends_nearest_numbered_excerpt() {
         let content = "line 1\nline 2\nfn compute_threshold(window: u64) -> u64 {\n    window - 33_000\n}\nline 6\nline 7\nline 8\n";
-        let input = edit_input(
-            "fn compute_threshold(win: u64) -> u64 {",
-            "fn changed() {",
-            false,
-        );
+        let input = edit_input("fn compute_threshold(win: u64) -> u64 {", "fn changed() {", false);
         let edit = Edit::parse(&input).unwrap();
         let err = edit.apply(content).unwrap_err();
-        assert!(err.starts_with(
-            "String to replace not found in file.\nString: fn compute_threshold(win: u64) -> u64 {"
-        ));
+        assert!(err.starts_with("String to replace not found in file.\nString: fn compute_threshold(win: u64) -> u64 {"));
         assert!(err.contains("Nearest matching lines in file:\n"));
         assert!(err.contains("3\tfn compute_threshold(window: u64) -> u64 {"));
-        let excerpt = err
-            .split_once("Nearest matching lines in file:\n")
-            .unwrap()
-            .1;
+        let excerpt = err.split_once("Nearest matching lines in file:\n").unwrap().1;
         assert!(excerpt.lines().count() <= 6);
         assert!(excerpt.chars().count() <= 500);
     }

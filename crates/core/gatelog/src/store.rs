@@ -486,11 +486,7 @@ pub trait GateStore: MaybeSend + MaybeSync {
                         }
                         self.inner.row(key, body)
                     }
-                    fn rows(
-                        &mut self,
-                        source: &std::sync::Arc<nanocode_sync::Rows>,
-                        prefix: &[u8],
-                    ) {
+                    fn rows(&mut self, source: &std::sync::Arc<nanocode_sync::Rows>, prefix: &[u8]) {
                         self.inner.rows(source, prefix);
                     }
                     fn lazy_rows(

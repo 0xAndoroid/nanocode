@@ -15,7 +15,8 @@ use nanocode_gatelog::{
     self as gatelog, AtRisk, Block, ChunkKey, ChunkRow, ChunkSink, Codec, Content, Dictionary,
     Encoded, Entry, GateError, GateStore, Hash, Head, InputClass, Kind, LEVEL_MAX, LEVEL_MIN,
     Level, LiveSink, Outcome, PackStore, Session, ShardGates, ShardPolicy, Status,
-    ThinkingRetention, Tip, chunk_body, decode, encode, pack_chunks, put_var, sections,
+    ThinkingRetention, Tip, chunk_body, decode, encode, sections, pack_chunks,
+    put_var,
 };
 use nanocode_gates::{GateSession, Policy, Window};
 use nanocode_sync::{Atom, OrdMap, Slot, block_on};
@@ -1163,8 +1164,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
             return Err("snapshot v1 bytes mismatch".to_owned());
         }
         let mut asm_v1 = sections::Assembler::new(main_session.key());
-        nanocode_gatelog::SnapshotSink::row(&mut asm_v1, &[], &read_v1)
-            .map_err(|e| format!("row: {e:?}"))?;
+        nanocode_gatelog::SnapshotSink::row(&mut asm_v1, &[], &read_v1).map_err(|e| format!("row: {e:?}"))?;
         let assembled_v1 = asm_v1
             .finish()
             .ok_or_else(|| "v8 assembler rejected valid v1 snapshot".to_owned())?;
@@ -1231,9 +1231,8 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         )
         .await;
         nanocode_gates::sim::strict_snapshots(prev_strict);
-        let gs = gs.map_err(|error| {
-            format!("GateSession fallback after corrupt snapshot failed: {error}")
-        })?;
+        let gs = gs
+        .map_err(|error| format!("GateSession fallback after corrupt snapshot failed: {error}"))?;
         if gs.live().map_err(|e| e.to_string())?.head().last != main_head.last {
             return Err("GateSession fallback did not recover full tip".to_owned());
         }
@@ -1575,11 +1574,11 @@ pub fn bench() -> ExitCode {
             let snap_sealed = sections::seal_chunked(
                 session.key(),
                 vec![
-                    sections::Section::raw(sections::HEAD, snap_plain.as_bytes().to_vec()),
-                    sections::Section::raw(sections::GATELOG_COLD, Vec::new()),
-                    sections::Section::raw(sections::GATELOG_INDEX, Vec::new()),
-                    sections::Section::raw(sections::FOLD_COLD, Vec::new()),
-                ],
+                sections::Section::raw(sections::HEAD, snap_plain.as_bytes().to_vec()),
+                sections::Section::raw(sections::GATELOG_COLD, Vec::new()),
+                sections::Section::raw(sections::GATELOG_INDEX, Vec::new()),
+                sections::Section::raw(sections::FOLD_COLD, Vec::new()),
+            ],
                 &sections::Chunks::default(),
             )
             .expect("seal bench snapshot")
@@ -1629,8 +1628,7 @@ pub fn bench() -> ExitCode {
             let mut asm = sections::Assembler::new(session.key());
             nanocode_gatelog::SnapshotSink::row(&mut asm, &[], &snap_read).expect("row");
             let assembled = asm.finish().expect("assemble bench snap");
-            let _ =
-                sections::Sections::open(session.key(), &assembled.body, false).expect("open snap");
+            let _ = sections::Sections::open(session.key(), &assembled.body, false).expect("open snap");
             let mut tail = GateCollect::new();
             reopened_tip
                 .live_after(&session, turns - TAIL_GATES, &mut tail)

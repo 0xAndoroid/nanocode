@@ -29,9 +29,7 @@ fn number_arg(args: &Value, key: &str) -> Option<usize> {
         return usize::try_from(unsigned).ok();
     }
     if let Some(signed) = value.as_i64() {
-        return (signed >= 0)
-            .then(|| usize::try_from(signed).ok())
-            .flatten();
+        return (signed >= 0).then(|| usize::try_from(signed).ok()).flatten();
     }
     value
         .as_f64()
@@ -53,12 +51,10 @@ pub async fn run(
     let limit = number_arg(args, "limit");
     let absolute_path = resolve_to_cwd(raw_path, cwd, home_dir(context).as_deref());
 
-    let bytes = files.read_bytes(&absolute_path).await?.ok_or_else(|| {
-        format!(
-            "ENOENT: no such file or directory, open '{}'",
-            absolute_path.display()
-        )
-    })?;
+    let bytes = files
+        .read_bytes(&absolute_path)
+        .await?
+        .ok_or_else(|| format!("ENOENT: no such file or directory, open '{}'", absolute_path.display()))?;
 
     if matches!(
         nanocode_image::guess_format(&bytes),

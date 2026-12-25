@@ -1358,14 +1358,6 @@ print('x' * 9000)
         self.assertEqual(output.strip(), "fresh")
         self.terminal()
 
-    def test_python_ignores_fractional_timeout_cap(self):
-        self.env["NANOCODE_TOOL_TIMEOUT_MAX_MS"] = "200.5"
-        with self.session():
-            self.reply(self.request(), responses("import time; time.sleep(0.23); print(911 * 1000 - 61)"))
-            self.reply(self.request(), responses())
-            self.terminal()
-            self.assert_python_output()
-
     def test_python_full_execution_timeout(self):
         with self.subTest(mode="timeout"), self.session():
             warm_req = self.request()

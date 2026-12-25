@@ -417,7 +417,9 @@ pub(crate) const RAW: Statements = Statements {
     per_byte: 1,
 };
 
-const _: () = assert!(crate::delta::DELTA_MARK == 0x44 && crate::delta::DELTA_WINDOW_MARK == 0x45);
+const _: () = assert!(
+    crate::delta::DELTA_MARK == 0x44 && crate::delta::DELTA_WINDOW_MARK == 0x45
+);
 
 const SEQ_BITS: u32 = u32::BITS;
 
@@ -895,9 +897,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 seq,
                 whole,
                 &gate.bytes,
-                gate.plain_bytes
-                    .as_ref()
-                    .map(|(lvl, buf)| (*lvl, buf.as_slice())),
+                gate.plain_bytes.as_ref().map(|(lvl, buf)| (*lvl, buf.as_slice())),
             )
         });
         let stored: &[u8] = delta
@@ -929,76 +929,78 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             },
         };
         let mut landed = 0_u64;
-        let outcome =
-            if templates.is_empty() && pieces.is_empty() && gate.header.kind != Kind::Compaction {
-                let statements = [gate_query];
-                let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
-                    if statement == 0 {
-                        landed += 1;
-                    }
-                    Ok(())
-                };
-                self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
-                    .await
-            } else {
-                let mut statements = Vec::with_capacity(templates.len() + pieces.len() + 2);
-                for (digest, body) in templates {
-                    statements.push(SqlQuery {
-                        sql: sql.put_template,
-                        params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
-                    });
+        let outcome = if templates.is_empty()
+            && pieces.is_empty()
+            && gate.header.kind != Kind::Compaction
+        {
+            let statements = [gate_query];
+            let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
+                if statement == 0 {
+                    landed += 1;
                 }
-                let creates = (!pieces.is_empty() || gate.header.kind == Kind::Compaction)
-                    && !self.spill.load(std::sync::atomic::Ordering::Acquire)
-                    && !crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
-                if creates {
-                    statements.push(SqlQuery {
-                        sql: CREATE_SPILL,
-                        params: Vec::new(),
-                    });
-                }
-                for (index, piece) in pieces.iter().enumerate() {
-                    let number = i64::try_from(index).unwrap_or(i64::MAX);
-                    statements.push(match sole {
-                        Some(id) => SqlQuery {
-                            sql: sql.sole_spill,
-                            params: vec![
-                                SqlParam::Int(id),
-                                SqlParam::Int(number),
-                                SqlParam::Bytes(piece),
-                            ],
-                        },
-                        None => SqlQuery {
-                            sql: sql.spill,
-                            params: vec![
-                                SqlParam::Int(key),
-                                SqlParam::Int(SPAN),
-                                SqlParam::Int(at),
-                                SqlParam::Int(number),
-                                SqlParam::Bytes(piece),
-                            ],
-                        },
-                    });
-                }
-                statements.push(gate_query);
-                let last = statements.len() - 1;
-                if gate.header.kind == Kind::Compaction {
-                    statements.extend(retired(key, head.root, sole));
-                }
-                let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
-                    if statement == last {
-                        landed += 1;
-                    }
-                    Ok(())
-                };
-                let written = self
-                    .batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
-                    .await;
-                if written.is_ok() && (creates || !pieces.is_empty()) {
-                    self.spill.store(true, std::sync::atomic::Ordering::Release);
-                }
-                written
+                Ok(())
             };
+            self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
+                .await
+        } else {
+            let mut statements = Vec::with_capacity(templates.len() + pieces.len() + 2);
+            for (digest, body) in templates {
+                statements.push(SqlQuery {
+                    sql: sql.put_template,
+                    params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
+                });
+            }
+            let creates = (!pieces.is_empty() || gate.header.kind == Kind::Compaction)
+                && !self.spill.load(std::sync::atomic::Ordering::Acquire)
+                && !crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
+            if creates {
+                statements.push(SqlQuery {
+                    sql: CREATE_SPILL,
+                    params: Vec::new(),
+                });
+            }
+            for (index, piece) in pieces.iter().enumerate() {
+                let number = i64::try_from(index).unwrap_or(i64::MAX);
+                statements.push(match sole {
+                    Some(id) => SqlQuery {
+                        sql: sql.sole_spill,
+                        params: vec![
+                            SqlParam::Int(id),
+                            SqlParam::Int(number),
+                            SqlParam::Bytes(piece),
+                        ],
+                    },
+                    None => SqlQuery {
+                        sql: sql.spill,
+                        params: vec![
+                            SqlParam::Int(key),
+                            SqlParam::Int(SPAN),
+                            SqlParam::Int(at),
+                            SqlParam::Int(number),
+                            SqlParam::Bytes(piece),
+                        ],
+                    },
+                });
+            }
+            statements.push(gate_query);
+            let last = statements.len() - 1;
+            if gate.header.kind == Kind::Compaction {
+                statements.extend(retired(key, head.root, sole));
+            }
+            let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
+                if statement == last {
+                    landed += 1;
+                }
+                Ok(())
+            };
+            let written = self
+                .batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
+                .await;
+            if written.is_ok() && (creates || !pieces.is_empty()) {
+                self.spill.store(true, std::sync::atomic::Ordering::Release);
+            }
+            written
+        };
         match (&outcome, delta) {
             (
                 Ok(()),
@@ -1079,10 +1081,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         }
         if expected.epoch > 0 {
             if self.slots.get(&session.key()).is_none() {
-                let claimed = self
-                    .claim_sqlite(session)
-                    .await
-                    .map_err(GateError::Backend)?;
+                let claimed = self.claim_sqlite(session).await.map_err(GateError::Backend)?;
                 if claimed.last != expected.last || claimed.root != expected.root {
                     return Err(GateError::Fenced { head: claimed });
                 }
@@ -1143,9 +1142,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 seq,
                 whole,
                 &gate.bytes,
-                gate.plain_bytes
-                    .as_ref()
-                    .map(|(lvl, buf)| (*lvl, buf.as_slice())),
+                gate.plain_bytes.as_ref().map(|(lvl, buf)| (*lvl, buf.as_slice())),
             )
         });
         let stored: &[u8] = delta
@@ -1381,17 +1378,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     match undelta.gate(seq, raw.as_ref()) {
                         Ok(Undone::Record(record)) => {
                             if seq == head.last && check(record) != row.check {
-                                return Err(invalid(
-                                    "the last gate's check disagrees with the head",
-                                ));
+                                return Err(invalid("the last gate's check disagrees with the head"));
                             }
                             live_sink.gate(seq, record)?;
                         }
                         Ok(Undone::Plain(plain)) => {
                             if seq == head.last && check(raw.as_ref()) != row.check {
-                                return Err(invalid(
-                                    "the last gate's check disagrees with the head",
-                                ));
+                                return Err(invalid("the last gate's check disagrees with the head"));
                             }
                             live_sink.gate_plain(seq, plain)?;
                         }
@@ -1406,7 +1399,10 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     if wants_chunks && columns.get(2).and_then(|c| *c).is_some() {
                         let chunk_raw = blob(rows, columns, 2)?;
                         if !chunk_raw.is_empty() {
-                            packed.entry(seq).or_default().extend_from_slice(&chunk_raw);
+                            packed
+                                .entry(seq)
+                                .or_default()
+                                .extend_from_slice(&chunk_raw);
                         }
                     }
                     expected_seq = seq.saturating_add(1);

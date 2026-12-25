@@ -3,11 +3,11 @@ use crate::{
     session::LiveSnapshot,
     stream::{DesktopMode, InterruptReason},
 };
+#[cfg(target_os = "macos")]
+use nanocode_tool_contracts::{ToolOutput, ToolOutputContent};
 use nanocode_tool_contracts::{
     Tool, ToolContext, ToolDefinition, ToolError, ToolInput, ToolResult, json_schema,
 };
-#[cfg(target_os = "macos")]
-use nanocode_tool_contracts::{ToolOutput, ToolOutputContent};
 #[cfg(target_os = "macos")]
 use nanocode_types::ImageDetail;
 #[cfg(target_os = "macos")]
@@ -308,10 +308,7 @@ impl Tool for DesktopTool {
                             _ => InterruptReason::UserEscape,
                         };
                         self.server.interrupt_now(reason);
-                        Ok(ToolOutput::text(format!(
-                            "Interrupted ({}).",
-                            reason.name()
-                        )))
+                        Ok(ToolOutput::text(format!("Interrupted ({}).", reason.name())))
                     }
                     ToolKind::Desktop => {
                         let action = value["action"]
@@ -353,10 +350,7 @@ impl Tool for DesktopTool {
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (input, session_id, turn_id, InterruptReason::UserEscape);
-                Err(
-                    "Native TURBO desktop control currently requires macOS ScreenCaptureKit."
-                        .into(),
-                )
+                Err("Native TURBO desktop control currently requires macOS ScreenCaptureKit.".into())
             }
         })
     }

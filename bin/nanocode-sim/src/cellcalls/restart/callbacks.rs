@@ -233,7 +233,10 @@ fn answers<'a>(
         };
         match (wanted.remove(&id), result) {
             (Some(None), Ok(value)) if value["output"] == "probe payload" => {}
-            (Some(Some(message)), Err(issue)) if issue == message => {}
+            (Some(Some(RETIRED)), Ok(value))
+                if value["output"] == RETIRED
+                    && value["structured_result"]["outcome"] == "unknown" => {}
+            (Some(Some(message)), Err(issue)) if message != RETIRED && issue == message => {}
             (expected, response) => {
                 return Err(format!(
                     "callback_replay: id {id} expected {expected:?}, got {response:?}"

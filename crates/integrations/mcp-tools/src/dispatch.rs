@@ -1010,23 +1010,23 @@ impl Dispatch {
                 .close_cause()
                 .map_or_else(|| error.to_string(), str::to_owned);
             let name = &server.name;
-            return ToolOutput::error(match error.effect() {
+            return match error.effect() {
                 McpCallEffect::Unsent if !resent => {
                     held = Some(Arc::clone(&running));
                     resent = true;
                     continue;
                 }
-                McpCallEffect::Unsent => {
-                    format!("MCP server `{name}` never received `{tool}` (sent twice): {error}")
-                }
-                McpCallEffect::Refused(reason) => format!(
+                McpCallEffect::Unsent => ToolOutput::error(format!(
+                    "MCP server `{name}` never received `{tool}` (sent twice): {error}"
+                )),
+                McpCallEffect::Refused(reason) => ToolOutput::error(format!(
                     "MCP server `{name}` refused `{tool}`: {}",
                     reason.unwrap_or_else(|| error.to_string())
-                ),
-                McpCallEffect::Unauthorized => {
-                    format!("MCP server `{name}` rejected the credentials for `{tool}`: {error}")
-                }
-                McpCallEffect::Unknown => match error {
+                )),
+                McpCallEffect::Unauthorized => ToolOutput::error(format!(
+                    "MCP server `{name}` rejected the credentials for `{tool}`: {error}"
+                )),
+                McpCallEffect::Unknown => ToolOutput::outcome_unknown(match error {
                     McpCallError::Timeout(limit) => format!(
                         "MCP server `{name}` did not answer `{tool}` within {:.1} seconds; cancellation was sent and the outcome is unknown, so it was not retried",
                         limit.as_secs_f64()
@@ -1034,8 +1034,8 @@ impl Dispatch {
                     _ => format!(
                         "MCP server `{name}` call to `{tool}` failed: {cause}; the outcome is unknown, so it was not retried"
                     ),
-                },
-            });
+                }),
+            };
         }
     }
 
@@ -2477,6 +2477,10 @@ server.serve_forever()
                 if method == "tools/call" {
                     let output = call(&dispatch, "mcp__remote__echo", json!({"text":"test"})).await;
                     assert!(!output.success);
+                    assert_eq!(
+                        output.structured_result()["outcome"] == "unknown",
+                        !next.starts_with('4')
+                    );
                     text(&output)
                 } else {
                     let output = run(&dispatch, json!({"op":"search","query":"echo"})).await;

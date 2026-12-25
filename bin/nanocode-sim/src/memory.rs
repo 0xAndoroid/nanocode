@@ -53,20 +53,8 @@ const KEEP_TASKS_PER_SESSION: u64 = 1;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
 const HOST_LIMITS: [&str; 14] = [
-    "PREFIX",
-    "CACHE_KEY",
-    "CACHE_FLOOR",
-    "WIRE_REBUILD",
-    "REPLAY",
-    "BUDGET",
-    "WRITE",
-    "REOPEN",
-    "FLAT",
-    "BUILD",
-    "SLOPE",
-    "TAIL",
-    "REPARSE",
-    "LEAK",
+    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "SLOPE", "TAIL",
+    "REPARSE", "LEAK",
 ];
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -407,7 +395,10 @@ impl Gated {
     const fn gated(&self) -> bool {
         matches!(
             self.verdict,
-            Verdict::Full | Verdict::Retained | Verdict::Limits | Verdict::Peak
+            Verdict::Full
+                | Verdict::Retained
+                | Verdict::Limits
+                | Verdict::Peak
         )
     }
 
@@ -712,10 +703,7 @@ pub fn main(args: &[String]) -> ExitCode {
             .any(|(_, _, entry)| entry.is_some_and(|entry| std::ptr::eq(entry, only)))
         {
             failed += 1;
-            println!(
-                "{:<14} ERROR no backend/mode runs this line: {}",
-                only.combo, only.line
-            );
+            println!("{:<14} ERROR no backend/mode runs this line: {}", only.combo, only.line);
         }
     }
     for (backend, mode, entry) in runs {
@@ -807,7 +795,9 @@ impl MemoryMutation {
             && entry.gated()
             && entry.peak.is_some()
             && entry.case.reopen.is_none();
-        let referring = entry.verdict == Verdict::Report && entry.case.budget.is_some() && false;
+        let referring = entry.verdict == Verdict::Report
+            && entry.case.budget.is_some()
+            && false;
         let gates_reopen = entry.combo == "claude/gates_reopen" && entry.gated();
         match self {
             Self::None => peaked || referring || gates_reopen,
@@ -842,20 +832,30 @@ impl MemoryMutation {
                     && entry.gated()
                     && entry.profiled("tools")
             }
-            Self::SharedPrefixCacheKey => entry.combo == "codex/paged" && entry.gated(),
+            Self::SharedPrefixCacheKey => {
+                entry.combo == "codex/paged" && entry.gated()
+            }
         }
     }
 
     const fn longest(self) -> bool {
-        matches!(self, Self::FirstTurnRehydrates | Self::AdmittedRunsUnjoined)
+        matches!(
+            self,
+            Self::FirstTurnRehydrates
+                | Self::AdmittedRunsUnjoined
+                )
     }
 
     const fn watched(self) -> &'static [&'static str] {
         match self {
-            Self::None | Self::StepTransientAlloc | Self::ContentsCopied => &[],
+            Self::None
+            | Self::StepTransientAlloc
+            | Self::ContentsCopied => &[],
             Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
-            Self::FirstTurnRehydrates => &["REOPEN", "FLAT", "BUDGET"],
+            Self::FirstTurnRehydrates => {
+                &["REOPEN", "FLAT", "BUDGET"]
+            }
             Self::BufferRequestBody
             | Self::AdmittedRunsUnjoined
             | Self::GatesInputCopied
@@ -875,7 +875,9 @@ impl MemoryMutation {
             | Self::ResumableReadsHistory
             | Self::CommittedKeysOwned
             | Self::GatesInputCopied => ClaudeMutation::None,
-            Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
+            Self::FirstTurnRehydrates => {
+                ClaudeMutation::FirstTurnRehydratesConversation
+            }
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
             Self::WireTypedKept => ClaudeMutation::WireTypedKept,
@@ -899,9 +901,7 @@ impl MemoryMutation {
 
     const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
         match self {
-            Self::SharedPrefixCacheKey => {
-                nanocode_backend_codex::sim::Mutation::SharedPrefixCacheKey
-            }
+            Self::SharedPrefixCacheKey => nanocode_backend_codex::sim::Mutation::SharedPrefixCacheKey,
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
@@ -1429,6 +1429,8 @@ struct Stores {
     largest: Arc<AtomicU64>,
 }
 
+
+
 impl Stores {
     async fn open(
         backend: &Backend,
@@ -1487,14 +1489,16 @@ impl Stores {
         })
     }
 
+
     fn largest_write(&self) -> u64 {
         self.largest.load(Ordering::Acquire)
     }
 
-    async fn flush(&mut self) -> Result<(), String> {
-        Ok(())
-    }
+    async fn flush(&mut self) -> Result<(), String> { Ok(()) }
 }
+
+
+
 
 async fn run(
     backend: &Backend,
@@ -1524,7 +1528,11 @@ async fn run(
     let reparsed = nanocode::claude::sim::records_reparsed();
     let wire_rebuilds_before = nanocode::claude::sim::wire_rebuilds();
     let marks = marks(mode, options.turns, options.compact, options.seed);
-    let total = options.turns + u64::from(matches!(mode.reopen, Reopen::Marks));
+    let total = options.turns
+        + u64::from(matches!(
+            mode.reopen,
+            Reopen::Marks
+        ));
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
     for turn in 0..total {
         let start = Heap::reset_peak();
@@ -1634,6 +1642,7 @@ fn marks(mode: &Mode, turns: u64, compact: Option<u64>, seed: u64) -> Vec<u64> {
     );
     marks
 }
+
 
 async fn reopened(
     runtime: &Nanocode,
@@ -2384,9 +2393,7 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
-static GATE_FACTS: std::sync::LazyLock<
-    nanocode_sync::Atom<Option<Arc<nanocode_gates::GateFacts>>>,
-> = std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
+static GATE_FACTS: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<nanocode_gates::GateFacts>>>> = std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
 
 const SIM_HOME: &str = "/sim-home";
 const SIM_WORKSPACE: &str = "/sim-workspace";
@@ -2674,7 +2681,6 @@ impl Sql for Measured {
                 });
             }
         }
-        self.lite
-            .stream(access, settle, operation, statements, sink)
+        self.lite.stream(access, settle, operation, statements, sink)
     }
 }

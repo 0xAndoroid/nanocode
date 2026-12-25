@@ -210,7 +210,8 @@ impl Files {
             .collect(&self.roots)
             .await
             .map_err(|failure| format!("collect the workspace's blobs: {failure}"))?;
-        self.collected.fetch_add(collected as u64, Ordering::AcqRel);
+        self.collected
+            .fetch_add(collected as u64, Ordering::AcqRel);
         self.marked
             .fetch_add(self.gates.reads().gate_bytes - before, Ordering::AcqRel);
         Ok(())
@@ -1331,12 +1332,7 @@ fn judge_collected(
     if released > 0 {
         run.cover("workspace_root_released");
     }
-    judge_held(
-        run,
-        shared,
-        &BTreeSet::new(),
-        "after a compaction that retained no reads",
-    );
+    judge_held(run, shared, &BTreeSet::new(), "after a compaction that retained no reads");
     Ok(())
 }
 

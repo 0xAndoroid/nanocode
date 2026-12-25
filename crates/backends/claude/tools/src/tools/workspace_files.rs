@@ -358,8 +358,7 @@ impl ClaudeWorkspaceFiles {
                     .lines()
                     .map(|line| line.map_err(|e| format!("read: {e}")))
                     .chain(trailing.then(|| Ok(String::new()))))
-            },
-        );
+            });
         let (text, whole) = read?;
         let paged = input
             .get("limit")

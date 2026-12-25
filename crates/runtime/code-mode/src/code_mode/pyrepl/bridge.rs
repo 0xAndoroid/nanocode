@@ -765,7 +765,7 @@ fn mcp_call_name(dispatch: &Value) -> Option<String> {
     Some(name.to_owned())
 }
 
-fn mcp_status_result(success: bool, transport_uncertain: bool, structured: &Value) -> Value {
+fn mcp_status_result(success: bool, structured: &Value) -> Value {
     if success {
         return Value::Null;
     }
@@ -774,28 +774,13 @@ fn mcp_status_result(success: bool, transport_uncertain: bool, structured: &Valu
         .and_then(|content| content.get("outcome"))
         .or_else(|| structured.get("outcome"))
         .and_then(Value::as_str);
-    if transport_uncertain || outcome == Some("unknown") {
+    if outcome == Some("unknown") {
         json!({"outcome_unknown": true})
     } else if outcome == Some("committed_result_unavailable") {
         json!({"outcome": "committed_result_unavailable"})
     } else {
         Value::Null
     }
-}
-
-fn dispatch_uncertain(text: &str, structured: &Value) -> bool {
-    if structured["isError"] == true && structured["content"].is_array() {
-        return false;
-    }
-    text.contains("outcome unknown")
-        || text.contains("outcome is unknown")
-        || text.contains("unknown outcome")
-        || text.contains("outcomes as unknown")
-        || text.contains("brain callback's result was not sent")
-        || text.starts_with("failed to encode MCP tool result:")
-        || text == "aborted"
-        || text == "channel closed"
-        || text == crate::remote::BRAIN_DISCONNECTED
 }
 
 struct InFlightOutcome<S> {
@@ -1300,10 +1285,9 @@ where
 
         let success = output.success;
         let completion = if route == NestedToolRoute::McpDispatch {
-            let transport_uncertain = !success && dispatch_uncertain(&text_output, &structured);
-            let disposition = mcp_status_result(success, transport_uncertain, &structured);
-            let transport_uncertain =
-                transport_uncertain || (admission.is_some() && !disposition.is_null());
+            let disposition = mcp_status_result(success, &structured);
+            let transport_uncertain = (!success && structured["outcome"] == "unknown")
+                || (admission.is_some() && !disposition.is_null());
             let status = mcp_name.map(|name| {
                 status_call(
                     call_id,
@@ -1490,7 +1474,10 @@ mod tests {
                     if input["query"] == "disconnect"
                         || input["arguments"]["failure"] == "transport"
                     {
-                        return ToolOutput::error("channel closed");
+                        return ToolOutput::outcome_unknown("channel closed");
+                    }
+                    if input["arguments"]["failure"] == "failed" {
+                        return ToolOutput::error("the outcome is unknown");
                     }
                     if let Some(outcome) = input["arguments"]["failure"].as_str() {
                         return ToolOutput::error("private error").with_structured_result(json!({

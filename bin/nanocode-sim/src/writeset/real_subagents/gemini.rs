@@ -52,11 +52,7 @@ fn answered(contents: &[Value]) -> bool {
     contents
         .last()
         .and_then(|last| last["parts"].as_array())
-        .is_some_and(|parts| {
-            parts
-                .iter()
-                .any(|part| part.get("functionResponse").is_some())
-        })
+        .is_some_and(|parts| parts.iter().any(|part| part.get("functionResponse").is_some()))
 }
 
 fn served(status: nanocode_http::types::StatusCode, text: String) -> nanocode::http::Response {

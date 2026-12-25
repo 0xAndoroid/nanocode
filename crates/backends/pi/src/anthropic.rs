@@ -1078,6 +1078,7 @@ pub(crate) async fn stream(
             call.retry_cut().await?;
             continue;
         }
+
         return state.finish();
     }
 }

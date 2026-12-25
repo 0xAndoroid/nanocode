@@ -5,11 +5,12 @@ use nanocode_agent_core::backend::{DurableTurns, TurnEnding};
 use super::{AgentRuntime, catalog_error};
 use crate::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, NanocodeError, PromptRequest,
-    durability::{StoreError, TurnStatus, facts::COMPLETION_REQUEST_PREFIX},
+    durability::{StoreError, TurnStatus},
     input::Prompt,
     session_log::{TurnRecord, TurnState},
     turn_log::TurnLog,
 };
+use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
 
 fn gate_error(error: StoreError) -> NanocodeError {
     NanocodeError::Backend {

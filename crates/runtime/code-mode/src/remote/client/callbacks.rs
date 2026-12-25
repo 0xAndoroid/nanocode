@@ -7,10 +7,14 @@ use super::{
     Adoptions, CallbackState, CellReceipts, Client, CodeModeHostError, Frame, HostFuture, Receipts,
     RemoteDelivery, RemoteLink, error, origin,
 };
-use crate::remote::{
-    answer_key,
-    callbacks::{MAX_BUFFERED_FRAMES, REFUSED, RETIRED},
-    wire::BATCH_OUTPUT_FLOOR,
+use crate::{
+    ToolOutput,
+    remote::{
+        answer_key,
+        callbacks::{MAX_BUFFERED_FRAMES, REFUSED, RETIRED},
+        encode_output,
+        wire::BATCH_OUTPUT_FLOOR,
+    },
 };
 
 const FENCES: usize = BATCH_OUTPUT_FLOOR / size_of::<u64>();
@@ -58,7 +62,8 @@ struct Reply {
 enum Queue {
     Reply(Arc<Signal>, Arc<Reply>),
     Once(Arc<Signal>, Arc<Slot<(Frame, Reservation)>>, RemoteDelivery),
-    Status(&'static str),
+    Refused,
+    Retired,
 }
 
 pub(super) struct Invocation {
@@ -131,15 +136,15 @@ impl Callbacks {
             return Err(error("callback status queue exhausted"));
         }
         if self.seen.len() >= FENCES || !self.seen.insert(id) {
-            self.queued.insert(id, Queue::Status(RETIRED));
+            self.queued.insert(id, Queue::Retired);
             return Ok(None);
         }
         let Some(state) = self.origins.get_mut(key) else {
-            self.queued.insert(id, Queue::Status(RETIRED));
+            self.queued.insert(id, Queue::Retired);
             return Ok(None);
         };
         let Some((slot, input)) = budget else {
-            self.queued.insert(id, Queue::Status(REFUSED));
+            self.queued.insert(id, Queue::Refused);
             return Ok(None);
         };
         state.admitted = true;
@@ -315,17 +320,17 @@ impl Client {
         self.callbacks.read(|book| book.live.contains_key(&id))
     }
 
-    pub(super) fn cancel_callback(&self, id: u64, status: Option<&'static str>) {
+    pub(super) fn cancel_callback(&self, id: u64, retired: bool) {
         let removed = self.callbacks.update(|book| {
             if book.seen.len() < FENCES {
                 book.seen.insert(id);
             }
-            if let Some(message) = status {
+            if retired {
                 let removed = book.live.remove(&id)?;
                 book.queued.remove(&id);
                 book.sent.retain(|sent| *sent != id);
                 if book.queued.len() < MAX_BUFFERED_FRAMES {
-                    book.queued.insert(id, Queue::Status(message));
+                    book.queued.insert(id, Queue::Retired);
                 }
                 Some(removed)
             } else {
@@ -416,7 +421,7 @@ impl Client {
             )
         } else {
             let Some(bytes) = self.delivery.try_reserve(bytes as u64) else {
-                self.cancel_callback(id, Some(RETIRED));
+                self.cancel_callback(id, true);
                 return;
             };
             Queue::Once(stop, Arc::new(Slot::new(Some((frame, bytes)))), delivery)
@@ -452,13 +457,15 @@ impl Client {
                         .ok_or_else(|| error("callback result already sent"))?;
                     (stop, frame, delivery, None, Some(charge))
                 }
-                Queue::Status(message) => {
+                status @ (Queue::Refused | Queue::Retired) => {
+                    let result = if matches!(status, Queue::Retired) {
+                        Ok(encode_output(ToolOutput::outcome_unknown(RETIRED))?)
+                    } else {
+                        Err(REFUSED.into())
+                    };
                     return link
                         .send(
-                            vec![Frame::CallbackResult {
-                                id,
-                                result: Err(message.into()),
-                            }],
+                            vec![Frame::CallbackResult { id, result }],
                             RemoteDelivery::Durable,
                         )
                         .await;

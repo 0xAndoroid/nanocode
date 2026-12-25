@@ -217,10 +217,7 @@ mod tests {
         let one_mib = 1024 * 1024;
         let sizes_21 = vec![one_mib; 21];
         assert_eq!(ImageWindow::CLAUDE.evicted_sizes(&sizes_21), 11);
-        assert_eq!(
-            ImageWindow::CLAUDE_LONG_CONTEXT.evicted_sizes(&sizes_21),
-            11
-        );
+        assert_eq!(ImageWindow::CLAUDE_LONG_CONTEXT.evicted_sizes(&sizes_21), 11);
 
         for count in 22..=31 {
             let sizes = vec![one_mib; count];

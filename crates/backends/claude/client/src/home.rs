@@ -272,7 +272,7 @@ impl ClaudeHomeLogin {
         login::start(ClaudeSubscription::home_account(home, name)?, true).await
     }
 
-    pub const fn requires_paste(&self) -> bool {
+    pub fn requires_paste(&self) -> bool {
         self.callback.is_none()
     }
 
@@ -449,9 +449,12 @@ impl HomeFirst {
         }
     }
 
-    async fn members(&self) -> Result<Option<Arc<HomeMembers>>, ClaudeAuthUnavailable> {
-        let current = self.accounts.get();
-        let host = &self.home;
+    async fn members(
+        host: &Arc<HomeHost>,
+        accounts: &Atom<HomeAccounts>,
+        only: Option<(&str, &Opened)>,
+    ) -> Result<Option<Arc<HomeMembers>>, ClaudeAuthUnavailable> {
+        let current = accounts.get();
         let (path, known) = (host.path.clone(), current.revision);
         let scanned =
             nanocode_platform::spawn_blocking(move || HomeHost::signed_in_keys(&path, known))
@@ -463,15 +466,22 @@ impl HomeFirst {
                         host.path.display()
                     ))
                 })?;
-        let Some((revision, keys)) = scanned else {
+        let Some((revision, mut keys)) = scanned else {
             return Ok(current.members.clone());
         };
+        if let Some((only, _)) = only {
+            keys.retain(|key| key == only);
+        }
         let members = match &current.members {
             _ if keys.is_empty() => None,
             Some(members) if members.keys == keys => Some(Arc::clone(members)),
-            _ => Some(Arc::new(HomeMembers::new(host, keys, None)?)),
+            _ => Some(Arc::new(HomeMembers::new(
+                host,
+                keys,
+                only.map(|(_, opened)| opened),
+            )?)),
         };
-        self.accounts.set(HomeAccounts {
+        accounts.set(HomeAccounts {
             revision: Some(revision),
             members: members.clone(),
         });
@@ -554,38 +564,8 @@ impl HomeOnly {
     }
 
     async fn members(&self) -> Result<Option<Arc<HomeMembers>>, ClaudeAuthUnavailable> {
-        let current = self.accounts.get();
-        let (path, known) = (self.home.path.clone(), current.revision);
-        let scanned =
-            nanocode_platform::spawn_blocking(move || HomeHost::signed_in_keys(&path, known))
-                .await
-                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?
-                .map_err(|error| {
-                    ClaudeAuthUnavailable::new(format!(
-                        "{} is unreadable: {error}",
-                        self.home.path.display()
-                    ))
-                })?;
-        let Some((revision, mut keys)) = scanned else {
-            return Ok(current.members.clone());
-        };
-        if let Some(wanted) = &self.key {
-            keys.retain(|key| key == wanted);
-        }
-        let members = match &current.members {
-            _ if keys.is_empty() => None,
-            Some(members) if members.keys == keys => Some(Arc::clone(members)),
-            _ => Some(Arc::new(HomeMembers::new(
-                &self.home,
-                keys,
-                self.key.as_ref().map(|_| &self.opened),
-            )?)),
-        };
-        self.accounts.set(HomeAccounts {
-            revision: Some(revision),
-            members: members.clone(),
-        });
-        Ok(members)
+        let only = self.key.as_deref().zip(Some(&self.opened));
+        HomeFirst::members(&self.home, &self.accounts, only).await
     }
 
     fn known(&self) -> Option<Arc<HomeMembers>> {
@@ -699,7 +679,7 @@ pub async fn claude_home_access_token_at(
 impl ClaudeAuthProvider for HomeFirst {
     fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
         Box::pin(async move {
-            if let Some(members) = self.members().await? {
+            if let Some(members) = Self::members(&self.home, &self.accounts, None).await? {
                 match members.pool.headers().await {
                     Ok(headers) => return Ok(headers),
                     Err(error) if members.signed_in().await => return Err(error),
@@ -746,7 +726,8 @@ impl ClaudeAuthProvider for HomeFirst {
 
     fn account(&self) -> ClaudeAuthFuture<'_, Option<String>> {
         Box::pin(async move {
-            match self.members().await.ok().flatten() {
+            let members = Self::members(&self.home, &self.accounts, None).await;
+            match members.ok().flatten() {
                 Some(members) => members.account(),
                 None => self.fallback.account().await,
             }

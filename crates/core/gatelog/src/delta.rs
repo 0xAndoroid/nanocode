@@ -42,11 +42,7 @@ pub(crate) fn encode_next(
     record: &[u8],
     known_plain: Option<(u8, &[u8])>,
 ) -> Delta {
-    let held = if whole {
-        None
-    } else {
-        windows.get(&session_key)
-    };
+    let held = if whole { None } else { windows.get(&session_key) };
     let previous = held
         .as_ref()
         .filter(|window| window.seq.checked_add(1) == Some(seq))
@@ -250,8 +246,8 @@ pub fn encode(
             gate.seq
         );
     }
-    let use_window =
-        crate::formats::gate_delta_default() >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION);
+    let use_window = crate::formats::gate_delta_default()
+        >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION);
     let build_row = |mark: u8, frame: Vec<u8>| -> Vec<u8> {
         let mut row = Vec::with_capacity(frame.len() + 56);
         row.extend_from_slice(&[mark, gate.version, gate.flags, gate.level]);

@@ -18,10 +18,10 @@ use nanocode_durability_core::{
     OwnedState, OwnerId, OwnerToken, StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
 };
 use nanocode_subagents::{
-    AgentDirectoryEntry, AgentId, AgentStartReport, AgentStatus, AgentTask, BoardAgents,
-    Coordination, DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_ROLE,
-    HostedView, MessagePriority, MessagePurpose, Registry, ScopedAgentUpdate, SubagentControl,
-    SubagentPool,
+    BoardAgents,
+    AgentDirectoryEntry, AgentId, AgentStartReport, AgentStatus, AgentTask, Coordination,
+    DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_ROLE, HostedView,
+    MessagePriority, MessagePurpose, Registry, ScopedAgentUpdate, SubagentControl, SubagentPool,
 };
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_turnlog::{LogHost, MemoryLog};
@@ -1714,9 +1714,7 @@ fn read_by_model(
     }
     let started = serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN});
     let completed = match carried_in_request {
-        true => {
-            serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN, "tool_results": [call]})
-        }
+        true => serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN, "tool_results": [call]}),
         false => serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN}),
     };
     publish(publisher, AgentEventKind::ToolResult, &result)?;
@@ -2310,7 +2308,10 @@ async fn restore_kept(
 
 const PLAIN_FINAL_SESSION: &str = "plain-final";
 
-async fn plain_final_message_accepted(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
+async fn plain_final_message_accepted(
+    shape: &Shape,
+    ledger: &Arc<Ledger>,
+) -> Result<(), String> {
     let poll = Duration::from_millis(shape.script.step_latency_ms_min);
     let cases = [
         (
@@ -2354,10 +2355,9 @@ async fn plain_final_message_accepted(shape: &Shape, ledger: &Arc<Ledger>) -> Re
         .map_err(|error| format!("start_agents for {session_id} failed: {error}"))?
         .into_iter()
         .map(|report| report.agent_id)
-        .collect::<Vec<_>>()[..] else {
-            return Err(format!(
-                "start_agents for {session_id} returned unexpected count"
-            ));
+        .collect::<Vec<_>>()[..]
+        else {
+            return Err(format!("start_agents for {session_id} returned unexpected count"));
         };
         let status = loop {
             let listed = registry

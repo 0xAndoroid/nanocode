@@ -91,9 +91,8 @@ fn hosted(seed: u64, clock: &Clock, (wrapped, routed): (bool, bool)) -> Result<(
         (true, true) => "native routed",
         (false, true) => "embedded routed",
     };
-    let tools = tools.with_default_effect_gate(
-        Arc::clone(&effects) as Arc<dyn nanocode_tool_runtime::effects::EffectGate>
-    );
+    let tools = tools
+        .with_default_effect_gate(Arc::clone(&effects) as Arc<dyn nanocode_tool_runtime::effects::EffectGate>);
     let builtin = [READ, EXTERNAL]
         .map(|name| {
             Arc::new(nanocode_tool_runtime::FunctionTool::new(

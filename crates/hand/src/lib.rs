@@ -79,55 +79,5 @@ pub fn tools_with(
     Ok(combined)
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub fn connect(
-    url: impl Into<String>,
-    token: impl Into<String>,
-    directory: impl Into<std::path::PathBuf>,
-    context: std::sync::Arc<SessionContext>,
-) -> Result<Hand, HandError> {
-    connect_with(url, token, directory, HandFiles::Machine, context)
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub fn connect_with(
-    url: impl Into<String>,
-    token: impl Into<String>,
-    directory: impl Into<std::path::PathBuf>,
-    files: HandFiles,
-    context: std::sync::Arc<SessionContext>,
-) -> Result<Hand, HandError> {
-    let directory = directory.into();
-    let tools = tools_with(directory.clone(), files, std::sync::Arc::clone(&context))?;
-    Ok(Hand::connect(url, token, tools, context)
-        .raise_open_file_limit()
-        .directory(directory))
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub fn listen(
-    address: std::net::SocketAddr,
-    token: impl Into<String>,
-    directory: impl Into<std::path::PathBuf>,
-    context: std::sync::Arc<SessionContext>,
-) -> Result<Hand, HandError> {
-    listen_with(address, token, directory, HandFiles::Machine, context)
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub fn listen_with(
-    address: std::net::SocketAddr,
-    token: impl Into<String>,
-    directory: impl Into<std::path::PathBuf>,
-    files: HandFiles,
-    context: std::sync::Arc<SessionContext>,
-) -> Result<Hand, HandError> {
-    let directory = directory.into();
-    let tools = tools_with(directory.clone(), files, std::sync::Arc::clone(&context))?;
-    Ok(Hand::listen(address, token, tools, context)
-        .raise_open_file_limit()
-        .directory(directory))
-}
-
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;

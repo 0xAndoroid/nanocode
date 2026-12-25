@@ -174,10 +174,7 @@ impl Journals {
             let Some(&(owner, fence)) = heads.get(state.as_str()) else {
                 continue;
             };
-            if !JOURNAL_SUFFIXES
-                .iter()
-                .any(|suffix| state.ends_with(suffix))
-            {
+            if !JOURNAL_SUFFIXES.iter().any(|suffix| state.ends_with(suffix)) {
                 continue;
             }
             let head = (owner.to_owned(), fence.to_owned());

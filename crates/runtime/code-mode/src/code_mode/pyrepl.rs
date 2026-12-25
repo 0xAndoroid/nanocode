@@ -816,10 +816,6 @@ mod native {
         for (name, value) in extra_env {
             set(&mut env_map, name.clone(), value.clone());
         }
-        env_map.retain(|(key, _)| !env_key_eq(key, OsStr::new("NANOCODE_TOOL_TIMEOUT_MAX_MS")));
-        if let Some(ms) = session_context.bash_timeout_ms() {
-            env_map.push(("NANOCODE_TOOL_TIMEOUT_MAX_MS".into(), ms.to_string().into()));
-        }
         set(
             &mut env_map,
             OsString::from("PYREPL_LEASE"),

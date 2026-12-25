@@ -310,7 +310,10 @@ impl RemoteLink for RetireLink {
                     }
                     RemoteFrame::CallbackResult { result, .. } => {
                         self.counts.callback_results.fetch_add(1, Ordering::SeqCst);
-                        if result.is_err() {
+                        if result
+                            .as_ref()
+                            .is_ok_and(|value| value["structured_result"]["outcome"] == "unknown")
+                        {
                             self.counts.callback_retires.fetch_add(1, Ordering::SeqCst);
                         }
                     }

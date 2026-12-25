@@ -1,10 +1,10 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
+use nanocode_agent_core::{NanocodeError, Result};
 use crate::durability_rt::facts::{
     Decision, Fact, FactLog, FoldError, Folded, ForkPolicy, Input, InputKind, OwnedFact,
     PackSource, commit_fact_with, fold_facts,
 };
-use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_sync::{future, mpsc, oneshot};
 
 use super::fold::ClaudeFold;
@@ -783,10 +783,7 @@ impl ClaudeFacts {
             .await?
     }
 
-    pub(crate) async fn holds(
-        &self,
-        input: crate::durability_rt::facts::InputKind,
-    ) -> Result<bool> {
+    pub(crate) async fn holds(&self, input: crate::durability_rt::facts::InputKind) -> Result<bool> {
         self.run(move |owner| {
             Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
         })

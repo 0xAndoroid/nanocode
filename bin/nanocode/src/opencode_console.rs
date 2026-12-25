@@ -46,9 +46,7 @@ impl Tokens {
     }
 
     fn fresh(&self) -> bool {
-        self.expires_ms
-            .saturating_sub(nanocode_platform::unix_millis())
-            > u64::try_from(REFRESH_AHEAD.as_millis()).unwrap_or(u64::MAX)
+        self.expires_ms.saturating_sub(nanocode_platform::unix_millis()) > u64::try_from(REFRESH_AHEAD.as_millis()).unwrap_or(u64::MAX)
     }
 }
 
@@ -56,10 +54,7 @@ fn read(path: &std::path::Path) -> Result<Option<Tokens>, String> {
     crate::custom_endpoint::saved(path)?
         .map(|text| {
             serde_json::from_str(&text).map_err(|error| {
-                format!(
-                    "{}: {error}; sign in again with nanocode login opencode",
-                    path.display()
-                )
+                format!("{}: {error}; sign in again with nanocode login opencode", path.display())
             })
         })
         .transpose()
@@ -81,10 +76,7 @@ async fn post(endpoint: &str, fields: Value) -> Result<Result<Value, String>, St
         .timeout(TIMEOUT)
         .header("accept", "application/json")
         .header("content-type", "application/json")
-        .header(
-            "user-agent",
-            concat!("nanocode/", env!("CARGO_PKG_VERSION")),
-        )
+        .header("user-agent", concat!("nanocode/", env!("CARGO_PKG_VERSION")))
         .body(body.to_string())
         .send()
         .await
@@ -161,10 +153,7 @@ impl DeviceLogin {
         let path = home.join(SAVED);
         loop {
             if nanocode_platform::unix_millis() >= self.expires_ms {
-                return Err(
-                    "the OpenCode sign-in code expired; run nanocode login opencode again"
-                        .to_owned(),
-                );
+                return Err("the OpenCode sign-in code expired; run nanocode login opencode again".to_owned());
             }
             nanocode_platform::sleep(self.interval).await;
             match post(
@@ -187,10 +176,7 @@ impl DeviceLogin {
                     return Err("the OpenCode sign-in was denied in the browser".to_owned());
                 }
                 Err(code) if code == "expired_token" => {
-                    return Err(
-                        "the OpenCode sign-in code expired; run nanocode login opencode again"
-                            .to_owned(),
-                    );
+                    return Err("the OpenCode sign-in code expired; run nanocode login opencode again".to_owned());
                 }
                 Err(code) => return Err(format!("OpenCode Console refused the sign-in: {code}")),
             }
@@ -330,9 +316,10 @@ impl Layer for ConsoleBearer {
                 .access()
                 .await
                 .map_err(|error| layer::Error::new(error).unsent(true))?;
-            let mut value =
-                nanocode_http::types::header::HeaderValue::from_str(&format!("Bearer {access}"))
-                    .map_err(|error| layer::Error::new(error.to_string()).unsent(true))?;
+            let mut value = nanocode_http::types::header::HeaderValue::from_str(&format!(
+                "Bearer {access}"
+            ))
+            .map_err(|error| layer::Error::new(error.to_string()).unsent(true))?;
             value.set_sensitive(true);
             request
                 .headers

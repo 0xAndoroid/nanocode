@@ -124,6 +124,7 @@ pub enum ToolOutputContent {
 
     InputFile {
         file_data: String,
+
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +219,13 @@ impl ToolOutput {
             event_text: None,
             json_text: None,
         }
+    }
+
+    #[must_use]
+    pub fn outcome_unknown(error: impl Into<String>) -> Self {
+        let message = error.into();
+        let result = serde_json::json!({"message": message, "outcome": "unknown"});
+        Self::error(message).with_structured_result(result)
     }
 
     #[must_use]

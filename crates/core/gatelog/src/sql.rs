@@ -925,10 +925,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
                     Ok(committed)
                 }
                 Layout::Sqlite(_) => {
-                    let claimed = self
-                        .claim_sqlite(session)
-                        .await
-                        .map_err(GateError::Backend)?;
+                    let claimed = self.claim_sqlite(session).await.map_err(GateError::Backend)?;
                     if claimed.last != expected.last || claimed.root != expected.root {
                         return Err(GateError::Fenced { head: claimed });
                     }

@@ -110,6 +110,7 @@ pub async fn run(
             );
         }
     }
+
     if timed_out {
         let secs = timeout_secs.unwrap_or(0.0);
         let secs_display = if (secs.fract()).abs() < f64::EPSILON {

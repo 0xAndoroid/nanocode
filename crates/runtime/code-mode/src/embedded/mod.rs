@@ -153,7 +153,7 @@ pub fn host_owned_name(name: &str) -> bool {
 
 #[must_use]
 pub fn tool_panicked() -> ToolOutput {
-    ToolOutput::error("aborted")
+    ToolOutput::outcome_unknown("aborted")
 }
 
 #[must_use]
