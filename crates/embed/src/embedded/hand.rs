@@ -28,6 +28,11 @@ impl fmt::Display for HandRefusal {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandEnded {
+    pub reason: String,
+}
+
 impl Hand {
     pub(super) fn runner(&self) -> nanocode::Runner {
         let runner = nanocode::Runner::connect(self.endpoint.as_str())
@@ -49,6 +54,11 @@ impl Session {
 
     pub(crate) fn hand_connected(&self) -> bool {
         self.executors().hand_connected()
+    }
+
+    pub fn hand_ended(&self) -> impl Future<Output = Option<HandEnded>> + Send + use<> + 'static {
+        let ended = self.host.runtime.runner_pool().replacement_ended();
+        async move { ended.await.map(|reason| HandEnded { reason }) }
     }
 
     pub(super) async fn require_hand(&self) -> Result<(), Error> {

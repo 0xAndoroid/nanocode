@@ -12,20 +12,22 @@ use nanocode_code_mode::{
     },
     sim::Mutation as CodeMode,
 };
-use nanocode_embed::embedded::{CompactionTicket, Error, HandRefusal, Session};
+use nanocode_embed::embedded::{CompactionTicket, Error, HandEnded, HandRefusal, Session};
 use nanocode_embed::sim::Mutation as Embed;
-use nanocode_sync::{Slot, mpsc};
+use nanocode_sync::{FutureExt, Slot, mpsc};
 use nanocode_tool_host::sim::Mutation as ToolHost;
 use nanocode_tool_runtime::remote::sim::Mutation as ToolRuntime;
 use stage::{
-    Call, Checked, Harness, Held, Kit, Machine, Move, REFUSED, Served, Shape, Stage, WITHIN,
-    prompt, require, same_prompt, same_request,
+    Call, Checked, Ending, Harness, Held, Kit, Machine, Move, REFUSED, Served, Shape, Stage,
+    WITHIN, prompt, require, same_prompt, same_request,
 };
 
 const ONE: &str = "hand-one";
 const TWO: &str = "hand-two";
 const THREE: &str = "hand-three";
 const LOSSES: usize = 8;
+const SPENT: Duration = Duration::from_millis(200);
+const KEPT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 enum Broken {
@@ -102,6 +104,14 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
     (
         "ended_hand_connected",
         &[Broken::CodeMode(CodeMode::EndedHandConnected)],
+    ),
+    (
+        "ended_only_by_failure",
+        &[Broken::ToolRuntime(ToolRuntime::EndedOnlyByFailure)],
+    ),
+    (
+        "ended_only_by_disconnect",
+        &[Broken::ToolRuntime(ToolRuntime::EndedOnlyByDisconnect)],
     ),
 ];
 
@@ -634,6 +644,164 @@ async fn named_once(harness: Harness) -> Checked {
     stage.close(session).await
 }
 
+async fn verdict(
+    what: &str,
+    ended: impl Future<Output = Option<HandEnded>>,
+) -> Checked<Option<String>> {
+    nanocode_platform::timeout(WITHIN, ended)
+        .await
+        .map(|ended| ended.map(|ended| ended.reason))
+        .map_err(|_| format!("{what} left the end of its hand pending"))
+}
+
+fn ended_with(what: &str, verdict: Option<String>, reason: &str) -> Checked {
+    require(verdict.as_deref() == Some(reason), || {
+        format!("{what} ended its hand with {verdict:?}, not {reason:?}")
+    })
+}
+
+fn let_go(what: &str, verdict: Option<String>) -> Checked {
+    require(verdict.is_none(), || {
+        format!("{what} reported a hand the engine ended: {verdict:?}")
+    })
+}
+
+async fn relayed(
+    stage: &Stage,
+    machine: &Machine,
+    reconnect_within: Option<Duration>,
+) -> Checked<(Served, stage::Relay, Session)> {
+    let kit = Kit {
+        reconnect_within,
+        ..Kit::default()
+    };
+    let mut hand = machine.serve_with(ONE, kit).await?;
+    let relay = hand.relay().await?;
+    let session = stage.open(&hand, None).await?;
+    Ok((hand, relay, session))
+}
+
+async fn ended_after_a_spent_redial() -> Checked {
+    let stage = Stage::new(Harness::Claude, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let (_hand, relay, session) = relayed(&stage, &machine, Some(SPENT)).await?;
+    let ended = session.hand_ended();
+    relay.shut();
+    relay.end(Ending::Closed);
+    ended_with(
+        "a close by the peer",
+        verdict("a close by the peer", ended).await?,
+        nanocode_code_mode::remote::PEER_CLOSED,
+    )?;
+    stage.close(session).await
+}
+
+async fn asked_after_the_end() -> Checked {
+    let stage = Stage::new(Harness::Claude, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let (_hand, relay, session) = relayed(&stage, &machine, None).await?;
+    let ended = session.hand_ended();
+    relay.end(Ending::Closed);
+    verdict("a close by the peer", ended).await?;
+    let asked_late = session.hand_ended().now_or_never().flatten();
+    ended_with(
+        "a hand asked about after it ended",
+        asked_late.map(|ended| ended.reason),
+        nanocode_code_mode::remote::PEER_CLOSED,
+    )?;
+    stage.close(session).await
+}
+
+async fn ended_by_a_refused_redial() -> Checked {
+    let stage = Stage::new(Harness::Claude, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let (_hand, relay, session) = relayed(&stage, &machine, Some(KEPT)).await?;
+    let elsewhere = Machine::new("elsewhere")?;
+    let other = elsewhere.serve(ONE).await?;
+    let ended = session.hand_ended();
+    relay.redirect(&other)?;
+    relay.end(Ending::Reset);
+    ended_with(
+        "a refused redial",
+        verdict("a refused redial", ended).await?,
+        nanocode_tool_runtime::remote::IDENTITY_CHANGED,
+    )?;
+    stage.close(session).await
+}
+
+async fn ended_without_a_redial() -> Checked {
+    let stage = Stage::new(Harness::Claude, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let (_hand, relay, session) = relayed(&stage, &machine, None).await?;
+    let ended = session.hand_ended();
+    relay.end(Ending::Closed);
+    ended_with(
+        "a hand without a redial",
+        verdict("a hand without a redial", ended).await?,
+        nanocode_code_mode::remote::PEER_CLOSED,
+    )?;
+    stage.close(session).await
+}
+
+async fn pending_across_a_redial() -> Checked {
+    let stage = Stage::new(Harness::Claude, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let (hand, relay, mut session) = relayed(&stage, &machine, Some(KEPT)).await?;
+    let mut ended = Box::pin(session.hand_ended());
+    relay.shut();
+    relay.end(Ending::Reset);
+    hand.unused().await?;
+    relay.open();
+    control(&stage, &mut session, &machine).await?;
+    require((&mut ended).now_or_never().is_none(), || {
+        "a redial that succeeded ended the hand".to_owned()
+    })?;
+    detach(&mut session).await?;
+    let_go(
+        "a detach after a redial",
+        verdict("a detach after a redial", ended).await?,
+    )?;
+    stage.close(session).await
+}
+
+async fn ended_by_the_session() -> Checked {
+    let stage = Stage::new(Harness::Claude, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    let ended = session.hand_ended();
+    detach(&mut session).await?;
+    let_go("a detach", verdict("a detach", ended).await?)?;
+    let_go(
+        "a session without a hand",
+        verdict("a session without a hand", session.hand_ended()).await?,
+    )?;
+    attach(&mut session, &machine.serve(TWO).await?).await?;
+    let ended = session.hand_ended();
+    stage.close(session).await?;
+    let_go("a close", verdict("a close", ended).await?)
+}
+
+async fn ended_hand_after_hand() -> Checked {
+    let stage = Stage::new(Harness::Claude, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    let first = session.hand_ended();
+    detach(&mut session).await?;
+    let hand = machine.serve(ONE).await?;
+    attach(&mut session, &hand).await?;
+    let second = session.hand_ended();
+    hand.lose(&session).await?;
+    let lost = verdict("the loss of the second hand", second).await?;
+    require(lost.is_some(), || {
+        "the loss of the second hand was not reported".to_owned()
+    })?;
+    let_go(
+        "the first hand, detached before the second was lost,",
+        verdict("the first hand", first).await?,
+    )?;
+    stage.close(session).await
+}
+
 async fn detach(session: &mut Session) -> Checked {
     session
         .detach_hand()
@@ -1071,6 +1239,25 @@ async fn check() -> Vec<String> {
     }
     if let Err(error) = notice_worker_survives_retry_error().await {
         wrong.push(format!("notice worker survives retry error: {error}"));
+    }
+    for (name, outcome) in [
+        (
+            "ended after a spent redial",
+            ended_after_a_spent_redial().await,
+        ),
+        (
+            "ended by a refused redial",
+            ended_by_a_refused_redial().await,
+        ),
+        ("ended without a redial", ended_without_a_redial().await),
+        ("pending across a redial", pending_across_a_redial().await),
+        ("ended by the session", ended_by_the_session().await),
+        ("ended hand after hand", ended_hand_after_hand().await),
+        ("asked after the end", asked_after_the_end().await),
+    ] {
+        if let Err(error) = outcome {
+            wrong.push(format!("hand ended, {name}: {error}"));
+        }
     }
     let checked = Harness::ALL.map(|harness| async move {
         let mut wrong = Vec::new();

@@ -13,7 +13,9 @@ use nanocode_embed::{
     },
     host::EmbedClients,
 };
+use nanocode_executor::{TcpListener, TcpStream};
 use nanocode_home::{Python, PythonLease, PythonWorker};
+use nanocode_io::AsyncWriteExt;
 use nanocode_sync::{Atom, Signal, oneshot, watch};
 use serde_json::{Value, json};
 
@@ -406,6 +408,54 @@ impl Machine {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ending {
+    Closed,
+    Reset,
+}
+
+const CLOSE_FRAME: [u8; 2] = [0x88, 0];
+
+pub(super) struct Relay {
+    open: watch::Sender<bool>,
+    endings: watch::Sender<Ending>,
+    hand: watch::Sender<SocketAddr>,
+    accepting: nanocode_executor::JoinHandle<()>,
+}
+
+fn address(endpoint: &str) -> Checked<SocketAddr> {
+    endpoint
+        .trim_start_matches("ws://")
+        .trim_end_matches('/')
+        .parse()
+        .map_err(|error| format!("{endpoint}: {error}"))
+}
+
+impl Relay {
+    pub(super) fn shut(&self) {
+        self.open.send_replace(false);
+    }
+
+    pub(super) fn open(&self) {
+        self.open.send_replace(true);
+    }
+
+    pub(super) fn end(&self, ending: Ending) {
+        self.endings.send_replace(ending);
+    }
+
+    pub(super) fn redirect(&self, hand: &Served) -> Checked {
+        self.hand.send_replace(address(&hand.endpoint)?);
+        Ok(())
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
+}
+
 impl Served {
     pub(super) fn link(&self) -> Hand {
         Hand {
@@ -416,6 +466,50 @@ impl Served {
             call_timeout: WITHIN,
             reconnect_within: self.reconnect_within,
         }
+    }
+
+    pub(super) async fn relay(&mut self) -> Checked<Relay> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|error| format!("relay: {error}"))?;
+        let listening = listener
+            .local_addr()
+            .map_err(|error| format!("relay: {error}"))?;
+        let open = watch::Sender::new(true);
+        let endings = watch::Sender::new(Ending::Reset);
+        let hand = watch::Sender::new(address(&self.endpoint)?);
+        let (door, ends, target) = (open.subscribe(), endings.clone(), hand.subscribe());
+        let accepting = nanocode_platform::spawn_task(async move {
+            while let Ok((mut brain, _)) = listener.accept().await {
+                if !*door.borrow() {
+                    continue;
+                }
+                let mut ended = ends.subscribe();
+                let target = *target.borrow();
+                nanocode_platform::spawn_task(async move {
+                    let Ok(mut hand) = TcpStream::connect(target).await else {
+                        return;
+                    };
+                    nanocode_sync::select! {
+                        _ = nanocode_io::copy_bidirectional(&mut brain, &mut hand) => return,
+                        _ = ended.changed() => {}
+                    }
+                    drop(hand);
+                    if *ended.borrow() == Ending::Closed
+                        && brain.write_all(&CLOSE_FRAME).await.is_ok()
+                    {
+                        let _ = nanocode_io::copy(&mut brain, &mut nanocode_io::sink()).await;
+                    }
+                });
+            }
+        });
+        self.endpoint = format!("ws://{listening}/");
+        Ok(Relay {
+            open,
+            endings,
+            hand,
+            accepting,
+        })
     }
 
     pub(super) fn stop(self) {

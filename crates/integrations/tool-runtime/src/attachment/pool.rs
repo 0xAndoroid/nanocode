@@ -668,6 +668,53 @@ impl RunnerPool {
             Self::executor_closed(entry.closed.clone()).await;
         }
     }
+    pub fn replacement_ended(
+        &self,
+    ) -> impl Future<Output = Option<String>> + Send + use<> + 'static {
+        use crate::remote::sim::{Mutation, mutated};
+        let watched = self.inner.state.read(|state| {
+            state
+                .executors
+                .iter()
+                .find(|(_, entry)| entry.mode == RemoteMode::Replace)
+                .map(|(name, entry)| {
+                    (
+                        name.clone(),
+                        Arc::clone(&entry.identity),
+                        entry.status.subscribe(),
+                        entry.closed.clone(),
+                    )
+                })
+        });
+        let pool = Arc::downgrade(&self.inner);
+        async move {
+            let (name, identity, mut status, closed) = watched?;
+            let status = status
+                .wait_for(|status| *status != RunnerStatus::Ready)
+                .await
+                .ok()?
+                .clone();
+            let held = pool.upgrade()?.state.read(|state| {
+                state
+                    .executors
+                    .get(&name)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.identity, &identity))
+            });
+            let ended = if mutated(Mutation::EndedOnlyByFailure) {
+                matches!(status, RunnerStatus::Failed(_))
+            } else if mutated(Mutation::EndedOnlyByDisconnect) {
+                status == RunnerStatus::Disconnected
+            } else {
+                held
+            };
+            ended.then(|| {
+                closed
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| crate::remote::LOCAL_CLOSED.to_owned())
+            })
+        }
+    }
 
     pub fn connect<'call>(
         &'call self,

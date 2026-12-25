@@ -4,7 +4,7 @@ mod compaction;
 mod foreground;
 mod hand;
 use foreground::Settlement;
-pub use hand::HandRefusal;
+pub use hand::{HandEnded, HandRefusal};
 pub use nanocode_home::foreground::{ForegroundKind, ForegroundReceipt};
 mod options;
 mod rewind;
