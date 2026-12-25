@@ -109,17 +109,27 @@ async fn persist_notice(
             policy.complete_step(operation, step, Value::Null).await?;
         } else {
             #[cfg(not(nanocode_gates_only))]
-            if policy.journals_continuation()
-                && let Err(error) = policy
-                    .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
-                    .await
-            {
-                if error.execution_policy_disposition()
-                    == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
-                {
-                    return Ok(Noticed::Retry);
+            if policy.journals_continuation() {
+                let loaded = state.load_stored(&snapshot.conversation.messages).await?;
+                let loaded_compacted =
+                    match state.load_stored(&snapshot.conversation.compacted).await {
+                        Ok(loaded_compacted) => loaded_compacted,
+                        Err(error) => {
+                            State::unload_stored(loaded);
+                            return Err(error);
+                        }
+                    };
+                let value = serde_json::to_value(&snapshot);
+                State::unload_stored(loaded);
+                State::unload_stored(loaded_compacted);
+                if let Err(error) = policy.checkpoint(value.map_err(provider_error)?).await {
+                    if error.execution_policy_disposition()
+                        == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
+                    {
+                        return Ok(Noticed::Retry);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
         }
     }

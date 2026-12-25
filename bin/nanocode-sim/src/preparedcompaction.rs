@@ -1602,6 +1602,55 @@ fn notices(seed: u64, store: Store) -> Checked<u64> {
     })
 }
 
+fn bounded_developer_notice(seed: u64) -> Checked<u64> {
+    run(seed, "bounded developer notice".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Bounded, false);
+        run.act("open", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            session
+                .agent
+                .downgrade()
+                .append_developer_notice(
+                    "Runner hand-one status: Ready.".to_owned(),
+                    Some("Runner ".to_owned()),
+                )
+                .await
+                .ok_or("session stopped before first notice")?
+                .map_err(|error| format!("first developer notice: {error}"))?;
+            session.turn("p1", "").await?;
+            let body = parsed(&wire.last(false)?)?;
+            require(
+                body["messages"]
+                    .to_string()
+                    .contains("Runner hand-one status: Ready."),
+                || "first developer notice was not delivered".to_owned(),
+            )?;
+            session
+                .agent
+                .downgrade()
+                .append_developer_notice(
+                    "Runner hand-two status: Ready.".to_owned(),
+                    Some("Runner ".to_owned()),
+                )
+                .await
+                .ok_or("session stopped before second notice")?
+                .map_err(|error| format!("second developer notice: {error}"))?;
+            session.turn("p2", "").await?;
+            let body = parsed(&wire.last(false)?)?;
+            require(
+                body["messages"]
+                    .to_string()
+                    .contains("Runner hand-two status: Ready."),
+                || "second developer notice was not delivered".to_owned(),
+            )?;
+            session.close().await
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
 fn summarized_notice(seed: u64) -> Checked<u64> {
     run(seed, "summarized notice".to_owned(), |run| {
         let wire = Wire::new(seed.is_multiple_of(2));
@@ -2566,7 +2615,7 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 65] = [
+    let cases: [(&str, Checked<u64>); 66] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2632,6 +2681,10 @@ pub(crate) fn run_checks(
         (
             "notices in an unloaded history",
             notices(seed, Store::Bounded),
+        ),
+        (
+            "developer notice in an unloaded history",
+            bounded_developer_notice(seed),
         ),
         (
             "race with a turn's end",
