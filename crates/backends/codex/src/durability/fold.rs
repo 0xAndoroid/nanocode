@@ -1399,8 +1399,6 @@ impl CodexFold {
         {
             reasoning.compacted();
         }
-        let earlier = earlier
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ForegroundForgetsInstall));
         if let Some(installed) = installed.or(earlier) {
             self.last_compaction = Some(installed);
         }

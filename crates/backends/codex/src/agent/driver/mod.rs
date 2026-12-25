@@ -1903,10 +1903,6 @@ fn requires_reopen_after_turn<T>(provider_requires_stop: bool, outcome: &Result<
 
 pub(super) fn error_requires_stop(error: &NanocodeError) -> bool {
     match error {
-        NanocodeError::CompactionFailed {
-            requires_session_stop,
-            ..
-        } => *requires_session_stop,
         NanocodeError::Shutdown(source) => error_requires_stop(source),
         _ => error
             .responses_error()

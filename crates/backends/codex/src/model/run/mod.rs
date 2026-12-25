@@ -22,7 +22,6 @@ use pdf::*;
 use responses::*;
 pub(crate) use state::ContinuationPolicy;
 use state::*;
-use summary::*;
 pub(crate) use summary::{CompactionSnapshot, LiveHistory, Summary, SummaryPlace};
 use tool_calls::*;
 pub(crate) use turn::attempt_retries;
@@ -56,10 +55,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use super::{
-    CompactionCompleted, CompactionFailed, CompactionStarted, ContextNotice, ModelCallCompleted,
-    ModelCallFailed, ModelCallStarted, ModelCallTiming, RunError, RunStarted, RunStats, RunSteered,
-    ToolCallArguments, ToolCallEvent, ToolNotificationEvent, ToolResultEvent, WarmupCompleted,
-    WarmupFailed, WarmupStarted,
+    ContextNotice, ModelCallCompleted, ModelCallFailed, ModelCallStarted, ModelCallTiming,
+    RunError, RunStarted, RunStats, RunSteered, ToolCallArguments, ToolCallEvent,
+    ToolNotificationEvent, ToolResultEvent, WarmupCompleted, WarmupFailed, WarmupStarted,
     context::{ContextBaseline, ContextState},
     display_endpoint, elapsed_ns,
     input::{
@@ -77,7 +75,7 @@ use crate::{
     usage::TurnUsage,
 };
 use nanocode_agent_core::backend::{
-    CompactionContent, CompactionStatus, ContextBudget, EncryptedCompaction, StagedToolDescription,
+    CompactionContent, ContextBudget, EncryptedCompaction, StagedToolDescription,
 };
 use nanocode_code_mode::contract::{HistorySource, SharedHistory};
 use nanocode_tool_host::{

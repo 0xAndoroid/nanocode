@@ -8,7 +8,7 @@ use crate::client::{
     tower::{ResponsePipelineStats, ResponseTiming},
     transport::TransportStatsDelta,
 };
-use nanocode_agent_core::{backend::CompactionContent, hedge::HedgeOutcome};
+use nanocode_agent_core::hedge::HedgeOutcome;
 use nanocode_platform::Instant;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, value::RawValue};
@@ -162,42 +162,10 @@ pub(super) struct ModelCallFailed<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct CompactionStarted<'a> {
-    pub(super) after_model_call_index: u32,
-    pub(super) active_context_tokens: u64,
-    pub(super) auto_compact_token_limit: Option<u64>,
-    pub(super) previous_response_id: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-pub(super) struct CompactionCompleted<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) host_binding: Option<&'a nanocode_agent_core::backend::StagedToolDescription>,
-    #[serde(flatten)]
-    pub(super) content: &'a CompactionContent,
-    pub(super) after_model_call_index: u32,
-    pub(super) response_id: &'a str,
-    pub(super) attempt: u32,
-    pub(super) connection_generation: u32,
-    pub(super) status: &'a str,
-    pub(super) duration_ns: u64,
-    pub(super) time_to_first_event_ns: u64,
-    pub(super) time_to_first_output_ns: Option<u64>,
-    pub(super) usage: Option<&'a Usage>,
-}
-
-#[derive(Serialize)]
 pub(super) struct ContextNotice<'a> {
     pub(super) after_model_call_index: u32,
     pub(super) role: &'static str,
     pub(super) text: &'a str,
-}
-
-#[derive(Serialize)]
-pub(super) struct CompactionFailed<'a> {
-    pub(super) after_model_call_index: u32,
-    pub(super) duration_ns: u64,
-    pub(super) error: &'a str,
 }
 
 #[derive(Serialize)]
@@ -392,7 +360,6 @@ impl UsageTotals {
 pub(super) struct RunStats {
     pub(super) model_calls: u32,
     pub(super) steers: u32,
-    pub(super) compactions: u32,
     pub(super) tool_calls: u32,
     pub(super) connection_attempts: u32,
     pub(super) websocket_reconnects: u32,
@@ -401,7 +368,6 @@ pub(super) struct RunStats {
     pub(super) connection_duration_ns: u64,
     pub(super) retry_backoff_duration_ns: u64,
     pub(super) model_duration_ns: u64,
-    pub(super) compaction_duration_ns: u64,
     pub(super) warmup_duration_ns: u64,
     pub(super) tool_work_duration_ns: u64,
     pub(super) tool_wall_duration_ns: u64,

@@ -2,7 +2,7 @@ use super::facts::StoppedCall;
 use super::*;
 use crate::agent::execution::ExecutionFuture;
 use crate::client::transport::layer::origin;
-use nanocode_agent_core::compaction::PreparedCompaction as _;
+use nanocode_agent_core::compaction::{PreparedCompaction as _, Round};
 
 async fn interruptible<T>(
     events: EventSink,
@@ -989,7 +989,7 @@ impl ModelRun {
         let mut persistence_final = None;
         let mut commentary_only_loops = 0_usize;
         let mut acted = resumed;
-        let mut replaced = false;
+        let mut round = Round::default();
         loop {
             if self.events.attempt_finished() {
                 pending_steers.extend(steers.drain());
@@ -1007,8 +1007,7 @@ impl ModelRun {
                     persistence_final = None;
                     session.tools.control().settle_preempt();
                 }
-                self.at_request_boundary(call_index, session, &mut replaced)
-                    .await?;
+                self.at_request_boundary(session, &mut round).await?;
                 if first_batch && !crate::sim::mutated(crate::sim::Mutation::TurnUnchecked) {
                     self.tell_instructions(session);
                 }
@@ -1069,7 +1068,7 @@ impl ModelRun {
                 files_omitted,
             } = match called {
                 Ok(Some(outcome)) => {
-                    replaced = false;
+                    round.accepted();
                     outcome
                 }
                 Ok(None) => continue,
@@ -1077,8 +1076,6 @@ impl ModelRun {
                     if error
                         .responses_error()
                         .is_some_and(ResponsesError::is_context_window_exceeded)
-                        && (!replaced
-                            || crate::sim::mutated(crate::sim::Mutation::RefusalCompactsAgain))
                         && self.auto_compact_token_limit().is_some() =>
                 {
                     nanocode_trace::warn!(
@@ -1086,10 +1083,10 @@ impl ModelRun {
                         model_call_index = call_index,
                         "model call exceeded context window mid-turn; compacting and retrying"
                     );
-                    replaced = self
-                        .compact_in_foreground(call_index, session, true)
+                    let installed = self
+                        .compact_refused(call_index, session, &mut round)
                         .await?;
-                    if !replaced && !self.events.attempt_finished() {
+                    if !installed && !self.events.attempt_finished() {
                         return Err(error);
                     }
                     continue;

@@ -222,27 +222,6 @@ impl ConversationState {
         self.managed.set_previous_response_id(response_id);
     }
 
-    pub(super) fn install_compaction(
-        &mut self,
-        item: ResponseItem,
-        initial_context: Option<[ResponseItem; 2]>,
-        request_prefix: &[ResponseItem],
-    ) {
-        if let Some([_, context]) = &initial_context {
-            self.canonical_context = Arc::new(context.clone());
-        }
-        self.retire_instruction_notices(self.managed.history_len());
-        self.managed.install_compaction(
-            item,
-            initial_context.into_iter().flatten(),
-            request_prefix,
-        );
-        self.context_step = 0;
-        if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsReasoning) {
-            self.reasoning.compacted();
-        }
-    }
-
     pub(super) fn install_prepared(
         &mut self,
         cut: usize,

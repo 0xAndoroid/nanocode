@@ -175,10 +175,6 @@ impl ContextState {
         self.host_instructions = already_visible.then_some(current);
     }
 
-    pub(crate) const fn snapshot(&self) -> Option<&ContextSnapshot> {
-        self.visible.as_ref()
-    }
-
     pub(crate) fn baseline(&self) -> ContextBaseline {
         self.visible
             .as_ref()

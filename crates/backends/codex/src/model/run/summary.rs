@@ -54,6 +54,13 @@ impl SummaryRequest<'_> {
             if source.is_context_window_exceeded() && history.remove_first_item() {
                 continue;
             }
+            if error.requires_image_repair()
+                && !crate::sim::mutated(crate::sim::Mutation::SummaryKeepsRejectedImage)
+                && let Some(omitted) = omit_images(&history)
+            {
+                history = omitted;
+                continue;
+            }
             if source.retry_advice().is_none()
                 && !local
                 && !source.is_misalignment_policy_violation()
@@ -134,7 +141,7 @@ pub(crate) struct LiveHistory<'a> {
     pub(super) run: &'a mut ModelRun,
     pub(super) session: &'a mut ModelSessionState,
     pub(super) idle: Option<&'a IdleInstall<'a>>,
-    pub(super) replaced: bool,
+    pub(super) refused: Option<u32>,
 }
 
 impl LiveHistory<'_> {
@@ -158,13 +165,9 @@ impl LiveHistory<'_> {
         &mut self,
         install: Install<'_, Compactions>,
     ) -> Result<CompactionInstalled> {
-        let installed = self
-            .run
-            .install_prepared(self.session, install, self.idle)
-            .await?;
-        self.replaced = installed.tail.items == 0
-            && !crate::sim::mutated(crate::sim::Mutation::InstallCompactsAgain);
-        Ok(installed)
+        self.run
+            .install_prepared(self.session, install, self.idle, self.refused)
+            .await
     }
 }
 
@@ -183,7 +186,7 @@ impl ModelRun {
                 run: self,
                 session: &mut session,
                 idle: Some(idle),
-                replaced: false,
+                refused: None,
             },
         )
         .await;

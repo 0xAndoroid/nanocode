@@ -168,14 +168,14 @@ mutations! {
     InstallBehindFailedTurn => "install_behind_failed_turn", codex;
     CaptureBehindFailedTurn => "capture_behind_failed_turn", codex;
     BlockedInstallCounts => "blocked_install_counts", codex;
-    RefusedCompactionEndsTurn => "refused_compaction_ends_turn", codex;
+    TransientRefusalEscapes => "transient_refusal_escapes", agent;
     CompactionTurnUncounted => "compaction_turn_uncounted", codex;
-    RefusalCompactsAgain => "refusal_compacts_again", codex;
+    OverflowRepeats => "overflow_repeats", agent;
     FirstTurnUnmarked => "first_turn_unmarked", codex;
     InstallKeepsForce => "install_keeps_force", codex;
     InstallMovesDeadline => "install_moves_deadline", codex;
-    InstallCompactsAgain => "install_compacts_again", codex;
-    ForegroundForgetsInstall => "foreground_forgets_install", codex;
+    EmptyTailSummarizedAgain => "empty_tail_summarized_again", agent;
+    SummaryKeepsRejectedImage => "summary_keeps_rejected_image", codex;
     TailKeepsReasoning => "tail_keeps_reasoning", client;
     TailDropsItem => "tail_drops_item", client;
     TailRepeatsItem => "tail_repeats_item", client;
@@ -214,6 +214,7 @@ enum SummaryReply {
     Refused,
     Violation,
     Empty,
+    RejectsImages,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -328,7 +329,10 @@ impl Wire {
             SummaryReply::Violation => return Err("misalignment_policy_violation"),
             SummaryReply::Local if !local => return Err("compaction_refused"),
             SummaryReply::Local => message(&format!("summary_{index}"), &text),
-            SummaryReply::Compacted => compacted(&text),
+            SummaryReply::RejectsImages if sent.conversation().contains("input_image") => {
+                return Err("invalid_image");
+            }
+            SummaryReply::Compacted | SummaryReply::RejectsImages => compacted(&text),
             SummaryReply::Empty => compacted(""),
         };
         Ok(Reply {
@@ -1933,9 +1937,9 @@ async fn size_refusal(refusals: u64) -> Result<(), String> {
         count(&events, AgentEventKind::ModelCompactionStarted),
         count(&events, AgentEventKind::ModelCompactionCompleted),
     );
-    if compactions != (1, 1) {
+    if compactions != (0, 0) || session.last_installed()?.is_none() {
         return Err(format!(
-            "{refusals} size refusals ran {compactions:?} foreground compactions"
+            "{refusals} size refusals announced {compactions:?} compactions in the turn"
         ));
     }
     match (refusals, result) {
@@ -1944,7 +1948,7 @@ async fn size_refusal(refusals: u64) -> Result<(), String> {
                 .usage
                 .as_ref()
                 .map_or(0, nanocode::TurnUsage::input_tokens);
-            if input != TURN_INPUT + SUMMARY_INPUT {
+            if input != TURN_INPUT {
                 return Err(format!("the refused turn reports {input} input tokens"));
             }
         }
@@ -2673,7 +2677,7 @@ async fn rendered_instructions(during_turn: bool) -> Result<(), String> {
 enum Repin {
     Rendered,
     Opened,
-    Foreground,
+    Overflow,
 }
 
 async fn changed_instructions(repin: Repin) -> Result<(), String> {
@@ -2696,11 +2700,11 @@ async fn changed_instructions(repin: Repin) -> Result<(), String> {
             let ticket = reopened.begin(None).await?;
             installed(&*ticket.receipt().await)?;
         }
-        Repin::Foreground => reopened.wire.overflows.store(1, Ordering::Release),
+        Repin::Overflow => reopened.wire.overflows.store(1, Ordering::Release),
     }
     let text = match repin {
         Repin::Rendered => RENDERED,
-        Repin::Opened | Repin::Foreground => REOPENED,
+        Repin::Opened | Repin::Overflow => REOPENED,
     };
     reopened.ask("mark-repinned").await?;
     let sent = reopened.wire.last_turn();
@@ -2940,10 +2944,10 @@ async fn refused_after_an_install() -> Result<(), String> {
     let last = session.last_installed()?;
     session.wire.overflows.store(1, Ordering::Release);
     session.ask("mark-refused").await?;
-    if last.is_none() || session.last_installed()? != last {
+    let moved = session.last_installed()?;
+    if last.is_none() || moved.is_none() || moved == last {
         return Err(format!(
-            "a foreground compaction moved the last install from {last:?} to {:?}",
-            session.last_installed()?
+            "an overflow ticket left the last install at {moved:?} after {last:?}"
         ));
     }
     session.same_when_reopened().await?;
@@ -3193,7 +3197,7 @@ const CASES: &[Case] = &[
         Box::pin(changed_instructions(Repin::Opened))
     }),
     ("changed instructions and a size refusal", || {
-        Box::pin(changed_instructions(Repin::Foreground))
+        Box::pin(changed_instructions(Repin::Overflow))
     }),
     ("crash before a prompt's answer", || {
         Box::pin(crash_before_the_prompt())
