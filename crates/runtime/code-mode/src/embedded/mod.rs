@@ -226,6 +226,10 @@ pub trait CodeModeHost: Send + Sync + 'static {
         false
     }
 
+    fn ended(&self) -> bool {
+        false
+    }
+
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError>;
 
     fn execute<'a>(
@@ -500,6 +504,9 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     }
     fn requires_hand(&self, session_id: &str) -> bool {
         (**self).requires_hand(session_id)
+    }
+    fn ended(&self) -> bool {
+        (**self).ended()
     }
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
         (**self).tool_definitions(session_id)

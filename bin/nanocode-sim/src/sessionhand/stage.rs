@@ -6,9 +6,11 @@ use std::{
     time::Duration,
 };
 
-use nanocode::{HandEnvironment, hand::HandEvent};
+use nanocode::{HandEnvironment, Turn, hand::HandEvent};
 use nanocode_embed::{
-    embedded::{AttemptDecision, CloseCompaction, Hand, OpenOptions, Session, SessionSettings},
+    embedded::{
+        AttemptDecision, CloseCompaction, Error, Hand, OpenOptions, Session, SessionSettings,
+    },
     host::EmbedClients,
 };
 use nanocode_home::{Python, PythonLease, PythonWorker};
@@ -432,8 +434,9 @@ impl Served {
 
     pub(super) async fn lose(self, session: &Session) -> Checked {
         self.task.abort();
+        let executors = nanocode_embed::sim::executors(session);
         until("the loss of the hand", || {
-            !nanocode_embed::sim::hand_connected(session)
+            executors.get(&self.name).is_none()
         })
         .await
     }
@@ -565,12 +568,11 @@ impl Stage {
         }
     }
 
-    pub(super) async fn gated(&self, session: &mut Session) -> Checked {
-        let id = format!("gated-{}", nanocode_platform::uuid_v4());
-        let mut turn = session
+    pub(super) async fn start_gated(&self, session: &mut Session) -> Result<Turn, Error> {
+        session
             .start_gated(
                 "Go on.".to_owned(),
-                id,
+                format!("gated-{}", nanocode_platform::uuid_v4()),
                 None,
                 None,
                 Arc::new(|boundary| {
@@ -578,7 +580,17 @@ impl Stage {
                 }),
             )
             .await
+    }
+
+    pub(super) async fn gated(&self, session: &mut Session) -> Checked {
+        let turn = self
+            .start_gated(session)
+            .await
             .map_err(|error| format!("start a gated turn: {error}"))?;
+        self.settled(turn).await
+    }
+
+    pub(super) async fn settled(&self, mut turn: Turn) -> Checked {
         while let Some(event) = turn.events.recv().await {
             if event.kind.is_terminal() {
                 break;

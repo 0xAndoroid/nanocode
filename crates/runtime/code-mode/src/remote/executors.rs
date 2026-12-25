@@ -1370,7 +1370,10 @@ impl CodeModeExecutors {
             state
                 .required
                 .as_ref()
-                .is_some_and(|required| state.executors.contains_key(&required.name))
+                .and_then(|required| state.executors.get(&required.name))
+                .is_some_and(|host| {
+                    !host.ended() || crate::sim::mutated(crate::sim::Mutation::EndedHandConnected)
+                })
         })
     }
 

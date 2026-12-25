@@ -2729,6 +2729,9 @@ impl RemoteTransport for RemoteClient {
     fn supports_tool_selection(&self) -> bool {
         self.client.tool_selection
     }
+    fn ended(&self) -> bool {
+        self.client.outgoing.is_closed() || self.client.failure.read(Option::is_some)
+    }
     fn adopt(&self, context: &RemoteContext, tools: Vec<Arc<dyn Tool>>) {
         let held = Adoption::Held {
             tools,

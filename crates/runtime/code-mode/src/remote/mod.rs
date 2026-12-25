@@ -525,6 +525,10 @@ pub trait RemoteTransport: Send + Sync + 'static {
         false
     }
 
+    fn ended(&self) -> bool {
+        false
+    }
+
     fn request<'a>(
         &'a self,
         operation: RemoteOperation,
@@ -839,6 +843,10 @@ impl CodeModeHost for RemoteCodeModeHost {
 
     fn forwards_mcp(&self, _session_id: &str) -> bool {
         self.forwards_mcp
+    }
+
+    fn ended(&self) -> bool {
+        self.transport.ended()
     }
 
     fn tool_mode(&self) -> EmbeddedToolMode {

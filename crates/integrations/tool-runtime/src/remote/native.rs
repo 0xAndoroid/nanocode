@@ -1275,6 +1275,9 @@ impl RemoteTransport for SocketTransport {
     fn supports_tool_selection(&self) -> bool {
         self.client.supports_tool_selection()
     }
+    fn ended(&self) -> bool {
+        self.client.ended()
+    }
     fn request<'a>(
         &'a self,
         operation: RemoteOperation,

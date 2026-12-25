@@ -7,7 +7,8 @@ use nanocode_code_mode::{
     ToolContext,
     embedded::{CodeModeHostError, HostFuture},
     remote::{
-        RemoteClient, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, RemoteTransport,
+        RemoteCatalog, RemoteClient, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation,
+        RemoteTransport,
     },
     sim::Mutation as CodeMode,
 };
@@ -24,6 +25,7 @@ use stage::{
 const ONE: &str = "hand-one";
 const TWO: &str = "hand-two";
 const THREE: &str = "hand-three";
+const LOSSES: usize = 8;
 
 #[derive(Clone, Copy)]
 enum Broken {
@@ -92,6 +94,14 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
     (
         "start_names_no_hand",
         &[Broken::Embed(Embed::StartNamesNoHand)],
+    ),
+    (
+        "lost_hand_unnamed",
+        &[Broken::Embed(Embed::LostHandUnnamed)],
+    ),
+    (
+        "ended_hand_connected",
+        &[Broken::CodeMode(CodeMode::EndedHandConnected)],
     ),
 ];
 
@@ -566,6 +576,34 @@ async fn lost_while_attaching(harness: Harness) -> Checked {
     stage.close(session).await
 }
 
+async fn lost_while_starting(harness: Harness) -> Checked {
+    if harness == Harness::Pi {
+        return Ok(());
+    }
+    let stage = Stage::new(harness, Shape::Direct)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    stage.turn(&mut session, "first").await?;
+    for _ in 0..LOSSES {
+        detach(&mut session).await?;
+        let hand = machine.serve(TWO).await?;
+        attach(&mut session, &hand).await?;
+        let sent = stage.sent();
+        hand.stop();
+        match stage.start_gated(&mut session).await {
+            Err(Error::NoHand) => require(stage.sent() == sent, || {
+                "a start that lost its hand sent a request".to_owned()
+            })?,
+            Err(error) => return Err(format!("a start that lost its hand failed with {error}")),
+            Ok(turn) => {
+                stage.settled(turn).await?;
+                break;
+            }
+        }
+    }
+    stage.close(session).await
+}
+
 async fn named_once(harness: Harness) -> Checked {
     let stage = Stage::new(harness, Shape::PythonOnly)?;
     let machine = Machine::new("machine")?;
@@ -741,8 +779,50 @@ async fn session_end_is_confirmed() -> Checked {
     })
 }
 
+async fn ended_connection_is_no_hand() -> Checked {
+    let (sent, _requests) = mpsc::unbounded_channel();
+    let (answers, answered) = mpsc::unbounded_channel();
+    let link = Unanswered {
+        sent,
+        answers: Slot::new(Some(answered)),
+    };
+    let (client, driver) = RemoteClient::new(link, None);
+    let host = client.into_host(Vec::new()).described(&RemoteCatalog {
+        definitions: Vec::new(),
+        name: None,
+        workspace: Some("/work".to_owned()),
+        runtime_id: None,
+        max_frame_bytes: None,
+        resumable: false,
+        tool_selection: false,
+        cancels_calls: false,
+        caches_local_tools: false,
+        job_notices: false,
+        environment: None,
+        capabilities: Vec::new(),
+        tools_only: false,
+        version: None,
+        host: None,
+    });
+    let executors = CodeModeExecutors::new();
+    executors
+        .register(ONE.into(), Arc::new(host), None, true)
+        .map_err(|error| format!("register a hand: {error}"))?;
+    require(executors.hand_connected(), || {
+        "a registered hand is not connected".to_owned()
+    })?;
+    drop(answers);
+    driver.await;
+    require(!executors.hand_connected(), || {
+        "a hand counts as connected after its connection ended".to_owned()
+    })
+}
+
 async fn check() -> Vec<String> {
     let mut wrong = Vec::new();
+    if let Err(error) = ended_connection_is_no_hand().await {
+        wrong.push(format!("the end of a connection: {error}"));
+    }
     if let Err(error) = session_end_is_confirmed().await {
         wrong.push(format!("the end of a session: {error}"));
     }
@@ -790,6 +870,7 @@ async fn check() -> Vec<String> {
             ),
             ("a hand in another place", another_place(harness).await),
             ("lost while attaching", lost_while_attaching(harness).await),
+            ("lost while starting", lost_while_starting(harness).await),
             ("named once", named_once(harness).await),
         ] {
             if let Err(error) = outcome {

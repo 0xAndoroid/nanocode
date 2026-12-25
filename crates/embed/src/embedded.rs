@@ -270,20 +270,40 @@ impl Session {
                 .map_err(|error| Error::Host(error.into()))?;
         }
         self.require_idle()?;
+        let connected = self.hand_connected();
         self.require_hand().await?;
-        self.begin_turn(prompt, request_id, thinking, instructions, before_attempt)
-            .await
-            .map_err(Error::Host)
+        self.prepare_turn(
+            &request_id,
+            thinking,
+            instructions,
+            before_attempt.is_some(),
+        )
+        .await
+        .map_err(|error| {
+            let lost = connected && !self.hand_connected();
+            if lost && !crate::sim::mutated(crate::sim::Mutation::LostHandUnnamed) {
+                Error::NoHand
+            } else {
+                Error::Host(error)
+            }
+        })?;
+        let request = PromptRequest::new(prompt).request_id(request_id);
+        let turn = match before_attempt {
+            Some(check) => self.agent.prompt_gated(request, check).await,
+            None => self.agent.prompt(request).await,
+        }
+        .map_err(|error| Error::Host(error.into()))?;
+        self.settlement.started();
+        Ok(turn)
     }
 
-    async fn begin_turn(
+    async fn prepare_turn(
         &mut self,
-        prompt: String,
-        request_id: String,
+        request_id: &str,
         thinking: Option<String>,
         instructions: Option<String>,
-        before_attempt: Option<BeforeAttempt>,
-    ) -> host::Result<Turn> {
+        gated: bool,
+    ) -> host::Result<()> {
         let thinking = thinking.as_deref().map(host::parse_thinking).transpose()?;
         if let Some(level) = thinking {
             self.model
@@ -293,7 +313,7 @@ impl Session {
         match self.keep {
             Keep::Stored => {
                 self.settings
-                    .prepare(&self.host, &self.agent, &self.model, &request_id, thinking)
+                    .prepare(&self.host, &self.agent, &self.model, request_id, thinking)
                     .await?;
                 if self.host.config.replace
                     && !crate::sim::mutated(crate::sim::Mutation::StartNamesNoHand)
@@ -314,14 +334,7 @@ impl Session {
         {
             self.agent.append_developer_message(text).await?;
         }
-        let request = PromptRequest::new(prompt).request_id(request_id);
-        self.prepare_foreground(before_attempt.is_some()).await?;
-        let turn = match before_attempt {
-            Some(check) => self.agent.prompt_gated(request, check).await?,
-            None => self.agent.prompt(request).await?,
-        };
-        self.settlement.started();
-        Ok(turn)
+        self.prepare_foreground(gated).await
     }
 
     fn stored(&self) -> host::Result<()> {
