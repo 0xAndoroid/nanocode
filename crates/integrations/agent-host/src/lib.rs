@@ -245,6 +245,13 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+impl Services {
+    pub async fn name_runners(&self, session_id: &str) -> Result<()> {
+        self.agents.name_connected(session_id).await
+    }
+}
+
 impl HostServices for Services {
     fn session_context(&self) -> Arc<nanocode_process_contracts::SessionContext> {
         Arc::clone(&self.context)

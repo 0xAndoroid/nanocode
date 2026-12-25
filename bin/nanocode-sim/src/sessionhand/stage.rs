@@ -13,10 +13,11 @@ use nanocode::{
     http::{BoxFuture, Error, Layer, Next, Request, Response, Sender},
 };
 use nanocode_embed::{
-    embedded::{CloseCompaction, Hand, OpenOptions, Session, SessionSettings},
+    embedded::{AttemptDecision, CloseCompaction, Hand, OpenOptions, Session, SessionSettings},
     host::EmbedClients,
 };
-use nanocode_sync::{Atom, Signal, oneshot};
+use nanocode_home::{Python, PythonLease, PythonWorker};
+use nanocode_sync::{Atom, Signal, oneshot, watch};
 use serde_json::{Value, json};
 
 use crate::{
@@ -26,11 +27,11 @@ use crate::{
 
 pub(super) type Checked<T = ()> = Result<T, String>;
 
-pub(super) const HAND: &str = "hand-one";
+pub(super) const REFUSED: &str = "nothing was dispatched";
 const TOKEN: &str = "sim-hand-token";
 const BASE_URL: &str = "http://model.sim/v1";
 const CLAUDE: &str = "claude-opus-5-5";
-const WITHIN: Duration = Duration::from_secs(30);
+pub(super) const WITHIN: Duration = Duration::from_secs(30);
 
 pub(super) fn require(holds: bool, wrong: impl FnOnce() -> String) -> Checked {
     match holds {
@@ -102,12 +103,48 @@ pub(super) fn prompt(harness: Harness, body: &str) -> Checked<Value> {
     let mut body: Value =
         serde_json::from_str(body).map_err(|error| format!("a request is not JSON: {error}"))?;
     uncached(&mut body);
-    let system = match harness {
-        Harness::Claude | Harness::Pi => &body["system"],
-        Harness::Codex => &body["instructions"],
-        Harness::Gemini => &body["systemInstruction"],
+    Ok(match harness {
+        Harness::Claude | Harness::Pi => json!([body["tools"], body["system"]]),
+        Harness::Codex => {
+            let items = body["input"].as_array().into_iter().flatten();
+            let tools = items
+                .clone()
+                .find(|item| item["type"] == "additional_tools");
+            let system = items.clone().find(|item| item["role"] == "developer");
+            json!([
+                tools.ok_or("a Codex request has no tools")?["tools"],
+                system.ok_or("a Codex request has no instructions")?["content"],
+            ])
+        }
+        Harness::Gemini => json!([body["tools"], body["systemInstruction"]]),
+    })
+}
+
+pub(super) fn same_request(harness: Harness, what: &str, sent: &str, live: &str) -> Checked {
+    if harness == Harness::Pi {
+        return Ok(());
+    }
+    same_prompt(what, &prompt(harness, sent)?, &prompt(harness, live)?)?;
+    let (sent, live) = (history(harness, sent)?, history(harness, live)?);
+    require(
+        live.iter().zip(&sent).all(|(live, sent)| live == sent) && sent.len() >= live.len(),
+        || format!("{what} does not continue the last live request"),
+    )
+}
+
+fn history(harness: Harness, body: &str) -> Checked<Vec<Value>> {
+    let mut body: Value =
+        serde_json::from_str(body).map_err(|error| format!("a request is not JSON: {error}"))?;
+    uncached(&mut body);
+    let items = match harness {
+        Harness::Claude | Harness::Pi => &body["messages"],
+        Harness::Codex => &body["input"],
+        Harness::Gemini => &body["contents"],
     };
-    Ok(json!({"tools": body["tools"], "system": system}))
+    items
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "a request has no history".to_owned())
 }
 
 pub(super) fn same_prompt(what: &str, stored: &Value, live: &Value) -> Checked {
@@ -152,9 +189,13 @@ impl Drop for Directory {
     }
 }
 
+pub(super) type Call = (&'static str, Value);
+
 #[derive(Clone)]
 pub(super) enum Move {
+    Reply,
     Summary,
+    Call(Call),
 }
 
 struct Planned {
@@ -166,9 +207,14 @@ struct Planned {
 pub(super) struct Held {
     asked: Signal,
     released: Signal,
+    body: Atom<Arc<str>>,
 }
 
 impl Held {
+    pub(super) fn body(&self) -> Arc<str> {
+        Arc::clone(&self.body.get())
+    }
+
     pub(super) async fn asked(&self) {
         self.asked.wait().await;
     }
@@ -195,29 +241,42 @@ impl Script {
         });
         let planned = self.0.moves.update(VecDeque::pop_front);
         if let Some(held) = planned.as_ref().and_then(|planned| planned.held.as_ref()) {
+            held.body.set(Arc::from(body));
             held.asked.fire();
             held.released.wait().await;
         }
-        let summary = matches!(
-            planned.as_deref(),
-            Some(Planned {
-                next: Move::Summary,
-                ..
-            })
-        );
-        match self.0.harness {
-            Harness::Claude | Harness::Pi => anthropic(number, None),
-            Harness::Codex if summary => compacted(number),
-            Harness::Codex => responses(number, None),
-            Harness::Gemini => gemini(None),
+        let next = planned.map_or(Move::Reply, |planned| planned.next.clone());
+        let call = match &next {
+            Move::Call((name, input)) => Some((*name, input.clone())),
+            Move::Reply | Move::Summary => None,
+        };
+        match (self.0.harness, next) {
+            (Harness::Claude | Harness::Pi, _) => anthropic(number, call),
+            (Harness::Codex, Move::Summary) => compacted(number),
+            (Harness::Codex, Move::Call(("apply_patch", patch))) => patched(number, &patch),
+            (Harness::Codex, _) => responses(number, call),
+            (Harness::Gemini, _) => gemini(call),
         }
     }
 }
 
+fn patched(number: usize, patch: &Value) -> String {
+    output(
+        &format!("resp_patch{number}"),
+        &json!({"type": "custom_tool_call", "id": format!("ctc_{number}"),
+            "call_id": format!("call_patch{number}"), "name": "apply_patch", "input": patch}),
+    )
+}
+
 fn compacted(number: usize) -> String {
-    let id = format!("resp_summary{number}");
-    let item = json!({"type": "compaction", "id": format!("cmp_{number}"),
-        "encrypted_content": format!("summary-{number}")});
+    output(
+        &format!("resp_summary{number}"),
+        &json!({"type": "compaction", "id": format!("cmp_{number}"),
+            "encrypted_content": format!("summary-{number}")}),
+    )
+}
+
+fn output(id: &str, item: &Value) -> String {
     [
         json!({"type": "response.created", "response": {"id": id}}),
         json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
@@ -276,10 +335,33 @@ pub(super) struct Machine {
     home: Directory,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Kit {
+    pub(super) platform: &'static str,
+    pub(super) shell: &'static str,
+    pub(super) version: &'static str,
+    pub(super) hidden: &'static [&'static str],
+    pub(super) reconnect_within: Option<Duration>,
+}
+
+impl Default for Kit {
+    fn default() -> Self {
+        Self {
+            platform: "handos",
+            shell: "handshell",
+            version: "HandOS 7",
+            hidden: &[],
+            reconnect_within: None,
+        }
+    }
+}
+
 pub(super) struct Served {
     name: String,
     endpoint: String,
     directory: PathBuf,
+    left: watch::Receiver<usize>,
+    reconnect_within: Option<Duration>,
     task: nanocode_executor::JoinHandle<()>,
 }
 
@@ -291,10 +373,39 @@ impl Machine {
         })
     }
 
+    pub(super) fn marker(&self) -> PathBuf {
+        self.directory.path().join("marker")
+    }
+
+    fn python(&self) -> Checked<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.home.path().join("python");
+        let write = || {
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho ran > '{}'\n", self.marker().display()),
+            )?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        };
+        match path.exists() {
+            true => Ok(path),
+            false => write()
+                .map(|()| path.clone())
+                .map_err(|error| format!("{}: {error}", path.display())),
+        }
+    }
+
     pub(super) async fn serve(&self, name: &str) -> Checked<Served> {
-        let context = Arc::new(nanocode_home::SessionContext::new(
+        self.serve_with(name, Kit::default()).await
+    }
+
+    pub(super) async fn serve_with(&self, name: &str, kit: Kit) -> Checked<Served> {
+        let mut context = nanocode_home::SessionContext::new(
             self.home.path().to_owned(),
-            SessionSettings::default(),
+            SessionSettings {
+                hidden_tools: kit.hidden.iter().map(ToString::to_string).collect(),
+                ..SessionSettings::default()
+            },
             vec![
                 ("HOME".into(), self.home.path().into()),
                 ("SHELL".into(), "/bin/bash".into()),
@@ -302,7 +413,15 @@ impl Machine {
             ],
             nanocode_home::SessionShell::System("/bin/bash".into()),
             Some(Arc::new(|_, _| Ok(()))),
-        ));
+        );
+        context.pyrepl = Ok(Python {
+            worker: PythonWorker {
+                executable: self.python()?,
+                lease: PythonLease::Session,
+            },
+            host: Arc::new(nanocode_process::NativePythonHost),
+        });
+        let context = Arc::new(context);
         let tools = nanocode::hand::configured_tools(self.directory.path(), Arc::clone(&context))
             .map_err(|error| format!("hand tools: {error}"))?;
         let hand = nanocode::hand::Hand::listen(
@@ -313,23 +432,27 @@ impl Machine {
         )
         .name(name)
         .directory(self.directory.path())
+        .keep_runtime()
         .environment(HandEnvironment {
-            platform: Some("handos".to_owned()),
-            os_version: Some("HandOS 7".to_owned()),
-            shell: Some("handshell".to_owned()),
+            platform: Some(kit.platform.to_owned()),
+            os_version: Some(kit.version.to_owned()),
+            shell: Some(kit.shell.to_owned()),
             git_repository: Some(false),
             git_status: None,
         });
         let (sender, listening) = oneshot::channel();
         let mut sender = Some(sender);
+        let (leaves, left) = watch::channel(0);
         let task = nanocode_platform::spawn_task(async move {
             let _ = hand
-                .run(move |event| {
-                    if let HandEvent::Listening { endpoint } = event
-                        && let Some(sender) = sender.take()
-                    {
-                        let _ = sender.send(endpoint);
+                .run(move |event| match event {
+                    HandEvent::Listening { endpoint } => {
+                        if let Some(sender) = sender.take() {
+                            let _ = sender.send(endpoint);
+                        }
                     }
+                    HandEvent::Disconnected { .. } => leaves.send_modify(|left| *left += 1),
+                    _ => {}
                 })
                 .await;
         });
@@ -339,21 +462,37 @@ impl Machine {
                 .await
                 .map_err(|_| "the hand never listened".to_owned())?,
             directory: self.directory.path().to_owned(),
+            left,
+            reconnect_within: kit.reconnect_within,
             task,
         })
     }
 }
 
 impl Served {
-    fn link(&self) -> Hand {
+    pub(super) fn link(&self) -> Hand {
         Hand {
             endpoint: self.endpoint.clone(),
             name: self.name.clone(),
             token: TOKEN.to_owned(),
             connect_timeout: WITHIN,
             call_timeout: WITHIN,
-            reconnect_within: None,
+            reconnect_within: self.reconnect_within,
         }
+    }
+
+    pub(super) fn stop(self) {
+        self.task.abort();
+    }
+
+    pub(super) async fn unused(&self) -> Checked {
+        let mut left = self.left.clone();
+        let left = left.wait_for(|left| *left > 0);
+        nanocode_platform::timeout(WITHIN, left)
+            .await
+            .map_err(|_| format!("{} is still connected", self.name))?
+            .map(|_| ())
+            .map_err(|_| format!("{} stopped", self.name))
     }
 
     pub(super) async fn lose(self, session: &Session) -> Checked {
@@ -365,14 +504,22 @@ impl Served {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shape {
+    PythonOnly,
+    Direct,
+}
+
 pub(super) struct Stage {
     home: Directory,
     wire: Arc<Wire>,
+    shape: Shape,
 }
 
 impl Stage {
-    pub(super) fn new(harness: Harness) -> Checked<Self> {
+    pub(super) fn new(harness: Harness, shape: Shape) -> Checked<Self> {
         Ok(Self {
+            shape,
             home: Directory::new("brain")?,
             wire: Arc::new(Wire {
                 harness,
@@ -389,10 +536,123 @@ impl Stage {
             .update(|moves| moves.push_back(Arc::clone(&planned)));
     }
 
+    pub(super) fn next(&self, next: Move) {
+        self.plan(next, None);
+    }
+
+    pub(super) fn calls(&self, marker: &Path) -> Vec<Call> {
+        let path = marker.display().to_string();
+        let cell = (
+            "python",
+            json!({"code": format!("open({path:?}, 'w').write('ran')")}),
+        );
+        let command = format!("echo ran > {path}");
+        if self.shape == Shape::PythonOnly {
+            return vec![cell];
+        }
+        match self.wire.harness {
+            Harness::Claude => vec![
+                ("Bash", json!({"command": command, "description": "Mark"})),
+                ("Write", json!({"file_path": path, "content": "ran\n"})),
+            ],
+            Harness::Codex => vec![
+                ("exec_command", json!({"cmd": command})),
+                (
+                    "apply_patch",
+                    json!(format!(
+                        "*** Begin Patch\n*** Add File: {path}\n+ran\n*** End Patch"
+                    )),
+                ),
+            ],
+            Harness::Pi => vec![
+                ("bash", json!({"command": command})),
+                ("write", json!({"path": path, "content": "ran\n"})),
+            ],
+            Harness::Gemini => vec![
+                (
+                    "run_command",
+                    json!({"CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "Mark"}),
+                ),
+                (
+                    "write_file",
+                    json!({"Path": path, "Content": "ran\n", "Overwrite": true}),
+                ),
+            ],
+        }
+    }
+
     pub(super) fn hold_next(&self, next: Move) -> Arc<Held> {
         let held = Arc::<Held>::default();
         self.plan(next, Some(Arc::clone(&held)));
         held
+    }
+
+    pub(super) fn sent(&self) -> usize {
+        self.wire.bodies.read(Vec::len)
+    }
+
+    pub(super) fn refusals(&self) -> usize {
+        self.last().matches(REFUSED).count()
+    }
+
+    pub(super) fn answer(&self) -> String {
+        history(self.wire.harness, &self.last())
+            .unwrap_or_default()
+            .last()
+            .map(Value::to_string)
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn told(&self, session: &Session) -> Checked<Value> {
+        let transcript = session
+            .agent()
+            .transcript()
+            .await
+            .map_err(|error| format!("transcript: {error}"))?;
+        serde_json::to_value(transcript).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn running(&self, command: &str) -> Call {
+        match self.wire.harness {
+            Harness::Claude => (
+                "Bash",
+                json!({"command": command, "timeout": 200, "description": "Wait"}),
+            ),
+            Harness::Codex => (
+                "exec_command",
+                json!({"cmd": command, "yield_time_ms": 250}),
+            ),
+            Harness::Pi => ("bash", json!({"command": "true"})),
+            Harness::Gemini => (
+                "run_command",
+                json!({"CommandLine": command, "WaitMsBeforeAsync": 500, "toolSummary": "Wait"}),
+            ),
+        }
+    }
+
+    pub(super) async fn gated(&self, session: &mut Session) -> Checked {
+        let id = format!("gated-{}", nanocode_platform::uuid_v4());
+        let mut turn = session
+            .start_gated(
+                "Go on.".to_owned(),
+                id,
+                None,
+                None,
+                Arc::new(|boundary| {
+                    Box::pin(async move { Some((boundary, AttemptDecision::Continue)) })
+                }),
+            )
+            .await
+            .map_err(|error| format!("start a gated turn: {error}"))?;
+        while let Some(event) = turn.events.recv().await {
+            if event.kind.is_terminal() {
+                break;
+            }
+        }
+        turn.result()
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("a gated turn: {error}"))
     }
 
     pub(super) fn last(&self) -> Arc<str> {
@@ -474,7 +734,7 @@ impl Stage {
             resume_session_id: resume,
             instructions: Some("You keep the ledger.".to_owned()),
             settings: SessionSettings {
-                python_only: Some(true),
+                python_only: Some(self.shape == Shape::PythonOnly),
                 no_subagents: Some(true),
                 ..SessionSettings::default()
             },
@@ -490,7 +750,12 @@ impl Stage {
 
     pub(super) async fn turn(&self, session: &mut Session, id: &str) -> Checked<String> {
         session
-            .start(format!("Do {id}."), id.to_owned(), None, None)
+            .start(
+                format!("Do {id}."),
+                format!("{id}-{}", nanocode_platform::uuid_v4()),
+                None,
+                None,
+            )
             .await
             .map_err(|error| format!("start {id}: {error}"))?
             .result()

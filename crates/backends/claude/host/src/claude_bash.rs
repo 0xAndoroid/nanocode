@@ -915,6 +915,20 @@ impl Jobs {
             entries.closed = true;
             entries.jobs.values().cloned().collect::<Vec<_>>()
         });
+        Self::stop(jobs).await;
+    }
+    async fn close_session(&self, session_id: &str) {
+        let jobs = self.entries.read(|entries| {
+            entries
+                .jobs
+                .values()
+                .filter(|job| job.owner.as_deref() == Some(session_id))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        Self::stop(jobs).await;
+    }
+    async fn stop(jobs: Vec<Arc<Job>>) {
         for job in &jobs {
             job.abort.abort();
         }
@@ -1618,6 +1632,12 @@ impl nanocode_tool_host::CodeModeToolPolicy for JobNotices {
         session_id: &'a str,
     ) -> nanocode_tool_host::embedded::HostFuture<'a, ()> {
         Box::pin(self.0.noticed(session_id))
+    }
+    fn close_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, ()> {
+        Box::pin(self.0.close_session(session_id))
     }
     fn running_output<'a>(
         &'a self,

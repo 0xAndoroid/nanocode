@@ -24,6 +24,13 @@ pub enum Mutation {
     PreemptSkipsFirstHand,
     PreemptForgetsHand,
     HandFactsFromHost,
+    DetachClearsBinding,
+    DetachLeavesRunning,
+    SessionEndUnconfirmed,
+    ForkReachesNewHand,
+    ForegroundPinKept,
+    AttachIgnoresPlace,
+    AttachKeepsFacts,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

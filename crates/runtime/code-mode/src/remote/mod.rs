@@ -32,8 +32,8 @@ pub use compact::{
     Answers, ReceivedCalls, SentCalls, answer_key, asked_key, encode_output, output_from_wire,
 };
 pub use executors::{
-    CodeModeExecutors, ExecutorReadiness, ExecutorReason, ExecutorSelection, ExecutorSnapshot,
-    HandAuthorizer, HandCallDecision, HandRequestDecision, HandRoute, HandsTool,
+    AttachRefusal, CodeModeExecutors, ExecutorReadiness, ExecutorReason, ExecutorSelection,
+    ExecutorSnapshot, HandAuthorizer, HandCallDecision, HandRequestDecision, HandRoute, HandsTool,
     PLACEMENT_INSTRUCTIONS, Placement,
 };
 pub use hand::{
@@ -542,6 +542,15 @@ pub trait RemoteTransport: Send + Sync + 'static {
             barrier.settle().await.map_err(unsaved)?;
             self.request(operation, local_tools, observer).await
         })
+    }
+    fn end_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        let cancel = RemoteOperation::Cancel {
+            session_id: session_id.into(),
+        };
+        Box::pin(async move { self.request(cancel, Vec::new(), None).await.map(|_| ()) })
     }
     fn call(&self, operation: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>>;
     fn call_after(
@@ -1284,6 +1293,12 @@ impl CodeModeHost for RemoteCodeModeHost {
                 .await
                 .map(|_| ())
         })
+    }
+    fn end_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        self.transport.end_session(session_id)
     }
     fn cancel<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         Box::pin(async move {

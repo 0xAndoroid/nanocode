@@ -6,6 +6,7 @@ pub enum Mutation {
     None,
     RedialFailsUnsent,
     RedialForgetsRuntime,
+    AttachAnnounced,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

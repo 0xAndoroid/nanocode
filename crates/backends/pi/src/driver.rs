@@ -3789,6 +3789,37 @@ impl LifecycleBackend for Driver {
         })
     }
 
+    fn append_developer_notice(
+        &self,
+        text: String,
+        prefix: Option<String>,
+    ) -> BackendFuture<Result<bool>> {
+        let known = prefix.is_some_and(|prefix| {
+            self.inner.messages.read(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        PiMessage::User { content } => {
+                            content.iter().rev().find_map(|part| match part {
+                                PiContent::Text { text } if text.starts_with(&prefix) => {
+                                    Some(text.as_str())
+                                }
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .is_some_and(|latest| latest.ends_with(&text))
+            })
+        });
+        if known {
+            return Box::pin(async { Ok(false) });
+        }
+        let appended = self.append_developer_message(text);
+        Box::pin(async move { appended.await.map(|_| true) })
+    }
+
     fn context(&self) -> BackendFuture<Result<AgentSessionContext>> {
         let workspace = self.inner.config.workspace.to_string_lossy().into_owned();
         Box::pin(async move { Ok(AgentSessionContext::from_backend(workspace, Vec::new())) })

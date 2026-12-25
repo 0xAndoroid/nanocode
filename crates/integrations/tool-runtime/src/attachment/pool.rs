@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     embedded::CodeModeHost,
-    remote::{CodeModeExecutors, SocketPolicy, SocketShutdown, SocketTransport},
+    remote::{AttachRefusal, CodeModeExecutors, SocketPolicy, SocketShutdown, SocketTransport},
 };
 use nanocode_sync::{SinkExt, StreamExt, future};
 use std::{
@@ -429,6 +429,19 @@ impl Entry {
         }
     }
 }
+#[derive(Clone, Copy)]
+enum Expected<'a> {
+    Any,
+    Bound(&'a str, &'a std::path::Path),
+    Attached(&'a str),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joining {
+    Dialed,
+    Incoming,
+    Bound,
+    Attached,
+}
 enum Refusal {
     Revoked,
     Duplicate,
@@ -576,23 +589,14 @@ impl RunnerPool {
         name: &str,
         cwd: &std::path::Path,
     ) -> Result<nanocode_code_mode::remote::HandDescription, AttachmentError> {
-        if config.mode != RemoteMode::Replace
-            || config.workspace.is_some()
-            || config.naming == Naming::Alias
-            || config.token.trim().is_empty()
-            || !is_absolute_remote_workspace(cwd)
-        {
-            return Err(AttachmentError::Catalog("replacement binding requires an authenticated unaliased runner and an absolute UTF-8 workspace".into()));
+        if !is_absolute_remote_workspace(cwd) {
+            return Err(AttachmentError::Catalog(
+                "replacement binding requires an absolute UTF-8 workspace".into(),
+            ));
         }
-        RemoteRunner::new(name)?;
-        let limit = config.connect_within;
-        let connect = self.connect_detected(config.require_advertised_name(), Some((name, cwd)));
-        let handle = match limit {
-            Some(timeout) => nanocode_platform::timeout(timeout, connect)
-                .await
-                .map_err(error)??,
-            None => connect.await?,
-        };
+        let handle = self
+            .connect_replacement(config, name, Expected::Bound(name, cwd))
+            .await?;
         let hand = self
             .inner
             .code_mode
@@ -609,6 +613,61 @@ impl RunnerPool {
         }
         Ok(hand)
     }
+    async fn connect_replacement(
+        &self,
+        config: Runner,
+        name: &str,
+        expected: Expected<'_>,
+    ) -> Result<RunnerHandle, AttachmentError> {
+        if config.mode != RemoteMode::Replace
+            || config.workspace.is_some()
+            || config.naming == Naming::Alias
+            || config.token.trim().is_empty()
+        {
+            return Err(AttachmentError::Catalog(
+                "replacement binding requires an authenticated unaliased runner".into(),
+            ));
+        }
+        RemoteRunner::new(name)?;
+        let limit = config.connect_within;
+        let connect = self.connect_detected(config.require_advertised_name(), expected);
+        match limit {
+            Some(timeout) => nanocode_platform::timeout(timeout, connect)
+                .await
+                .map_err(error)?,
+            None => connect.await,
+        }
+    }
+    pub async fn attach_replacement(
+        &self,
+        config: Runner,
+        name: &str,
+    ) -> Result<(), AttachmentError> {
+        self.connect_replacement(config, name, Expected::Attached(name))
+            .await
+            .map(|_| ())
+    }
+    pub async fn detach_replacement(&self) {
+        self.inner.code_mode.quiesce().await;
+        let entries = self.inner.commit(|state| {
+            let entries = state
+                .executors
+                .iter()
+                .filter(|(_, entry)| entry.mode == RemoteMode::Replace)
+                .map(|(name, entry)| (name.clone(), Arc::clone(entry)))
+                .collect::<Vec<_>>();
+            for (name, _) in &entries {
+                state.executors.remove(name);
+            }
+            (entries, Vec::new())
+        });
+        self.inner.code_mode.detach();
+        for (_, entry) in entries {
+            entry.status.send_replace(RunnerStatus::Disconnected);
+            entry.shutdown.close();
+            Self::executor_closed(entry.closed.clone()).await;
+        }
+    }
 
     pub fn connect<'call>(
         &'call self,
@@ -616,7 +675,7 @@ impl RunnerPool {
     ) -> nanocode_sync::future::BoxFuture<'call, Result<RunnerHandle, AttachmentError>> {
         Box::pin(async move {
             let name = config.name.clone();
-            let result = self.connect_detected(config, None).await;
+            let result = self.connect_detected(config, Expected::Any).await;
             if let Err(error) = &result {
                 self.report_failure(name, error.to_string());
             }
@@ -626,7 +685,7 @@ impl RunnerPool {
     async fn connect_detected(
         &self,
         config: Runner,
-        expected: Option<(&str, &std::path::Path)>,
+        expected: Expected<'_>,
     ) -> Result<RunnerHandle, AttachmentError> {
         config.validate()?;
         nanocode_platform::Handle::try_current().map_err(error)?;
@@ -668,43 +727,16 @@ impl RunnerPool {
                 }
             }
             .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
-            if let Some((name, cwd)) = expected
-                && (transport.name() != Some(name) || transport.workspace() != cwd.to_str())
-            {
-                return Err(AttachmentError::Catalog(
-                    "advertised hand identity or workspace does not match binding".into(),
-                ));
+            let shutdown = transport.shutdown_handle();
+            let closed = transport.closed();
+            let joined = self.join_detected(config, expected, transport);
+            if joined.is_err() {
+                shutdown.close();
+                Self::executor_closed(closed).await;
             }
-            let name = match transport.name() {
-                None if config.naming == Naming::Advertised => {
-                    return Err(AttachmentError::Catalog(
-                        "the hand must advertise its name".into(),
-                    ));
-                }
-                Some(advertised) if config.naming != Naming::Alias => {
-                    self.inner
-                        .state
-                        .read(|state| validate_registration(state, advertised, config.mode))?;
-                    advertised.to_owned()
-                }
-                _ => config.name.clone(),
-            };
-            let redial = Runner {
-                name: name.clone(),
-                naming: Naming::Alias,
-                ..config.clone()
-            };
-            return self.register_executor(
-                name,
-                config.endpoint,
-                config.mode,
-                config.workspace,
-                transport,
-                false,
-                Some(redial),
-            );
+            return joined;
         }
-        if expected.is_some() {
+        if !matches!(expected, Expected::Any) {
             return Err(AttachmentError::Catalog(
                 "replacement hand must advertise a Code Mode catalog".into(),
             ));
@@ -725,6 +757,57 @@ impl RunnerPool {
         }
         Ok(handle)
     }
+    fn join_detected(
+        &self,
+        config: Runner,
+        expected: Expected<'_>,
+        transport: SocketTransport,
+    ) -> Result<RunnerHandle, AttachmentError> {
+        let matches = match expected {
+            Expected::Any => true,
+            Expected::Bound(name, cwd) => {
+                transport.name() == Some(name) && transport.workspace() == cwd.to_str()
+            }
+            Expected::Attached(name) => transport.name() == Some(name),
+        };
+        if !matches {
+            return Err(AttachmentError::Catalog(
+                "advertised hand identity or workspace does not match binding".into(),
+            ));
+        }
+        let name = match transport.name() {
+            None if config.naming == Naming::Advertised => {
+                return Err(AttachmentError::Catalog(
+                    "the hand must advertise its name".into(),
+                ));
+            }
+            Some(advertised) if config.naming != Naming::Alias => {
+                self.inner
+                    .state
+                    .read(|state| validate_registration(state, advertised, config.mode))?;
+                advertised.to_owned()
+            }
+            _ => config.name.clone(),
+        };
+        let redial = Runner {
+            name: name.clone(),
+            naming: Naming::Alias,
+            ..config.clone()
+        };
+        self.register_executor(
+            name,
+            config.endpoint,
+            config.mode,
+            config.workspace,
+            transport,
+            match expected {
+                Expected::Attached(_) => Joining::Attached,
+                Expected::Bound(..) => Joining::Bound,
+                Expected::Any => Joining::Dialed,
+            },
+            Some(redial),
+        )
+    }
     #[allow(
         clippy::too_many_arguments,
         reason = "each executor registration supplies its own connection facts"
@@ -736,9 +819,10 @@ impl RunnerPool {
         mode: RemoteMode,
         workspace: Option<PathBuf>,
         transport: SocketTransport,
-        reconnect: bool,
+        joining: Joining,
         config: Option<Runner>,
     ) -> Result<RunnerHandle, AttachmentError> {
+        let reconnect = joining == Joining::Incoming;
         RemoteRunner::new(&name)?;
         let advertised = transport.name().map(str::to_owned);
         let workspace = workspace.or_else(|| transport.workspace().map(PathBuf::from));
@@ -807,6 +891,7 @@ impl RunnerPool {
                 return Err(Refusal::Duplicate);
             }
             if mode == RemoteMode::Replace
+                && joining != Joining::Attached
                 && self
                     .inner
                     .code_mode
@@ -844,12 +929,31 @@ impl RunnerPool {
                 });
             }
         };
-        if let Err(reason) = self.inner.code_mode.register(
-            Arc::from(name.as_str()),
-            Arc::clone(&host),
-            advertised.as_deref(),
-            mode == RemoteMode::Replace,
-        ) {
+        let bound = if joining == Joining::Attached {
+            self.inner
+                .code_mode
+                .attach(
+                    Arc::from(name.as_str()),
+                    Arc::clone(&host),
+                    advertised.as_deref(),
+                )
+                .map_err(|refusal| match refusal {
+                    AttachRefusal::HandChanged => AttachmentError::HandChanged,
+                    refusal => AttachmentError::Catalog(refusal.to_string().into()),
+                })
+        } else {
+            self.inner
+                .code_mode
+                .register(
+                    Arc::from(name.as_str()),
+                    Arc::clone(&host),
+                    advertised.as_deref(),
+                    mode == RemoteMode::Replace,
+                )
+                .map(|_| ())
+                .map_err(|reason| AttachmentError::Catalog(reason.to_string().into()))
+        };
+        if let Err(refusal) = bound {
             shutdown.close();
             if let Some(monitor) = entry.monitor.take() {
                 monitor.abort();
@@ -864,7 +968,7 @@ impl RunnerPool {
             }) {
                 self.inner.publish(revision, Vec::new());
             }
-            return Err(AttachmentError::Catalog(reason.to_string().into()));
+            return Err(refusal);
         }
         self.inner.publish(revision, Vec::new());
         let current = self.inner.state.read(|state| {
@@ -889,7 +993,11 @@ impl RunnerPool {
         }
         let info = entry.info(&name);
         nanocode_trace::info!(target: "nanocode_code_mode::attachment", runner = name, "Code Mode executor registered");
-        self.inner.emit(RunnerEvent::StatusChanged { info });
+        if matches!(joining, Joining::Dialed | Joining::Incoming)
+            || crate::remote::sim::mutated(crate::remote::sim::Mutation::AttachAnnounced)
+        {
+            self.inner.emit(RunnerEvent::StatusChanged { info });
+        }
         Ok(handle)
     }
     pub fn connected_hands(&self) -> Vec<RunnerSpec> {
@@ -1249,7 +1357,10 @@ async fn supervise(
             inner,
             model_management: true,
         };
-        match pool_handle.connect_detected(config.clone(), None).await {
+        match pool_handle
+            .connect_detected(config.clone(), Expected::Any)
+            .await
+        {
             Ok(handle) => {
                 if config.mode == RemoteMode::Replace && matches!(handle.kind, HandleKind::Tools(_))
                 {
@@ -1501,7 +1612,15 @@ async fn incoming_executor(
         inner: pool.upgrade().ok_or(AttachmentError::Closed)?,
         model_management: true,
     };
-    pool.register_executor(name, endpoint, mode, workspace, transport, true, None)?;
+    pool.register_executor(
+        name,
+        endpoint,
+        mode,
+        workspace,
+        transport,
+        Joining::Incoming,
+        None,
+    )?;
     Ok(())
 }
 fn monitor(

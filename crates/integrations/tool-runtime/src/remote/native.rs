@@ -1283,6 +1283,12 @@ impl RemoteTransport for SocketTransport {
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
         self.bounded(self.client.request(operation, tools, observer))
     }
+    fn end_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        self.bounded(self.client.end_session(session_id))
+    }
     fn call(&self, operation: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
         if matches!(
             &operation,

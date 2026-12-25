@@ -470,6 +470,13 @@ pub trait CodeModeHost: Send + Sync + 'static {
     fn cancel<'a>(&'a self, _session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn end_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        self.cancel(session_id)
+    }
 }
 
 impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
@@ -681,6 +688,12 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     }
     fn cancel<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         (**self).cancel(session_id)
+    }
+    fn end_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        (**self).end_session(session_id)
     }
 }
 

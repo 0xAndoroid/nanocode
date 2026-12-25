@@ -358,6 +358,11 @@ impl RunnerAgents {
         await_initial: bool,
     ) -> nanocode_agent_core::Result<()> {
         let parent = agent.session().lineage.parent_session_id.clone();
+        if let Some(parent) = &parent {
+            self.pool
+                .code_mode_executors()
+                .inherit_pin(agent.session_id(), parent);
+        }
         let configured = |hosts: &nanocode_sync::Map<String, bool>| {
             hosts
                 .get(agent.session_id())
@@ -434,10 +439,26 @@ impl RunnerAgents {
         let Some(text) = text else {
             return Ok(());
         };
-        let awaited = await_initial && !folded_initial;
+        let notices = self
+            .notices(agent.session_id())
+            .ok_or(crate::NanocodeError::AgentStopped)?;
+        Self::tell(&notices, text, await_initial && !folded_initial).await
+    }
+
+    pub(crate) async fn name_connected(&self, session_id: &str) -> nanocode_agent_core::Result<()> {
+        let (Some(text), Some(notices)) = (self.summary(), self.notices(session_id)) else {
+            return Ok(());
+        };
+        Self::tell(&notices, text, true).await
+    }
+
+    async fn tell(
+        notices: &mpsc::UnboundedSender<Notice>,
+        text: String,
+        awaited: bool,
+    ) -> nanocode_agent_core::Result<()> {
         let (completed, result) = oneshot::channel();
-        self.notices(agent.session_id())
-            .ok_or(crate::NanocodeError::AgentStopped)?
+        notices
             .send(Notice {
                 text,
                 prefix: Some(NOTICE_PREFIX.to_owned()),

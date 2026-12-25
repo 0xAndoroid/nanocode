@@ -78,6 +78,8 @@ pub enum AttachmentError {
     },
 
     Closed,
+
+    HandChanged,
 }
 
 impl std::fmt::Display for AttachmentError {
@@ -98,6 +100,9 @@ impl std::fmt::Display for AttachmentError {
                 "attachment call `{call_id}` timed out on runner `{runner}` (outcome: {outcome:?}); a dispatched call may have executed"
             ),
             Self::Closed => formatter.write_str("attachment is closed"),
+            Self::HandChanged => {
+                formatter.write_str("the hand's workspace or platform is not this session's")
+            }
         }
     }
 }

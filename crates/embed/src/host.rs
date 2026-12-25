@@ -1248,6 +1248,13 @@ impl EmbedHost {
         Ok(())
     }
 
+    pub(crate) fn bound_hand(&self) {
+        let executors = self.runtime.runner_pool().code_mode_executors();
+        if let Some(hand) = executors.required_hand() {
+            self.hand.set(Some(hand));
+        }
+    }
+
     pub async fn start(
         &self,
         model: &ModelSelection,

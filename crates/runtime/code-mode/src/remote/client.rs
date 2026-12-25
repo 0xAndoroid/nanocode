@@ -270,6 +270,7 @@ fn raw_to_remote_reply(
 struct Waiter {
     replies: mpsc::UnboundedSender<(Inbound, bool)>,
     written: Arc<AtomicBool>,
+    confirmed: bool,
 }
 
 type Waiters = HashMap<u64, Waiter>;
@@ -305,6 +306,7 @@ fn waiter() -> (Waiter, mpsc::UnboundedReceiver<(Inbound, bool)>) {
         Waiter {
             replies,
             written: Arc::default(),
+            confirmed: false,
         },
         receiver,
     )
@@ -1343,6 +1345,7 @@ impl Client {
         let kept = Waiter {
             replies,
             written: Arc::clone(&waiter.written),
+            confirmed: waiter.confirmed,
         };
         Some((kept, orphaned(Arc::downgrade(self), id, receiver)))
     }
@@ -1378,6 +1381,7 @@ impl Client {
             Waiter {
                 replies,
                 written: Arc::new(AtomicBool::new(true)),
+                confirmed: false,
             },
         );
         callbacks.push(orphaned(Arc::downgrade(self), id, receiver));
@@ -1401,16 +1405,19 @@ impl Client {
         delivery: RemoteDelivery,
         waiter: Option<(u64, Waiter)>,
     ) -> Result<(), CodeModeHostError> {
+        let confirmed = waiter.as_ref().is_some_and(|(_, waiter)| waiter.confirmed);
         let idle = match &frame.0 {
-            Frame::Request { operation, .. } => stops(operation).is_some_and(|session_id| {
-                self.callbacks.read(|book| {
-                    !book
-                        .origins
-                        .keys()
-                        .any(|(session, _)| session == session_id)
-                        && !book.busy(Some(session_id))
+            Frame::Request { operation, .. } if !confirmed => {
+                stops(operation).is_some_and(|session_id| {
+                    self.callbacks.read(|book| {
+                        !book
+                            .origins
+                            .keys()
+                            .any(|(session, _)| session == session_id)
+                            && !book.busy(Some(session_id))
+                    })
                 })
-            }),
+            }
             _ => false,
         };
         let epoch = match &frame.0 {
@@ -2405,6 +2412,7 @@ impl RemoteClient {
         tools: Vec<Arc<dyn Tool>>,
         mut observer: Option<&mut dyn CodeModeObserver>,
         barrier: Option<&dyn RemoteBarrier>,
+        confirmed: bool,
     ) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
         let client = &self.client;
         client.not_dispatched()?;
@@ -2478,7 +2486,8 @@ impl RemoteClient {
                 Ok(())
             })?;
         }
-        let (registered, mut replies) = waiter();
+        let (mut registered, mut replies) = waiter();
+        registered.confirmed = confirmed;
         let mut guard = Pending {
             client: Arc::clone(client),
             id,
@@ -2756,7 +2765,22 @@ impl RemoteTransport for RemoteClient {
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        Box::pin(self.requested(operation, tools, observer, None))
+        Box::pin(self.requested(operation, tools, observer, None, false))
+    }
+
+    fn end_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        let cancel = RemoteOperation::Cancel {
+            session_id: session_id.to_owned(),
+        };
+        Box::pin(async move {
+            let confirmed = !crate::sim::mutated(crate::sim::Mutation::SessionEndUnconfirmed);
+            self.requested(cancel, Vec::new(), None, None, confirmed)
+                .await
+                .map(|_| ())
+        })
     }
 
     fn request_after<'a>(
@@ -2767,7 +2791,7 @@ impl RemoteTransport for RemoteClient {
         barrier: Arc<dyn RemoteBarrier>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
         Box::pin(async move {
-            self.requested(operation, tools, observer, Some(&*barrier))
+            self.requested(operation, tools, observer, Some(&*barrier), false)
                 .await
         })
     }

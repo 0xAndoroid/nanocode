@@ -3,7 +3,9 @@ mod carry_tests;
 mod compaction;
 mod events;
 mod foreground;
+mod hand;
 use foreground::Settlement;
+pub use hand::HandRefusal;
 pub use nanocode_home::foreground::{ForegroundKind, ForegroundReceipt};
 mod options;
 mod rewind;
@@ -50,6 +52,9 @@ pub enum Error {
     },
     CompactionRefused(CompactionRefusal),
     SessionNotFound,
+    NoHand,
+    HandChanged,
+    HandRefused(HandRefusal),
     Host(host::Error),
     Rewind(RewindError),
 }
@@ -62,6 +67,11 @@ impl fmt::Display for Error {
             }
             Self::CompactionRefused(refusal) => refusal.fmt(f),
             Self::SessionNotFound => f.write_str("session not found"),
+            Self::NoHand => f.write_str("the session has no hand connected"),
+            Self::HandChanged => {
+                f.write_str("the hand's workspace or platform is not this session's")
+            }
+            Self::HandRefused(refusal) => refusal.fmt(f),
             Self::Host(error) => error.fmt(f),
             Self::Rewind(error) => error.fmt(f),
         }
@@ -72,7 +82,11 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::UnresolvedCompaction { source, .. } => Some(source),
-            Self::CompactionRefused(_) | Self::SessionNotFound => None,
+            Self::CompactionRefused(_)
+            | Self::SessionNotFound
+            | Self::NoHand
+            | Self::HandChanged
+            | Self::HandRefused(_) => None,
             Self::Host(error) => Some(error.as_ref()),
             Self::Rewind(error) => Some(error),
         }
@@ -118,6 +132,7 @@ pub struct Session {
     model: ModelSelection,
     settings: host::TurnSettings,
     keep: Keep,
+    forks: Arc<()>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,22 +203,13 @@ impl Session {
                 model: plan.model,
                 settings,
                 keep: Keep::Stored,
+                forks: Arc::default(),
             }),
             Err(error) => {
                 let _ = host.runtime.shutdown().await;
                 Err(error.into())
             }
         }
-    }
-
-    pub(crate) fn hand_connected(&self) -> bool {
-        !self
-            .host
-            .runtime
-            .runner_pool()
-            .code_mode_executors()
-            .names()
-            .is_empty()
     }
 
     #[must_use]
@@ -230,7 +236,6 @@ impl Session {
     ) -> Result<Turn, Error> {
         self.start_turn(prompt, request_id, thinking, instructions, None)
             .await
-            .map_err(Error::Host)
     }
 
     pub async fn start_gated(
@@ -249,7 +254,6 @@ impl Session {
             Some(before_attempt),
         )
         .await
-        .map_err(Error::Host)
     }
 
     async fn start_turn(
@@ -259,14 +263,32 @@ impl Session {
         thinking: Option<String>,
         instructions: Option<String>,
         before_attempt: Option<BeforeAttempt>,
-    ) -> host::Result<Turn> {
+    ) -> Result<Turn, Error> {
         if prompt.trim().is_empty() || request_id.trim().is_empty() {
-            return Err("a turn requires a non-empty prompt and request ID".into());
+            return Err(Error::Host(
+                "a turn requires a non-empty prompt and request ID".into(),
+            ));
         }
         if before_attempt.is_some() {
-            self.agent.require_attempt_gate()?;
+            self.agent
+                .require_attempt_gate()
+                .map_err(|error| Error::Host(error.into()))?;
         }
-        self.require_idle().await?;
+        self.require_idle()?;
+        self.require_hand().await?;
+        self.begin_turn(prompt, request_id, thinking, instructions, before_attempt)
+            .await
+            .map_err(Error::Host)
+    }
+
+    async fn begin_turn(
+        &mut self,
+        prompt: String,
+        request_id: String,
+        thinking: Option<String>,
+        instructions: Option<String>,
+        before_attempt: Option<BeforeAttempt>,
+    ) -> host::Result<Turn> {
         let thinking = thinking.as_deref().map(host::parse_thinking).transpose()?;
         if let Some(level) = thinking {
             self.model
@@ -278,6 +300,11 @@ impl Session {
                 self.settings
                     .prepare(&self.host, &self.agent, &self.model, &request_id, thinking)
                     .await?;
+                if self.host.config.replace
+                    && !crate::sim::mutated(crate::sim::Mutation::StartNamesNoHand)
+                {
+                    self.host.runtime.host().name_runners(self.id()).await?;
+                }
             }
             Keep::Transient => {
                 self.settings
@@ -311,11 +338,11 @@ impl Session {
         }
     }
 
-    async fn require_idle(&self) -> host::Result<()> {
+    fn require_idle(&self) -> host::Result<()> {
         if !self.agent.turn_controls().is_empty() {
             return Err("a session turn is already active".into());
         }
-        self.host.replacement_hand().await
+        Ok(())
     }
 
     pub async fn context(&self) -> Result<nanocode::backend::ContextBudget, Error> {
@@ -331,7 +358,8 @@ impl Session {
 
     async fn fork_latest(&self) -> host::Result<String> {
         self.stored()?;
-        self.require_idle().await?;
+        self.require_idle()?;
+        self.describe_hand().await?;
         save(&self.host, &self.agent).await?;
         self.fork_child(ForkRequest::latest()).await
     }
@@ -341,9 +369,11 @@ impl Session {
     }
 
     async fn transient_child(&self) -> host::Result<Self> {
-        self.require_idle().await?;
+        self.require_idle()?;
+        self.describe_hand().await?;
         let (agent, events) = self.agent.fork(ForkRequest::latest().transient()).await?;
         drop(events);
+        self.executors().pin_fork(agent.session_id());
         let configured = apply_tier(&agent, &self.model, self.settings.tier).await;
         if configured.is_err() {
             let shutdown = agent.shutdown().await;
@@ -358,6 +388,7 @@ impl Session {
             model: self.model.clone(),
             settings: self.settings.clone(),
             keep: Keep::Transient,
+            forks: Arc::clone(&self.forks),
         })
     }
 
@@ -403,7 +434,8 @@ impl Session {
 
     async fn fork_cut(&self) -> host::Result<ForkCut> {
         self.stored()?;
-        self.require_idle().await?;
+        self.require_idle()?;
+        self.describe_hand().await?;
         let cut = continuation::capture(self.home(), &self.agent).await?;
         let session_id = self.fork_child(ForkRequest::compactable()).await?;
         let cut_token = Receipt::born(self.home(), self.id(), &session_id, cut).await?;
@@ -549,18 +581,9 @@ async fn open_agent(
     launch: options::Launch,
 ) -> host::Result<Agent> {
     if let Some((hand, cwd)) = launch.hand {
-        let runner = nanocode::Runner::connect(hand.endpoint)
-            .token(hand.token)
-            .replace()
-            .call_timeout(hand.call_timeout)
-            .connect_within(hand.connect_timeout);
-        let runner = match hand.reconnect_within {
-            Some(within) => runner.reconnect_within(within),
-            None => runner,
-        };
         host.runtime
             .runner_pool()
-            .bind_replacement(runner, &hand.name, &cwd)
+            .bind_replacement(hand.runner(), &hand.name, &cwd)
             .await?;
     }
     let (agent, events) = match &launch.resume {

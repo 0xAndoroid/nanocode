@@ -1,15 +1,36 @@
 mod stage;
 
-use std::process::ExitCode;
+use std::{process::ExitCode, sync::Arc, time::Duration};
 
-use nanocode_code_mode::sim::Mutation as CodeMode;
+use nanocode::CodeModeExecutors;
+use nanocode_code_mode::{
+    ToolContext,
+    embedded::{CodeModeHostError, HostFuture},
+    remote::{
+        RemoteClient, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, RemoteTransport,
+    },
+    sim::Mutation as CodeMode,
+};
+use nanocode_embed::embedded::{CompactionTicket, Error, HandRefusal, Session};
+use nanocode_embed::sim::Mutation as Embed;
+use nanocode_sync::{Slot, mpsc};
 use nanocode_tool_host::sim::Mutation as ToolHost;
-use stage::{Checked, HAND, Harness, Machine, Move, Stage, prompt, require, same_prompt};
+use nanocode_tool_runtime::remote::sim::Mutation as ToolRuntime;
+use stage::{
+    Call, Checked, Harness, Held, Kit, Machine, Move, REFUSED, Served, Shape, Stage, WITHIN,
+    prompt, require, same_prompt, same_request,
+};
+
+const ONE: &str = "hand-one";
+const TWO: &str = "hand-two";
+const THREE: &str = "hand-three";
 
 #[derive(Clone, Copy)]
 enum Broken {
     CodeMode(CodeMode),
     ToolHost(ToolHost),
+    ToolRuntime(ToolRuntime),
+    Embed(Embed),
 }
 
 const MUTATIONS: &[(&str, &[Broken])] = &[
@@ -24,6 +45,54 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
         "install_without_hand_facts",
         &[Broken::ToolHost(ToolHost::InstallWithoutHandFacts)],
     ),
+    (
+        "detach_clears_binding",
+        &[Broken::CodeMode(CodeMode::DetachClearsBinding)],
+    ),
+    (
+        "detach_leaves_running",
+        &[Broken::CodeMode(CodeMode::DetachLeavesRunning)],
+    ),
+    (
+        "session_end_unconfirmed",
+        &[Broken::CodeMode(CodeMode::SessionEndUnconfirmed)],
+    ),
+    (
+        "fork_reaches_new_hand",
+        &[Broken::CodeMode(CodeMode::ForkReachesNewHand)],
+    ),
+    (
+        "foreground_pin_kept",
+        &[Broken::CodeMode(CodeMode::ForegroundPinKept)],
+    ),
+    (
+        "attach_ignores_place",
+        &[Broken::CodeMode(CodeMode::AttachIgnoresPlace)],
+    ),
+    (
+        "attach_keeps_facts",
+        &[Broken::CodeMode(CodeMode::AttachKeepsFacts)],
+    ),
+    (
+        "attach_announced",
+        &[Broken::ToolRuntime(ToolRuntime::AttachAnnounced)],
+    ),
+    (
+        "open_fork_ignored",
+        &[Broken::Embed(Embed::OpenForkIgnored)],
+    ),
+    (
+        "foreground_owner_kept",
+        &[Broken::Embed(Embed::ForegroundOwnerKept)],
+    ),
+    (
+        "start_without_hand",
+        &[Broken::Embed(Embed::StartWithoutHand)],
+    ),
+    (
+        "start_names_no_hand",
+        &[Broken::Embed(Embed::StartNamesNoHand)],
+    ),
 ];
 
 pub fn names() -> String {
@@ -37,18 +106,24 @@ pub fn names() -> String {
 fn apply(broken: &[Broken]) {
     nanocode_code_mode::sim::mutate(CodeMode::None);
     nanocode_tool_host::sim::mutate(ToolHost::None);
+    nanocode_tool_runtime::remote::sim::mutate(ToolRuntime::None);
+    nanocode_embed::sim::mutate(Embed::None);
     for broken in broken {
         match broken {
             Broken::CodeMode(mutation) => nanocode_code_mode::sim::mutate(*mutation),
             Broken::ToolHost(mutation) => nanocode_tool_host::sim::mutate(*mutation),
+            Broken::ToolRuntime(mutation) => {
+                nanocode_tool_runtime::remote::sim::mutate(*mutation);
+            }
+            Broken::Embed(mutation) => nanocode_embed::sim::mutate(*mutation),
         }
     }
 }
 
 async fn installed_after_a_lost_hand(harness: Harness) -> Checked {
-    let stage = Stage::new(harness)?;
+    let stage = Stage::new(harness, Shape::PythonOnly)?;
     let machine = Machine::new("machine")?;
-    let hand = machine.serve(HAND).await?;
+    let hand = machine.serve(ONE).await?;
     let mut session = stage.open(&hand, None).await?;
     stage.turn(&mut session, "first").await?;
     stage.turn(&mut session, "second").await?;
@@ -73,12 +148,495 @@ async fn installed_after_a_lost_hand(harness: Harness) -> Checked {
     })?;
     let id = session.id().to_owned();
     stage.close(session).await?;
-    let hand = machine.serve(HAND).await?;
+    let hand = machine.serve(ONE).await?;
     let mut session = stage.open(&hand, Some(id)).await?;
     stage.turn(&mut session, "third").await?;
     let stored = prompt(harness, &stage.last())?;
     stage.close(session).await?;
     same_prompt("an install without a connected hand", &stored, &live)
+}
+
+async fn control(stage: &Stage, session: &mut Session, machine: &Machine) -> Checked {
+    let marker = machine.marker();
+    for call in stage.calls(&marker) {
+        let name = call.0;
+        stage.next(Move::Call(call));
+        stage.turn(session, "control").await?;
+        require(marker.exists(), || {
+            format!(
+                "`{name}` did not run on the connected hand: {}",
+                stage.answer()
+            )
+        })?;
+        std::fs::remove_file(&marker).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+async fn refuses(stage: &Stage, session: &mut Session, machine: &Machine) -> Checked {
+    let marker = machine.marker();
+    for call in stage.calls(&marker) {
+        let (name, before) = (call.0, stage.refusals());
+        stage.next(Move::Call(call));
+        stage.turn(session, "refused").await?;
+        untouched(&marker, name)?;
+        require(stage.refusals() == before + 1, || {
+            format!(
+                "`{name}` was not refused without a hand: {}",
+                stage.answer()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn untouched(marker: &std::path::Path, name: &str) -> Checked {
+    require(!marker.exists(), || {
+        format!("`{name}` ran without a connected hand")
+    })
+}
+
+async fn late(
+    session: &Session,
+    session_id: &str,
+    hand: &str,
+    call: Call,
+    machine: &Machine,
+) -> Checked {
+    let executors = nanocode_embed::sim::executors(session);
+    let output = nested(&executors, session_id, hand, call.clone()).await;
+    untouched(&machine.marker(), call.0)?;
+    require(output.contains(REFUSED), || {
+        format!("a late nested `{}` was not refused: {output}", call.0)
+    })
+}
+
+async fn nested(
+    executors: &CodeModeExecutors,
+    session_id: &str,
+    hand: &str,
+    (name, input): Call,
+) -> String {
+    let context = ToolContext::new("model", session_id, "late", &[], 1000);
+    let output = executors.calls().call(hand, name, input, context).await;
+    format!("{:?}", output.output)
+}
+
+async fn start_refused(stage: &Stage, session: &mut Session) -> Checked {
+    let sent = stage.sent();
+    let started = session
+        .start("Go on.".to_owned(), "without-a-hand".to_owned(), None, None)
+        .await;
+    match started {
+        Err(Error::NoHand) => require(stage.sent() == sent, || {
+            "a refused start sent a request".to_owned()
+        }),
+        Err(error) => Err(format!("a start without a hand failed with {error}")),
+        Ok(_) => Err("a start without a hand ran".to_owned()),
+    }
+}
+
+async fn no_tool_on_the_brain(harness: Harness, shape: Shape) -> Checked {
+    let stage = Stage::new(harness, shape)?;
+    let machine = Machine::new("machine")?;
+    let hand = machine.serve(ONE).await?;
+    let mut session = stage.open(&hand, None).await?;
+    control(&stage, &mut session, &machine).await?;
+    detach(&mut session).await?;
+    start_refused(&stage, &mut session).await?;
+    let mut fork = fork(&mut session).await?;
+    refuses(&stage, &mut fork, &machine).await?;
+    for call in stage.calls(&machine.marker()) {
+        late(&fork, fork.id(), ONE, call.clone(), &machine).await?;
+        late(&session, session.id(), ONE, call, &machine).await?;
+    }
+    stage.close(fork).await?;
+    stage.close(session).await
+}
+
+async fn no_tool_after_a_loss(harness: Harness, shape: Shape) -> Checked {
+    let stage = Stage::new(harness, shape)?;
+    let machine = Machine::new("machine")?;
+    let hand = machine.serve(ONE).await?;
+    let mut session = stage.open(&hand, None).await?;
+    stage.turn(&mut session, "first").await?;
+    let calls = stage.calls(&machine.marker());
+    let mut held = None;
+    for call in calls.clone() {
+        match held {
+            None => held = Some(stage.hold_next(Move::Call(call))),
+            Some(_) => stage.next(Move::Call(call)),
+        }
+    }
+    let held = held.ok_or("no calls to make")?;
+    let turn = session
+        .start("Go on.".to_owned(), "lost".to_owned(), None, None)
+        .await
+        .map_err(|error| format!("start: {error}"))?;
+    held.asked().await;
+    hand.lose(&session).await?;
+    held.release();
+    turn.result()
+        .await
+        .map_err(|error| format!("the turn that lost its hand: {error}"))?;
+    untouched(&machine.marker(), calls[0].0)?;
+    require(stage.refusals() == calls.len(), || {
+        format!(
+            "{} of {} calls were refused after the hand was lost: {}",
+            stage.refusals(),
+            calls.len(),
+            stage.answer()
+        )
+    })?;
+    start_refused(&stage, &mut session).await?;
+    let hand = machine.serve(TWO).await?;
+    attach(&mut session, &hand).await?;
+    control(&stage, &mut session, &machine).await?;
+    stage.close(session).await
+}
+
+async fn fork_stays_on_its_connection(harness: Harness) -> Checked {
+    let stage = Stage::new(harness, Shape::Direct)?;
+    let machine = Machine::new("machine")?;
+    let hand = machine.serve(ONE).await?;
+    let mut session = stage.open(&hand, None).await?;
+    stage.turn(&mut session, "first").await?;
+    let with_hand = fork(&mut session).await?;
+    refused(session.detach_hand().await, HandRefusal::ForkOpen)?;
+    let mut forks = vec![with_hand.id().to_owned()];
+    stage.close(with_hand).await?;
+    detach(&mut session).await?;
+    let without = fork(&mut session).await?;
+    let second = machine.serve(TWO).await?;
+    refused(
+        session.attach_hand(second.link()).await,
+        HandRefusal::ForkOpen,
+    )?;
+    forks.push(without.id().to_owned());
+    stage.close(without).await?;
+    attach(&mut session, &second).await?;
+    refused(
+        session.attach_hand(second.link()).await,
+        HandRefusal::Connected,
+    )?;
+    let executors = nanocode_embed::sim::executors(&session);
+    for fork in forks {
+        let child = format!("{fork}-child");
+        executors.inherit_pin(&child, &fork);
+        for id in [&fork, &child] {
+            for call in stage.calls(&machine.marker()) {
+                late(&session, id, TWO, call, &machine).await?;
+            }
+        }
+    }
+    control(&stage, &mut session, &machine).await?;
+    stage.close(session).await
+}
+
+async fn ticket_over_three_hands(harness: Harness) -> Checked {
+    let stage = Stage::new(harness, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    stage.turn(&mut session, "first").await?;
+    stage.turn(&mut session, "second").await?;
+    let live = stage.last();
+    let (ticket, summary) = compacting(&stage, &session).await?;
+    detach(&mut session).await?;
+    attach(&mut session, &machine.serve(TWO).await?).await?;
+    stage.turn(&mut session, "third").await?;
+    same_request(harness, "the summary request", &summary.body(), &live)?;
+    detach(&mut session).await?;
+    summary.release();
+    let receipt = ticket.receipt().await;
+    require(receipt.installed().is_some(), || {
+        format!("the summary settled {}", receipt.status())
+    })?;
+    let last = session.last_compaction().map_err(|e| e.to_string())?;
+    require(last.is_some(), || "no install is recorded".to_owned())?;
+    attach(&mut session, &machine.serve(THREE).await?).await?;
+    let sent = stage.sent();
+    stage.turn(&mut session, "fourth").await?;
+    require(stage.sent() == sent + 1, || {
+        "the turn after the install compacted again".to_owned()
+    })?;
+    same_prompt(
+        "an install between hands",
+        &prompt(harness, &stage.last())?,
+        &prompt(harness, &live)?,
+    )?;
+    stage.close(session).await
+}
+
+async fn compacting_between_hands(harness: Harness) -> Checked {
+    let stage = Stage::new(harness, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    stage.turn(&mut session, "first").await?;
+    stage.turn(&mut session, "second").await?;
+    let live = stage.last();
+    require(live.contains("stub"), || {
+        "the live request names no MCP server".to_owned()
+    })?;
+    detach(&mut session).await?;
+    let (ticket, summary) = compacting(&stage, &session).await?;
+    same_request(harness, "the summary request", &summary.body(), &live)?;
+    summary.release();
+    let receipt = ticket.receipt().await;
+    require(receipt.installed().is_some(), || {
+        format!("the summary settled {}", receipt.status())
+    })?;
+    let fork = fork(&mut session).await?;
+    let mut fork = fork;
+    stage.turn(&mut fork, "kept warm").await?;
+    let kept = prompt(harness, &stage.last())?;
+    stage.close(fork).await?;
+    let live = prompt(harness, &live)?;
+    same_prompt("a fork between hands", &kept, &live)?;
+    attach(&mut session, &machine.serve(TWO).await?).await?;
+    stage.turn(&mut session, "third").await?;
+    same_prompt(
+        "an install between hands",
+        &prompt(harness, &stage.last())?,
+        &live,
+    )?;
+    stage.close(session).await
+}
+
+async fn gated_on_the_second_hand(harness: Harness) -> Checked {
+    if harness == Harness::Pi {
+        return Ok(());
+    }
+    let stage = Stage::new(harness, Shape::Direct)?;
+    let machine = Machine::new("machine")?;
+    let resuming = Kit {
+        reconnect_within: Some(Duration::from_secs(60)),
+        ..Kit::default()
+    };
+    let hand = machine.serve_with(ONE, resuming).await?;
+    let mut session = stage.open(&hand, None).await?;
+    let marker = machine.marker();
+    let started = |then: &str| format!("true; echo $$ > {}; {then}", marker.display());
+    stage.next(Move::Call(stage.running(&started("sleep 100"))));
+    stage.gated(&mut session).await?;
+    let process = pid(&marker)?;
+    require(running(&process)?.is_some(), || {
+        format!("the command ended before the detach: {}", stage.answer())
+    })?;
+    detach(&mut session).await?;
+    ended(&process).await?;
+    let mut fork = fork(&mut session).await?;
+    stage.gated(&mut fork).await?;
+    let receipts = fork.drain_foreground().await;
+    stage.close(fork).await?;
+    let receipts = receipts.map_err(|error| format!("drain a fork: {error}"))?;
+    require(receipts.is_empty(), || {
+        format!("a fork without a hand settled {} calls", receipts.len())
+    })?;
+    attach(&mut session, &machine.serve(TWO).await?).await?;
+    stage.next(Move::Call(
+        stage.running(&started("sleep 6; echo from-two")),
+    ));
+    stage.gated(&mut session).await?;
+    let process = pid(&marker)?;
+    ended(&process).await?;
+    let receipts = session
+        .drain_foreground()
+        .await
+        .map_err(|error| format!("drain on the second hand: {error}"))?;
+    let outputs = receipts
+        .iter()
+        .map(|receipt| receipt.output.as_str())
+        .collect::<Vec<_>>();
+    require(
+        matches!(outputs[..], [output] if output.contains("from-two")),
+        || format!("the second hand's drain returned {outputs:?}"),
+    )?;
+    refused(session.detach_hand().await, HandRefusal::Drained)?;
+    stage.close(session).await
+}
+
+fn pid(marker: &std::path::Path) -> Checked<String> {
+    std::fs::read_to_string(marker).map_err(|error| format!("the command on the hand: {error}"))
+}
+
+fn running(process: &str) -> Checked<Option<String>> {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=,etime=,args=", "-p", process.trim()])
+        .output()
+        .map(|listed| {
+            let listed = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
+            (!listed.is_empty() && !listed.starts_with('Z')).then_some(listed)
+        })
+        .map_err(|error| format!("ps: {error}"))
+}
+
+async fn ended(process: &str) -> Checked {
+    let started = std::time::Instant::now();
+    while let Some(listed) = running(process)? {
+        require(started.elapsed() < WITHIN, || {
+            format!("the command still runs: {listed}")
+        })?;
+        nanocode_platform::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+async fn another_place(harness: Harness) -> Checked {
+    let stage = Stage::new(harness, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    stage.turn(&mut session, "first").await?;
+    stage.turn(&mut session, "second").await?;
+    let live = prompt(harness, &stage.last())?;
+    detach(&mut session).await?;
+    let other = Machine::new("other")?;
+    let platform = Kit {
+        platform: "otheros",
+        ..Kit::default()
+    };
+    for hand in [
+        other.serve(TWO).await?,
+        machine.serve_with(TWO, platform).await?,
+    ] {
+        match session.attach_hand(hand.link()).await {
+            Err(Error::HandChanged) => {}
+            Err(error) => return Err(format!("another place was refused with {error}")),
+            Ok(()) => return Err("a hand in another place was attached".to_owned()),
+        }
+        hand.unused().await?;
+        start_refused(&stage, &mut session).await?;
+    }
+    let kit = Kit {
+        hidden: &["Grep", "grep", "grep_search", "apply_patch"],
+        shell: "othershell",
+        version: "HandOS 8",
+        ..Kit::default()
+    };
+    attach(&mut session, &machine.serve_with(THREE, kit).await?).await?;
+    stage.turn(&mut session, "third").await?;
+    let (ticket, summary) = compacting(&stage, &session).await?;
+    summary.release();
+    ticket.receipt().await;
+    stage.turn(&mut session, "fourth").await?;
+    let rendered = prompt(harness, &stage.last())?;
+    require(rendered != live, || {
+        "an install kept the tools of the hand before".to_owned()
+    })?;
+    stage.close(session).await?;
+    let stage = Stage::new(harness, Shape::PythonOnly)?;
+    let mut session = stage
+        .open(&machine.serve_with(ONE, kit).await?, None)
+        .await?;
+    stage.turn(&mut session, "first").await?;
+    same_prompt(
+        "an install on another tool set",
+        &rendered,
+        &prompt(harness, &stage.last())?,
+    )?;
+    stage.close(session).await
+}
+
+async fn lost_while_attaching(harness: Harness) -> Checked {
+    let stage = Stage::new(harness, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    stage.turn(&mut session, "first").await?;
+    detach(&mut session).await?;
+    detach(&mut session).await?;
+    let gone = machine.serve(TWO).await?;
+    let link = gone.link();
+    gone.stop();
+    match session.attach_hand(link).await {
+        Err(Error::Host(_)) => {}
+        Err(error) => return Err(format!("a lost hand was refused with {error}")),
+        Ok(()) => return Err("a lost hand was attached".to_owned()),
+    }
+    let mut misnamed = machine.serve(TWO).await?.link();
+    misnamed.name = THREE.to_owned();
+    if session.attach_hand(misnamed).await.is_ok() {
+        return Err("a hand with another name was attached".to_owned());
+    }
+    start_refused(&stage, &mut session).await?;
+    let hand = machine.serve(TWO).await?;
+    attach(&mut session, &hand).await?;
+    hand.lose(&session).await?;
+    start_refused(&stage, &mut session).await?;
+    attach(&mut session, &machine.serve(THREE).await?).await?;
+    control(&stage, &mut session, &machine).await?;
+    stage.close(session).await
+}
+
+async fn named_once(harness: Harness) -> Checked {
+    let stage = Stage::new(harness, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    for hand in [ONE, TWO, THREE] {
+        if hand != ONE {
+            let before = stage.told(&session).await?;
+            detach(&mut session).await?;
+            attach(&mut session, &machine.serve(hand).await?).await?;
+            require(stage.told(&session).await? == before, || {
+                "a detach or an attach wrote to the history".to_owned()
+            })?;
+        }
+        for turn in ["one turn", "another turn"] {
+            stage.turn(&mut session, turn).await?;
+            let named = stage
+                .last()
+                .matches(&format!("Hands connected: {hand} "))
+                .count();
+            require(named == 1, || {
+                format!("{hand} is named {named} times in {turn} after it was attached")
+            })?;
+            require(!stage.last().contains("status: Ready"), || {
+                format!("the attach of {hand} was written to the history")
+            })?;
+        }
+    }
+    stage.close(session).await
+}
+
+async fn detach(session: &mut Session) -> Checked {
+    session
+        .detach_hand()
+        .await
+        .map_err(|error| format!("detach: {error}"))?;
+    require(!nanocode_embed::sim::hand_connected(session), || {
+        "a detached hand is still connected".to_owned()
+    })
+}
+
+async fn attach(session: &mut Session, hand: &Served) -> Checked {
+    session
+        .attach_hand(hand.link())
+        .await
+        .map_err(|error| format!("attach: {error}"))
+}
+
+async fn fork(session: &mut Session) -> Checked<Session> {
+    session
+        .fork_transient()
+        .await
+        .map_err(|error| format!("fork: {error}"))
+}
+
+fn refused(outcome: Result<(), Error>, expected: HandRefusal) -> Checked {
+    match outcome {
+        Err(Error::HandRefused(refusal)) if refusal == expected => Ok(()),
+        Err(error) => Err(format!("expected {expected:?}, got {error}")),
+        Ok(()) => Err(format!("expected {expected:?}, got no refusal")),
+    }
+}
+
+async fn compacting(stage: &Stage, session: &Session) -> Checked<(CompactionTicket, Arc<Held>)> {
+    let summary = stage.hold_next(Move::Summary);
+    let ticket = session
+        .begin_compaction(None)
+        .await
+        .map_err(|error| format!("begin a compaction: {error}"))?
+        .ok_or("a session with turns had nothing to compact")?;
+    summary.asked().await;
+    Ok((ticket, summary))
 }
 
 async fn install_without_facts() -> Checked {
@@ -109,16 +667,143 @@ async fn install_without_facts() -> Checked {
     }
 }
 
+struct Unanswered {
+    sent: mpsc::UnboundedSender<RemoteFrame>,
+    answers: Slot<mpsc::UnboundedReceiver<RemoteFrame>>,
+}
+
+impl RemoteLink for Unanswered {
+    fn send(
+        &self,
+        frames: Vec<RemoteFrame>,
+        _: RemoteDelivery,
+    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
+        Box::pin(async move {
+            for frame in frames {
+                let _ = self.sent.send(frame);
+            }
+            Ok(())
+        })
+    }
+
+    fn receive(&self) -> HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>> {
+        Box::pin(async move {
+            let mut answers = self
+                .answers
+                .take()
+                .ok_or_else(|| CodeModeHostError::new("the answers are already read"))?;
+            let answer = answers.recv().await;
+            self.answers.put(answers);
+            answer
+                .map(|answer| vec![answer])
+                .ok_or_else(|| CodeModeHostError::new("no more answers"))
+        })
+    }
+
+    fn close<'a>(&'a self, _: &'a str) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+async fn session_end_is_confirmed() -> Checked {
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let (answers, answered) = mpsc::unbounded_channel();
+    let link = Unanswered {
+        sent,
+        answers: Slot::new(Some(answered)),
+    };
+    let (client, driver) = RemoteClient::new(link, None);
+    let driver = nanocode_platform::spawn_task(driver);
+    let mut ended = client.end_session("session");
+    let early = nanocode_platform::timeout(Duration::from_millis(100), &mut ended).await;
+    require(early.is_err(), || {
+        "a session ended before its hand answered".to_owned()
+    })?;
+    let id = loop {
+        match requests.try_recv() {
+            Ok(RemoteFrame::Request {
+                id,
+                operation: RemoteOperation::Cancel { .. },
+                ..
+            }) => break id,
+            Ok(_) => {}
+            Err(_) => return Err("the end of a session was not sent".to_owned()),
+        }
+    };
+    let _ = answers.send(RemoteFrame::Reply {
+        id,
+        result: Ok(None),
+    });
+    let ended = nanocode_platform::timeout(WITHIN, ended).await;
+    driver.abort();
+    require(matches!(ended, Ok(Ok(()))), || {
+        "a confirmed end of a session failed".to_owned()
+    })
+}
+
 async fn check() -> Vec<String> {
     let mut wrong = Vec::new();
+    if let Err(error) = session_end_is_confirmed().await {
+        wrong.push(format!("the end of a session: {error}"));
+    }
     if let Err(error) = install_without_facts().await {
         wrong.push(format!("install without facts: {error}"));
     }
-    for harness in Harness::ALL {
-        if let Err(error) = installed_after_a_lost_hand(harness).await {
-            wrong.push(format!("{harness:?} installed after a lost hand: {error}"));
+    let checked = Harness::ALL.map(|harness| async move {
+        let mut wrong = Vec::new();
+        for (name, outcome) in [
+            (
+                "no tool on the brain, python only",
+                no_tool_on_the_brain(harness, Shape::PythonOnly).await,
+            ),
+            (
+                "no tool on the brain, direct tools",
+                no_tool_on_the_brain(harness, Shape::Direct).await,
+            ),
+            (
+                "no tool after a loss, python only",
+                no_tool_after_a_loss(harness, Shape::PythonOnly).await,
+            ),
+            (
+                "no tool after a loss, direct tools",
+                no_tool_after_a_loss(harness, Shape::Direct).await,
+            ),
+            (
+                "a fork stays on its connection",
+                fork_stays_on_its_connection(harness).await,
+            ),
+            (
+                "installed after a lost hand",
+                installed_after_a_lost_hand(harness).await,
+            ),
+            (
+                "a ticket over three hands",
+                ticket_over_three_hands(harness).await,
+            ),
+            (
+                "compacting between hands",
+                compacting_between_hands(harness).await,
+            ),
+            (
+                "gated on the second hand",
+                gated_on_the_second_hand(harness).await,
+            ),
+            ("a hand in another place", another_place(harness).await),
+            ("lost while attaching", lost_while_attaching(harness).await),
+            ("named once", named_once(harness).await),
+        ] {
+            if let Err(error) = outcome {
+                wrong.push(format!("{harness:?} {name}: {error}"));
+            }
         }
-    }
+        wrong
+    });
+    wrong.extend(
+        nanocode_sync::future::join_all(checked)
+            .await
+            .into_iter()
+            .flatten(),
+    );
     wrong
 }
 

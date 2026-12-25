@@ -155,6 +155,18 @@ default_table='
 1 session_hand pass --scenario session_hand
 1 canary_session_hand_hand_facts_from_host canary --scenario session_hand --mutation hand_facts_from_host
 1 canary_session_hand_install_without_hand_facts canary --scenario session_hand --mutation install_without_hand_facts
+1 canary_session_hand_detach_clears_binding canary --scenario session_hand --mutation detach_clears_binding
+1 canary_session_hand_detach_leaves_running canary --scenario session_hand --mutation detach_leaves_running
+1 canary_session_hand_session_end_unconfirmed canary --scenario session_hand --mutation session_end_unconfirmed
+1 canary_session_hand_fork_reaches_new_hand canary --scenario session_hand --mutation fork_reaches_new_hand
+1 canary_session_hand_foreground_pin_kept canary --scenario session_hand --mutation foreground_pin_kept
+1 canary_session_hand_attach_ignores_place canary --scenario session_hand --mutation attach_ignores_place
+1 canary_session_hand_attach_keeps_facts canary --scenario session_hand --mutation attach_keeps_facts
+1 canary_session_hand_attach_announced canary --scenario session_hand --mutation attach_announced
+1 canary_session_hand_open_fork_ignored canary --scenario session_hand --mutation open_fork_ignored
+1 canary_session_hand_foreground_owner_kept canary --scenario session_hand --mutation foreground_owner_kept
+1 canary_session_hand_start_without_hand canary --scenario session_hand --mutation start_without_hand
+1 canary_session_hand_start_names_no_hand canary --scenario session_hand --mutation start_names_no_hand
 1 shell_memory pass --scenario shell_memory
 1 canary_shell_memory_own_budget canary --scenario shell_memory --mutation own_budget
 # archive_drops_events: TurnLog-only (--policy turnlog); GateLog is the only durability design.

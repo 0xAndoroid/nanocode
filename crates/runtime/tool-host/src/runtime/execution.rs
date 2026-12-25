@@ -583,6 +583,9 @@ impl ToolRuntime {
                             "unsupported direct tool call: {name}"
                         )));
                     }
+                    if let Some(refusal) = runtime.undispatched(name, context.session_id()) {
+                        return Ok(refusal);
+                    }
                     crate::effects::gated(
                         self.effect_gate.as_ref(),
                         name,
@@ -1098,6 +1101,16 @@ impl NativeToolRuntime {
         Ok(Some(self.registry.hand_catalog(definitions)))
     }
 
+    fn undispatched(&self, name: &str, session_id: &str) -> Option<ToolOutput> {
+        let executors = self
+            .executors
+            .as_ref()
+            .filter(|_| !self.registry.brain_owned(name))?;
+        let hand = executors.required_executor()?;
+        let lost = executors.reachable(session_id, &hand).err()?;
+        Some(ToolOutput::error(lost.to_string()))
+    }
+
     fn hand_changed(&self) -> bool {
         self.executors
             .as_ref()
@@ -1438,7 +1451,7 @@ impl NativeToolRuntime {
                             .await
                     }
                     Some(name) => {
-                        let waited = match executors.connected(name) {
+                        let waited = match executors.reachable(session_id, name) {
                             Ok(host) => {
                                 host.wait_with_updates(
                                     input,

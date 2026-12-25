@@ -180,7 +180,7 @@ impl Entered {
 
 #[derive(Clone, Default)]
 struct State {
-    foreground: BTreeMap<Box<str>, Weak<dyn CodeModeHost>>,
+    pins: nanocode_sync::Map<Box<str>, Pin>,
     executors: BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>,
     selections: nanocode_sync::Map<Box<str>, SessionSelection>,
     default: Option<Arc<str>>,
@@ -190,6 +190,44 @@ struct State {
     awaiting: bool,
     sessions: nanocode_sync::Map<Box<str>, Session>,
     authorizer: Option<Arc<dyn HandAuthorizer>>,
+}
+
+#[derive(Clone)]
+enum Pin {
+    Foreground(Weak<dyn CodeModeHost>),
+    Fork(Option<Weak<dyn CodeModeHost>>),
+}
+
+impl Pin {
+    fn admits(&self, host: &Arc<dyn CodeModeHost>) -> bool {
+        match self {
+            Self::Foreground(pinned) | Self::Fork(Some(pinned)) => {
+                pinned.ptr_eq(&Arc::downgrade(host))
+            }
+            Self::Fork(None) => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum AttachRefusal {
+    Unbound,
+    Connected,
+    HandChanged,
+    Unfit(CodeModeHostError),
+}
+
+impl fmt::Display for AttachRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unbound => formatter.write_str("this session was not opened with a hand"),
+            Self::Connected => formatter.write_str("this session's hand is still connected"),
+            Self::HandChanged => {
+                formatter.write_str("the hand's workspace or platform is not this session's")
+            }
+            Self::Unfit(error) => error.fmt(formatter),
+        }
+    }
 }
 
 struct Replacement {
@@ -371,10 +409,37 @@ impl State {
                 .is_none_or(|name| !self.executors.contains_key(name))
     }
 
-    fn matches_foreground(&self, session_id: &str, host: &Arc<dyn CodeModeHost>) -> bool {
-        self.foreground
-            .get(session_id)
-            .is_none_or(|pinned| pinned.ptr_eq(&Arc::downgrade(host)))
+    fn admits(&self, session_id: &str, host: &Arc<dyn CodeModeHost>) -> bool {
+        self.pins.get(session_id).is_none_or(|pin| pin.admits(host))
+    }
+
+    fn reach(
+        &self,
+        session_id: &str,
+        hand: &str,
+    ) -> Result<(Arc<str>, Arc<dyn CodeModeHost>), String> {
+        if let Some(required) = &self.required
+            && *required.name != *hand
+        {
+            return Err(format!(
+                "only replacement hand `{}` is available",
+                required.name
+            ));
+        }
+        let Some((name, host)) = self.executors.get_key_value(hand) else {
+            return Err(self.attached());
+        };
+        if !self.admits(session_id, host) {
+            return Err("this session began on another connection".to_owned());
+        }
+        Ok((Arc::clone(name), Arc::clone(host)))
+    }
+
+    fn release_foreground(&mut self) {
+        if crate::sim::mutated(crate::sim::Mutation::ForegroundPinKept) {
+            return;
+        }
+        self.pins.retain(|_, pin| matches!(pin, Pin::Fork(_)));
     }
 
     fn placement(&self, session_id: &str) -> Placement {
@@ -384,7 +449,7 @@ impl State {
                 host: self
                     .executors
                     .get(&name)
-                    .filter(|host| self.matches_foreground(session_id, host))
+                    .filter(|host| self.admits(session_id, host))
                     .cloned(),
                 name,
             }),
@@ -588,7 +653,9 @@ impl HandCalls for ExecutorCalls {
     ) -> HostFuture<'a, Option<ToolOutput>> {
         Box::pin(async move {
             let state = self.state.upgrade()?;
-            let host = state.read(|state| state.executors.get(hand).cloned())?;
+            let (_, host) = state
+                .read(|state| state.reach(context.session_id(), hand))
+                .ok()?;
             match host.recover_call(context).await {
                 Ok(output) => output,
                 Err(error) if error.is_unsent() => {
@@ -607,11 +674,12 @@ impl HandCalls for ExecutorCalls {
         context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let host = self
-                .state
-                .upgrade()
-                .and_then(|state| state.read(|state| state.executors.get(hand).cloned()));
-            if let Some(host) = host {
+            let host = self.state.upgrade().and_then(|state| {
+                state
+                    .read(|state| state.reach(context.session_id(), hand))
+                    .ok()
+            });
+            if let Some((_, host)) = host {
                 match host.recover_call(context).await {
                     Ok(Some(output)) => return output,
                     Ok(None) => {
@@ -633,14 +701,14 @@ impl HandCalls for ExecutorCalls {
         from_path: &'a str,
         to_hand: Option<&'a str>,
         to_path: &'a str,
-        _context: ToolContext<'a>,
+        context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
         Box::pin(async move {
             let Some(state) = self.state.upgrade() else {
                 return ToolOutput::error("this session's hands are gone; nothing was copied");
             };
             let resolved = state.read(|state| {
-                let default_name = state.default.as_deref().or_else(|| {
+                let default_name = state.default_name().map(AsRef::as_ref).or_else(|| {
                     (state.executors.len() == 1)
                         .then(|| state.executors.keys().next().map(AsRef::<str>::as_ref))
                         .flatten()
@@ -653,13 +721,13 @@ impl HandCalls for ExecutorCalls {
                             .to_owned(),
                     );
                 };
-                let Some(from_host) = state.executors.get(from_name).cloned() else {
-                    return Err(format!("hand `{from_name}` is not attached"));
+                let reach = |name: &str| match state.reach(context.session_id(), name) {
+                    Ok((_, host)) => Ok(host),
+                    Err(reason) => Err(format!(
+                        "hand `{name}` is not attached ({reason}); nothing was dispatched"
+                    )),
                 };
-                let Some(to_host) = state.executors.get(to_name).cloned() else {
-                    return Err(format!("hand `{to_name}` is not attached"));
-                };
-                Ok((from_host, to_host, from_name == to_name))
+                Ok((reach(from_name)?, reach(to_name)?, from_name == to_name))
             });
             let (from_host, to_host, same_hand) = match resolved {
                 Ok(pair) => pair,
@@ -821,9 +889,7 @@ impl Tool for HandsTool {
                 ExecutorSelection::Local => Value::Null,
             };
             let mut executors = state.executors.clone();
-            if let Some(required) = &state.required {
-                executors.retain(|name, _| *name == required.name);
-            }
+            executors.retain(|name, _| state.reach(&session_id, name).is_ok());
             (
                 here,
                 executors,
@@ -1021,6 +1087,17 @@ impl CodeModeExecutors {
         self.get(name).ok_or_else(|| disconnected(name))
     }
 
+    pub fn reachable(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> Result<Arc<dyn CodeModeHost>, CodeModeHostError> {
+        self.state
+            .read(|state| state.reach(session_id, name))
+            .map(|(_, host)| host)
+            .map_err(|_| disconnected(name))
+    }
+
     #[must_use]
     pub fn names(&self) -> Vec<Arc<str>> {
         self.state
@@ -1100,25 +1177,8 @@ impl CodeModeExecutors {
         {
             return ToolOutput::error(refusal);
         }
-        let host = self.state.modify(|state| {
-            if let Some(required) = &state.required
-                && required.name.as_ref() != hand
-            {
-                return Err(format!(
-                    "only replacement hand `{}` is available",
-                    required.name
-                ));
-            }
-            let Some((hand, host)) = state
-                .executors
-                .get_key_value(hand)
-                .map(|(hand, host)| (Arc::clone(hand), Arc::clone(host)))
-            else {
-                return Err(state.attached());
-            };
-            if !state.matches_foreground(session_id, &host) {
-                return Err("foreground hand changed".to_owned());
-            }
+        let host: Result<_, String> = self.state.modify(|state| {
+            let (hand, host) = state.reach(session_id, hand)?;
             let places = state.sessions.entry(session_id.into()).or_default();
             if !places.touched.contains(&hand) {
                 places.touched.push(hand);
@@ -1286,22 +1346,136 @@ impl CodeModeExecutors {
         };
         self.state.modify(|state| {
             if !state
-                .executors
-                .get(&name)
-                .is_some_and(|current| Arc::ptr_eq(current, &host))
-                || !state.matches_foreground(session_id, &host)
+                .reach(session_id, &name)
+                .is_ok_and(|(_, current)| Arc::ptr_eq(&current, &host))
             {
                 return Err(disconnected(&name));
             }
-            state
-                .foreground
-                .insert(session_id.into(), Arc::downgrade(&host));
+            if !matches!(state.pins.get(session_id), Some(Pin::Fork(_))) {
+                state
+                    .pins
+                    .insert(session_id.into(), Pin::Foreground(Arc::downgrade(&host)));
+            }
             let session = state.sessions.entry(session_id.into()).or_default();
             if !session.touched.contains(&name) {
                 session.touched.push(Arc::clone(&name));
             }
             Ok(Arc::clone(&host))
         })
+    }
+
+    #[must_use]
+    pub fn hand_connected(&self) -> bool {
+        self.state.read(|state| {
+            state
+                .required
+                .as_ref()
+                .is_some_and(|required| state.executors.contains_key(&required.name))
+        })
+    }
+
+    pub fn pin_fork(&self, session_id: &str) {
+        if crate::sim::mutated(crate::sim::Mutation::ForkReachesNewHand) {
+            return;
+        }
+        self.state.try_update(|state| {
+            let required = state.required.as_ref()?;
+            let host = state.executors.get(&required.name).map(Arc::downgrade);
+            state.pins.insert(session_id.into(), Pin::Fork(host));
+            Some(())
+        });
+    }
+
+    pub fn inherit_pin(&self, session_id: &str, parent_session_id: &str) {
+        self.state.try_update(|state| {
+            let pin = state
+                .pins
+                .get(parent_session_id)
+                .filter(|pin| matches!(pin, Pin::Fork(_)))?
+                .clone();
+            state.pins.insert(session_id.into(), pin);
+            Some(())
+        });
+    }
+
+    pub async fn quiesce(&self) {
+        if crate::sim::mutated(crate::sim::Mutation::DetachLeavesRunning) {
+            return;
+        }
+        let running = self.state.read(|state| {
+            let name = &state.required.as_ref()?.name;
+            let host = state.executors.get(name)?;
+            let sessions = state
+                .sessions
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            Some((Arc::clone(host), sessions))
+        });
+        let Some((host, sessions)) = running else {
+            return;
+        };
+        nanocode_sync::future::join_all(sessions.iter().map(|session| async {
+            if let Err(error) = host.end_session(session).await {
+                nanocode_trace::warn!(target: "nanocode_code_mode", %error, "a detached hand's session did not end");
+            }
+        }))
+        .await;
+    }
+
+    pub fn detach(&self) {
+        self.state.update(|state| {
+            let Some(required) = state.required.clone() else {
+                return;
+            };
+            state.executors.remove(&required.name);
+            state.forget_executor(&required.name);
+            state.release_foreground();
+            if crate::sim::mutated(crate::sim::Mutation::DetachClearsBinding) {
+                state.required = None;
+            }
+        });
+    }
+
+    pub fn attach(
+        &self,
+        name: Arc<str>,
+        host: Arc<dyn CodeModeHost>,
+        advertised: Option<&str>,
+    ) -> Result<(), AttachRefusal> {
+        let binding = Replacement::new(Arc::clone(&name), advertised, host.as_ref())
+            .map(Arc::new)
+            .map_err(AttachRefusal::Unfit)?;
+        host.route_hands(&name, self.calls());
+        self.state.modify(|state| {
+            let required = state.required.as_ref().ok_or(AttachRefusal::Unbound)?;
+            if state.executors.contains_key(&required.name) {
+                return Err(AttachRefusal::Connected);
+            }
+            if !binding.same_place(required)
+                && !crate::sim::mutated(crate::sim::Mutation::AttachIgnoresPlace)
+            {
+                return Err(AttachRefusal::HandChanged);
+            }
+            state.required = Some(
+                if crate::sim::mutated(crate::sim::Mutation::AttachKeepsFacts) {
+                    Arc::new(Replacement {
+                        name: Arc::clone(&name),
+                        advertised: binding.advertised.clone(),
+                        workspace: binding.workspace.clone(),
+                        facts: required.facts.clone(),
+                    })
+                } else {
+                    Arc::clone(&binding)
+                },
+            );
+            state.revision += 1;
+            state.executors.insert(Arc::clone(&name), Arc::clone(&host));
+            state.release_foreground();
+            Ok(())
+        })?;
+        self.changed.notify_waiters();
+        Ok(())
     }
 
     pub async fn require_replacement(&self) -> Result<HandDescription, CodeModeHostError> {
@@ -1656,7 +1830,7 @@ impl CodeModeExecutors {
             let Some(name) = place else {
                 continue;
             };
-            let host = match self.connected(&name) {
+            let host = match self.reachable(session_id, &name) {
                 Ok(host) => host,
                 Err(error) => {
                     failure = error;

@@ -1,4 +1,4 @@
-use super::{Error, ForegroundKind, ForegroundReceipt, Session, host};
+use super::{Error, ForegroundKind, ForegroundReceipt, Keep, Session, host};
 use nanocode::CodeModeHost;
 use nanocode_home::foreground::{Foreground, ForegroundAction, Unknown};
 use std::{collections::BTreeSet, sync::Arc};
@@ -33,12 +33,7 @@ impl Settlement {
 
 impl Session {
     fn foreground_hand(&self) -> host::Result<Arc<dyn CodeModeHost>> {
-        Ok(self
-            .host
-            .runtime
-            .runner_pool()
-            .code_mode_executors()
-            .pin_foreground(self.id())?)
+        Ok(self.executors().pin_foreground(self.id())?)
     }
 
     pub(super) async fn prepare_foreground(&mut self, gated: bool) -> host::Result<()> {
@@ -48,20 +43,25 @@ impl Session {
             }
             (Settlement::Fresh, true) => {
                 let local = self.context.track_foreground(self.id())?;
-                let hand = if self.host.config.replace {
-                    let host = self.foreground_hand()?;
-                    let proof = host
-                        .foreground(self.id(), ForegroundAction::Open, "")
-                        .await?;
-                    if !Arc::ptr_eq(&host, &self.foreground_hand()?) {
-                        return Err(Unknown.into());
+                let host = match self.foreground_hand() {
+                    _ if !self.host.config.replace => None,
+                    Err(_) if self.keep == Keep::Transient => None,
+                    host => Some(host?),
+                };
+                let hand = match host {
+                    Some(host) => {
+                        let proof = host
+                            .foreground(self.id(), ForegroundAction::Open, "")
+                            .await?;
+                        if !Arc::ptr_eq(&host, &self.foreground_hand()?) {
+                            return Err(Unknown.into());
+                        }
+                        Some(Hand {
+                            host,
+                            incarnation: proof.incarnation,
+                        })
                     }
-                    Some(Hand {
-                        host,
-                        incarnation: proof.incarnation,
-                    })
-                } else {
-                    None
+                    None => None,
                 };
                 self.settlement = Settlement::Tracking(Owners { local, hand });
             }
