@@ -170,6 +170,7 @@ mutations! {
     InstallKeepsForce => "install_keeps_force", codex;
     InstallMovesDeadline => "install_moves_deadline", codex;
     InstallCompactsAgain => "install_compacts_again", codex;
+    ForegroundForgetsInstall => "foreground_forgets_install", codex;
     TailKeepsReasoning => "tail_keeps_reasoning", client;
     TailDropsItem => "tail_drops_item", client;
     TailRepeatsItem => "tail_repeats_item", client;
@@ -2813,6 +2814,24 @@ async fn compacted_after_a_refusal() -> Result<(), String> {
     session.close().await
 }
 
+async fn refused_after_an_install() -> Result<(), String> {
+    let session = Session::started(Open::default()).await?;
+    let ticket = session.begin(None).await?;
+    installed(&*ticket.receipt().await)?;
+    session.ask("mark-between").await?;
+    let last = session.last_installed()?;
+    session.wire.overflows.store(1, Ordering::Release);
+    session.ask("mark-refused").await?;
+    if last.is_none() || session.last_installed()? != last {
+        return Err(format!(
+            "a foreground compaction moved the last install from {last:?} to {:?}",
+            session.last_installed()?
+        ));
+    }
+    session.same_when_reopened().await?;
+    session.close().await
+}
+
 async fn deadline_in_turn() -> Result<(), String> {
     let session = Session::started(Open {
         model: Model::Astra63,
@@ -2997,6 +3016,9 @@ const CASES: &[Case] = &[
     ("two queued prompts", || Box::pin(two_queued(false))),
     ("a queued prompt behind a started one", || {
         Box::pin(two_queued(true))
+    }),
+    ("size refusal after an install", || {
+        Box::pin(refused_after_an_install())
     }),
     ("first turn", || Box::pin(first_turn())),
     ("resumed turn", || Box::pin(resumed_turn())),

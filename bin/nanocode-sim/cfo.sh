@@ -1022,6 +1022,7 @@ default_table='
 1 canary_codex_compaction_install_keeps_force canary:8 --scenario codex_compaction --mutation install_keeps_force
 1 canary_codex_compaction_install_moves_deadline canary:8 --scenario codex_compaction --mutation install_moves_deadline
 1 canary_codex_compaction_install_compacts_again canary:8 --scenario codex_compaction --mutation install_compacts_again
+1 canary_codex_compaction_foreground_forgets_install canary:8 --scenario codex_compaction --mutation foreground_forgets_install
 1 canary_codex_compaction_tail_keeps_reasoning canary:8 --scenario codex_compaction --mutation tail_keeps_reasoning
 1 canary_codex_compaction_tail_drops_item canary:8 --scenario codex_compaction --mutation tail_drops_item
 1 canary_codex_compaction_tail_repeats_item canary:8 --scenario codex_compaction --mutation tail_repeats_item

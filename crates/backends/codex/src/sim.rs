@@ -96,6 +96,7 @@ pub enum Mutation {
     InstallKeepsForce,
     InstallMovesDeadline,
     InstallCompactsAgain,
+    ForegroundForgetsInstall,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
