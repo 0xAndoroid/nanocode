@@ -1094,6 +1094,7 @@ default_table='
 1 canary_queued_prompt_claude_writes_queued canary:8 --scenario queued_prompt --mutation claude_writes_queued
 1 canary_queued_prompt_codex_writes_queued canary:8 --scenario queued_prompt --mutation codex_writes_queued
 1 canary_queued_prompt_gemini_writes_queued canary:8 --scenario queued_prompt --mutation gemini_writes_queued
+1 canary_queued_prompt_codex_cancel_queued_needs_attempt canary:8 --scenario queued_prompt --mutation codex_cancel_queued_needs_attempt
 1 reopen_model pass --scenario reopen_model
 1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
 1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch

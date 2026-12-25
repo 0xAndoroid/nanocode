@@ -665,12 +665,16 @@ impl ExecutionPolicy for FactsExecution {
     fn cancel<'a>(
         &'a self,
         operation_id: String,
-        _snapshot: Option<SessionSnapshot>,
+        snapshot: Option<SessionSnapshot>,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
         Box::pin(async move {
+            let checkpoint = (snapshot.is_some()
+                || crate::sim::mutated(crate::sim::Mutation::CancelQueuedNeedsAttempt))
+            .then(unset)
+            .transpose()?;
             self.journal
                 .owner
-                .cancel(operation_id, Some(unset()?))
+                .cancel(operation_id, checkpoint)
                 .await
                 .map_err(agent_error)
         })

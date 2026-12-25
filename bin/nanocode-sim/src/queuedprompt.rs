@@ -56,6 +56,7 @@ pub enum QueuedPromptMutation {
     ClaudeWritesQueued,
     CodexWritesQueued,
     GeminiWritesQueued,
+    CodexCancelQueuedNeedsAttempt,
 }
 
 impl QueuedPromptMutation {
@@ -66,6 +67,7 @@ impl QueuedPromptMutation {
         Self::ClaudeWritesQueued,
         Self::CodexWritesQueued,
         Self::GeminiWritesQueued,
+        Self::CodexCancelQueuedNeedsAttempt,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -77,6 +79,7 @@ impl QueuedPromptMutation {
             Self::ClaudeWritesQueued => "claude_writes_queued",
             Self::CodexWritesQueued => "codex_writes_queued",
             Self::GeminiWritesQueued => "gemini_writes_queued",
+            Self::CodexCancelQueuedNeedsAttempt => "codex_cancel_queued_needs_attempt",
         }
     }
 
@@ -101,6 +104,7 @@ impl QueuedPromptMutation {
         });
         codex::mutate(match self {
             Self::CodexWritesQueued => codex::Mutation::QueuedPromptWritten,
+            Self::CodexCancelQueuedNeedsAttempt => codex::Mutation::CancelQueuedNeedsAttempt,
             _ => codex::Mutation::None,
         });
         gemini::mutate(match self {
@@ -615,6 +619,49 @@ async fn sent_at_end(
     Ok(())
 }
 
+async fn cancel_queued(
+    backend: Backend,
+    in_tool: bool,
+    stats: &mut QueuedPromptStats,
+) -> Result<(), String> {
+    if backend == Backend::Pi {
+        return Ok(());
+    }
+    let session = Session::started(backend).await?;
+    let held = match in_tool {
+        true => (&session.model.hold_tool, &session.model.tool_held),
+        false => (&session.model.hold_model, &session.model.model_held),
+    };
+    held.0.store(true, Ordering::Release);
+    let first = session.prompt(&format!("{FIRST} {TOOLS}")).await?;
+    until(|| held.1.load(Ordering::Acquire)).await;
+    let (_, turn) = within(
+        "sending a queued prompt to cancel",
+        session.send(Sends::Prompt, &format!("{QUEUED} .")),
+    )
+    .await??;
+    let turn = turn.ok_or("queued prompt did not return a turn")?;
+    let release = async {
+        nanocode_platform::sleep(POLL).await;
+        held.0.store(false, Ordering::Release);
+    };
+    let (cancelled, ()) = within(
+        "cancelling a queued prompt",
+        nanocode_sync::future::join(turn.control().cancel(), release),
+    )
+    .await?;
+    cancelled.map_err(failed("cancel queued"))?;
+    first.result().await.map_err(failed(FIRST))?;
+    if let Ok(result) = turn.result().await {
+        return Err(format!(
+            "a cancelled queued prompt answered {}",
+            result.final_message()
+        ));
+    }
+    stats.crashes += session.same_when_reopened(&[FIRST]).await?;
+    session.close().await
+}
+
 async fn steer_left_unread(backend: Backend) -> Result<(), String> {
     let session = Session::started(backend).await?;
     session.model.hold_tool.store(true, Ordering::Release);
@@ -792,6 +839,12 @@ const CASES: &[Case] = &[
     }),
     ("prompt in a model call", |backend, stats| {
         Box::pin(queued(backend, false, Sends::Prompt, stats))
+    }),
+    ("cancel queued in a tool call", |backend, stats| {
+        Box::pin(cancel_queued(backend, true, stats))
+    }),
+    ("cancel queued in a model call", |backend, stats| {
+        Box::pin(cancel_queued(backend, false, stats))
     }),
     ("prompt at a turn's end", |backend, stats| {
         Box::pin(sent_at_end(backend, Sends::Prompt, stats))

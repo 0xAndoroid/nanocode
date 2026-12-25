@@ -99,6 +99,7 @@ pub enum Mutation {
     UnsentPromptKept,
     NoticeReadAsHost,
     QueuedPromptWritten,
+    CancelQueuedNeedsAttempt,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
