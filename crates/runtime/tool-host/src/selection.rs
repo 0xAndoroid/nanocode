@@ -1,5 +1,3 @@
-#[cfg(not(target_family = "wasm"))]
-use nanocode_code_mode::code_mode::CellJournalMode;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -259,7 +257,7 @@ pub struct Tools {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) hand_authorizer: Option<Arc<dyn nanocode_code_mode::remote::HandAuthorizer>>,
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) cell_journals: Option<CellJournalMode>,
+    pub(crate) cell_journals: Option<nanocode_code_mode::code_mode::CellJournals>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) without_escalation: bool,
     pub(crate) cell_yield: Option<std::time::Duration>,
@@ -652,31 +650,18 @@ impl Tools {
 
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
-    pub fn with_legacy_cell_recovery(
-        mut self,
-        journals: nanocode_code_mode::code_mode::CellJournals,
-    ) -> Self {
-        self.cell_journals = Some(CellJournalMode::Recovery(journals));
-        self
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[must_use]
     pub fn with_cell_journals(
         mut self,
         journals: nanocode_code_mode::code_mode::CellJournals,
     ) -> Self {
-        self.cell_journals = Some(CellJournalMode::Recording(journals));
+        self.cell_journals = Some(journals);
         self
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub const fn cell_journals(&self) -> Option<&nanocode_code_mode::code_mode::CellJournals> {
-        match &self.cell_journals {
-            Some(mode) => Some(mode.journals()),
-            None => None,
-        }
+        self.cell_journals.as_ref()
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -759,7 +744,7 @@ impl Tools {
             return Err("Python does not support JavaScript cell yields");
         }
         #[cfg(not(target_family = "wasm"))]
-        if matches!(self.cell_journals, Some(CellJournalMode::Recording(_))) {
+        if self.cell_journals.is_some() {
             return Err("Python does not support JavaScript cell journals");
         }
         Ok(())
@@ -1148,7 +1133,7 @@ impl ToolsBuilder {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn cell_journals(mut self, journals: nanocode_code_mode::code_mode::CellJournals) -> Self {
-        self.tools = self.tools.with_cell_journals(journals);
+        self.tools.cell_journals = Some(journals);
         self
     }
 

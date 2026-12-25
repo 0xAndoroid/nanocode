@@ -1,10 +1,4 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use nanocode::{
     Claude, DurableAgentExt, NanocodeError, PromptRequest, Thinking,
@@ -30,8 +24,8 @@ use serde_json::{Value, json};
 use super::{
     MODEL_OPUS, MODEL_SONNET, MockTransport, NoEffects, ScriptedReply, TINY_PNG_DATA_URL,
     gate_facts, gate_policy, has_cache_marker, messages_contain_text, noise_media, parse_wire,
-    record_wires, run_prompt, run_sync, sim_client, sse_text, sse_text_usage_stop, sse_tool_use,
-    sse_tool_uses,
+    prompt_compaction_transport, record_wires, run_prompt, run_sync, sim_client, sse_text,
+    sse_text_usage_stop, sse_tool_use, sse_tool_uses,
 };
 use crate::{executor::Clock, prompt_cache::PromptCacheStats, rng::fnv};
 
@@ -911,59 +905,42 @@ fn check_request_only_and_compaction(
     let wires = run_sync(seed, "image_elision_compaction", &clock, {
         let clock = Arc::clone(&clock);
         async move {
-            let step = Arc::new(AtomicU64::new(0));
-            let transport = MockTransport::dynamic(&clock, move |idx, req| {
-                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                if parsed.get("compaction").is_some() {
-                    return ScriptedReply::Sse {
-                        status: 400,
-                        body: json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "compaction parameter is not supported"
-                            }
-                        })
-                        .to_string(),
-                    };
-                }
-                match step.fetch_add(1, Ordering::AcqRel) {
-                    0 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_tool_use(
-                            "msg_cmp_1",
-                            MODEL_SONNET,
-                            None,
-                            "tu_cmp_1",
-                            "Read",
-                            &json!({ "file_path": "/tmp/compact.png" }),
-                        ),
-                    },
-                    1 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text("msg_cmp_2", MODEL_SONNET, "saw_img_cmp", 18_500, 32),
-                    },
-                    2 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(
-                            "msg_cmp_3",
-                            MODEL_SONNET,
-                            "<summary>compacted with image</summary>",
-                            18_600,
-                            40,
-                        ),
-                    },
-                    _ => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(
-                            &format!("msg_cmp_{idx}"),
-                            MODEL_SONNET,
-                            "after_cmp",
-                            600,
-                            20,
-                        ),
-                    },
-                }
+            let transport = prompt_compaction_transport(&clock, move |step, idx| match step {
+                0 => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_tool_use(
+                        "msg_cmp_1",
+                        MODEL_SONNET,
+                        None,
+                        "tu_cmp_1",
+                        "Read",
+                        &json!({ "file_path": "/tmp/compact.png" }),
+                    ),
+                },
+                1 => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_cmp_2", MODEL_SONNET, "saw_img_cmp", 18_500, 32),
+                },
+                2 => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text(
+                        "msg_cmp_3",
+                        MODEL_SONNET,
+                        "<summary>compacted with image</summary>",
+                        18_600,
+                        40,
+                    ),
+                },
+                _ => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text(
+                        &format!("msg_cmp_{idx}"),
+                        MODEL_SONNET,
+                        "after_cmp",
+                        600,
+                        20,
+                    ),
+                },
             });
 
             let (agent, _events) = Claude::builder(

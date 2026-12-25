@@ -90,12 +90,6 @@ Sims affected: threadstore (re-port without payload parity).
 | nanocode-ts DO | Yes | Yes |
 | nanocode CLI | No | Yes |
 
-**Decision: ALREADY IMPLEMENTED** via GateLog::journals() / GateCells.  The
-gate log exposes CellJournalSink through GateLog::sink() and CellJournals via
-GateLog::journals().  The fold.cells() / open_calls() reads translate to
-GateCells' in-memory state.  No new code needed; the sims need to use
-`open_gate_with_cells()` from thread_scope_sim.
-
 Sims affected: threadjournals, cells (use gate cells instead of fold reads).
 
 ### 5. submit_buffered / retry / settle_intents

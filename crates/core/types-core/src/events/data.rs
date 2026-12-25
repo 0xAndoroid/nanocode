@@ -834,9 +834,6 @@ pub struct RateLimitObserved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub representative_claim: Option<String>,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<String>,
-
     pub buckets: Vec<RateLimitBucket>,
 }
 
@@ -854,20 +851,5 @@ impl RateLimitObserved {
             .filter(|bucket| bucket.remaining_fraction.is_none() && bucket.status.is_none())
             .filter_map(|bucket| bucket.resets_at)
             .max()
-    }
-
-    #[must_use]
-    pub fn reset_at(&self) -> Option<u64> {
-        self.buckets
-            .iter()
-            .filter(|bucket| bucket.status.as_deref() == Some("rejected"))
-            .filter_map(|bucket| bucket.resets_at)
-            .max()
-            .or_else(|| {
-                self.buckets
-                    .iter()
-                    .filter_map(|bucket| bucket.resets_at)
-                    .max()
-            })
     }
 }

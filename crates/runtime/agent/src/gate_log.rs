@@ -19,7 +19,7 @@ use nanocode_gates::cells::GateCells;
 use nanocode_gates::{AppendReceipt, Extract, GateFactLog, GatesError, TurnIndex, prompt_id};
 use nanocode_sync::{Actor, Atom, OnceCell, Stopped};
 #[cfg(not(nanocode_gates_only))]
-use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
+use nanocode_tool_host::code_mode::CellJournalSink;
 use nanocode_tool_host::embedded::HostFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, value::RawValue};
@@ -983,14 +983,6 @@ impl GateLog {
     pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
         self.cells.as_ref().map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
     }
-
-    /// CellJournals backed by the gate store, when the session keeps cells.
-    #[cfg(not(nanocode_gates_only))]
-    #[must_use]
-    pub fn journals(&self) -> Option<CellJournals> {
-        self.sink().map(CellJournals::with_sink)
-    }
-
 
     async fn with_sync<R>(&self, op: impl FnOnce(&mut State) -> R) -> R {
         let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");

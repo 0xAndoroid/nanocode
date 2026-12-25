@@ -990,9 +990,6 @@ impl NativeToolRuntime {
         if let Some(default_shell) = &tools.default_shell {
             self.default_shell_name = Arc::clone(default_shell);
         }
-        if let Some(code_mode::CellJournalMode::Recovery(journals)) = &tools.cell_journals {
-            self.code_mode.set_legacy_cell_recovery(journals.clone());
-        }
         self.cell_yield = tools.cell_yield;
         self.output_budget = tools.output_budget();
         registry.apply_exposure_overrides(&tools.direct_code_tools);
@@ -1503,14 +1500,6 @@ impl NativeToolRuntime {
                         host: Some(host), ..
                     }),
                 ) => host.recover(context).await,
-                (_, Placement::Local) => Ok(self
-                    .code_mode
-                    .recover_with_updates(
-                        self.registry.clone(),
-                        OwnedToolContext::from_context(context),
-                        &mut IgnoreUpdates,
-                    )
-                    .await),
                 _ => Ok(None),
             }
         })

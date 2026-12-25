@@ -2664,14 +2664,6 @@ impl HostServices for GatedServices {
         tools: nanocode_tool_host::Tools,
         store: Option<crate::durability::SharedStore>,
     ) -> std::result::Result<nanocode_tool_host::Tools, nanocode_tool_host::ToolsBuildError> {
-        #[cfg(not(target_family = "wasm"))]
-        let tools = match self.gated.facts.cell_journals() {
-            Some(cells) if tools.cell_journals().is_none() && !tools.has_code_mode_host() => tools
-                .with_legacy_cell_recovery(nanocode_tool_host::code_mode::CellJournals::with_sink(
-                    cells,
-                )),
-            _ => tools,
-        };
         let tools = self.inner.prepare_tools(handle, tools, store)?;
         let gate =
             Arc::clone(&self.gated.facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>;

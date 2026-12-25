@@ -514,7 +514,6 @@ pub struct EmbedHostConfig {
     pub headless: bool,
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
     pub cache_ttl: Option<CacheTtlConfig>,
-    pub pi_endpoint: Option<PiEndpointConfig>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
     pub compact_instructions: bool,
@@ -1140,10 +1139,6 @@ impl EmbedHost {
             }
             if let Some(tokens) = config.context_window {
                 pi = pi.context_window_tokens(tokens);
-            }
-            if config.clients.pi.is_none() {
-                let process_env: Vec<(String, String)> = std::env::vars().collect();
-                pi = configure_pi_harness(pi, config.pi_endpoint.as_ref(), &process_env)?;
             }
             builder = builder.pi(pi);
         }

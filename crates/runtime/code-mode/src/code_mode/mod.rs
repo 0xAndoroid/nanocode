@@ -91,22 +91,7 @@ impl CodeModeObserver for IgnoreCodeModeUpdates {
     fn update(&mut self, _update: CodeModeUpdate<'_>) {}
 }
 
-#[derive(Clone)]
-pub enum CellJournalMode {
-    Recovery(CellJournals),
-    Recording(CellJournals),
-}
-
-impl CellJournalMode {
-    pub const fn journals(&self) -> &CellJournals {
-        match self {
-            Self::Recording(journals) | Self::Recovery(journals) => journals,
-        }
-    }
-}
-
 pub struct CodeModeRuntime {
-    journals: Option<CellJournalMode>,
     engine: Arc<pyrepl::PyReplEngine>,
     current_turn: Arc<AtomicU64>,
 }
@@ -125,7 +110,6 @@ impl CodeModeRuntime {
         Self {
             engine: Arc::new(pyrepl::PyReplEngine::new(context)),
             current_turn,
-            journals: None,
         }
     }
 
@@ -137,14 +121,6 @@ impl CodeModeRuntime {
     #[cfg(not(target_family = "wasm"))]
     pub fn set_process_environment(&self, environment: Arc<Vec<(OsString, OsString)>>) {
         self.engine.set_process_environment(environment);
-    }
-
-    pub fn set_journals(&mut self, journals: CellJournals) {
-        self.journals = Some(CellJournalMode::Recording(journals));
-    }
-
-    pub fn set_legacy_cell_recovery(&mut self, journals: CellJournals) {
-        self.journals = Some(CellJournalMode::Recovery(journals));
     }
 
     #[must_use]
@@ -177,9 +153,6 @@ impl CodeModeRuntime {
         context: OwnedToolContext,
         observer: &mut dyn CodeModeObserver,
     ) -> CodeModeExecution {
-        if matches!(self.journals, Some(CellJournalMode::Recording(_))) {
-            return failed("Python cannot record JavaScript cell journals".into());
-        }
         self.engine.execute(source, tools, context, observer).await
     }
 
@@ -198,21 +171,6 @@ impl CodeModeRuntime {
             "Use the stateful `python` tool directly; JavaScript cell waits are unsupported."
                 .into(),
         )
-    }
-
-    pub async fn recover_with_updates(
-        &self,
-        _tools: Arc<dyn CodeModeToolset>,
-        context: OwnedToolContext,
-        _observer: &mut dyn CodeModeObserver,
-    ) -> Option<CodeModeExecution> {
-        let journals = self.journals.as_ref()?.journals();
-        let error = match journals.has_legacy_cells(&context.session_id).await {
-            Ok(false) => return None,
-            Ok(true) => "Interrupted JavaScript cells cannot resume in Python. Prior effects are unknown and were not replayed.".to_owned(),
-            Err(error) => format!("Cannot check prior cell outcomes: {error}"),
-        };
-        Some(failed(error))
     }
 
     pub fn current_turn(&self) -> u64 {

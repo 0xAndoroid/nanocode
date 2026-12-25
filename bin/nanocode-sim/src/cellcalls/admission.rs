@@ -8,7 +8,7 @@ use std::{
 
 use nanocode_code_mode::{
     CodeModeToolset, ToolContext, ToolOutput, ToolOutputBody,
-    code_mode::{CellJournals, CodeModeRuntime, JournaledCall, JournaledCallState},
+    code_mode::CodeModeRuntime,
     contract::{CellGate, ToolCallFuture},
     embedded::{CodeModeExecution, HostFuture},
 };
@@ -18,7 +18,7 @@ use nanocode_home::{
 use nanocode_sync::{FutureExt as _, Signal};
 use serde_json::{Value, json};
 
-use super::{Clock, Counted, cell_context, held_journal};
+use super::{Clock, Counted, cell_context};
 
 #[derive(Default)]
 struct Admission {
@@ -152,74 +152,17 @@ fn timeout(
     Ok(())
 }
 
-fn legacy(session: &str, tools: &Arc<Probe>, mut runtime: CodeModeRuntime) -> Result<(), String> {
-    let journals = CellJournals::new();
-    runtime.set_journals(journals.clone());
+fn wait_refused(session: &str, runtime: CodeModeRuntime) -> Result<(), String> {
     let mut observer = Counted(0);
-    let context = cell_context(session, "record");
-    let execution = runtime
-        .execute_with_updates("tools.probe()", tools.clone(), context, &mut observer)
-        .now_or_never()
-        .ok_or_else(|| "legacy: recording did not refuse immediately".to_owned())?;
-    refused(&execution, "Python cannot record JavaScript cell journals")?;
-    runtime.set_legacy_cell_recovery(journals.clone());
     let context = cell_context(session, "wait");
     let waited = runtime
         .wait_with_updates(r#"{"cell_id":"1"}"#, context.as_context(), &mut observer)
         .now_or_never()
-        .ok_or_else(|| "legacy: wait did not refuse immediately".to_owned())?;
+        .ok_or_else(|| "admission: wait did not refuse immediately".to_owned())?;
     refused(
         &waited,
         "Use the stateful `python` tool directly; JavaScript cell waits are unsupported.",
-    )?;
-    let journal = interrupted(session, tools);
-    let recover = || cell_context(session, &journal.origin_call_id);
-    let empty = runtime
-        .recover_with_updates(tools.clone(), recover(), &mut observer)
-        .now_or_never()
-        .ok_or_else(|| "legacy: empty recovery stalled".to_owned())?;
-    if empty.is_some() {
-        return Err(format!("legacy: empty recovery produced {empty:?}"));
-    }
-    let restore = journals.expect_restore(session);
-    {
-        let mut recovery =
-            std::pin::pin!(runtime.recover_with_updates(tools.clone(), recover(), &mut observer));
-        let mut cx = Context::from_waker(Waker::noop());
-        if recovery.as_mut().poll(&mut cx).is_ready() || restore.waiting() != 1 {
-            return Err("legacy: recovery did not await the pending restore".to_owned());
-        }
-        restore.restore(vec![journal], None, Default::default());
-        let Poll::Ready(Some(execution)) = recovery.as_mut().poll(&mut cx) else {
-            return Err("legacy: restored call produced no outcome".to_owned());
-        };
-        refused(
-            &execution,
-            "Interrupted JavaScript cells cannot resume in Python. Prior effects are unknown and were not replayed.",
-        )?;
-    }
-    if journals.state(session).running_calls != 1 || observer.0 != 0 || !runtime.quiet() {
-        return Err(
-            "legacy: recovery altered the running call, emitted updates or stayed active"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
-fn interrupted(session: &str, tools: &Probe) -> nanocode_code_mode::code_mode::CellJournal {
-    let mut journal = held_journal(tools.nested_tool_metadata().into(), 1, session);
-    journal.finished = false;
-    journal.script = "await tools.probe({})".to_owned();
-    journal.calls.push(JournaledCall {
-        id: 1,
-        call_id: format!("{}/code-1", journal.origin_call_id),
-        name: "probe".to_owned(),
-        input: json!({}),
-        host: false,
-        state: JournaledCallState::Running,
-    });
-    journal
+    )
 }
 
 fn context(
@@ -258,7 +201,7 @@ pub(super) fn check(seed: u64, clock: &Clock) -> Result<(), String> {
     let tools = Arc::new(Probe::default());
     std::fs::create_dir(&home).map_err(|error| format!("admission: home: {error}"))?;
     let result = terminate(&session, &tools, runtime())
-        .and_then(|()| legacy(&session, &tools, runtime()))
+        .and_then(|()| wait_refused(&session, runtime()))
         .and_then(|()| {
             for (advice, suffix) in [
                 (None, ""),

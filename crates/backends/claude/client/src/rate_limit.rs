@@ -37,7 +37,6 @@ pub fn parse_unified_rate_limit(
         header_str(headers, "anthropic-ratelimit-unified-status").map(str::to_ascii_lowercase);
     let representative_claim =
         header_str(headers, "anthropic-ratelimit-unified-representative-claim").map(str::to_owned);
-    let fallback = header_str(headers, "anthropic-ratelimit-unified-fallback").map(str::to_owned);
     let top_reset = header_u64(headers, "anthropic-ratelimit-unified-reset");
 
     let mut buckets = Vec::new();
@@ -87,11 +86,7 @@ pub fn parse_unified_rate_limit(
         }
     }
 
-    if buckets.is_empty()
-        && top_status.is_none()
-        && representative_claim.is_none()
-        && fallback.is_none()
-    {
+    if buckets.is_empty() && top_status.is_none() && representative_claim.is_none() {
         return None;
     }
 
@@ -100,7 +95,6 @@ pub fn parse_unified_rate_limit(
         account: account.map(str::to_owned),
         status: top_status,
         representative_claim,
-        fallback,
         buckets,
     })
 }
@@ -145,7 +139,6 @@ mod tests {
                 "anthropic-ratelimit-unified-representative-claim",
                 "five_hour",
             ),
-            ("anthropic-ratelimit-unified-fallback", "available"),
             ("anthropic-ratelimit-unified-5h-utilization", "0.75"),
             ("anthropic-ratelimit-unified-5h-reset", "1765840000"),
             ("anthropic-ratelimit-unified-5h-status", "allowed_warning"),
@@ -168,7 +161,6 @@ mod tests {
         assert_eq!(observed.account.as_deref(), Some("work"));
         assert_eq!(observed.status.as_deref(), Some("allowed_warning"));
         assert_eq!(observed.representative_claim.as_deref(), Some("five_hour"));
-        assert_eq!(observed.fallback.as_deref(), Some("available"));
         assert_eq!(observed.buckets.len(), 4);
 
         assert_eq!(observed.buckets[0].bucket_id, "five_hour");
@@ -291,8 +283,6 @@ mod tests {
             ("anthropic-ratelimit-unified-5h-reset", "1765855555"),
             ("anthropic-ratelimit-unified-5h-status", "rejected"),
         ]);
-        let observed = parse_unified_rate_limit(&headers, None).expect("observed");
-        assert_eq!(observed.reset_at(), Some(1765855555));
         assert_eq!(unified_reset_unix_secs(&headers), Some(1765855555));
     }
 

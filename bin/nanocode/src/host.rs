@@ -6,14 +6,13 @@ use nanocode::{
     claude::ClaudeClient,
     durability::SessionStore,
 };
-#[cfg(test)]
-pub(crate) use nanocode_embed::host::configure_pi_harness;
 pub use nanocode_embed::host::{
-    EmbedClients, EmbedHooks, EmbedHost, EmbedHostConfig, Error, Gateway, Listed, Listing,
-    PiEndpointConfig, Result, RunnerConfigs, Subagents, follows_native_harness, home_dir,
-    listener_notice, native_model, on_harness, open_gate_listing, open_gate_store, parse_thinking,
-    parse_tier, tab_notice,
+    EmbedClients, EmbedHooks, EmbedHost, EmbedHostConfig, Error, Gateway, Listed, Listing, Result,
+    RunnerConfigs, Subagents, follows_native_harness, home_dir, listener_notice, native_model,
+    on_harness, open_gate_listing, open_gate_store, parse_thinking, parse_tier, tab_notice,
 };
+#[cfg(test)]
+pub(crate) use nanocode_embed::host::{PiEndpointConfig, configure_pi_harness};
 
 use crate::{
     cli::{AuthModeArg, GatewayArgs, GoogleArgs, RemoteArgs},
@@ -490,14 +489,12 @@ pub struct HostConfig {
     pub clients: ModelClients,
     pub headless: bool,
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
-    pub pi_endpoint: Option<PiEndpointConfig>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
     pub compact_instructions: bool,
     pub codex_direct: bool,
     pub direct_tools: Vec<String>,
     pub codesign: bool,
-    pub skip_finish_check: bool,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<usize>,
     pub lean_tool_arguments: bool,
@@ -526,14 +523,13 @@ impl HostConfig {
             headless: self.headless,
             cyber_access_program: self.cyber_access_program,
             cache_ttl: None,
-            pi_endpoint: self.pi_endpoint.clone(),
             context_window: self.context_window,
             max_output_tokens: self.max_output_tokens,
             compact_instructions: self.compact_instructions,
             codex_direct: self.codex_direct,
             direct_tools: self.direct_tools.clone(),
             codesign: self.codesign,
-            skip_finish_check: self.skip_finish_check,
+            skip_finish_check: false,
             image_elision: nanocode::claude::ImageElision::Off,
             no_reasoning_replay: self.no_reasoning_replay,
             tool_output_token_limit: self.tool_output_token_limit,

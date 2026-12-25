@@ -49,7 +49,6 @@ fn observed(buckets: [Option<RateLimitBucket>; 2]) -> Option<RateLimitObserved> 
         account: None,
         status: None,
         representative_claim: None,
-        fallback: None,
         buckets,
     })
 }

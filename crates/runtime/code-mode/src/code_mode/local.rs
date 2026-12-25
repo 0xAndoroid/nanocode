@@ -92,11 +92,8 @@ impl LocalCells {
         self.sessions.update(|sessions| {
             Arc::clone(sessions.entry(Arc::from(session_id)).or_insert_with(|| {
                 let turn = Arc::new(AtomicU64::new(0));
-                let mut runtime =
+                let runtime =
                     CodeModeRuntime::new_with_turn(Arc::clone(&turn), Arc::clone(&self.context));
-                if let Some(journals) = &self.journals {
-                    runtime.set_journals(journals.clone());
-                }
                 Arc::new(LocalSession { runtime, turn })
             }))
         })
@@ -361,21 +358,6 @@ impl CodeModeHost for LocalCells {
             Ok(session
                 .runtime
                 .wait_with_updates(input, context, observer)
-                .await)
-        })
-    }
-
-    fn recover<'a>(
-        &'a self,
-        context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        let session = self.session(context.session_id());
-        let tools = self.toolset(Vec::new());
-        let context = OwnedToolContext::from_context(context);
-        Box::pin(async move {
-            Ok(session
-                .runtime
-                .recover_with_updates(tools, context, &mut IgnoreCodeModeUpdates)
                 .await)
         })
     }

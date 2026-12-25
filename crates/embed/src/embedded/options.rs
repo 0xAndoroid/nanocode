@@ -319,7 +319,6 @@ impl OpenOptions {
             headless: true,
             cyber_access_program: self.cyber_access_program,
             cache_ttl,
-            pi_endpoint: None,
             context_window: self.context_window,
             max_output_tokens: None,
             compact_instructions: false,

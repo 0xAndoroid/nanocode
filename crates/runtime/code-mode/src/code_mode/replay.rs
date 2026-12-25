@@ -304,7 +304,6 @@ struct Journals {
     restored: Atom<HashMap<String, Arc<Restored>>>,
     pending: Atom<HashMap<String, RestoreGate>>,
     preempted: Atom<Set<String>>,
-    sink: Option<Arc<dyn CellJournalSink>>,
 }
 
 #[must_use]
@@ -391,17 +390,6 @@ fn json_bytes(value: &impl Serialize) -> usize {
 }
 
 impl CellJournals {
-    pub(super) async fn has_legacy_cells(&self, session_id: &str) -> Result<bool, String> {
-        self.await_restore(session_id).await;
-        if self.state(session_id).cells > 0 {
-            return Ok(true);
-        }
-        match &self.0.sink {
-            Some(sink) => Ok(!sink.load(session_id).await?.is_empty()),
-            None => Ok(false),
-        }
-    }
-
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -415,14 +403,6 @@ impl CellJournals {
                 .map(|(session_id, restored)| session_id.len() + restored.held_bytes())
                 .sum()
         })
-    }
-
-    #[must_use]
-    pub fn with_sink(sink: Arc<dyn CellJournalSink>) -> Self {
-        Self(Arc::new(Journals {
-            sink: Some(sink),
-            ..Journals::default()
-        }))
     }
 
     /// Let a steer cut short the call of `session_id` that a move cut and

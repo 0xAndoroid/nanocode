@@ -2323,6 +2323,31 @@ fn has_cache_marker(value: &Value) -> bool {
     }
 }
 
+const COMPACTION_TOKENS: super::CompactionTokens = super::CompactionTokens {
+    input: 18_600,
+    cached: 16_000,
+    cache_write: 1_400,
+    output: 40,
+};
+
+fn prompt_compaction_transport(
+    clock: &Arc<Clock>,
+    reply: impl Fn(u64, usize) -> ScriptedReply + Send + Sync + 'static,
+) -> Arc<MockTransport> {
+    let turn = Arc::new(AtomicU64::new(0));
+    MockTransport::dynamic(clock, move |idx, req| {
+        let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        if parsed.get("compaction").is_some() {
+            return api_error(
+                400,
+                "invalid_request_error",
+                "compaction parameter is not supported",
+            );
+        }
+        reply(turn.fetch_add(1, Ordering::AcqRel), idx)
+    })
+}
+
 fn check_compaction_usage(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -2332,51 +2357,34 @@ fn check_compaction_usage(
     let (wires, events) = run_sync(seed, "claude_compaction_usage", &clock, {
         let clock = Arc::clone(&clock);
         async move {
-            let turn_idx = Arc::new(AtomicU64::new(0));
-            let transport = MockTransport::dynamic(&clock, move |idx, req| {
-                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                if parsed.get("compaction").is_some() {
-                    return ScriptedReply::Sse {
-                        status: 400,
-                        body: json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "compaction parameter is not supported"
-                            }
-                        })
-                        .to_string(),
-                    };
-                }
-                match turn_idx.fetch_add(1, Ordering::AcqRel) {
-                    0 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text("msg_cu_1", MODEL_OPUS, "t1_ok", 2_000, 32),
-                    },
-                    1 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text("msg_cu_2", MODEL_OPUS, "t2_ok", 18_500, 32),
-                    },
-                    2 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text_usage(
-                            "msg_cu_compact",
-                            MODEL_OPUS,
-                            "<summary>compacted history</summary>",
-                            json!({
-                                "input_tokens": 1_200,
-                                "cache_read_input_tokens": 16_000,
-                                "cache_creation_input_tokens": 1_400,
-                                "output_tokens": 0
-                            }),
-                            40,
-                        ),
-                    },
-                    _ => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(&format!("msg_cu_{idx}"), MODEL_OPUS, "t3_ok", 600, 20),
-                    },
-                }
+            let transport = prompt_compaction_transport(&clock, move |turn, idx| match turn {
+                0 => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_cu_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                },
+                1 => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_cu_2", MODEL_OPUS, "t2_ok", 18_500, 32),
+                },
+                2 => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text_usage(
+                        "msg_cu_compact",
+                        MODEL_OPUS,
+                        "<summary>compacted history</summary>",
+                        json!({
+                            "input_tokens": 1_200,
+                            "cache_read_input_tokens": 16_000,
+                            "cache_creation_input_tokens": 1_400,
+                            "output_tokens": 0
+                        }),
+                        40,
+                    ),
+                },
+                _ => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text(&format!("msg_cu_{idx}"), MODEL_OPUS, "t3_ok", 600, 20),
+                },
             });
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
@@ -2399,16 +2407,7 @@ fn check_compaction_usage(
             Ok((transport.captured(), events))
         }
     })?;
-    super::check_compaction_usage(
-        "claude_compaction_usage",
-        &events,
-        &super::CompactionTokens {
-            input: 18_600,
-            cached: 16_000,
-            cache_write: 1_400,
-            output: 40,
-        },
-    )?;
+    super::check_compaction_usage("claude_compaction_usage", &events, &COMPACTION_TOKENS)?;
     record_wires(digest, &wires);
     stats.claude_checks += 1;
     stats.compactions += 1;
@@ -2424,44 +2423,27 @@ fn check_manual_compaction_rejected_usage(
     let (wires, events) = run_sync(seed, "claude_manual_compaction_rejected_usage", &clock, {
         let clock = Arc::clone(&clock);
         async move {
-            let turn_idx = Arc::new(AtomicU64::new(0));
-            let transport = MockTransport::dynamic(&clock, move |idx, req| {
-                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                if parsed.get("compaction").is_some() {
-                    return ScriptedReply::Sse {
-                        status: 400,
-                        body: json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "compaction parameter is not supported"
-                            }
-                        })
-                        .to_string(),
-                    };
-                }
-                match turn_idx.fetch_add(1, Ordering::AcqRel) {
-                    0 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text("msg_cr_1", MODEL_OPUS, "t1_ok", 2_000, 32),
-                    },
-                    _ => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text_usage_stop(
-                            &format!("msg_cr_{idx}"),
-                            MODEL_OPUS,
-                            "truncated summary",
-                            json!({
-                                "input_tokens": 1_200,
-                                "cache_read_input_tokens": 16_000,
-                                "cache_creation_input_tokens": 1_400,
-                                "output_tokens": 0
-                            }),
-                            40,
-                            "max_tokens",
-                        ),
-                    },
-                }
+            let transport = prompt_compaction_transport(&clock, move |turn, idx| match turn {
+                0 => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_cr_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                },
+                _ => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text_usage_stop(
+                        &format!("msg_cr_{idx}"),
+                        MODEL_OPUS,
+                        "truncated summary",
+                        json!({
+                            "input_tokens": 1_200,
+                            "cache_read_input_tokens": 16_000,
+                            "cache_creation_input_tokens": 1_400,
+                            "output_tokens": 0
+                        }),
+                        40,
+                        "max_tokens",
+                    ),
+                },
             });
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
@@ -2488,12 +2470,7 @@ fn check_manual_compaction_rejected_usage(
     super::check_rejected_compaction_usage(
         "claude_compaction_rejected_usage",
         &events,
-        &super::CompactionTokens {
-            input: 18_600,
-            cached: 16_000,
-            cache_write: 1_400,
-            output: 40,
-        },
+        &COMPACTION_TOKENS,
     )?;
     record_wires(digest, &wires);
     stats.claude_checks += 1;
@@ -2511,23 +2488,10 @@ fn check_recovery_usage(
     let (wires, events) = run_sync(seed, "claude_recovery_usage", &clock, {
         let clock = Arc::clone(&clock);
         async move {
-            let refusal = |message: &str| ScriptedReply::Sse {
-                status: 400,
-                body: json!({
-                    "type": "error",
-                    "error": {"type": "invalid_request_error", "message": message}
-                })
-                .to_string(),
-            };
-            let turn_idx = Arc::new(AtomicU64::new(0));
-            let transport = MockTransport::dynamic(&clock, move |idx, req| {
-                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                if parsed.get("compaction").is_some() {
-                    return refusal("compaction parameter is not supported");
-                }
-                let body = match turn_idx.fetch_add(1, Ordering::AcqRel) {
+            let transport = prompt_compaction_transport(&clock, move |turn, idx| {
+                let body = match turn {
                     0 => sse_text("msg_ru_1", MODEL_OPUS, "t1_ok", 2_000, 32),
-                    1 => return refusal(PROMPT_TOO_LONG),
+                    1 => return prompt_too_long(),
                     2 => sse_text_usage_stop(
                         "msg_ru_compact",
                         MODEL_OPUS,
@@ -2567,19 +2531,15 @@ fn check_recovery_usage(
             Ok((transport.captured(), events))
         }
     })?;
-    let spent = super::CompactionTokens {
-        input: 18_600,
-        cached: 16_000,
-        cache_write: 1_400,
-        output: 40,
-    };
     match rejected {
         true => super::check_rejected_compaction_usage(
             "claude_compaction_rejected_usage",
             &events,
-            &spent,
+            &COMPACTION_TOKENS,
         )?,
-        false => super::check_compaction_usage("claude_compaction_usage", &events, &spent)?,
+        false => {
+            super::check_compaction_usage("claude_compaction_usage", &events, &COMPACTION_TOKENS)?
+        }
     }
     record_wires(digest, &wires);
     stats.claude_checks += 1;
