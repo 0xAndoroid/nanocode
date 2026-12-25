@@ -1246,20 +1246,24 @@ mod python_tool_tests {
 
     fn flat(reply: &ClaudeToolReply) -> Vec<String> {
         let ToolResultContent::Blocks(blocks) = &reply.content else {
-            panic!("expected blocks");
+            panic!("expected blocks: {:?}", reply.content);
         };
         blocks
             .iter()
             .map(|block| match block["type"].as_str() {
                 Some("text") => block["text"].as_str().expect("text").to_owned(),
-                Some("document") => block["source"]["data"].as_str().expect("data").to_owned(),
+                Some("document" | "image") => {
+                    block["source"]["data"].as_str().expect("data").to_owned()
+                }
                 other => panic!("unexpected block {other:?}"),
             })
             .collect()
     }
 
     #[test]
-    fn a_python_cell_labels_the_pdfs_both_read_tools_return() {
+    fn a_python_cell_labels_the_pdfs_and_pages_read_tools_return() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = std::env::temp_dir().join(format!(
             "nanocode-claude-pdf-{}",
             nanocode_platform::uuid_v4()
@@ -1268,6 +1272,21 @@ mod python_tool_tests {
         let pdf = |name: &str| format!("%PDF-1.4\n% {name}\n%%EOF\n");
         for name in ["a.pdf", "b.pdf"] {
             std::fs::write(dir.join(name), pdf(name)).expect("write a PDF");
+        }
+        let png = PNG.split_once(',').expect("a data URL").1;
+        let page = nanocode_sys::base64::STANDARD.decode(png).expect("a PNG");
+        std::fs::write(dir.join("page.png"), page).expect("write a page");
+        for (name, script) in [
+            ("pdfinfo", "echo 'Pages: 5'".to_owned()),
+            (
+                "pdftoppm",
+                format!("cat '{}'", dir.join("page.png").display()),
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write a helper");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make it executable");
         }
         let mut context = nanocode_home::SessionContext::from_process_env(
             dir.clone(),
@@ -1292,25 +1311,42 @@ mod python_tool_tests {
             Arc::clone(&context),
         )
         .expect("host file tools");
-        let native =
-            crate::defaults::hand_tools(dir.clone(), Arc::clone(&context)).expect("hand tools");
+        let files = crate::tools::ClaudeWorkspaceFiles::new(&dir, Arc::clone(&context))
+            .expect("workspace files")
+            .with_media_options(crate::tools::MediaReadOptions {
+                pdfinfo: dir.join("pdfinfo"),
+                pdftoppm: dir.join("pdftoppm"),
+            });
+        let native = crate::claude_files::selection(
+            &Arc::new(files),
+            dir.clone(),
+            Arc::new(nanocode_sync::Atom::new(dir.clone())),
+            None,
+            Arc::new(crate::claude_bash::Jobs::with_subagents(&[])),
+            Arc::new(nanocode_process::NativeForeground(Arc::clone(&context))),
+            Arc::clone(&context),
+        )
+        .expect("workspace tools");
         test_runtime().block_on(async {
-            for tools in [native, host] {
+            for (tools, renders_pages) in [(native, true), (host, false)] {
                 let runtime =
                     ToolRuntime::new_with_tools(&dir, Vec::new(), &tools, Arc::clone(&context));
                 let session = nanocode_platform::uuid_v4().to_string();
-                let code = format!(
+                let cell = async |code: String| {
+                    let execution = runtime
+                        .execute_code_owned(
+                            &json!({"code": code}).to_string(),
+                            OwnedToolContext::new("test", &session, "call", Arc::default(), 4096),
+                        )
+                        .await
+                        .expect("python cell");
+                    code_reply(execution, "call").await
+                };
+                let reply = cell(format!(
                     "for name in ['a.pdf', 'b.pdf']: tools.Read(file_path={:?} + '/' + name)",
                     dir.to_str().expect("a UTF-8 path")
-                );
-                let execution = runtime
-                    .execute_code_owned(
-                        &json!({"code": code}).to_string(),
-                        OwnedToolContext::new("test", &session, "call", Arc::default(), 4096),
-                    )
-                    .await
-                    .expect("python cell");
-                let reply = code_reply(execution, "call").await;
+                ))
+                .await;
                 let mut expected = vec!["(no output)".to_owned()];
                 for (index, name) in ["a.pdf", "b.pdf"].into_iter().enumerate() {
                     let path = json!(dir.join(name));
@@ -1318,6 +1354,16 @@ mod python_tool_tests {
                     expected.push(nanocode_sys::base64::STANDARD.encode(pdf(name)));
                 }
                 assert_eq!(flat(&reply), expected);
+
+                if renders_pages {
+                    let path = json!(dir.join("a.pdf"));
+                    let reply =
+                        cell(format!("_ = tools.Read(file_path={path}, pages='4-5')")).await;
+                    let labels: Vec<_> = flat(&reply).into_iter().skip(1).step_by(2).collect();
+                    let label =
+                        |index, page| format!("[attachment {index}: Read {path} page {page}]");
+                    assert_eq!(labels, [label(1, 4), label(2, 5)]);
+                }
             }
         });
         let _ = std::fs::remove_dir_all(&dir);

@@ -469,9 +469,36 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
                     .filter(|event| {
                         matches!(event["type"].as_str(), Some("tool.call" | "tool.result"))
                     })
-                    .map(|event| event["payload"]["tool"].clone())
+                    .map(|event| {
+                        let payload = &event["payload"];
+                        if payload["tool"] != "python" {
+                            assert_eq!(payload["structured_result"], Value::Null);
+                            if event["type"] == "tool.call" {
+                                assert_eq!(payload["mcp_dispatch"], true);
+                                assert_eq!(payload["arguments"], Value::Null);
+                            } else {
+                                let empty = if codex {
+                                    json!("")
+                                } else {
+                                    json!({"text": ""})
+                                };
+                                assert_eq!(payload["result"], empty);
+                            }
+                        }
+                        (event["type"].clone(), payload["tool"].clone())
+                    })
                     .collect::<Vec<_>>();
-                assert_eq!(tools, ["python", "python"]);
+                let mut expected = vec![("tool.call", "python".to_owned())];
+                if let Some(server) = server {
+                    let name = format!("mcp__{server}__list_apps");
+                    expected.extend([("tool.call", name.clone()), ("tool.result", name)]);
+                }
+                expected.push(("tool.result", "python".to_owned()));
+                let expected = expected
+                    .into_iter()
+                    .map(|(kind, tool)| (json!(kind), json!(tool)))
+                    .collect::<Vec<_>>();
+                assert_eq!(tools, expected);
             }
             session.close(true).await.unwrap();
             assert!(dispatch.running().is_empty());

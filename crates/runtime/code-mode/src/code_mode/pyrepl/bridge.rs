@@ -945,8 +945,13 @@ struct InFlightOutcome<S> {
 
 pub(super) struct CallAttachments {
     name: String,
-    path: Option<String>,
+    file: Option<AttachedFile>,
     items: Vec<ToolOutputContent>,
+}
+
+struct AttachedFile {
+    path: String,
+    first_page: Option<u64>,
 }
 
 const MAX_READ_DOCUMENTS: usize = 4;
@@ -968,15 +973,18 @@ pub(super) fn attach(
     if calls.is_empty() {
         return ToolOutputBody::Text(text);
     }
-    let labelled = calls.len() > 1;
     let mut content = vec![ToolOutputContent::InputText { text }];
     let (mut position, mut images, mut documents) = (0_usize, 0_usize, 0_usize);
-    for CallAttachments { name, path, items } in calls.into_values() {
-        let source = match path {
-            Some(path) if labelled => format!("{name} {}", Value::String(redact(path))),
-            _ => name.clone(),
+    for CallAttachments { name, file, items } in calls.into_values() {
+        let (source, mut pages) = match file {
+            Some(AttachedFile { path, first_page }) => (
+                format!("{name} {}", Value::String(redact(path))),
+                first_page.map(|first| first..),
+            ),
+            None => (name.clone(), None),
         };
         for item in items {
+            let page = pages.as_mut().and_then(Iterator::next);
             let omitted = match &item {
                 ToolOutputContent::InputImage { .. } | ToolOutputContent::InputImageFile { .. } => {
                     images += 1;
@@ -992,11 +1000,10 @@ pub(super) fn attach(
                 continue;
             }
             position += 1;
-            if labelled {
-                content.push(ToolOutputContent::InputText {
-                    text: format!("[attachment {position}: {source}]"),
-                });
-            }
+            let page = page.map_or_else(String::new, |page| format!(" page {page}"));
+            content.push(ToolOutputContent::InputText {
+                text: format!("[attachment {position}: {source}{page}]"),
+            });
             content.push(item);
         }
     }
@@ -1019,12 +1026,15 @@ pub(super) fn attach(
     ToolOutputBody::Content(content)
 }
 
-fn attachment_path(name: &str, arguments: &Value) -> Option<String> {
+fn attached_file(name: &str, arguments: &Value, metadata: &Value) -> Option<AttachedFile> {
     let field = match name {
         "read" | "view_pdf" => "path",
         _ => image_reader(name)?,
     };
-    arguments.get(field)?.as_str().map(str::to_owned)
+    Some(AttachedFile {
+        path: arguments.get(field)?.as_str()?.to_owned(),
+        first_page: metadata["first_page"].as_u64(),
+    })
 }
 
 pub(super) struct BridgeCallContext<'a> {
@@ -1406,15 +1416,16 @@ where
 
         let receipts = output.take_receipts();
         let mut structured = output.take_structured_result();
-        let forward_files = matches!(output.output, ToolOutputBody::Content(_))
-            && output
-                .metadata
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-                .is_some_and(|meta| meta["forward_file_attachments"] == true);
+        let metadata = match (&output.output, output.metadata.as_deref()) {
+            (ToolOutputBody::Content(_), Some(raw)) => {
+                serde_json::from_str(raw.get()).unwrap_or_default()
+            }
+            _ => Value::Null,
+        };
+        let forward_files = metadata["forward_file_attachments"] == true;
         let (text_output, items) = extract_body_text_and_attachments(&output.output, forward_files);
         let attachments = CallAttachments {
-            path: attachment_path(&canonical_name, &arguments),
+            file: attached_file(&canonical_name, &arguments, &metadata),
             name: mcp_name.clone().unwrap_or_else(|| canonical_name.clone()),
             items,
         };
@@ -2359,7 +2370,14 @@ print('null')
                 .await;
             let attachments = std::mem::take(&mut bridge.output.attachments);
             let body = attach("out".into(), attachments, usize::MAX, |path| path);
-            assert_eq!(flat(body), ["out", "https://files.test/alone.png"]);
+            assert_eq!(
+                flat(body),
+                [
+                    "out",
+                    "[attachment 1: Read \"alone.png\"]",
+                    "https://files.test/alone.png"
+                ]
+            );
         });
     }
 
@@ -2370,7 +2388,10 @@ print('null')
                 .map(|index| {
                     let call = CallAttachments {
                         name: name.to_owned(),
-                        path: Some(format!("{index}")),
+                        file: Some(AttachedFile {
+                            path: format!("{index}"),
+                            first_page: None,
+                        }),
                         items: vec![item(format!("{index}"))],
                     };
                     (index as u64, call)
@@ -2397,7 +2418,8 @@ print('null')
         assert!(last.starts_with("[1 more image(s)"), "{last}");
 
         let mut secret = calls("Read", 2, image);
-        secret.get_mut(&0).expect("the first call").path = Some("/tmp/a\"b\\c.png".to_owned());
+        let file = secret.get_mut(&0).expect("the first call").file.as_mut();
+        file.expect("its file").path = "/tmp/a\"b\\c.png".to_owned();
         let body = attach(String::new(), secret, usize::MAX, |path| {
             path.replace("a\"b\\c", "[REDACTED]")
         });
