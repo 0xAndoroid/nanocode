@@ -923,7 +923,6 @@ fn check_resume_drops_one_hour_cache(
 
 const OVERFLOW: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}\n\n";
 
-// pi_compaction_usage_raw (CompactionUsageRaw)
 fn check_compaction_usage(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -990,20 +989,23 @@ fn check_compaction_usage(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let mut turn = agent
+        let mut session = agent.subscribe();
+        agent
             .prompt(PromptRequest::new(p3).request_id("pi-cu-t3"))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
             .await
             .map_err(|e| e.to_string())?;
         let mut events = Vec::new();
-        while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
+        while let Some(event) = session.try_recv() {
             events.push(event);
         }
-        turn.await.map_err(|e| e.to_string())?;
         agent.shutdown().await.map_err(|e| e.to_string())?;
         Ok((sender.captured(), events))
     })?;
     super::check_compaction_usage(
-        "pi_compaction_usage_raw",
+        "pi_compaction_usage",
         &events,
         &super::CompactionTokens {
             input: 480,
@@ -1093,15 +1095,17 @@ fn check_compaction_rejected_usage(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let mut turn = agent
+        let mut session = agent.subscribe();
+        let result = agent
             .prompt(PromptRequest::new("tr3").request_id("pi-cr-t3"))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .result()
+            .await;
         let mut events = Vec::new();
-        while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
+        while let Some(event) = session.try_recv() {
             events.push(event);
         }
-        let result = turn.await;
         agent.shutdown().await.map_err(|e| e.to_string())?;
         if result.is_ok() {
             return Err("a Pi compaction truncated by max_tokens was applied".to_owned());
@@ -1109,7 +1113,7 @@ fn check_compaction_rejected_usage(
         Ok((sender.captured(), events))
     })?;
     super::check_rejected_compaction_usage(
-        "pi_compaction_rejected_usage_dropped",
+        "pi_compaction_rejected_usage",
         &events,
         &super::CompactionTokens {
             input: 480,

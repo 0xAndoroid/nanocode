@@ -1606,9 +1606,9 @@ async fn size_refusal() -> Result<(), String> {
         count(&events, AgentEventKind::ModelCompactionStarted),
         count(&events, AgentEventKind::ModelCompactionCompleted),
     );
-    if compactions != (1, 1) || input != TURN_INPUT + 2 * SUMMARY_INPUT {
+    if compactions != (0, 0) || input != TURN_INPUT || session.last_installed()?.is_none() {
         return Err(format!(
-            "a size refusal ran {compactions:?} foreground compactions and the turn reports {input} input tokens"
+            "a size refusal announced {compactions:?} compactions in the turn, which reports {input} input tokens"
         ));
     }
     ordered(

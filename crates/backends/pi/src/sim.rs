@@ -33,8 +33,6 @@ pub enum Mutation {
     FailedTurnUnrecorded,
     BoundaryCompletionDropped,
     ForkPointAtLastClose,
-    CompactionUsageRaw,
-    CompactionRejectedUsageDropped,
     EndAfterToolsIgnored,
     EndAfterToolsKeepsSteers,
     TurnUsageExclusive,

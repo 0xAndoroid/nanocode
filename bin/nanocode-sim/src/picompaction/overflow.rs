@@ -79,14 +79,14 @@ async fn refused_request(refusals: u64) -> Result<(), String> {
     let turn = session.prompt("mark-refused", "mark-refused").await?;
     let seen = seen(&session, &mut stream, turn, 0).await?;
     let expected = Seen {
-        in_turn: [1, 1, 0],
-        tickets: Vec::new(),
+        in_turn: [0, 0, 0],
+        tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 2,
         answered: match refusals {
-            1 => Ok(TURN_INPUT + 2 * SUMMARY_INPUT),
+            1 => Ok(TURN_INPUT),
             _ => Err("too large"),
         },
-        installed: false,
+        installed: true,
     };
     expect("a refused request", &seen, &expected)?;
     session.close().await
@@ -111,11 +111,11 @@ async fn unfit_request() -> Result<(), String> {
     let turn = session.prompt("mark-unfit", "mark-unfit").await?;
     let seen = seen(&session, &mut stream, turn, from).await?;
     let expected = Seen {
-        in_turn: [1, 1, 0],
-        tickets: Vec::new(),
+        in_turn: [0, 0, 0],
+        tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 2,
-        answered: Ok(TURN_INPUT + 2 * SUMMARY_INPUT),
-        installed: false,
+        answered: Ok(TURN_INPUT),
+        installed: true,
     };
     expect("a request that does not fit", &seen, &expected)?;
     ordered(
@@ -138,8 +138,8 @@ async fn stopped_summary() -> Result<(), String> {
     let seen = seen(&session, &mut stream, turn, 0).await?;
     session.wire.release_summary();
     let expected = Seen {
-        in_turn: [1, 0, 1],
-        tickets: Vec::new(),
+        in_turn: [0, 0, 0],
+        tickets: vec![("overflow".to_owned(), "cancelled".to_owned())],
         summaries: 1,
         answered: Err("cancelled"),
         installed: false,
@@ -158,12 +158,49 @@ async fn stopped_summary() -> Result<(), String> {
     session.close().await
 }
 
+async fn crashed_summary(refused: bool) -> Result<(), String> {
+    let session = Session::fresh(Wire::new(false), None).await?;
+    session.large(["mark-old", "mark-edge"]).await?;
+    session.wire.overflows.store(1, Ordering::Release);
+    session.wire.hold_summary(0);
+    let turn = session.prompt("mark-crashed", "mark-crashed").await?;
+    until(|| session.wire.asked_summaries() == 1).await;
+    session.flushed().await?;
+    let crashed = session.copied().await?;
+    if crashed.last_installed()?.is_some() {
+        return Err("a summary that did not install is reported as installed".to_owned());
+    }
+    let from = crashed.wire.asked_summaries();
+    crashed
+        .wire
+        .overflows
+        .store(u64::from(refused), Ordering::Release);
+    crashed.ask("mark-crashed").await?;
+    let paid = crashed.wire.asked_summaries() - from;
+    if paid != usize::from(refused) * 2 {
+        return Err(format!(
+            "a turn resumed after a crash in its summary asked for {paid} summaries"
+        ));
+    }
+    if refused {
+        ordered(
+            &crashed.wire.conversation(&crashed.wire.last_turn()),
+            &["mark-crashed"],
+            &[],
+        )?;
+    }
+    crashed.close().await?;
+    session.wire.release_summary();
+    turn.result().await.map_err(failed("live turn"))?;
+    session.close().await
+}
+
 pub(super) const CASES: &[Case] = &[
     ("overflow: a refused request", || {
         Box::pin(refused_request(1))
     }),
-    ("overflow: a request refused three times", || {
-        Box::pin(refused_request(3))
+    ("overflow: a request refused twice", || {
+        Box::pin(refused_request(2))
     }),
     ("overflow: a request that does not fit", || {
         Box::pin(unfit_request())
@@ -171,4 +208,11 @@ pub(super) const CASES: &[Case] = &[
     ("overflow: stopped during the summary", || {
         Box::pin(stopped_summary())
     }),
+    ("overflow: resumed after a crash in the summary", || {
+        Box::pin(crashed_summary(false))
+    }),
+    (
+        "overflow: refused again after a crash in the summary",
+        || Box::pin(crashed_summary(true)),
+    ),
 ];

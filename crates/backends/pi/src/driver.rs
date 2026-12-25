@@ -34,7 +34,7 @@ use nanocode_agent_core::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
         CompactionOwner, CompactionRun, CompactionTail, CompactionTrigger, Compactions, Compactor,
         ContextLoad, Install, InstalledCompaction, LiveInstructions, Preparation,
-        PreparedCompaction, SummaryUsage, Ticket, TurnMark, prepared,
+        PreparedCompaction, Round, SummaryUsage, Ticket, TurnMark, prepared,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
@@ -65,7 +65,6 @@ const OPEN: u8 = 0;
 const CLOSING: u8 = 1;
 const STOPPED: u8 = 2;
 
-const MAX_OVERFLOW_COMPACTION_RECOVERIES: u32 = 2;
 const MAX_COMPACTION_TRANSCRIPT_BYTES: usize = 400_000;
 pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 2_000;
 const MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS: usize = 8;
@@ -1209,38 +1208,6 @@ async fn execute_routed_tool(
     }
 }
 
-fn compaction_completed_payload(
-    after_model_call_index: u32,
-    started: nanocode_platform::Instant,
-    status: CompactionStatus,
-    usage: &PiUsage,
-    staged: Option<&StagedToolDescription>,
-    summary: Option<String>,
-) -> Value {
-    let mut payload = json!({
-        "after_model_call_index": after_model_call_index,
-        "attempt": 1,
-        "connection_generation": 0,
-        "status": status,
-        "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos())
-            .unwrap_or(u64::MAX),
-        "time_to_first_event_ns": 0,
-        "time_to_first_output_ns": null,
-        "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
-            json!(usage)
-        } else {
-            usage.event_usage()
-        },
-    });
-    if let Some(staged) = staged {
-        payload["host_binding"] = json!(staged);
-    }
-    if let Some(summary) = summary {
-        payload["summary"] = Value::String(summary);
-    }
-    payload
-}
-
 const HISTORY_CHANGED: &str = "the Pi history before the compaction changed";
 
 fn history_revision(messages: &[PiMessage], items: usize) -> Option<Hash> {
@@ -1886,142 +1853,6 @@ impl Inner {
         Ok(())
     }
 
-    async fn compact_foreground(
-        &self,
-        messages: &mut Vec<PiMessage>,
-        turn: &str,
-        events: &AgentEventPublisher,
-        cancel: &Signal,
-        total_usage: &mut PiUsage,
-    ) -> Result<bool> {
-        let mut usage = PiUsage::default();
-        let mut kept = false;
-        let replaced = self
-            .compactor
-            .foreground(async {
-                kept = !self
-                    .compact_now(messages, turn, events, cancel, &mut usage)
-                    .await?;
-                match kept {
-                    true => Err(NanocodeError::InvalidRequest(
-                        "the Pi compaction kept the history".into(),
-                    )),
-                    false => Ok(()),
-                }
-            })
-            .await;
-        total_usage.accumulate(&usage);
-        match replaced {
-            Ok(()) => Ok(true),
-            Err(_) if kept => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn compact_now(
-        &self,
-        messages: &mut Vec<PiMessage>,
-        turn: &str,
-        events: &AgentEventPublisher,
-        cancel: &Signal,
-        usage: &mut PiUsage,
-    ) -> Result<bool> {
-        let mut live = self.live(messages, Some(turn)).await?;
-        let Some(Captured {
-            cut,
-            snapshot,
-            active_context_tokens,
-        }) = self.capture(&live)
-        else {
-            return Ok(false);
-        };
-        let index = self.model_calls.load(Ordering::Acquire);
-        let started = nanocode_platform::now();
-        emit_event(
-            events,
-            AgentEventKind::ModelCompactionStarted,
-            json!({
-                "after_model_call_index": index,
-                "active_context_tokens": active_context_tokens,
-                "auto_compact_token_limit": self.compaction_trigger(),
-            }),
-        );
-        let (private, _) = AgentEventPublisher::channel(events.request_id().to_owned());
-        let sent = AtomicU32::new(0);
-        let generated = {
-            let generation = self.summarize(
-                &snapshot,
-                usage,
-                &private,
-                None,
-                || cancel.is_fired(),
-                &sent,
-            );
-            match select(pin!(cancel.wait()), pin!(generation)).await {
-                Either::Right((result, _)) if !cancel.is_fired() => result,
-                Either::Right(_) | Either::Left(_) => Err(NanocodeError::TurnCancelled),
-            }
-        };
-        let generated = generated.and_then(|summary| {
-            self.check_reduced(&live, cut.items, &summary)
-                .map(|()| summary)
-        });
-        let generation_failed = generated.is_err();
-        let outcome = async {
-            let summary = generated?;
-            let staged = self
-                .replace(&mut live, &cut, &summary, None, Vec::new())
-                .await?;
-            Ok((summary, staged))
-        }
-        .await;
-        match outcome {
-            Ok((summary, staged)) => {
-                emit_event(
-                    events,
-                    AgentEventKind::ModelCompactionCompleted,
-                    compaction_completed_payload(
-                        index,
-                        started,
-                        CompactionStatus::Completed,
-                        usage,
-                        staged.as_ref(),
-                        Some(summary),
-                    ),
-                );
-                Ok(true)
-            }
-            Err(error) => {
-                let status = CompactionStatus::failure(&error);
-                if status == CompactionStatus::Unresolved
-                    || (!usage.is_zero()
-                        && !crate::sim::mutated(
-                            crate::sim::Mutation::CompactionRejectedUsageDropped,
-                        ))
-                {
-                    emit_event(
-                        events,
-                        AgentEventKind::ModelCompactionCompleted,
-                        compaction_completed_payload(index, started, status, usage, None, None),
-                    );
-                } else {
-                    emit_event(
-                        events,
-                        AgentEventKind::ModelCompactionFailed,
-                        json!({"after_model_call_index":index,"duration_ns":nanocode_platform::elapsed(started).as_nanos(), "error":error.to_string()}),
-                    );
-                }
-                if generation_failed && status != CompactionStatus::Unresolved {
-                    return Ok(false);
-                }
-                Err(CompactionStatus::settlement_error(
-                    error,
-                    usage.to_turn_usage(None),
-                ))
-            }
-        }
-    }
-
     async fn summarize(
         &self,
         snapshot: &Snapshot,
@@ -2584,7 +2415,7 @@ impl Inner {
             let stop = state.tail_stop.as_deref().filter(|s| output_limit(s));
             (state.output_limits, stop.map(str::to_owned))
         });
-        let mut overflow_recoveries: u32 = 0;
+        let mut round = Round::default();
         let mut last_tool_error: Option<String> = None;
         let mut consecutive_tool_errors: usize = 0;
         let mut batched = false;
@@ -2772,17 +2603,9 @@ impl Inner {
                 trigger,
             };
             let mut live = self.live(&mut messages, Some(&request_id_str)).await?;
-            let boundary = Compactor::at_boundary(&self, &mut live, load, cancel.wait()).await?;
-            if boundary == AtBoundary::Overflow {
-                self.compact_foreground(
-                    &mut messages,
-                    &request_id_str,
-                    &events,
-                    &cancel,
-                    &mut total_usage,
-                )
+            let boundary = round
+                .at_boundary(&self, &mut live, load, cancel.wait())
                 .await?;
-            }
             if boundary != AtBoundary::Unchanged
                 && let Some(pinned) = (*self.pinned_template.get()).clone()
             {
@@ -2835,24 +2658,16 @@ impl Inner {
                 result
             };
             let mut response = match model_result {
-                Ok(resp) => resp,
+                Ok(resp) => {
+                    round.accepted();
+                    resp
+                }
                 Err(error) => {
                     if auto_compact
                         && ProviderFailure::get(&error).is_some_and(ProviderFailure::overflow)
-                        && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
-                        && !self.compactor.never_compacts()
                     {
-                        overflow_recoveries += 1;
-                        if self
-                            .compact_foreground(
-                                &mut messages,
-                                &request_id_str,
-                                &events,
-                                &cancel,
-                                &mut total_usage,
-                            )
-                            .await?
-                        {
+                        let mut live = self.live(&mut messages, Some(&request_id_str)).await?;
+                        if round.overflow(&self, &mut live, cancel.wait()).await? {
                             last_input_tokens = 0;
                             last_est_tokens = 0;
                             continue;
@@ -3626,7 +3441,7 @@ impl PreparedCompaction for Inner {
                 turns,
                 ..
             } = install;
-            if trigger == CompactionTrigger::Threshold {
+            if trigger != CompactionTrigger::Host {
                 self.check_reduced(live, cut.items, &summary)?;
             }
             let host_binding = self

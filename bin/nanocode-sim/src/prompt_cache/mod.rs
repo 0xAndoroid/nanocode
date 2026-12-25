@@ -118,8 +118,6 @@ pub enum PromptCacheMutation {
     PiGemmaFileSent,
     PiGemmaFileEstimated,
     PiFileEstimatedByLength,
-    PiCompactionUsageRaw,
-    PiCompactionRejectedUsageDropped,
 }
 
 impl PromptCacheMutation {
@@ -227,8 +225,6 @@ impl PromptCacheMutation {
         Self::PiGemmaFileSent,
         Self::PiGemmaFileEstimated,
         Self::PiFileEstimatedByLength,
-        Self::PiCompactionUsageRaw,
-        Self::PiCompactionRejectedUsageDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -376,8 +372,6 @@ impl PromptCacheMutation {
             Self::PiGemmaFileSent => "pi_gemma_file_sent",
             Self::PiGemmaFileEstimated => "pi_gemma_file_estimated",
             Self::PiFileEstimatedByLength => "pi_file_estimated_by_length",
-            Self::PiCompactionUsageRaw => "pi_compaction_usage_raw",
-            Self::PiCompactionRejectedUsageDropped => "pi_compaction_rejected_usage_dropped",
         }
     }
 
@@ -886,16 +880,6 @@ impl PromptCacheMutation {
             Self::PiFileEstimatedByLength => {
                 nanocode_backend_pi::sim::mutate(
                     nanocode_backend_pi::sim::Mutation::FileEstimatedByLength,
-                );
-            }
-            Self::PiCompactionUsageRaw => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::CompactionUsageRaw,
-                );
-            }
-            Self::PiCompactionRejectedUsageDropped => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::CompactionRejectedUsageDropped,
                 );
             }
         }
