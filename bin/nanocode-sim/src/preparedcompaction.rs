@@ -1,3 +1,4 @@
+mod overflow;
 mod stage;
 
 use std::{
@@ -2509,7 +2510,7 @@ fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 55] = [
+    let cases: [(&str, Checked<u64>); 59] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2658,6 +2659,22 @@ fn run_checks(
         (
             "unfinished turn in a checkpoint store",
             unfinished_turn(seed, Store::Sql),
+        ),
+        (
+            "overflow: a refused request",
+            overflow::refused_request(seed),
+        ),
+        (
+            "overflow: a request that does not fit",
+            overflow::unfit_request(seed),
+        ),
+        (
+            "overflow: over the window after an install",
+            overflow::over_after_install(seed),
+        ),
+        (
+            "overflow: stopped during the summary",
+            overflow::stopped_summary(seed),
         ),
     ];
     PreparedCompactionMutation::NONE.apply();

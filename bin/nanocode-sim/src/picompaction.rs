@@ -1,3 +1,5 @@
+mod overflow;
+
 use std::{
     future::Future,
     ops::Range,
@@ -2224,7 +2226,7 @@ fn run_checks(
     let mut stats = PiCompactionStats::default();
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    for (name, case) in CASES {
+    for (name, case) in CASES.iter().chain(overflow::CASES) {
         let label = format!("pi_compaction {name}");
         stats.cases += 1;
         match epoch(seed, &clock, &label, case()) {
