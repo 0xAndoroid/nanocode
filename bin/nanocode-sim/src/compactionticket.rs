@@ -18,9 +18,9 @@ use nanocode_agent_core::{
     },
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
-        CompactionOwner, CompactionPath, CompactionRun, CompactionTail, CompactionTicket,
-        Compactions, Compactor, ContextLoad, Install, Preparation, PreparedCompaction,
-        RefusalTrigger, RenderInstructions, SummaryUsage, Ticket, TurnMark, TurnRefusal,
+        CompactionOwner, CompactionRun, CompactionTail, CompactionTicket, Compactions, Compactor,
+        ContextLoad, Install, Preparation, PreparedCompaction, RefusalTrigger, RenderInstructions,
+        SummaryUsage, Ticket, TurnMark, TurnRefusal, prepared,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AttemptDecision},
     input::Prompt,
@@ -244,18 +244,15 @@ impl Mock {
         self.freed.notify_waiters();
     }
 
-    fn engine(self: &Arc<Self>) -> Checked<Box<dyn Compactions>> {
-        match CompactionPath::prepared(self) {
-            CompactionPath::Prepared(engine) => Ok(engine),
-            CompactionPath::Blocking => Err("a prepared backend reports a blocking path".into()),
-        }
+    fn engine(self: &Arc<Self>) -> Box<dyn Compactions> {
+        prepared(self)
     }
 
     async fn begin(
         self: &Arc<Self>,
         render: Option<RenderInstructions>,
     ) -> Checked<CompactionTicket> {
-        self.engine()?
+        self.engine()
             .begin(None, render)
             .await
             .map_err(|error| format!("begin: {error}"))?
@@ -263,7 +260,7 @@ impl Mock {
     }
 
     async fn refused(self: &Arc<Self>) -> Checked<NanocodeError> {
-        match self.engine()?.begin(None, None).await {
+        match self.engine().begin(None, None).await {
             Ok(_) => Err("a host compaction began where the engine must refuse it".to_owned()),
             Err(error) => Ok(error),
         }
@@ -438,7 +435,7 @@ async fn outcomes() -> Checked {
         expect(items == kept, || {
             format!("a {status} ticket left the history {items:?}, not {kept:?}")
         })?;
-        let last = mock.engine()?.last_installed().map(|last| last.id);
+        let last = mock.engine().last_installed().map(|last| last.id);
         let installed = (status == "installed").then(|| ticket.id().clone());
         expect(last == installed, || {
             format!("after a {status} ticket the last install is {last:?}, not {installed:?}")
@@ -535,16 +532,12 @@ impl TurnMarks for Marks {
     fn writing(&self, request_id: String) -> BackendFuture<()> {
         let mock = Arc::clone(&self.0);
         Box::pin(async move {
-            if let Ok(engine) = mock.engine() {
-                engine.turn_writing(&request_id).await;
-            }
+            mock.engine().turn_writing(&request_id).await;
         })
     }
 
     fn closed(&self, request_id: &str) {
-        if let Ok(engine) = self.0.engine() {
-            engine.turn_closed(request_id);
-        }
+        self.0.engine().turn_closed(request_id);
     }
 }
 
@@ -757,7 +750,7 @@ async fn refused_attempt() -> Checked {
     let mut items = mock.lend().await;
     let asked = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&asked);
-    mock.engine()?
+    mock.engine()
         .set_attempt_gate(Some(Arc::new(move |boundary| {
             counted.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { Some((boundary, AttemptDecision::Finish)) })
@@ -775,7 +768,7 @@ async fn refused_attempt() -> Checked {
 
 async fn transient() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
-    mock.engine()?.never_compact();
+    mock.engine().never_compact();
     let mut items = mock.lend().await;
     let at = mock.boundary(&mut items, load(101, 100)).await;
     let replaced = mock.compactor.foreground(async { Ok(()) }).await;
@@ -1024,7 +1017,7 @@ async fn typed_refusals() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
     let ticket = mock.begin(None).await?;
     let open = mock.refused().await?;
-    let engine = mock.engine()?;
+    let engine = mock.engine();
     let running = mock
         .compactor
         .foreground(async { engine.begin(None, None).await.map(|_| ()) })
@@ -1043,7 +1036,7 @@ async fn typed_refusals() -> Checked {
     )?;
     settled(&ticket, "cancelled", false).await?;
     let (empty, _events) = Mock::open(Vec::new(), true);
-    let nothing = empty.engine()?.begin(None, None).await;
+    let nothing = empty.engine().begin(None, None).await;
     expect(matches!(nothing, Ok(None)), || {
         "an empty session did not answer that it has nothing to compact".to_owned()
     })
@@ -1057,10 +1050,7 @@ async fn hosts(mock: Arc<Mock>, mut rng: Rng, done: Arc<Signal>, left: Arc<Atomi
         let go = Arc::new(Signal::new());
         go.fire();
         let rendered = (rng.below(2) == 0).then(|| render(&Arc::default(), &go));
-        let begun = match mock.engine() {
-            Ok(engine) => engine.begin(None, rendered).await,
-            Err(_) => return,
-        };
+        let begun = mock.engine().begin(None, rendered).await;
         sleep(Duration::from_micros(rng.below(6_000))).await;
         if let Ok(Some(ticket)) = begun {
             if rng.below(3) == 0 {

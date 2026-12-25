@@ -677,14 +677,10 @@ impl LifecycleBackend for RemoteBackend {
         unsupported("remote_child_fast_mode")
     }
 
-    fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
+    fn compactions(&self) -> Result<Box<dyn nanocode_agent_core::compaction::Compactions>> {
         Err(NanocodeError::UnsupportedCapability {
             capability: "compaction",
         })
-    }
-
-    fn compact(&self) -> BackendFuture<Result<()>> {
-        unsupported("compaction")
     }
 
     fn append_developer_message(

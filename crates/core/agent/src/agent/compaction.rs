@@ -1327,6 +1327,8 @@ pub trait Compactions: Send + Sync + 'static {
         render: Option<RenderInstructions>,
     ) -> BackendFuture<Result<Option<CompactionTicket>>>;
 
+    fn compact(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionResult>>>;
+
     fn open(&self) -> Option<CompactionTicket>;
 
     fn last_installed(&self) -> Option<InstalledCompaction>;
@@ -1353,7 +1355,7 @@ async fn begin_host<B: PreparedCompaction>(
     Compactor::begin(backend, CompactionTrigger::Host, captured, focus, render).map(Some)
 }
 
-pub async fn compact_with_result<B: PreparedCompaction>(
+async fn compact_with_result<B: PreparedCompaction>(
     backend: Arc<B>,
     focus: Option<String>,
 ) -> Result<Option<CompactionResult>> {
@@ -1394,6 +1396,10 @@ impl<B: PreparedCompaction> Compactions for Engine<B> {
     ) -> BackendFuture<Result<Option<CompactionTicket>>> {
         let backend = Arc::clone(&self.0);
         Box::pin(async move { begin_host(&backend, focus, render).await })
+    }
+
+    fn compact(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionResult>>> {
+        Box::pin(compact_with_result(Arc::clone(&self.0), focus))
     }
 
     fn open(&self) -> Option<CompactionTicket> {
@@ -1438,10 +1444,7 @@ impl WrittenTurns {
     }
 
     fn engine(&self) -> Option<Box<dyn Compactions>> {
-        match self.0.upgrade()?.compactions() {
-            Ok(CompactionPath::Prepared(engine)) => Some(engine),
-            Ok(CompactionPath::Blocking) | Err(_) => None,
-        }
+        self.0.upgrade()?.compactions().ok()
     }
 }
 
@@ -1480,75 +1483,6 @@ impl<B: PreparedCompaction> Drop for CompactionOwner<B> {
 }
 
 #[doc(hidden)]
-pub enum CompactionPath {
-    Prepared(Box<dyn Compactions>),
-    Blocking,
-}
-
-impl CompactionPath {
-    pub fn prepared<B: PreparedCompaction>(backend: &Arc<B>) -> Self {
-        Self::Prepared(Box::new(Engine(Arc::clone(backend))))
-    }
-}
-
-pub(super) fn begin_blocking(
-    backend: Arc<dyn LifecycleBackend>,
-    focus: Option<String>,
-    render: Option<RenderInstructions>,
-) -> Result<CompactionTicket> {
-    if render.is_some() {
-        return Err(NanocodeError::UnsupportedCapability {
-            capability: "compaction_instructions",
-        });
-    }
-    let state = Arc::new(TicketState::new(
-        CompactionId::new(),
-        CompactionTrigger::Host,
-        None,
-        None,
-    ));
-    let ticket = CompactionTicket(Arc::clone(&state));
-    nanocode_platform::spawn(async move {
-        let outcome = nanocode_sync::select! {
-            () = state.cancel.wait() => None,
-            result = backend.compact_with_result(focus.as_deref()) => Some(result),
-        };
-        let (usage, outcome) = match outcome {
-            None => (SummaryUsage::unreported(), CompactionOutcome::Cancelled),
-            Some(Ok(result)) => match result {
-                Some(result) => (
-                    SummaryUsage::Exact(result.usage),
-                    CompactionOutcome::Installed(CompactionInstalled {
-                        tail: CompactionTail {
-                            items: 0,
-                            tokens: 0,
-                        },
-                        input_tokens: 0,
-                        content: result.content,
-                        host_binding: result.host_binding,
-                        refusal_fallback: None,
-                    }),
-                ),
-                None => (
-                    SummaryUsage::Exact(TurnUsage::default()),
-                    CompactionOutcome::Failed(CompactionFailure::Prepare(
-                        NanocodeError::InvalidRequest(
-                            "the session holds nothing to compact".into(),
-                        ),
-                    )),
-                ),
-            },
-            Some(Err(NanocodeError::UnresolvedCompaction { usage, source })) => (
-                SummaryUsage::Exact(*usage),
-                CompactionOutcome::Failed(CompactionFailure::Unresolved(source.to_string())),
-            ),
-            Some(Err(error)) => (
-                SummaryUsage::unreported(),
-                CompactionOutcome::Failed(CompactionFailure::Install(error)),
-            ),
-        };
-        let _ = state.usage.set(usage);
-        state.settle(state.settled(outcome));
-    });
-    Ok(ticket)
+pub fn prepared<B: PreparedCompaction>(backend: &Arc<B>) -> Box<dyn Compactions> {
+    Box::new(Engine(Arc::clone(backend)))
 }

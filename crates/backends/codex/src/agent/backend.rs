@@ -437,25 +437,8 @@ impl LifecycleBackend for LocalLifecycle {
         })
     }
 
-    fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
-        Ok(nanocode_agent_core::compaction::CompactionPath::prepared(
-            &self.compactions,
-        ))
-    }
-
-    fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_result(None);
-        Box::pin(async move { task.await.map(drop) })
-    }
-
-    fn compact_with_result(
-        &self,
-        instructions: Option<&str>,
-    ) -> BackendFuture<Result<Option<CompactionResult>>> {
-        Box::pin(nanocode_agent_core::compaction::compact_with_result(
-            Arc::clone(&self.compactions),
-            instructions.map(str::to_owned),
-        ))
+    fn compactions(&self) -> Result<Box<dyn nanocode_agent_core::compaction::Compactions>> {
+        Ok(nanocode_agent_core::compaction::prepared(&self.compactions))
     }
 
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {

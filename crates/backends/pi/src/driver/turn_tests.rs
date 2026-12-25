@@ -864,17 +864,6 @@ fn refused_second_prompt_leaves_running_turn_alone() {
             "unexpected error: {err}"
         );
 
-        let compact_err = agent
-            .compact()
-            .await
-            .expect_err("compact must be refused while running");
-        assert!(
-            compact_err
-                .to_string()
-                .contains("another Pi turn is already running"),
-            "unexpected compact error: {compact_err}"
-        );
-
         tool.release.fire();
         assert_eq!(running.await.unwrap().final_message, "done");
 

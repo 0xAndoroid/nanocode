@@ -27,14 +27,14 @@ use nanocode_agent_core::{
     SpawnOptions, SteerPriority, Thinking, TurnResult,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionContent, CompactionResult, CompactionStatus, ContextBudget, LifecycleBackend,
+        CompactionContent, CompactionStatus, ContextBudget, LifecycleBackend,
         StagedToolDescription, SteerReceiptStatus,
     },
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
-        CompactionOwner, CompactionPath, CompactionRun, CompactionTail, CompactionTrigger,
-        Compactor, ContextLoad, Install, InstalledCompaction, Preparation, PreparedCompaction,
-        SummaryUsage, Ticket, TurnMark, compact_with_result,
+        CompactionOwner, CompactionRun, CompactionTail, CompactionTrigger, Compactions, Compactor,
+        ContextLoad, Install, InstalledCompaction, Preparation, PreparedCompaction, SummaryUsage,
+        Ticket, TurnMark, prepared,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
@@ -3919,23 +3919,8 @@ impl LifecycleBackend for Driver {
         })
     }
 
-    fn compactions(&self) -> Result<CompactionPath> {
-        Ok(CompactionPath::prepared(&self.inner))
-    }
-
-    fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_result(None);
-        Box::pin(async move { task.await.map(drop) })
-    }
-
-    fn compact_with_result(
-        &self,
-        instructions: Option<&str>,
-    ) -> BackendFuture<Result<Option<CompactionResult>>> {
-        Box::pin(compact_with_result(
-            Arc::clone(&self.inner),
-            instructions.map(str::to_owned),
-        ))
+    fn compactions(&self) -> Result<Box<dyn Compactions>> {
+        Ok(prepared(&self.inner))
     }
 
     fn side_question(&self, _question: String) -> BackendFuture<Result<SideAnswer>> {

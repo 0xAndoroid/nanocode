@@ -12,8 +12,8 @@ use nanocode_agent_core::{
     SteerReceiptStatus, Thinking, TurnResult, TurnUsage, UsdAmount,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
-        BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, CompactionStatus,
-        ContextBudget, LifecycleBackend, StagedToolDescription, TurnBoundary,
+        BackendTurn, BackendTurnKey, BuilderBackend, CompactionStatus, ContextBudget,
+        LifecycleBackend, StagedToolDescription, TurnBoundary,
     },
     compaction::{CompactionOwner, Compactor, InstalledCompaction, TailTurn},
     events::{AgentEventKind, AgentEventPublisher, AgentOutput, EventPayload, TextDeltaRef},
@@ -9729,25 +9729,8 @@ impl LifecycleBackend for Driver {
         })
     }
 
-    fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
-        Ok(nanocode_agent_core::compaction::CompactionPath::prepared(
-            &self.state,
-        ))
-    }
-
-    fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_result(None);
-        Box::pin(async move { task.await.map(drop) })
-    }
-
-    fn compact_with_result(
-        &self,
-        instructions: Option<&str>,
-    ) -> BackendFuture<Result<Option<CompactionResult>>> {
-        Box::pin(nanocode_agent_core::compaction::compact_with_result(
-            Arc::clone(&self.state),
-            instructions.map(str::to_owned),
-        ))
+    fn compactions(&self) -> Result<Box<dyn nanocode_agent_core::compaction::Compactions>> {
+        Ok(nanocode_agent_core::compaction::prepared(&self.state))
     }
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
         let state = self.state.clone();

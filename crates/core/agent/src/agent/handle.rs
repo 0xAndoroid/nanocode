@@ -1,9 +1,7 @@
 use super::backend::{
     BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey, LifecycleBackend,
 };
-use super::compaction::{
-    CompactionPath, CompactionTicket, InstalledCompaction, RenderInstructions, begin_blocking,
-};
+use super::compaction::{CompactionTicket, InstalledCompaction, RenderInstructions};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use nanocode_types::events::{AttemptGate, BeforeAttempt};
@@ -801,8 +799,8 @@ impl AgentHandle {
 }
 
 fn forked(child: (Agent, AgentEvents), transient: bool) -> Result<(Agent, AgentEvents)> {
-    if transient && let CompactionPath::Prepared(engine) = child.0.backend.compactions()? {
-        engine.never_compact();
+    if transient {
+        child.0.backend.compactions()?.never_compact();
     }
     Ok(child)
 }
@@ -1570,54 +1568,41 @@ impl Agent {
         focus: Option<String>,
         render: Option<RenderInstructions>,
     ) -> Result<Option<CompactionTicket>> {
-        match self.backend.compactions()? {
-            CompactionPath::Prepared(engine) => engine.begin(focus, render).await,
-            CompactionPath::Blocking => {
-                begin_blocking(Arc::clone(&self.backend), focus, render).map(Some)
-            }
-        }
+        let begun = self.backend.compactions()?.begin(focus, render);
+        begun.await
     }
 
     pub fn open_compaction(&self) -> Result<Option<CompactionTicket>> {
-        Ok(match self.backend.compactions()? {
-            CompactionPath::Prepared(engine) => engine.open(),
-            CompactionPath::Blocking => None,
-        })
+        Ok(self.backend.compactions()?.open())
     }
 
     pub fn last_compaction(&self) -> Result<Option<InstalledCompaction>> {
-        Ok(match self.backend.compactions()? {
-            CompactionPath::Prepared(engine) => engine.last_installed(),
-            CompactionPath::Blocking => None,
-        })
+        Ok(self.backend.compactions()?.last_installed())
     }
 
     pub fn set_compaction_gate(&self, gate: Option<BeforeAttempt>) -> Result<()> {
-        match self.backend.compactions()? {
-            CompactionPath::Prepared(engine) => engine.set_attempt_gate(gate),
-            CompactionPath::Blocking if gate.is_none() => {}
-            CompactionPath::Blocking => {
-                return Err(NanocodeError::UnsupportedCapability {
-                    capability: "before_compaction_attempt",
-                });
-            }
-        }
+        self.backend.compactions()?.set_attempt_gate(gate);
         Ok(())
     }
 
     pub async fn compact(&self) -> Result<()> {
-        self.backend.compact().await
+        self.compact_with_result(None).await.map(drop)
     }
 
     pub async fn compact_with_result(
         &self,
         instructions: Option<&str>,
     ) -> Result<Option<backend::CompactionResult>> {
-        self.backend.compact_with_result(instructions).await
+        let compacted = self
+            .backend
+            .compactions()?
+            .compact(instructions.map(str::to_owned));
+        compacted.await
     }
 
     pub async fn compact_with_usage(&self) -> Result<Option<TurnUsage>> {
-        self.backend.compact_with_usage().await
+        let compacted = self.compact_with_result(None).await?;
+        Ok(compacted.map(|result| result.usage))
     }
 
     pub async fn preconnect(&self) -> Result<()> {

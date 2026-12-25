@@ -7,7 +7,7 @@ use nanocode_agent_core::{
     SpawnOptions, SteerPriority, SteerReceiptStatus, Thinking,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionResult, ContextBudget, LifecycleBackend, ParkedCall, TurnBoundary,
+        ContextBudget, LifecycleBackend, ParkedCall, TurnBoundary,
     },
     compaction::{CompactionOwner, Compactor, InstalledCompaction},
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AgentOutput, EventPayload},
@@ -1000,27 +1000,8 @@ impl LifecycleBackend for Driver {
         })
     }
 
-    fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
-        Ok(nanocode_agent_core::compaction::CompactionPath::prepared(
-            &self.inner,
-        ))
-    }
-
-    fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_result(None);
-        Box::pin(async move { task.await.map(drop) })
-    }
-
-    fn compact_with_result(
-        &self,
-        instructions: Option<&str>,
-    ) -> BackendFuture<Result<Option<CompactionResult>>> {
-        let inner = Arc::clone(&self.inner);
-        let instructions = instructions.map(str::to_owned);
-        Box::pin(nanocode_agent_core::compaction::compact_with_result(
-            inner,
-            instructions,
-        ))
+    fn compactions(&self) -> Result<Box<dyn nanocode_agent_core::compaction::Compactions>> {
+        Ok(nanocode_agent_core::compaction::prepared(&self.inner))
     }
 
     fn side_question(&self, question: String) -> BackendFuture<Result<SideAnswer>> {

@@ -4,7 +4,7 @@ use super::backend::{
     TurnAdmission, TurnEnding, TurnMarks,
     sim::{Mutation, mutated},
 };
-use super::compaction::CompactionPath;
+use super::compaction::Compactions;
 use super::handle::{Interrupted, OwnershipProbe, Requests, Signal};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
@@ -235,9 +235,7 @@ impl Shared {
         {
             turns.store(Arc::new(Arc::clone(next)));
         }
-        if let (Ok(CompactionPath::Prepared(failed)), Ok(CompactionPath::Prepared(next))) =
-            (self.backend().compactions(), backend.compactions())
-        {
+        if let (Ok(failed), Ok(next)) = (self.backend().compactions(), backend.compactions()) {
             next.set_attempt_gate(failed.attempt_gate());
         }
         let previous = self.inner.swap(Arc::new(Arc::clone(&backend)));
@@ -614,20 +612,8 @@ impl LifecycleBackend for Owned {
     fn set_service_tier(&self, service_tier: ServiceTier) -> BackendFuture<Result<()>> {
         self.0.backend().set_service_tier(service_tier)
     }
-    fn compactions(&self) -> Result<CompactionPath> {
+    fn compactions(&self) -> Result<Box<dyn Compactions>> {
         self.0.backend().compactions()
-    }
-    fn compact(&self) -> BackendFuture<Result<()>> {
-        self.0.backend().compact()
-    }
-    fn compact_with_result(
-        &self,
-        instructions: Option<&str>,
-    ) -> BackendFuture<Result<Option<backend::CompactionResult>>> {
-        self.0.backend().compact_with_result(instructions)
-    }
-    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
-        self.0.backend().compact_with_usage()
     }
     fn preconnect(&self) -> BackendFuture<Result<()>> {
         self.0.backend().preconnect()

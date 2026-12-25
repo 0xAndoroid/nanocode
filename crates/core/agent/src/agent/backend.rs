@@ -743,22 +743,7 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         }
     }
 
-    fn compactions(&self) -> Result<super::compaction::CompactionPath>;
-
-    fn compact(&self) -> BackendFuture<Result<()>>;
-
-    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
-        let task = self.compact_with_result(None);
-        Box::pin(async move { Ok(task.await?.map(|result| result.usage)) })
-    }
-
-    fn compact_with_result(
-        &self,
-        _instructions: Option<&str>,
-    ) -> BackendFuture<Result<Option<CompactionResult>>> {
-        let task = self.compact();
-        Box::pin(async move { task.await.map(|()| None) })
-    }
+    fn compactions(&self) -> Result<Box<dyn super::compaction::Compactions>>;
 
     fn preconnect(&self) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })
