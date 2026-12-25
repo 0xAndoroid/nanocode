@@ -2491,6 +2491,92 @@ fn check_manual_compaction_rejected_usage(
     Ok(())
 }
 
+fn check_recovery_usage(
+    seed: u64,
+    rejected: bool,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let (wires, events) = run_sync(seed, "claude_recovery_usage", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let refusal = |message: &str| ScriptedReply::Sse {
+                status: 400,
+                body: json!({
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": message}
+                })
+                .to_string(),
+            };
+            let turn_idx = Arc::new(AtomicU64::new(0));
+            let transport = MockTransport::dynamic(&clock, move |idx, req| {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if parsed.get("compaction").is_some() {
+                    return refusal("compaction parameter is not supported");
+                }
+                let body = match turn_idx.fetch_add(1, Ordering::AcqRel) {
+                    0 => sse_text("msg_ru_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                    1 => return refusal(PROMPT_TOO_LONG),
+                    2 => sse_text_usage_stop(
+                        "msg_ru_compact",
+                        MODEL_OPUS,
+                        "<summary>compacted history</summary>",
+                        json!({
+                            "input_tokens": 1_200,
+                            "cache_read_input_tokens": 16_000,
+                            "cache_creation_input_tokens": 1_400,
+                            "output_tokens": 0
+                        }),
+                        40,
+                        if rejected { "max_tokens" } else { "end_turn" },
+                    ),
+                    _ => sse_text(&format!("msg_ru_{idx}"), MODEL_OPUS, "t2_ok", 600, 20),
+                };
+                ScriptedReply::Sse { status: 200, body }
+            });
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+                crate::context(),
+            )
+            .build()
+            .map_err(|err| format!("build recovery agent: {err}"))?;
+            run_prompt(&agent, PromptRequest::new(format!("ru1-{seed}"))).await?;
+            let mut sub = agent.subscribe();
+            let recovered = run_prompt(&agent, PromptRequest::new(format!("ru2-{seed}"))).await;
+            if recovered.is_ok() == rejected {
+                return Err(format!(
+                    "a refused request whose recovery summary was rejected ({rejected}) ended with {recovered:?}"
+                ));
+            }
+            let mut events = Vec::new();
+            while let Some(event) = sub.try_recv() {
+                events.push(event);
+            }
+            Ok((transport.captured(), events))
+        }
+    })?;
+    let spent = super::CompactionTokens {
+        input: 18_600,
+        cached: 16_000,
+        cache_write: 1_400,
+        output: 40,
+    };
+    match rejected {
+        true => super::check_rejected_compaction_usage(
+            "claude_compaction_rejected_usage_dropped",
+            &events,
+            &spent,
+        )?,
+        false => super::check_compaction_usage("claude_compaction_usage_raw", &events, &spent)?,
+    }
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
 // 14. claude_compaction_rewrites_cached_media (CompactionRewritesCachedMedia)
 fn check_compaction_cached_media(
     seed: u64,
@@ -3910,6 +3996,8 @@ pub fn run(
     check_compaction_cached_media(seed, stats, digest)?;
     check_compaction_usage(seed, stats, digest)?;
     check_manual_compaction_rejected_usage(seed, stats, digest)?;
+    check_recovery_usage(seed, false, stats, digest)?;
+    check_recovery_usage(seed, true, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;
     check_blob_image_eviction(seed, stats, digest)?;
     check_subscription_default_one_hour_cache(seed, stats, digest)?;
