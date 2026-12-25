@@ -274,6 +274,7 @@ impl RunnerAgents {
         if !installed.same_channel(&notices) {
             return Some(installed);
         }
+        let session_id = session_id.to_owned();
         nanocode_platform::spawn_task(async move {
             while let Some(mut notice) = receiver.recv().await {
                 while notice.completed.is_none()
@@ -289,6 +290,14 @@ impl RunnerAgents {
                 let stopped = matches!(outcome, Err(crate::NanocodeError::AgentStopped));
                 if let Some(completed) = notice.completed {
                     let _ = completed.send(outcome);
+                } else if let Err(error) = outcome
+                    && !stopped
+                {
+                    nanocode_trace::warn!(
+                        session_id = %session_id,
+                        %error,
+                        "dropping unawaited runner notice after backend error"
+                    );
                 }
                 if stopped {
                     break;

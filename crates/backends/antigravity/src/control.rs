@@ -87,6 +87,11 @@ enum Ended {
     Stopped,
 }
 
+enum Noticed {
+    Appended(bool),
+    Retry,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Output {
@@ -190,6 +195,7 @@ impl Inner {
         if !self.cancel_unstarted(owner, id).await {
             let _ = owner.release_claim(id.to_owned()).await;
         }
+        self.persistence_ready.notify_waiters();
     }
 
     async fn cancel_unstarted(&self, owner: &DurableOwner, id: &str) -> bool {
@@ -361,6 +367,7 @@ impl Inner {
             turns.insert(turn.key, Arc::clone(&turn));
             queued
         });
+        self.persistence_ready.notify_waiters();
         emit(
             &events,
             AgentEventKind::InputAccepted,
@@ -385,6 +392,7 @@ impl Inner {
                 });
                 job_turn.opened.fire();
                 job_turn.settled.fire();
+                inner.persistence_ready.notify_waiters();
                 drop(sender.send(result));
             })
         });
@@ -395,6 +403,7 @@ impl Inner {
             if let Some(owner) = &self.config.durable {
                 let _ = owner.release_claim(id).await;
             }
+            self.persistence_ready.notify_waiters();
             return Err(stopped());
         }
         if !queued {
@@ -1460,6 +1469,7 @@ impl Inner {
         {
             return Ok(());
         }
+        self.persistence_ready.notify_waiters();
         let compaction = match crate::sim::mutated(crate::sim::Mutation::ShutdownKeepsTicket) {
             true => None,
             false => self.compactor.close(),
@@ -1524,24 +1534,48 @@ impl Inner {
         prefix: Option<String>,
     ) -> Result<bool> {
         let notice = system_message(&text);
-        if !self.turns.get().is_empty() {
-            self.notices.update(|notices| notices.push(notice.clone()));
-            return Ok(true);
+        loop {
+            if self.life() != OPEN {
+                return Err(stopped());
+            }
+            if !self.turns.get().is_empty() {
+                self.notices.update(|notices| notices.push(notice.clone()));
+                return Ok(true);
+            }
+            let notified = self.persistence_ready.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            let (sender, receiver) = nanocode_sync::oneshot::channel();
+            let inner = Arc::clone(self);
+            let pending_notice = notice.clone();
+            let pending_prefix = prefix.clone();
+            let job: crate::driver::Job = Box::new(move || {
+                Box::pin(async move {
+                    drop(sender.send(inner.commit_notice(pending_notice, pending_prefix).await))
+                })
+            });
+            if self.jobs.send(job).is_err() {
+                return Err(stopped());
+            }
+            match receiver.await.unwrap_or_else(|_| Err(stopped()))? {
+                Noticed::Appended(appended) => return Ok(appended),
+                Noticed::Retry => {
+                    if self.life() != OPEN {
+                        return Err(stopped());
+                    }
+                    notified.await;
+                }
+            }
         }
-        let (sender, receiver) = nanocode_sync::oneshot::channel();
-        let inner = Arc::clone(self);
-        let job: crate::driver::Job = Box::new(move || {
-            Box::pin(async move { drop(sender.send(inner.commit_notice(notice, prefix).await)) })
-        });
-        if self.jobs.send(job).is_err() {
-            return Err(stopped());
-        }
-        receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
     }
 
-    async fn commit_notice(&self, notice: String, prefix: Option<String>) -> Result<bool> {
+    async fn commit_notice(&self, notice: String, prefix: Option<String>) -> Result<Noticed> {
         if self.life() != OPEN {
             return Err(stopped());
+        }
+        if !self.turns.get().is_empty() {
+            self.notices.update(|notices| notices.push(notice.clone()));
+            return Ok(Noticed::Appended(true));
         }
         let mut state = self.settled_state();
         let repeated = prefix.as_deref().is_some_and(|prefix| {
@@ -1556,21 +1590,359 @@ impl Inner {
                 .is_some_and(|latest| latest.trim_end().ends_with(notice.trim_end()))
         });
         if repeated {
-            return Ok(false);
+            return Ok(Noticed::Appended(false));
         }
         state.step += 1;
         state.push(Content::user(vec![Part::text(notice)]));
+        if let Some(owner) = &self.config.durable {
+            match self
+                .write(&state, |payload| owner.commit_checkpoint(payload))
+                .await?
+            {
+                Ok(()) => {}
+                Err(DurableError::OperationBlocked { .. }) => return Ok(Noticed::Retry),
+                Err(error) => return Err(agent_error(error)),
+            }
+        }
         if self.facts_only() {
             self.sync_facts(&candidate_id("notice"), &state.contents)
                 .await?;
         }
-        if let Some(owner) = &self.config.durable {
-            self.write(&state, |payload| owner.commit_checkpoint(payload))
-                .await?
-                .map_err(agent_error)?;
-        }
         self.save(&state);
         self.settled.set(state);
-        Ok(true)
+        Ok(Noticed::Appended(true))
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod notice_tests {
+    use super::*;
+    use crate::driver::{Config, Driver};
+    use crate::fold::PinnedTemplate;
+    use crate::nanotools::NanoTools;
+    use crate::profile::Profile;
+    use crate::prompts::Layout;
+    use crate::request::Ids;
+    use nanocode_agent_core::{
+        Agent, AgentHandle, Lineage, SpawnOptions, Thinking,
+        backend::{AgentFactory, BackendFuture, BackendRuntime, BackendTurnKey},
+        events::AgentEvents,
+    };
+    use nanocode_backend_antigravity_client::{Auth, Client, Endpoint, Route};
+    use nanocode_durability::{DurableSession, MemoryStore};
+    use nanocode_http::layer::{
+        BoxFuture, Error as HttpError, Request as HttpRequest, Response as HttpResponse, Sender,
+    };
+    use nanocode_tool_host::{Tools, runtime::ToolRuntime};
+    use std::time::Duration;
+
+    fn test_runtime() -> nanocode_executor::Runtime {
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    struct DummyFactory;
+    impl AgentFactory for DummyFactory {
+        fn spawn(
+            &self,
+            _parent: AgentHandle,
+            _options: SpawnOptions,
+            _host_context: Option<Arc<str>>,
+        ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+            Box::pin(async {
+                Err(NanocodeError::UnsupportedCapability {
+                    capability: "spawn",
+                })
+            })
+        }
+    }
+
+    struct ParkingSender {
+        release: Arc<Signal>,
+    }
+
+    impl Sender for ParkingSender {
+        fn send(
+            &self,
+            _request: HttpRequest,
+        ) -> BoxFuture<'_, std::result::Result<HttpResponse, HttpError>> {
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                release.wait().await;
+                Err(HttpError::new("test sender closed"))
+            })
+        }
+    }
+
+    async fn durable_driver(release: Arc<Signal>) -> (Driver, DurableSession) {
+        let store = MemoryStore::owned().expect("memory store");
+        let session = DurableSession::open_scratch(store, "ag-notice-test".to_owned(), None)
+            .await
+            .expect("durable session");
+        let (owner, _) = session.acquire_agent().await.expect("acquire agent");
+        let dir = std::env::temp_dir();
+        let session_context = Arc::new(nanocode_home::SessionContext::new(
+            dir.clone(),
+            nanocode_home::SessionSettings::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        ));
+        let tools = Tools::builder()
+            .without_defaults()
+            .build()
+            .expect("empty tools");
+        let runtime =
+            ToolRuntime::new_with_tools(&dir, Vec::new(), &tools, Arc::clone(&session_context));
+        let nano = NanoTools::new(
+            runtime,
+            &tools,
+            "ag-notice-test",
+            false,
+            nanocode_home::ShellCommands::default(),
+        );
+        let model = crate::harness::AntigravityHarness::selection("gemini-4-neon");
+        let (backend_runtime, _events) = BackendRuntime::new("ag-notice-test");
+        let handle = AgentHandle::new(
+            "ag-notice-test".to_owned(),
+            model.clone(),
+            Arc::new(DummyFactory),
+        );
+        let template = PinnedTemplate {
+            host_binding: None,
+            system: String::new(),
+            declarations: Vec::new(),
+            clearing: None,
+            settings: None,
+        };
+        let client = Client::new(
+            Endpoint {
+                base_url: "http://127.0.0.1:1".to_owned(),
+                auth: Auth::ApiKey("test".to_owned()),
+                user_agent: "test".to_owned(),
+                route: Route::GeminiApi,
+                notice: None,
+            },
+            Arc::new(ParkingSender { release }),
+        );
+        let driver = Driver::new(Config {
+            transient: false,
+            client,
+            profile: Profile::for_model("gemini-4-neon"),
+            ids: Ids {
+                cascade: "cascade".to_owned(),
+                trajectory: "trajectory".to_owned(),
+            },
+            nano,
+            model,
+            thinking: Thinking::High,
+            session: "ag-notice-test".to_owned(),
+            host_context: None,
+            logs: None,
+            notice: None,
+            durable: Some(owner),
+            lineage: Lineage::root("ag-notice-test"),
+            workspace: dir.display().to_string(),
+            events: backend_runtime.events(),
+            keep: Some(session.clone()),
+            handle,
+            committed: false,
+            facts: None,
+            host_reinvokes_root: false,
+            steer_preempts_model: false,
+            images: nanocode_tool_host::image::ImageHistory::default(),
+            pinned_template: template.clone(),
+            replaced_template: None,
+            live: template,
+            system: Layout::Exact,
+            instructions: None,
+            session_context,
+        });
+        (driver, session)
+    }
+
+    #[test]
+    fn append_notice_waits_for_blocked_durable_operation_to_settle() {
+        test_runtime().block_on(async {
+            let release = Arc::new(Signal::new());
+            let (driver, session) = durable_driver(Arc::clone(&release)).await;
+            let owner = driver.inner.config.durable.as_ref().expect("durable owner");
+            let admission = owner
+                .admit_typed::<_, Value, Value>("op-1".to_owned(), &Prompt::new("hello"))
+                .await
+                .expect("admit pending op");
+            assert!(matches!(admission, Admission::Accepted));
+
+            let inner = Arc::clone(&driver.inner);
+            let mut notice_task = nanocode_platform::spawn_task(async move {
+                inner
+                    .append_notice(
+                        "Runner hand h1 status: Disconnected.".to_owned(),
+                        Some("Runner ".to_owned()),
+                    )
+                    .await
+            });
+
+            let early =
+                nanocode_platform::timeout(Duration::from_millis(50), &mut notice_task).await;
+            assert!(
+                early.is_err(),
+                "append_notice should wait for pending op instead of returning early: {early:?}"
+            );
+
+            driver.inner.retire(owner, "op-1").await;
+
+            let appended = nanocode_platform::timeout(Duration::from_secs(5), notice_task)
+                .await
+                .expect("append_notice timed out after pending op settled")
+                .expect("notice task join")
+                .expect("append_notice should succeed once pending op settles");
+            assert!(appended);
+
+            let settled = driver.inner.settled_state();
+            assert!(
+                settled.contents.iter().any(|content| {
+                    content.parts.iter().any(|part| {
+                        part.text.as_deref().is_some_and(|text| {
+                            text.contains("Runner hand h1 status: Disconnected.")
+                        })
+                    })
+                }),
+                "notice should be committed to settled contents"
+            );
+            assert!(
+                session
+                    .state()
+                    .await
+                    .expect("session state")
+                    .latest_checkpoint()
+                    .is_some(),
+                "notice should be persisted as a durable checkpoint"
+            );
+
+            driver.inner.shutdown().await.expect("shutdown");
+        });
+    }
+
+    #[test]
+    fn append_notice_stops_cleanly_while_waiting_on_blocked_operation() {
+        test_runtime().block_on(async {
+            let release = Arc::new(Signal::new());
+            let (driver, _session) = durable_driver(Arc::clone(&release)).await;
+            let owner = driver.inner.config.durable.as_ref().expect("durable owner");
+            let admission = owner
+                .admit_typed::<_, Value, Value>("op-1".to_owned(), &Prompt::new("hello"))
+                .await
+                .expect("admit pending op");
+            assert!(matches!(admission, Admission::Accepted));
+
+            let inner = Arc::clone(&driver.inner);
+            let mut notice_task = nanocode_platform::spawn_task(async move {
+                inner
+                    .append_notice(
+                        "Runner hand h1 status: Disconnected.".to_owned(),
+                        Some("Runner ".to_owned()),
+                    )
+                    .await
+            });
+
+            let early =
+                nanocode_platform::timeout(Duration::from_millis(50), &mut notice_task).await;
+            assert!(
+                early.is_err(),
+                "append_notice should wait while pending op is active: {early:?}"
+            );
+
+            driver.inner.shutdown().await.expect("shutdown");
+
+            let result = nanocode_platform::timeout(Duration::from_secs(5), notice_task)
+                .await
+                .expect("append_notice hung across shutdown")
+                .expect("notice task join");
+            assert!(
+                matches!(result, Err(NanocodeError::AgentStopped)),
+                "expected AgentStopped on shutdown, got {result:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn append_notice_queues_into_turn_opened_while_waiting() {
+        test_runtime().block_on(async {
+            let release = Arc::new(Signal::new());
+            let (driver, _session) = durable_driver(Arc::clone(&release)).await;
+            let owner = driver.inner.config.durable.as_ref().expect("durable owner");
+            let admission = owner
+                .admit_typed::<_, Value, Value>("op-1".to_owned(), &Prompt::new("hello"))
+                .await
+                .expect("admit pending op");
+            assert!(matches!(admission, Admission::Accepted));
+            owner
+                .release_claim("op-1".to_owned())
+                .await
+                .expect("release claim");
+
+            let inner = Arc::clone(&driver.inner);
+            let mut notice_task = nanocode_platform::spawn_task(async move {
+                inner
+                    .append_notice(
+                        "Runner hand h1 status: Disconnected.".to_owned(),
+                        Some("Runner ".to_owned()),
+                    )
+                    .await
+            });
+
+            let early =
+                nanocode_platform::timeout(Duration::from_millis(50), &mut notice_task).await;
+            assert!(
+                early.is_err(),
+                "append_notice should wait while pending op is active: {early:?}"
+            );
+
+            let (backend_runtime, _events) = BackendRuntime::new("ag-notice-test");
+            let turn = driver
+                .inner
+                .admit(BackendPrompt {
+                    key: BackendTurnKey(1),
+                    request_id: Some("op-1".to_owned()),
+                    prompt: Prompt::new("hello"),
+                    events: backend_runtime.events(),
+                    cancel_on_admission: false,
+                    carried_steers: Vec::new(),
+                    begun: None,
+                })
+                .await
+                .expect("admit pending turn");
+
+            let appended = nanocode_platform::timeout(Duration::from_secs(5), notice_task)
+                .await
+                .expect("append_notice timed out after turn opened")
+                .expect("notice task join")
+                .expect("append_notice should succeed when turn opens");
+            assert!(appended);
+            let queued = driver
+                .inner
+                .notices
+                .get()
+                .iter()
+                .any(|text| text.contains("Runner hand h1 status: Disconnected."));
+            let injected = driver.inner.load().contents.iter().any(|content| {
+                content.parts.iter().any(|part| {
+                    part.text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("Runner hand h1 status: Disconnected."))
+                })
+            });
+            assert!(
+                queued || injected,
+                "notice should be queued or injected into the opened turn"
+            );
+
+            release.fire();
+            driver.inner.shutdown().await.expect("shutdown");
+            let _ = turn.result.await;
+        });
     }
 }

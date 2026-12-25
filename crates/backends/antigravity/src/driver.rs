@@ -15,7 +15,7 @@ use nanocode_agent_core::{
 };
 use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part, Route};
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
-use nanocode_sync::{Atom, Signal, watch};
+use nanocode_sync::{Atom, Notify, Signal, watch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
@@ -179,6 +179,7 @@ pub(crate) struct Inner {
     pub(crate) life: AtomicU8,
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
+    pub(crate) persistence_ready: Notify,
     pub(crate) pinned: Atom<Pinned>,
     pub(crate) replaced_pin: Atom<Option<Pinned>>,
     pub(crate) compactor: Compactor<Self>,
@@ -424,6 +425,7 @@ impl Inner {
     pub(crate) fn stop(&self) {
         self.life.store(STOPPED, Ordering::SeqCst);
         self.compactor.close();
+        self.persistence_ready.notify_waiters();
     }
 
     pub(crate) fn compaction_trigger(&self) -> Option<u64> {
@@ -661,6 +663,7 @@ impl Driver {
             admissions: crate::admission::Admissions::default(),
             noticed: AtomicBool::new(false),
             notices: Atom::default(),
+            persistence_ready: Notify::new(),
             initialized: AtomicBool::new(false),
             pages: nanocode_sync::Slot::new(Some(crate::pages::Pages::default())),
             auto_compact: Atom::default(),

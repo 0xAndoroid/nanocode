@@ -336,6 +336,7 @@ dependencies = [
  "nanocode-backend-antigravity-client",
  "nanocode-backend-antigravity-tools",
  "nanocode-durability",
+ "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-gates",
  "nanocode-home",
