@@ -322,7 +322,7 @@ pub(super) struct LoggedTurn {
 }
 
 impl LoggedTurn {
-    fn begun(self: &Arc<Self>) -> super::backend::TurnBegun {
+    pub(super) fn begun(self: &Arc<Self>) -> super::backend::TurnBegun {
         let turn = Arc::clone(self);
         Arc::new(move || {
             let turn = Arc::clone(&turn);
@@ -359,7 +359,7 @@ impl LoggedTurn {
         }
     }
 
-    async fn end(&self, ending: Option<super::backend::TurnEnding>) -> Result<()> {
+    pub(super) async fn end(&self, ending: Option<super::backend::TurnEnding>) -> Result<()> {
         let ended = match ending {
             Some(ending) => self.turns.log.end(self.id.clone(), ending).await,
             None => Ok(()),
@@ -452,7 +452,7 @@ fn finished(id: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(format!("request ID `{id}` already finished"))
 }
 
-async fn refused(
+pub(super) async fn refused(
     durable: Option<&LoggedTurn>,
     requests: &Requests,
     error: NanocodeError,
@@ -525,7 +525,7 @@ fn gated_result(
     })
 }
 
-fn turn_ending(result: &Result<TurnResult>) -> Option<super::backend::TurnEnding> {
+pub(super) fn turn_ending(result: &Result<TurnResult>) -> Option<super::backend::TurnEnding> {
     match result {
         Ok(turn) => Some(super::backend::TurnEnding::Completed {
             final_message: turn.final_message.clone(),

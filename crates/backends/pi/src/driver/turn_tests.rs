@@ -1003,3 +1003,449 @@ fn dropped_prompt_while_starting_releases_busy_claim() {
         );
     });
 }
+
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            return std::task::Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
+
+struct ReopeningOwner {
+    store: Arc<MemoryGates>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl nanocode_agent_core::backend::AgentOwner for ReopeningOwner {
+    fn admit(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn finish(&self) {}
+
+    fn adopt(&self, _: usize, _: Agent) -> bool {
+        true
+    }
+
+    fn release(&self, _: usize) {}
+
+    fn reopen(
+        &self,
+        _: &str,
+    ) -> Option<BackendFuture<Result<(Agent, nanocode_agent_core::AgentEvents)>>> {
+        let store = Arc::clone(&self.store);
+        let calls = Arc::clone(&self.calls);
+        Some(Box::pin(async move {
+            let log = gates(store);
+            let folded = new_format(&log).await;
+            let turns = GateTurns::open(log.clone(), "session")
+                .await
+                .unwrap()
+                .acknowledging(true);
+            let pending = turns.interrupted().await.unwrap();
+            let mut cfg = config(move |_| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Some(answer("done"))
+            });
+            cfg.auto_compact_window = None;
+            cfg.initial_messages = folded.state().messages.clone();
+            cfg.initial_template = folded.state().template.clone();
+            cfg.initial_fold = Some(folded);
+            cfg.fact_log = Some(log);
+            let (runtime, events) = BackendRuntime::new("session");
+            cfg.events = runtime.events();
+            let agent = runtime.bind(Driver::new(cfg));
+            let mut interrupted = Vec::with_capacity(pending.len());
+            for (request_id, prompt) in pending {
+                interrupted.push((request_id, agent.encode_durable_prompt(&prompt)?));
+            }
+            Ok((
+                agent
+                    .with_durable_turns(Arc::new(turns))
+                    .with_interrupted_turns(interrupted),
+                events,
+            ))
+        }))
+    }
+}
+
+#[test]
+fn healed_reopen_closes_resubmitted_turn_in_turn_log() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let log = gates(store.clone());
+        let folded = new_format(&log).await;
+        let turns = GateTurns::open(log.clone(), "session")
+            .await
+            .unwrap()
+            .acknowledging(true);
+        turns.begin("first".into(), "first".into()).await.unwrap();
+
+        let mut cfg = config(|_| Some(answer("stale")));
+        cfg.auto_compact_window = None;
+        cfg.initial_messages = folded.state().messages.clone();
+        cfg.initial_template = folded.state().template.clone();
+        cfg.initial_fold = Some(folded);
+        cfg.fact_log = Some(log.clone());
+        let (runtime, _) = BackendRuntime::new("session");
+        cfg.events = runtime.events();
+        let driver = Driver::new(cfg);
+        driver.inner.life.store(STOPPED, Ordering::Release);
+        let agent = runtime.bind(driver).with_durable_turns(Arc::new(turns));
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(ReopeningOwner {
+            store: Arc::clone(&store),
+            calls: Arc::clone(&calls),
+        });
+        let owned = nanocode_agent_core::backend::adopt(agent, &owner)
+            .await
+            .unwrap();
+
+        let second = owned
+            .prompt(PromptRequest::new("second").request_id("second"))
+            .await
+            .expect("healed reopen should submit second prompt");
+        assert_eq!(second.await.unwrap().final_message, "done");
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+
+        let fresh_log = gates(store);
+        let fresh_turns = GateTurns::open(fresh_log.clone(), "session").await.unwrap();
+        assert!(
+            fresh_turns.interrupted().await.unwrap().is_empty(),
+            "resubmitted turn must be closed after healed reopen"
+        );
+        let replay = nanocode_durability::facts::FactLog::replay(&*fresh_log)
+            .await
+            .unwrap();
+        let turns = replay.prompt_turns();
+        assert_eq!(
+            turns
+                .iter()
+                .map(|t| (t.request_id.as_str(), t.finished))
+                .collect::<Vec<_>>(),
+            vec![("first", true), ("second", true)],
+        );
+    });
+}
+
+struct GatedReopenSender {
+    entered: Arc<Signal>,
+    release: Arc<Signal>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Sender for GatedReopenSender {
+    fn send(&self, _: Request) -> BoxFuture<'_, std::result::Result<Response, Error>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.entered.fire();
+            self.release.wait().await;
+            Ok(Response::new(
+                StatusCode::OK,
+                Default::default(),
+                Box::pin(stream::iter([Ok(answer("done").into_bytes())])),
+            ))
+        })
+    }
+}
+
+struct GatedReopenOwner {
+    store: Arc<MemoryGates>,
+    entered: Arc<Signal>,
+    release: Arc<Signal>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    inner: Arc<std::sync::OnceLock<Arc<Inner>>>,
+}
+
+impl nanocode_agent_core::backend::AgentOwner for GatedReopenOwner {
+    fn admit(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn finish(&self) {}
+
+    fn adopt(&self, _: usize, _: Agent) -> bool {
+        true
+    }
+
+    fn release(&self, _: usize) {}
+
+    fn reopen(
+        &self,
+        _: &str,
+    ) -> Option<BackendFuture<Result<(Agent, nanocode_agent_core::AgentEvents)>>> {
+        let store = Arc::clone(&self.store);
+        let sender = Arc::new(GatedReopenSender {
+            entered: Arc::clone(&self.entered),
+            release: Arc::clone(&self.release),
+            calls: Arc::clone(&self.calls),
+        });
+        let slot = Arc::clone(&self.inner);
+        Some(Box::pin(async move {
+            let log = gates(store);
+            let folded = new_format(&log).await;
+            let turns = GateTurns::open(log.clone(), "session")
+                .await
+                .unwrap()
+                .acknowledging(true);
+            let pending = turns.interrupted().await.unwrap();
+            let mut cfg = config(|_| None);
+            cfg.sender = Some(sender);
+            cfg.auto_compact_window = None;
+            cfg.initial_messages = folded.state().messages.clone();
+            cfg.initial_template = folded.state().template.clone();
+            cfg.initial_fold = Some(folded);
+            cfg.fact_log = Some(log);
+            let (runtime, events) = BackendRuntime::new("session");
+            cfg.events = runtime.events();
+            let driver = Driver::new(cfg);
+            let _ = slot.set(Arc::clone(&driver.inner));
+            let agent = runtime.bind(driver);
+            let mut interrupted = Vec::with_capacity(pending.len());
+            for (request_id, prompt) in pending {
+                interrupted.push((request_id, agent.encode_durable_prompt(&prompt)?));
+            }
+            Ok((
+                agent
+                    .with_durable_turns(Arc::new(turns))
+                    .with_interrupted_turns(interrupted),
+                events,
+            ))
+        }))
+    }
+}
+
+#[test]
+fn dropped_healing_prompt_closes_resubmitted_turn() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let log = gates(store.clone());
+        let folded = new_format(&log).await;
+        let turns = GateTurns::open(log.clone(), "session")
+            .await
+            .unwrap()
+            .acknowledging(true);
+        turns.begin("first".into(), "first".into()).await.unwrap();
+
+        let mut cfg = config(|_| Some(answer("stale")));
+        cfg.auto_compact_window = None;
+        cfg.initial_messages = folded.state().messages.clone();
+        cfg.initial_template = folded.state().template.clone();
+        cfg.initial_fold = Some(folded);
+        cfg.fact_log = Some(log.clone());
+        let (runtime, _) = BackendRuntime::new("session");
+        cfg.events = runtime.events();
+        let driver = Driver::new(cfg);
+        driver.inner.life.store(STOPPED, Ordering::Release);
+        let agent = runtime.bind(driver).with_durable_turns(Arc::new(turns));
+
+        let entered = Arc::new(Signal::new());
+        let release = Arc::new(Signal::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = Arc::new(std::sync::OnceLock::new());
+        let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(GatedReopenOwner {
+            store: Arc::clone(&store),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+            inner: Arc::clone(&inner),
+        });
+        let owned = nanocode_agent_core::backend::adopt(agent, &owner)
+            .await
+            .unwrap();
+
+        let mut second = Box::pin(owned.prompt(PromptRequest::new("second").request_id("second")));
+        nanocode_sync::select! {
+            _ = &mut second => panic!("second prompt returned before the resubmitted turn ran"),
+            () = entered.wait() => {}
+        }
+        drop(second);
+        release.fire();
+
+        let reopened: Arc<Inner> = Arc::clone(inner.get().unwrap());
+        let mut occupant = reopened.occupant.subscribe();
+        while *occupant.borrow_and_update() != Occupant::Idle {
+            occupant.changed().await.unwrap();
+        }
+        for _ in 0..64 {
+            YieldOnce(false).await;
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        let fresh_log = gates(store);
+        let fresh_turns = GateTurns::open(fresh_log.clone(), "session").await.unwrap();
+        assert!(
+            fresh_turns.interrupted().await.unwrap().is_empty(),
+            "resubmitted turn finished in the driver but stays open in the turn log"
+        );
+        let replay = nanocode_durability::facts::FactLog::replay(&*fresh_log)
+            .await
+            .unwrap();
+        assert_eq!(
+            replay
+                .prompt_turns()
+                .iter()
+                .map(|t| (t.request_id.as_str(), t.finished))
+                .collect::<Vec<_>>(),
+            vec![("first", true)],
+        );
+    });
+}
+
+struct SlowOpenOwner {
+    store: Arc<MemoryGates>,
+    opening: Arc<Signal>,
+    open: Arc<Signal>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl nanocode_agent_core::backend::AgentOwner for SlowOpenOwner {
+    fn admit(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn finish(&self) {}
+
+    fn adopt(&self, _: usize, _: Agent) -> bool {
+        true
+    }
+
+    fn release(&self, _: usize) {}
+
+    fn reopen(
+        &self,
+        _: &str,
+    ) -> Option<BackendFuture<Result<(Agent, nanocode_agent_core::AgentEvents)>>> {
+        let store = Arc::clone(&self.store);
+        let calls = Arc::clone(&self.calls);
+        let opening = Arc::clone(&self.opening);
+        let open = Arc::clone(&self.open);
+        Some(Box::pin(async move {
+            opening.fire();
+            open.wait().await;
+            let log = gates(store);
+            let folded = new_format(&log).await;
+            let turns = GateTurns::open(log.clone(), "session")
+                .await
+                .unwrap()
+                .acknowledging(true);
+            let pending = turns.interrupted().await.unwrap();
+            let mut cfg = config(move |_| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Some(answer("done"))
+            });
+            cfg.auto_compact_window = None;
+            cfg.initial_messages = folded.state().messages.clone();
+            cfg.initial_template = folded.state().template.clone();
+            cfg.initial_fold = Some(folded);
+            cfg.fact_log = Some(log);
+            let (runtime, events) = BackendRuntime::new("session");
+            cfg.events = runtime.events();
+            let agent = runtime.bind(Driver::new(cfg));
+            let mut interrupted = Vec::with_capacity(pending.len());
+            for (request_id, prompt) in pending {
+                interrupted.push((request_id, agent.encode_durable_prompt(&prompt)?));
+            }
+            Ok((
+                agent
+                    .with_durable_turns(Arc::new(turns))
+                    .with_interrupted_turns(interrupted),
+                events,
+            ))
+        }))
+    }
+}
+
+#[test]
+fn same_id_retry_during_heal_returns() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let log = gates(store.clone());
+        let folded = new_format(&log).await;
+        let turns = GateTurns::open(log.clone(), "session")
+            .await
+            .unwrap()
+            .acknowledging(true);
+        turns.begin("first".into(), "first".into()).await.unwrap();
+
+        let mut cfg = config(|_| Some(answer("stale")));
+        cfg.auto_compact_window = None;
+        cfg.initial_messages = folded.state().messages.clone();
+        cfg.initial_template = folded.state().template.clone();
+        cfg.initial_fold = Some(folded);
+        cfg.fact_log = Some(log.clone());
+        let (runtime, _) = BackendRuntime::new("session");
+        cfg.events = runtime.events();
+        let driver = Driver::new(cfg);
+        driver.inner.life.store(STOPPED, Ordering::Release);
+        let agent = runtime.bind(driver).with_durable_turns(Arc::new(turns));
+
+        let opening = Arc::new(Signal::new());
+        let open = Arc::new(Signal::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(SlowOpenOwner {
+            store: Arc::clone(&store),
+            opening: Arc::clone(&opening),
+            open: Arc::clone(&open),
+            calls: Arc::clone(&calls),
+        });
+        let owned = nanocode_agent_core::backend::adopt(agent, &owner)
+            .await
+            .unwrap();
+
+        let mut second = Box::pin(owned.prompt(PromptRequest::new("second").request_id("second")));
+        nanocode_sync::select! {
+            _ = &mut second => panic!("second prompt returned before the session reopened"),
+            () = opening.wait() => {}
+        }
+        let mut retry = Box::pin(owned.prompt(PromptRequest::new("first").request_id("first")));
+        for _ in 0..256 {
+            nanocode_sync::select! {
+                _ = &mut retry => panic!("the same-ID retry returned before the session reopened"),
+                () = YieldOnce(false) => {}
+            }
+        }
+        open.fire();
+
+        let second_done = std::sync::atomic::AtomicBool::new(false);
+        let retry_done = std::sync::atomic::AtomicBool::new(false);
+        let finish = nanocode_sync::future::join(
+            async {
+                let out = second.await.map(drop).map_err(|error| error.to_string());
+                second_done.store(true, Ordering::Release);
+                out
+            },
+            async {
+                let out = retry.await.map(drop).map_err(|error| error.to_string());
+                retry_done.store(true, Ordering::Release);
+                out
+            },
+        );
+        let spin = async {
+            for _ in 0..200_000 {
+                YieldOnce(false).await;
+            }
+        };
+        nanocode_sync::select! {
+            _ = finish => {}
+            () = spin => panic!(
+                "wedged after 200000 yields: second returned={}, same-ID retry returned={}, model calls={}",
+                second_done.load(Ordering::Acquire),
+                retry_done.load(Ordering::Acquire),
+                calls.load(Ordering::Acquire),
+            ),
+        }
+    });
+}

@@ -66,10 +66,12 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         .turns
         .as_ref()
         .map(|turns| Arc::new(Swap::from_pointee(Arc::clone(&turns.log))));
+    let queued = Arc::new(Swap::from_pointee(std::collections::HashMap::new()));
     let backend: Arc<dyn LifecycleBackend> = Arc::new(Owned(Arc::new(Shared {
         inner: Swap::from_pointee(Arc::clone(&agent.backend)),
         probe: SwapOption::from(agent.ownership.clone().map(Arc::new)),
         turns: turns.clone(),
+        queued: Arc::clone(&queued),
         owner: Arc::downgrade(owner),
         key,
         session_id: Arc::from(agent.session_id()),
@@ -91,7 +93,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         interrupted: Arc::clone(&agent.interrupted),
         requests: Arc::clone(&agent.requests),
         ownership: None,
-        turns: turns.map(|turns| Turns::new(Arc::new(OwnedTurns(turns)))),
+        turns: turns.map(|turns| Turns::new(Arc::new(OwnedTurns { turns, queued }))),
     };
     if owner.adopt(key, owned.clone()) {
         return Ok(owned);
@@ -128,6 +130,7 @@ struct Shared {
     inner: Swap<Arc<dyn LifecycleBackend>>,
     probe: SwapOption<OwnershipProbe>,
     turns: Option<Arc<Swap<Arc<dyn DurableTurns>>>>,
+    queued: Arc<Swap<std::collections::HashMap<String, Prompt>>>,
     owner: std::sync::Weak<dyn AgentOwner>,
     key: usize,
     session_id: Arc<str>,
@@ -279,23 +282,71 @@ impl Shared {
             }
             None => Vec::new(),
         };
-        for ((id, _), prompt) in turns.into_iter().zip(prompts) {
-            let (turn_events, _turn) = events.mirrored_channel();
-            drop(
-                backend
+        for (index, ((id, _), prompt)) in turns.iter().zip(prompts).enumerate() {
+            let outcome = async {
+                let durable = match &agent.turns {
+                    Some(turns) => match super::handle::begun(turns, id, &prompt, false).await? {
+                        super::handle::Begun::Run(turn) => Some(turn),
+                        super::handle::Begun::AlreadyFinished(_) => return Ok(()),
+                    },
+                    None => None,
+                };
+                let (turn_events, _turn) = events.mirrored_channel();
+                let begun = durable.as_ref().map(super::handle::LoggedTurn::begun);
+                let submitted = backend
                     .submit(BackendPrompt {
                         key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
                         prompt,
                         request_id: Some(id.clone()),
                         carried_steers: Vec::new(),
                         cancel_on_admission: false,
-                        events: turn_events.with_turn_id(id),
-                        begun: None,
+                        events: turn_events.with_turn_id(id.clone()),
+                        begun,
                     })
-                    .await?,
-            );
+                    .await;
+                let turn = match submitted {
+                    Ok(turn) => turn,
+                    Err(error) => {
+                        return Err(super::handle::refused(
+                            durable.as_deref(),
+                            &self.requests,
+                            error,
+                        )
+                        .await);
+                    }
+                };
+                if let Some(logged) = durable {
+                    return finish_resubmitted(
+                        logged,
+                        Arc::clone(&self.requests),
+                        id.clone(),
+                        turn.result,
+                    )
+                    .await;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = outcome {
+                let mut remaining = turns[index..].to_vec();
+                remaining.extend(later);
+                self.interrupted.replace(remaining);
+                return Err(error);
+            }
         }
         self.interrupted.replace(later);
+        if matched.is_none()
+            && let (Some(next), Some(request_id)) = (&agent.turns, retry.request_id.as_ref())
+            && !mutated(Mutation::ReopenedTurnsKept)
+        {
+            let prompt = self
+                .queued
+                .load()
+                .get(request_id)
+                .cloned()
+                .unwrap_or_else(|| retry.prompt.clone());
+            next.log.queue(request_id.clone(), prompt).await?;
+        }
         Ok(backend)
     }
 
@@ -339,6 +390,44 @@ fn forward_events(
     });
 }
 
+async fn finish_resubmitted(
+    logged: Arc<super::handle::LoggedTurn>,
+    requests: Arc<Requests>,
+    id: String,
+    result: BackendFuture<Result<TurnResult>>,
+) -> Result<()> {
+    let (sender, receiver) = nanocode_sync::oneshot::channel();
+    let forward = async move {
+        let result = result.await;
+        let ending = super::handle::turn_ending(&result);
+        let unfinished = ending.is_none();
+        let outcome = match logged.end(ending).await {
+            Ok(()) => {
+                if !unfinished {
+                    requests.clear_cancelled(&id);
+                }
+                match unfinished {
+                    true => result.map(drop),
+                    false => Ok(()),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        drop(sender.send(outcome));
+    };
+    #[cfg(not(target_family = "wasm"))]
+    match nanocode_platform::Handle::try_current() {
+        Ok(runtime) => runtime.spawn(forward),
+        Err(_) => {
+            forward.await;
+            return receiver.await.unwrap_or(Err(NanocodeError::TurnStopped));
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    nanocode_platform::spawn_local(forward);
+    receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn spawn_detached(future: impl Future<Output = ()> + Send + 'static) {
     if let Ok(runtime) = nanocode_platform::Handle::try_current() {
@@ -353,11 +442,25 @@ fn spawn_detached(future: impl Future<Output = ()> + 'static) {
 
 struct Owned(Arc<Shared>);
 
-struct OwnedTurns(Arc<Swap<Arc<dyn DurableTurns>>>);
+struct OwnedTurns {
+    turns: Arc<Swap<Arc<dyn DurableTurns>>>,
+    queued: Arc<Swap<std::collections::HashMap<String, Prompt>>>,
+}
 
 impl OwnedTurns {
     fn current(&self) -> Arc<dyn DurableTurns> {
-        Arc::clone(&self.0.load())
+        Arc::clone(&self.turns.load())
+    }
+
+    fn clear_queued(&self, request_id: &str) {
+        if !self.queued.load().contains_key(request_id) {
+            return;
+        }
+        self.queued.rcu(|queued| {
+            let mut queued = std::collections::HashMap::clone(queued);
+            queued.remove(request_id);
+            queued
+        });
     }
 }
 
@@ -369,15 +472,32 @@ impl DurableTurns for OwnedTurns {
         self.current().begin(request_id, prompt)
     }
     fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>> {
-        self.current().queue(request_id, prompt)
+        let turns = self.current();
+        let queued = Arc::clone(&self.queued);
+        let id = request_id.clone();
+        let saved = prompt.clone();
+        Box::pin(async move {
+            let admission = turns.queue(request_id, prompt).await?;
+            if matches!(admission, TurnAdmission::Run) {
+                queued.rcu(|map| {
+                    let mut map = std::collections::HashMap::clone(map);
+                    map.insert(id.clone(), saved.clone());
+                    map
+                });
+            }
+            Ok(admission)
+        })
     }
     fn start(&self, request_id: String) -> BackendFuture<Result<()>> {
+        self.clear_queued(&request_id);
         self.current().start(request_id)
     }
     fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>> {
+        self.clear_queued(&request_id);
         self.current().routed(request_id, started)
     }
     fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>> {
+        self.clear_queued(&request_id);
         self.current().end(request_id, ending)
     }
     fn acknowledge(&self) -> BackendFuture<Result<()>> {
