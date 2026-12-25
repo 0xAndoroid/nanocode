@@ -583,7 +583,32 @@ impl LifecycleBackend for Owned {
         text: String,
         prefix: Option<String>,
     ) -> BackendFuture<Result<bool>> {
-        self.0.backend().append_developer_notice(text, prefix)
+        let shared = Arc::clone(&self.0);
+        Box::pin(async move {
+            loop {
+                shared.wait_healing().await;
+                if shared.life.get() == Life::Closed {
+                    return Err(NanocodeError::AgentStopped);
+                }
+                let target = shared.backend();
+                match target
+                    .append_developer_notice(text.clone(), prefix.clone())
+                    .await
+                {
+                    Ok(appended) => return Ok(appended),
+                    Err(error) if shared.heals_error(&error) => {
+                        shared.wait_healing().await;
+                        if shared.life.get() != Life::Closed
+                            && !Arc::ptr_eq(&shared.backend(), &target)
+                        {
+                            continue;
+                        }
+                        return shared.observe_on(&target, Err(error));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
     }
     fn context(&self) -> BackendFuture<Result<crate::AgentSessionContext>> {
         self.0.backend().context()

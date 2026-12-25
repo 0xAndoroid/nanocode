@@ -1868,3 +1868,340 @@ fn pre_submit_waiter_pre_heals_when_session_becomes_stale_route() {
         SubmitKind::Route,
     ));
 }
+
+struct NoticeGate {
+    entered: Arc<Signal>,
+    release: Arc<Signal>,
+    failed: Arc<Signal>,
+}
+
+struct NoticeBackend {
+    stopped: Arc<AtomicBool>,
+    gate: Option<Arc<NoticeGate>>,
+    notices: Arc<Atom<Vec<String>>>,
+}
+
+impl LifecycleBackend for NoticeBackend {
+    fn harness_family(&self) -> HarnessFamily {
+        HarnessFamily::new("pi")
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let mut capabilities = Capabilities::NONE;
+        capabilities.developer_messages = true;
+        capabilities
+    }
+
+    fn submit(&self, _: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "submit",
+            })
+        })
+    }
+
+    fn route(&self, _: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "route",
+            })
+        })
+    }
+
+    fn steer(&self, _: BackendTurnKey, _: Prompt) -> BackendFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cancel(&self, _: BackendTurnKey) -> BackendFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_harness_model(&self, _: ModelSelection) -> BackendFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_thinking(&self, _: Thinking) -> BackendFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_fast_mode(&self, _: bool) -> BackendFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn compactions(&self) -> Result<Box<dyn Compactions>> {
+        Err(NanocodeError::UnsupportedCapability {
+            capability: "compaction",
+        })
+    }
+
+    fn append_developer_message(&self, _: String) -> BackendFuture<Result<AgentSessionContext>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "context",
+            })
+        })
+    }
+
+    fn append_developer_notice(
+        &self,
+        text: String,
+        _: Option<String>,
+    ) -> BackendFuture<Result<bool>> {
+        let stopped = Arc::clone(&self.stopped);
+        let gate = self.gate.clone();
+        let notices = Arc::clone(&self.notices);
+        Box::pin(async move {
+            if let Some(gate) = &gate {
+                gate.entered.fire();
+                gate.release.wait().await;
+            }
+            if stopped.load(Ordering::Acquire) {
+                if let Some(gate) = &gate {
+                    gate.failed.fire();
+                }
+                return Err(NanocodeError::AgentStopped);
+            }
+            notices.update(|list| list.push(text.clone()));
+            Ok(true)
+        })
+    }
+
+    fn context(&self) -> BackendFuture<Result<AgentSessionContext>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "context",
+            })
+        })
+    }
+
+    fn checkpoint(&self) -> BackendFuture<Result<SessionCheckpoint>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "checkpoint",
+            })
+        })
+    }
+
+    fn spawn(&self, _: SpawnOptions) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "spawn",
+            })
+        })
+    }
+
+    fn fork(&self, _: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "fork" }) })
+    }
+
+    fn flush(&self) -> BackendFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown(&self) -> BackendFuture<Result<()>> {
+        self.stopped.store(true, Ordering::Release);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+struct NoticeReopenOwner {
+    generations: Vec<(Arc<NoticeBackend>, Arc<Signal>, Arc<Signal>)>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl AgentOwner for NoticeReopenOwner {
+    fn admit(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn finish(&self) {}
+
+    fn adopt(&self, _: usize, _: Agent) -> bool {
+        true
+    }
+
+    fn release(&self, _: usize) {}
+
+    fn reopen(&self, _: &str) -> Option<BackendFuture<Result<(Agent, AgentEvents)>>> {
+        let index = self.next.fetch_add(1, Ordering::AcqRel);
+        let (backend, opening, open) = self.generations.get(index)?.clone();
+        Some(Box::pin(async move {
+            opening.fire();
+            open.wait().await;
+            let (runtime, events) = BackendRuntime::new(SESSION_ID);
+            let agent = runtime.bind(NoticeBackend {
+                stopped: Arc::clone(&backend.stopped),
+                gate: backend.gate.clone(),
+                notices: Arc::clone(&backend.notices),
+            });
+            Ok((agent, events))
+        }))
+    }
+}
+
+#[test]
+fn developer_notice_waits_for_heal_and_retries_on_reopened_backend() {
+    run(async {
+        let b1_stopped = Arc::new(AtomicBool::new(false));
+        let b1_gate = Arc::new(NoticeGate {
+            entered: Arc::new(Signal::new()),
+            release: Arc::new(Signal::new()),
+            failed: Arc::new(Signal::new()),
+        });
+        let b1_notices = Arc::new(Atom::new(Vec::new()));
+
+        let b2_stopped = Arc::new(AtomicBool::new(false));
+        let b2_notices = Arc::new(Atom::new(Vec::new()));
+        let b2_opening = Arc::new(Signal::new());
+        let b2_open = Arc::new(Signal::new());
+
+        let owner: Arc<dyn AgentOwner> = Arc::new(NoticeReopenOwner {
+            generations: vec![(
+                Arc::new(NoticeBackend {
+                    stopped: Arc::clone(&b2_stopped),
+                    gate: None,
+                    notices: Arc::clone(&b2_notices),
+                }),
+                Arc::clone(&b2_opening),
+                Arc::clone(&b2_open),
+            )],
+            next: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        let (runtime, _) = BackendRuntime::new(SESSION_ID);
+        let agent = runtime.bind(NoticeBackend {
+            stopped: Arc::clone(&b1_stopped),
+            gate: Some(Arc::clone(&b1_gate)),
+            notices: Arc::clone(&b1_notices),
+        });
+        let owned = adopt(agent, &owner).await.expect("adopt agent");
+        let weak = owned.downgrade();
+
+        let mut notice1 =
+            Box::pin(weak.append_developer_notice(
+                "Runner hand h1 status: Ready.",
+                Some("Runner ".to_owned()),
+            ));
+        nanocode_sync::select! {
+            res = &mut notice1 => panic!("notice1 finished before entering B1: {res:?}"),
+            () = b1_gate.entered.wait() => {}
+        }
+
+        let mut reopen1 = Box::pin(owned.reopen());
+        nanocode_sync::select! {
+            res = &mut reopen1 => panic!("reopen1 finished while paused at opening: {res:?}"),
+            () = b2_opening.wait() => {}
+        }
+
+        b1_stopped.store(true, Ordering::Release);
+        b1_gate.release.fire();
+        nanocode_sync::select! {
+            res = &mut notice1 => panic!("notice1 failed instead of waiting for in-flight heal: {res:?}"),
+            () = b1_gate.failed.wait() => {}
+        }
+        nanocode_sync::select! {
+            res = &mut notice1 => panic!("notice1 returned before in-flight heal completed: {res:?}"),
+            () = YieldOnce(false) => {}
+        }
+
+        b2_open.fire();
+        reopen1.await.expect("reopen1 must install B2");
+        assert!(
+            matches!(notice1.await, Some(Ok(true))),
+            "notice1 must retry on B2 after waiting out in-flight heal"
+        );
+        assert!(b1_notices.get().is_empty());
+        assert_eq!(
+            *b2_notices.get(),
+            vec!["Runner hand h1 status: Ready.".to_owned()]
+        );
+
+        let b2_post_swap_stopped = Arc::new(AtomicBool::new(false));
+        let b2_post_gate = Arc::new(NoticeGate {
+            entered: Arc::new(Signal::new()),
+            release: Arc::new(Signal::new()),
+            failed: Arc::new(Signal::new()),
+        });
+        let b2_post_notices = Arc::new(Atom::new(Vec::new()));
+        let b3_post_stopped = Arc::new(AtomicBool::new(false));
+        let b3_post_notices = Arc::new(Atom::new(Vec::new()));
+        let b3_post_open = Arc::new(Signal::new());
+        b3_post_open.fire();
+        let owner2: Arc<dyn AgentOwner> = Arc::new(NoticeReopenOwner {
+            generations: vec![(
+                Arc::new(NoticeBackend {
+                    stopped: Arc::clone(&b3_post_stopped),
+                    gate: None,
+                    notices: Arc::clone(&b3_post_notices),
+                }),
+                Arc::new(Signal::new()),
+                b3_post_open,
+            )],
+            next: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (runtime2, _) = BackendRuntime::new(SESSION_ID);
+        let owned2 = adopt(
+            runtime2.bind(NoticeBackend {
+                stopped: Arc::clone(&b2_post_swap_stopped),
+                gate: Some(Arc::clone(&b2_post_gate)),
+                notices: Arc::clone(&b2_post_notices),
+            }),
+            &owner2,
+        )
+        .await
+        .expect("adopt agent2");
+        let weak2 = owned2.downgrade();
+
+        let mut notice2 =
+            Box::pin(weak2.append_developer_notice(
+                "Runner hand h2 status: Ready.",
+                Some("Runner ".to_owned()),
+            ));
+        nanocode_sync::select! {
+            res = &mut notice2 => panic!("notice2 finished before entering B1: {res:?}"),
+            () = b2_post_gate.entered.wait() => {}
+        }
+
+        owned2
+            .reopen()
+            .await
+            .expect("reopen2 must install B2 and shut down B1");
+        assert!(b2_post_swap_stopped.load(Ordering::Acquire));
+
+        b2_post_gate.release.fire();
+        assert!(
+            matches!(notice2.await, Some(Ok(true))),
+            "notice2 must retry on already-swapped B2 after B1 shuts down"
+        );
+        assert!(b2_post_notices.get().is_empty());
+        assert_eq!(
+            *b3_post_notices.get(),
+            vec!["Runner hand h2 status: Ready.".to_owned()]
+        );
+
+        b3_post_stopped.store(true, Ordering::Release);
+        let stopped_outcome = weak2
+            .append_developer_notice(
+                "Runner hand h2 status: Disconnected.",
+                Some("Runner ".to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(stopped_outcome, Some(Err(NanocodeError::AgentStopped))),
+            "stopped backend with no in-flight heal must return AgentStopped without hanging: {stopped_outcome:?}"
+        );
+
+        owned2.shutdown().await.expect("shutdown owned2");
+        let closed_outcome = weak2
+            .append_developer_notice("Runner hand h2 status: Ready.", Some("Runner ".to_owned()))
+            .await;
+        assert!(
+            matches!(closed_outcome, Some(Err(NanocodeError::AgentStopped))),
+            "closed Owned must return AgentStopped: {closed_outcome:?}"
+        );
+    });
+}

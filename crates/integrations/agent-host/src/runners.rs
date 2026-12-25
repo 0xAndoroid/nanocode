@@ -261,7 +261,7 @@ impl RunnerAgents {
             return Some(notices);
         }
         let (notices, mut receiver) = mpsc::unbounded_channel::<Notice>();
-        let (installed, worker) = self.agents.try_update(|agents| {
+        let (installed, worker, follows_reopen) = self.agents.try_update(|agents| {
             let listener = agents.get_mut(session_id)?;
             Some((
                 listener
@@ -269,6 +269,7 @@ impl RunnerAgents {
                     .get_or_insert_with(|| notices.clone())
                     .clone(),
                 listener.agent.clone(),
+                listener.follows_reopen,
             ))
         })?;
         if !installed.same_channel(&notices) {
@@ -282,16 +283,20 @@ impl RunnerAgents {
                 {
                     notice = next;
                 }
-                let outcome = worker
+                let result = worker
                     .append_developer_notice(notice.text, notice.prefix)
-                    .await
+                    .await;
+                let gone = result.is_none();
+                let outcome = result
                     .unwrap_or(Err(crate::NanocodeError::AgentStopped))
                     .map(|_| ());
-                let stopped = matches!(outcome, Err(crate::NanocodeError::AgentStopped));
+                let exit = gone
+                    || ((!follows_reopen || mutated(Mutation::NoticeWorkerExitsOnStopped))
+                        && matches!(outcome, Err(crate::NanocodeError::AgentStopped)));
                 if let Some(completed) = notice.completed {
                     let _ = completed.send(outcome);
                 } else if let Err(error) = outcome
-                    && !stopped
+                    && !exit
                 {
                     nanocode_trace::warn!(
                         session_id = %session_id,
@@ -299,7 +304,7 @@ impl RunnerAgents {
                         "dropping unawaited runner notice after backend error"
                     );
                 }
-                if stopped {
+                if exit {
                     break;
                 }
             }

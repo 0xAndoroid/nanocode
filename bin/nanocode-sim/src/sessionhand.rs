@@ -123,6 +123,10 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
         &[Broken::AgentHost(AgentHost::FirstListenerKept)],
     ),
     (
+        "notice_worker_exits_on_stopped",
+        &[Broken::AgentHost(AgentHost::NoticeWorkerExitsOnStopped)],
+    ),
+    (
         "reopen_detaches_shutdown",
         &[Broken::Agent(Agent::ReopenDetachesShutdown)],
     ),
@@ -1201,6 +1205,420 @@ async fn notice_worker_survives_retry_error() -> Checked {
     Ok(())
 }
 
+struct ReopenNoticeGen {
+    stopped: std::sync::atomic::AtomicBool,
+    gate: Slot<(Arc<nanocode_sync::Signal>, Arc<nanocode_sync::Signal>)>,
+    notices: nanocode_sync::Atom<Vec<String>>,
+    watch: Option<(String, Arc<nanocode_sync::Signal>)>,
+}
+
+impl ReopenNoticeGen {
+    fn new(
+        gate: Option<(Arc<nanocode_sync::Signal>, Arc<nanocode_sync::Signal>)>,
+        watch: Option<(String, Arc<nanocode_sync::Signal>)>,
+    ) -> Self {
+        Self {
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            gate: Slot::new(gate),
+            notices: nanocode_sync::Atom::new(Vec::new()),
+            watch,
+        }
+    }
+}
+
+struct ReopenNoticeBackend(Arc<ReopenNoticeGen>);
+
+impl nanocode_agent_core::backend::LifecycleBackend for ReopenNoticeBackend {
+    fn harness_family(&self) -> nanocode_agent_core::HarnessFamily {
+        nanocode_agent_core::HarnessFamily::Claude
+    }
+
+    fn capabilities(&self) -> nanocode_agent_core::Capabilities {
+        let mut capabilities = nanocode_agent_core::Capabilities::NONE;
+        capabilities.developer_messages = true;
+        capabilities
+    }
+
+    fn submit(
+        &self,
+        _: nanocode_agent_core::backend::BackendPrompt,
+    ) -> nanocode_agent_core::backend::BackendFuture<
+        nanocode_agent_core::Result<nanocode_agent_core::backend::BackendTurn>,
+    > {
+        Box::pin(async {
+            Err(nanocode_agent_core::NanocodeError::UnsupportedCapability {
+                capability: "submit",
+            })
+        })
+    }
+
+    fn route(
+        &self,
+        _: nanocode_agent_core::backend::BackendPrompt,
+    ) -> nanocode_agent_core::backend::BackendFuture<
+        nanocode_agent_core::Result<nanocode_agent_core::backend::BackendPromptRoute>,
+    > {
+        Box::pin(async {
+            Err(nanocode_agent_core::NanocodeError::UnsupportedCapability {
+                capability: "route",
+            })
+        })
+    }
+
+    fn steer(
+        &self,
+        _: nanocode_agent_core::backend::BackendTurnKey,
+        _: nanocode_agent_core::input::Prompt,
+    ) -> nanocode_agent_core::backend::BackendFuture<nanocode_agent_core::Result<()>> {
+        Box::pin(async {
+            Err(nanocode_agent_core::NanocodeError::UnsupportedCapability {
+                capability: "steer",
+            })
+        })
+    }
+
+    fn cancel(
+        &self,
+        _: nanocode_agent_core::backend::BackendTurnKey,
+    ) -> nanocode_agent_core::backend::BackendFuture<nanocode_agent_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_harness_model(
+        &self,
+        _: nanocode_agent_core::ModelSelection,
+    ) -> nanocode_agent_core::backend::BackendFuture<nanocode_agent_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_thinking(
+        &self,
+        _: nanocode_agent_core::Thinking,
+    ) -> nanocode_agent_core::backend::BackendFuture<nanocode_agent_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_fast_mode(
+        &self,
+        _: bool,
+    ) -> nanocode_agent_core::backend::BackendFuture<nanocode_agent_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn compactions(
+        &self,
+    ) -> nanocode_agent_core::Result<Box<dyn nanocode_agent_core::compaction::Compactions>> {
+        Err(nanocode_agent_core::NanocodeError::UnsupportedCapability {
+            capability: "compaction",
+        })
+    }
+
+    fn append_developer_message(
+        &self,
+        _: String,
+    ) -> nanocode_agent_core::backend::BackendFuture<
+        nanocode_agent_core::Result<nanocode_agent_core::AgentSessionContext>,
+    > {
+        Box::pin(async {
+            Err(nanocode_agent_core::NanocodeError::UnsupportedCapability {
+                capability: "developer_messages",
+            })
+        })
+    }
+
+    fn append_developer_notice(
+        &self,
+        text: String,
+        _: Option<String>,
+    ) -> nanocode_agent_core::backend::BackendFuture<nanocode_agent_core::Result<bool>> {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            if let Some((entered, release)) = state.gate.take() {
+                entered.fire();
+                release.wait().await;
+            }
+            if state.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(nanocode_agent_core::NanocodeError::AgentStopped);
+            }
+            state.notices.update(|list| list.push(text.clone()));
+            if let Some((needle, signal)) = &state.watch
+                && text.contains(needle)
+            {
+                signal.fire();
+            }
+            Ok(true)
+        })
+    }
+
+    fn context(
+        &self,
+    ) -> nanocode_agent_core::backend::BackendFuture<
+        nanocode_agent_core::Result<nanocode_agent_core::AgentSessionContext>,
+    > {
+        Box::pin(async {
+            Err(nanocode_agent_core::NanocodeError::UnsupportedCapability {
+                capability: "context",
+            })
+        })
+    }
+
+    fn checkpoint(
+        &self,
+    ) -> nanocode_agent_core::backend::BackendFuture<
+        nanocode_agent_core::Result<nanocode_agent_core::SessionCheckpoint>,
+    > {
+        Box::pin(async {
+            Err(nanocode_agent_core::NanocodeError::UnsupportedCapability {
+                capability: "checkpoint",
+            })
+        })
+    }
+
+    fn spawn(
+        &self,
+        _: nanocode_agent_core::SpawnOptions,
+    ) -> nanocode_agent_core::backend::BackendFuture<
+        nanocode_agent_core::Result<(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)>,
+    > {
+        Box::pin(async {
+            Err(nanocode_agent_core::NanocodeError::UnsupportedCapability {
+                capability: "spawn",
+            })
+        })
+    }
+
+    fn fork(
+        &self,
+        _: nanocode_agent_core::ForkRequest,
+    ) -> nanocode_agent_core::backend::BackendFuture<
+        nanocode_agent_core::Result<(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)>,
+    > {
+        Box::pin(async {
+            Err(nanocode_agent_core::NanocodeError::UnsupportedCapability { capability: "fork" })
+        })
+    }
+
+    fn flush(
+        &self,
+    ) -> nanocode_agent_core::backend::BackendFuture<nanocode_agent_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown(
+        &self,
+    ) -> nanocode_agent_core::backend::BackendFuture<nanocode_agent_core::Result<()>> {
+        self.0
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.0.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct ReopenNoticeOwner {
+    runtime: nanocode::Nanocode,
+    generations: Vec<(Arc<ReopenNoticeGen>, bool)>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl nanocode_agent_core::backend::AgentOwner for ReopenNoticeOwner {
+    fn admit(&self) -> nanocode_agent_core::Result<()> {
+        Ok(())
+    }
+
+    fn finish(&self) {}
+
+    fn adopt(&self, _: usize, _: nanocode_agent_core::Agent) -> bool {
+        true
+    }
+
+    fn release(&self, _: usize) {}
+
+    fn reopen(
+        &self,
+        session_id: &str,
+    ) -> Option<
+        nanocode_agent_core::backend::BackendFuture<
+            nanocode_agent_core::Result<(
+                nanocode_agent_core::Agent,
+                nanocode_agent_core::AgentEvents,
+            )>,
+        >,
+    > {
+        use nanocode_agent::configuration::HostServices as _;
+
+        let index = self.next.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let (state, register_backend) = self.generations.get(index)?.clone();
+        let runtime = self.runtime.clone();
+        let session_id = session_id.to_owned();
+        Some(Box::pin(async move {
+            let (agent_runtime, events) =
+                nanocode_agent_core::backend::BackendRuntime::new(session_id);
+            let agent = agent_runtime.bind(ReopenNoticeBackend(state));
+            if register_backend {
+                runtime.host().register(&agent, false).await?;
+            }
+            Ok((agent, events))
+        }))
+    }
+}
+
+async fn notice_worker_survives_reopen() -> Checked {
+    use nanocode_agent::configuration::HostServices as _;
+
+    let cwd_path = std::env::temp_dir();
+    let context = Arc::new(nanocode_home::SessionContext::new(
+        cwd_path,
+        nanocode_home::SessionSettings::default(),
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ));
+    let client =
+        nanocode::ClaudeClient::messages_api("http://claude.sim", "sk-sim", WITHIN, WITHIN)
+            .map_err(|error| format!("client: {error}"))?;
+    let runtime = nanocode::Nanocode::builder(context)
+        .without_default_backends()
+        .claude(client)
+        .build()
+        .map_err(|error| format!("runtime: {error}"))?;
+    let machine = Machine::new("notice-reopen")?;
+    let hand_one = machine.serve(ONE).await?;
+    let link_one = hand_one.link();
+    let runner_one = nanocode::Runner::connect(link_one.endpoint.as_str())
+        .token(link_one.token.as_str())
+        .replace()
+        .call_timeout(link_one.call_timeout)
+        .connect_within(link_one.connect_timeout);
+    runtime
+        .runner_pool()
+        .connect(runner_one)
+        .await
+        .map_err(|error| format!("connect first hand: {error}"))?;
+
+    let b1_entered = Arc::new(nanocode_sync::Signal::new());
+    let b1_release = Arc::new(nanocode_sync::Signal::new());
+    let b1 = Arc::new(ReopenNoticeGen::new(
+        Some((Arc::clone(&b1_entered), Arc::clone(&b1_release))),
+        None,
+    ));
+    let b2 = Arc::new(ReopenNoticeGen::new(None, None));
+    let two_noticed = Arc::new(nanocode_sync::Signal::new());
+    let b3 = Arc::new(ReopenNoticeGen::new(
+        None,
+        Some((TWO.to_owned(), Arc::clone(&two_noticed))),
+    ));
+    let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(ReopenNoticeOwner {
+        runtime: runtime.clone(),
+        generations: vec![(Arc::clone(&b2), true), (Arc::clone(&b3), false)],
+        next: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let (agent_runtime, _events) =
+        nanocode_agent_core::backend::BackendRuntime::new("notice-reopen-test");
+    let owned = nanocode_agent_core::backend::adopt(
+        agent_runtime.bind(ReopenNoticeBackend(Arc::clone(&b1))),
+        &owner,
+    )
+    .await
+    .map_err(|error| format!("adopt agent: {error}"))?;
+    runtime
+        .host()
+        .register(&owned, false)
+        .await
+        .map_err(|error| format!("register owned: {error}"))?;
+    nanocode_platform::timeout(WITHIN, b1_entered.wait())
+        .await
+        .map_err(|_| "initial notice never entered B1".to_owned())?;
+
+    owned
+        .reopen()
+        .await
+        .map_err(|error| format!("reopen B1 -> B2: {error}"))?;
+    require(
+        b1.stopped.load(std::sync::atomic::Ordering::Acquire),
+        || "reopen did not shut down B1".to_owned(),
+    )?;
+
+    let mut naming = Box::pin(runtime.host().name_runners(owned.session_id()));
+    let early = std::future::poll_fn(|cx| match naming.as_mut().poll(cx) {
+        std::task::Poll::Ready(outcome) => std::task::Poll::Ready(Some(outcome)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await;
+    if let Some(outcome) = early {
+        return Err(format!(
+            "name_runners finished before B1 released: {outcome:?}"
+        ));
+    }
+    b1_release.fire();
+    nanocode_platform::timeout(WITHIN, naming)
+        .await
+        .map_err(|_| "name_runners timed out after B1 released".to_owned())?
+        .map_err(|error| format!("name_runners failed after reopen race: {error}"))?;
+    require(
+        b2.notices.get().iter().any(|text| text.contains(ONE)),
+        || format!("B2 missed runner notice for {ONE}: {:?}", b2.notices.get()),
+    )?;
+
+    b2.stopped.store(true, std::sync::atomic::Ordering::Release);
+    let stopped_outcome = runtime.host().name_runners(owned.session_id()).await;
+    require(
+        matches!(
+            stopped_outcome,
+            Err(nanocode_agent_core::NanocodeError::AgentStopped)
+        ),
+        || format!("stopped B2 without heal returned {stopped_outcome:?}"),
+    )?;
+
+    owned
+        .reopen()
+        .await
+        .map_err(|error| format!("reopen B2 -> B3: {error}"))?;
+    runtime
+        .host()
+        .name_runners(owned.session_id())
+        .await
+        .map_err(|error| format!("name_runners failed on B3 after B2 AgentStopped: {error}"))?;
+    require(
+        b3.notices.get().iter().any(|text| text.contains(ONE)),
+        || format!("B3 missed runner notice for {ONE}: {:?}", b3.notices.get()),
+    )?;
+
+    let hand_two = machine.serve(TWO).await?;
+    let link_two = hand_two.link();
+    let runner_two = nanocode::Runner::connect(link_two.endpoint.as_str())
+        .token(link_two.token.as_str())
+        .call_timeout(link_two.call_timeout)
+        .connect_within(link_two.connect_timeout);
+    runtime
+        .runner_pool()
+        .connect(runner_two)
+        .await
+        .map_err(|error| format!("connect second hand: {error}"))?;
+    nanocode_platform::timeout(WITHIN, two_noticed.wait())
+        .await
+        .map_err(|_| format!("B3 never received RunnerEvent notice for {TWO}"))?;
+
+    let session_id = owned.session_id().to_owned();
+    drop(owned);
+    let after_drop = runtime.host().name_runners(&session_id).await;
+    require(
+        matches!(
+            after_drop,
+            Err(nanocode_agent_core::NanocodeError::AgentStopped)
+        ),
+        || format!("dropped Owned listener returned {after_drop:?}"),
+    )?;
+    let _ = runtime.shutdown().await;
+    drop(hand_two);
+    drop(hand_one);
+    Ok(())
+}
+
 struct Unanswered {
     sent: mpsc::UnboundedSender<RemoteFrame>,
     answers: Slot<mpsc::UnboundedReceiver<RemoteFrame>>,
@@ -1327,6 +1745,9 @@ async fn check() -> Vec<String> {
     }
     if let Err(error) = notice_worker_survives_retry_error().await {
         wrong.push(format!("notice worker survives retry error: {error}"));
+    }
+    if let Err(error) = notice_worker_survives_reopen().await {
+        wrong.push(format!("notice worker survives reopen: {error}"));
     }
     for (name, outcome) in [
         (
