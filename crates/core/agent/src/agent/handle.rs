@@ -1097,6 +1097,14 @@ impl Agent {
     }
 
     #[doc(hidden)]
+    pub async fn stop_backend(&self) -> Result<()> {
+        match &self.owned {
+            Some(shared) => shared.backend().shutdown().await,
+            None => self.backend.shutdown().await,
+        }
+    }
+
+    #[doc(hidden)]
     #[must_use]
     pub fn follows_reopen(&self) -> bool {
         self.backend.follows_reopen()

@@ -214,25 +214,35 @@ impl AgentRuntime {
         if rejected {
             agent.reopen().await?;
         }
+        let stopped = agent.is_stopped()
+            && !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::StoppedAgentUnhealed);
+        let pending = TurnLog::pending(turns.log()).await.map_err(gate_error)?;
         let mut left = false;
-        for turn in TurnLog::pending(turns.log()).await.map_err(gate_error)? {
-            if turn.request_id == request_id {
-                continue;
+        if !stopped
+            && !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::RefusedPromptKept)
+        {
+            for turn in &pending {
+                if turn.request_id != request_id && turn.state != TurnState::Running {
+                    left |= agent.unfinished_request(&turn.request_id).await?;
+                }
             }
-            if turn.state == TurnState::Running {
+        }
+        for turn in pending {
+            if turn.request_id != request_id && turn.state == TurnState::Running {
                 let ending = TurnEnding::Failed("turn was interrupted".into());
                 turns.end(turn.request_id, ending).await?;
                 left = true;
-            } else if !crate::gate_log::sim::mutated(
-                crate::gate_log::sim::Mutation::RefusedPromptKept,
-            ) {
-                left |= agent.unfinished_request(&turn.request_id).await?;
             }
         }
-        if left {
+        let stopped = stopped
+            || (agent.is_stopped()
+                && !crate::gate_log::sim::mutated(
+                    crate::gate_log::sim::Mutation::StoppedAgentUnhealed,
+                ));
+        if left || stopped {
             agent.reopen().await?;
         }
-        Ok(reopened || rejected || left)
+        Ok(reopened || rejected || left || stopped)
     }
 
     async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {

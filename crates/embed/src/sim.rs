@@ -39,3 +39,11 @@ pub fn executors(session: &Session) -> nanocode::CodeModeExecutors {
 pub fn hand_connected(session: &Session) -> bool {
     session.hand_connected()
 }
+
+pub async fn stop_backend(session: &Session) -> Result<(), Error> {
+    session
+        .agent()
+        .stop_backend()
+        .await
+        .map_err(|error| Error::Host(error.into()))
+}

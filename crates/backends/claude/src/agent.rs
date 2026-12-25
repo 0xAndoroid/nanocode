@@ -9706,6 +9706,9 @@ impl LifecycleBackend for Driver {
     fn unpark(&self, call: Arc<dyn nanocode_agent_core::backend::ParkedCall>) {
         self.state.parking.adopt(call);
     }
+    fn is_stopped(&self) -> bool {
+        self.state.life.stopped()
+    }
     fn shutdown(&self) -> BackendFuture<Result<()>> {
         driver::shutdown(self)
     }

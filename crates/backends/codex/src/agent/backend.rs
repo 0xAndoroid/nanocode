@@ -601,6 +601,10 @@ impl LifecycleBackend for LocalLifecycle {
         }
     }
 
+    fn is_stopped(&self) -> bool {
+        !self.shutdown.is_running() || self.commands.is_closed()
+    }
+
     fn shutdown(&self) -> BackendFuture<Result<()>> {
         let commands = self.commands.clone();
         let compactions = Arc::clone(&self.compactions);

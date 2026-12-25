@@ -3,6 +3,7 @@ mod stage;
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
 use nanocode::{CodeModeExecutors, claude::sim::Mutation as Claude};
+use nanocode_agent::gate_log_sim::Mutation as GateLog;
 use nanocode_agent_core::backend::sim::Mutation as Agent;
 use nanocode_agent_host::sim::Mutation as AgentHost;
 use nanocode_code_mode::{
@@ -39,6 +40,7 @@ enum Broken {
     Embed(Embed),
     AgentHost(AgentHost),
     Agent(Agent),
+    GateLog(GateLog),
     Claude(Claude),
 }
 
@@ -131,6 +133,10 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
         &[Broken::Agent(Agent::ReopenDetachesShutdown)],
     ),
     (
+        "stopped_agent_unhealed",
+        &[Broken::GateLog(GateLog::StoppedAgentUnhealed)],
+    ),
+    (
         "shutdown_cancel_held",
         &[Broken::Claude(Claude::ShutdownCancelHeld)],
     ),
@@ -151,6 +157,7 @@ fn apply(broken: &[Broken]) {
     nanocode_embed::sim::mutate(Embed::None);
     nanocode_agent_host::sim::mutate(AgentHost::None);
     nanocode_agent_core::backend::sim::mutate(Agent::None);
+    nanocode_agent::gate_log_sim::mutate(GateLog::None);
     nanocode::claude::sim::mutate(Claude::None);
     for broken in broken {
         match broken {
@@ -162,6 +169,7 @@ fn apply(broken: &[Broken]) {
             Broken::Embed(mutation) => nanocode_embed::sim::mutate(*mutation),
             Broken::AgentHost(mutation) => nanocode_agent_host::sim::mutate(*mutation),
             Broken::Agent(mutation) => nanocode_agent_core::backend::sim::mutate(*mutation),
+            Broken::GateLog(mutation) => nanocode_agent::gate_log_sim::mutate(*mutation),
             Broken::Claude(mutation) => nanocode::claude::sim::mutate(*mutation),
         }
     }
@@ -703,6 +711,43 @@ async fn lost_while_starting(harness: Harness) -> Checked {
             }
         }
     }
+    stage.close(session).await
+}
+
+async fn stopped_backend_reopens_on_start(harness: Harness) -> Checked {
+    let stage = Stage::new(harness, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    stage.turn(&mut session, "first").await?;
+    nanocode_embed::sim::stop_backend(&session)
+        .await
+        .map_err(|error| format!("stop inner backend: {error}"))?;
+    require(session.agent().is_stopped(), || {
+        "stopped inner backend did not report is_stopped".to_owned()
+    })?;
+    let turn = session
+        .start(
+            "Do second.".to_owned(),
+            format!("second-{}", nanocode_platform::uuid_v4()),
+            None,
+            Some("Keep checking.".to_owned()),
+        )
+        .await
+        .map_err(|error| format!("start after stopped inner backend: {error}"))?;
+    require(!session.agent().is_stopped(), || {
+        "session remained stopped after start reopened it".to_owned()
+    })?;
+    turn.result()
+        .await
+        .map_err(|error| format!("turn after stopped inner backend: {error}"))?;
+    let last = stage.last();
+    let named = last.matches(&format!("Hands connected: {ONE} ")).count();
+    require(named == 1, || {
+        format!("{ONE} is named {named} times after reopening a stopped backend")
+    })?;
+    require(last.contains("Keep checking."), || {
+        "instructions were dropped after reopening a stopped backend".to_owned()
+    })?;
     stage.close(session).await
 }
 
@@ -1732,6 +1777,293 @@ async fn ended_connection_is_no_hand() -> Checked {
     })
 }
 
+struct PrepareExtract;
+
+impl nanocode_gates::Extract for PrepareExtract {
+    fn blocks(&self, _: &serde_json::value::RawValue) -> Result<nanocode_gates::Extracted, String> {
+        Ok(nanocode_gates::Extracted {
+            blocks: Vec::new(),
+            cost: 0,
+            retrievable: false,
+        })
+    }
+
+    fn response(
+        &self,
+        _: &[nanocode_gatelog::Block],
+    ) -> Result<Box<serde_json::value::RawValue>, String> {
+        serde_json::value::to_raw_value(&serde_json::json!({})).map_err(|e| e.to_string())
+    }
+
+    fn intended(
+        &self,
+        _: &[nanocode_gatelog::Block],
+        _: usize,
+    ) -> Option<nanocode_gates::Intended> {
+        None
+    }
+}
+
+struct PrepareTools;
+
+impl nanocode_gates::Tools for PrepareTools {
+    fn effect(&self, _: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::None
+    }
+}
+
+struct PrepareReopenOwner {
+    facts: Arc<nanocode_gates::GateFacts>,
+    reopens: Arc<std::sync::atomic::AtomicUsize>,
+    fail_next: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl nanocode_agent_core::backend::AgentOwner for PrepareReopenOwner {
+    fn admit(&self) -> nanocode_agent_core::Result<()> {
+        Ok(())
+    }
+
+    fn finish(&self) {}
+
+    fn adopt(&self, _: usize, _: nanocode_agent_core::Agent) -> bool {
+        true
+    }
+
+    fn release(&self, _: usize) {}
+
+    fn reopen(
+        &self,
+        session_id: &str,
+    ) -> Option<
+        nanocode_agent_core::backend::BackendFuture<
+            nanocode_agent_core::Result<(
+                nanocode_agent_core::Agent,
+                nanocode_agent_core::AgentEvents,
+            )>,
+        >,
+    > {
+        let facts = Arc::clone(&self.facts);
+        let session_id = session_id.to_owned();
+        let reopens = Arc::clone(&self.reopens);
+        let fail = self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        Some(Box::pin(async move {
+            reopens.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if fail {
+                return Err(nanocode_agent_core::NanocodeError::InvalidRequest(
+                    "transient reopen failure".into(),
+                ));
+            }
+            let turns = nanocode_agent::GateTurns::open(facts.log(&session_id), &session_id)
+                .await
+                .map_err(|error| {
+                    nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
+                })?
+                .acknowledging(true);
+            let (agent_runtime, events) =
+                nanocode_agent_core::backend::BackendRuntime::new(session_id);
+            let state = Arc::new(ReopenNoticeGen::new(None, None));
+            let agent = agent_runtime
+                .bind(ReopenNoticeBackend(state))
+                .with_durable_turns(Arc::new(turns));
+            Ok((agent, events))
+        }))
+    }
+}
+
+async fn prepare_serial_turn_heals_stopped() -> Checked {
+    use nanocode_agent::turn_log::TurnLog as _;
+    use nanocode_agent_core::backend::DurableTurns as _;
+
+    let store = Arc::new(nanocode_gatelog::MemoryGates::new());
+    let facts = Arc::new(nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
+        store: Arc::clone(&store) as nanocode_gates::SharedGates,
+        policy: nanocode_gates::Policy {
+            codec: nanocode_gatelog::Codec::Plain,
+            at_risk: nanocode_gatelog::AtRisk::default(),
+            seen: nanocode_gates::Window::Turns(64),
+            thinking: nanocode_gatelog::ThinkingRetention::Session,
+        },
+        extract: Arc::new(PrepareExtract),
+        tools: Arc::new(PrepareTools),
+        workspace: None,
+    }));
+    let context = Arc::new(nanocode_home::SessionContext::new(
+        std::env::temp_dir(),
+        nanocode_home::SessionSettings::default(),
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ));
+    let client =
+        nanocode::ClaudeClient::messages_api("http://claude.sim", "sk-sim", WITHIN, WITHIN)
+            .map_err(|error| format!("client: {error}"))?;
+    let runtime = nanocode::Nanocode::builder(context)
+        .without_default_backends()
+        .claude(client)
+        .gates(Arc::clone(&facts))
+        .build()
+        .map_err(|error| format!("runtime: {error}"))?;
+
+    let sid_clean = "prepare-clean-stopped";
+    let turns_clean = nanocode_agent::GateTurns::open(facts.log(sid_clean), sid_clean)
+        .await
+        .map_err(|error| format!("turns_clean: {error}"))?
+        .acknowledging(true);
+    let stopped_gen = Arc::new(ReopenNoticeGen::new(None, None));
+    stopped_gen
+        .stopped
+        .store(true, std::sync::atomic::Ordering::Release);
+    let (br_clean, _) = nanocode_agent_core::backend::BackendRuntime::new(sid_clean);
+    let reopens_clean = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let owner_clean: Arc<dyn nanocode_agent_core::backend::AgentOwner> =
+        Arc::new(PrepareReopenOwner {
+            facts: Arc::clone(&facts),
+            reopens: Arc::clone(&reopens_clean),
+            fail_next: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+    let owned_clean = nanocode_agent_core::backend::adopt(
+        br_clean
+            .bind(ReopenNoticeBackend(stopped_gen))
+            .with_durable_turns(Arc::new(turns_clean)),
+        &owner_clean,
+    )
+    .await
+    .map_err(|error| format!("adopt clean: {error}"))?;
+    let reopened = runtime
+        .prepare_serial_turn_with_status(&owned_clean, "req-clean-1")
+        .await
+        .map_err(|error| format!("prepare clean stopped: {error}"))?;
+    require(
+        reopened && reopens_clean.load(std::sync::atomic::Ordering::Acquire) == 1,
+        || "clean log with stopped backend did not reopen once".to_owned(),
+    )?;
+    require(!owned_clean.is_stopped(), || {
+        "reopened backend still reports stopped".to_owned()
+    })?;
+    let reopened_again = runtime
+        .prepare_serial_turn_with_status(&owned_clean, "req-clean-2")
+        .await
+        .map_err(|error| format!("prepare clean live: {error}"))?;
+    require(
+        !reopened_again && reopens_clean.load(std::sync::atomic::Ordering::Acquire) == 1,
+        || "settled live backend spuriously reopened".to_owned(),
+    )?;
+    owned_clean
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown clean: {error}"))?;
+    let closed_err = runtime
+        .prepare_serial_turn_with_status(&owned_clean, "req-after-close")
+        .await;
+    require(
+        matches!(
+            closed_err,
+            Err(nanocode_agent_core::NanocodeError::AgentStopped)
+        ),
+        || format!("closed session did not return AgentStopped: {closed_err:?}"),
+    )?;
+
+    let sid_fail = "prepare-failed-reopen";
+    let turns_fail = nanocode_agent::GateTurns::open(facts.log(sid_fail), sid_fail)
+        .await
+        .map_err(|error| format!("turns_fail: {error}"))?
+        .acknowledging(true);
+    turns_fail
+        .begin(
+            "req-interrupted".to_owned(),
+            nanocode_agent_core::input::Prompt::new("interrupted"),
+        )
+        .await
+        .map_err(|error| format!("begin interrupted: {error}"))?;
+    let live_gen = Arc::new(ReopenNoticeGen::new(None, None));
+    let (br_fail, _) = nanocode_agent_core::backend::BackendRuntime::new(sid_fail);
+    let reopens_fail = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let owner_fail: Arc<dyn nanocode_agent_core::backend::AgentOwner> =
+        Arc::new(PrepareReopenOwner {
+            facts: Arc::clone(&facts),
+            reopens: Arc::clone(&reopens_fail),
+            fail_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+    let owned_fail = nanocode_agent_core::backend::adopt(
+        br_fail
+            .bind(ReopenNoticeBackend(live_gen))
+            .with_durable_turns(Arc::new(turns_fail)),
+        &owner_fail,
+    )
+    .await
+    .map_err(|error| format!("adopt fail: {error}"))?;
+    let first = runtime
+        .prepare_serial_turn_with_status(&owned_fail, "req-next")
+        .await;
+    require(first.is_err(), || {
+        "first prepare with failing reopen unexpectedly succeeded".to_owned()
+    })?;
+    let second = runtime
+        .prepare_serial_turn_with_status(&owned_fail, "req-next")
+        .await
+        .map_err(|error| format!("second prepare after transient reopen failure: {error}"))?;
+    require(
+        second && reopens_fail.load(std::sync::atomic::Ordering::Acquire) == 2,
+        || "second prepare after transient reopen failure did not reopen".to_owned(),
+    )?;
+
+    let sid_same = "prepare-same-id";
+    let turns_same = nanocode_agent::GateTurns::open(facts.log(sid_same), sid_same)
+        .await
+        .map_err(|error| format!("turns_same: {error}"))?
+        .acknowledging(true);
+    turns_same
+        .begin(
+            "req-same".to_owned(),
+            nanocode_agent_core::input::Prompt::new("same"),
+        )
+        .await
+        .map_err(|error| format!("begin same: {error}"))?;
+    let stopped_same = Arc::new(ReopenNoticeGen::new(None, None));
+    stopped_same
+        .stopped
+        .store(true, std::sync::atomic::Ordering::Release);
+    let (br_same, _) = nanocode_agent_core::backend::BackendRuntime::new(sid_same);
+    let reopens_same = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let owner_same: Arc<dyn nanocode_agent_core::backend::AgentOwner> =
+        Arc::new(PrepareReopenOwner {
+            facts: Arc::clone(&facts),
+            reopens: Arc::clone(&reopens_same),
+            fail_next: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+    let owned_same = nanocode_agent_core::backend::adopt(
+        br_same
+            .bind(ReopenNoticeBackend(stopped_same))
+            .with_durable_turns(Arc::new(turns_same)),
+        &owner_same,
+    )
+    .await
+    .map_err(|error| format!("adopt same: {error}"))?;
+    let retried = runtime
+        .prepare_serial_turn_with_status(&owned_same, "req-same")
+        .await
+        .map_err(|error| format!("prepare same-id retry: {error}"))?;
+    require(
+        retried && reopens_same.load(std::sync::atomic::Ordering::Acquire) == 1,
+        || "same-id retry on stopped backend did not reopen".to_owned(),
+    )?;
+    let check_turns = nanocode_agent::GateTurns::open(facts.log(sid_same), sid_same)
+        .await
+        .map_err(|error| format!("check_turns: {error}"))?;
+    let record = check_turns
+        .log()
+        .turn("req-same")
+        .await
+        .map_err(|error| format!("read req-same: {error}"))?
+        .ok_or_else(|| "missing req-same record".to_owned())?;
+    require(record.state == nanocode_agent::TurnState::Running, || {
+        format!("same-id retry changed turn state to {:?}", record.state)
+    })?;
+    Ok(())
+}
+
 async fn check() -> Vec<String> {
     let mut wrong = Vec::new();
     if let Err(error) = ended_connection_is_no_hand().await {
@@ -1748,6 +2080,9 @@ async fn check() -> Vec<String> {
     }
     if let Err(error) = notice_worker_survives_reopen().await {
         wrong.push(format!("notice worker survives reopen: {error}"));
+    }
+    if let Err(error) = prepare_serial_turn_heals_stopped().await {
+        wrong.push(format!("prepare serial turn heals stopped: {error}"));
     }
     for (name, outcome) in [
         (
@@ -1813,6 +2148,10 @@ async fn check() -> Vec<String> {
             (
                 "reopened after a provider failure",
                 reopened_after_a_provider_failure(harness).await,
+            ),
+            (
+                "stopped backend reopens on start",
+                stopped_backend_reopens_on_start(harness).await,
             ),
             ("named once", named_once(harness).await),
         ] {

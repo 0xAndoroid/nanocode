@@ -2205,3 +2205,97 @@ fn developer_notice_waits_for_heal_and_retries_on_reopened_backend() {
         );
     });
 }
+
+struct FlakyReopenOwner {
+    store: Arc<MemoryGates>,
+    reopens: Arc<std::sync::atomic::AtomicUsize>,
+    fail_next: Arc<AtomicBool>,
+}
+
+impl AgentOwner for FlakyReopenOwner {
+    fn admit(&self) -> Result<()> {
+        Ok(())
+    }
+    fn finish(&self) {}
+    fn adopt(&self, _: usize, _: Agent) -> bool {
+        true
+    }
+    fn release(&self, _: usize) {}
+    fn reopen(&self, session_id: &str) -> Option<BackendFuture<Result<(Agent, AgentEvents)>>> {
+        let store = Arc::clone(&self.store);
+        let session_id = session_id.to_owned();
+        let reopens = Arc::clone(&self.reopens);
+        let fail = self.fail_next.swap(false, Ordering::AcqRel);
+        Some(Box::pin(async move {
+            reopens.fetch_add(1, Ordering::AcqRel);
+            if fail {
+                return Err(NanocodeError::InvalidRequest(
+                    "transient reopen failure".into(),
+                ));
+            }
+            let facts = make_facts(&store);
+            let turns = GateTurns::open(facts.log(&session_id), &session_id)
+                .await
+                .expect("reopen GateTurns")
+                .acknowledging(true);
+            let (runtime, events) = BackendRuntime::new(session_id);
+            let submitted = Arc::new(Atom::new(Vec::new()));
+            let agent = runtime
+                .bind(MockBackend::live(Mode::SingleTurn, submitted, None))
+                .with_durable_turns(Arc::new(turns));
+            Ok((agent, events))
+        }))
+    }
+}
+
+#[test]
+fn failed_reopen_marks_owned_stale_and_heals_on_retry() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let facts = make_facts(&store);
+        let turns = GateTurns::open(facts.log(SESSION_ID), SESSION_ID)
+            .await
+            .expect("open GateTurns")
+            .acknowledging(true);
+        let (runtime, _) = BackendRuntime::new(SESSION_ID);
+        let agent = runtime
+            .bind(MockBackend::live(
+                Mode::SingleTurn,
+                Arc::new(Atom::new(Vec::new())),
+                None,
+            ))
+            .with_durable_turns(Arc::new(turns));
+        let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner: Arc<dyn AgentOwner> = Arc::new(FlakyReopenOwner {
+            store: Arc::clone(&store),
+            reopens: Arc::clone(&reopens),
+            fail_next: Arc::new(AtomicBool::new(true)),
+        });
+        let owned = adopt(agent, &owner).await.expect("adopt agent");
+        assert!(!owned.is_stopped());
+
+        let first = owned.reopen().await;
+        assert!(first.is_err(), "first reopen must fail transiently");
+        assert_eq!(reopens.load(Ordering::Acquire), 1);
+        assert!(
+            owned.is_stopped(),
+            "failed reopen must mark Owned stale so is_stopped stays true"
+        );
+
+        owned
+            .reopen()
+            .await
+            .expect("second reopen must succeed after transient failure");
+        assert_eq!(reopens.load(Ordering::Acquire), 2);
+        assert!(!owned.is_stopped());
+
+        owned.shutdown().await.expect("shutdown owned");
+        assert!(owned.is_stopped());
+        let closed = owned.reopen().await;
+        assert!(
+            matches!(closed, Err(NanocodeError::AgentStopped)),
+            "closed Owned must refuse reopen with AgentStopped: {closed:?}"
+        );
+        assert_eq!(reopens.load(Ordering::Acquire), 2);
+    });
+}

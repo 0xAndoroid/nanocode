@@ -158,6 +158,7 @@ pub mod sim {
         ResumedTurnMarked,
         ResentTurnMarked,
         RefusedPromptKept,
+        StoppedAgentUnhealed,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

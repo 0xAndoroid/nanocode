@@ -290,6 +290,7 @@ impl Shared {
     }
 
     pub(super) async fn reopen(&self, wait_shutdown: bool) -> Result<Arc<dyn LifecycleBackend>> {
+        self.life.turn(Life::Live, Life::Stale);
         let owner = self.owner.upgrade().ok_or(NanocodeError::AgentStopped)?;
         let reopened = owner
             .reopen(&self.session_id)
