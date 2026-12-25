@@ -1,14 +1,9 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn submit(this: &Driver, request: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
-    submit_with(this, request, false)
-}
-
-fn submit_with(
+pub(super) fn submit(
     this: &Driver,
     mut request: BackendPrompt,
-    routed: bool,
 ) -> BackendFuture<Result<BackendTurn>> {
     let state = this.state.clone();
     let parent = nanocode_trace::Span::current();
@@ -32,7 +27,7 @@ fn submit_with(
             let admitted = Arc::clone(&state);
             let result = state
                 .session()
-                .admit(move || Box::pin(admit_prompt(admitted, request, routed)))
+                .admit(move || Box::pin(admit_prompt(admitted, request)))
                 .await
                 .and_then(std::convert::identity)
                 .map(AdmittedTurn::turn);
@@ -44,11 +39,7 @@ fn submit_with(
     })
 }
 
-async fn admit_prompt(
-    state: Arc<State>,
-    mut request: BackendPrompt,
-    routed: bool,
-) -> Result<AdmittedTurn> {
+async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<AdmittedTurn> {
     if state.life.stopped() {
         return Err(NanocodeError::AgentStopped);
     }
@@ -99,7 +90,7 @@ async fn admit_prompt(
                 {
                     terminal = Some(Err(NanocodeError::TurnCancelled));
                 } else if blocked && state.local_blocker(order) {
-                    if !routed
+                    if crate::sim::mutated(crate::sim::Mutation::QueuedPromptWritten)
                         && let Some(begun) = request.begun.take()
                         && let Err(error) = begun().await
                     {
@@ -252,7 +243,7 @@ pub(super) fn route(
     let state = this.state.clone();
     let mut prompt = request.prompt.clone();
     let request_id = request.request_id.clone();
-    let start = submit_with(this, request, true);
+    let start = submit(this, request);
     Box::pin(async move {
         state.store_prompt_images(&mut prompt).await?;
         if state.life.stopped() {

@@ -437,7 +437,6 @@ default_table='
 1 canary_host_interrupt_gatelog_turns_unread canary:8 --scenario host_interrupt --policy gatelog --mutation gate_turns_unread
 1 canary_host_interrupt_gatelog_takeover_unclaimed canary:8 --scenario host_interrupt --policy gatelog --mutation gates_takeover_unclaimed
 1 canary_host_interrupt_fenced_log_reused canary:8 --scenario host_interrupt --mutation fenced_log_reused
-1 canary_host_interrupt_resumed_before_close canary:8 --scenario host_interrupt --mutation resumed_before_close
 1 canary_host_interrupt_unanswered_turns_kept canary:8 --scenario host_interrupt --mutation unanswered_turns_kept
 1 canary_host_interrupt_reopened_turns_kept canary:8 --scenario host_interrupt --mutation reopened_turns_kept
 1 canary_host_interrupt_taken_log_reopened canary:8 --scenario host_interrupt --mutation taken_log_reopened
@@ -1047,8 +1046,6 @@ default_table='
 1 canary_codex_compaction_threshold_reattempted canary:8 --scenario codex_compaction --mutation threshold_reattempted
 1 canary_codex_compaction_ticket_usage_dropped canary:8 --scenario codex_compaction --mutation ticket_usage_dropped
 1 canary_codex_compaction_turn_waits_for_summary canary:8 --scenario codex_compaction --mutation turn_waits_for_summary
-1 canary_codex_compaction_admitted_turn_unmarked canary:8 --scenario codex_compaction --mutation admitted_turn_unmarked
-1 canary_codex_compaction_started_turn_moves_last canary:8 --scenario codex_compaction --mutation started_turn_moves_last
 1 canary_codex_compaction_resumed_turn_marked canary:8 --scenario codex_compaction --mutation resumed_turn_marked
 1 canary_codex_compaction_tail_turns_unread canary:8 --scenario codex_compaction --mutation tail_turns_unread
 1 canary_codex_compaction_tail_loses_effort canary:8 --scenario codex_compaction --mutation tail_loses_effort
@@ -1065,7 +1062,6 @@ default_table='
 1 canary_codex_compaction_notice_read_as_host canary:8 --scenario codex_compaction --mutation notice_read_as_host
 1 canary_codex_compaction_render_holds_driver canary:8 --scenario codex_compaction --mutation render_holds_driver
 1 canary_codex_compaction_retried_turn_counted canary:8 --scenario codex_compaction --mutation retried_turn_counted
-1 canary_codex_compaction_admission_holds_turn canary:8 --scenario codex_compaction --mutation admission_holds_turn
 1 canary_codex_compaction_routed_prompt_unordered canary:8 --scenario codex_compaction --mutation routed_prompt_unordered
 1 canary_codex_compaction_unresolved_keeps_driver canary:8 --scenario codex_compaction --mutation unresolved_keeps_driver
 1 canary_codex_compaction_failed_turn_keeps_history canary:8 --scenario codex_compaction --mutation failed_turn_keeps_history
@@ -1089,6 +1085,13 @@ default_table='
 1 canary_prepared_compaction_stored_words_trusted canary:8 --scenario prepared_compaction --mutation stored_words_trusted
 1 canary_prepared_compaction_combined_notice_unread canary:8 --scenario prepared_compaction --mutation combined_notice_unread
 1 canary_prepared_compaction_unloaded_notices_read canary:8 --scenario prepared_compaction --mutation unloaded_notices_read
+1 queued_prompt pass --scenario queued_prompt
+1 canary_queued_prompt_opened_before_ended canary:8 --scenario queued_prompt --mutation opened_before_ended
+1 canary_queued_prompt_resumed_before_close canary:8 --scenario queued_prompt --mutation resumed_before_close
+1 canary_queued_prompt_refused_prompt_kept canary:8 --scenario queued_prompt --mutation refused_prompt_kept
+1 canary_queued_prompt_claude_writes_queued canary:8 --scenario queued_prompt --mutation claude_writes_queued
+1 canary_queued_prompt_codex_writes_queued canary:8 --scenario queued_prompt --mutation codex_writes_queued
+1 canary_queued_prompt_gemini_writes_queued canary:8 --scenario queued_prompt --mutation gemini_writes_queued
 1 reopen_model pass --scenario reopen_model
 1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
 1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch

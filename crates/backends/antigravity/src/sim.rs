@@ -126,6 +126,7 @@ pub enum Mutation {
     ForkForgetsInstructions,
     UnsentPromptKept,
     TurnUnchecked,
+    QueuedPromptWritten,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

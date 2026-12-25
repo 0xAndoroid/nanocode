@@ -1,6 +1,9 @@
 use super::*;
 use crate::model::run::{Summary, SummaryPlace};
-use nanocode_agent_core::compaction::{CompactionRun, Preparation, SummaryUsage, Ticket};
+use nanocode_agent_core::{
+    backend::TurnBegun,
+    compaction::{CompactionRun, Preparation, SummaryUsage, Ticket},
+};
 
 type SharedShutdownResult = std::result::Result<(), Arc<NanocodeError>>;
 
@@ -136,6 +139,7 @@ pub(super) fn queued_prompt(
     service_tier: ServiceTier,
     parent: Option<nanocode_trace::Span>,
     events: EventSink,
+    begun: Option<TurnBegun>,
     result: oneshot::Sender<Result<TurnResult>>,
 ) -> QueuedTurn {
     if cancel_on_admission {
@@ -148,6 +152,7 @@ pub(super) fn queued_prompt(
             service_tier,
             parent,
             events,
+            begun,
             result,
         }
     } else {
@@ -160,6 +165,7 @@ pub(super) fn queued_prompt(
             service_tier,
             parent,
             events,
+            begun,
             result,
         }
     }
@@ -187,6 +193,7 @@ pub(super) fn cancel_queued_turn(
         service_tier,
         parent,
         events,
+        begun,
         result,
         ..
     } = queued
@@ -204,6 +211,7 @@ pub(super) fn cancel_queued_turn(
             service_tier,
             parent,
             events,
+            begun,
             result,
         },
     );
@@ -237,6 +245,7 @@ pub(super) fn stop_queued_turns(queued_turns: &mut VecDeque<QueuedTurn>) {
             service_tier,
             parent,
             events,
+            begun,
             result,
             ..
         } => QueuedTurn::Cancelled {
@@ -248,6 +257,7 @@ pub(super) fn stop_queued_turns(queued_turns: &mut VecDeque<QueuedTurn>) {
             service_tier,
             parent,
             events,
+            begun,
             result,
         },
         queued @ (QueuedTurn::Cancelled { .. } | QueuedTurn::Stopped { .. }) => queued,
@@ -268,7 +278,7 @@ pub(super) async fn begin_shutdown(
                 result,
                 ..
             } => {
-                drop(accepted.send(Err(NanocodeError::AgentStopped)));
+                accepted.reply(Err(NanocodeError::AgentStopped));
                 drop(result);
             }
             Command::Prompt {
@@ -282,7 +292,7 @@ pub(super) async fn begin_shutdown(
                 service_tier,
                 parent,
                 events,
-                begun: _,
+                begun,
                 result,
             } => {
                 queued_turns.push_back(queued_prompt(
@@ -295,6 +305,7 @@ pub(super) async fn begin_shutdown(
                     service_tier.unwrap_or(default_service_tier),
                     parent,
                     events,
+                    begun,
                     result,
                 ));
             }

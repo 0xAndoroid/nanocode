@@ -143,8 +143,6 @@ mutations! {
     ThresholdReattempted => "threshold_reattempted", agent;
     TicketUsageDropped => "ticket_usage_dropped", agent;
     TurnWaitsForSummary => "turn_waits_for_summary", agent;
-    AdmittedTurnUnmarked => "admitted_turn_unmarked", agent;
-    StartedTurnMovesLast => "started_turn_moves_last", agent;
     ResumedTurnMarked => "resumed_turn_marked", turns;
     TailTurnsUnread => "tail_turns_unread", log;
     TailLosesEffort => "tail_loses_effort", codex;
@@ -161,7 +159,6 @@ mutations! {
     NoticeReadAsHost => "notice_read_as_host", codex;
     RenderHoldsDriver => "render_holds_driver", codex;
     RetriedTurnCounted => "retried_turn_counted", codex;
-    AdmissionHoldsTurn => "admission_holds_turn", codex;
     RoutedPromptUnordered => "routed_prompt_unordered", codex;
     UnresolvedKeepsDriver => "unresolved_keeps_driver", codex;
     FailedTurnKeepsHistory => "failed_turn_keeps_history", codex;
@@ -263,6 +260,7 @@ struct Wire {
     failing: AtomicBool,
     hold_turn: AtomicBool,
     hold_answer: AtomicBool,
+    hold_queued: AtomicBool,
     turn_held: AtomicBool,
     hold_tool: AtomicBool,
     tool_held: AtomicBool,
@@ -361,6 +359,8 @@ impl Wire {
         let holds = || {
             self.hold_turn.load(Ordering::Acquire)
                 || self.hold_answer.load(Ordering::Acquire) && sent.conversation().contains(RESULT)
+                || self.hold_queued.load(Ordering::Acquire)
+                    && sent.conversation().contains("mark-queued")
         };
         if holds() {
             self.turn_held.store(true, Ordering::Release);
@@ -2197,6 +2197,49 @@ async fn queued_behind_durable_install() -> Result<(), String> {
     session.close().await
 }
 
+async fn queued_at_install(during_turn: bool, steered: bool) -> Result<(), String> {
+    let session = Session::started(Open::default()).await?;
+    let ticket = session.begin_held().await?;
+    let running = match during_turn {
+        true => {
+            session.wire.hold_tool.store(true, Ordering::Release);
+            let turn = session.prompt("mark-running TOOLS", "mark-running").await?;
+            until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
+            turn
+        }
+        false => session.hold_turn("mark-running").await?,
+    };
+    if steered {
+        running.steer("mark-steer").await.map_err(failed("steer"))?;
+    }
+    session.wire.hold_queued.store(true, Ordering::Release);
+    let queued = session.prompt("mark-queued", "mark-queued").await?;
+    session.release_summary().await;
+    session.wire.hold_tool.store(false, Ordering::Release);
+    session.release_turn();
+    running.result().await.map_err(failed("running turn"))?;
+    installed(&*ticket.receipt().await)?;
+    session.turn_held().await;
+    session.flushed().await?;
+    let sent = session.wire.last_turn();
+    session
+        .same_after_crash(&session.unchanged(), "mark-queued", &sent)
+        .await?;
+    session.wire.hold_queued.store(false, Ordering::Release);
+    queued.result().await.map_err(failed("queued turn"))?;
+    ordered(
+        &sent,
+        &[SUMMARY_FIRST, "mark-running", "mark-queued"],
+        &["answer-1.", "answer-2."],
+    )?;
+    let listed = session.listed().await?;
+    if !listed.ends_with(&["mark-running".to_owned(), "mark-queued".to_owned()]) {
+        return Err(format!("the log lists the turns {listed:?}"));
+    }
+    session.same_when_reopened().await?;
+    session.close().await
+}
+
 async fn refused_transient_fork() -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
     let (child, events) = session
@@ -3139,6 +3182,15 @@ const CASES: &[Case] = &[
     ("prompt at an install", || Box::pin(prompt_at_install())),
     ("queued behind a durable install", || {
         Box::pin(queued_behind_durable_install())
+    }),
+    ("queued at an install", || {
+        Box::pin(queued_at_install(false, false))
+    }),
+    ("queued at an install in a turn", || {
+        Box::pin(queued_at_install(true, false))
+    }),
+    ("queued behind a steer at an install", || {
+        Box::pin(queued_at_install(false, true))
     }),
     ("cancel while the host renders", || {
         Box::pin(cancelled_beside_install(None))

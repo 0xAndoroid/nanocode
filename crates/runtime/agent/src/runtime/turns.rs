@@ -224,19 +224,25 @@ impl AgentRuntime {
         if rejected {
             agent.reopen().await?;
         }
-        let mut interrupted = false;
-        for (id, _) in turns.interrupted().await.map_err(gate_error)? {
-            if id != request_id {
-                turns
-                    .end(id, TurnEnding::Failed("turn was interrupted".into()))
-                    .await?;
-                interrupted = true;
+        let mut left = false;
+        for turn in TurnLog::pending(turns.log()).await.map_err(gate_error)? {
+            if turn.request_id == request_id {
+                continue;
+            }
+            if turn.state == TurnState::Running {
+                let ending = TurnEnding::Failed("turn was interrupted".into());
+                turns.end(turn.request_id, ending).await?;
+                left = true;
+            } else if !crate::gate_log::sim::mutated(
+                crate::gate_log::sim::Mutation::RefusedPromptKept,
+            ) {
+                left |= agent.unfinished_request(&turn.request_id).await?;
             }
         }
-        if interrupted {
+        if left {
             agent.reopen().await?;
         }
-        Ok(reopened || rejected || interrupted)
+        Ok(reopened || rejected || left)
     }
 
     async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {

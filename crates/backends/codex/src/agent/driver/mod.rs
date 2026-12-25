@@ -17,45 +17,10 @@ use control::{
 };
 use nanocode_agent_core::{
     CompactionRefusal,
+    backend::TurnBegun,
     compaction::{Captured, PreparedCompaction as _},
 };
 use telemetry::{ReasoningSettings, agent_turn_span, emit_replayed_terminal};
-
-struct Running<'a, T> {
-    turn: ExecutionFuture<'a, T>,
-    ended: Option<T>,
-}
-
-impl<'a, T: Unpin> Running<'a, T> {
-    const fn new(turn: ExecutionFuture<'a, T>) -> Self {
-        Self { turn, ended: None }
-    }
-
-    async fn beside<W>(&mut self, mut work: ExecutionFuture<'_, W>) -> W {
-        while self.ended.is_none() && !crate::sim::mutated(crate::sim::Mutation::AdmissionHoldsTurn)
-        {
-            nanocode_sync::select! {
-                done = &mut work => return done,
-                ended = &mut self.turn => self.ended = Some(ended),
-            }
-        }
-        work.await
-    }
-}
-
-impl<T: Unpin> Future for Running<'_, T> {
-    type Output = T;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<T> {
-        match self.ended.take() {
-            Some(ended) => std::task::Poll::Ready(ended),
-            None => self.turn.as_mut().poll(context),
-        }
-    }
-}
 
 pub(super) struct AgentDriver {
     pub(super) shutdown: DriverShutdown,
@@ -261,6 +226,7 @@ impl AgentDriver {
                             service_tier,
                             parent,
                             events,
+                            begun,
                             result,
                         } => {
                             break Command::Prompt {
@@ -274,7 +240,7 @@ impl AgentDriver {
                                 service_tier: Some(service_tier),
                                 parent,
                                 events,
-                                begun: None,
+                                begun,
                                 result,
                             };
                         }
@@ -287,6 +253,7 @@ impl AgentDriver {
                             service_tier,
                             parent,
                             events,
+                            begun,
                             result,
                         } => {
                             if execution_operation
@@ -304,7 +271,7 @@ impl AgentDriver {
                                     service_tier: Some(service_tier),
                                     parent,
                                     events,
-                                    begun: None,
+                                    begun,
                                     result,
                                 };
                             }
@@ -511,11 +478,14 @@ impl AgentDriver {
                     };
                     let mut reopen = false;
                     let Some(command) = Box::pin(accept_execution_command(
-                        &self.execution,
-                        &self.checkpoints,
-                        latest_fork_checkpoint.as_ref(),
-                        &self.spawner.config,
-                        default_thinking,
+                        Admitting {
+                            execution: &self.execution,
+                            checkpoints: &self.checkpoints,
+                            live: latest_fork_checkpoint.as_ref(),
+                            config: &self.spawner.config,
+                            default_thinking,
+                            opens: Opens::Now,
+                        },
                         command,
                         &mut reopen,
                     ))
@@ -559,11 +529,14 @@ impl AgentDriver {
             let command = if matches!(command, Command::RoutePrompt { .. }) {
                 let mut reopen = false;
                 let Some(command) = Box::pin(accept_idle_route(
-                    &self.execution,
-                    &self.checkpoints,
-                    latest_fork_checkpoint.as_ref(),
-                    &self.spawner.config,
-                    default_thinking,
+                    Admitting {
+                        execution: &self.execution,
+                        checkpoints: &self.checkpoints,
+                        live: latest_fork_checkpoint.as_ref(),
+                        config: &self.spawner.config,
+                        default_thinking,
+                        opens: Opens::Now,
+                    },
                     command,
                     &mut reopen,
                 ))
@@ -590,13 +563,13 @@ impl AgentDriver {
                 prompt,
                 carried_steers,
                 execution_operation,
-                accepted: _,
+                accepted,
                 cancel_on_admission,
                 thinking,
                 service_tier,
                 parent,
                 events,
-                begun: _,
+                begun,
                 result,
             } = command
             else {
@@ -813,6 +786,9 @@ impl AgentDriver {
             let thinking = thinking.unwrap_or(default_thinking);
             let service_tier = service_tier.unwrap_or(default_service_tier);
             if let Err(error) = validate_model_thinking(thread_model, thinking) {
+                if let Some(accepted) = accepted {
+                    accepted.reply(Ok(execution_operation.clone()));
+                }
                 if let Some(operation_id) = &execution_operation {
                     self.execution.release_claim(operation_id).await;
                 }
@@ -824,6 +800,9 @@ impl AgentDriver {
                 continue;
             }
             if cancel_on_admission && !recovered_operation {
+                if let Some(accepted) = accepted {
+                    accepted.reply(Ok(execution_operation.clone()));
+                }
                 queued_turns.push_front(queued_prompt(
                     key,
                     prompt,
@@ -834,6 +813,7 @@ impl AgentDriver {
                     service_tier,
                     parent,
                     events,
+                    begun,
                     result,
                 ));
                 continue;
@@ -892,7 +872,11 @@ impl AgentDriver {
                 execution_operation.clone(),
                 events.turn_id(),
             );
-            let begun = match execution_turn.begin(&carried_steers).await {
+            let opened = execution_turn.begin(begun, &carried_steers).await;
+            if let Some(accepted) = accepted {
+                accepted.reply(Ok(execution_operation.clone()));
+            }
+            let begun = match opened {
                 Ok((steers, carried)) => {
                     let mut announced = Ok(steers);
                     for (id, prompt) in &carried_steers {
@@ -994,7 +978,7 @@ impl AgentDriver {
                 default_service_tier,
                 self.spawner.config.reasoning_mode,
             ));
-            let execution: ExecutionFuture<'_, Result<ModelTurnEnd>> = Box::pin(
+            let mut execution: ExecutionFuture<'_, Result<ModelTurnEnd>> = Box::pin(
                 model
                     .execute(
                         prompt,
@@ -1018,7 +1002,6 @@ impl AgentDriver {
                     )
                     .instrument(turn_span.clone()),
             );
-            let mut execution = Running::new(execution);
             let completed = loop {
                 if !intake.is_open() {
                     break (&mut execution).await;
@@ -1045,15 +1028,18 @@ impl AgentDriver {
                     command = self.commands.recv() => {
                         let mut reopen = false;
                         let command = match command {
-                            Some(command) => match execution.beside(Box::pin(accept_execution_command(
-                                &self.execution,
-                                &self.checkpoints,
-                                latest_fork_checkpoint.as_ref(),
-                                &self.spawner.config,
-                                default_thinking,
+                            Some(command) => match Box::pin(accept_execution_command(
+                                Admitting {
+                                    execution: &self.execution,
+                                    checkpoints: &self.checkpoints,
+                                    live: latest_fork_checkpoint.as_ref(),
+                                    config: &self.spawner.config,
+                                    default_thinking,
+                                    opens: Opens::Queued,
+                                },
                                 command,
                                 &mut reopen,
-                            ))).await {
+                            )).await {
                                 Some(command) => Some(command),
                                 None if reopen => None,
                                 None => continue,
@@ -1086,7 +1072,7 @@ impl AgentDriver {
                                 service_tier: _,
                                 parent,
                                 events,
-                                begun: _,
+                                begun,
                                 result,
                             }) => {
                                 queued_turns.push_back(queued_prompt(
@@ -1099,6 +1085,7 @@ impl AgentDriver {
                                     default_service_tier,
                                     parent,
                                     events,
+                                    begun,
                                     result,
                                 ));
                             }
@@ -1244,17 +1231,20 @@ impl AgentDriver {
                                 };
                                 if matches!(outcome, Err(NanocodeError::TurnNotSteerable)) {
                                     let mut reopen = false;
-                                    let routed = execution.beside(Box::pin(accept_idle_route(
-                                        &self.execution,
-                                        &self.checkpoints,
-                                        latest_fork_checkpoint.as_ref(),
-                                        &self.spawner.config,
-                                        default_thinking,
+                                    let routed = Box::pin(accept_idle_route(
+                                        Admitting {
+                                            execution: &self.execution,
+                                            checkpoints: &self.checkpoints,
+                                            live: latest_fork_checkpoint.as_ref(),
+                                            config: &self.spawner.config,
+                                            default_thinking,
+                                            opens: Opens::Queued,
+                                        },
                                         Command::RoutePrompt { key: route_key, prompt, request_id, cancel_on_admission, parent, events, begun, turn_result, route_result },
                                         &mut reopen,
-                                    )))
+                                    ))
                                     .await;
-                                    if let Some(Command::Prompt { key, prompt, execution_operation, cancel_on_admission, parent, events, result, .. }) = routed {
+                                    if let Some(Command::Prompt { key, prompt, execution_operation, cancel_on_admission, parent, events, begun, result, .. }) = routed {
                                         queued_turns.push_back(queued_prompt(
                                             key,
                                             prompt,
@@ -1265,6 +1255,7 @@ impl AgentDriver {
                                             default_service_tier,
                                             parent,
                                             events,
+                                            begun,
                                             result,
                                         ));
                                     }
@@ -1834,6 +1825,43 @@ impl AgentDriver {
     }
 }
 
+struct Admitting<'a> {
+    execution: &'a Execution,
+    checkpoints: &'a Arc<CheckpointSource>,
+    live: Option<&'a Arc<CommittedSession>>,
+    config: &'a ModelConfig,
+    default_thinking: Thinking,
+    opens: Opens,
+}
+
+#[derive(Clone, Copy)]
+enum Opens {
+    Now,
+    Queued,
+}
+
+impl Opens {
+    async fn accepted(
+        self,
+        accepted: Acceptance,
+        begun: Option<&TurnBegun>,
+        operation: &str,
+    ) -> Option<Acceptance> {
+        match self {
+            Self::Now => Some(accepted),
+            Self::Queued => {
+                if let Some(begun) = begun
+                    && crate::sim::mutated(crate::sim::Mutation::QueuedPromptWritten)
+                {
+                    drop(begun().await);
+                }
+                accepted.reply(Ok(Some(operation.to_owned())));
+                None
+            }
+        }
+    }
+}
+
 enum Intake {
     Open,
     Closed,
@@ -2127,30 +2155,25 @@ fn replayed_boundary(
 }
 
 async fn accept_execution_command(
-    execution: &Execution,
-    checkpoints: &Arc<CheckpointSource>,
-    live: Option<&Arc<CommittedSession>>,
-    config: &ModelConfig,
-    default_thinking: Thinking,
+    admitting: Admitting<'_>,
     command: Command,
     reopen: &mut bool,
 ) -> Option<Command> {
+    let Admitting {
+        execution,
+        checkpoints,
+        live,
+        config,
+        default_thinking,
+        opens,
+    } = admitting;
     if let Command::Prompt {
         prompt,
         events,
         execution_operation: None,
-        begun,
         ..
     } = &command
     {
-        if let Some(begun) = begun
-            && let Err(error) = begun().await
-        {
-            if let Command::Prompt { result, .. } = command {
-                drop(result.send(Err(error)));
-            }
-            return None;
-        }
         if let Err(error) = execution
             .accepted_input(events, prompt, "prompt", None)
             .await
@@ -2173,7 +2196,7 @@ async fn accept_execution_command(
         service_tier,
         parent,
         events,
-        mut begun,
+        begun,
         result,
     } = command
     else {
@@ -2204,22 +2227,17 @@ async fn accept_execution_command(
     };
     match admission {
         Ok((operation_id, AdmittedExecution::Execute)) => {
-            if let Some(begun) = begun.take()
-                && let Err(error) = begun().await
-            {
-                execution.release_claim(&operation_id).await;
-                drop(accepted.send(Err(error)));
-                return None;
-            }
             if let Err(error) = execution
                 .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
                 .await
             {
                 execution.release_claim(&operation_id).await;
-                drop(accepted.send(Err(error)));
+                accepted.reply(Err(error));
                 return None;
             }
-            drop(accepted.send(Ok(operation_id.clone())));
+            let accepted = opens
+                .accepted(accepted, begun.as_ref(), &operation_id)
+                .await;
             Some(Command::Prompt {
                 key,
                 prompt,
@@ -2229,50 +2247,45 @@ async fn accept_execution_command(
                 } else {
                     ExecutionOperation::Admitted(operation_id)
                 }),
-                accepted: None,
+                accepted,
                 cancel_on_admission,
                 thinking,
                 service_tier,
                 parent,
                 events,
-                begun: None,
+                begun,
                 result,
             })
         }
         Ok((operation_id, AdmittedExecution::Resume)) => {
-            if let Some(begun) = begun.take()
-                && let Err(error) = begun().await
-            {
-                execution.release_claim(&operation_id).await;
-                drop(accepted.send(Err(error)));
-                return None;
-            }
             if let Err(error) = execution
                 .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
                 .await
             {
                 execution.release_claim(&operation_id).await;
-                drop(accepted.send(Err(error)));
+                accepted.reply(Err(error));
                 return None;
             }
-            drop(accepted.send(Ok(operation_id.clone())));
+            let accepted = opens
+                .accepted(accepted, begun.as_ref(), &operation_id)
+                .await;
             Some(Command::Prompt {
                 key,
                 prompt,
                 carried_steers,
                 execution_operation: Some(ExecutionOperation::Recovered(operation_id)),
-                accepted: None,
+                accepted,
                 cancel_on_admission,
                 thinking,
                 service_tier,
                 parent,
                 events,
-                begun: None,
+                begun,
                 result,
             })
         }
         Ok((operation_id, AdmittedExecution::Completed { output, snapshot })) => {
-            if accepted.send(Ok(operation_id.clone())).is_err() {
+            if !accepted.reply(Ok(Some(operation_id.clone()))) {
                 return None;
             }
             if let Err(error) =
@@ -2298,7 +2311,7 @@ async fn accept_execution_command(
             None
         }
         Ok((operation_id, AdmittedExecution::Failed { error })) => {
-            if accepted.send(Ok(operation_id)).is_err() {
+            if !accepted.reply(Ok(Some(operation_id))) {
                 return None;
             }
             if let Err(event_error) = emit_replayed_terminal(
@@ -2315,7 +2328,7 @@ async fn accept_execution_command(
             None
         }
         Ok((operation_id, AdmittedExecution::Cancelled)) => {
-            if accepted.send(Ok(operation_id)).is_err() {
+            if !accepted.reply(Ok(Some(operation_id))) {
                 return None;
             }
             if let Err(error) = emit_replayed_terminal(
@@ -2336,43 +2349,25 @@ async fn accept_execution_command(
                 error.execution_policy_disposition(),
                 Some(crate::ExecutionPolicyDisposition::Reopen)
             );
-            drop(accepted.send(Err(error)));
+            accepted.reply(Err(error));
             None
         }
     }
 }
 
-async fn begin_routed(
-    begun: Option<nanocode_agent_core::backend::TurnBegun>,
-    execution: &Execution,
-    events: &EventSink,
-    prompt: &Prompt,
-    operation: Option<&str>,
-) -> Result<()> {
-    if let Some(begun) = begun {
-        if crate::sim::mutated(crate::sim::Mutation::RoutedPromptUnordered) {
-            nanocode_platform::spawn(async move {
-                nanocode_platform::sleep(std::time::Duration::from_millis(1)).await;
-                drop(begun().await);
-            });
-        } else {
-            begun().await?;
-        }
-    }
-    execution
-        .accepted_input(events, prompt, "prompt", operation)
-        .await
-}
-
 async fn accept_idle_route(
-    execution: &Execution,
-    checkpoints: &Arc<CheckpointSource>,
-    live: Option<&Arc<CommittedSession>>,
-    config: &ModelConfig,
-    default_thinking: Thinking,
+    admitting: Admitting<'_>,
     command: Command,
     reopen: &mut bool,
 ) -> Option<Command> {
+    let Admitting {
+        execution,
+        checkpoints,
+        live,
+        config,
+        default_thinking,
+        opens,
+    } = admitting;
     let Command::RoutePrompt {
         key,
         prompt,
@@ -2404,7 +2399,10 @@ async fn accept_idle_route(
         }
     }
     if !execution.identifies_prompts() && request_id.is_none() {
-        if let Err(error) = begin_routed(begun, execution, &events, &prompt, None).await {
+        if let Err(error) = execution
+            .accepted_input(&events, &prompt, "prompt", None)
+            .await
+        {
             drop(route_result.send(Err(error)));
             return None;
         }
@@ -2420,7 +2418,7 @@ async fn accept_idle_route(
             service_tier: None,
             parent,
             events,
-            begun: None,
+            begun,
             result: turn_result,
         });
     }
@@ -2434,16 +2432,21 @@ async fn accept_idle_route(
         .await;
     match admission {
         Ok((operation_id, AdmittedExecution::Execute)) => {
-            if let Err(error) =
-                begin_routed(begun, execution, &events, &prompt, Some(&operation_id)).await
+            if let Err(error) = execution
+                .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
+                .await
             {
                 execution.release_claim(&operation_id).await;
                 drop(route_result.send(Err(error)));
                 return None;
             }
-            drop(route_result.send(Ok(PromptRouteKind::Started {
-                request_id: Some(operation_id.clone()),
-            })));
+            let accepted = opens
+                .accepted(
+                    Acceptance::Route(route_result),
+                    begun.as_ref(),
+                    &operation_id,
+                )
+                .await;
             Some(Command::Prompt {
                 key,
                 prompt,
@@ -2453,49 +2456,48 @@ async fn accept_idle_route(
                 } else {
                     ExecutionOperation::Admitted(operation_id)
                 }),
-                accepted: None,
+                accepted,
                 cancel_on_admission,
                 thinking: None,
                 service_tier: None,
                 parent,
                 events,
-                begun: None,
+                begun,
                 result: turn_result,
             })
         }
         Ok((operation_id, AdmittedExecution::Resume)) => {
-            if let Err(error) =
-                begin_routed(begun, execution, &events, &prompt, Some(&operation_id)).await
+            if let Err(error) = execution
+                .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
+                .await
             {
                 execution.release_claim(&operation_id).await;
                 drop(route_result.send(Err(error)));
                 return None;
             }
-            drop(route_result.send(Ok(PromptRouteKind::Started {
-                request_id: Some(operation_id.clone()),
-            })));
+            let accepted = opens
+                .accepted(
+                    Acceptance::Route(route_result),
+                    begun.as_ref(),
+                    &operation_id,
+                )
+                .await;
             Some(Command::Prompt {
                 key,
                 prompt,
                 carried_steers: Vec::new(),
                 execution_operation: Some(ExecutionOperation::Recovered(operation_id)),
-                accepted: None,
+                accepted,
                 cancel_on_admission,
                 thinking: None,
                 service_tier: None,
                 parent,
                 events,
-                begun: None,
+                begun,
                 result: turn_result,
             })
         }
         Ok((operation_id, AdmittedExecution::Completed { output, snapshot })) => {
-            if let Some(begun) = begun
-                && let Err(error) = begun().await
-            {
-                drop(route_result.send(Err(error)));
-                return None;
-            }
             if route_result
                 .send(Ok(PromptRouteKind::Started {
                     request_id: Some(operation_id.clone()),

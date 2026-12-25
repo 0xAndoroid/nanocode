@@ -147,7 +147,7 @@ impl LifecycleBackend for LocalLifecycle {
             let (result, receiver) = oneshot::channel();
             let (accepted, acceptance) = if execution_operation.is_some() {
                 let (accepted, acceptance) = oneshot::channel();
-                (Some(accepted), Some(acceptance))
+                (Some(Acceptance::Prompt(accepted)), Some(acceptance))
             } else {
                 (None, None)
             };

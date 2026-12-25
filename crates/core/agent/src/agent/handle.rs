@@ -3,7 +3,7 @@ use super::backend::{
 };
 use super::compaction::{CompactionTicket, InstalledCompaction, InstructionsSource};
 use super::*;
-use nanocode_sync::{Swap, SwapOption};
+use nanocode_sync::{Atom, Swap, SwapOption};
 use nanocode_types::events::{AttemptGate, BeforeAttempt};
 use std::sync::atomic::AtomicBool;
 
@@ -32,7 +32,7 @@ pub struct Agent {
 
     pub(super) ownership: Option<OwnershipProbe>,
 
-    pub(super) turns: Option<Arc<dyn super::backend::DurableTurns>>,
+    pub(super) turns: Option<Turns>,
 }
 
 pub(super) type OwnershipProbe = Arc<dyn super::backend::SessionDurability>;
@@ -299,23 +299,100 @@ impl Drop for SeedClaim {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Turns {
+    pub(super) log: Arc<dyn super::backend::DurableTurns>,
+    open: Arc<Atom<Option<Arc<Signal>>>>,
+}
+
+impl Turns {
+    pub(super) fn new(log: Arc<dyn super::backend::DurableTurns>) -> Self {
+        Self {
+            log,
+            open: Arc::default(),
+        }
+    }
+}
+
+pub(super) struct LoggedTurn {
+    turns: Turns,
+    id: String,
+    routed: bool,
+    ended: Arc<Signal>,
+}
+
+impl LoggedTurn {
+    fn begun(self: &Arc<Self>) -> super::backend::TurnBegun {
+        let turn = Arc::clone(self);
+        Arc::new(move || {
+            let turn = Arc::clone(&turn);
+            Box::pin(async move { turn.open().await })
+        })
+    }
+
+    fn running(&self) -> Option<Arc<Signal>> {
+        self.turns.open.update(|open| match open {
+            Some(running)
+                if !Arc::ptr_eq(running, &self.ended)
+                    && !running.is_fired()
+                    && !super::backend::sim::mutated(
+                        super::backend::sim::Mutation::OpenedBeforeEnded,
+                    ) =>
+            {
+                Some(Arc::clone(running))
+            }
+            _ => {
+                *open = Some(Arc::clone(&self.ended));
+                None
+            }
+        })
+    }
+
+    async fn open(&self) -> Result<()> {
+        while let Some(running) = self.running() {
+            running.wait().await;
+        }
+        let id = self.id.clone();
+        match self.routed {
+            true => self.turns.log.routed(id, true).await,
+            false => self.turns.log.start(id).await,
+        }
+    }
+
+    async fn end(&self, ending: Option<super::backend::TurnEnding>) -> Result<()> {
+        let ended = match ending {
+            Some(ending) => self.turns.log.end(self.id.clone(), ending).await,
+            None => Ok(()),
+        };
+        self.ended.fire();
+        ended
+    }
+
+    async fn steered(&self) -> Result<()> {
+        self.turns.log.routed(self.id.clone(), false).await
+    }
+}
+
+impl Drop for LoggedTurn {
+    fn drop(&mut self) {
+        self.ended.fire();
+    }
+}
+
 pub(super) enum Begun {
-    Run(Arc<dyn super::backend::DurableTurns>, String),
+    Run(Arc<LoggedTurn>),
     AlreadyFinished(Option<TurnResult>),
 }
 
-pub(super) async fn begun(
-    turns: &Arc<dyn super::backend::DurableTurns>,
-    id: &str,
-    prompt: &Prompt,
-    queue: bool,
-) -> Result<Begun> {
-    let admission = match queue {
-        true => turns.queue(id.to_owned(), prompt.clone()).await?,
-        false => turns.begin(id.to_owned(), prompt.clone()).await?,
-    };
+pub(super) async fn begun(turns: &Turns, id: &str, prompt: &Prompt, routed: bool) -> Result<Begun> {
+    let admission = turns.log.queue(id.to_owned(), prompt.clone()).await?;
     Ok(match admission {
-        super::backend::TurnAdmission::Run => Begun::Run(Arc::clone(turns), id.to_owned()),
+        super::backend::TurnAdmission::Run => Begun::Run(Arc::new(LoggedTurn {
+            turns: turns.clone(),
+            id: id.to_owned(),
+            routed,
+            ended: Arc::default(),
+        })),
         super::backend::TurnAdmission::Finished { report } => {
             Begun::AlreadyFinished(stored_result(id, &report)?)
         }
@@ -356,14 +433,14 @@ fn stored_result(
 }
 
 async fn running(
-    turns: &Arc<dyn super::backend::DurableTurns>,
+    turns: &Turns,
     requests: &Requests,
     id: &str,
     prompt: &Prompt,
-    queue: bool,
-) -> Result<(Arc<dyn super::backend::DurableTurns>, String)> {
-    match begun(turns, id, prompt, queue).await? {
-        Begun::Run(turns, id) => Ok((turns, id)),
+    routed: bool,
+) -> Result<Arc<LoggedTurn>> {
+    match begun(turns, id, prompt, routed).await? {
+        Begun::Run(turn) => Ok(turn),
         Begun::AlreadyFinished(_) => {
             requests.clear_cancelled(id);
             Err(finished(id))
@@ -376,16 +453,16 @@ fn finished(id: &str) -> NanocodeError {
 }
 
 async fn refused(
-    durable: Option<&(Arc<dyn super::backend::DurableTurns>, String)>,
+    durable: Option<&LoggedTurn>,
     requests: &Requests,
     error: NanocodeError,
 ) -> NanocodeError {
-    let (Some((turns, id)), Some(ending)) = (durable, failure(&error)) else {
+    let (Some(turn), Some(ending)) = (durable, failure(&error)) else {
         return error;
     };
-    match turns.end(id.clone(), ending).await {
+    match turn.end(Some(ending)).await {
         Ok(()) => {
-            requests.clear_cancelled(id);
+            requests.clear_cancelled(&turn.id);
             error
         }
         Err(ended) => ended,
@@ -415,15 +492,12 @@ fn failure(error: &NanocodeError) -> Option<super::backend::TurnEnding> {
     }
 }
 
-pub(super) async fn ended(
-    turns: Arc<dyn super::backend::DurableTurns>,
-    id: String,
+async fn ended(
+    turn: Arc<LoggedTurn>,
     result: super::backend::BackendFuture<Result<TurnResult>>,
 ) -> Result<TurnResult> {
     let result = result.await;
-    if let Some(ending) = turn_ending(&result) {
-        turns.end(id, ending).await?;
-    }
+    turn.end(turn_ending(&result)).await?;
     result
 }
 
@@ -491,7 +565,7 @@ pub struct WeakAgent {
     interrupted: Arc<Interrupted>,
     requests: Arc<Requests>,
     ownership: Option<OwnershipProbe>,
-    turns: Option<Arc<dyn super::backend::DurableTurns>>,
+    turns: Option<Turns>,
 }
 
 impl WeakAgent {
@@ -889,7 +963,7 @@ impl Agent {
         turns.mark_writes(Arc::new(super::compaction::WrittenTurns::new(
             &self.backend,
         )));
-        self.turns = Some(turns);
+        self.turns = Some(Turns::new(turns));
         self
     }
 
@@ -1212,8 +1286,8 @@ impl Agent {
         let admitted_id = request_id.clone();
         let (request, key, _, resuming) = self.admit(admitted_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => match begun(turns, id, &prompt, true).await? {
-                Begun::Run(turns, id) => Some((turns, id)),
+            (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
+                Begun::Run(turn) => Some(turn),
                 Begun::AlreadyFinished(stored) => {
                     self.requests.clear_cancelled(id);
                     if check.is_some() {
@@ -1263,10 +1337,7 @@ impl Agent {
         let (events, event_stream) = self.events.turn_channel(gate.clone());
         let events = events.with_turn_id(turn_id.clone());
         let (prompt, claimed) = self.claim_seed(prompt).await?;
-        let begun = durable.as_ref().map(|(turns, id)| {
-            let (turns, id) = (Arc::clone(turns), id.clone());
-            Arc::new(move || turns.start(id.clone())) as super::backend::TurnBegun
-        });
+        let begun = durable.as_ref().map(LoggedTurn::begun);
         let submitted = self
             .backend
             .submit(BackendPrompt {
@@ -1282,7 +1353,7 @@ impl Agent {
         drop(resuming);
         let BackendTurn { request_id, result } = match submitted {
             Ok(turn) => turn,
-            Err(error) => return Err(refused(durable.as_ref(), &self.requests, error).await),
+            Err(error) => return Err(refused(durable.as_deref(), &self.requests, error).await),
         };
         let control = TurnControl {
             key,
@@ -1320,27 +1391,26 @@ impl Agent {
 
     fn finishing(
         &self,
-        durable: Option<(Arc<dyn super::backend::DurableTurns>, String)>,
+        durable: Option<Arc<LoggedTurn>>,
         claimed: Option<SeedClaim>,
         request: Option<RequestClaim>,
         cancel: Option<TurnControl>,
         result: super::backend::BackendFuture<Result<TurnResult>>,
     ) -> super::backend::BackendFuture<Result<TurnResult>> {
         match durable {
-            Some((turns, id))
+            Some(turn)
                 if super::backend::sim::mutated(
                     super::backend::sim::Mutation::DroppedUnfinished,
                 ) =>
             {
                 Box::pin(ended(
-                    turns,
-                    id,
+                    turn,
                     self.settle_seed(claimed, tracked(request, cancel, result)),
                 ))
             }
-            Some((turns, id)) => self.settle_seed(
+            Some(turn) => self.settle_seed(
                 claimed,
-                tracked(request, cancel, Box::pin(ended(turns, id, result))),
+                tracked(request, cancel, Box::pin(ended(turn, result))),
             ),
             None => self.settle_seed(claimed, tracked(request, cancel, result)),
         }
@@ -1401,27 +1471,16 @@ impl Agent {
             {
                 None
             }
-            (Some(turns), Some(id)) => Some((
-                running(turns, &self.requests, id, &prompt, true).await?,
-                !submit_directly,
-            )),
+            (Some(turns), Some(id)) => {
+                Some(running(turns, &self.requests, id, &prompt, !submit_directly).await?)
+            }
             _ => None,
         };
         let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
         let (prompt, claimed) = self.claim_seed(prompt).await?;
-        let begun = match &durable {
-            Some(((turns, id), true)) => {
-                let (turns, id) = (Arc::clone(turns), id.clone());
-                Some(Arc::new(move || turns.routed(id.clone(), true)) as super::backend::TurnBegun)
-            }
-            Some(((turns, id), false)) => {
-                let (turns, id) = (Arc::clone(turns), id.clone());
-                Some(Arc::new(move || turns.start(id.clone())) as super::backend::TurnBegun)
-            }
-            None => None,
-        };
+        let begun = durable.as_ref().map(LoggedTurn::begun);
         let prompt = BackendPrompt {
             key,
             prompt,
@@ -1454,13 +1513,7 @@ impl Agent {
                     key,
                     backend: Arc::clone(&self.backend),
                 });
-                let result = self.finishing(
-                    durable.map(|(durable, _)| durable),
-                    claimed,
-                    request,
-                    late_cancel,
-                    result,
-                );
+                let result = self.finishing(durable, claimed, request, late_cancel, result);
                 let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
                 Ok(PromptRoute::Started(Turn {
                     result: Self::turn_result(&turn_id, result),
@@ -1471,8 +1524,8 @@ impl Agent {
                 }))
             }
             Ok(BackendPromptRoute::Steered) => {
-                if let Some(((turns, id), true)) = &durable {
-                    turns.routed(id.clone(), false).await?;
+                if let Some(turn) = &durable {
+                    turn.steered().await?;
                 }
                 if let Some(id) = admitted_id.as_deref() {
                     self.requests.clear_cancelled(id);
@@ -1480,11 +1533,11 @@ impl Agent {
                 Ok(PromptRoute::Steered)
             }
             Err(error) => match durable {
-                Some(((turns, id), true)) => {
-                    turns.routed(id, false).await?;
+                Some(turn) if turn.routed => {
+                    turn.steered().await?;
                     Err(error)
                 }
-                Some((durable, false)) => Err(refused(Some(&durable), &self.requests, error).await),
+                Some(turn) => Err(refused(Some(&turn), &self.requests, error).await),
                 None => Err(error),
             },
         }
@@ -1508,12 +1561,14 @@ impl Agent {
     /// storage with the turn's first gate, so a crash before then loses the
     /// turn. A host that tells a caller a turn was accepted or started before
     /// it ends, and keeps no durable copy of the prompt itself, calls this
-    /// after [`Agent::prompt`] returns and before it replies. It writes one
+    /// after [`Agent::prompt`] returns and before it replies. A prompt sent
+    /// while another turn runs is queued in memory and written when its own
+    /// turn starts, so such a host keeps a copy of it. It writes one
     /// gate when the session holds unwritten facts and nothing otherwise, and
     /// does nothing on a session without durable turns.
     pub async fn acknowledge(&self) -> Result<()> {
         match &self.turns {
-            Some(turns) => turns.acknowledge().await,
+            Some(turns) => turns.log.acknowledge().await,
             None => Ok(()),
         }
     }

@@ -348,19 +348,18 @@ impl Inner {
             preempt: nanocode_sync::watch::Sender::new(0),
             cut: nanocode_sync::watch::Sender::new(0),
             carried,
+            begun: request.begun,
+            opened: Signal::new(),
             settled: Signal::new(),
             events: events.clone(),
         });
-        if let Some(begun) = request.begun
-            && let Err(error) = begun().await
-        {
-            if let Some(owner) = &self.config.durable {
-                let _ = owner.release_claim(id).await;
-            }
-            return Err(error);
+        if crate::sim::mutated(crate::sim::Mutation::QueuedPromptWritten) {
+            turn.open().await?;
         }
-        self.turns.update(|turns| {
+        let queued = self.turns.update(|turns| {
+            let queued = !turns.is_empty();
             turns.insert(turn.key, Arc::clone(&turn));
+            queued
         });
         emit(
             &events,
@@ -384,6 +383,7 @@ impl Inner {
                 inner.turns.update(|turns| {
                     turns.remove(&job_turn.key);
                 });
+                job_turn.opened.fire();
                 job_turn.settled.fire();
                 drop(sender.send(result));
             })
@@ -396,6 +396,9 @@ impl Inner {
                 let _ = owner.release_claim(id).await;
             }
             return Err(stopped());
+        }
+        if !queued {
+            turn.opened.wait().await;
         }
         Ok(BackendTurn {
             request_id: Some(id),
@@ -425,6 +428,7 @@ impl Inner {
             if self.life() != OPEN {
                 return Err(NanocodeError::TurnStopped);
             }
+            turn.open().await?;
             turn.started.store(true, Ordering::SeqCst);
             self.config.nano.begin_turn();
             self.emit_started(turn, prompt);
@@ -456,6 +460,10 @@ impl Inner {
                     let _ = owner.release_claim(turn.id.clone()).await;
                 }
             }
+            return Err(error);
+        }
+        if let Err(error) = turn.open().await {
+            let _ = owner.release_claim(turn.id.clone()).await;
             return Err(error);
         }
         if !turn.carried.is_empty() && !turn.cancel.is_fired() {

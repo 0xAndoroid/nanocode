@@ -98,6 +98,7 @@ scenarios! {
     "cross_provider_parity" => CrossProviderParity,
     "pi_parity" => PiParity,
     "codex_compaction" => CodexCompaction,
+    "queued_prompt" => QueuedPrompt,
     "compaction_trigger" => CompactionTrigger,
     "compaction_ticket" => CompactionTicket,
     "prepared_compaction" => PreparedCompaction,

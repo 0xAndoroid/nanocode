@@ -157,6 +157,7 @@ pub mod sim {
         FencedLogReused,
         ResumedTurnMarked,
         ResentTurnMarked,
+        RefusedPromptKept,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -18,18 +18,15 @@ pub(super) fn resume_turn<'a>(
             {
                 None
             }
-            Some(turns) => match super::begun(turns, &id, &prompt, true).await? {
-                super::Begun::Run(turns, id) => Some((turns, id)),
+            Some(turns) => match super::begun(turns, &id, &prompt, false).await? {
+                super::Begun::Run(turn) => Some(turn),
                 super::Begun::AlreadyFinished(_) => return Ok(()),
             },
             None => None,
         };
         let (events, _turn_events) = this.events.mirrored_channel();
         let events = events.with_turn_id(id.clone());
-        let begun = durable.as_ref().map(|(turns, id)| {
-            let (turns, id) = (Arc::clone(turns), id.clone());
-            Arc::new(move || turns.start(id.clone())) as super::super::backend::TurnBegun
-        });
+        let begun = durable.as_ref().map(super::LoggedTurn::begun);
         let submitted = this
             .backend
             .submit(BackendPrompt {
@@ -44,22 +41,27 @@ pub(super) fn resume_turn<'a>(
             .await;
         let turn = match submitted {
             Ok(turn) => turn,
-            Err(error) => return Err(super::refused(durable.as_ref(), &this.requests, error).await),
+            Err(error) => {
+                return Err(super::refused(durable.as_deref(), &this.requests, error).await);
+            }
         };
-        if let Some((turns, id)) = &durable
+        if let Some(logged) = &durable
             && !super::super::backend::sim::mutated(
                 super::super::backend::sim::Mutation::ResumedBeforeClose,
             )
         {
-            let (turns, id) = (Arc::clone(turns), id.clone());
+            let logged = Arc::clone(logged);
             return super::tracked(
                 Some(claim),
                 None,
                 Box::pin(async move {
                     let result = turn.result.await;
-                    match super::turn_ending(&result) {
-                        Some(ending) => turns.end(id, ending).await,
-                        None => result.map(drop),
+                    let ending = super::turn_ending(&result);
+                    let unfinished = ending.is_none();
+                    logged.end(ending).await?;
+                    match unfinished {
+                        true => result.map(drop),
+                        false => Ok(()),
                     }
                 }),
             )

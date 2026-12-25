@@ -5324,6 +5324,13 @@ impl Deferred {
         state.waiters.update(|waiters| {
             waiters.remove(&order);
         });
+        if let Some(begun) = request.begun.take()
+            && let Err(error) = begun().await
+        {
+            fail_begun(&state, policy.as_ref(), id, &error).await;
+            drop(attempt);
+            return Begun::Failed(error, true);
+        }
         let frozen = crate::prompt::freeze_admitted(
             request.prompt,
             policy.as_ref(),

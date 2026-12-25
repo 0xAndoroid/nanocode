@@ -10,7 +10,7 @@ mod platform;
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use nanocode_agent_core::SteerReceiptStatus;
+use nanocode_agent_core::{SteerReceiptStatus, backend::TurnBegun};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -826,6 +826,17 @@ fn map_admission(admission: ExecutionAdmission) -> AdmittedExecution {
     }
 }
 
+async fn opened(begun: TurnBegun) -> Result<()> {
+    if !crate::sim::mutated(crate::sim::Mutation::RoutedPromptUnordered) {
+        return begun().await;
+    }
+    nanocode_platform::spawn(async move {
+        nanocode_platform::sleep(std::time::Duration::from_millis(1)).await;
+        drop(begun().await);
+    });
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct ExecutionSteps {
     policy: Arc<dyn ExecutionPolicy>,
@@ -1130,32 +1141,38 @@ pub(crate) struct ExecutionTurn {
 impl ExecutionTurn {
     pub(crate) async fn begin(
         &self,
+        begun: Option<TurnBegun>,
         carried: &[(String, crate::client::Prompt)],
     ) -> Result<(Vec<QueuedSteer>, Vec<String>)> {
-        let mut accepted = Vec::new();
-        if let (Some(policy), Some(operation_id)) = (&self.policy, &self.operation_id) {
+        let durable = self.policy.as_ref().zip(self.operation_id.as_ref());
+        if let Some((policy, operation_id)) = durable {
             policy.begin_attempt(operation_id.clone()).await?;
-            if !carried.is_empty() {
-                let steers = carried
-                    .iter()
-                    .map(|(id, prompt)| Ok((id.clone(), encode(prompt)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                let carried_now = policy.carry_steers(operation_id.clone(), steers).await?;
-                assert_eq!(
-                    carried_now.len(),
-                    carried.len(),
-                    "the store answers every carried steer"
-                );
-                for ((id, _), now) in carried.iter().zip(carried_now) {
-                    if now.is_some() {
-                        accepted.push(id.clone());
-                    }
+        }
+        if let Some(begun) = begun {
+            opened(begun).await?;
+        }
+        let mut accepted = Vec::new();
+        if !carried.is_empty() {
+            let Some((policy, operation_id)) = durable else {
+                return Err(NanocodeError::ExecutionPolicyCapabilityUnsupported {
+                    capability: "carry_steers",
+                });
+            };
+            let steers = carried
+                .iter()
+                .map(|(id, prompt)| Ok((id.clone(), encode(prompt)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let carried_now = policy.carry_steers(operation_id.clone(), steers).await?;
+            assert_eq!(
+                carried_now.len(),
+                carried.len(),
+                "the store answers every carried steer"
+            );
+            for ((id, _), now) in carried.iter().zip(carried_now) {
+                if now.is_some() {
+                    accepted.push(id.clone());
                 }
             }
-        } else if !carried.is_empty() {
-            return Err(NanocodeError::ExecutionPolicyCapabilityUnsupported {
-                capability: "carry_steers",
-            });
         }
         Ok((self.retained_steers().await?, accepted))
     }

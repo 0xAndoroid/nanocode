@@ -5,7 +5,7 @@ use super::backend::{
     sim::{Mutation, mutated},
 };
 use super::compaction::Compactions;
-use super::handle::{Interrupted, OwnershipProbe, Requests, Signal};
+use super::handle::{Interrupted, OwnershipProbe, Requests, Signal, Turns};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use std::sync::atomic::AtomicU8;
@@ -62,7 +62,10 @@ pub trait AgentOwner: Send + Sync + 'static {
 #[doc(hidden)]
 pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
     let key = Arc::as_ptr(&agent.backend).cast::<()>() as usize;
-    let turns = agent.turns.clone().map(Swap::from_pointee).map(Arc::new);
+    let turns = agent
+        .turns
+        .as_ref()
+        .map(|turns| Arc::new(Swap::from_pointee(Arc::clone(&turns.log))));
     let backend: Arc<dyn LifecycleBackend> = Arc::new(Owned(Arc::new(Shared {
         inner: Swap::from_pointee(Arc::clone(&agent.backend)),
         probe: SwapOption::from(agent.ownership.clone().map(Arc::new)),
@@ -88,7 +91,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         interrupted: Arc::clone(&agent.interrupted),
         requests: Arc::clone(&agent.requests),
         ownership: None,
-        turns: turns.map(|turns| Arc::new(OwnedTurns(turns)) as Arc<dyn DurableTurns>),
+        turns: turns.map(|turns| Turns::new(Arc::new(OwnedTurns(turns)))),
     };
     if owner.adopt(key, owned.clone()) {
         return Ok(owned);
@@ -233,7 +236,7 @@ impl Shared {
         if let (Some(turns), Some(next)) = (&self.turns, &agent.turns)
             && !mutated(Mutation::ReopenedTurnsKept)
         {
-            turns.store(Arc::new(Arc::clone(next)));
+            turns.store(Arc::new(Arc::clone(&next.log)));
         }
         if let (Ok(failed), Ok(next)) = (self.backend().compactions(), backend.compactions()) {
             next.set_attempt_gate(failed.attempt_gate());

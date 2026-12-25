@@ -2,12 +2,31 @@ use super::compactions::Compactions;
 use super::*;
 use crate::model::run::Summary;
 use nanocode_agent_core::{
-    backend::ContextBudget,
+    backend::{ContextBudget, TurnBegun},
     compaction::{Captured, CompactionId, CompactionRun, Preparation, Ticket},
 };
 #[derive(Clone, Copy, Eq, PartialEq)]
 
 pub(super) struct TurnKey(pub(super) u64);
+
+pub(super) enum Acceptance {
+    Prompt(oneshot::Sender<Result<String>>),
+    Route(oneshot::Sender<Result<PromptRouteKind>>),
+}
+
+impl Acceptance {
+    pub(super) fn reply(self, admitted: Result<Option<String>>) -> bool {
+        match self {
+            Self::Prompt(accepted) => {
+                let admitted = admitted.map(Option::unwrap_or_default);
+                accepted.send(admitted).is_ok()
+            }
+            Self::Route(routed) => routed
+                .send(admitted.map(|request_id| PromptRouteKind::Started { request_id }))
+                .is_ok(),
+        }
+    }
+}
 
 pub(super) enum Command {
     Prompt {
@@ -15,13 +34,13 @@ pub(super) enum Command {
         prompt: Prompt,
         carried_steers: Vec<(String, Prompt)>,
         execution_operation: Option<ExecutionOperation>,
-        accepted: Option<oneshot::Sender<Result<String>>>,
+        accepted: Option<Acceptance>,
         cancel_on_admission: bool,
         thinking: Option<Thinking>,
         service_tier: Option<ServiceTier>,
         parent: Option<nanocode_trace::Span>,
         events: EventSink,
-        begun: Option<nanocode_agent_core::backend::TurnBegun>,
+        begun: Option<TurnBegun>,
         result: oneshot::Sender<Result<TurnResult>>,
     },
     Steer {
@@ -48,7 +67,7 @@ pub(super) enum Command {
         cancel_on_admission: bool,
         parent: Option<nanocode_trace::Span>,
         events: EventSink,
-        begun: Option<nanocode_agent_core::backend::TurnBegun>,
+        begun: Option<TurnBegun>,
         turn_result: oneshot::Sender<Result<TurnResult>>,
         route_result: oneshot::Sender<Result<PromptRouteKind>>,
     },
@@ -235,6 +254,7 @@ pub(super) enum QueuedTurn {
         service_tier: ServiceTier,
         parent: Option<nanocode_trace::Span>,
         events: EventSink,
+        begun: Option<TurnBegun>,
         result: oneshot::Sender<Result<TurnResult>>,
     },
     Cancelled {
@@ -246,6 +266,7 @@ pub(super) enum QueuedTurn {
         service_tier: ServiceTier,
         parent: Option<nanocode_trace::Span>,
         events: EventSink,
+        begun: Option<TurnBegun>,
         result: oneshot::Sender<Result<TurnResult>>,
     },
     Stopped {

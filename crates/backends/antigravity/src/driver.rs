@@ -7,7 +7,7 @@ use nanocode_agent_core::{
     SpawnOptions, SteerPriority, SteerReceiptStatus, Thinking,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        ContextBudget, LifecycleBackend, ParkedCall, TurnBoundary,
+        ContextBudget, LifecycleBackend, ParkedCall, TurnBegun, TurnBoundary,
     },
     compaction::{CompactionOwner, Compactor, InstalledCompaction, LiveInstructions},
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AgentOutput, EventPayload},
@@ -150,8 +150,20 @@ pub(crate) struct Turn {
     pub(crate) preempt: watch::Sender<u64>,
     pub(crate) cut: watch::Sender<u64>,
     pub(crate) carried: Vec<(String, Prompt)>,
+    pub(crate) begun: Option<TurnBegun>,
+    pub(crate) opened: Signal,
     pub(crate) settled: Signal,
     pub(crate) events: AgentEventPublisher,
+}
+
+impl Turn {
+    pub(crate) async fn open(&self) -> Result<()> {
+        if let Some(begun) = &self.begun {
+            begun().await?;
+        }
+        self.opened.fire();
+        Ok(())
+    }
 }
 
 pub(crate) struct Inner {

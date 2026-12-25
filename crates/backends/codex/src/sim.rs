@@ -85,7 +85,6 @@ pub enum Mutation {
     InstallKeepsNotice,
     RenderHoldsDriver,
     RetriedTurnCounted,
-    AdmissionHoldsTurn,
     RoutedPromptUnordered,
     UnresolvedKeepsDriver,
     FailedTurnKeepsHistory,
@@ -99,6 +98,7 @@ pub enum Mutation {
     TurnUnchecked,
     UnsentPromptKept,
     NoticeReadAsHost,
+    QueuedPromptWritten,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

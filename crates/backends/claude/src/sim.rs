@@ -205,6 +205,7 @@ pub enum Mutation {
     LatestForkDropsTemplate,
     SummaryRepins,
     StoredBodyOutlivesCut,
+    QueuedPromptWritten,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
