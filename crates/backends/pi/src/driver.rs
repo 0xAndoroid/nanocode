@@ -535,6 +535,16 @@ impl Occupant {
 
 struct Installing<'a>(&'a watch::Sender<Occupant>);
 
+struct StartGuard<'a>(Option<&'a Inner>);
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.take() {
+            inner.abort_start();
+        }
+    }
+}
+
 impl Drop for Installing<'_> {
     fn drop(&mut self) {
         self.0.send_modify(|occupant| {
@@ -3206,6 +3216,17 @@ impl Inner {
         });
     }
 
+    async fn admit_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<BackendTurn> {
+        let begun = prompt.begun.clone();
+        let (turn, claimed) = Arc::clone(&self).start_turn(prompt)?;
+        let mut guard = StartGuard(claimed.then_some(self.as_ref()));
+        if claimed && let Some(begun) = begun {
+            begun().await?;
+        }
+        guard.0 = None;
+        Ok(spawned(turn))
+    }
+
     fn start_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<(BackendTurn, bool)> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
@@ -3479,18 +3500,7 @@ impl LifecycleBackend for Driver {
 
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let begun = prompt.begun.clone();
-            let (turn, claimed) = Arc::clone(&inner).start_turn(prompt)?;
-            if claimed
-                && let Some(begun) = begun
-                && let Err(error) = begun().await
-            {
-                inner.abort_start();
-                return Err(error);
-            }
-            Ok(spawned(turn))
-        })
+        Box::pin(async move { inner.admit_turn(prompt).await })
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
@@ -3513,16 +3523,10 @@ impl LifecycleBackend for Driver {
             {
                 return Ok(BackendPromptRoute::Steered);
             }
-            let begun = prompt.begun.clone();
-            let (turn, claimed) = Arc::clone(&inner).start_turn(prompt)?;
-            if claimed
-                && let Some(begun) = begun
-                && let Err(error) = begun().await
-            {
-                inner.abort_start();
-                return Err(error);
-            }
-            Ok(BackendPromptRoute::Started(spawned(turn)))
+            inner
+                .admit_turn(prompt)
+                .await
+                .map(BackendPromptRoute::Started)
         })
     }
 

@@ -891,3 +891,115 @@ fn refused_second_prompt_leaves_running_turn_alone() {
             .expect("rewind to later turn must succeed");
     });
 }
+
+struct PausingStartTurns {
+    inner: Arc<GateTurns>,
+    pause_next: std::sync::atomic::AtomicBool,
+    entered: Arc<Signal>,
+}
+
+impl DurableTurns for PausingStartTurns {
+    fn mark_writes(&self, marks: Arc<dyn nanocode_agent_core::backend::TurnMarks>) {
+        self.inner.mark_writes(marks);
+    }
+
+    fn begin(
+        &self,
+        request_id: String,
+        prompt: Prompt,
+    ) -> BackendFuture<Result<nanocode_agent_core::backend::TurnAdmission>> {
+        self.inner.begin(request_id, prompt)
+    }
+
+    fn queue(
+        &self,
+        request_id: String,
+        prompt: Prompt,
+    ) -> BackendFuture<Result<nanocode_agent_core::backend::TurnAdmission>> {
+        self.inner.queue(request_id, prompt)
+    }
+
+    fn start(&self, request_id: String) -> BackendFuture<Result<()>> {
+        if self.pause_next.swap(false, Ordering::AcqRel) {
+            self.entered.fire();
+            return Box::pin(std::future::pending());
+        }
+        self.inner.start(request_id)
+    }
+
+    fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>> {
+        self.inner.routed(request_id, started)
+    }
+
+    fn end(
+        &self,
+        request_id: String,
+        ending: nanocode_agent_core::backend::TurnEnding,
+    ) -> BackendFuture<Result<()>> {
+        self.inner.end(request_id, ending)
+    }
+
+    fn acknowledge(&self) -> BackendFuture<Result<()>> {
+        self.inner.acknowledge()
+    }
+
+    fn unanswered(&self) -> BackendFuture<Result<bool>> {
+        self.inner.unanswered()
+    }
+}
+
+#[test]
+fn dropped_prompt_while_starting_releases_busy_claim() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let log = gates(store.clone());
+        let folded = new_format(&log).await;
+        let inner_turns = Arc::new(
+            GateTurns::open(log.clone(), "session")
+                .await
+                .unwrap()
+                .acknowledging(true),
+        );
+        let entered = Arc::new(Signal::new());
+        let pausing = Arc::new(PausingStartTurns {
+            inner: inner_turns,
+            pause_next: std::sync::atomic::AtomicBool::new(true),
+            entered: Arc::clone(&entered),
+        });
+        let mut cfg = config(|_| Some(answer("done")));
+        cfg.auto_compact_window = None;
+        cfg.initial_messages = folded.state().messages.clone();
+        cfg.initial_template = folded.state().template.clone();
+        cfg.initial_fold = Some(folded);
+        cfg.fact_log = Some(log.clone());
+        let (runtime, _) = BackendRuntime::new("session");
+        cfg.events = runtime.events();
+        let agent = runtime.bind(Driver::new(cfg)).with_durable_turns(pausing);
+
+        let mut dropped =
+            Box::pin(agent.prompt(PromptRequest::new("first").request_id("dropped-start")));
+        nanocode_sync::select! {
+            _ = &mut dropped => panic!("first prompt should pause while starting"),
+            () = entered.wait() => {}
+        }
+        drop(dropped);
+
+        let retried = agent
+            .prompt(PromptRequest::new("first").request_id("dropped-start"))
+            .await
+            .expect("session must not stay busy after dropped prompt");
+        assert_eq!(retried.await.unwrap().final_message, "done");
+
+        let replay = nanocode_durability::facts::FactLog::replay(&*log)
+            .await
+            .unwrap();
+        let turns = replay.prompt_turns();
+        assert_eq!(
+            turns
+                .iter()
+                .map(|t| (t.request_id.as_str(), t.finished))
+                .collect::<Vec<_>>(),
+            vec![("dropped-start", true)],
+        );
+    });
+}
