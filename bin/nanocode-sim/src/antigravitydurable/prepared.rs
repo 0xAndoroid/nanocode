@@ -1233,7 +1233,7 @@ async fn refused_request(world: &World) -> Result<(), String> {
     let asked = script.asked.read(Vec::len);
     if asked != 2 || receipt.usage.is_exact() {
         return Err(format!(
-            "a refused request led to {} foreground compactions beside {:?}",
+            "a refused request led to {} overflow summaries beside {:?}",
             asked - 1,
             receipt.usage
         ));
@@ -1243,7 +1243,7 @@ async fn refused_request(world: &World) -> Result<(), String> {
     session.close().await
 }
 
-async fn foreground_after_install(world: &World) -> Result<(), String> {
+async fn overflow_after_install(world: &World) -> Result<(), String> {
     let script = &world.script;
     let session = world.open(true, Host::default()).await?;
     session.turn(FIRST, "ASKFIRST").await?;
@@ -1258,14 +1258,14 @@ async fn foreground_after_install(world: &World) -> Result<(), String> {
     session.close().await?;
     let session = world.open(false, Host::default()).await?;
     let stored = session.agent.last_compaction().map_err(failed("stored"))?;
-    if last.is_none() || kept != last || stored != last {
+    if last.is_none() || kept.is_none() || kept == last || stored != kept {
         return Err(format!(
-            "a foreground compaction after the install {last:?} left {kept:?} live and {stored:?} stored"
+            "an overflow ticket after the install {last:?} left {kept:?} live and {stored:?} stored"
         ));
     }
     session.turn(LAST, "ASKLAST").await?;
     if !contents(&world.last()?).starts_with(&live) {
-        return Err("a reopen after a foreground compaction changed the history".to_owned());
+        return Err("a reopen after an overflow ticket changed the history".to_owned());
     }
     session.close().await
 }
@@ -1384,6 +1384,47 @@ async fn resumed_turn(world: &World) -> Result<(), String> {
         .map_err(failed("durable prompt"))?
         .ok_or("the crashed turn's prompt is not stored")?;
     install_inside(world, session, prompt).await
+}
+
+async fn crash_in_overflow(world: &World) -> Result<(), String> {
+    let script = &world.script;
+    let session = world.open(true, Host::default()).await?;
+    session.turn(FIRST, "ASKFIRST").await?;
+    script.hold();
+    script.plan(&[Answer::TooLarge]);
+    let _turn = session.prompt(FLIGHT, "ASKFLIGHT").await?;
+    script.asked(1).await;
+    session.kept().await
+}
+
+async fn resumed_overflow(world: &World) -> Result<(), String> {
+    let script = &world.script;
+    let session = world.open(false, Host::default()).await?;
+    let last = session.agent.last_compaction().map_err(failed("last"))?;
+    if last.is_some() {
+        return Err(format!(
+            "after a crash in the summary the open reports {last:?}"
+        ));
+    }
+    let prompt = session
+        .runtime
+        .durable_prompt(&session.agent, FLIGHT)
+        .await
+        .map_err(failed("durable prompt"))?
+        .ok_or("the crashed turn's prompt is not stored")?;
+    session
+        .agent
+        .prompt(PromptRequest::new(prompt).request_id(FLIGHT))
+        .await
+        .map_err(failed("resume"))?
+        .result()
+        .await
+        .map_err(failed("resume"))?;
+    if script.asked.read(Vec::len) != 2 {
+        return Err("the resumed turn did not summarize its refused request once".to_owned());
+    }
+    summarized(&contents(&world.last()?), &["ASKFIRST", "ASKFLIGHT"], &[])?;
+    session.close().await
 }
 
 async fn refused_fork(world: &World) -> Result<(), String> {
@@ -1917,6 +1958,26 @@ impl Runs {
         self.done(&world);
     }
 
+    fn crash_overflow(&mut self, store: Store) {
+        let clock = Clock::new();
+        crate::host::enter(self.seed, &clock);
+        let world = self.world(&clock, store);
+        let label = format!("crash in an overflow summary {store:?}");
+        if self
+            .step(&clock, &label, crash_in_overflow(&world))
+            .is_some()
+        {
+            world.script.plan(&[Answer::TooLarge, Answer::Text(SMALL)]);
+            world.script.held.set(None);
+            self.step(
+                &clock,
+                &format!("{label} resumed"),
+                resumed_overflow(&world),
+            );
+        }
+        self.done(&world);
+    }
+
     fn crash(&mut self, store: Store, installed: bool) {
         let clock = Clock::new();
         crate::host::enter(self.seed, &clock);
@@ -2024,6 +2085,8 @@ pub(super) fn simulate(seed: u64) -> (u64, u64, Vec<String>) {
     runs.crash(Store::GateLog, false);
     runs.crash(Store::GateLog, true);
     runs.crash(Store::Kv, true);
+    runs.crash_overflow(Store::GateLog);
+    runs.crash_overflow(Store::Kv);
     runs.resumed_install();
     runs.alone("install in the first turn", Store::GateLog, first_turn);
     runs.alone("over the window", Store::GateLog, over_window);
@@ -2038,11 +2101,7 @@ pub(super) fn simulate(seed: u64) -> (u64, u64, Vec<String>) {
                 async |world: &World| overtaken(world, earlier).await,
             );
         }
-        runs.alone(
-            "foreground after an install",
-            store,
-            foreground_after_install,
-        );
+        runs.alone("overflow after an install", store, overflow_after_install);
     }
     for (summed, ready) in [
         (None, false),

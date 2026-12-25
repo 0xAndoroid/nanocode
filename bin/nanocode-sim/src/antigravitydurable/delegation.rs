@@ -233,15 +233,6 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
         match event.kind {
             AgentEventKind::CompactionStarted => compacting = Some(true),
             AgentEventKind::CompactionSettled => compacting = Some(false),
-            AgentEventKind::AssistantDelta | AgentEventKind::ReasoningSummaryDelta
-                if compacting == Some(true) =>
-            {
-                return Err(format!(
-                    "antigravity_compaction_streamed: the compaction published {:?} {}",
-                    event.kind,
-                    event.payload.get()
-                ));
-            }
             _ => {}
         }
         if event.kind != AgentEventKind::ToolResult {

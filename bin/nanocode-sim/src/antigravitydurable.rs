@@ -87,7 +87,6 @@ pub enum AntigravityMutation {
     RevisionForgotten,
     OriginMissing,
     CompactionOriginMissing,
-    CompactionStreamed,
     XhighAsHigh,
     HarnessDefaultsHigh,
     Gemini4OffersNone,
@@ -146,10 +145,6 @@ pub enum AntigravityMutation {
     ReadImageStructuredDropped,
     ReadPdfDropped,
     NestedPdfHidden,
-    CompactionUsageRaw,
-    CompactionCallPublished,
-    CompactionUsageUncounted,
-    CompactionRejectedUsageDropped,
     RequestBudgetIgnored,
     BudgetExhaustedRetryable,
     FactsPersistAdvances,
@@ -183,11 +178,10 @@ pub enum AntigravityMutation {
     UnfinishedTurnUntyped,
     ResumedTurnMarked,
     InstallCompactsAgain,
-    ForegroundForgetsInstall,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 107] = [
+    const ALL: [Self; 101] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -198,7 +192,6 @@ impl AntigravityMutation {
         Self::RevisionForgotten,
         Self::OriginMissing,
         Self::CompactionOriginMissing,
-        Self::CompactionStreamed,
         Self::XhighAsHigh,
         Self::HarnessDefaultsHigh,
         Self::Gemini4OffersNone,
@@ -257,10 +250,6 @@ impl AntigravityMutation {
         Self::ReadImageStructuredDropped,
         Self::ReadPdfDropped,
         Self::NestedPdfHidden,
-        Self::CompactionUsageRaw,
-        Self::CompactionCallPublished,
-        Self::CompactionUsageUncounted,
-        Self::CompactionRejectedUsageDropped,
         Self::RequestBudgetIgnored,
         Self::BudgetExhaustedRetryable,
         Self::FactsPersistAdvances,
@@ -294,7 +283,6 @@ impl AntigravityMutation {
         Self::UnfinishedTurnUntyped,
         Self::ResumedTurnMarked,
         Self::InstallCompactsAgain,
-        Self::ForegroundForgetsInstall,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -315,7 +303,6 @@ impl AntigravityMutation {
             Self::RevisionForgotten => "antigravity_revision_forgotten",
             Self::OriginMissing => "antigravity_origin_missing",
             Self::CompactionOriginMissing => "antigravity_compaction_origin_missing",
-            Self::CompactionStreamed => "antigravity_compaction_streamed",
             Self::XhighAsHigh => "antigravity_xhigh_as_high",
             Self::HarnessDefaultsHigh => "antigravity_harness_defaults_high",
             Self::Gemini4OffersNone => "antigravity_gemini4_offers_none",
@@ -374,10 +361,6 @@ impl AntigravityMutation {
             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
             Self::ReadPdfDropped => "antigravity_read_pdf_dropped",
             Self::NestedPdfHidden => "antigravity_nested_pdf_hidden",
-            Self::CompactionUsageRaw => "antigravity_compaction_usage_raw",
-            Self::CompactionCallPublished => "antigravity_compaction_call_published",
-            Self::CompactionUsageUncounted => "antigravity_compaction_usage_uncounted",
-            Self::CompactionRejectedUsageDropped => "antigravity_compaction_rejected_usage_dropped",
             Self::RequestBudgetIgnored => "antigravity_request_budget_ignored",
             Self::BudgetExhaustedRetryable => "antigravity_budget_exhausted_retryable",
             Self::FactsPersistAdvances => "antigravity_facts_persist_advances",
@@ -399,7 +382,6 @@ impl AntigravityMutation {
             Self::UnfinishedTurnUntyped => "antigravity_unfinished_turn_untyped",
             Self::ResumedTurnMarked => "antigravity_resumed_turn_marked",
             Self::InstallCompactsAgain => "antigravity_install_compacts_again",
-            Self::ForegroundForgetsInstall => "antigravity_foreground_forgets_install",
             Self::UnfinishedInstallUnread => "antigravity_unfinished_install_unread",
             Self::StaleInstalled => "antigravity_stale_installed",
             Self::ThresholdReattempted => "antigravity_threshold_reattempted",
@@ -427,11 +409,6 @@ impl AntigravityMutation {
             Self::RevisionForgotten => Production::RevisionForgotten,
             Self::OriginMissing => Production::OriginMissing,
             Self::CompactionOriginMissing => Production::CompactionOriginMissing,
-            Self::CompactionStreamed => Production::CompactionStreamed,
-            Self::CompactionUsageRaw => Production::CompactionUsageRaw,
-            Self::CompactionCallPublished => Production::CompactionCallPublished,
-            Self::CompactionUsageUncounted => Production::CompactionUsageUncounted,
-            Self::CompactionRejectedUsageDropped => Production::CompactionRejectedUsageDropped,
             Self::RequestBudgetIgnored => Production::RequestBudgetIgnored,
             Self::BudgetExhaustedRetryable => Production::BudgetExhaustedRetryable,
             Self::FactsPersistAdvances => Production::FactsPersistAdvances,
@@ -447,11 +424,8 @@ impl AntigravityMutation {
             Self::TicketUsageInTurn => Production::TicketUsageInTurn,
             Self::InstallBesideTurn => Production::InstallBesideTurn,
             Self::AdmissionUnguarded => Production::AdmissionUnguarded,
-            Self::ForkRefusalRaised => Production::ForkRefusalRaised,
             Self::UnfinishedTurnIgnored => Production::UnfinishedTurnIgnored,
             Self::UnfinishedTurnUntyped => Production::UnfinishedTurnUntyped,
-            Self::InstallCompactsAgain => Production::InstallCompactsAgain,
-            Self::ForegroundForgetsInstall => Production::ForegroundForgetsInstall,
             Self::UnfinishedInstallUnread => Production::UnfinishedInstallUnread,
             Self::UnreportedSpendExact => Production::UnreportedSpendExact,
             Self::UnsentUncounted => Production::UnsentUncounted,
@@ -498,6 +472,8 @@ impl AntigravityMutation {
             | Self::ReadPdfDropped
             | Self::NestedPdfHidden => Production::None,
             Self::TailTurnsUnread
+            | Self::ForkRefusalRaised
+            | Self::InstallCompactsAgain
             | Self::ResumedTurnMarked
             | Self::DroppedSessionCompacts
             | Self::StaleInstalled
@@ -533,6 +509,12 @@ impl AntigravityMutation {
                 nanocode_agent::backend::sim::Mutation::AttemptOutlivesInstall
             }
             Self::StaleInstalled => nanocode_agent::backend::sim::Mutation::StaleInstalled,
+            Self::ForkRefusalRaised => {
+                nanocode_agent::backend::sim::Mutation::TransientRefusalEscapes
+            }
+            Self::InstallCompactsAgain => {
+                nanocode_agent::backend::sim::Mutation::EmptyTailSummarizedAgain
+            }
             Self::DroppedSessionCompacts => {
                 nanocode_agent::backend::sim::Mutation::DroppedSessionCompacts
             }
@@ -614,7 +596,6 @@ impl AntigravityMutation {
             | Self::RevisionForgotten
             | Self::OriginMissing
             | Self::CompactionOriginMissing
-            | Self::CompactionStreamed
             | Self::XhighAsHigh
             | Self::HarnessDefaultsHigh
             | Self::SteerJoinsResponses
@@ -671,10 +652,6 @@ impl AntigravityMutation {
             | Self::ReadImageStructuredDropped
             | Self::ReadPdfDropped
             | Self::NestedPdfHidden
-            | Self::CompactionUsageRaw
-            | Self::CompactionCallPublished
-            | Self::CompactionUsageUncounted
-            | Self::CompactionRejectedUsageDropped
             | Self::RequestBudgetIgnored
             | Self::BudgetExhaustedRetryable
             | Self::FactsPersistAdvances
@@ -707,8 +684,7 @@ impl AntigravityMutation {
             | Self::InstalledUnsentCountedTwice
             | Self::UnfinishedTurnUntyped
             | Self::ResumedTurnMarked
-            | Self::InstallCompactsAgain
-            | Self::ForegroundForgetsInstall => Types::None,
+            | Self::InstallCompactsAgain => Types::None,
         }
     }
 

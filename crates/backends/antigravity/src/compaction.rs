@@ -6,9 +6,9 @@ use nanocode_agent_core::{
     CompactionRefusal, NanocodeError, Result,
     backend::{BackendFuture, CompactionContent},
     compaction::{
-        AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled, CompactionRun,
-        CompactionTail, Compactor, ContextLoad, Install, Preparation, PreparedCompaction, Ticket,
-        TurnMark,
+        Captured, CompactionCut, CompactionFuture, CompactionInstalled, CompactionRun,
+        CompactionTail, Compactor, ContextLoad, Install, Preparation, PreparedCompaction, Round,
+        Ticket, TurnMark,
     },
 };
 use nanocode_backend_antigravity_client::{Auth, Content, Part};
@@ -166,7 +166,22 @@ impl Busy {
 pub(crate) struct Live<'a> {
     state: &'a mut State,
     turn: Option<(&'a Turn, CutStep)>,
-    replaced: bool,
+}
+
+impl Turn {
+    async fn stopped(&self) {
+        nanocode_sync::select! {
+            () = self.cancel.wait() => {}
+            () = self.stop.wait() => {}
+        }
+    }
+
+    fn running(&self) -> Result<()> {
+        match self.cancel.is_fired() || self.stop.is_fired() {
+            true => Err(NanocodeError::TurnCancelled),
+            false => Ok(()),
+        }
+    }
 }
 
 impl Inner {
@@ -206,6 +221,7 @@ impl Inner {
         state: &mut State,
         turn: &Turn,
         step: CutStep,
+        round: &mut Round,
     ) -> Result<()> {
         if crate::sim::mutated(crate::sim::Mutation::InstallOnlyWhenIdle)
             && self.compactor.is_ready()
@@ -220,26 +236,32 @@ impl Inner {
         let mut live = Live {
             state,
             turn: Some((turn, step)),
-            replaced: false,
-        };
-        let stopped = async {
-            nanocode_sync::select! {
-                () = turn.cancel.wait() => {}
-                () = turn.stop.wait() => {}
-            }
         };
         turn.settling_compaction.store(true, Ordering::Release);
-        let reached = Compactor::at_boundary(self, &mut live, load, stopped).await;
+        let reached = round
+            .at_boundary(self, &mut live, load, turn.stopped())
+            .await;
         turn.settling_compaction.store(false, Ordering::Release);
-        let replaced = live.replaced;
-        let reached = reached?;
-        if turn.cancel.is_fired() || turn.stop.is_fired() {
-            return Err(NanocodeError::TurnCancelled);
-        }
-        if reached == AtBoundary::Overflow && !replaced {
-            self.run_compaction(state, turn, step).await?;
-        }
-        Ok(())
+        reached?;
+        turn.running()
+    }
+
+    pub(crate) async fn compact_refused(
+        self: &Arc<Self>,
+        state: &mut State,
+        turn: &Turn,
+        round: &mut Round,
+    ) -> Result<bool> {
+        let mut live = Live {
+            state,
+            turn: Some((turn, CutStep::Overflow)),
+        };
+        turn.settling_compaction.store(true, Ordering::Release);
+        let installed = round.overflow(self, &mut live, turn.stopped()).await;
+        turn.settling_compaction.store(false, Ordering::Release);
+        let installed = installed?;
+        turn.running()?;
+        Ok(installed)
     }
 
     pub(crate) async fn no_unfinished_turn(&self) -> Result<()> {
@@ -281,7 +303,6 @@ impl Inner {
         let mut live = Live {
             state: &mut state,
             turn: None,
-            replaced: false,
         };
         let installed = Compactor::install_ready(self, &mut live).await;
         if installed.is_err()
@@ -388,6 +409,9 @@ impl PreparedCompaction for Inner {
             next.contents = Arc::new(std::iter::once(head).chain(tail).collect());
             next.step += 1;
             next.context_step = 0;
+            if matches!(turn, Some((_, CutStep::Overflow))) {
+                next.progress.calls += 1;
+            }
             if crate::sim::mutated(crate::sim::Mutation::TicketUsageInTurn) {
                 next.progress.usage.input += installed.usage.reported().input_tokens();
             }
@@ -407,8 +431,6 @@ impl PreparedCompaction for Inner {
             if turn.is_none() {
                 self.settled.set(live.state.clone());
             }
-            live.replaced =
-                size.items == 0 && !crate::sim::mutated(crate::sim::Mutation::InstallCompactsAgain);
             Ok(CompactionInstalled {
                 tail: size,
                 input_tokens,

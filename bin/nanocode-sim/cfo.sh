@@ -437,11 +437,6 @@ default_table='
 1 canary_antigravity_revision_forgotten canary:8 --scenario antigravity_durable --mutation antigravity_revision_forgotten
 1 canary_antigravity_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_origin_missing
 1 canary_antigravity_compaction_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_compaction_origin_missing
-1 canary_antigravity_compaction_streamed canary:8 --scenario antigravity_durable --mutation antigravity_compaction_streamed
-1 canary_antigravity_compaction_usage_raw canary:8 --scenario antigravity_durable --mutation antigravity_compaction_usage_raw
-1 canary_antigravity_compaction_call_published canary:8 --scenario antigravity_durable --mutation antigravity_compaction_call_published
-1 canary_antigravity_compaction_usage_uncounted canary:8 --scenario antigravity_durable --mutation antigravity_compaction_usage_uncounted
-1 canary_antigravity_compaction_rejected_usage_dropped canary:8 --scenario antigravity_durable --mutation antigravity_compaction_rejected_usage_dropped
 1 canary_antigravity_replay_reruns canary:8 --scenario antigravity_durable --mutation antigravity_replay_reruns
 1 canary_antigravity_close_ends_whole_shell canary:8 --scenario antigravity_durable --mutation antigravity_close_ends_whole_shell
 1 canary_antigravity_close_forgets_late_command canary:8 --scenario antigravity_durable --mutation antigravity_close_forgets_late_command
@@ -536,7 +531,6 @@ default_table='
 1 canary_antigravity_unfinished_turn_untyped canary:8 --scenario antigravity_durable --mutation antigravity_unfinished_turn_untyped
 1 canary_antigravity_resumed_turn_marked canary:8 --scenario antigravity_durable --mutation antigravity_resumed_turn_marked
 1 canary_antigravity_install_compacts_again canary:8 --scenario antigravity_durable --mutation antigravity_install_compacts_again
-1 canary_antigravity_foreground_forgets_install canary:8 --scenario antigravity_durable --mutation antigravity_foreground_forgets_install
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress

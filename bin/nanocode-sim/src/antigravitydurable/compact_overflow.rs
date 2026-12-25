@@ -242,12 +242,16 @@ async fn run_reply_overflow(
     {
         return Err(format!("unexpected Gemini text boundary: {before_tool:?}"));
     }
-    let compacted = seen
-        .iter()
-        .any(|event| event.kind == AgentEventKind::ModelCompactionCompleted);
+    let compacted = seen.iter().any(|event| {
+        matches!(
+            event.data(),
+            Ok(AgentEventData::Context(ContextEvent::TicketSettled(settled)))
+                if settled.status == "installed"
+        )
+    });
     check_compaction_counted(&seen, done.usage())?;
     crate::prompt_cache::check_compaction_usage(
-        "antigravity_compaction_usage_raw",
+        "antigravity reply overflow",
         &seen,
         &crate::prompt_cache::CompactionTokens {
             input: 900,
@@ -276,43 +280,11 @@ fn check_compaction_counted(
     events: &[AgentEvent],
     usage: Option<&nanocode::TurnUsage>,
 ) -> Result<(), String> {
-    let mut compacting = false;
     let (mut input, mut output) = (0, 0);
     for event in events {
-        match event.kind {
-            AgentEventKind::ModelCompactionStarted => compacting = true,
-            AgentEventKind::ModelCompactionCompleted | AgentEventKind::ModelCompactionFailed => {
-                compacting = false;
-            }
-            AgentEventKind::ModelCallStarted
-            | AgentEventKind::ModelCallCompleted
-            | AgentEventKind::ModelCallFailed
-                if compacting =>
-            {
-                return Err(format!(
-                    "antigravity_compaction_call_published: the compaction's request was also reported as {:?}",
-                    event.kind
-                ));
-            }
-            AgentEventKind::AssistantDelta | AgentEventKind::ReasoningSummaryDelta
-                if compacting =>
-            {
-                return Err(format!(
-                    "antigravity_compaction_streamed: the compaction published {:?} {}",
-                    event.kind,
-                    event.payload.get()
-                ));
-            }
-            _ => {}
-        }
-        let called = match event.data() {
-            Ok(AgentEventData::Model(ModelEvent::CallCompleted(call))) => call.usage,
-            Ok(AgentEventData::Context(ContextEvent::CompactionCompleted(compaction))) => {
-                compaction.usage
-            }
-            _ => None,
-        };
-        if let Some(called) = called {
+        if let Ok(AgentEventData::Model(ModelEvent::CallCompleted(call))) = event.data()
+            && let Some(called) = call.usage
+        {
             input += called.input_tokens;
             output += called.output_tokens;
         }
@@ -321,7 +293,7 @@ fn check_compaction_counted(
     let reported = (usage.input_tokens(), usage.output_tokens());
     if reported != (input, output) {
         return Err(format!(
-            "antigravity_compaction_usage_uncounted: the turn reported (input, output) = {reported:?}, its model calls and compaction used {:?}",
+            "antigravity_ticket_usage_in_turn: the turn reported (input, output) = {reported:?}, its model calls used {:?}",
             (input, output)
         ));
     }
@@ -438,22 +410,22 @@ async fn run_rejected_compaction(
     let mut receipts = Vec::new();
     for event in &seen {
         match event.data() {
-            Ok(AgentEventData::Context(ContextEvent::CompactionCompleted(compaction))) => {
-                receipts.push(compaction.status);
+            Ok(AgentEventData::Context(ContextEvent::TicketSettled(settled))) => {
+                receipts.push(settled.status);
             }
-            Ok(AgentEventData::Context(ContextEvent::CompactionFailed(_))) => {
-                receipts.push("failed without usage".to_owned());
-            }
+            Ok(AgentEventData::Context(
+                ContextEvent::CompactionCompleted(_) | ContextEvent::CompactionFailed(_),
+            )) => receipts.push("announced in the turn".to_owned()),
             _ => {}
         }
     }
     if receipts != ["failed"] {
         return Err(format!(
-            "antigravity_compaction_rejected_usage_dropped: a truncated compaction ended with {receipts:?}, not one failed receipt with its usage"
+            "a truncated overflow summary ended with {receipts:?}, not one failed ticket with its usage"
         ));
     }
     crate::prompt_cache::check_compaction_usage(
-        "antigravity_compaction_rejected_usage_dropped",
+        "antigravity rejected overflow summary",
         &seen,
         &crate::prompt_cache::CompactionTokens {
             input: 900,

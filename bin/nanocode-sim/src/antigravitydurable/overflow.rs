@@ -234,14 +234,14 @@ async fn refused_request(media: Media, store: Store, refusals: u64) -> Result<u6
     let turn = session.prompt("overflow-refused").await?;
     let seen = session.seen(turn, 0).await?;
     let expected = Seen {
-        in_turn: [1, 1, 0],
-        tickets: Vec::new(),
+        in_turn: [0, 0, 0],
+        tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 1,
         answered: match refusals {
-            1 => Ok(TURN_INPUT + SUMMARY_INPUT),
+            1 => Ok(TURN_INPUT),
             _ => Err("too large"),
         },
-        installed: false,
+        installed: true,
     };
     expect("a refused request", &seen, &expected)?;
     if refusals == 1 {
@@ -280,11 +280,11 @@ async fn unfit_request(media: Media) -> Result<u64, String> {
     let turn = session.prompt("overflow-unfit").await?;
     let seen = session.seen(turn, from).await?;
     let expected = Seen {
-        in_turn: [1, 1, 0],
-        tickets: Vec::new(),
+        in_turn: [0, 0, 0],
+        tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 1,
-        answered: Ok(TURN_INPUT + SUMMARY_INPUT),
-        installed: false,
+        answered: Ok(TURN_INPUT),
+        installed: true,
     };
     expect("a request that does not fit", &seen, &expected)?;
     session.close().await
@@ -304,8 +304,8 @@ async fn stopped_summary(media: Media) -> Result<u64, String> {
     let seen = session.seen(turn, 0).await?;
     session.wire.hold_summary.store(false, Ordering::Release);
     let expected = Seen {
-        in_turn: [1, 0, 0],
-        tickets: Vec::new(),
+        in_turn: [0, 0, 0],
+        tickets: vec![("overflow".to_owned(), "cancelled".to_owned())],
         summaries: 1,
         answered: Err("cancelled"),
         installed: false,
@@ -317,7 +317,10 @@ async fn stopped_summary(media: Media) -> Result<u64, String> {
     )?;
     session.ask("overflow-next").await?;
     let sent = String::clone(&session.wire.last.get());
-    if sent.contains(SUMMARY) || !sent.contains(MODEL_TURN) {
+    if sent.contains(SUMMARY)
+        || !sent.contains(MODEL_TURN)
+        || !sent.contains("PROMPT overflow-stopped")
+    {
         return Err("the request after a stopped overflow summary lost its history".to_owned());
     }
     session.close().await
