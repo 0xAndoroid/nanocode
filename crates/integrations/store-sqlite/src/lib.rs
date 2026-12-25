@@ -42,11 +42,15 @@ pub fn set_write_failure_observer(observer: WriteFailureObserver) -> bool {
 
 const HOME_BUSY: Duration = Duration::from_secs(10);
 
-const PAGE_SIZE: &str = "PRAGMA page_size = 512";
+const PAGE_SIZE: &str = "PRAGMA page_size = 4096";
 
-const LARGE_PAGE_SIZE: &str = "PRAGMA page_size = 4096";
+const LARGE_PAGE_SIZE: &str = "PRAGMA page_size = 16384";
 
 const AUTO_VACUUM_INCREMENTAL: &str = "PRAGMA auto_vacuum = INCREMENTAL";
+
+const DEFAULT_CACHE_SIZE: &str = "PRAGMA cache_size = -256";
+
+const VACUUM_CACHE_SIZE: &str = "PRAGMA cache_size = -65536";
 
 const CACHE_LIMIT: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0;";
 
@@ -111,6 +115,12 @@ pub struct VacuumOutcome {
 pub enum Synchronous {
     Full,
     Normal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheMode {
+    Default,
+    Vacuum,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -570,6 +580,32 @@ fn settled(connection: &Connection, current: &mut Level, wanted: Level) -> Resul
     Ok(())
 }
 
+fn set_cache(
+    connection: &Connection,
+    current: &mut CacheMode,
+    wanted: CacheMode,
+) -> Result<(), StoreError> {
+    if *current != wanted {
+        match wanted {
+            CacheMode::Vacuum => {
+                connection
+                    .execute_batch(VACUUM_CACHE_SIZE)
+                    .map_err(backend)?;
+            }
+            CacheMode::Default => {
+                if !sim::mutated(sim::Mutation::CacheUnbounded) {
+                    connection
+                        .execute_batch(DEFAULT_CACHE_SIZE)
+                        .map_err(backend)?;
+                }
+                let _ = connection.execute_batch(SHRINK_MEMORY);
+            }
+        }
+        *current = wanted;
+    }
+    Ok(())
+}
+
 fn checkpoint_passive(connection: &Connection) -> Result<(i64, i64, i64), StoreError> {
     connection
         .query_row(CHECKPOINT_PASSIVE, [], |row| {
@@ -583,6 +619,7 @@ fn run_incremental_vacuum(
     max_pages: u32,
     synchronous: Synchronous,
     current: &mut Level,
+    cache: &mut CacheMode,
     writer: &Writer,
 ) -> Result<VacuumOutcome, StoreError> {
     if !connection.is_autocommit() {
@@ -606,6 +643,7 @@ fn run_incremental_vacuum(
             remaining_freelist: freelist_before,
         });
     }
+    set_cache(connection, cache, CacheMode::Vacuum)?;
     settled(connection, current, synchronous.committed())?;
     let transaction =
         Transaction::new_unchecked(connection, TransactionBehavior::Immediate).map_err(backend)?;
@@ -644,6 +682,7 @@ fn passive_checkpoint(
     current: &mut Level,
     synchronous: Synchronous,
     wal_unsynced: bool,
+    shrink: bool,
 ) -> Result<bool, StoreError> {
     if synchronous == Synchronous::Full && !wal_unsynced {
         settled(connection, current, Level::Off)?;
@@ -651,14 +690,18 @@ fn passive_checkpoint(
         if checkpointed > 0 {
             sync_data(path)?;
         }
-        let _ = connection.execute_batch(SHRINK_MEMORY);
+        if shrink {
+            let _ = connection.execute_batch(SHRINK_MEMORY);
+        }
         return Ok(busy == 0 && log == checkpointed);
     }
     settled(connection, current, synchronous.committed())?;
     connection
         .execute_batch(CHECKPOINT_PASSIVE)
         .map_err(backend)?;
-    let _ = connection.execute_batch(SHRINK_MEMORY);
+    if shrink {
+        let _ = connection.execute_batch(SHRINK_MEMORY);
+    }
     Ok(true)
 }
 
@@ -710,6 +753,7 @@ fn serve(
     WAL_FRAMES.set(0);
     WAL_COMMITS.set(0);
     let mut wal_unsynced = false;
+    let mut cache = CacheMode::Default;
     while let Some(request) = block_on(requests.next()) {
         match request {
             Request::Run(job) => {
@@ -747,14 +791,17 @@ fn serve(
                     && !path.as_os_str().is_empty()
                     && !sim::mutated(sim::Mutation::ExclusiveLocking)
                 {
-                    settled(&connection, &mut current, wanted)
+                    set_cache(&connection, &mut cache, CacheMode::Default)
+                        .and_then(|()| settled(&connection, &mut current, wanted))
                         .and_then(|()| run_parallel_reads(&path, &statements, &reply))
                 } else {
-                    settled(&connection, &mut current, wanted).and_then(|()| {
-                        writer.run(&connection, access, writer::Kind::Write, |_| {
-                            run(&connection, access, &statements, &reply)
+                    set_cache(&connection, &mut cache, CacheMode::Default)
+                        .and_then(|()| settled(&connection, &mut current, wanted))
+                        .and_then(|()| {
+                            writer.run(&connection, access, writer::Kind::Write, |_| {
+                                run(&connection, access, &statements, &reply)
+                            })
                         })
-                    })
                 };
                 drop(statements);
                 if access != SqlAccess::Read
@@ -780,7 +827,8 @@ fn serve(
                                 &path,
                                 &mut current,
                                 synchronous,
-                                wal_unsynced
+                                wal_unsynced,
+                                true,
                             ),
                             Ok(true)
                         )
@@ -813,6 +861,7 @@ fn serve(
                             max_pages,
                             synchronous,
                             &mut current,
+                            &mut cache,
                             writer,
                         )
                     },
@@ -825,12 +874,22 @@ fn serve(
                             &path,
                             &mut current,
                             synchronous,
-                            wal_unsynced
+                            wal_unsynced,
+                            false,
                         ),
                         Ok(true)
                     ) {
                         WAL_FRAMES.set(0);
                     }
+                }
+                if !matches!(
+                    outcome,
+                    Ok(VacuumOutcome {
+                        pages_freed: 1..,
+                        remaining_freelist: 1..,
+                    })
+                ) {
+                    let _ = set_cache(&connection, &mut cache, CacheMode::Default);
                 }
                 let _ = reply.send(outcome);
             }
@@ -1193,5 +1252,266 @@ impl Sql for Sqlite {
         Box::pin(
             async move { drain(answers?, |statement, columns| sink.row(statement, columns)).await },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempFile {
+        dir: PathBuf,
+        db: PathBuf,
+    }
+
+    impl TempFile {
+        fn new(label: &str) -> Self {
+            let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "nanocode-store-sqlite-{label}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let db = dir.join(GATES);
+            Self { dir, db }
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn cache_size(conn: &Connection) -> i64 {
+        single(conn, "PRAGMA cache_size").expect("read cache_size")
+    }
+
+    #[test]
+    fn incremental_vacuum_raises_cache_across_batches_and_restores_on_default() {
+        let tmp = TempFile::new("vacuum-cache");
+        bootstrap(&tmp.db, DEFAULT_BUSY).expect("bootstrap");
+        let conn = Connection::open(&tmp.db).expect("open");
+        let mut level = configure_connection(&conn, false, Synchronous::Full, false)
+            .expect("configure connection");
+        let writer = Writer::new(&tmp.db, DEFAULT_BUSY).expect("writer");
+        let mut cache = CacheMode::Default;
+
+        assert_eq!(cache_size(&conn), -256);
+
+        let noop = run_incremental_vacuum(
+            &conn,
+            16,
+            Synchronous::Full,
+            &mut level,
+            &mut cache,
+            &writer,
+        )
+        .expect("empty freelist noop");
+        assert_eq!(noop, VacuumOutcome::default());
+        assert_eq!(cache, CacheMode::Default);
+        assert_eq!(cache_size(&conn), -256);
+
+        conn.execute_batch(
+            "CREATE TABLE churn(id INTEGER PRIMARY KEY, body BLOB);
+             INSERT INTO churn VALUES (1, zeroblob(262144));
+             DELETE FROM churn;",
+        )
+        .expect("seed freelist");
+
+        let batch1 =
+            run_incremental_vacuum(&conn, 8, Synchronous::Full, &mut level, &mut cache, &writer)
+                .expect("first vacuum batch");
+        assert_eq!(batch1.pages_freed, 8);
+        assert!(batch1.remaining_freelist > 8);
+        assert_eq!(cache, CacheMode::Vacuum);
+        assert_eq!(cache_size(&conn), -65_536);
+
+        passive_checkpoint(&conn, &tmp.db, &mut level, Synchronous::Full, false, false)
+            .expect("checkpoint without shrink");
+        assert_eq!(cache_size(&conn), -65_536);
+
+        let batch2 =
+            run_incremental_vacuum(&conn, 8, Synchronous::Full, &mut level, &mut cache, &writer)
+                .expect("second vacuum batch");
+        assert_eq!(batch2.pages_freed, 8);
+        assert_eq!(cache, CacheMode::Vacuum);
+        assert_eq!(cache_size(&conn), -65_536);
+
+        set_cache(&conn, &mut cache, CacheMode::Default).expect("restore default cache");
+        assert_eq!(cache, CacheMode::Default);
+        assert_eq!(cache_size(&conn), -256);
+    }
+
+    #[test]
+    fn normal_run_restores_default_cache_after_partial_vacuum() {
+        block_on(async {
+            let tmp = TempFile::new("restore-on-run");
+            let db = Sqlite::open(&tmp.db, Synchronous::Full).expect("open sqlite");
+            db.run(
+                SqlAccess::Write,
+                "seed freelist",
+                &[
+                    SqlStatement {
+                        sql: "CREATE TABLE churn(id INTEGER PRIMARY KEY, body BLOB)",
+                        params: Vec::new(),
+                    },
+                    SqlStatement {
+                        sql: "INSERT INTO churn VALUES (1, zeroblob(262144))",
+                        params: Vec::new(),
+                    },
+                    SqlStatement {
+                        sql: "DELETE FROM churn",
+                        params: Vec::new(),
+                    },
+                ],
+            )
+            .await
+            .expect("seed");
+
+            let partial = db.incremental_vacuum(4).await.expect("partial vacuum");
+            assert_eq!(partial.pages_freed, 4);
+            assert!(partial.remaining_freelist > 0);
+
+            let rows = db
+                .run(
+                    SqlAccess::Read,
+                    "read cache_size",
+                    &[SqlStatement {
+                        sql: "PRAGMA cache_size",
+                        params: Vec::new(),
+                    }],
+                )
+                .await
+                .expect("read cache_size");
+            assert_eq!(rows[0][0][0].as_deref(), Some("-256"));
+            db.close().await.expect("close");
+        });
+    }
+
+    #[test]
+    fn incremental_vacuum_yields_to_waiting_writer_on_512_and_4096_byte_dbs() {
+        use nanocode_sync::future::join;
+
+        for page_size in [512_i64, 4096_i64] {
+            block_on(async {
+                let tmp = TempFile::new(&format!("yield-{page_size}"));
+                if page_size == 512 {
+                    let conn = Connection::open(&tmp.db).expect("create 512 B db");
+                    conn.execute_batch(
+                        "PRAGMA page_size = 512;
+                         PRAGMA auto_vacuum = INCREMENTAL;
+                         PRAGMA journal_mode = WAL;",
+                    )
+                    .expect("init 512 B db");
+                }
+                let live = Sqlite::open(&tmp.db, Synchronous::Full).expect("open live");
+                let next = Sqlite::open(&tmp.db, Synchronous::Full).expect("open next");
+                let vac = Sqlite::open(&tmp.db, Synchronous::Full).expect("open vac");
+                let canonical = tmp.db.canonicalize().expect("canonical path");
+
+                let inspect = Connection::open(&tmp.db).expect("open inspect");
+                assert_eq!(
+                    single::<i64>(&inspect, "PRAGMA page_size").expect("page_size"),
+                    page_size
+                );
+                live.run(
+                    SqlAccess::Write,
+                    "seed yield churn",
+                    &[
+                        SqlStatement {
+                            sql: "CREATE TABLE progress(v INTEGER NOT NULL)",
+                            params: Vec::new(),
+                        },
+                        SqlStatement {
+                            sql: "INSERT INTO progress VALUES (0)",
+                            params: Vec::new(),
+                        },
+                        SqlStatement {
+                            sql: "CREATE TABLE churn(body BLOB)",
+                            params: Vec::new(),
+                        },
+                        SqlStatement {
+                            sql: "INSERT INTO churn VALUES (zeroblob(262144))",
+                            params: Vec::new(),
+                        },
+                        SqlStatement {
+                            sql: "DELETE FROM churn",
+                            params: Vec::new(),
+                        },
+                    ],
+                )
+                .await
+                .expect("seed");
+                let freelist_before = u64::try_from(
+                    single::<i64>(&inspect, "PRAGMA freelist_count").expect("freelist"),
+                )
+                .expect("non-negative freelist");
+                assert!(freelist_before > 32);
+
+                live.run(
+                    SqlAccess::Autocommit,
+                    "hold write turn",
+                    &[
+                        SqlStatement {
+                            sql: "BEGIN IMMEDIATE",
+                            params: Vec::new(),
+                        },
+                        SqlStatement {
+                            sql: "UPDATE progress SET v = 1",
+                            params: Vec::new(),
+                        },
+                    ],
+                )
+                .await
+                .expect("begin live");
+
+                let driver = async {
+                    assert!(
+                        writer::writer_depth(&canonical, 2).await,
+                        "vacuum did not queue behind live writer"
+                    );
+                    let update = [SqlStatement {
+                        sql: "UPDATE progress SET v = 2",
+                        params: Vec::new(),
+                    }];
+                    let pending = next.run(SqlAccess::Write, "queued writer", &update);
+                    assert!(
+                        writer::writer_depth(&canonical, 3).await,
+                        "second writer did not queue behind vacuum"
+                    );
+                    live.run(
+                        SqlAccess::Autocommit,
+                        "release write turn",
+                        &[SqlStatement {
+                            sql: "COMMIT",
+                            params: Vec::new(),
+                        }],
+                    )
+                    .await
+                    .expect("commit live");
+                    pending.await.expect("queued writer committed");
+                };
+
+                let (vac_out, ()) = join(vac.incremental_vacuum(256), driver).await;
+                let vac_out = vac_out.expect("vacuum yielded cleanly");
+                assert_eq!(
+                    vac_out.pages_freed, 1,
+                    "vacuum must yield after 1 page on {page_size} B DB when writer is waiting"
+                );
+                assert_eq!(vac_out.remaining_freelist, freelist_before - 1);
+                assert_eq!(
+                    single::<i64>(&inspect, "SELECT v FROM progress").expect("progress"),
+                    2
+                );
+
+                live.close().await.expect("close live");
+                next.close().await.expect("close next");
+                vac.close().await.expect("close vac");
+            });
+        }
     }
 }

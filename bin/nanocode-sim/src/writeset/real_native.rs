@@ -378,15 +378,15 @@ fn workdir(seed: u64) -> PathBuf {
     std::env::temp_dir().join(format!("nanocode-sim-native-{}-{seed}", std::process::id()))
 }
 
-const N1_PAGE_SIZE: i64 = 512;
+const N1_PAGE_SIZE: i64 = 4096;
 const N1_CACHE_SIZE: i64 = -256;
 const N1_MMAP_SIZE: i64 = 0;
-const N1_DISK_MAX: u64 = 6144;
+const N1_DISK_MAX: u64 = 36864;
 const N1_SYNCED_WRITES_MAX: u64 = 1;
 const N1_GATE_ROWS_MAX: i64 = 1;
 const COLD_OPENERS: usize = 4;
 const COLD_ROUNDS: usize = 2;
-const LARGE_PAGE_SIZE: i64 = 4096;
+const LARGE_PAGE_SIZE: i64 = 16384;
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 
 fn pragma_int(sqlite: &Sqlite, sql: &'static str) -> Result<i64, String> {

@@ -552,3 +552,159 @@ fn incremental_vacuum_is_clean_noop_on_legacy_auto_vacuum_none_db() {
         db.close().await.expect("close legacy db");
     });
 }
+
+fn pragma_i64(path: &Path, pragma: &str) -> i64 {
+    let conn = rusqlite::Connection::open(path).expect("open inspect connection");
+    conn.query_row(pragma, [], |row| row.get(0))
+        .expect("query pragma")
+}
+
+fn pragma_string(path: &Path, pragma: &str) -> String {
+    let conn = rusqlite::Connection::open(path).expect("open inspect connection");
+    conn.query_row(pragma, [], |row| row.get(0))
+        .expect("query pragma")
+}
+
+#[test]
+fn fresh_db_uses_4096_byte_pages_and_vacuums_across_batches() {
+    block_on(async {
+        let dir = TempDir::new("fresh-4096");
+        let db_path = dir.join("gates.sqlite");
+        let db = Sqlite::open(&db_path, Synchronous::Full).expect("open fresh db");
+
+        assert_eq!(pragma_i64(&db_path, "PRAGMA page_size"), 4096);
+        assert_eq!(pragma_i64(&db_path, "PRAGMA auto_vacuum"), 2);
+        assert_eq!(pragma_string(&db_path, "PRAGMA journal_mode"), "wal");
+
+        db.run(
+            SqlAccess::Write,
+            "seed 4096 churn",
+            &[
+                SqlStatement {
+                    sql: "CREATE TABLE churn(id INTEGER PRIMARY KEY, body BLOB)",
+                    params: Vec::new(),
+                },
+                SqlStatement {
+                    sql: "INSERT INTO churn VALUES (1, zeroblob(524288))",
+                    params: Vec::new(),
+                },
+                SqlStatement {
+                    sql: "INSERT INTO churn VALUES (2, x'deadbeef')",
+                    params: Vec::new(),
+                },
+            ],
+        )
+        .await
+        .expect("seed");
+        db.run(
+            SqlAccess::Autocommit,
+            "baseline checkpoint",
+            &[SqlStatement {
+                sql: "PRAGMA wal_checkpoint(TRUNCATE)",
+                params: Vec::new(),
+            }],
+        )
+        .await
+        .expect("checkpoint");
+        let size_before = std::fs::metadata(&db_path).expect("size before").len();
+
+        db.run(
+            SqlAccess::Write,
+            "delete big row",
+            &[SqlStatement {
+                sql: "DELETE FROM churn WHERE id = 1",
+                params: Vec::new(),
+            }],
+        )
+        .await
+        .expect("delete");
+
+        let mut total_freed = 0;
+        let mut batches = 0;
+        loop {
+            let out = db.incremental_vacuum(16).await.expect("vacuum batch");
+            total_freed += out.pages_freed;
+            batches += 1;
+            if out.remaining_freelist == 0 {
+                break;
+            }
+            assert!(out.pages_freed > 0, "vacuum stalled with {out:?}");
+            assert!(batches < 64, "too many vacuum batches");
+        }
+        assert!(batches > 1, "expected multiple batches, got {batches}");
+        assert!(
+            total_freed >= 100,
+            "expected >= 100 4 KiB pages freed, got {total_freed}"
+        );
+
+        let size_after = std::fs::metadata(&db_path).expect("size after").len();
+        assert!(
+            size_after < size_before,
+            "expected 4096 B DB shrinkage: before={size_before}, after={size_after}"
+        );
+        assert_eq!(pragma_i64(&db_path, "PRAGMA page_size"), 4096);
+        assert_eq!(pragma_string(&db_path, "PRAGMA integrity_check"), "ok");
+        assert_eq!(count_rows(&db_path, "SELECT count(*) FROM churn"), 1);
+
+        db.close().await.expect("close");
+    });
+}
+
+#[test]
+fn existing_512_byte_page_db_opens_and_vacuums_cleanly() {
+    block_on(async {
+        let dir = TempDir::new("legacy-512");
+        let db_path = dir.join("gates.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create 512 B db");
+            conn.execute_batch(
+                "PRAGMA page_size = 512;
+                 PRAGMA auto_vacuum = INCREMENTAL;
+                 PRAGMA journal_mode = WAL;
+                 CREATE TABLE churn(id INTEGER PRIMARY KEY, body BLOB);
+                 INSERT INTO churn VALUES (1, zeroblob(131072));
+                 INSERT INTO churn VALUES (2, x'cafe');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .expect("init 512 B db");
+        }
+        assert_eq!(pragma_i64(&db_path, "PRAGMA page_size"), 512);
+        let size_before = std::fs::metadata(&db_path).expect("size before").len();
+
+        let db = Sqlite::open(&db_path, Synchronous::Full).expect("open 512 B db");
+        assert_eq!(pragma_i64(&db_path, "PRAGMA page_size"), 512);
+
+        db.run(
+            SqlAccess::Write,
+            "delete big row",
+            &[SqlStatement {
+                sql: "DELETE FROM churn WHERE id = 1",
+                params: Vec::new(),
+            }],
+        )
+        .await
+        .expect("delete");
+
+        let first = db.incremental_vacuum(32).await.expect("first 512 B batch");
+        assert_eq!(first.pages_freed, 32);
+        assert!(first.remaining_freelist > 0);
+
+        let rest = db
+            .incremental_vacuum(10_000)
+            .await
+            .expect("drain 512 B freelist");
+        assert!(rest.pages_freed > 0);
+        assert_eq!(rest.remaining_freelist, 0);
+
+        let size_after = std::fs::metadata(&db_path).expect("size after").len();
+        assert!(
+            size_after < size_before,
+            "expected 512 B DB shrinkage: before={size_before}, after={size_after}"
+        );
+        assert_eq!(pragma_i64(&db_path, "PRAGMA page_size"), 512);
+        assert_eq!(pragma_string(&db_path, "PRAGMA integrity_check"), "ok");
+        assert_eq!(count_rows(&db_path, "SELECT count(*) FROM churn"), 1);
+
+        db.close().await.expect("close");
+    });
+}
