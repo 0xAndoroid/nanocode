@@ -347,6 +347,14 @@ impl Inner {
             settled: Signal::new(),
             events: events.clone(),
         });
+        if let Some(begun) = request.begun
+            && let Err(error) = begun().await
+        {
+            if let Some(owner) = &self.config.durable {
+                let _ = owner.release_claim(id).await;
+            }
+            return Err(error);
+        }
         self.turns.update(|turns| {
             turns.insert(turn.key, Arc::clone(&turn));
         });
@@ -813,11 +821,7 @@ impl Inner {
                 Err(error) => return Err(error),
             }
         }
-        let begun = request.begun.clone();
         let turn = self.admit(request).await?;
-        if let Some(begun) = begun {
-            begun().await?;
-        }
         Ok(BackendPromptRoute::Started(turn))
     }
 

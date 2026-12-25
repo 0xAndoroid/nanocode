@@ -280,6 +280,7 @@ pub(super) async fn begin_shutdown(
                 service_tier,
                 parent,
                 events,
+                begun: _,
                 result,
             } => {
                 queued_turns.push_back(queued_prompt(

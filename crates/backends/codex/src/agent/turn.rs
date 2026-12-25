@@ -16,6 +16,7 @@ pub(super) enum Command {
         service_tier: Option<ServiceTier>,
         parent: Option<nanocode_trace::Span>,
         events: EventSink,
+        begun: Option<nanocode_agent_core::backend::TurnBegun>,
         result: oneshot::Sender<Result<TurnResult>>,
     },
     Steer {

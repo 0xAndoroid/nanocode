@@ -200,18 +200,25 @@ impl ModelRun {
             .facts()
             .is_some_and(crate::durability::CodexFacts::keeps_only_facts)
         {
-            if !steps.resumes_from_facts().await? {
+            let Some(continuation) = steps.facts_continuation().await? else {
                 return Ok(None);
-            }
+            };
             let unprepared = match steps.facts() {
                 Some(facts) => facts.read(crate::durability::CodexFold::unprepared).await?,
                 None => false,
             };
-            let mut session = self.session.take().ok_or_else(|| {
-                NanocodeError::InvalidExecutionPolicy(
-                    "a facts-only Codex turn resumed without the session its facts rebuilt".into(),
-                )
-            })?;
+            let mut session = match continuation {
+                Some(continuation) => {
+                    self.stats.model_calls = continuation.model_calls;
+                    self.restore_facts_snapshot(continuation.snapshot)?
+                }
+                None => self.session.take().ok_or_else(|| {
+                    NanocodeError::InvalidExecutionPolicy(
+                        "a facts-only Codex turn resumed without the session its facts rebuilt"
+                            .into(),
+                    )
+                })?,
+            };
             session.validate_workspace(requested_workspace)?;
             session.factory = session.factory.for_logical_turn(logical_turn);
             session

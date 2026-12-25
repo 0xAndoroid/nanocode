@@ -185,6 +185,7 @@ impl AgentDriver {
                                 service_tier: Some(service_tier),
                                 parent,
                                 events,
+                                begun: None,
                                 result,
                             };
                         }
@@ -214,6 +215,7 @@ impl AgentDriver {
                                     service_tier: Some(service_tier),
                                     parent,
                                     events,
+                                    begun: None,
                                     result,
                                 };
                             }
@@ -512,6 +514,7 @@ impl AgentDriver {
                 service_tier,
                 parent,
                 events,
+                begun: _,
                 result,
             } = command
             else {
@@ -868,6 +871,7 @@ impl AgentDriver {
                                             service_tier: _,
                                             parent,
                                             events,
+                                            begun: _,
                                             result,
                                         }) => {
                                             queued_turns.push_back(queued_prompt(
@@ -896,6 +900,7 @@ impl AgentDriver {
                                                 service_tier: _,
                                                 parent,
                                                 events,
+                                                begun: _,
                                                 result,
                                             }) = Box::pin(accept_idle_route(
                                                 &self.execution,
@@ -1571,6 +1576,7 @@ impl AgentDriver {
                                 service_tier: _,
                                 parent,
                                 events,
+                                begun: _,
                                 result,
                             }) => {
                                 queued_turns.push_back(queued_prompt(
@@ -2572,9 +2578,18 @@ async fn accept_execution_command(
         prompt,
         events,
         execution_operation: None,
+        begun,
         ..
     } = &command
     {
+        if let Some(begun) = begun
+            && let Err(error) = begun().await
+        {
+            if let Command::Prompt { result, .. } = command {
+                drop(result.send(Err(error)));
+            }
+            return None;
+        }
         if let Err(error) = execution
             .accepted_input(events, prompt, "prompt", None)
             .await
@@ -2597,6 +2612,7 @@ async fn accept_execution_command(
         service_tier,
         parent,
         events,
+        mut begun,
         result,
     } = command
     else {
@@ -2627,6 +2643,13 @@ async fn accept_execution_command(
     };
     match admission {
         Ok((operation_id, AdmittedExecution::Execute)) => {
+            if let Some(begun) = begun.take()
+                && let Err(error) = begun().await
+            {
+                execution.release_claim(&operation_id).await;
+                drop(accepted.send(Err(error)));
+                return None;
+            }
             if let Err(error) = execution
                 .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
                 .await
@@ -2651,10 +2674,18 @@ async fn accept_execution_command(
                 service_tier,
                 parent,
                 events,
+                begun: None,
                 result,
             })
         }
         Ok((operation_id, AdmittedExecution::Resume)) => {
+            if let Some(begun) = begun.take()
+                && let Err(error) = begun().await
+            {
+                execution.release_claim(&operation_id).await;
+                drop(accepted.send(Err(error)));
+                return None;
+            }
             if let Err(error) = execution
                 .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
                 .await
@@ -2675,6 +2706,7 @@ async fn accept_execution_command(
                 service_tier,
                 parent,
                 events,
+                begun: None,
                 result,
             })
         }
@@ -2807,6 +2839,7 @@ async fn accept_idle_route(
             service_tier: None,
             parent,
             events,
+            begun: None,
             result: turn_result,
         });
     }
@@ -2846,6 +2879,7 @@ async fn accept_idle_route(
                 service_tier: None,
                 parent,
                 events,
+                begun: None,
                 result: turn_result,
             })
         }
@@ -2872,6 +2906,7 @@ async fn accept_idle_route(
                 service_tier: None,
                 parent,
                 events,
+                begun: None,
                 result: turn_result,
             })
         }

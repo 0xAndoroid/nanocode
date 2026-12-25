@@ -164,6 +164,7 @@ impl LifecycleBackend for LocalLifecycle {
                     service_tier: None,
                     parent,
                     events: EventSink::from_publisher(request.events),
+                    begun: request.begun,
                     result,
                 })
                 .await

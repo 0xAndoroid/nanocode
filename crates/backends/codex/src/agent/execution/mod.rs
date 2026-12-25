@@ -1034,12 +1034,20 @@ impl ExecutionSteps {
         self.policy.facts()
     }
 
-    pub(crate) async fn resumes_from_facts(&self) -> Result<bool> {
-        Ok(self
-            .policy
+    pub(crate) async fn facts_continuation(
+        &self,
+    ) -> Result<Option<Option<crate::durability::FactsContinuation>>> {
+        self.policy
             .continuation(self.operation_id.clone())
             .await?
-            .is_some())
+            .map(|saved| {
+                if saved.state_json.is_empty() {
+                    Ok(None)
+                } else {
+                    decode(&saved.state_json).map(Some)
+                }
+            })
+            .transpose()
     }
 
     pub(crate) async fn continuation<T: DeserializeOwned>(

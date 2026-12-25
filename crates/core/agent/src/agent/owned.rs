@@ -308,12 +308,10 @@ impl Shared {
         if !prompt.cancel_on_admission {
             return backend.route(prompt).await;
         }
-        let begun = prompt.begun.take();
-        let turn = backend.submit(prompt).await?;
-        if let Some(begun) = begun {
-            begun().await?;
-        }
-        Ok(BackendPromptRoute::Started(turn))
+        backend
+            .submit(prompt)
+            .await
+            .map(BackendPromptRoute::Started)
     }
 }
 
@@ -359,6 +357,9 @@ impl DurableTurns for OwnedTurns {
     }
     fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>> {
         self.current().queue(request_id, prompt)
+    }
+    fn start(&self, request_id: String) -> BackendFuture<Result<()>> {
+        self.current().start(request_id)
     }
     fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>> {
         self.current().routed(request_id, started)

@@ -18,7 +18,7 @@ pub(super) fn resume_turn<'a>(
             {
                 None
             }
-            Some(turns) => match super::begun(turns, &id, &prompt, false).await? {
+            Some(turns) => match super::begun(turns, &id, &prompt, true).await? {
                 super::Begun::Run(turns, id) => Some((turns, id)),
                 super::Begun::AlreadyFinished(_) => return Ok(()),
             },
@@ -26,6 +26,10 @@ pub(super) fn resume_turn<'a>(
         };
         let (events, _turn_events) = this.events.mirrored_channel();
         let events = events.with_turn_id(id.clone());
+        let begun = durable.as_ref().map(|(turns, id)| {
+            let (turns, id) = (Arc::clone(turns), id.clone());
+            Arc::new(move || turns.start(id.clone())) as super::super::backend::TurnBegun
+        });
         let submitted = this
             .backend
             .submit(BackendPrompt {
@@ -35,7 +39,7 @@ pub(super) fn resume_turn<'a>(
                 carried_steers: Vec::new(),
                 cancel_on_admission: false,
                 events,
-                begun: None,
+                begun,
             })
             .await;
         let turn = match submitted {

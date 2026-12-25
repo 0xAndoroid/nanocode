@@ -834,3 +834,77 @@ fn context_prefix_keeps_effect_result_and_gate_log_tool_result_raw() {
         );
     });
 }
+
+#[test]
+fn refused_second_prompt_leaves_running_turn_alone() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let tool = Arc::new(HeldTool::default());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut cfg = config(move |_| {
+            if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Some(tool_calls(&["call-1"]));
+            }
+            Some(answer("done"))
+        });
+        cfg.auto_compact_window = None;
+        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()], session_context());
+        let log = gates(store.clone());
+        let (agent, _) = open(cfg, log.clone()).await;
+
+        let running = agent
+            .prompt(PromptRequest::new("first").request_id("mark-during"))
+            .await
+            .unwrap();
+        tool.started.wait().await;
+
+        let second = agent
+            .prompt(PromptRequest::new("second").request_id("refused-second"))
+            .await;
+        let err = second
+            .err()
+            .expect("second prompt must be refused while running");
+        assert!(
+            err.to_string()
+                .contains("another Pi turn is already running"),
+            "unexpected error: {err}"
+        );
+
+        let compact_err = agent
+            .compact()
+            .await
+            .expect_err("compact must be refused while running");
+        assert!(
+            compact_err
+                .to_string()
+                .contains("another Pi turn is already running"),
+            "unexpected compact error: {compact_err}"
+        );
+
+        tool.release.fire();
+        assert_eq!(running.await.unwrap().final_message, "done");
+
+        let after = agent
+            .prompt(PromptRequest::new("third").request_id("after"))
+            .await
+            .unwrap();
+        assert_eq!(after.await.unwrap().final_message, "done");
+
+        let replay = nanocode_durability::facts::FactLog::replay(&*log)
+            .await
+            .unwrap();
+        let turns = replay.prompt_turns();
+        assert_eq!(
+            turns
+                .iter()
+                .map(|t| (t.request_id.as_str(), t.finished))
+                .collect::<Vec<_>>(),
+            vec![("mark-during", true), ("after", true)],
+            "prompt_turns corrupted: {turns:?}"
+        );
+
+        Folded::<PiFold>::rewind(&*log, "after", PiFold::rewound)
+            .await
+            .expect("rewind to later turn must succeed");
+    });
+}

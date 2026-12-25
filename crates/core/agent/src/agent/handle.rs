@@ -1199,7 +1199,7 @@ impl Agent {
         let admitted_id = request_id.clone();
         let (request, key, _, resuming) = self.admit(admitted_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
+            (Some(turns), Some(id)) => match begun(turns, id, &prompt, true).await? {
                 Begun::Run(turns, id) => Some((turns, id)),
                 Begun::AlreadyFinished(stored) => {
                     self.requests.clear_cancelled(id);
@@ -1250,6 +1250,10 @@ impl Agent {
         let (events, event_stream) = self.events.turn_channel(gate.clone());
         let events = events.with_turn_id(turn_id.clone());
         let (prompt, claimed) = self.claim_seed(prompt).await?;
+        let begun = durable.as_ref().map(|(turns, id)| {
+            let (turns, id) = (Arc::clone(turns), id.clone());
+            Arc::new(move || turns.start(id.clone())) as super::backend::TurnBegun
+        });
         let submitted = self
             .backend
             .submit(BackendPrompt {
@@ -1259,7 +1263,7 @@ impl Agent {
                 carried_steers,
                 cancel_on_admission,
                 events,
-                begun: None,
+                begun,
             })
             .await;
         drop(resuming);
@@ -1385,7 +1389,7 @@ impl Agent {
                 None
             }
             (Some(turns), Some(id)) => Some((
-                running(turns, &self.requests, id, &prompt, !submit_directly).await?,
+                running(turns, &self.requests, id, &prompt, true).await?,
                 !submit_directly,
             )),
             _ => None,
@@ -1399,7 +1403,11 @@ impl Agent {
                 let (turns, id) = (Arc::clone(turns), id.clone());
                 Some(Arc::new(move || turns.routed(id.clone(), true)) as super::backend::TurnBegun)
             }
-            _ => None,
+            Some(((turns, id), false)) => {
+                let (turns, id) = (Arc::clone(turns), id.clone());
+                Some(Arc::new(move || turns.start(id.clone())) as super::backend::TurnBegun)
+            }
+            None => None,
         };
         let prompt = BackendPrompt {
             key,

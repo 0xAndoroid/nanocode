@@ -3208,17 +3208,25 @@ impl Inner {
         }
     }
 
-    fn start_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<BackendTurn> {
+    fn abort_start(&self) {
+        self.active.set(None);
+        self.busy.store(false, Ordering::Release);
+    }
+
+    fn start_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<(BackendTurn, bool)> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
         if prompt.cancel_on_admission
             && crate::sim::mutated(crate::sim::Mutation::CancelAdmissionCorruptsState)
         {
-            return Ok(BackendTurn {
-                request_id: prompt.request_id,
-                result: Box::pin(async { Err(NanocodeError::TurnCancelled) }),
-            });
+            return Ok((
+                BackendTurn {
+                    request_id: prompt.request_id,
+                    result: Box::pin(async { Err(NanocodeError::TurnCancelled) }),
+                },
+                false,
+            ));
         }
         if self
             .busy
@@ -3229,29 +3237,32 @@ impl Inner {
                 let events = prompt.events;
                 let model = self.model_name().to_owned();
                 let transport = self.provider_kind().transport_label();
-                return Ok(BackendTurn {
-                    request_id: prompt.request_id,
-                    result: Box::pin(async move {
-                        emit_event(
-                            &events,
-                            AgentEventKind::RunError,
-                            json!({ "message": NanocodeError::TurnCancelled.to_string() }),
-                        );
-                        emit_event(
-                            &events,
-                            AgentEventKind::RunFailed,
-                            json!({
-                                "status": "cancelled",
-                                "reason_code": NanocodeError::TurnCancelled.failure_reason(),
-                                "model": model,
-                                "transport": transport,
-                                "orchestration": FAMILY,
-                                "duration_ns": 0_u64,
-                            }),
-                        );
-                        Err(NanocodeError::TurnCancelled)
-                    }),
-                });
+                return Ok((
+                    BackendTurn {
+                        request_id: prompt.request_id,
+                        result: Box::pin(async move {
+                            emit_event(
+                                &events,
+                                AgentEventKind::RunError,
+                                json!({ "message": NanocodeError::TurnCancelled.to_string() }),
+                            );
+                            emit_event(
+                                &events,
+                                AgentEventKind::RunFailed,
+                                json!({
+                                    "status": "cancelled",
+                                    "reason_code": NanocodeError::TurnCancelled.failure_reason(),
+                                    "model": model,
+                                    "transport": transport,
+                                    "orchestration": FAMILY,
+                                    "duration_ns": 0_u64,
+                                }),
+                            );
+                            Err(NanocodeError::TurnCancelled)
+                        }),
+                    },
+                    false,
+                ));
             }
             return Err(NanocodeError::InvalidRequest(
                 "another Pi turn is already running".into(),
@@ -3275,10 +3286,13 @@ impl Inner {
             self.busy.store(false, Ordering::Release);
             outcome
         };
-        Ok(BackendTurn {
-            request_id,
-            result: Box::pin(fut),
-        })
+        Ok((
+            BackendTurn {
+                request_id,
+                result: Box::pin(fut),
+            },
+            true,
+        ))
     }
 }
 
@@ -3322,7 +3336,18 @@ impl LifecycleBackend for Driver {
 
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.start_turn(prompt).map(spawned) })
+        Box::pin(async move {
+            let begun = prompt.begun.clone();
+            let (turn, claimed) = Arc::clone(&inner).start_turn(prompt)?;
+            if claimed
+                && let Some(begun) = begun
+                && let Err(error) = begun().await
+            {
+                inner.abort_start();
+                return Err(error);
+            }
+            Ok(spawned(turn))
+        })
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
@@ -3346,9 +3371,13 @@ impl LifecycleBackend for Driver {
                 return Ok(BackendPromptRoute::Steered);
             }
             let begun = prompt.begun.clone();
-            let turn = inner.start_turn(prompt)?;
-            if let Some(begun) = begun {
-                begun().await?;
+            let (turn, claimed) = Arc::clone(&inner).start_turn(prompt)?;
+            if claimed
+                && let Some(begun) = begun
+                && let Err(error) = begun().await
+            {
+                inner.abort_start();
+                return Err(error);
             }
             Ok(BackendPromptRoute::Started(spawned(turn)))
         })

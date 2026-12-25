@@ -589,7 +589,15 @@ impl LifecycleBackend for RemoteBackend {
                 })
             });
         }
-        self.start(prompt)
+        let begun = prompt.begun.clone();
+        let turn = self.start(prompt);
+        Box::pin(async move {
+            let turn = turn.await?;
+            if let Some(begun) = begun {
+                begun().await?;
+            }
+            Ok(turn)
+        })
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {

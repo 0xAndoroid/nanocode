@@ -68,9 +68,14 @@ pub(super) fn compact(
     })
 }
 
-pub(super) fn submit(
+pub(super) fn submit(this: &Driver, request: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
+    submit_with(this, request, false)
+}
+
+fn submit_with(
     this: &Driver,
     mut request: BackendPrompt,
+    routed: bool,
 ) -> BackendFuture<Result<BackendTurn>> {
     let state = this.state.clone();
     let parent = nanocode_trace::Span::current();
@@ -94,7 +99,7 @@ pub(super) fn submit(
             let admitted = Arc::clone(&state);
             let result = state
                 .session()
-                .admit(move || Box::pin(admit_prompt(admitted, request)))
+                .admit(move || Box::pin(admit_prompt(admitted, request, routed)))
                 .await
                 .and_then(std::convert::identity)
                 .map(AdmittedTurn::turn);
@@ -106,7 +111,11 @@ pub(super) fn submit(
     })
 }
 
-async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<AdmittedTurn> {
+async fn admit_prompt(
+    state: Arc<State>,
+    mut request: BackendPrompt,
+    routed: bool,
+) -> Result<AdmittedTurn> {
     if state.life.stopped() {
         return Err(NanocodeError::AgentStopped);
     }
@@ -157,6 +166,17 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
                 {
                     terminal = Some(Err(NanocodeError::TurnCancelled));
                 } else if blocked && state.local_blocker(order) {
+                    if !routed
+                        && let Some(begun) = request.begun.take()
+                        && let Err(error) = begun().await
+                    {
+                        if automatic {
+                            retire_unstarted(policy.as_ref(), id).await;
+                        } else {
+                            let _ = policy.release(id).await;
+                        }
+                        return Err(error);
+                    }
                     return Ok(defer_turn(
                         state.clone(),
                         policy,
@@ -212,6 +232,12 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
             request_id: Some(id),
             result: TurnSettled::Ready(result),
         });
+    }
+    if let Some(begun) = request.begun.take()
+        && let Err(error) = begun().await
+    {
+        fail_begun(&state, policy.as_ref(), id, &error).await;
+        return Err(error);
     }
     let (prompt, resolution) = match crate::prompt::freeze_admitted(
         request.prompt,
@@ -292,7 +318,7 @@ pub(super) fn route(
     let state = this.state.clone();
     let mut prompt = request.prompt.clone();
     let request_id = request.request_id.clone();
-    let start = this.submit(request);
+    let start = submit_with(this, request, true);
     Box::pin(async move {
         state.store_prompt_images(&mut prompt).await?;
         if state.life.stopped() {

@@ -437,6 +437,8 @@ pub trait DurableTurns: Send + Sync {
 
     fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>>;
 
+    fn start(&self, request_id: String) -> BackendFuture<Result<()>>;
+
     fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>>;
 
     fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>>;

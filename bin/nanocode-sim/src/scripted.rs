@@ -501,8 +501,15 @@ impl LifecycleBackend for ScriptedBackend {
     }
 
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
+        let begun = prompt.begun.clone();
         let started = self.start(prompt);
-        Box::pin(async move { started })
+        Box::pin(async move {
+            let turn = started?;
+            if let Some(begun) = begun {
+                begun().await?;
+            }
+            Ok(turn)
+        })
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {

@@ -2863,6 +2863,16 @@ impl DurableTurns for GateTurns {
         Box::pin(async move { admitted(&log, request_id, prompt, false).await })
     }
 
+    fn start(&self, request_id: String) -> BackendFuture<nanocode_agent_core::Result<()>> {
+        let log = Arc::clone(&self.log);
+        Box::pin(async move {
+            TurnLog::start(&*log, &request_id)
+                .await
+                .map(drop)
+                .map_err(turn_error)
+        })
+    }
+
     fn routed(
         &self,
         request_id: String,
