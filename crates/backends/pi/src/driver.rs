@@ -1800,6 +1800,21 @@ impl Inner {
         }
     }
 
+    async fn occupy_unless_turn(&self) -> Option<Installing<'_>> {
+        let mut occupant = self.occupant.subscribe();
+        loop {
+            if let Some(installing) = self.try_occupy() {
+                return Some(installing);
+            }
+            if *occupant.borrow() == Occupant::Turn {
+                return None;
+            }
+            if occupant.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
     async fn install_idle(&self) -> Result<()> {
         if !self.compactor.is_ready() {
             return Ok(());
@@ -1902,14 +1917,19 @@ impl Inner {
     }
 
     async fn persist_checkpoint(&self) -> Result<()> {
-        self.persist_checkpoint_with(None).await
+        self.persist_checkpoint_with(None, None).await
     }
 
-    async fn persist_checkpoint_with(&self, completed: Option<usize>) -> Result<()> {
+    async fn persist_checkpoint_with(
+        &self,
+        completed: Option<usize>,
+        appended: Option<PiMessage>,
+    ) -> Result<()> {
         let Some(durable) = &self.config.durable else {
             return Ok(());
         };
         let mut payload = self.checkpoint_payload().await?;
+        payload.messages.extend(appended);
         if let Some(len) = completed {
             payload.completed = Some(ForkBoundary::Prefix(len));
             payload.steps.completed_context_step = payload.steps.context_step;
@@ -1919,6 +1939,29 @@ impl Inner {
             .commit_checkpoint(encoded)
             .await
             .map_err(agent_error)
+    }
+
+    async fn append_message(&self, content: Vec<PiContent>) -> Result<()> {
+        let _idle = self.occupy_unless_turn().await;
+        let message = PiMessage::User {
+            content: content.clone(),
+        };
+        let publish = || self.messages.update(|live| live.push(message.clone()));
+        if self.config.fact_log.is_none() {
+            self.persist_checkpoint_with(None, Some(message.clone()))
+                .await?;
+            publish();
+            return Ok(());
+        }
+        let joins_turn = !crate::sim::mutated(crate::sim::Mutation::ResumeDropsDeveloperMessage)
+            && self
+                .append_standalone_pi_decision(PiDecision::UserMessage { content })
+                .await?;
+        publish();
+        if joins_turn {
+            self.acknowledge_input().await?;
+        }
+        self.persist_checkpoint().await
     }
 
     async fn commit_pi_fact(&self, fact: OwnedFact<PiDecision>) -> Result<Option<u64>> {
@@ -1989,8 +2032,15 @@ impl Inner {
     }
 
     async fn commit_standalone_pi_decision(&self, decision: PiDecision) -> Result<()> {
+        match self.append_standalone_pi_decision(decision).await? {
+            true => self.acknowledge_input().await,
+            false => Ok(()),
+        }
+    }
+
+    async fn append_standalone_pi_decision(&self, decision: PiDecision) -> Result<bool> {
         let Some(log) = &self.config.fact_log else {
-            return Ok(());
+            return Ok(false);
         };
         let null = serde_json::value::to_raw_value(&Value::Null)
             .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
@@ -2034,10 +2084,7 @@ impl Inner {
         let updated = committed.map_err(|error| agent_error(error.into()))?;
         let open = updated.state().holds_open_turn();
         self.folded.set(Some(updated));
-        match open {
-            true => self.acknowledge_input().await,
-            false => Ok(()),
-        }
+        Ok(open)
     }
 
     async fn replace(
@@ -3057,7 +3104,7 @@ impl Inner {
             && self.config.fact_log.is_none())
         .then_some(messages.len());
         self.messages.set(messages);
-        self.persist_checkpoint_with(completed).await?;
+        self.persist_checkpoint_with(completed, None).await?;
         if let Some(len) = completed {
             self.steps
                 .update(|steps| steps.completed_context_step = steps.context_step);
@@ -3747,18 +3794,7 @@ impl LifecycleBackend for Driver {
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let content = vec![PiContent::Text { text }];
-            inner.messages.update(|messages| {
-                messages.push(PiMessage::User {
-                    content: content.clone(),
-                });
-            });
-            if !crate::sim::mutated(crate::sim::Mutation::ResumeDropsDeveloperMessage) {
-                inner
-                    .commit_standalone_pi_decision(PiDecision::UserMessage { content })
-                    .await?;
-            }
-            inner.persist_checkpoint().await?;
+            inner.append_message(vec![PiContent::Text { text }]).await?;
             Ok(AgentSessionContext::from_backend(
                 inner.config.workspace.to_string_lossy().into_owned(),
                 Vec::new(),

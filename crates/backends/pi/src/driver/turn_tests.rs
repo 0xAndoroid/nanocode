@@ -2,10 +2,14 @@ use super::*;
 use crate::{PiExtract, PiHarness};
 use nanocode_agent::{GateTurns, PromptRequest, TurnControl, TurnLog, TurnState};
 use nanocode_agent_core::backend::{BackendRuntime, CrossHarnessOnly, DurableTurns};
+use nanocode_durability::StoreFuture;
 use nanocode_durability::facts::commit_fact;
 use nanocode_executor::Builder;
-use nanocode_gatelog::{Codec, MemoryGates, Session, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFactLog, Policy, Tools, Window};
+use nanocode_gatelog::{
+    ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Head, LiveSink, MemoryGates,
+    Session, ThinkingRetention, Tip,
+};
+use nanocode_gates::{GateConfig, GateFactLog, Policy, SharedGates, Tools, Window};
 use nanocode_http::StatusCode;
 use nanocode_http::layer::{BoxFuture, Error, Request, Response};
 use nanocode_sync::{FutureExt, Slot, stream};
@@ -106,7 +110,7 @@ impl Tools for NoTools {
     }
 }
 
-fn gates(store: Arc<MemoryGates>) -> Arc<GateFactLog> {
+fn gates(store: SharedGates) -> Arc<GateFactLog> {
     let config = GateConfig {
         store,
         policy: Policy {
@@ -140,7 +144,12 @@ async fn new_format(log: &GateFactLog) -> Folded<PiFold> {
     }
 }
 
-async fn open(mut cfg: DriverConfig, log: Arc<GateFactLog>) -> (Agent, GateTurns) {
+async fn open(cfg: DriverConfig, log: Arc<GateFactLog>) -> (Agent, GateTurns) {
+    let (_, agent, turns) = open_driver(cfg, log).await;
+    (agent, turns)
+}
+
+async fn open_driver(mut cfg: DriverConfig, log: Arc<GateFactLog>) -> (Driver, Agent, GateTurns) {
     let folded = new_format(&log).await;
     let turns = GateTurns::open(log.clone(), "session")
         .await
@@ -152,10 +161,11 @@ async fn open(mut cfg: DriverConfig, log: Arc<GateFactLog>) -> (Agent, GateTurns
     cfg.fact_log = Some(log);
     let (runtime, _) = BackendRuntime::new("session");
     cfg.events = runtime.events();
+    let driver = Driver::new(cfg);
     let agent = runtime
-        .bind(Driver::new(cfg))
+        .bind(driver.clone())
         .with_durable_turns(Arc::new(turns.clone()));
-    (agent, turns)
+    (driver, agent, turns)
 }
 
 async fn interrupted(stop: &str, outputs: u32, nudges: u32) -> Arc<GateFactLog> {
@@ -1524,5 +1534,137 @@ fn same_id_retry_during_heal_returns() {
             .unwrap()
             .expect("second turn record");
         assert_eq!(second_record.state, nanocode_agent::TurnState::Completed);
+    });
+}
+
+#[derive(Default)]
+struct HeldAppend {
+    entered: Signal,
+    release: Signal,
+}
+
+#[derive(Default)]
+struct StagedGates {
+    gates: Arc<MemoryGates>,
+    hold: Slot<Arc<HeldAppend>>,
+    refuse: Slot<()>,
+}
+
+type Stored<T> = std::result::Result<T, StoreError>;
+
+impl GateStore for StagedGates {
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Stored<Head>> {
+        self.gates.claim(session)
+    }
+
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Stored<Option<Tip>>> {
+        self.gates.tip(session)
+    }
+
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, std::result::Result<Head, GateError>> {
+        Box::pin(async move {
+            if self.refuse.take().is_some() {
+                let refused = StoreError::NotCommitted("the store refused the gate".into());
+                return Err(GateError::Backend(refused));
+            }
+            if let Some(held) = self.hold.take() {
+                held.entered.fire();
+                held.release.wait().await;
+            }
+            self.gates.append(session, head, gate).await
+        })
+    }
+
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Stored<Head>> {
+        self.gates.live(session, sink)
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Stored<()>> {
+        self.gates.chunks(session, keys, sink)
+    }
+
+    fn template<'a>(&'a self, digest: &'a Hash) -> StoreFuture<'a, Stored<Option<Vec<u8>>>> {
+        self.gates.template(digest)
+    }
+
+    fn put_template<'a>(&'a self, digest: &'a Hash, body: &'a [u8]) -> StoreFuture<'a, Stored<()>> {
+        self.gates.put_template(digest, body)
+    }
+}
+
+const NOTICE: &str = "Runner hand linux connected";
+
+fn notices(messages: &[PiMessage]) -> usize {
+    let notice = PiMessage::user_text(NOTICE);
+    messages
+        .iter()
+        .filter(|message| **message == notice)
+        .count()
+}
+
+#[test]
+fn a_notice_during_an_idle_install_stays_in_the_live_history() {
+    run(async {
+        let store = Arc::new(StagedGates::default());
+        let mut cfg = config(|body| Some(answer(if summary(body) { "condensed" } else { "ok" })));
+        cfg.auto_compact_window = None;
+        let log = gates(store.clone());
+        let (driver, agent, _) = open_driver(cfg, log.clone()).await;
+        for prompt in [large(), "recent".into()] {
+            agent.prompt(prompt).await.unwrap().await.unwrap();
+        }
+
+        let install = Arc::new(HeldAppend::default());
+        store.hold.put(install.clone());
+        let ticket = agent.begin_compaction(None).await.unwrap().unwrap();
+        install.entered.wait().await;
+        let notice = || driver.append_developer_notice(NOTICE.into(), Some("Runner".into()));
+        let (appended, ()) = nanocode_sync::future::join(notice(), async {
+            YieldOnce(false).await;
+            install.release.fire();
+        })
+        .await;
+        assert!(appended.unwrap());
+        assert!(ticket.receipt().await.installed().is_some());
+
+        let folded = fold_facts::<PiFold>(&*log).await.unwrap();
+        assert_eq!(notices(&folded.state().messages), 1);
+        assert_eq!(*driver.inner.messages.get(), folded.state().messages);
+        assert!(!notice().await.unwrap());
+    });
+}
+
+#[test]
+fn a_refused_notice_is_not_live_and_a_retry_writes_it() {
+    run(async {
+        let store = Arc::new(StagedGates::default());
+        let mut cfg = config(|_| Some(answer("ok")));
+        cfg.auto_compact_window = None;
+        let log = gates(store.clone());
+        let (driver, agent, _) = open_driver(cfg, log.clone()).await;
+        agent.prompt("first").await.unwrap().await.unwrap();
+
+        store.refuse.put(());
+        let notice = || driver.append_developer_notice(NOTICE.into(), Some("Runner".into()));
+        assert!(notice().await.is_err());
+        assert_eq!(notices(&driver.inner.messages.get()), 0);
+        assert!(notice().await.unwrap());
+        let folded = fold_facts::<PiFold>(&*log).await.unwrap();
+        assert_eq!(notices(&folded.state().messages), 1);
+        assert_eq!(*driver.inner.messages.get(), folded.state().messages);
     });
 }
