@@ -149,10 +149,11 @@ pub enum AntigravityMutation {
     CompactionRejectedUsageDropped,
     RequestBudgetIgnored,
     BudgetExhaustedRetryable,
+    FactsPersistAdvances,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 75] = [
+    const ALL: [Self; 76] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -228,6 +229,7 @@ impl AntigravityMutation {
         Self::CompactionRejectedUsageDropped,
         Self::RequestBudgetIgnored,
         Self::BudgetExhaustedRetryable,
+        Self::FactsPersistAdvances,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -313,6 +315,7 @@ impl AntigravityMutation {
             Self::CompactionRejectedUsageDropped => "antigravity_compaction_rejected_usage_dropped",
             Self::RequestBudgetIgnored => "antigravity_request_budget_ignored",
             Self::BudgetExhaustedRetryable => "antigravity_budget_exhausted_retryable",
+            Self::FactsPersistAdvances => "antigravity_facts_persist_advances",
         }
     }
 
@@ -335,6 +338,7 @@ impl AntigravityMutation {
             Self::CompactionRejectedUsageDropped => Production::CompactionRejectedUsageDropped,
             Self::RequestBudgetIgnored => Production::RequestBudgetIgnored,
             Self::BudgetExhaustedRetryable => Production::BudgetExhaustedRetryable,
+            Self::FactsPersistAdvances => Production::FactsPersistAdvances,
             Self::XhighAsHigh => Production::XhighAsHigh,
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
@@ -511,7 +515,8 @@ impl AntigravityMutation {
             | Self::CompactionUsageUncounted
             | Self::CompactionRejectedUsageDropped
             | Self::RequestBudgetIgnored
-            | Self::BudgetExhaustedRetryable => Types::None,
+            | Self::BudgetExhaustedRetryable
+            | Self::FactsPersistAdvances => Types::None,
         }
     }
 

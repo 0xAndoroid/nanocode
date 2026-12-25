@@ -547,6 +547,9 @@ impl Inner {
 
     pub(crate) async fn persist(&self, state: &State) -> Result<()> {
         self.save(state);
+        if self.facts_only() && !crate::sim::mutated(crate::sim::Mutation::FactsPersistAdvances) {
+            return Ok(());
+        }
         let (Some(durable), Some(operation)) = (&self.config.durable, &state.operation) else {
             return Ok(());
         };

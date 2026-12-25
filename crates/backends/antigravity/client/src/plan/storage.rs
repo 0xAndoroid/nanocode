@@ -21,7 +21,7 @@ pub trait PlanStorage: Send + Sync {
 #[derive(Clone)]
 pub struct PlanStore {
     path: PathBuf,
-    storage: Arc<dyn PlanStorage>,
+    storage: Option<Arc<dyn PlanStorage>>,
 }
 
 impl fmt::Debug for PlanStore {
@@ -36,14 +36,29 @@ impl PlanStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            storage: Arc::new(FileStorage),
+            storage: None,
         }
     }
 
     #[must_use]
     pub fn with_storage(mut self, storage: Arc<dyn PlanStorage>) -> Self {
-        self.storage = storage;
+        self.storage = Some(storage);
         self
+    }
+
+    fn storage(&self) -> &dyn PlanStorage {
+        self.storage.as_deref().unwrap_or(&FileStorage)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) async fn refresh_lock(&self) -> Result<Option<std::fs::File>, String> {
+        if self.storage.is_some() {
+            return Ok(None);
+        }
+        nanocode_home::claim::refresh_lock(self.path.clone())
+            .await
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 
     pub fn locate(
@@ -65,7 +80,7 @@ impl PlanStore {
     }
 
     pub async fn load(&self) -> Result<PlanCredentials, String> {
-        let bytes = self.storage.read(&self.path).await?;
+        let bytes = self.storage().read(&self.path).await?;
         let credentials: PlanCredentials = serde_json::from_slice(&bytes).map_err(|_| {
             "the Google AI plan credentials file is invalid; sign in again".to_owned()
         })?;
@@ -77,25 +92,25 @@ impl PlanStore {
         credentials.validate()?;
         let bytes = serde_json::to_vec(credentials)
             .map_err(|_| "could not encode the Google AI plan credentials")?;
-        self.storage.write(&self.path, bytes).await
+        self.storage().write(&self.path, bytes).await
     }
 
     pub(super) async fn replace(
         &self,
         expected: &PlanCredentials,
-        credentials: &PlanCredentials,
-    ) -> Result<(), String> {
+        credentials: PlanCredentials,
+    ) -> Result<PlanCredentials, String> {
         credentials.validate()?;
-        let bytes = serde_json::to_vec(credentials)
+        let bytes = serde_json::to_vec(&credentials)
             .map_err(|_| "could not encode the Google AI plan credentials")?;
         if self
-            .storage
+            .storage()
             .compare_and_swap(&self.path, expected.clone(), bytes)
             .await?
         {
-            Ok(())
+            Ok(credentials)
         } else {
-            Err("the Google AI plan credentials changed in another session; reload them or sign in again".into())
+            self.load().await
         }
     }
 

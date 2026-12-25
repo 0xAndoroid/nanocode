@@ -227,8 +227,7 @@ async fn post_token(
             })
             .await
             .map_err(|_| {
-                "the Google AI plan token request failed; its outcome is unknown, sign in again"
-                    .to_owned()
+                "the Google AI plan token request failed; its outcome is unknown".to_owned()
             })?;
         let header = |name: &str| {
             response
@@ -246,9 +245,10 @@ async fn post_token(
         let mut stream = response.body;
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            bytes.extend_from_slice(&chunk.map_err(|_| {
-                "the Google AI plan token response was interrupted; sign in again".to_owned()
-            })?);
+            bytes.extend_from_slice(
+                &chunk
+                    .map_err(|_| "the Google AI plan token response was interrupted".to_owned())?,
+            );
         }
         let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| TokenBody {
             error_description: Some(String::from_utf8_lossy(&bytes).trim().to_owned()),
@@ -264,8 +264,7 @@ async fn post_token(
     nanocode_platform::timeout(REQUEST_TIMEOUT, operation)
         .await
         .map_err(|_| {
-            "the Google AI plan token request timed out; its outcome is unknown, sign in again"
-                .to_owned()
+            "the Google AI plan token request timed out; its outcome is unknown".to_owned()
         })?
 }
 
@@ -462,6 +461,17 @@ fn check_id_token(token: Option<&str>, nonce: &str, client_id: &str) -> Result<(
 
 type Pending = Shared<oneshot::Receiver<Result<String, String>>>;
 
+enum RefreshFailure {
+    Refused(String),
+    Unsettled(String),
+}
+
+impl From<String> for RefreshFailure {
+    fn from(error: String) -> Self {
+        Self::Unsettled(error)
+    }
+}
+
 #[derive(Clone)]
 enum TokenState {
     Ready(PlanCredentials),
@@ -471,7 +481,10 @@ enum TokenState {
         previous: PlanCredentials,
         credentials: PlanCredentials,
     },
-    Failed(String),
+    Refused {
+        credentials: PlanCredentials,
+        error: String,
+    },
 }
 
 struct Inner {
@@ -530,22 +543,40 @@ impl PlanAuth {
     }
 
     async fn resolve(&self) -> Result<String, String> {
-        let credentials = match self.inner.state.read(Clone::clone) {
+        let (known, refused) = match self.inner.state.read(Clone::clone) {
             TokenState::Ready(credentials) => {
                 credentials.validate()?;
                 if credentials.fresh() {
                     return Ok(credentials.access_token);
                 }
-                credentials
+                (credentials, None)
             }
-            TokenState::Rejected(credentials) => credentials,
+            TokenState::Rejected(credentials) => (credentials, None),
             TokenState::Unsaved {
                 previous,
                 credentials,
             } => return self.persist(previous, credentials).await,
             TokenState::Refreshing(pending) => return joined(pending).await,
-            TokenState::Failed(error) => return Err(error),
+            TokenState::Refused { credentials, error } => (credentials, Some(error)),
         };
+        let store = self.inner.store.read(Clone::clone);
+        #[cfg(not(target_family = "wasm"))]
+        let lock = match &store {
+            Some(store) => store.refresh_lock().await?,
+            None => None,
+        };
+        let credentials = match &store {
+            Some(store) => store.load().await?,
+            None => known.clone(),
+        };
+        if credentials == known {
+            if let Some(error) = refused {
+                return Err(error);
+            }
+        } else if credentials.fresh() {
+            self.inner.state.set(TokenState::Ready(credentials.clone()));
+            return Ok(credentials.access_token);
+        }
         let (send, receive) = oneshot::channel();
         let pending = receive.shared();
         self.inner
@@ -553,6 +584,8 @@ impl PlanAuth {
             .set(TokenState::Refreshing(pending.clone()));
         let auth = self.clone();
         crate::detach(async move {
+            #[cfg(not(target_family = "wasm"))]
+            let _lock = lock;
             let _ = send.send(auth.renew(credentials).await);
         });
         joined(pending).await
@@ -567,19 +600,25 @@ impl PlanAuth {
                 });
                 self.persist(credentials, refreshed).await
             }
-            Err(error) => {
-                if error.contains("invalid_grant") || error.contains("sign in again") {
-                    self.inner.state.set(TokenState::Failed(error.clone()));
-                } else {
-                    self.inner.state.set(TokenState::Rejected(credentials));
-                }
+            Err(RefreshFailure::Refused(error)) => {
+                self.inner.state.set(TokenState::Refused {
+                    credentials,
+                    error: error.clone(),
+                });
+                Err(error)
+            }
+            Err(RefreshFailure::Unsettled(error)) => {
+                self.inner.state.set(TokenState::Rejected(credentials));
                 Err(error)
             }
         }
     }
 
-    async fn refresh(&self, credentials: &PlanCredentials) -> Result<PlanCredentials, String> {
-        let dpop = Dpop::load(&credentials.dpop_key)?;
+    async fn refresh(
+        &self,
+        credentials: &PlanCredentials,
+    ) -> Result<PlanCredentials, RefreshFailure> {
+        let dpop = Dpop::load(&credentials.dpop_key).map_err(RefreshFailure::Refused)?;
         let mut nonce = credentials.dpop_nonce.clone();
         let mut iat = None;
         let mut started = now();
@@ -609,12 +648,12 @@ impl PlanAuth {
         else {
             return Err(match body.error.as_deref() {
                 Some(error @ ("invalid_grant" | "unauthorized_client")) => {
-                    sign_in_again(&format!("Google ended it with {error}"))
+                    RefreshFailure::Refused(sign_in_again(&format!("Google ended it with {error}")))
                 }
-                _ => format!(
+                _ => RefreshFailure::Unsettled(format!(
                     "the Google AI plan token refresh failed: {}",
                     body.describe(reply.status)
-                ),
+                )),
             });
         };
         let refreshed = PlanCredentials {
@@ -659,11 +698,12 @@ impl PlanAuth {
         previous: PlanCredentials,
         credentials: PlanCredentials,
     ) -> Result<String, String> {
-        if let Some(store) = self.inner.store.read(Clone::clone) {
-            store.replace(&previous, &credentials).await?;
-        }
-        self.inner.state.set(TokenState::Ready(credentials.clone()));
-        Ok(credentials.access_token)
+        let saved = match self.inner.store.read(Clone::clone) {
+            Some(store) => store.replace(&previous, credentials).await?,
+            None => credentials,
+        };
+        self.inner.state.set(TokenState::Ready(saved.clone()));
+        Ok(saved.access_token)
     }
 
     pub fn invalidate(&self, rejected: &str) {

@@ -1713,7 +1713,7 @@ impl Inner {
                 StepRecovery::Rerun,
             )
         };
-        let begun = match advance {
+        let begun = match advance && !self.facts_only() {
             true => {
                 self.write(state, |continuation| {
                     admit(vec![OwnerWrite::Advance { continuation }])
@@ -1785,7 +1785,7 @@ impl Inner {
             let replayed = self.begin_model(state, &step, index, advance).await?;
             let only_bound = !matches!(replayed, Replayed::None);
             let binds = self.inject_steers(state, turn, index, only_bound).await?;
-            if !binds.is_empty() && !only_bound && !self.facts_only() {
+            if !binds.is_empty() && !only_bound {
                 self.persist(state).await?;
             }
             (replayed, binds)

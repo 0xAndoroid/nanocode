@@ -510,6 +510,7 @@ default_table='
 1 canary_antigravity_nested_pdf_hidden canary:8 --scenario antigravity_durable --mutation antigravity_nested_pdf_hidden
 1 canary_antigravity_request_budget_ignored canary:8 --scenario antigravity_durable --mutation antigravity_request_budget_ignored
 1 canary_antigravity_budget_exhausted_retryable canary:8 --scenario antigravity_durable --mutation antigravity_budget_exhausted_retryable
+1 canary_antigravity_facts_persist_advances canary:8 --scenario antigravity_durable --mutation antigravity_facts_persist_advances
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress

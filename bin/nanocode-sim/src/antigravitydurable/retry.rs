@@ -499,10 +499,137 @@ fn check_model_retries() -> Result<(), String> {
     Ok(())
 }
 
+const TURN_FLIGHT: &str = "turn-flight";
+const SAME_SESSION_TOOL: &str = "retry_tool_step";
+const SAME_SESSION_KV: &str = "0190f5a2-7c1e-7000-8000-0000000a6d11";
+const SAME_SESSION_GATELOG: &str = "0190f5a2-7c1e-7000-8000-0000000a6d12";
+
+#[derive(Default)]
+struct SameSessionWire {
+    calls: AtomicU64,
+    fail_model: AtomicBool,
+    tool_runs: AtomicU64,
+}
+
+struct SameSessionSender(Arc<SameSessionWire>);
+
+impl layer::Sender for SameSessionSender {
+    fn send(
+        &self,
+        _request: layer::Request,
+    ) -> layer::BoxFuture<'_, Result<Response, layer::Error>> {
+        Box::pin(async move {
+            let call = self.0.calls.fetch_add(1, Ordering::AcqRel);
+            if call == 0 {
+                let parts = vec![json!({"functionCall": {"name": SAME_SESSION_TOOL, "args": {}}})];
+                return Ok(model_response(parts, true));
+            }
+            if self.0.fail_model.load(Ordering::Acquire) {
+                return Ok(Response::new(
+                    SERVER_503.status,
+                    HeaderMap::new(),
+                    Box::pin(nanocode_sync::stream::once(async move {
+                        Ok(SERVER_503.body.as_bytes().to_vec())
+                    })),
+                ));
+            }
+            Ok(model_response(vec![json!({"text": DONE})], true))
+        })
+    }
+}
+
+struct SameSessionHandler(Arc<SameSessionWire>);
+
+impl nanocode::FunctionHandler for SameSessionHandler {
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: Value,
+        _context: nanocode::tools::ToolContext<'a>,
+    ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            self.0.tool_runs.fetch_add(1, Ordering::AcqRel);
+            Ok(json!({"ok": true}))
+        })
+    }
+}
+
+async fn run_same_session_retry(media: &Media, store: Store, session: &str) -> Result<u64, String> {
+    let wire = Arc::new(SameSessionWire::default());
+    wire.fail_model.store(true, Ordering::Release);
+    let (session_store, facts) = media.open(store).await?;
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool(nanocode::FunctionTool::new(
+            SAME_SESSION_TOOL,
+            "Run a simulated step",
+            json!({"type": "object", "properties": {}}),
+            Arc::new(SameSessionHandler(Arc::clone(&wire))),
+        ))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let rt = runtime(
+        Arc::new(SameSessionSender(Arc::clone(&wire))),
+        session_store,
+        facts,
+        tools,
+        true,
+    )?;
+    let (agent, events) = rt
+        .spawn()
+        .session_id(session)
+        .build()
+        .await
+        .map_err(|error| format!("same-session retry {store:?} open: {error}"))?;
+    drop(events);
+    let first = agent
+        .prompt(PromptRequest::new(PROMPT).request_id(TURN_FLIGHT))
+        .await
+        .map_err(|error| format!("same-session retry {store:?} first admit: {error}"))?
+        .result()
+        .await;
+    if first.is_ok() {
+        return Err(format!(
+            "same-session retry {store:?}: first attempt succeeded instead of failing on model-2"
+        ));
+    }
+    wire.fail_model.store(false, Ordering::Release);
+    let retried = agent
+        .prompt(PromptRequest::new(PROMPT).request_id(TURN_FLIGHT))
+        .await
+        .map_err(|error| {
+            format!("antigravity_facts_persist_advances: {store:?} retry admit: {error}")
+        })?
+        .result()
+        .await
+        .map_err(|error| {
+            format!("antigravity_facts_persist_advances: {store:?} retry result: {error}")
+        })?;
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("same-session retry {store:?} shutdown: {error}"))?;
+    if retried.final_message != DONE {
+        return Err(format!(
+            "same-session retry {store:?}: expected {DONE:?}, got {:?}",
+            retried.final_message
+        ));
+    }
+    let runs = wire.tool_runs.load(Ordering::Acquire);
+    if runs != 1 {
+        return Err(format!(
+            "same-session retry {store:?}: tool ran {runs} times, expected 1"
+        ));
+    }
+    Ok(wire.calls.load(Ordering::Acquire))
+}
+
 async fn run(clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
     let recover_calls = run_recover(&clock, media).await?;
     let client_calls = check_client_hints(&clock).await?;
-    Ok(recover_calls + client_calls)
+    let kv_calls = run_same_session_retry(media, Store::Kv, SAME_SESSION_KV).await?;
+    let gatelog_calls = run_same_session_retry(media, Store::GateLog, SAME_SESSION_GATELOG).await?;
+    Ok(recover_calls + client_calls + kv_calls + gatelog_calls)
 }
 
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
