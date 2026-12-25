@@ -1346,7 +1346,7 @@ async fn fork_seed(
     use nanocode_gatelog::Outcome;
 
     let inputs = match (family, entries) {
-        (Family::Claude, [splice, Entry::Close(Outcome::Completed)]) => {
+        (Family::Claude, [splice, Entry::Template(_), Entry::Close(Outcome::Completed)]) => {
             std::slice::from_ref(splice)
         }
         (
