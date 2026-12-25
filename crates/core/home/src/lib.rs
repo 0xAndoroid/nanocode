@@ -105,8 +105,6 @@ pub struct SessionSettings {
     pub hidden_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python_environment_note: Option<String>,
-    #[serde(skip)]
-    pub python_binding_allowed: Option<fn(&str) -> bool>,
     pub tool_timeout_max_ms: Option<u64>,
     pub tool_timeout_error: Option<String>,
     pub tool_output_max_chars: Option<usize>,

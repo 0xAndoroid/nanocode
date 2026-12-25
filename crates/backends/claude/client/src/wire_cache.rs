@@ -150,7 +150,7 @@ impl CompactMark {
         }
     }
 
-    fn to_chain(&self) -> Chain {
+    fn into_chain(&self) -> Chain {
         let (read, sent) = self.states();
         Chain {
             at: self.at,
@@ -315,7 +315,7 @@ impl Hashed {
                 .iter()
                 .rev()
                 .find(|mark| mark.at <= shared)
-                .map(CompactMark::to_chain)
+                .map(CompactMark::into_chain)
                 .unwrap_or(Chain {
                     at: 0,
                     read: nanocode_digest::Blake3::default(),
@@ -772,7 +772,7 @@ impl ExternalChunk {
     }
 
     #[must_use]
-    pub const fn from_blob(blob: nanocode_sync::ExternalBlob) -> Self {
+    pub fn from_blob(blob: nanocode_sync::ExternalBlob) -> Self {
         Self {
             id: blob.id(),
             len: blob.len(),
@@ -828,7 +828,7 @@ impl ExternalChunk {
         }
     }
 
-    pub(crate) const fn is_wire_store(&self) -> bool {
+    pub(crate) fn is_wire_store(&self) -> bool {
         matches!(self.source, ExternalChunkSource::Wire(_))
     }
 
@@ -1091,7 +1091,7 @@ impl WireBodySection {
     }
 
     #[must_use]
-    pub const fn len(&self) -> u64 {
+    pub fn len(&self) -> u64 {
         (self.head.len() + self.table.len() + self.ends.len() + self.seed.len()) as u64
             + self.frames_len
     }
@@ -1102,7 +1102,7 @@ impl WireBodySection {
     }
 
     #[must_use]
-    pub const fn parts(&self) -> [u64; 4] {
+    pub fn parts(&self) -> [u64; 4] {
         [
             (self.head.len() + self.table.len()) as u64,
             self.ends.len() as u64,
@@ -1264,8 +1264,8 @@ impl SealedEnds {
             }
             Self::External(blob) => {
                 let bytes = blob.read()?;
-                for &chunk in bytes.as_chunks::<4>().0 {
-                    let end = u32::from_le_bytes(chunk);
+                for chunk in bytes.chunks_exact(4) {
+                    let end = u32::from_le_bytes(chunk.try_into().ok()?);
                     out.extend_from_slice(&(end - start).to_le_bytes());
                     start = end + 1;
                 }
@@ -1294,7 +1294,7 @@ pub(crate) struct CachedBody {
 }
 
 impl CachedBody {
-    const fn total_messages(&self) -> usize {
+    fn total_messages(&self) -> usize {
         self.sealed_messages + self.tail_ranges.len()
     }
 
@@ -2155,7 +2155,7 @@ impl ImageCache {
         &self.sizes
     }
 
-    pub const fn stamp(&self) -> Option<WireStamp> {
+    pub fn stamp(&self) -> Option<WireStamp> {
         self.stamp
     }
 
@@ -2177,7 +2177,7 @@ impl ImageCache {
             .map_or(0, |at| self.non_zero[at].1 as usize)
     }
 
-    pub const fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.total
     }
 }

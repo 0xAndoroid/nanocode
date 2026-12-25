@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 pub const TOOL_DEFINITIONS: &str = include_str!("tools/upstream.json");
 
 const LENGTH: usize = compact_json_length(TOOL_DEFINITIONS);
+const JSON: [u8; LENGTH] = compact_json::<LENGTH>(TOOL_DEFINITIONS);
+static COMPACT: [u8; LENGTH] = JSON;
 
 pub struct Tool {
     pub description: Arc<str>,
@@ -40,32 +42,28 @@ struct Shape {
 
 const ABSENT: Span = Span { start: 0, end: 0 };
 
-struct Compiled {
-    compact: [u8; LENGTH],
-    fields: [Fields; SHAPE.tools],
-    decoded: [u8; SHAPE.decoded_bytes],
-}
+const SHAPE: Shape = scan(&JSON, &mut [], &mut []);
 
-const SHAPE: Shape = scan(&compact_json::<LENGTH>(TOOL_DEFINITIONS), &mut [], &mut []);
+const FIELDS: [Fields; SHAPE.tools] = fields();
 
-static COMPILED: Compiled = compile();
+static DECODED: [u8; SHAPE.decoded_bytes] = decoded();
 
-const fn compile() -> Compiled {
-    let compact = compact_json::<LENGTH>(TOOL_DEFINITIONS);
+const fn fields() -> [Fields; SHAPE.tools] {
     let mut fields = [Fields {
         name: ABSENT,
         description: ABSENT,
         schema: ABSENT,
     }; SHAPE.tools];
-    let mut decoded = [0; SHAPE.decoded_bytes];
-    let shape = scan(&compact, &mut fields, &mut decoded);
+    let shape = scan(&JSON, &mut fields, &mut []);
     assert!(shape.tools == SHAPE.tools);
+    fields
+}
+
+const fn decoded() -> [u8; SHAPE.decoded_bytes] {
+    let mut decoded = [0; SHAPE.decoded_bytes];
+    let shape = scan(&JSON, &mut [], &mut decoded);
     assert!(shape.decoded_bytes == SHAPE.decoded_bytes);
-    Compiled {
-        compact,
-        fields,
-        decoded,
-    }
+    decoded
 }
 
 const fn scan(json: &[u8], fields: &mut [Fields], decoded: &mut [u8]) -> Shape {
@@ -363,13 +361,12 @@ fn text(bytes: &'static [u8], span: Span) -> &'static str {
 pub fn tools() -> &'static [Tool] {
     static TOOLS: OnceLock<Vec<Tool>> = OnceLock::new();
     TOOLS.get_or_init(|| {
-        COMPILED
-            .fields
+        FIELDS
             .iter()
             .map(|fields| Tool {
-                description: text(&COMPILED.decoded, fields.description).into(),
-                name: text(&COMPILED.compact, fields.name),
-                schema: StaticSchema::new(text(&COMPILED.compact, fields.schema).as_bytes()),
+                description: text(&DECODED, fields.description).into(),
+                name: text(&COMPACT, fields.name),
+                schema: StaticSchema::new(text(&COMPACT, fields.schema).as_bytes()),
             })
             .collect()
     })
