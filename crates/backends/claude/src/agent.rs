@@ -8575,7 +8575,14 @@ impl State {
                 template: None,
                 prefix: Some(Arc::clone(&prefix)),
                 settings: self.live_settings.clone(),
-                compaction: ticket.as_ref().map(|(installed, _)| installed.clone()),
+                compaction: ticket
+                    .as_ref()
+                    .map(|(installed, _)| installed.clone())
+                    .or_else(|| {
+                        self.compactor.last_installed().filter(|_| {
+                            !crate::sim::mutated(crate::sim::Mutation::RecoveryForgetsInstall)
+                        })
+                    }),
             };
             Box::pin(self.commit_compaction_cursor(&mut next, &mut candidate, idle, persisted))
                 .await?;

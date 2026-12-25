@@ -74,6 +74,10 @@ const MUTATIONS: &[(&str, Broken)] = &[
         Broken::Claude(Claude::TailRefusalUnread),
     ),
     (
+        "recovery_forgets_install",
+        Broken::Claude(Claude::RecoveryForgetsInstall),
+    ),
+    (
         "rewound_tail_refusal_read",
         Broken::Claude(Claude::RewoundTailRefusalRead),
     ),
@@ -1996,6 +2000,69 @@ fn changed_settings(seed: u64, store: Store) -> Checked<u64> {
     })
 }
 
+fn recovered_behind_install(seed: u64, store: Store) -> Checked<u64> {
+    run(
+        seed,
+        format!("recovered behind an install {store:?}"),
+        |run| {
+            let wire = Wire::new(seed.is_multiple_of(2));
+            let medium = run.medium(store, false);
+            let last = |session: &Session| {
+                session
+                    .agent
+                    .last_compaction()
+                    .map(|last| last.map(|last| last.id.to_string()))
+                    .map_err(|error| format!("last compaction: {error}"))
+            };
+            let installed = run.act("crash", async {
+                let session = open(&wire, &medium, sonnet(), true).await?;
+                session.turn("p0", "").await?;
+                let rendered = Arc::new(Gate::new());
+                rendered.close();
+                let held = Arc::clone(&rendered);
+                let render: RenderInstructions = Box::new(move || {
+                    Box::pin(async move {
+                        held.passed().await;
+                        Ok(RULES_A.to_owned())
+                    })
+                });
+                let ticket = session
+                    .agent
+                    .begin_compaction(None, Some(render))
+                    .await
+                    .map_err(|error| format!("begin: {error}"))?
+                    .ok_or("nothing to compact")?;
+                sleep(REST).await;
+                wire.summary.close();
+                let _turn = session.begun("p1", HUGE).await?;
+                sleep(REST).await;
+                rendered.open();
+                receipt(&ticket, "installed").await?;
+                sleep(REST).await;
+                wire.hangs.store(true, Ordering::Release);
+                wire.summary.open();
+                sleep(REST).await;
+                let paid = wire.paid.load(Ordering::SeqCst);
+                require(paid == 2, || {
+                    format!("an install and a recovery paid for {paid} summaries")
+                })?;
+                last(&session)
+            })?;
+            wire.hangs.store(false, Ordering::Release);
+            run.act("reopen", async {
+                let session = open(&wire, &medium, sonnet(), false).await?;
+                session.turn("p1", HUGE).await?;
+                let found = last(&session)?;
+                require(installed.is_some() && found == installed, || {
+                    format!("the resumed turn reports {found:?}, not the install {installed:?}")
+                })?;
+                session.close().await
+            })?;
+            Ok(wire.calls.get().len() as u64)
+        },
+    )
+}
+
 fn pinned_between_requests(seed: u64, store: Store) -> Checked<u64> {
     run(seed, format!("pinned between requests {store:?}"), |run| {
         let wire = Wire::new(false);
@@ -2213,7 +2280,7 @@ fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 45] = [
+    let cases: [(&str, Checked<u64>); 47] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2312,6 +2379,14 @@ fn run_checks(
         (
             "changed settings gates",
             changed_settings(seed, Store::Gates),
+        ),
+        (
+            "recovered behind an install in gates",
+            recovered_behind_install(seed, Store::Gates),
+        ),
+        (
+            "recovered behind an install in a checkpoint store",
+            recovered_behind_install(seed, Store::Sql),
         ),
         ("changed settings sql", changed_settings(seed, Store::Sql)),
         (
