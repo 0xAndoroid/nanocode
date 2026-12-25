@@ -1791,21 +1791,24 @@ fn unresolved(seed: u64) -> Checked<u64> {
                 "the session runs on after an unresolved install".to_owned()
             })?;
             gates.lost.store(false, Ordering::Release);
-            match session.turn("p1", "").await {
-                Err(_) => Ok(()),
-                Ok(_) => Err("a session ran on after an unresolved install".to_owned()),
-            }
-        })?;
-        run.act("reopen", async {
-            let session = open(&wire, &medium, sonnet(), false).await?;
             session.turn("p1", "").await?;
             session.close().await
         })?;
-        let sent = history(&wire.last(false)?)?;
+        let mut live = history(&wire.last(false)?)?;
         require(
-            sent == ["p0", "re-p0", "p1"] || sent == ["sum", "p1"],
-            || format!("the reopened session carries {sent:?}"),
+            live == ["p0", "re-p0", "p1"] || live == ["sum", "p1"],
+            || format!("the session reopened in its runtime carries {live:?}"),
         )?;
+        run.act("reopen", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            session.turn("p2", "").await?;
+            session.close().await
+        })?;
+        live.extend(["re-p1".to_owned(), "p2".to_owned()]);
+        let sent = history(&wire.last(false)?)?;
+        require(sent == live, || {
+            format!("the reopened session carries {sent:?}, not {live:?}")
+        })?;
         Ok(wire.calls.get().len() as u64)
     })
 }

@@ -826,6 +826,7 @@ impl Harness<'_> {
                 .map_err(|error| format!("claim: {error}"))?;
         }
         let from = wire.calls();
+        let mut asked = format!("turn {index}");
         let text = match compaction {
             Compaction::No => format!("turn {index}"),
             Compaction::NoLong => format!("turn {index} {}", FILLER.repeat(4_000)),
@@ -869,11 +870,9 @@ impl Harness<'_> {
                 .set_auto_compact_token_limit(None)
                 .await
                 .map_err(|error| format!("trigger after turn {index}: {error}"))?;
+            asked = format!("after {index}");
             agent
-                .prompt(
-                    PromptRequest::new(format!("after {index}"))
-                        .request_id(format!("pin-{index}-after")),
-                )
+                .prompt(PromptRequest::new(asked.clone()).request_id(format!("pin-{index}-after")))
                 .await
                 .map_err(|error| format!("turn after {index}: {error}"))?
                 .result()
@@ -895,6 +894,12 @@ impl Harness<'_> {
         let body = wire
             .last()
             .ok_or_else(|| format!("turn {index} sent nothing"))?;
+        let sent = split(backend, &body);
+        if !sent.conversation.contains(&asked) {
+            return Err(format!(
+                "the last request of turn {index} does not carry its prompt"
+            ));
+        }
         agent
             .flush()
             .await
@@ -912,7 +917,7 @@ impl Harness<'_> {
             .shutdown()
             .await
             .map_err(|error| format!("shutdown runtime: {error}"))?;
-        Ok(split(backend, &body))
+        Ok(sent)
     }
 }
 
