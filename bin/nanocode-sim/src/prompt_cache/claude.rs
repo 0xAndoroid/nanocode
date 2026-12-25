@@ -43,6 +43,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     executor::{Clock, Ended, Executor, Task},
+    memory::COMPACT_MARK,
     prompt_cache::{PromptCacheMutation, PromptCacheStats},
     rng::{Rng, fnv},
     sqlstore::SimSql,
@@ -2198,48 +2199,29 @@ fn check_compaction_effort_updates(
     let wires = run_sync(seed, "claude_compaction_effort", &clock, {
         let clock = Arc::clone(&clock);
         async move {
-            let turn_idx = Arc::new(AtomicU64::new(0));
-            let transport = MockTransport::dynamic(&clock, move |idx, req| {
-                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                // Refuse server-side compaction so Automatic falls back to prompt-based compaction
-                if parsed.get("compaction").is_some() {
-                    return ScriptedReply::Sse {
-                        status: 400,
-                        body: json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "compaction parameter is not supported"
-                            }
-                        })
-                        .to_string(),
-                    };
-                }
-                let t = turn_idx.fetch_add(1, Ordering::AcqRel);
-                match t {
-                    0 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text("msg_ce_1", MODEL_OPUS, "t1_ok", 2_000, 32),
-                    },
-                    1 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text("msg_ce_2", MODEL_OPUS, "t2_ok", 18_500, 32),
-                    },
-                    2 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(
-                            "msg_ce_compact",
-                            MODEL_OPUS,
-                            "<summary>compacted history</summary>",
-                            18_600,
-                            40,
-                        ),
-                    },
-                    _ => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(&format!("msg_ce_{idx}"), MODEL_OPUS, "t3_ok", 600, 20),
-                    },
-                }
+            let transport = prompt_compaction_transport(&clock, move |turn, idx| match turn {
+                Some(0) => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_ce_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                },
+                Some(1) => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_ce_2", MODEL_OPUS, "t2_ok", 18_500, 32),
+                },
+                None => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text(
+                        "msg_ce_compact",
+                        MODEL_OPUS,
+                        "<summary>compacted history</summary>",
+                        18_600,
+                        40,
+                    ),
+                },
+                Some(_) => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text(&format!("msg_ce_{idx}"), MODEL_OPUS, "t3_ok", 600, 20),
+                },
             });
 
             let (agent, _events) = Claude::builder(
@@ -2261,6 +2243,7 @@ fn check_compaction_effort_updates(
                 .map_err(|err| format!("set_thinking medium: {err}"))?;
             run_prompt(&agent, PromptRequest::new(format!("ce2-{seed}"))).await?;
             run_prompt(&agent, PromptRequest::new(format!("ce3-{seed}"))).await?;
+            compacted(&agent).await?;
 
             Ok(transport.captured())
         }
@@ -2332,7 +2315,7 @@ const COMPACTION_TOKENS: super::CompactionTokens = super::CompactionTokens {
 
 fn prompt_compaction_transport(
     clock: &Arc<Clock>,
-    reply: impl Fn(u64, usize) -> ScriptedReply + Send + Sync + 'static,
+    reply: impl Fn(Option<u64>, usize) -> ScriptedReply + Send + Sync + 'static,
 ) -> Arc<MockTransport> {
     let turn = Arc::new(AtomicU64::new(0));
     MockTransport::dynamic(clock, move |idx, req| {
@@ -2344,7 +2327,8 @@ fn prompt_compaction_transport(
                 "compaction parameter is not supported",
             );
         }
-        reply(turn.fetch_add(1, Ordering::AcqRel), idx)
+        let turn = (!req.body.contains(COMPACT_MARK)).then(|| turn.fetch_add(1, Ordering::AcqRel));
+        reply(turn, idx)
     })
 }
 
@@ -2358,15 +2342,15 @@ fn check_compaction_usage(
         let clock = Arc::clone(&clock);
         async move {
             let transport = prompt_compaction_transport(&clock, move |turn, idx| match turn {
-                0 => ScriptedReply::Sse {
+                Some(0) => ScriptedReply::Sse {
                     status: 200,
                     body: sse_text("msg_cu_1", MODEL_OPUS, "t1_ok", 2_000, 32),
                 },
-                1 => ScriptedReply::Sse {
+                Some(1) => ScriptedReply::Sse {
                     status: 200,
                     body: sse_text("msg_cu_2", MODEL_OPUS, "t2_ok", 18_500, 32),
                 },
-                2 => ScriptedReply::Sse {
+                None => ScriptedReply::Sse {
                     status: 200,
                     body: sse_text_usage(
                         "msg_cu_compact",
@@ -2381,7 +2365,7 @@ fn check_compaction_usage(
                         40,
                     ),
                 },
-                _ => ScriptedReply::Sse {
+                Some(_) => ScriptedReply::Sse {
                     status: 200,
                     body: sse_text(&format!("msg_cu_{idx}"), MODEL_OPUS, "t3_ok", 600, 20),
                 },
@@ -2424,7 +2408,7 @@ fn check_manual_compaction_rejected_usage(
         let clock = Arc::clone(&clock);
         async move {
             let transport = prompt_compaction_transport(&clock, move |turn, idx| match turn {
-                0 => ScriptedReply::Sse {
+                Some(0) => ScriptedReply::Sse {
                     status: 200,
                     body: sse_text("msg_cr_1", MODEL_OPUS, "t1_ok", 2_000, 32),
                 },
@@ -2490,9 +2474,9 @@ fn check_recovery_usage(
         async move {
             let transport = prompt_compaction_transport(&clock, move |turn, idx| {
                 let body = match turn {
-                    0 => sse_text("msg_ru_1", MODEL_OPUS, "t1_ok", 2_000, 32),
-                    1 => return prompt_too_long(),
-                    2 => sse_text_usage_stop(
+                    Some(0) => sse_text("msg_ru_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                    Some(1) => return prompt_too_long(),
+                    None => sse_text_usage_stop(
                         "msg_ru_compact",
                         MODEL_OPUS,
                         "<summary>compacted history</summary>",
@@ -2505,7 +2489,7 @@ fn check_recovery_usage(
                         40,
                         if rejected { "max_tokens" } else { "end_turn" },
                     ),
-                    _ => sse_text(&format!("msg_ru_{idx}"), MODEL_OPUS, "t2_ok", 600, 20),
+                    Some(_) => sse_text(&format!("msg_ru_{idx}"), MODEL_OPUS, "t2_ok", 600, 20),
                 };
                 ScriptedReply::Sse { status: 200, body }
             });
@@ -2558,49 +2542,25 @@ fn check_compaction_cached_media(
     let wires = run_sync(seed, "claude_compaction_media", &clock, {
         let clock = Arc::clone(&clock);
         async move {
-            let turn_idx = Arc::new(AtomicU64::new(0));
-            let transport = MockTransport::dynamic(&clock, move |idx, req| {
-                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                if parsed.get("compaction").is_some() {
-                    return ScriptedReply::Sse {
-                        status: 400,
-                        body: json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "compaction parameter is not supported"
-                            }
-                        })
-                        .to_string(),
-                    };
-                }
-                let t = turn_idx.fetch_add(1, Ordering::AcqRel);
-                match t {
-                    0 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text("msg_cm_1", MODEL_SONNET, "saw_img", 18_500, 32),
-                    },
-                    1 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(
-                            "msg_cm_compact",
-                            MODEL_SONNET,
-                            "<summary>compacted with image</summary>",
-                            18_600,
-                            40,
-                        ),
-                    },
-                    _ => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(
-                            &format!("msg_cm_{idx}"),
-                            MODEL_SONNET,
-                            "after_img",
-                            600,
-                            20,
-                        ),
-                    },
-                }
+            let transport = prompt_compaction_transport(&clock, move |turn, idx| match turn {
+                Some(0) => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_cm_1", MODEL_SONNET, "saw_img", 18_500, 32),
+                },
+                None => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text(
+                        "msg_cm_compact",
+                        MODEL_SONNET,
+                        "<summary>compacted with image</summary>",
+                        18_600,
+                        40,
+                    ),
+                },
+                Some(_) => ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text(&format!("msg_cm_{idx}"), MODEL_SONNET, "after_img", 600, 20),
+                },
             });
 
             let (agent, _events) = Claude::builder(
@@ -2624,6 +2584,7 @@ fn check_compaction_cached_media(
             ]));
             run_prompt(&agent, prompt1).await?;
             run_prompt(&agent, PromptRequest::new(format!("followup-{seed}"))).await?;
+            compacted(&agent).await?;
 
             Ok(transport.captured())
         }

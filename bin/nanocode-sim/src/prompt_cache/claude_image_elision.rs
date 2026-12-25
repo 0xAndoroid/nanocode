@@ -23,9 +23,9 @@ use serde_json::{Value, json};
 
 use super::{
     MODEL_OPUS, MODEL_SONNET, MockTransport, NoEffects, ScriptedReply, TINY_PNG_DATA_URL,
-    gate_facts, gate_policy, has_cache_marker, messages_contain_text, noise_media, parse_wire,
-    prompt_compaction_transport, record_wires, run_prompt, run_sync, sim_client, sse_text,
-    sse_text_usage_stop, sse_tool_use, sse_tool_uses,
+    compacted, gate_facts, gate_policy, has_cache_marker, messages_contain_text, noise_media,
+    parse_wire, prompt_compaction_transport, record_wires, run_prompt, run_sync, sim_client,
+    sse_text, sse_text_usage_stop, sse_tool_use, sse_tool_uses,
 };
 use crate::{executor::Clock, prompt_cache::PromptCacheStats, rng::fnv};
 
@@ -906,7 +906,7 @@ fn check_request_only_and_compaction(
         let clock = Arc::clone(&clock);
         async move {
             let transport = prompt_compaction_transport(&clock, move |step, idx| match step {
-                0 => ScriptedReply::Sse {
+                Some(0) => ScriptedReply::Sse {
                     status: 200,
                     body: sse_tool_use(
                         "msg_cmp_1",
@@ -917,11 +917,11 @@ fn check_request_only_and_compaction(
                         &json!({ "file_path": "/tmp/compact.png" }),
                     ),
                 },
-                1 => ScriptedReply::Sse {
+                Some(1) => ScriptedReply::Sse {
                     status: 200,
                     body: sse_text("msg_cmp_2", MODEL_SONNET, "saw_img_cmp", 18_500, 32),
                 },
-                2 => ScriptedReply::Sse {
+                None => ScriptedReply::Sse {
                     status: 200,
                     body: sse_text(
                         "msg_cmp_3",
@@ -931,7 +931,7 @@ fn check_request_only_and_compaction(
                         40,
                     ),
                 },
-                _ => ScriptedReply::Sse {
+                Some(_) => ScriptedReply::Sse {
                     status: 200,
                     body: sse_text(
                         &format!("msg_cmp_{idx}"),
@@ -957,6 +957,7 @@ fn check_request_only_and_compaction(
 
             run_prompt(&agent, PromptRequest::new(format!("cmp-t1-{seed}"))).await?;
             run_prompt(&agent, PromptRequest::new(format!("cmp-t2-{seed}"))).await?;
+            compacted(&agent).await?;
             Ok(transport.captured())
         }
     })?;
