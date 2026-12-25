@@ -417,6 +417,7 @@ impl Machine {
         context.pyrepl = Ok(Python {
             worker: PythonWorker {
                 executable: self.python()?,
+                arguments: Vec::new(),
                 lease: PythonLease::Session,
             },
             host: Arc::new(nanocode_process::NativePythonHost),
