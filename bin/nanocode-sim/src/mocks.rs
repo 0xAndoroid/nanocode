@@ -11,7 +11,7 @@ use std::{
 
 use nanocode::{
     Agent, AgentEvents, ClaudeClient, Nanocode, NanocodeError, PromptRequest, Thinking, Tools,
-    Turn,
+    Turn, TurnControl,
     antigravity::GoogleBuilder,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     pi::{AnthropicEndpoint, OpenAiEndpoint, Pi, PiBuilder, PiExtract, PiHarness},
@@ -24,7 +24,7 @@ use nanocode_gatelog::{
 };
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_http::types::{HeaderMap, HeaderValue, StatusCode, header};
-use nanocode_sync::{Atom, Stream};
+use nanocode_sync::{Atom, FutureExt, Stream};
 use serde_json::{Value, json};
 
 use crate::{
@@ -952,5 +952,15 @@ pub fn expect_overflow(
     match seen == expected {
         true => Ok(()),
         false => Err(format!("{what}: saw {seen:?}, not {expected:?}")),
+    }
+}
+
+pub fn stop(turn: TurnControl) {
+    let mut stopped = Box::pin(async move { turn.cancel().await });
+    match stopped.as_mut().now_or_never() {
+        Some(stopped) => stopped.expect("a running turn is cancelled"),
+        None => nanocode_platform::spawn(async move {
+            stopped.await.expect("a running turn is cancelled");
+        }),
     }
 }

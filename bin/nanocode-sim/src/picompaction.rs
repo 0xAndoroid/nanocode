@@ -10,7 +10,7 @@ use std::{
 };
 
 use nanocode::{
-    Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools, Turn,
+    Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools, Turn, TurnControl,
     compaction::{
         CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket, Stale,
         SummaryUsage,
@@ -145,6 +145,7 @@ mutations! {
     DroppedSessionCompacts => "dropped_session_compacts", agent;
     AdmittedTurnUnmarked => "admitted_turn_unmarked", agent;
     TransientRefusalEscapes => "transient_refusal_escapes", agent;
+    StoppedOverflowInstalls => "stopped_overflow_installs", agent;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -175,6 +176,7 @@ struct Wire {
     summaries: Atom<Vec<Value>>,
     summary: Atom<SummaryReply>,
     held_summary: AtomicU64,
+    stop: Slot<TurnControl>,
     input: AtomicU64,
     overflows: AtomicU64,
     refuse_turns: AtomicBool,
@@ -240,6 +242,9 @@ impl Wire {
                 summaries.len() as u64 - 1
             });
             until(|| self.held_summary.load(Ordering::Acquire) != index).await;
+            if let Some(turn) = self.stop.take() {
+                crate::mocks::stop(turn);
+            }
             let text = match *self.summary.get() {
                 SummaryReply::Refused => return Reply::Refused("simulated refusal"),
                 SummaryReply::SecondRefused if index % 2 == 1 => {

@@ -178,10 +178,11 @@ pub enum AntigravityMutation {
     UnfinishedTurnUntyped,
     ResumedTurnMarked,
     InstallCompactsAgain,
+    StoppedOverflowInstalls,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 101] = [
+    const ALL: [Self; 102] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -283,6 +284,7 @@ impl AntigravityMutation {
         Self::UnfinishedTurnUntyped,
         Self::ResumedTurnMarked,
         Self::InstallCompactsAgain,
+        Self::StoppedOverflowInstalls,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -382,6 +384,7 @@ impl AntigravityMutation {
             Self::UnfinishedTurnUntyped => "antigravity_unfinished_turn_untyped",
             Self::ResumedTurnMarked => "antigravity_resumed_turn_marked",
             Self::InstallCompactsAgain => "antigravity_install_compacts_again",
+            Self::StoppedOverflowInstalls => "antigravity_stopped_overflow_installs",
             Self::UnfinishedInstallUnread => "antigravity_unfinished_install_unread",
             Self::StaleInstalled => "antigravity_stale_installed",
             Self::ThresholdReattempted => "antigravity_threshold_reattempted",
@@ -474,6 +477,7 @@ impl AntigravityMutation {
             Self::TailTurnsUnread
             | Self::ForkRefusalRaised
             | Self::InstallCompactsAgain
+            | Self::StoppedOverflowInstalls
             | Self::ResumedTurnMarked
             | Self::DroppedSessionCompacts
             | Self::StaleInstalled
@@ -514,6 +518,9 @@ impl AntigravityMutation {
             }
             Self::InstallCompactsAgain => {
                 nanocode_agent::backend::sim::Mutation::EmptyTailSummarizedAgain
+            }
+            Self::StoppedOverflowInstalls => {
+                nanocode_agent::backend::sim::Mutation::StoppedOverflowInstalls
             }
             Self::DroppedSessionCompacts => {
                 nanocode_agent::backend::sim::Mutation::DroppedSessionCompacts
@@ -684,7 +691,8 @@ impl AntigravityMutation {
             | Self::InstalledUnsentCountedTwice
             | Self::UnfinishedTurnUntyped
             | Self::ResumedTurnMarked
-            | Self::InstallCompactsAgain => Types::None,
+            | Self::InstallCompactsAgain
+            | Self::StoppedOverflowInstalls => Types::None,
         }
     }
 

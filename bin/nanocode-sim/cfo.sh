@@ -544,6 +544,7 @@ default_table='
 1 canary_antigravity_unfinished_turn_untyped canary:8 --scenario antigravity_durable --mutation antigravity_unfinished_turn_untyped
 1 canary_antigravity_resumed_turn_marked canary:8 --scenario antigravity_durable --mutation antigravity_resumed_turn_marked
 1 canary_antigravity_install_compacts_again canary:8 --scenario antigravity_durable --mutation antigravity_install_compacts_again
+1 canary_antigravity_stopped_overflow_installs canary:8 --scenario antigravity_durable --mutation antigravity_stopped_overflow_installs
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
@@ -999,6 +1000,7 @@ default_table='
 1 canary_compaction_ticket_overflow_keeps_open_ticket canary:8 --scenario compaction_ticket --mutation overflow_keeps_open_ticket
 1 canary_compaction_ticket_overflow_render_fails canary:8 --scenario compaction_ticket --mutation overflow_render_fails
 1 canary_compaction_ticket_empty_tail_summarized_again canary:8 --scenario compaction_ticket --mutation empty_tail_summarized_again
+1 canary_compaction_ticket_stopped_overflow_installs canary:8 --scenario compaction_ticket --mutation stopped_overflow_installs
 1 prepared_compaction pass --scenario prepared_compaction
 1 canary_prepared_compaction_install_drops_tail canary:8 --scenario prepared_compaction --mutation install_drops_tail
 1 canary_prepared_compaction_install_forgets_effort canary:8 --scenario prepared_compaction --mutation install_forgets_effort
@@ -1031,6 +1033,7 @@ default_table='
 1 canary_prepared_compaction_overflow_forgets_prompt canary:8 --scenario prepared_compaction --mutation overflow_forgets_prompt
 1 canary_prepared_compaction_exhausted_counts_as_answer canary:8 --scenario prepared_compaction --mutation exhausted_counts_as_answer
 1 canary_prepared_compaction_empty_tail_summarized_again canary:8 --scenario prepared_compaction --mutation empty_tail_summarized_again
+1 canary_prepared_compaction_stopped_overflow_installs canary:8 --scenario prepared_compaction --mutation stopped_overflow_installs
 1 canary_prepared_compaction_resumed_turn_marked canary:8 --scenario prepared_compaction --mutation resumed_turn_marked
 1 canary_prepared_compaction_resent_turn_marked canary:8 --scenario prepared_compaction --mutation resent_turn_marked
 1 canary_prepared_compaction_summary_prompt_moves_notice canary:8 --scenario prepared_compaction --mutation summary_prompt_moves_notice
@@ -1138,6 +1141,7 @@ default_table='
 1 canary_pi_compaction_dropped_session_compacts canary:8 --scenario pi_compaction --mutation dropped_session_compacts
 1 canary_pi_compaction_admitted_turn_unmarked canary:8 --scenario pi_compaction --mutation admitted_turn_unmarked
 1 canary_pi_compaction_transient_refusal_escapes canary:8 --scenario pi_compaction --mutation transient_refusal_escapes
+1 canary_pi_compaction_stopped_overflow_installs canary:16 --scenario pi_compaction --mutation stopped_overflow_installs
 1 pi_harness_tools pass --scenario pi_harness_tools
 1 canary_pi_harness_tools_harness_tools_unlisted canary:8 --scenario pi_harness_tools --mutation harness_tools_unlisted
 1 prompt_pin pass --scenario prompt_pin

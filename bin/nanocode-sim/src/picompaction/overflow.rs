@@ -75,28 +75,35 @@ async fn unfit_request() -> Result<(), String> {
     session.close().await
 }
 
-async fn stopped_summary() -> Result<(), String> {
+async fn stopped_summary(late: bool) -> Result<(), String> {
     let session = Session::fresh(Wire::new(false), None).await?;
     session.large(["mark-old", "mark-edge"]).await?;
     let mut stream = session.agent.subscribe();
     session.wire.overflows.store(1, Ordering::Release);
-    session.wire.hold_summary(0);
+    let held = usize::from(late);
+    session.wire.hold_summary(held);
     let turn = session.prompt("mark-stopped", "mark-stopped").await?;
-    until(|| session.wire.asked_summaries() == 1).await;
-    turn.cancel().await.map_err(failed("cancel"))?;
+    until(|| session.wire.asked_summaries() > held).await;
+    match late {
+        true => {
+            session.wire.stop.put(turn.control());
+            session.wire.release_summary();
+        }
+        false => turn.cancel().await.map_err(failed("cancel"))?,
+    }
     let seen = seen(&session, &mut stream, turn, 0).await?;
     session.wire.release_summary();
     let expected = Seen {
         tickets: vec![("overflow".to_owned(), "cancelled".to_owned())],
-        summaries: 1,
+        summaries: u64::from(late) + 1,
         answered: Err("cancelled"),
         installed: false,
     };
-    expect(
-        "a turn stopped during its overflow summary",
-        &seen,
-        &expected,
-    )?;
+    let what = match late {
+        true => "a turn stopped as its overflow summary completed",
+        false => "a turn stopped during its overflow summary",
+    };
+    expect(what, &seen, &expected)?;
     session.ask(NEXT).await?;
     ordered(
         &session.wire.conversation(&session.wire.last_turn()),
@@ -154,7 +161,10 @@ pub(super) const CASES: &[Case] = &[
         Box::pin(unfit_request())
     }),
     ("overflow: stopped during the summary", || {
-        Box::pin(stopped_summary())
+        Box::pin(stopped_summary(false))
+    }),
+    ("overflow: stopped as the summary completes", || {
+        Box::pin(stopped_summary(true))
     }),
     ("overflow: resumed after a crash in the summary", || {
         Box::pin(crashed_summary(false))

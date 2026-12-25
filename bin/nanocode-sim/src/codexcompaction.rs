@@ -12,6 +12,7 @@ use std::{
 
 use nanocode::{
     Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, PromptRoute, Thinking, Tools, Turn,
+    TurnControl,
     codex::Model,
     compaction::{
         CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket, Stale,
@@ -31,7 +32,7 @@ use nanocode_backend_codex::client::auth::{
 use nanocode_durability_core::{FactLog, Folded};
 use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Slot};
 use serde_json::{Value, json};
 
 use crate::{
@@ -241,6 +242,7 @@ struct Wire {
     summaries: Atom<Vec<Sent>>,
     summary: Atom<SummaryReply>,
     held_summary: AtomicU64,
+    stop: Slot<TurnControl>,
     input: AtomicU64,
     overflows: AtomicU64,
     batches: AtomicU64,
@@ -307,6 +309,9 @@ impl Wire {
             summaries.len() as u64 - 1
         });
         until(|| self.held_summary.load(Ordering::Acquire) != index).await;
+        if let Some(turn) = self.stop.take() {
+            crate::mocks::stop(turn);
+        }
         let text = format!("{SUMMARY}-{index}");
         let compacted = |content: &str| json!({"type": "compaction", "id": format!("cmp_{index}"), "encrypted_content": content});
         let item = match *self.summary.get() {

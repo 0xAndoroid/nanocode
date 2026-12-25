@@ -84,6 +84,10 @@ const MUTATIONS: &[(&str, Mutation)] = &[
         "empty_tail_summarized_again",
         Mutation::EmptyTailSummarizedAgain,
     ),
+    (
+        "stopped_overflow_installs",
+        Mutation::StoppedOverflowInstalls,
+    ),
 ];
 
 const TURN_LOG_MUTATIONS: &[(&str, gate_log_sim::Mutation)] = &[
@@ -172,6 +176,7 @@ struct Mock {
     model: Atom<String>,
     precise: bool,
     answer: Signal,
+    summarized: Signal,
     latency: Atom<Option<Duration>>,
     provider_fails: Atom<bool>,
     commit_unresolved: Atom<bool>,
@@ -216,6 +221,7 @@ impl Mock {
             model: Atom::new("first".to_owned()),
             precise,
             answer: Signal::new(),
+            summarized: Signal::new(),
             latency: Atom::new(None),
             provider_fails: Atom::new(false),
             commit_unresolved: Atom::new(false),
@@ -351,6 +357,7 @@ impl PreparedCompaction for Mock {
                     summary: Err(NanocodeError::TurnCancelled),
                 },
             }
+            self.summarized.fire();
             Preparation {
                 usage: SummaryUsage::Exact(usage()),
                 summary: match *self.provider_fails.get() {
@@ -1319,6 +1326,7 @@ pub(crate) fn run_checks(
             overflow_once,
             overflow_cancels_open,
             overflow_stops,
+            overflow_stops_late,
             overflow_after_failed_summary,
             overflow_empty_tail,
             overflow_failed_render,

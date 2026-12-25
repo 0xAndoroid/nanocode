@@ -348,7 +348,7 @@ fn history() -> Vec<PiMessage> {
 }
 
 #[test]
-fn cancel_drops_pending_and_late_foreground_summaries() {
+fn cancel_drops_pending_and_late_overflow_summaries() {
     run(async {
         for (late, split) in [(false, false), (true, false), (true, true)] {
             let started = Arc::new(Signal::new());

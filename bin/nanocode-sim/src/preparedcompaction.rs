@@ -223,6 +223,10 @@ const MUTATIONS: &[(&str, Broken)] = &[
         "empty_tail_summarized_again",
         Broken::Engine(Engine::EmptyTailSummarizedAgain),
     ),
+    (
+        "stopped_overflow_installs",
+        Broken::Engine(Engine::StoppedOverflowInstalls),
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2513,7 +2517,7 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 61] = [
+    let cases: [(&str, Checked<u64>); 62] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2685,7 +2689,11 @@ pub(crate) fn run_checks(
         ),
         (
             "overflow: stopped during the summary",
-            overflow::stopped_summary(seed),
+            overflow::stopped_summary(seed, false),
+        ),
+        (
+            "overflow: stopped as the summary completes",
+            overflow::stopped_summary(seed, true),
         ),
     ];
     PreparedCompactionMutation::NONE.apply();

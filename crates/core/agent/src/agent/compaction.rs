@@ -1062,14 +1062,20 @@ impl<B: PreparedCompaction> Compactor<B> {
     async fn install_in_turn(
         backend: &B,
         live: &mut B::Live<'_>,
-        cancelled: impl Future<Output = ()> + MaybeSend,
+        cancelled: impl Future<Output = ()> + Clone + MaybeSend,
     ) -> Result<Option<(u64, CompactionTail)>> {
         if let Some(ready) = backend.compactor().ready() {
             let rendered = Arc::clone(&ready).rendered();
             if mutated(Mutation::TurnWaitsForRender) {
                 rendered.await;
             } else {
-                ready.hold_turn(rendered, cancelled).await;
+                ready.hold_turn(rendered, cancelled.clone()).await;
+            }
+            if ready.trigger == CompactionTrigger::Overflow
+                && cancelled.now_or_never().is_some()
+                && !mutated(Mutation::StoppedOverflowInstalls)
+            {
+                ready.cancel();
             }
         }
         Self::install_rendered(backend, live).await

@@ -2,8 +2,9 @@ use super::*;
 use crate::mocks::{
     OverflowSeen as Seen, drain_turn_usage, expect_overflow as expect, rejected, settled_tickets,
 };
-use nanocode::{AgentEvents, Turn};
+use nanocode::{AgentEvents, Turn, TurnControl};
 use nanocode_http::layer::{self, Response};
+use nanocode_sync::Slot;
 use std::{future::Future, pin::Pin};
 
 const ASK: &str = "Write a continuation summary";
@@ -24,6 +25,7 @@ struct OverflowWire {
     input: AtomicU64,
     truncate_summary: AtomicBool,
     hold_summary: AtomicBool,
+    stop: Slot<TurnControl>,
     last: Atom<String>,
 }
 
@@ -55,6 +57,9 @@ impl layer::Sender for OverflowSender {
                 wire.summaries.fetch_add(1, Ordering::AcqRel);
                 while wire.hold_summary.load(Ordering::Acquire) {
                     nanocode_platform::sleep(POLL).await;
+                }
+                if let Some(turn) = wire.stop.take() {
+                    crate::mocks::stop(turn);
                 }
                 let finish = match wire.truncate_summary.load(Ordering::Acquire) {
                     true => "MAX_TOKENS",
@@ -232,7 +237,7 @@ async fn unfit_request(media: Media) -> Result<u64, String> {
     session.close().await
 }
 
-async fn stopped_summary(media: Media) -> Result<u64, String> {
+async fn stopped_summary(media: Media, late: bool) -> Result<u64, String> {
     let id = "0190f5a2-7c1e-7000-8000-0000000a6d52";
     let mut session = Session::open(&media, Store::GateLog, id, false).await?;
     session.ask("overflow-old").await?;
@@ -242,7 +247,13 @@ async fn stopped_summary(media: Media) -> Result<u64, String> {
     while session.wire.summaries.load(Ordering::Acquire) == 0 {
         nanocode_platform::sleep(POLL).await;
     }
-    turn.cancel().await.map_err(failed("cancel"))?;
+    match late {
+        true => {
+            session.wire.stop.put(turn.control());
+            session.wire.hold_summary.store(false, Ordering::Release);
+        }
+        false => turn.cancel().await.map_err(failed("cancel"))?,
+    }
     let seen = session.seen(turn, 0).await?;
     session.wire.hold_summary.store(false, Ordering::Release);
     let expected = Seen {
@@ -251,11 +262,11 @@ async fn stopped_summary(media: Media) -> Result<u64, String> {
         answered: Err("cancelled"),
         installed: false,
     };
-    expect(
-        "a turn stopped during its overflow summary",
-        &seen,
-        &expected,
-    )?;
+    let what = match late {
+        true => "a turn stopped as its overflow summary completed",
+        false => "a turn stopped during its overflow summary",
+    };
+    expect(what, &seen, &expected)?;
     session.ask("overflow-next").await?;
     let sent = String::clone(&session.wire.last.get());
     if sent.contains(SUMMARY)
@@ -267,7 +278,7 @@ async fn stopped_summary(media: Media) -> Result<u64, String> {
     session.close().await
 }
 
-pub(super) const CASES: u64 = 6;
+pub(super) const CASES: u64 = 7;
 
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     let clock = Clock::new();
@@ -298,7 +309,11 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     );
     check(
         "antigravity overflow: stopped during the summary",
-        Box::pin(stopped_summary(media(seed, &clock))),
+        Box::pin(stopped_summary(media(seed, &clock), false)),
+    );
+    check(
+        "antigravity overflow: stopped as the summary completes",
+        Box::pin(stopped_summary(media(seed, &clock), true)),
     );
     (calls, wrong)
 }

@@ -125,6 +125,30 @@ pub(super) async fn overflow_stops() -> Checked {
     Ok(())
 }
 
+pub(super) async fn overflow_stops_late() -> Checked {
+    let (mock, mut events) = Mock::open(vec![1, 2, 3], true);
+    mock.latency.set(Some(TICK));
+    let mut items = mock.lend().await;
+    let mut round = Round::default();
+    let installed = round
+        .overflow(&mock, &mut Live(&mut items), mock.summarized.wait())
+        .await
+        .map_err(|error| format!("overflow: {error}"))?;
+    sleep(WAIT).await;
+    let settled = tickets(&mut events)?;
+    expect(
+        !installed
+            && mock.compactor.open().is_none()
+            && items == [1, 2, 3]
+            && settled == named(&[("overflow", "cancelled")]),
+        || {
+            format!(
+                "the overflow ticket of a turn stopped as its summary completed left {items:?} (installed {installed}) and settled as {settled:?}"
+            )
+        },
+    )
+}
+
 pub(super) async fn overflow_after_failed_summary() -> Checked {
     let (mock, mut events) = Mock::open(vec![1, 2, 3], true);
     mock.latency.set(Some(TICK));

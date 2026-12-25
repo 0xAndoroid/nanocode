@@ -8,7 +8,7 @@ use std::{
 
 use nanocode::{
     Agent, AgentEvents, ClaudeClient, ClaudeModel, Nanocode, PromptRequest, Thinking, Tools,
-    TurnResult,
+    TurnControl, TurnResult,
     claude::{
         ServerToolDefinition,
         durability::ClaudeExtract,
@@ -23,7 +23,7 @@ use nanocode_gatelog::{
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_http::types::StatusCode;
 use nanocode_platform::sleep;
-use nanocode_sync::{Atom, Budget, Signal};
+use nanocode_sync::{Atom, Budget, Signal, Slot};
 use nanocode_types_core::events::AgentEventKind;
 use serde_json::{Value, json};
 
@@ -137,6 +137,7 @@ pub(super) struct Wire {
     pub(super) calls: Atom<Vec<Call>>,
     pub(super) answer: Atom<Answer>,
     pub(super) summary: Gate,
+    pub(super) stop: Slot<TurnControl>,
     pub(super) tools: Gate,
     pub(super) hangs: AtomicBool,
     pub(super) down: AtomicBool,
@@ -153,6 +154,7 @@ impl Wire {
             calls: Atom::new(Vec::new()),
             answer: Atom::new(Answer::Good),
             summary: Gate::new(),
+            stop: Slot::default(),
             tools: Gate::new(),
             hangs: AtomicBool::new(false),
             down: AtomicBool::new(false),
@@ -345,6 +347,9 @@ impl Wire {
             return invalid("compaction parameter is not supported");
         }
         self.summary.passed().await;
+        if let Some(turn) = self.stop.take() {
+            crate::mocks::stop(turn);
+        }
         let id = format!("sum{}", self.paid.fetch_add(1, Ordering::SeqCst));
         match *self.answer.get() {
             Answer::Good if server => {

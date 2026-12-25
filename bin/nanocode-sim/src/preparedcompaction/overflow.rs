@@ -198,8 +198,12 @@ pub(super) fn over_after_install(seed: u64) -> Checked<u64> {
     })
 }
 
-pub(super) fn stopped_summary(seed: u64) -> Checked<u64> {
-    run(seed, "overflow stopped summary".to_owned(), |run| {
+pub(super) fn stopped_summary(seed: u64, late: bool) -> Checked<u64> {
+    let label = match late {
+        true => "overflow summary stopped late",
+        false => "overflow stopped summary",
+    };
+    run(seed, label.to_owned(), |run| {
         let wire = Wire::new(seed.is_multiple_of(2));
         let medium = run.medium([Store::Gates, Store::Sql][usize::from(seed % 4 > 1)], false);
         run.act("turns", async {
@@ -210,22 +214,29 @@ pub(super) fn stopped_summary(seed: u64) -> Checked<u64> {
             while wire.sent(true).is_empty() {
                 sleep(Duration::from_millis(5)).await;
             }
-            turn.cancel()
-                .await
-                .map_err(|error| format!("cancel: {error}"))?;
+            match late {
+                true => {
+                    wire.stop.put(turn.control());
+                    wire.summary.open();
+                }
+                false => turn
+                    .cancel()
+                    .await
+                    .map_err(|error| format!("cancel: {error}"))?,
+            }
             let seen = seen(&mut session, &wire, turn, 0).await?;
             wire.summary.open();
             let expected = Seen {
                 tickets: vec![("overflow".to_owned(), "cancelled".to_owned())],
-                summaries: 0,
+                summaries: u64::from(late),
                 answered: Err("cancelled"),
                 installed: false,
             };
-            expect(
-                "a turn stopped during its overflow summary",
-                &seen,
-                &expected,
-            )?;
+            let what = match late {
+                true => "a turn stopped as its overflow summary completed",
+                false => "a turn stopped during its overflow summary",
+            };
+            expect(what, &seen, &expected)?;
             let from = wire.sent(false).len();
             session.turn("p2", "").await?;
             let sent = wire.sent(false);
