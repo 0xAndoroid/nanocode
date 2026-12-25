@@ -152,38 +152,30 @@ impl Request<'_> {
                             Json::str("CORTEX_TRAJECTORY_SOURCE_CLI"),
                         ));
                 Some(Json::Object(
-                    [
-                        ("cascade_id", Json::str(self.ids.cascade.clone())),
-                        ("client", Json::str("antigravity-cli")),
-                        (
-                            "goog-originating-logical-product-id",
-                            Json::str("48c6cd67-05ce-4112-a170-ad8e0c7c136c"),
-                        ),
-                        ("goog-originating-service-id", Json::str("a153-a454-6272")),
-                    ]
-                    .into_iter()
-                    .chain(
-                        self.execution
-                            .map(|execution| ("last_execution_id", Json::str(execution))),
-                    )
-                    .chain([
-                        ("last_step_index", Json::str(self.step.to_string())),
-                        ("model_enum", Json::str(self.profile.model_enum)),
-                        (
-                            "request_id",
-                            Json::str(format!("{}-{}", self.ids.trajectory, self.call)),
-                        ),
-                        ("root_cascade_id", Json::str(self.ids.cascade.clone())),
-                        ("trajectory_id", Json::str(self.ids.trajectory.clone())),
-                    ])
-                    .chain(trajectory_source)
-                    .chain([
-                        ("used_claude", flag(false)),
-                        ("used_claude_conservative", flag(false)),
-                        ("used_non_gemini_model", flag(!self.profile.gemini)),
-                    ])
-                    .map(|(key, value)| (key.to_owned(), value))
-                    .collect(),
+                    [("cascade_id", Json::str(self.ids.cascade.clone()))]
+                        .into_iter()
+                        .chain(
+                            self.execution
+                                .map(|execution| ("last_execution_id", Json::str(execution))),
+                        )
+                        .chain([
+                            ("last_step_index", Json::str(self.step.to_string())),
+                            ("model_enum", Json::str(self.profile.model_enum)),
+                            (
+                                "request_id",
+                                Json::str(format!("{}-{}", self.ids.trajectory, self.call)),
+                            ),
+                            ("root_cascade_id", Json::str(self.ids.cascade.clone())),
+                            ("trajectory_id", Json::str(self.ids.trajectory.clone())),
+                        ])
+                        .chain(trajectory_source)
+                        .chain([
+                            ("used_claude", flag(false)),
+                            ("used_claude_conservative", flag(false)),
+                            ("used_non_gemini_model", flag(!self.profile.gemini)),
+                        ])
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect(),
                 ))
             }
         }

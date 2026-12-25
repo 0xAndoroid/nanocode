@@ -171,10 +171,14 @@ pub async fn fetch(
                 .await
                 .map_err(|_| "Antigravity quota auth failed")?;
             let payload = auth
-                .available_models()
+                .quota_summary()
                 .await
                 .map_err(|_| "Antigravity quota request failed")?;
-            Ok(parse_antigravity_quota(&payload, account_label))
+            let report = parse_antigravity_quota(&payload, account_label);
+            if report.buckets.is_empty() {
+                return Err("Antigravity quota response has no buckets".into());
+            }
+            Ok(report)
         }
         QuotaHarness::Claude => Ok(fetch_claude_quota(account_label, home).await?.report),
         QuotaHarness::Codex => {
@@ -298,31 +302,6 @@ fn status_from_remaining(remaining: Option<f64>) -> Option<String> {
     }
 }
 
-fn infer_antigravity_model_group(model_id: &str, entry: &Value) -> Option<String> {
-    for key in ["quotaGroup", "modelGroup", "quota_group", "model_group"] {
-        if let Some(group) = entry
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            return Some(group.to_owned());
-        }
-    }
-    let lower = model_id.to_ascii_lowercase();
-    if lower.contains("claude") {
-        Some("claude".to_owned())
-    } else if lower.contains("flash") {
-        Some("gemini-flash".to_owned())
-    } else if lower.contains("gemini") {
-        Some("gemini-pro".to_owned())
-    } else if lower.contains("gpt") || lower.contains("o3") || lower.contains("o4") {
-        Some("openai".to_owned())
-    } else {
-        None
-    }
-}
-
 fn parse_timestamp(value: &Value) -> Option<u64> {
     if let Some(secs) = value.as_u64() {
         return Some(secs);
@@ -417,66 +396,32 @@ fn rfc3339_unix_secs(input: &str, strict: bool) -> Option<u64> {
 }
 
 pub fn parse_antigravity_quota(payload: &Value, account: &str) -> QuotaReport {
-    let mut buckets = Vec::new();
-
-    let mut parse_entry = |model_id: &str, entry: &Value| {
-        let Some(quota) = entry.get("quotaInfo").or_else(|| entry.get("quota_info")) else {
-            return;
-        };
-        let remaining_fraction = quota
-            .get("remainingFraction")
-            .or_else(|| quota.get("remaining_fraction"))
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite())
-            .map(|value| value.clamp(0.0, 1.0));
-        let resets_at = quota
-            .get("resetTime")
-            .or_else(|| quota.get("reset_time"))
-            .and_then(parse_timestamp);
-        if remaining_fraction.is_none() && resets_at.is_none() {
-            return;
-        }
-        let bucket_id = entry
-            .get("quotaBucket")
-            .or_else(|| entry.get("bucketId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(model_id)
-            .to_owned();
-        let status = quota
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .or_else(|| status_from_remaining(remaining_fraction));
-        let model_group = infer_antigravity_model_group(model_id, entry);
-        buckets.push(QuotaBucket {
-            bucket_id,
-            remaining_fraction,
-            resets_at,
-            status,
-            model_group,
-        });
-    };
-
-    if let Some(models) = payload.get("models") {
-        if let Some(map) = models.as_object() {
-            for (model_id, entry) in map {
-                parse_entry(model_id, entry);
-            }
-        } else if let Some(list) = models.as_array() {
-            for entry in list {
-                let model_id = entry
-                    .get("model")
-                    .or_else(|| entry.get("id"))
-                    .or_else(|| entry.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                parse_entry(model_id, entry);
-            }
-        }
-    }
-
+    let groups = payload.get("groups").and_then(Value::as_array);
+    let mut buckets = groups
+        .into_iter()
+        .flatten()
+        .flat_map(|group| {
+            let model_group = group
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let entries = group.get("buckets").and_then(Value::as_array);
+            entries.into_iter().flatten().filter_map(move |entry| {
+                let bucket_id = entry.get("bucketId").and_then(Value::as_str)?.to_owned();
+                let remaining_fraction = match entry.get("remainingFraction") {
+                    None => Some(0.0),
+                    Some(value) => value.as_f64().map(|value| value.clamp(0.0, 1.0)),
+                };
+                Some(QuotaBucket {
+                    bucket_id,
+                    remaining_fraction,
+                    resets_at: entry.get("resetTime").and_then(parse_timestamp),
+                    status: status_from_remaining(remaining_fraction),
+                    model_group: model_group.clone(),
+                })
+            })
+        })
+        .collect::<Vec<_>>();
     buckets.sort_by(|a, b| a.bucket_id.cmp(&b.bucket_id));
     QuotaReport {
         provider: "antigravity".to_owned(),
@@ -715,47 +660,41 @@ mod tests {
     }
 
     #[test]
-    fn parses_antigravity_available_models_quota_response() {
-        let payload = json!({
-            "models": {
-                "gemini-3-pro-high": {
-                    "displayName": "Gemini 3 Pro (High)",
-                    "quotaInfo": {
-                        "remainingFraction": 0.8,
-                        "resetTime": "2026-12-15T21:00:00Z"
-                    }
-                },
-                "gemini-3-flash": {
-                    "displayName": "Gemini 3 Flash",
-                    "quotaInfo": {
-                        "remainingFraction": 0.0,
-                        "resetTime": "2026-12-15T21:00:00Z"
-                    }
-                },
-                "model-without-quota": {
-                    "displayName": "Internal"
-                }
+    fn parses_antigravity_quota_summary_response() {
+        let payload = json!({"groups": [
+            {
+                "displayName": "Gemini Models",
+                "buckets": [
+                    {"bucketId": "gemini-weekly", "window": "weekly",
+                     "resetTime": "2026-12-15T21:00:00Z"},
+                    {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.8,
+                     "resetTime": "2026-12-15T21:00:00Z"}
+                ]
+            },
+            {
+                "displayName": "Claude and GPT models",
+                "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}]
             }
-        });
+        ]});
         let report = parse_antigravity_quota(&payload, "gemini0");
         assert_eq!(report.provider, "antigravity");
         assert_eq!(report.account, "gemini0");
-        assert_eq!(report.buckets.len(), 2);
-
-        assert_eq!(report.buckets[0].bucket_id, "gemini-3-flash");
-        assert_eq!(report.buckets[0].remaining_fraction, Some(0.0));
-        assert_eq!(report.buckets[0].resets_at, Some(1_797_368_400));
-        assert_eq!(report.buckets[0].status.as_deref(), Some("rejected"));
+        let bucket = |id: &str, left, resets_at, status: &str, group: &str| QuotaBucket {
+            bucket_id: id.to_owned(),
+            remaining_fraction: Some(left),
+            resets_at,
+            status: Some(status.to_owned()),
+            model_group: Some(group.to_owned()),
+        };
+        let reset = Some(1_797_368_400);
         assert_eq!(
-            report.buckets[0].model_group.as_deref(),
-            Some("gemini-flash")
+            report.buckets,
+            [
+                bucket("3p-5h", 1.0, None, "allowed", "Claude and GPT models"),
+                bucket("gemini-5h", 0.8, reset, "allowed", "Gemini Models"),
+                bucket("gemini-weekly", 0.0, reset, "rejected", "Gemini Models"),
+            ]
         );
-
-        assert_eq!(report.buckets[1].bucket_id, "gemini-3-pro-high");
-        assert_eq!(report.buckets[1].remaining_fraction, Some(0.8));
-        assert_eq!(report.buckets[1].resets_at, Some(1_797_368_400));
-        assert_eq!(report.buckets[1].status.as_deref(), Some("allowed"));
-        assert_eq!(report.buckets[1].model_group.as_deref(), Some("gemini-pro"));
     }
 
     #[test]

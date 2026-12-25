@@ -270,14 +270,32 @@ pub(super) async fn discover_project(sender: &dyn Sender, token: &str) -> Result
     project(&loaded)
 }
 
+fn project_body(project: &str) -> Value {
+    if project.is_empty() {
+        json!({})
+    } else {
+        json!({ "project": project })
+    }
+}
+
 pub(super) async fn available_models(
     sender: &dyn Sender,
     token: &str,
     project: &str,
 ) -> Result<Value, String> {
-    let mut body = json!({});
-    if !project.is_empty() {
-        body["project"] = Value::String(project.to_owned());
-    }
-    api(sender, token, "fetchAvailableModels", body).await
+    api(sender, token, "fetchAvailableModels", project_body(project)).await
+}
+
+pub(super) async fn quota_summary(
+    sender: &dyn Sender,
+    token: &str,
+    project: &str,
+) -> Result<Value, String> {
+    api(
+        sender,
+        token,
+        "retrieveUserQuotaSummary",
+        project_body(project),
+    )
+    .await
 }

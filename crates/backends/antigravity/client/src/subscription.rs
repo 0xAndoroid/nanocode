@@ -302,6 +302,11 @@ impl SubscriptionAuth {
         wire::available_models(self.inner.sender.as_ref(), &token, self.project()).await
     }
 
+    pub async fn quota_summary(&self) -> Result<serde_json::Value, String> {
+        let token = self.token().await?;
+        wire::quota_summary(self.inner.sender.as_ref(), &token, self.project()).await
+    }
+
     pub(crate) async fn web_search_model(&self) -> Result<&str, SearchModelError> {
         let model = self
             .inner
