@@ -52,6 +52,10 @@ pub enum WireResponse {
     SseWithId(String, &'static str),
     Rejected(Value),
     Status(StatusCode, Value),
+    Limited {
+        retry_after: Duration,
+        error: Value,
+    },
     Split {
         head: String,
         on_head: Box<dyn FnOnce() + Send>,
@@ -90,6 +94,11 @@ impl WireResponse {
             Self::Status(status, error) => {
                 claude_response(status, json_headers(), error.to_string())
             }
+            Self::Limited { retry_after, error } => claude_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                limited_headers(retry_after),
+                error.to_string(),
+            ),
             Self::Split {
                 head,
                 on_head,
@@ -110,6 +119,11 @@ impl WireResponse {
             }
             Self::Rejected(error) => rejected(error),
             Self::Status(status, error) => http_response(status, json_headers(), error.to_string()),
+            Self::Limited { retry_after, error } => http_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                limited_headers(retry_after),
+                error.to_string(),
+            ),
             Self::Split {
                 head,
                 on_head,
@@ -196,6 +210,15 @@ fn event_stream_with_id(request_id: &'static str) -> HeaderMap {
         HeaderValue::from_static("text/event-stream"),
     );
     headers.insert("request-id", HeaderValue::from_static(request_id));
+    headers
+}
+
+fn limited_headers(retry_after: Duration) -> HeaderMap {
+    let mut headers = json_headers();
+    headers.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(retry_after.as_secs()),
+    );
     headers
 }
 

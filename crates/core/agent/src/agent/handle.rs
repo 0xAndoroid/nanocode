@@ -1056,6 +1056,12 @@ impl Agent {
         self.backend.is_stopped()
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn follows_reopen(&self) -> bool {
+        self.backend.follows_reopen()
+    }
+
     async fn resume_interrupted<'a>(
         &'a self,
         request_id: Option<&'a str>,

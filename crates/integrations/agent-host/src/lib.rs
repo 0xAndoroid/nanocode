@@ -32,6 +32,9 @@ pub use gate_sessions::{GateLogs, gate_sessions};
 mod process_routes;
 #[cfg(not(target_family = "wasm"))]
 mod runners;
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub mod sim;
 
 #[derive(Clone)]
 pub struct Defaults<C, A, F = ()> {

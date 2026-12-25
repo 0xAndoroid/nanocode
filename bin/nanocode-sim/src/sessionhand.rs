@@ -3,6 +3,7 @@ mod stage;
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
 use nanocode::CodeModeExecutors;
+use nanocode_agent_host::sim::Mutation as AgentHost;
 use nanocode_code_mode::{
     ToolContext,
     embedded::{CodeModeHostError, HostFuture},
@@ -35,6 +36,7 @@ enum Broken {
     ToolHost(ToolHost),
     ToolRuntime(ToolRuntime),
     Embed(Embed),
+    AgentHost(AgentHost),
 }
 
 const MUTATIONS: &[(&str, &[Broken])] = &[
@@ -113,6 +115,10 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
         "ended_only_by_disconnect",
         &[Broken::ToolRuntime(ToolRuntime::EndedOnlyByDisconnect)],
     ),
+    (
+        "first_listener_kept",
+        &[Broken::AgentHost(AgentHost::FirstListenerKept)],
+    ),
 ];
 
 pub fn names() -> String {
@@ -128,6 +134,7 @@ fn apply(broken: &[Broken]) {
     nanocode_tool_host::sim::mutate(ToolHost::None);
     nanocode_tool_runtime::remote::sim::mutate(ToolRuntime::None);
     nanocode_embed::sim::mutate(Embed::None);
+    nanocode_agent_host::sim::mutate(AgentHost::None);
     for broken in broken {
         match broken {
             Broken::CodeMode(mutation) => nanocode_code_mode::sim::mutate(*mutation),
@@ -136,6 +143,7 @@ fn apply(broken: &[Broken]) {
                 nanocode_tool_runtime::remote::sim::mutate(*mutation);
             }
             Broken::Embed(mutation) => nanocode_embed::sim::mutate(*mutation),
+            Broken::AgentHost(mutation) => nanocode_agent_host::sim::mutate(*mutation),
         }
     }
 }
@@ -472,6 +480,33 @@ async fn gated_on_the_second_hand(harness: Harness) -> Checked {
         || format!("the second hand's drain returned {outputs:?}"),
     )?;
     refused(session.detach_hand().await, HandRefusal::Drained)?;
+    stage.close(session).await
+}
+
+async fn reopened_after_a_provider_failure(harness: Harness) -> Checked {
+    if matches!(harness, Harness::Pi | Harness::Gemini) {
+        return Ok(());
+    }
+    let stage = Stage::new(harness, Shape::Direct)?;
+    let machine = Machine::new("machine")?;
+    let mut session = stage.open(&machine.serve(ONE).await?, None).await?;
+    stage.next(Move::Limited);
+    let sent = stage.sent();
+    let failed = stage.gated(&mut session).await;
+    require(failed.is_err() && stage.sent() == sent + 1, || {
+        format!("a rate-limited turn ended {failed:?}")
+    })?;
+    let id = session.id().to_owned();
+    stage.close(session).await?;
+    let mut session = stage.open(&machine.serve(TWO).await?, Some(id)).await?;
+    stage.turn(&mut session, "after the failure").await?;
+    let named = stage
+        .last()
+        .matches(&format!("Hands connected: {TWO} "))
+        .count();
+    require(named == 1, || {
+        format!("{TWO} is named {named} times after a provider failure")
+    })?;
     stage.close(session).await
 }
 
@@ -1301,6 +1336,10 @@ async fn check() -> Vec<String> {
             ("a hand in another place", another_place(harness).await),
             ("lost while attaching", lost_while_attaching(harness).await),
             ("lost while starting", lost_while_starting(harness).await),
+            (
+                "reopened after a provider failure",
+                reopened_after_a_provider_failure(harness).await,
+            ),
             ("named once", named_once(harness).await),
         ] {
             if let Err(error) = outcome {

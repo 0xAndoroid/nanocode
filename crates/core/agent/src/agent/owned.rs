@@ -603,6 +603,9 @@ impl LifecycleBackend for Owned {
     fn is_stopped(&self) -> bool {
         self.0.life.get() != Life::Live || self.0.backend().is_stopped()
     }
+    fn follows_reopen(&self) -> bool {
+        true
+    }
     fn owns_session(&self) -> BackendFuture<Result<bool>> {
         match self.0.probe.load_full() {
             Some(probe) => probe.owns_session(),

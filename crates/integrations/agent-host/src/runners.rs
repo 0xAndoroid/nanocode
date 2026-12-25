@@ -3,6 +3,7 @@ pub use nanocode_tool_runtime::attachment::{
     RunnerStatus,
 };
 
+use crate::sim::{Mutation, mutated};
 use nanocode_sync::{Atom, Signal, Slot};
 use nanocode_sync::{mpsc, oneshot};
 use std::sync::Arc;
@@ -38,6 +39,7 @@ struct Notice {
 #[derive(Clone)]
 struct Listener {
     agent: crate::WeakAgent,
+    follows_reopen: bool,
     notices: Option<mpsc::UnboundedSender<Notice>>,
 }
 
@@ -48,6 +50,14 @@ impl Listener {
                 .notices
                 .as_ref()
                 .is_none_or(|notices| !notices.is_closed())
+    }
+
+    fn admits(current: Option<&Self>, agent: &crate::Agent) -> bool {
+        !agent.is_stopped()
+            && current.is_none_or(|listener| {
+                !listener.listens()
+                    || (!listener.follows_reopen && !mutated(Mutation::FirstListenerKept))
+            })
     }
 }
 
@@ -391,31 +401,32 @@ impl RunnerAgents {
             return Ok(());
         }
         let weak = agent.downgrade();
-        let listens = |agents: &nanocode_sync::Map<String, Listener>| {
-            agents
-                .get(agent.session_id())
-                .is_some_and(Listener::listens)
+        let admits = |agents: &nanocode_sync::Map<String, Listener>| {
+            Listener::admits(agents.get(agent.session_id()), agent)
         };
-        if self.agents.read(listens) {
+        if !self.agents.read(admits) {
             return Ok(());
         }
         let claimed = self.agents.try_update(|agents| {
-            if listens(agents) {
+            if !admits(agents) {
                 return None;
             }
-            agents.insert(
-                agent.session_id().to_owned(),
-                Listener {
-                    agent: weak.clone(),
-                    notices: None,
-                },
-            );
+            let superseded = agents
+                .insert(
+                    agent.session_id().to_owned(),
+                    Listener {
+                        agent: weak.clone(),
+                        follows_reopen: agent.follows_reopen(),
+                        notices: None,
+                    },
+                )
+                .is_some_and(|listener| listener.listens());
             if agents.len().is_power_of_two() {
                 agents.retain(|_, listener| listener.listens());
             }
-            Some(())
+            Some(superseded)
         });
-        if claimed.is_none() {
+        if claimed != Some(false) {
             return Ok(());
         }
         let folded = self

@@ -803,6 +803,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         false
     }
 
+    fn follows_reopen(&self) -> bool {
+        false
+    }
+
     fn owns_session(&self) -> BackendFuture<Result<bool>> {
         Box::pin(async { Ok(true) })
     }

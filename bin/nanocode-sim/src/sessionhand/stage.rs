@@ -33,6 +33,7 @@ pub(super) const REFUSED: &str = "nothing was dispatched";
 const TOKEN: &str = "sim-hand-token";
 const CLAUDE: &str = "claude-opus-5-5";
 pub(super) const WITHIN: Duration = Duration::from_secs(30);
+const PAST_PATIENCE: Duration = nanocode_http::layer::retry::PATIENCE.saturating_add(WITHIN);
 
 pub(super) fn require(holds: bool, wrong: impl FnOnce() -> String) -> Checked {
     match holds {
@@ -196,6 +197,7 @@ pub(super) type Call = (&'static str, Value);
 pub(super) enum Move {
     Reply,
     Summary,
+    Limited,
     Call(Call),
 }
 
@@ -247,6 +249,14 @@ async fn reply(wire: Arc<Wire>, body: Vec<u8>) -> WireResponse {
     let call = match &next {
         Move::Call((name, input)) => Some((*name, input.clone())),
         Move::Reply | Move::Summary => None,
+        Move::Limited => {
+            return WireResponse::Limited {
+                retry_after: PAST_PATIENCE,
+                error: json!({"type": "error", "error": {
+                    "type": "rate_limit_error", "message": "simulated rate limit",
+                }}),
+            };
+        }
     };
     let sse = match (wire.harness, next) {
         (Harness::Claude | Harness::Pi, _) => anthropic(number, call),
