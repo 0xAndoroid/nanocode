@@ -1004,6 +1004,64 @@ fn dropped_prompt_while_starting_releases_busy_claim() {
     });
 }
 
+#[test]
+fn route_during_starting_is_not_dropped_on_abort() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let log = gates(store.clone());
+        let folded = new_format(&log).await;
+        let inner_turns = Arc::new(
+            GateTurns::open(log.clone(), "session")
+                .await
+                .unwrap()
+                .acknowledging(true),
+        );
+        let entered = Arc::new(Signal::new());
+        let pausing = Arc::new(PausingStartTurns {
+            inner: inner_turns,
+            pause_next: std::sync::atomic::AtomicBool::new(true),
+            entered: Arc::clone(&entered),
+        });
+        let mut cfg = config(|_| Some(answer("done")));
+        cfg.auto_compact_window = None;
+        cfg.initial_messages = folded.state().messages.clone();
+        cfg.initial_template = folded.state().template.clone();
+        cfg.initial_fold = Some(folded);
+        cfg.fact_log = Some(log.clone());
+        let (runtime, _) = BackendRuntime::new("session");
+        cfg.events = runtime.events();
+        let agent = runtime.bind(Driver::new(cfg)).with_durable_turns(pausing);
+
+        let mut dropped =
+            Box::pin(agent.prompt(PromptRequest::new("first").request_id("dropped-start")));
+        nanocode_sync::select! {
+            _ = &mut dropped => panic!("first prompt should pause while starting"),
+            () = entered.wait() => {}
+        }
+
+        let routed = agent
+            .route_prompt_request(PromptRequest::new("second").request_id("second"))
+            .await;
+        assert!(
+            routed.is_err(),
+            "route during begun must be refused instead of accepted as a steer that abort_start drops"
+        );
+        drop(dropped);
+
+        let retried = agent
+            .route_prompt_request(PromptRequest::new("second").request_id("after-abort"))
+            .await
+            .expect("session must accept the next prompt after dropped start");
+        let turn = match retried {
+            nanocode_agent_core::PromptRoute::Started(turn) => turn,
+            nanocode_agent_core::PromptRoute::Steered => {
+                panic!("second prompt should start a turn after aborted start")
+            }
+        };
+        assert_eq!(turn.await.unwrap().final_message, "done");
+    });
+}
+
 struct YieldOnce(bool);
 
 impl Future for YieldOnce {

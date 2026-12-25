@@ -3218,16 +3218,23 @@ impl Inner {
 
     async fn admit_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<BackendTurn> {
         let begun = prompt.begun.clone();
-        let (turn, claimed) = Arc::clone(&self).start_turn(prompt)?;
-        let mut guard = StartGuard(claimed.then_some(self.as_ref()));
-        if claimed && let Some(begun) = begun {
-            begun().await?;
+        let (turn, pending) = Arc::clone(&self).start_turn(prompt)?;
+        let mut guard = StartGuard(pending.is_some().then_some(self.as_ref()));
+        if let Some(active) = pending {
+            if let Some(begun) = begun {
+                begun().await?;
+            }
+            self.active.set(Some(active));
+            self.withdrawn_steers.set(std::collections::HashSet::new());
         }
         guard.0 = None;
         Ok(spawned(turn))
     }
 
-    fn start_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<(BackendTurn, bool)> {
+    fn start_turn(
+        self: Arc<Self>,
+        prompt: BackendPrompt,
+    ) -> Result<(BackendTurn, Option<ActiveTurn>)> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
@@ -3239,7 +3246,7 @@ impl Inner {
                     request_id: prompt.request_id,
                     result: Box::pin(async { Err(NanocodeError::TurnCancelled) }),
                 },
-                false,
+                None,
             ));
         }
         let claimed = self.occupant.send_if_modified(|occupant| {
@@ -3283,7 +3290,7 @@ impl Inner {
                             Err(NanocodeError::TurnCancelled)
                         }),
                     },
-                    false,
+                    None,
                 ));
             }
             return Err(NanocodeError::InvalidRequest(
@@ -3294,13 +3301,12 @@ impl Inner {
         if prompt.cancel_on_admission {
             cancel.fire();
         }
-        self.active.set(Some(ActiveTurn {
+        let active = ActiveTurn {
             steers: Vec::new(),
             key: prompt.key.0,
             cancel: Arc::clone(&cancel),
             ending: false,
-        }));
-        self.withdrawn_steers.set(std::collections::HashSet::new());
+        };
         let request_id = prompt.request_id.clone();
         let fut = async move {
             let mut occupant = self.occupant.subscribe();
@@ -3319,7 +3325,7 @@ impl Inner {
                 request_id,
                 result: Box::pin(fut),
             },
-            true,
+            Some(active),
         ))
     }
 }
