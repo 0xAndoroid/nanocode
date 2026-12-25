@@ -46,10 +46,6 @@ fn mark_refusal(
             (false, 0) => RefusalTrigger::Prompt,
             (false, _) => RefusalTrigger::Steer,
         },
-        category: details
-            .and_then(|details| details.get("category"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
         fallback: refusal_fallback(&response.model, details).is_some(),
     };
     state.refused.set(asked.last().map(HistoryMessage::wire));

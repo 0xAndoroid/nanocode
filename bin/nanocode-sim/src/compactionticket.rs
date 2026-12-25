@@ -507,17 +507,19 @@ async fn marks() -> Checked {
     mock.boundary(&mut items, load(3, 100)).await;
     items.push(4);
     mock.compactor.turn_ended("before", 4);
-    let refusal = |category: &str, fallback| TurnRefusal {
-        trigger: RefusalTrigger::Prompt,
-        category: Some(category.to_owned()),
-        fallback,
-    };
+    let refusal = |trigger, fallback| TurnRefusal { trigger, fallback };
+    let legacy: TurnRefusal =
+        serde_json::from_str(r#"{"trigger":"prompt","category":"cyber","fallback":true}"#)
+            .map_err(|error| format!("a stored refusal with category did not decode: {error}"))?;
+    expect(legacy == refusal(RefusalTrigger::Prompt, true), || {
+        format!("a stored refusal with category decoded as {legacy:?}")
+    })?;
     mock.compactor.turn_started("refused", 4);
     items.extend([5, 6]);
     mock.compactor
-        .turn_refused("refused", &refusal("first", true));
+        .turn_refused("refused", &refusal(RefusalTrigger::Prompt, true));
     mock.compactor
-        .turn_refused("refused", &refusal("second", false));
+        .turn_refused("refused", &refusal(RefusalTrigger::Steer, false));
     mock.compactor.turn_ended("refused", 6);
     mock.compactor.turn_started("open", 6);
     items.push(7);
@@ -541,7 +543,7 @@ async fn marks() -> Checked {
             request_id: "refused".to_owned(),
             start: Some(4),
             end: Some(6),
-            refusal: Some(refusal("first", true)),
+            refusal: Some(refusal(RefusalTrigger::Prompt, true)),
         },
         TurnMark {
             request_id: "open".to_owned(),

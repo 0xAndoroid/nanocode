@@ -94,8 +94,6 @@ pub enum RefusalTrigger {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TurnRefusal {
     pub trigger: RefusalTrigger,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
 }
