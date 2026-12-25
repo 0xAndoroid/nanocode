@@ -2520,6 +2520,8 @@ pub struct ClaudeFold {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unplaced: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawn: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending: BTreeMap<String, PendingSteer>,
     #[serde(skip)]
     cold_sealed: usize,
@@ -2575,6 +2577,7 @@ pub struct Answered {
 pub(crate) enum SteerReceipt<'a> {
     Placed(&'a str),
     Unplaced(&'a str),
+    Withdrawn(&'a str),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2850,9 +2853,36 @@ impl DurableFold for ClaudeFold {
             Fact::Decision(decision) => self.decision(seq, decision),
             Fact::Marker(Marker::Status {
                 turn,
-                status: TurnStatus::Finished { .. },
+                status: TurnStatus::Finished { outcome, .. },
             }) => {
-                self.inputs.retain(|queued| queued.turn != turn);
+                let mut cancelled = Vec::new();
+                self.inputs.retain(|queued| {
+                    if queued.turn == turn {
+                        if outcome == nanocode_durability_core::Outcome::Cancelled
+                            && let Some(id) = &queued.steer
+                        {
+                            cancelled.push(id.clone());
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if outcome == nanocode_durability_core::Outcome::Cancelled {
+                    self.pending.retain(|id, pending| {
+                        if pending.turn == turn {
+                            cancelled.push(id.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    for id in cancelled {
+                        if let Some(input) = self.unplaced.remove(&id) {
+                            self.withdrawn.insert(id, input);
+                        }
+                    }
+                }
                 if self.open.as_ref().is_some_and(|open| open.turn == turn) {
                     self.open = None;
                 }
@@ -3038,6 +3068,7 @@ impl ClaudeFold {
             installed: self.installed.clone(),
             steers: self.steers.clone(),
             unplaced: self.unplaced.clone(),
+            withdrawn: self.withdrawn.clone(),
             pending: self.pending.clone(),
             cold_sealed: 0,
             cold_pending: 0,
@@ -4619,9 +4650,12 @@ impl ClaudeFold {
         if let Some(input) = self.steers.get(message_id) {
             return Some(SteerReceipt::Placed(input));
         }
-        self.unplaced
+        if let Some(input) = self.unplaced.get(message_id) {
+            return Some(SteerReceipt::Unplaced(input));
+        }
+        self.withdrawn
             .get(message_id)
-            .map(|input| SteerReceipt::Unplaced(input))
+            .map(|input| SteerReceipt::Withdrawn(input))
     }
 
     fn placed(&mut self, queued: &Queued) {
@@ -4768,6 +4802,7 @@ impl ClaudeFold {
                 if self.steers.contains_key(message_id) || self.unplaced.contains_key(message_id) {
                     return Ok(());
                 }
+                self.withdrawn.remove(message_id);
                 self.unplaced
                     .insert(message_id.clone(), input.value.get().to_owned());
                 let metadata: Value = decode(seq, "steer metadata", input.metadata)?;
@@ -4854,9 +4889,8 @@ impl ClaudeFold {
                 .parse::<nanocode_agent_core::ClaudeModel>()
                 .ok()
                 .or_else(|| template_model.and_then(|model| model.parse().ok()));
-            usage.estimated_cost = model.and_then(|model| {
-                model.estimate_cost(usage.tokens(ttl), usage.served_fast(speed))
-            });
+            usage.estimated_cost = model
+                .and_then(|model| model.estimate_cost(usage.tokens(ttl), usage.served_fast(speed)));
         }
         usage
     }

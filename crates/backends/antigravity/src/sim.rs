@@ -126,6 +126,7 @@ pub enum Mutation {
     TurnUnchecked,
     QueuedPromptWritten,
     EndLeavesSteerUnsettled,
+    CancelBindsRetiredSteers,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

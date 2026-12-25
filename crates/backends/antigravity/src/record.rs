@@ -518,7 +518,14 @@ impl Inner {
             return Ok(());
         };
         if crate::sim::mutated(crate::sim::Mutation::FactsSteerUnwritten)
-            || crate::steers::held(facts, message_id).await?.is_some()
+            || matches!(
+                crate::steers::held(facts, message_id).await?,
+                Some(
+                    crate::steers::Held::Placed(_)
+                        | crate::steers::Held::Unplaced(_)
+                        | crate::steers::Held::Seen
+                )
+            )
         {
             return Ok(());
         }

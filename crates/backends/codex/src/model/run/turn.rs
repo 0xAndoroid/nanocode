@@ -1444,6 +1444,12 @@ impl ModelRun {
             if !steer.delivery.consume().await {
                 continue;
             }
+            let instruction_bytes = steer.prompt.text_bytes();
+            let user_content = self
+                .images
+                .prepare_user_input(&steer.prompt.instruction)
+                .await
+                .map_err(nanocode_durability::agent_store_error)?;
             if steer.model_call_index.is_none()
                 && let (Some(steps), Some(index)) = (&self.execution_steps, steer.durable_index)
             {
@@ -1462,12 +1468,6 @@ impl ModelRun {
             if let Some(revision) = steer.prompt.instruction_revision() {
                 self.instruction_revision = Some(revision);
             }
-            let instruction_bytes = steer.prompt.text_bytes();
-            let user_content = self
-                .images
-                .prepare_user_input(&steer.prompt.instruction)
-                .await
-                .map_err(nanocode_durability::agent_store_error)?;
             conversation.append(prompt_messages(&steer.prompt, user_content));
             self.stats.steers += 1;
             self.events.emit(

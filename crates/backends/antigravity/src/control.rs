@@ -738,6 +738,9 @@ impl Inner {
             }
             Ended::Cancelled => {
                 self.config.nano.cancel_turn().await;
+                if let Err(error) = self.bind_placed_steers(owner, &id, &state).await {
+                    return Err(self.recover_failure(owner, id, error).await);
+                }
                 self.interrupt_calls(&mut state, &id).await?;
                 let written = self
                     .write(&state, |payload| owner.cancel(id.clone(), Some(payload)))
@@ -765,6 +768,35 @@ impl Inner {
             }
             Err(error) => Err(self.recover_failure(owner, id, agent_error(error)).await),
         }
+    }
+
+    async fn bind_placed_steers(
+        &self,
+        owner: &DurableOwner,
+        id: &str,
+        state: &State,
+    ) -> Result<()> {
+        if state.progress.steers.is_empty() {
+            return Ok(());
+        }
+        let binds_retired = crate::sim::mutated(crate::sim::Mutation::CancelBindsRetiredSteers);
+        let unbound: std::collections::HashSet<u32> = owner
+            .retained_steers(id.to_owned())
+            .await
+            .map_err(agent_error)?
+            .into_iter()
+            .filter(|steer| steer.state.model_call_index.is_none())
+            .map(|steer| steer.index)
+            .collect();
+        for &(index, call) in &state.progress.steers {
+            if unbound.contains(&index) || binds_retired {
+                owner
+                    .bind_steer(id.to_owned(), index, call)
+                    .await
+                    .map_err(agent_error)?;
+            }
+        }
+        Ok(())
     }
 
     async fn recover_failure(
@@ -1328,6 +1360,8 @@ impl Inner {
             }
             _ => state.push(Content::user(parts)),
         }
+        self.save(state);
+        self.bind_steers(turn, &steers, call).await?;
         Ok(steers)
     }
 
@@ -1336,17 +1370,32 @@ impl Inner {
             return Ok(());
         };
         for steer in steers {
-            if let Some(index) = steer.index
-                && steer.bound != Some(call)
-            {
-                owner
-                    .bind_steer(turn.id.clone(), index, call)
-                    .await
-                    .map_err(agent_error)?;
-            }
             if let Some(id) = &steer.id {
                 self.fact_steer(&turn.id, id, &steer.prompt).await?;
             }
+        }
+        let mut range: Option<(u32, u32)> = None;
+        for steer in steers {
+            let Some(index) = steer.index.filter(|_| steer.bound != Some(call)) else {
+                continue;
+            };
+            match &mut range {
+                Some((_, end)) if index == *end + 1 => *end = index,
+                Some((start, end)) => {
+                    owner
+                        .bind_steers(turn.id.clone(), *start..=*end, call)
+                        .await
+                        .map_err(agent_error)?;
+                    range = Some((index, index));
+                }
+                None => range = Some((index, index)),
+            }
+        }
+        if let Some((start, end)) = range {
+            owner
+                .bind_steers(turn.id.clone(), start..=end, call)
+                .await
+                .map_err(agent_error)?;
         }
         Ok(())
     }

@@ -295,12 +295,7 @@ impl ScratchInner {
         }
         let mut kept = VecDeque::with_capacity(self.order.len());
         while let Some(id) = self.order.pop_front() {
-            if terminal > limit
-                && self
-                    .ops
-                    .get(&id)
-                    .is_some_and(|op| op.status.is_terminal())
-            {
+            if terminal > limit && self.ops.get(&id).is_some_and(|op| op.status.is_terminal()) {
                 self.ops.remove(&id);
                 terminal -= 1;
                 self.pruned = true;
@@ -312,9 +307,10 @@ impl ScratchInner {
     }
 
     fn require_running(&self, id: &str) -> Result<&ScratchOp, Error> {
-        let op = self.ops.get(id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{id}` was not accepted"))
-        })?;
+        let op = self
+            .ops
+            .get(id)
+            .ok_or_else(|| Error::InvalidState(format!("operation `{id}` was not accepted")))?;
         if !op.claimed {
             return Err(Error::OperationNotClaimed {
                 operation_id: id.to_owned(),
@@ -334,9 +330,10 @@ impl ScratchInner {
     }
 
     fn require_running_mut(&mut self, id: &str) -> Result<&mut ScratchOp, Error> {
-        let op = self.ops.get_mut(id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{id}` was not accepted"))
-        })?;
+        let op = self
+            .ops
+            .get_mut(id)
+            .ok_or_else(|| Error::InvalidState(format!("operation `{id}` was not accepted")))?;
         if !op.claimed {
             return Err(Error::OperationNotClaimed {
                 operation_id: id.to_owned(),
@@ -361,9 +358,7 @@ impl ScratchInner {
         input: Value,
         automatic: bool,
     ) -> Result<(String, ClaudeAdmission), Error> {
-        if automatic
-            && let Some(pending_id) = self.first_pending_unclaimed().map(str::to_owned)
-        {
+        if automatic && let Some(pending_id) = self.first_pending_unclaimed().map(str::to_owned) {
             let stored_input = self.ops.get(&pending_id).map(|op| &op.input);
             if stored_input != Some(&input) {
                 return Err(Error::OperationBlocked {
@@ -477,6 +472,7 @@ impl ScratchInner {
     }
 
     fn steer_receipt(&self, message_id: &str, identity: &str) -> SteerReceiptStatus {
+        let mut saw_accepted = false;
         let mut saw_withdrawn = false;
         for op in self.ops.values() {
             let Some(receipt) = op.steer_receipts.get(message_id) else {
@@ -485,13 +481,15 @@ impl ScratchInner {
             if receipt.identity != identity {
                 return SteerReceiptStatus::Different;
             }
-            if receipt.withdrawn {
+            if receipt.withdrawn || (matches!(op.status, OpStatus::Cancelled) && !receipt.read) {
                 saw_withdrawn = true;
-                continue;
+            } else {
+                saw_accepted = true;
             }
-            return SteerReceiptStatus::Accepted;
         }
-        if saw_withdrawn {
+        if saw_accepted {
+            SteerReceiptStatus::Accepted
+        } else if saw_withdrawn {
             SteerReceiptStatus::Withdrawn
         } else if self.pruned {
             SteerReceiptStatus::Unknown
@@ -546,6 +544,7 @@ struct ClaudeExecution {
 enum HeldSteer {
     Placed(String),
     Unplaced(String),
+    Withdrawn(String),
     Seen,
 }
 
@@ -580,6 +579,7 @@ async fn held_steer(facts: &ClaudeFacts, message_id: &str) -> AgentResult<Option
             fold.steer(&message_id).map(|receipt| match receipt {
                 fold::SteerReceipt::Placed(input) => HeldSteer::Placed(input.to_owned()),
                 fold::SteerReceipt::Unplaced(input) => HeldSteer::Unplaced(input.to_owned()),
+                fold::SteerReceipt::Withdrawn(input) => HeldSteer::Withdrawn(input.to_owned()),
             })
         })
         .await?;
@@ -602,14 +602,16 @@ async fn write_steer_fact(
     after: u32,
 ) -> AgentResult<()> {
     if message_id.starts_with(COMPLETION_REQUEST_PREFIX)
-        || held_steer(facts, &message_id).await?.is_some()
+        || matches!(
+            held_steer(facts, &message_id).await?,
+            Some(HeldSteer::Placed(_) | HeldSteer::Unplaced(_) | HeldSteer::Seen)
+        )
     {
         return Ok(());
     }
-    let metadata = RawValue::from_string(
-        serde_json::json!({ PENDING_AFTER: after, MOVED: true }).to_string(),
-    )
-    .map_err(|error| agent_error(Error::InvalidPayload(error)))?;
+    let metadata =
+        RawValue::from_string(serde_json::json!({ PENDING_AFTER: after, MOVED: true }).to_string())
+            .map_err(|error| agent_error(Error::InvalidPayload(error)))?;
     facts
         .commit(Fact::Input(Input {
             turn,
@@ -732,7 +734,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .lock()
                 .expect("scratch lock")
                 .steer_receipt(&message_id, &identity);
-            if !matches!(status, SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown) {
+            if !matches!(
+                status,
+                SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown
+            ) {
                 return Ok(status);
             }
             Ok(match held_steer(&self.facts, &message_id).await? {
@@ -740,6 +745,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     if same_json(&held, &input_json) =>
                 {
                     SteerReceiptStatus::Accepted
+                }
+                Some(HeldSteer::Withdrawn(held)) if same_json(&held, &input_json) => {
+                    SteerReceiptStatus::Withdrawn
                 }
                 Some(HeldSteer::Seen) => SteerReceiptStatus::Accepted,
                 Some(_) => SteerReceiptStatus::Different,
@@ -795,9 +803,11 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 inner.require_running(&id).map_err(agent_error)?;
                 for (message_id, identity, input_json, input, folded) in prepared {
                     match folded {
-                        Some(HeldSteer::Placed(held) | HeldSteer::Unplaced(held))
-                            if !same_json(&held, &input_json) =>
-                        {
+                        Some(
+                            HeldSteer::Placed(held)
+                            | HeldSteer::Unplaced(held)
+                            | HeldSteer::Withdrawn(held),
+                        ) if !same_json(&held, &input_json) => {
                             return Err(agent_error(Error::SteerConflict { message_id }));
                         }
                         Some(HeldSteer::Placed(_) | HeldSteer::Seen)
@@ -808,10 +818,18 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                             results.push(None);
                             continue;
                         }
-                        Some(HeldSteer::Placed(_) | HeldSteer::Unplaced(_) | HeldSteer::Seen)
+                        Some(
+                            HeldSteer::Placed(_)
+                            | HeldSteer::Unplaced(_)
+                            | HeldSteer::Withdrawn(_)
+                            | HeldSteer::Seen,
+                        )
                         | None => {}
                     }
-                    if !inner.carried(&id, &message_id, &identity).map_err(agent_error)? {
+                    if !inner
+                        .carried(&id, &message_id, &identity)
+                        .map_err(agent_error)?
+                    {
                         results.push(None);
                         continue;
                     }
@@ -1078,8 +1096,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         Box::pin(async move {
             match settlement {
                 Settlement::Complete(output) => {
-                    let output: Value = serde_json::from_str(output.get())
-                        .map_err(crate::agent::provider_error)?;
+                    let output: Value =
+                        serde_json::from_str(output.get()).map_err(crate::agent::provider_error)?;
                     self.complete(id, Value::Null, output).await
                 }
                 Settlement::Fail(error) => self.fail(id, Value::Null, error).await,
@@ -1274,5 +1292,150 @@ impl ClaudeExecution {
                     .map_err(|error| agent_error(Error::InvalidPayload(error)))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocode_agent_core::input::Prompt;
+    use nanocode_durability_core::{DurableFold, Marker, Outcome, TurnStatus};
+
+    #[test]
+    fn scratch_cancelled_turn_withdraws_unread_steer_and_keeps_read_steer() {
+        let mut scratch = ScratchInner::new(None);
+        let (_, _) = scratch
+            .admit("turn-1".to_owned(), Value::Null, false)
+            .expect("admit turn-1");
+        scratch.ops.get_mut("turn-1").unwrap().running = true;
+        scratch
+            .accept_steer(
+                "turn-1",
+                Some("steer-read".to_owned()),
+                0,
+                "id-read".to_owned(),
+                "\"read\"".to_owned(),
+            )
+            .expect("accept read steer");
+        scratch
+            .accept_steer(
+                "turn-1",
+                Some("steer-unread".to_owned()),
+                0,
+                "id-unread".to_owned(),
+                "\"unread\"".to_owned(),
+            )
+            .expect("accept unread steer");
+        let op = scratch.ops.get_mut("turn-1").unwrap();
+        op.steer_receipts.get_mut("steer-read").unwrap().read = true;
+        op.status = OpStatus::Cancelled;
+        op.claimed = false;
+        op.running = false;
+
+        assert_eq!(
+            scratch.steer_receipt("steer-read", "id-read"),
+            SteerReceiptStatus::Accepted
+        );
+        assert_eq!(
+            scratch.steer_receipt("steer-unread", "id-unread"),
+            SteerReceiptStatus::Withdrawn
+        );
+        assert_eq!(
+            scratch.steer_receipt("steer-unread", "other"),
+            SteerReceiptStatus::Different
+        );
+
+        let (_, _) = scratch
+            .admit("turn-2".to_owned(), Value::Null, false)
+            .expect("admit turn-2");
+        scratch.ops.get_mut("turn-2").unwrap().running = true;
+        assert!(
+            scratch
+                .carried("turn-2", "steer-unread", "id-unread")
+                .expect("carry check")
+        );
+        scratch
+            .accept_steer(
+                "turn-2",
+                Some("steer-unread".to_owned()),
+                0,
+                "id-unread".to_owned(),
+                "\"unread\"".to_owned(),
+            )
+            .expect("carry into turn-2");
+        assert_eq!(
+            scratch.steer_receipt("steer-unread", "id-unread"),
+            SteerReceiptStatus::Accepted
+        );
+    }
+
+    #[test]
+    fn fold_cancelled_turn_withdraws_pending_steer_and_allows_carry() {
+        let mut fold = fold::ClaudeFold::default();
+        let prompt = serde_json::value::to_raw_value(&Prompt::new("unread steer")).expect("prompt");
+        let meta =
+            RawValue::from_string(serde_json::json!({ PENDING_AFTER: 1, MOVED: true }).to_string())
+                .expect("meta");
+        fold.apply(
+            1,
+            Fact::Input(Input {
+                turn: "turn-1".to_owned(),
+                kind: InputKind::Steer {
+                    message_id: Some("steer-1".to_owned()),
+                },
+                value: prompt.as_ref(),
+                metadata: meta.as_ref(),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }),
+        )
+        .expect("steer input");
+        assert!(matches!(
+            fold.steer("steer-1"),
+            Some(fold::SteerReceipt::Unplaced(_))
+        ));
+
+        fold.apply(
+            2,
+            Fact::Marker(Marker::Status {
+                turn: "turn-1".to_owned(),
+                status: TurnStatus::Finished {
+                    outcome: Outcome::Cancelled,
+                    last: 1,
+                    result: serde_json::value::to_raw_value(&serde_json::Value::Null)
+                        .expect("null"),
+                    cost_usd: None,
+                },
+            }),
+        )
+        .expect("cancel marker");
+        assert!(matches!(
+            fold.steer("steer-1"),
+            Some(fold::SteerReceipt::Withdrawn(_))
+        ));
+        assert!(fold.pending_steers().is_empty());
+
+        fold.apply(
+            3,
+            Fact::Input(Input {
+                turn: "turn-2".to_owned(),
+                kind: InputKind::Steer {
+                    message_id: Some("steer-1".to_owned()),
+                },
+                value: prompt.as_ref(),
+                metadata: meta.as_ref(),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }),
+        )
+        .expect("carried steer input");
+        assert!(matches!(
+            fold.steer("steer-1"),
+            Some(fold::SteerReceipt::Unplaced(_))
+        ));
     }
 }

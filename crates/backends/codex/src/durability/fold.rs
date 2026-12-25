@@ -162,6 +162,8 @@ pub struct CodexFold {
     steers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unplaced: BTreeMap<String, Unplaced>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawn: BTreeMap<String, String>,
     #[serde(skip)]
     predecoded_results:
         std::collections::HashMap<u64, (crate::client::responses::FunctionOutputBody, bool)>,
@@ -175,11 +177,14 @@ struct Unplaced {
     text: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<(String, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<String>,
 }
 
 pub(crate) enum SteerReceipt<'a> {
     Placed(&'a str),
     Unplaced(&'a str),
+    Withdrawn(&'a str),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -317,6 +322,25 @@ impl DurableFold for CodexFold {
                 turn,
                 status: TurnStatus::Finished { outcome, .. },
             }) => {
+                if outcome == nanocode_durability_core::Outcome::Cancelled {
+                    let cancelled: Vec<String> = self
+                        .unplaced
+                        .iter()
+                        .filter(|(_, unplaced)| {
+                            unplaced.turn.as_deref() == Some(turn.as_str())
+                                || unplaced
+                                    .pending
+                                    .as_ref()
+                                    .is_some_and(|(pending_turn, _)| pending_turn == &turn)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in cancelled {
+                        if let Some(unplaced) = self.unplaced.remove(&id) {
+                            self.withdrawn.insert(id, unplaced.input);
+                        }
+                    }
+                }
                 if self.open.as_ref() == Some(&turn) {
                     if outcome == nanocode_durability_core::Outcome::Failed
                         && matches!(self.phase, Phase::Tools { .. })
@@ -551,9 +575,12 @@ impl CodexFold {
         if let Some(input) = self.steers.get(message_id) {
             return Some(SteerReceipt::Placed(input));
         }
-        self.unplaced
+        if let Some(unplaced) = self.unplaced.get(message_id) {
+            return Some(SteerReceipt::Unplaced(&unplaced.input));
+        }
+        self.withdrawn
             .get(message_id)
-            .map(|unplaced| SteerReceipt::Unplaced(&unplaced.input))
+            .map(|input| SteerReceipt::Withdrawn(input))
     }
 
     fn place(&mut self, items: &[ResponseItem]) {
@@ -797,12 +824,14 @@ impl CodexFold {
                 .map_err(|error| rejected(seq, format!("a pending steer's call: {error}")))?
                 .map(|after| (input.turn.clone(), after));
             if !self.steers.contains_key(message_id) && !self.unplaced.contains_key(message_id) {
+                self.withdrawn.remove(message_id);
                 self.unplaced.insert(
                     message_id.clone(),
                     Unplaced {
                         input: input.value.get().to_owned(),
                         text: instruction_text(&prompt.instruction),
                         pending,
+                        turn: Some(input.turn.clone()),
                     },
                 );
             }
@@ -1874,4 +1903,81 @@ pub fn check_rendered_and_notify_fold(seed: u64) -> Result<(usize, usize), Strin
         .filter(|item| matches!(item, ResponseItem::Message { .. }))
         .count();
     Ok((ts_count, notify_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocode_durability_core::Outcome;
+
+    #[test]
+    fn fold_cancelled_turn_withdraws_pending_steer_and_allows_carry() {
+        let mut fold = CodexFold::default();
+        let prompt = serde_json::value::to_raw_value(&Prompt::new("unread steer")).expect("prompt");
+        let null = serde_json::value::to_raw_value(&serde_json::Value::Null).expect("null");
+        let meta = RawValue::from_string(
+            serde_json::json!({ PENDING_AFTER: 1, nanocode_durability::facts::MOVED: true })
+                .to_string(),
+        )
+        .expect("meta");
+        fold.apply(
+            1,
+            Fact::Input(Input {
+                turn: "turn-1".to_owned(),
+                kind: InputKind::Steer {
+                    message_id: Some("steer-1".to_owned()),
+                },
+                value: prompt.as_ref(),
+                metadata: meta.as_ref(),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }),
+        )
+        .expect("steer input");
+        assert!(matches!(
+            fold.steer("steer-1"),
+            Some(SteerReceipt::Unplaced(_))
+        ));
+
+        fold.apply(
+            2,
+            Fact::Marker(Marker::Status {
+                turn: "turn-1".to_owned(),
+                status: TurnStatus::Finished {
+                    outcome: Outcome::Cancelled,
+                    last: 1,
+                    result: null,
+                    cost_usd: None,
+                },
+            }),
+        )
+        .expect("cancel marker");
+        assert!(matches!(
+            fold.steer("steer-1"),
+            Some(SteerReceipt::Withdrawn(_))
+        ));
+
+        fold.apply(
+            3,
+            Fact::Input(Input {
+                turn: "turn-2".to_owned(),
+                kind: InputKind::Steer {
+                    message_id: Some("steer-1".to_owned()),
+                },
+                value: prompt.as_ref(),
+                metadata: meta.as_ref(),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }),
+        )
+        .expect("carried steer input");
+        assert!(matches!(
+            fold.steer("steer-1"),
+            Some(SteerReceipt::Unplaced(_))
+        ));
+    }
 }

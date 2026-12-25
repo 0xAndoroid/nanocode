@@ -315,6 +315,17 @@ impl OperationState {
     }
 
     #[must_use]
+    pub fn steer_withdrawn(&self, message_id: &str) -> bool {
+        let Some(receipt) = self.steer_receipts.get(message_id) else {
+            return false;
+        };
+        receipt.withdrawn
+            || (matches!(self.status, OperationStatus::Cancelled { .. })
+                && !self.steers.is_empty()
+                && !self.steer_read(message_id))
+    }
+
+    #[must_use]
     pub fn model_calls_started(&self) -> u32 {
         let stepped = self
             .steps
@@ -496,6 +507,19 @@ impl OperationState {
     fn settle(&mut self, status: OperationStatus) {
         if self.continuation.take().is_some() {
             self.retire_steps();
+        }
+        if matches!(status, OperationStatus::Cancelled { .. }) {
+            let unread: Vec<String> = self
+                .steer_receipts
+                .iter()
+                .filter(|(id, receipt)| !receipt.withdrawn && !self.steer_read(id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in unread {
+                if let Some(receipt) = self.steer_receipts.get_mut(&id) {
+                    receipt.withdrawn = true;
+                }
+            }
         }
         self.status = status;
         self.steered = SealedSteers::default();

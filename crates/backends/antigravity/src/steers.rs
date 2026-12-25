@@ -7,6 +7,7 @@ use serde_json::Value;
 pub(crate) enum Held {
     Placed(String),
     Unplaced(String),
+    Withdrawn(String),
     Seen,
 }
 
@@ -26,6 +27,7 @@ pub(crate) async fn held(facts: &AntigravityFacts, message_id: &str) -> Result<O
             fold.steer(&id).map(|receipt| match receipt {
                 SteerReceipt::Placed(input) => Held::Placed(input.to_owned()),
                 SteerReceipt::Unplaced(input) => Held::Unplaced(input.to_owned()),
+                SteerReceipt::Withdrawn(input) => Held::Withdrawn(input.to_owned()),
             })
         })
         .await?;
@@ -64,6 +66,7 @@ pub(crate) async fn receipt(
         Some(Held::Placed(held) | Held::Unplaced(held)) if same(&held, prompt) => {
             SteerReceiptStatus::Accepted
         }
+        Some(Held::Withdrawn(held)) if same(&held, prompt) => SteerReceiptStatus::Withdrawn,
         Some(Held::Seen) => SteerReceiptStatus::Accepted,
         Some(_) => SteerReceiptStatus::Different,
         None => SteerReceiptStatus::Absent,
@@ -77,13 +80,17 @@ pub(crate) async fn carried(
     let mut carried = Vec::with_capacity(steers.len());
     for (message_id, prompt) in steers {
         match held(facts, message_id).await? {
-            Some(Held::Placed(held) | Held::Unplaced(held)) if !same(&held, prompt) => {
+            Some(Held::Placed(held) | Held::Unplaced(held) | Held::Withdrawn(held))
+                if !same(&held, prompt) =>
+            {
                 return Err(agent_error(Error::SteerConflict {
                     message_id: message_id.clone(),
                 }));
             }
             Some(Held::Placed(_) | Held::Seen) => {}
-            Some(Held::Unplaced(_)) | None => carried.push((message_id.clone(), prompt.clone())),
+            Some(Held::Unplaced(_) | Held::Withdrawn(_)) | None => {
+                carried.push((message_id.clone(), prompt.clone()))
+            }
         }
     }
     Ok(carried)

@@ -1259,18 +1259,26 @@ impl Driver {
             } => {
                 let outcome = self.authorize(&caller).and_then(|()| {
                     let mut accepted = false;
+                    let mut withdrawn = false;
                     for operation in self.state.operations().values() {
                         if let Some(receipt) = operation.steer_receipts.get(&message_id) {
                             if !input.matches_key(&receipt.input_key) {
                                 return Err(Error::SteerConflict { message_id });
                             }
-                            if receipt.withdrawn {
-                                return Err(Error::SteerWithdrawn { message_id });
+                            if operation.steer_withdrawn(&message_id) {
+                                withdrawn = true;
+                            } else {
+                                accepted = true;
                             }
-                            accepted = true;
                         }
                     }
-                    Ok(accepted)
+                    if accepted {
+                        Ok(true)
+                    } else if withdrawn {
+                        Err(Error::SteerWithdrawn { message_id })
+                    } else {
+                        Ok(false)
+                    }
                 });
                 drop(result.send(outcome));
             }
@@ -1293,18 +1301,33 @@ impl Driver {
                 result,
             } => {
                 let outcome = self.authorize(&caller).map(|()| {
+                    let ignore_cancelled =
+                        crate::sim::mutated(crate::sim::Mutation::CancelledSteerStaysAccepted);
                     let receipts: Vec<_> = self
                         .state
                         .operations()
                         .values()
-                        .filter_map(|operation| operation.steer_receipts.get(&message_id))
+                        .filter_map(|operation| {
+                            operation
+                                .steer_receipts
+                                .get(&message_id)
+                                .map(|receipt| (operation, receipt))
+                        })
                         .collect();
                     if receipts
                         .iter()
-                        .any(|receipt| !input.matches_key(&receipt.input_key))
+                        .any(|(_, receipt)| !input.matches_key(&receipt.input_key))
                     {
                         SteerReceiptStatus::Different
-                    } else if receipts.iter().any(|receipt| !receipt.withdrawn) {
+                    } else if receipts.iter().any(|(operation, _)| {
+                        if ignore_cancelled
+                            && matches!(operation.status, OperationStatus::Cancelled { .. })
+                        {
+                            true
+                        } else {
+                            !operation.steer_withdrawn(&message_id)
+                        }
+                    }) {
                         SteerReceiptStatus::Accepted
                     } else if !receipts.is_empty() {
                         SteerReceiptStatus::Withdrawn

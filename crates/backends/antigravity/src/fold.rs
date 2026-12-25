@@ -210,6 +210,10 @@ struct Steer {
     input: String,
     text: String,
     placed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    withdrawn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<u64>,
 }
@@ -217,6 +221,7 @@ struct Steer {
 pub(crate) enum SteerReceipt<'a> {
     Placed(&'a str),
     Unplaced(&'a str),
+    Withdrawn(&'a str),
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -462,8 +467,15 @@ impl DurableFold for AntigravityFold {
             Fact::Input(input) => self.input(seq, &input),
             Fact::Marker(Marker::Status {
                 turn,
-                status: TurnStatus::Finished { .. },
+                status: TurnStatus::Finished { outcome, .. },
             }) => {
+                if outcome == nanocode_durability::facts::Outcome::Cancelled {
+                    for steer in self.steers.values_mut() {
+                        if !steer.placed && steer.turn.as_deref() == Some(turn.as_str()) {
+                            steer.withdrawn = true;
+                        }
+                    }
+                }
                 if self
                     .prompted
                     .as_ref()
@@ -544,10 +556,13 @@ impl AntigravityFold {
     }
 
     pub(crate) fn steer(&self, message_id: &str) -> Option<SteerReceipt<'_>> {
-        self.steers.get(message_id).map(|steer| match steer.placed {
-            true => SteerReceipt::Placed(&steer.input),
-            false => SteerReceipt::Unplaced(&steer.input),
-        })
+        self.steers
+            .get(message_id)
+            .map(|steer| match (steer.placed, steer.withdrawn) {
+                (true, _) => SteerReceipt::Placed(&steer.input),
+                (false, true) => SteerReceipt::Withdrawn(&steer.input),
+                (false, false) => SteerReceipt::Unplaced(&steer.input),
+            })
     }
 
     fn just_settled(&self) -> bool {
@@ -590,7 +605,7 @@ impl AntigravityFold {
             steers: self
                 .steers
                 .iter()
-                .filter(|(_, steer)| !steer.placed && self.open.is_some())
+                .filter(|(_, steer)| !steer.placed && !steer.withdrawn && self.open.is_some())
                 .map(|(id, steer)| (id.clone(), steer.input.clone()))
                 .collect(),
             answered: self.answered.clone(),
@@ -780,7 +795,11 @@ impl AntigravityFold {
                 message_id: Some(message_id),
             } => {
                 let prompt: nanocode_agent_core::input::Prompt = decode(seq, "steer", input.value)?;
-                if !self.steers.contains_key(message_id) {
+                if !self
+                    .steers
+                    .get(message_id)
+                    .is_some_and(|steer| !steer.withdrawn)
+                {
                     let text = crate::driver::prompt_text(&prompt.instruction);
                     let revision = prompt.instruction_revision();
                     let placed = requested(&self.contents).any(|held| held == text);
@@ -795,6 +814,8 @@ impl AntigravityFold {
                         Steer {
                             input: input.value.get().to_owned(),
                             placed,
+                            withdrawn: false,
+                            turn: Some(input.turn.clone()),
                             text,
                             revision,
                         },
@@ -927,6 +948,7 @@ impl AntigravityFold {
         for (id, steer) in &mut self.steers {
             if compaction.placed_steers.contains(id) || compaction.requests.contains(&steer.text) {
                 steer.placed = true;
+                steer.withdrawn = false;
             }
         }
         self.requests = compaction.requests;
@@ -1251,5 +1273,82 @@ impl AntigravityFold {
         self.settled.clear();
         self.contents.splice(from..to, contents.iter().cloned());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocode_agent_core::input::Prompt;
+    use nanocode_durability::facts::{
+        DurableFold, Fact, Input, InputKind, Marker, Outcome, TurnStatus,
+    };
+
+    #[test]
+    fn cancelled_turn_withdraws_unplaced_steer_and_keeps_placed_steer() {
+        let mut fold = AntigravityFold::default();
+        let prompt = serde_json::value::to_raw_value(&Prompt::new("unread steer")).expect("prompt");
+        let placed_prompt =
+            serde_json::value::to_raw_value(&Prompt::new("placed steer")).expect("prompt");
+        let null = serde_json::value::to_raw_value(&serde_json::Value::Null).expect("null");
+        fold.contents.push(Content::user(vec![Part::text(
+            crate::prompts::user_request("placed steer", "2026-12-25", None),
+        )]));
+        fold.apply(
+            1,
+            Fact::Input(Input {
+                turn: "turn-1".to_owned(),
+                kind: InputKind::Steer {
+                    message_id: Some("steer-placed".to_owned()),
+                },
+                value: placed_prompt.as_ref(),
+                metadata: null.as_ref(),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }),
+        )
+        .expect("placed steer");
+        fold.apply(
+            2,
+            Fact::Input(Input {
+                turn: "turn-1".to_owned(),
+                kind: InputKind::Steer {
+                    message_id: Some("steer-unread".to_owned()),
+                },
+                value: prompt.as_ref(),
+                metadata: null.as_ref(),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }),
+        )
+        .expect("unread steer");
+        fold.open = Some("turn-1".to_owned());
+        fold.apply(
+            3,
+            Fact::Marker(Marker::Status {
+                turn: "turn-1".to_owned(),
+                status: TurnStatus::Finished {
+                    outcome: Outcome::Cancelled,
+                    last: 2,
+                    result: null,
+                    cost_usd: None,
+                },
+            }),
+        )
+        .expect("cancel marker");
+
+        assert!(matches!(
+            fold.steer("steer-placed"),
+            Some(SteerReceipt::Placed(_))
+        ));
+        assert!(matches!(
+            fold.steer("steer-unread"),
+            Some(SteerReceipt::Withdrawn(_))
+        ));
+        assert!(fold.resumed().steers.is_empty());
     }
 }

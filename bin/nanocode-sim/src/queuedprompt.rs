@@ -65,6 +65,8 @@ pub enum QueuedPromptMutation {
     GeminiEndsBeforeSteer,
     ClaudeLateEndKeepsSteers,
     ClaudeRemovedSteerContinues,
+    DurableCancelledSteerAccepted,
+    GeminiCancelBindsRetiredSteers,
 }
 
 impl QueuedPromptMutation {
@@ -80,6 +82,8 @@ impl QueuedPromptMutation {
         Self::GeminiEndsBeforeSteer,
         Self::ClaudeLateEndKeepsSteers,
         Self::ClaudeRemovedSteerContinues,
+        Self::DurableCancelledSteerAccepted,
+        Self::GeminiCancelBindsRetiredSteers,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -96,6 +100,8 @@ impl QueuedPromptMutation {
             Self::GeminiEndsBeforeSteer => "gemini_ends_before_steer",
             Self::ClaudeLateEndKeepsSteers => "claude_late_end_keeps_steers",
             Self::ClaudeRemovedSteerContinues => "claude_removed_steer_continues",
+            Self::DurableCancelledSteerAccepted => "durable_cancelled_steer_accepted",
+            Self::GeminiCancelBindsRetiredSteers => "gemini_cancel_binds_retired_steers",
         }
     }
 
@@ -106,6 +112,7 @@ impl QueuedPromptMutation {
         use nanocode_backend_antigravity::sim as gemini;
         use nanocode_backend_codex::sim as codex;
         use nanocode_backend_pi::sim as pi;
+        use nanocode_durability::sim as durable;
         agent::mutate(match self {
             Self::OpenedBeforeEnded => agent::Mutation::OpenedBeforeEnded,
             Self::ResumedBeforeClose => agent::Mutation::ResumedBeforeClose,
@@ -121,6 +128,10 @@ impl QueuedPromptMutation {
             Self::ClaudeRemovedSteerContinues => claude::Mutation::RemovedSteerContinues,
             _ => claude::Mutation::None,
         });
+        durable::mutate(match self {
+            Self::DurableCancelledSteerAccepted => durable::Mutation::CancelledSteerStaysAccepted,
+            _ => durable::Mutation::None,
+        });
         codex::mutate(match self {
             Self::CodexWritesQueued => codex::Mutation::QueuedPromptWritten,
             Self::CodexCancelQueuedNeedsAttempt => codex::Mutation::CancelQueuedNeedsAttempt,
@@ -129,6 +140,7 @@ impl QueuedPromptMutation {
         gemini::mutate(match self {
             Self::GeminiWritesQueued => gemini::Mutation::QueuedPromptWritten,
             Self::GeminiEndsBeforeSteer => gemini::Mutation::EndLeavesSteerUnsettled,
+            Self::GeminiCancelBindsRetiredSteers => gemini::Mutation::CancelBindsRetiredSteers,
             _ => gemini::Mutation::None,
         });
         pi::mutate(match self {
@@ -722,13 +734,94 @@ async fn steer_left_unread(backend: Backend) -> Result<(), String> {
         return Err("a cancelled turn answered".to_owned());
     }
     session.flushed().await?;
+    let live_receipt = session
+        .agent
+        .steer_receipt("steer-1".to_owned(), "mark-steer")
+        .await
+        .map_err(failed("steer receipt"))?;
+    if live_receipt != SteerReceiptStatus::Withdrawn {
+        return Err(format!(
+            "unread steer receipt after cancel was {live_receipt:?}, not Withdrawn"
+        ));
+    }
     let reopened = Session::open(backend, session.gates.copied(), false).await?;
+    let reopened_receipt = reopened
+        .agent
+        .steer_receipt("steer-1".to_owned(), "mark-steer")
+        .await
+        .map_err(failed("reopened steer receipt"))?;
+    let expected_reopened = match backend {
+        Backend::Claude | Backend::Codex => SteerReceiptStatus::Withdrawn,
+        Backend::Gemini => SteerReceiptStatus::Absent,
+        Backend::Pi => SteerReceiptStatus::Unknown,
+    };
+    if reopened_receipt != expected_reopened {
+        return Err(format!(
+            "reopened unread steer receipt after cancel was {reopened_receipt:?}, not {expected_reopened:?}"
+        ));
+    }
     for session in [&session, &reopened] {
         session.settled_for(THIRD).await?;
         session.ask(&format!("{THIRD} .")).await?;
         session.settled_for(NEXT).await?;
     }
     reopened.close().await?;
+    session.close().await
+}
+
+async fn steer_read_before_cancel(backend: Backend) -> Result<(), String> {
+    let session = Session::started(backend).await?;
+    let model = &session.model;
+    model.hold_tool.store(true, Ordering::Release);
+    let first = session.prompt(&format!("{FIRST} {TOOLS}")).await?;
+    until(|| model.tool_held.load(Ordering::Acquire)).await;
+    let control = first.control();
+    let steer = format!("mark-steer {TOOLS}");
+    control
+        .steer_with_id("steer-1".to_owned(), steer.as_str())
+        .await
+        .map_err(failed("steer"))?;
+    model.hold_model.store(true, Ordering::Release);
+    model.tool_held.store(false, Ordering::Release);
+    model.hold_tool.store(false, Ordering::Release);
+    until(|| model.model_held.load(Ordering::Acquire)).await;
+    let read = model
+        .sent
+        .read(|sent| sent.last().is_some_and(|sent| sent.contains("mark-steer")));
+    if !read {
+        return Err("the model call after the tool did not carry the steer".to_owned());
+    }
+    model.hold_tool.store(true, Ordering::Release);
+    model.hold_model.store(false, Ordering::Release);
+    until(|| model.tool_held.load(Ordering::Acquire)).await;
+    let release = async {
+        nanocode_platform::sleep(POLL).await;
+        model.hold_tool.store(false, Ordering::Release);
+    };
+    let (cancelled, ()) = nanocode_sync::future::join(control.cancel(), release).await;
+    cancelled.map_err(failed("cancel"))?;
+    match first.result().await {
+        Err(NanocodeError::TurnCancelled) => {}
+        Err(error) => return Err(format!("a cancelled turn failed: {error}")),
+        Ok(_) => return Err("a cancelled turn answered".to_owned()),
+    }
+    session.flushed().await?;
+    let receipt = session
+        .agent
+        .steer_receipt("steer-1".to_owned(), steer.as_str())
+        .await
+        .map_err(failed("steer receipt"))?;
+    let expected = match backend {
+        Backend::Claude | Backend::Codex | Backend::Gemini => SteerReceiptStatus::Accepted,
+        Backend::Pi => SteerReceiptStatus::Unknown,
+    };
+    if receipt != expected {
+        return Err(format!(
+            "read steer receipt after cancel was {receipt:?}, not {expected:?}"
+        ));
+    }
+    session.settled_for(THIRD).await?;
+    session.ask(&format!("{THIRD} .")).await?;
     session.close().await
 }
 
@@ -799,7 +892,7 @@ async fn steers_at_end(
             .read(|sent| sent.iter().any(|sent| sent.contains(text)));
         let honest = match receipt {
             _ if !accepted => !read,
-            SteerReceiptStatus::Accepted => read || cancelled,
+            SteerReceiptStatus::Accepted => read,
             SteerReceiptStatus::Unknown => read,
             SteerReceiptStatus::Absent
             | SteerReceiptStatus::Different
@@ -1020,6 +1113,9 @@ const CASES: &[Case] = &[
     }),
     ("steer left unread", |backend, _| {
         Box::pin(steer_left_unread(backend))
+    }),
+    ("steer read before a cancel", |backend, _| {
+        Box::pin(steer_read_before_cancel(backend))
     }),
     ("steers at a turn's end", |backend, stats| {
         Box::pin(steered_at_end(backend, TurnEnd::Answered, stats))

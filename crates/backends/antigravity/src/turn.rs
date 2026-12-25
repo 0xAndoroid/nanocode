@@ -1765,25 +1765,22 @@ impl Inner {
         let index = state.progress.calls + 1;
         let step = format!("model-{index}");
         let started = turn.calls.load(Ordering::SeqCst);
-        let (replayed, binds) = if started >= index {
+        let replayed = if started >= index {
             let replayed = self.begin_model(state, &step, index, advance).await?;
             let only_bound = !matches!(replayed, Replayed::None);
             let binds = self.inject_steers(state, turn, index, only_bound).await?;
             if !binds.is_empty() && !only_bound {
                 self.persist(state).await?;
             }
-            (replayed, binds)
+            replayed
         } else {
             let binds = self.inject_steers(state, turn, index, false).await?;
             if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
                 turn.calls.fetch_max(index, Ordering::SeqCst);
             }
-            let replayed = self
-                .begin_model(state, &step, index, advance || !binds.is_empty())
-                .await?;
-            (replayed, binds)
+            self.begin_model(state, &step, index, advance || !binds.is_empty())
+                .await?
         };
-        self.bind_steers(turn, &binds, index).await?;
         let call_index = state.calls;
         let recorded =
             !matches!(replayed, Replayed::None) && self.recorded(&turn.id, index).await?;
