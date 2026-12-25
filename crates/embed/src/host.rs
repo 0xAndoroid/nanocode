@@ -845,14 +845,6 @@ fn codex_environment(
 }
 
 impl EmbedHost {
-    pub async fn build(
-        config: EmbedHostConfig,
-        model: &ModelSelection,
-        thinking: Thinking,
-    ) -> Result<Self> {
-        Self::build_inner(config, model, thinking, EmbedHooks::default(), false).await
-    }
-
     pub async fn build_with_hooks(
         config: EmbedHostConfig,
         model: &ModelSelection,

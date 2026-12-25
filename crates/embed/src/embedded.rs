@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod carry_tests;
 mod compaction;
-mod events;
 mod foreground;
 mod hand;
 use foreground::Settlement;
@@ -17,7 +16,6 @@ mod transient_tests;
 use std::{fmt, sync::Arc};
 
 pub use compaction::CloseCompaction;
-pub use events::{LogPage, LoggedEvent};
 pub use nanocode;
 pub use nanocode::compaction::{
     CompactionFailure, CompactionId, CompactionInstalled, CompactionOutcome, CompactionReceipt,
@@ -222,11 +220,6 @@ impl Session {
         &self.agent
     }
 
-    #[must_use]
-    pub fn session_context(&self) -> Arc<SessionContext> {
-        Arc::clone(&self.context)
-    }
-
     pub async fn start(
         &mut self,
         prompt: String,
@@ -403,20 +396,17 @@ impl Session {
         Ok(id)
     }
 
-    pub fn stop_mcp(&self, server: Option<&str>) -> Result<Vec<String>, Error> {
+    pub fn stop_mcp(&self) -> Result<Vec<String>, Error> {
         if self.keep == Keep::Transient {
             return Err(Error::Host(
                 "a transient session shares its source's MCP servers".into(),
             ));
         }
-        match (self.host.config.clients.mcp(), server) {
-            (Some(dispatch), _) => dispatch
-                .stop(server)
+        match self.host.config.clients.mcp() {
+            Some(dispatch) => dispatch
+                .stop(None)
                 .map_err(|error| Error::Host(error.into())),
-            (None, None) => Ok(Vec::new()),
-            (None, Some(name)) => Err(Error::Host(
-                format!("no MCP server named `{name}` is configured for this session").into(),
-            )),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -548,7 +538,7 @@ impl Session {
         .await;
         let stopped = self.agent.shutdown().await;
         let (closed, servers) = match self.keep {
-            Keep::Stored => (self.host.runtime.shutdown().await, self.stop_mcp(None)),
+            Keep::Stored => (self.host.runtime.shutdown().await, self.stop_mcp()),
             Keep::Transient => (Ok(()), Ok(Vec::new())),
         };
         settled?;

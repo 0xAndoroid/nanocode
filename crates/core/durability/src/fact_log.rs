@@ -778,10 +778,6 @@ impl<F: DurableFold + Send + 'static> Folded<F>
 where
     F::Decision: Send + 'static,
 {
-    pub async fn before_incomplete_turn(log: &dyn FactLog) -> Result<Option<Self>, StoreError> {
-        Self::before_incomplete_turn_by(log, ForkPolicy::Compactable).await
-    }
-
     pub async fn before_incomplete_turn_by(
         log: &dyn FactLog,
         policy: ForkPolicy,

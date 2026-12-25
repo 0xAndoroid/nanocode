@@ -8,7 +8,6 @@ mod attempts;
 pub(crate) use nanocode_embed::auth_mode;
 mod cli;
 mod commands;
-pub use nanocode_embed::continuation;
 #[cfg(unix)]
 mod cua;
 mod custom_endpoint;
@@ -1342,7 +1341,7 @@ mod tests {
             .build()
             .expect("runtime");
         let report = runtime
-            .block_on(login::collect_status(&dir))
+            .block_on(nanocode_embed::login::collect_status(&dir))
             .expect("collect status");
         assert!(report.providers.claude.signed_in);
         assert_eq!(report.providers.claude.accounts, vec!["default", "work"]);
@@ -1446,7 +1445,7 @@ mod tests {
             .build()
             .expect("runtime");
         let report = runtime
-            .block_on(login::collect_status(&dir))
+            .block_on(nanocode_embed::login::collect_status(&dir))
             .expect("collect status");
         assert!(report.providers.antigravity.signed_in);
         assert_eq!(

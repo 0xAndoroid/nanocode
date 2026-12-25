@@ -467,9 +467,10 @@ async fn check_command_output(
                 expected.len(),
                 &nanocode_process_contracts::Redactor::raw(1),
             )
-            .read(Chunks(input.into_iter()), nanocode_io::empty())
+            .read_with_truncation(Chunks(input.into_iter()), nanocode_io::empty())
             .await
             .map_err(|error| error.to_string())?
+            .0
         };
         if output != expected {
             failures.push(failure);

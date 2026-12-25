@@ -136,17 +136,6 @@ impl ContentItem {
     }
 
     #[must_use]
-    pub fn input_audio_with_format(
-        audio_url: impl Into<Box<str>>,
-        format: Option<InputAudioFormat>,
-    ) -> Self {
-        Self::InputAudio {
-            audio_url: audio_url.into(),
-            format,
-        }
-    }
-
-    #[must_use]
     pub fn output_text(text: impl Into<Box<str>>) -> Self {
         Self::OutputText {
             text: text.into(),

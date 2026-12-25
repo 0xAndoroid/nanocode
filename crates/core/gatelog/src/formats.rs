@@ -100,11 +100,6 @@ pub const fn pi_unlisted_default() -> Option<u8> {
     DEFAULT_PI_UNLISTED
 }
 
-#[must_use]
-pub const fn pi_unlisted_written() -> bool {
-    pi_unlisted_default().is_some()
-}
-
 /// A compressed gate keeps its new chunks as one row: their hashes and plain lengths, then one
 /// zstd frame of the chunks end to end, so each compresses against the ones before it. The gate's
 /// flags mark it framed and its chunks read back plain; gates written before keep one zstd frame

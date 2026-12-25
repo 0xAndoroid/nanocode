@@ -12,9 +12,8 @@ use std::{ffi::OsString, path::PathBuf};
 use super::{ToolContext, ToolOutputBody};
 pub use crate::code_mode_spec::{
     PYTHON_TOOL_NAME, PythonInput, exec_spec, exec_spec_budgeted, exec_spec_with,
-    exec_spec_yielding, python_parameters, python_spec, python_spec_with, source_budgeted,
-    source_with_options, source_yielding, wait_budgeted, wait_spec, wait_spec_with,
-    wait_spec_yielding, wait_yielding,
+    exec_spec_yielding, python_parameters, source_budgeted, source_with_options, source_yielding,
+    wait_budgeted, wait_spec, wait_spec_with, wait_spec_yielding, wait_yielding,
 };
 use crate::embedded::OwnedToolContext;
 pub use crate::embedded::{

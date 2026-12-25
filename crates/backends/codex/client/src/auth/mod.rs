@@ -391,13 +391,6 @@ pub fn chatgpt_signed_in_accounts(home: &std::path::Path) -> std::io::Result<Vec
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn load_chatgpt_home_account(account: Option<&str>) -> Result<OpenAiAuth, OpenAiAuthError> {
-    let home = nanocode_home::AgentHome::from_env()
-        .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
-    load_chatgpt_home_account_from(home.nanocode_home(), account)
-}
-
-#[cfg(not(target_family = "wasm"))]
 pub fn load_chatgpt_home_account_from(
     home: &std::path::Path,
     account: Option<&str>,

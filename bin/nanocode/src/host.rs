@@ -264,12 +264,6 @@ impl ModelClients {
     }
 
     #[must_use]
-    pub fn mcp_dispatch(mut self, dispatch: nanocode::tools::mcp::McpDispatch) -> Self {
-        self.embed = self.embed.mcp_dispatch(dispatch);
-        self
-    }
-
-    #[must_use]
     pub fn models(mut self, models: impl IntoIterator<Item = Model>) -> Self {
         self.embed = self.embed.models(models);
         self

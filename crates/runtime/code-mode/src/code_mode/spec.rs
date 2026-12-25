@@ -50,13 +50,6 @@ impl PythonInput {
         }
     }
 
-    pub fn parse_value(value: &Value) -> Result<Self, String> {
-        let parsed: Self = serde_json::from_value(value.clone())
-            .map_err(|error| format!("invalid python tool arguments: {error}"))?;
-        parsed.validate()?;
-        Ok(parsed)
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         self.watchdog().map(drop)
     }
@@ -100,40 +93,6 @@ pub fn python_parameters() -> Value {
 }
 
 #[must_use]
-pub fn python_spec_with(
-    definitions: &[ToolDefinition],
-    provider_summaries: &[(String, String)],
-    has_deferred_tools: bool,
-    code_mode_only: bool,
-) -> ToolDefinition {
-    python_spec_with_environment(
-        definitions,
-        provider_summaries,
-        has_deferred_tools,
-        code_mode_only,
-        None,
-    )
-}
-
-#[must_use]
-pub fn python_spec_with_environment(
-    definitions: &[ToolDefinition],
-    provider_summaries: &[(String, String)],
-    has_deferred_tools: bool,
-    code_mode_only: bool,
-    python_environment_note: Option<&str>,
-) -> ToolDefinition {
-    python_spec_with_preference(
-        false,
-        definitions,
-        provider_summaries,
-        has_deferred_tools,
-        code_mode_only,
-        python_environment_note,
-    )
-}
-
-#[must_use]
 pub fn python_spec_with_preference(
     prefer_direct: bool,
     definitions: &[ToolDefinition],
@@ -156,11 +115,6 @@ pub fn python_spec_with_preference(
         description.push_str(note);
     }
     ToolDefinition::function(PYTHON_TOOL_NAME, description, python_parameters())
-}
-
-#[must_use]
-pub fn python_spec(definitions: &[ToolDefinition]) -> ToolDefinition {
-    python_spec_with(definitions, &[], false, false)
 }
 
 pub fn exec_spec(
@@ -648,6 +602,5 @@ mod tests {
         let legacy = PythonInput::parse_str(r#"{"code":"pass","description":"legacy"}"#).unwrap();
         assert_eq!(json!(legacy), json!({"code": "pass"}));
         assert!(PythonInput::parse_str(r#"{"code":"pass","timeout":1e100}"#).is_err());
-        assert!(PythonInput::parse_value(&json!({"code":"pass","timeout":1e100})).is_err());
     }
 }

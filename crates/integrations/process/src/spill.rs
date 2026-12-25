@@ -306,16 +306,6 @@ impl SpillOutput {
         self.preview.take(true)
     }
 
-    pub async fn read(
-        self,
-        stdout: impl AsyncRead + Unpin,
-        stderr: impl AsyncRead + Unpin,
-    ) -> io::Result<String> {
-        self.read_with_truncation(stdout, stderr)
-            .await
-            .map(|(text, _)| text)
-    }
-
     pub async fn read_with_truncation(
         mut self,
         stdout: impl AsyncRead + Unpin,

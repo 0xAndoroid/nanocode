@@ -928,12 +928,6 @@ mod native {
         Err("pyrepl executable not found on PATH".to_owned())
     }
 
-    pub fn resolve_pyrepl_bin(
-        session_context: &nanocode_home::SessionContext,
-    ) -> Result<PathBuf, String> {
-        resolve_python(session_context).map(|(worker, _)| worker.executable.clone())
-    }
-
     fn resolve_python(
         session_context: &nanocode_home::SessionContext,
     ) -> Result<(&nanocode_home::PythonWorker, &dyn nanocode_home::PythonHost), String> {
@@ -1174,8 +1168,6 @@ mod wasm {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use native::interrupted_timeout;
 #[cfg(not(target_family = "wasm"))]
-pub use native::{
-    PyReplEngine, discover_pyrepl_bin, resolve_lease_path, resolve_pyrepl_bin, retire_lease,
-};
+pub use native::{PyReplEngine, discover_pyrepl_bin, resolve_lease_path, retire_lease};
 #[cfg(target_family = "wasm")]
 pub use wasm::PyReplEngine;

@@ -49,14 +49,12 @@ pub struct OpenOptions {
     pub identity: Option<crate::identity::SlotIdentity>,
     pub resume_session_id: Option<String>,
     pub instructions: Option<String>,
-    pub instructions_file: Option<String>,
     pub context_window: Option<u64>,
     pub compaction_trigger: Option<u64>,
     pub before_compaction_attempt: Option<super::BeforeAttempt>,
     pub instructions_source: Option<super::InstructionsSource>,
     pub max_model_requests: Option<NonZeroU32>,
     pub settings: SessionSettings,
-    pub finish_check: Option<bool>,
     pub image_elision: nanocode::claude::ImageElision,
     pub env: HashMap<String, String>,
     pub environment: Vec<(OsString, OsString)>,
@@ -263,18 +261,10 @@ impl OpenOptions {
         })
     }
 
-    fn instructions(&self, settings: &SessionSettings) -> Result<Option<String>> {
-        match (&self.instructions, &self.instructions_file) {
-            (Some(_), Some(_)) => Err("choose instructions or instructions_file, not both".into()),
-            (None, Some(_)) if self.hand.is_some() => {
-                Err("supply the hand's instructions as text".into())
-            }
-            (None, Some(path)) if !Path::new(path).is_absolute() => {
-                Err("instructions_file must be absolute".into())
-            }
-            (None, Some(path)) => Ok(Some(std::fs::read_to_string(path)?)),
-            (None, None) if settings.exact_instructions => Ok(Some(String::new())),
-            (text, None) => Ok(text.clone()),
+    fn instructions(&self, settings: &SessionSettings) -> Option<String> {
+        match &self.instructions {
+            None if settings.exact_instructions => Some(String::new()),
+            text => text.clone(),
         }
     }
 
@@ -287,7 +277,7 @@ impl OpenOptions {
         gates: GateLogs,
     ) -> Result<EmbedHostConfig> {
         let settings = &session_context.settings;
-        let system_prompt = self.instructions(settings)?;
+        let system_prompt = self.instructions(settings);
         let auth_mode = match self.auth_mode.as_deref() {
             Some("api-key" | "api_key") => AuthMode::ApiKey,
             Some("plan") => AuthMode::Plan,
@@ -325,7 +315,7 @@ impl OpenOptions {
             codex_direct: false,
             direct_tools: Vec::new(),
             codesign: true,
-            skip_finish_check: !self.finish_check.unwrap_or(false),
+            skip_finish_check: true,
             image_elision: self.image_elision,
             no_reasoning_replay: false,
             tool_output_token_limit: None,
@@ -768,8 +758,8 @@ mod tests {
                 session_b.host.config.subagents,
                 super::Subagents::NativeModels
             );
-            let ctx_a = session_a.session_context();
-            let ctx_b = session_b.session_context();
+            let ctx_a = Arc::clone(&session_a.context);
+            let ctx_b = Arc::clone(&session_b.context);
             assert_eq!(ctx_a.nanocode_home, home_a);
             assert_eq!(ctx_b.nanocode_home, home_b);
             assert_eq!(ctx_a.bash_timeout_ms(), Some(1500));
