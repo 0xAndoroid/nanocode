@@ -811,10 +811,13 @@ fn run_seed(
         let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
 
         let result: Result<(), String> = (|| {
-            let (ended, out) = epoch(seed, &clock, "refusal_fallback_single", async {
-                nanocode_platform::sleep(Duration::from_secs(seed % 3_600)).await;
-                check_single_refusal_reopen_returns_to_main(seed, &mut stats).await
-            });
+            clock.skip(Duration::from_secs(seed % 3_600));
+            let (ended, out) = epoch(
+                seed,
+                &clock,
+                "refusal_fallback_single",
+                check_single_refusal_reopen_returns_to_main(seed, &mut stats),
+            );
             let d1 = match out {
                 Some(Ok(d)) => d,
                 other => {
