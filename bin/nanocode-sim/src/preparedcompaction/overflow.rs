@@ -329,3 +329,28 @@ pub(super) fn kept_after_cancelled_ticket(seed: u64) -> Checked<u64> {
         Ok(wire.calls.get().len() as u64)
     })
 }
+
+pub(super) fn kept_twice(seed: u64) -> Checked<u64> {
+    run(seed, "overflow keeps a turn twice".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, false);
+        run.act("turns", async {
+            let mut session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            leaves_unread_image(&session, &wire, "p1").await?;
+            wire.too_long.store(1, Ordering::SeqCst);
+            let turn = session.begun("p2", SLOW).await?;
+            sleep(SLOWED + REST).await;
+            cancelled(turn).await?;
+            wire.too_long.store(1, Ordering::SeqCst);
+            session.turn("p3", "").await?;
+            settled_as(
+                &mut session,
+                [("overflow", "installed"), ("overflow", "installed")],
+            )?;
+            session.close().await
+        })?;
+        rewinds_to(run, &medium, "p2", &["p2", "p3"])?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}

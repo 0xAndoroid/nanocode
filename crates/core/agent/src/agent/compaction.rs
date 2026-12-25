@@ -500,7 +500,7 @@ impl CompactionRun {
 ///
 /// A started mark leaves only at an install. A ticket that ends otherwise keeps every mark, because
 /// a later ticket may cut earlier. An install receives the waiting turns and those that started at
-/// or after its cut. It then drops the started marks.
+/// or after its cut. It then drops the started marks, except the ones [`Install::kept`] names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnMark {
     pub request_id: String,
@@ -531,6 +531,9 @@ pub struct Install<'a, B: PreparedCompaction> {
     pub snapshot: &'a B::Snapshot,
     pub summary: B::Summary,
     pub turns: Vec<TurnMark>,
+    /// The places of `turns` in the new history. A backend fills it if a later ticket can cut
+    /// before a turn that this install kept.
+    pub kept: &'a mut Vec<TailTurn>,
 }
 
 pub trait PreparedCompaction: Send + Sync + Sized + 'static {
@@ -985,9 +988,22 @@ impl<B: PreparedCompaction> Compactor<B> {
         })
     }
 
+    fn moved(&self, kept: &[TailTurn]) {
+        self.turns.update(|turns| {
+            let started = kept.iter().filter_map(|turn| {
+                Some(TurnMark {
+                    request_id: turn.request_id.clone(),
+                    start: Some(turn.start? as usize),
+                    end: turn.end.map(|end| end as usize),
+                    refusal: turn.refusal.clone(),
+                })
+            });
+            let waiting = turns.iter().filter(|turn| turn.start.is_none()).cloned();
+            *turns = started.chain(waiting).collect();
+        });
+    }
+
     fn replaced(&self) {
-        self.turns
-            .update(|turns| turns.retain(|turn| turn.start.is_none()));
         if !mutated(Mutation::AttemptOutlivesInstall) {
             self.attempted.set(None);
         }
@@ -1133,6 +1149,7 @@ impl<B: PreparedCompaction> Compactor<B> {
                 return Ok(None);
             }
         }
+        let mut kept = Vec::new();
         let install = Install {
             installed: InstalledCompaction {
                 id: state.id.clone(),
@@ -1151,10 +1168,12 @@ impl<B: PreparedCompaction> Compactor<B> {
                     .cloned()
                     .collect()
             }),
+            kept: &mut kept,
         };
         match backend.install(install, live).await {
             Ok(installed) => {
                 let fit = (installed.input_tokens, installed.tail);
+                this.moved(&kept);
                 claim.finish(CompactionOutcome::Installed(installed));
                 Ok(Some(fit))
             }

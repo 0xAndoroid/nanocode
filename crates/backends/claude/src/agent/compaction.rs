@@ -564,6 +564,7 @@ impl State {
             .into_iter()
             .map(|turn| turn.placed(place))
             .collect::<Result<Vec<_>>>()?;
+        install.kept.clone_from(&turns);
 
         Self::hook_context(&mut next, &hooks);
         next.recovery_notices

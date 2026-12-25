@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use stage::{
     Answer, BATCHES, Checked, EXHAUST, FALLBACK_MODEL, HOLD, HUGE, Login, Medium, Options,
-    PacedGates, REFUSE, RELEASE, REST, SEARCH, SESSION, SIZE, SLOW, SPENT, Session, Store,
+    PacedGates, REFUSE, RELEASE, REST, SEARCH, SESSION, SIZE, SLOW, SLOWED, SPENT, Session, Store,
     TOO_LONG, TOOLS, UNSIGNED, Wire, facts, marks, open,
 };
 
@@ -2629,7 +2629,7 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 67] = [
+    let cases: [(&str, Checked<u64>); 68] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2826,6 +2826,10 @@ pub(crate) fn run_checks(
         (
             "overflow: a kept turn after a cancelled ticket",
             overflow::kept_after_cancelled_ticket(seed),
+        ),
+        (
+            "overflow: a turn kept by two installs",
+            overflow::kept_twice(seed),
         ),
     ];
     PreparedCompactionMutation::NONE.apply();
