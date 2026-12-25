@@ -6178,7 +6178,11 @@ fn latest_developer_notice(snapshot: &Snapshot, prefix: &str) -> Option<String> 
         .messages
         .iter()
         .rev()
-        .filter(|message| message.role() == Role::User && message.mentions(DEVELOPER_NOTICE_OPEN))
+        .filter(|message| {
+            message.role() == Role::User
+                && !message.is_unloaded()
+                && message.mentions(DEVELOPER_NOTICE)
+        })
         .find_map(|message| {
             message
                 .view()

@@ -2213,6 +2213,55 @@ fn changed_settings(seed: u64, store: Store) -> Checked<u64> {
     })
 }
 
+fn reopened_developer_notice(seed: u64, store: Store, tool_rounds: bool) -> Checked<u64> {
+    const PREFIX: &str = "Runner mounts currently available:";
+    const TEXT: &str =
+        "Runner mounts currently available: /sim-runner (mode: Alongside, tools: 1).";
+    run(
+        seed,
+        format!("reopened developer notice {store:?} tools={tool_rounds}"),
+        |run| {
+            let wire = Wire::new(false);
+            let medium = run.medium(store, false);
+            let append = async |session: &Session, step: &str| -> Checked {
+                session
+                    .agent
+                    .downgrade()
+                    .append_developer_notice(TEXT, Some(PREFIX.to_owned()))
+                    .await
+                    .ok_or_else(|| format!("{step} session dropped before notice"))?
+                    .map_err(|error| format!("{step} notice: {error}"))?;
+                Ok(())
+            };
+            run.act("live", async {
+                let session = open(&wire, &medium, sonnet(), true).await?;
+                append(&session, "live").await?;
+                session.turn("p0", "first").await?;
+                if tool_rounds {
+                    session.turn("t1", &format!("{TOOLS}1")).await?;
+                    session.turn("t2", &format!("{TOOLS}1")).await?;
+                    append(&session, "live repeat").await?;
+                    session.turn("t3", "after").await?;
+                }
+                session.close().await
+            })?;
+            run.act("reopen", async {
+                let session = open(&wire, &medium, sonnet(), false).await?;
+                append(&session, "reopened").await?;
+                session.turn("p1", "second").await?;
+                session.close().await
+            })?;
+            let calls = wire.calls.get();
+            let last = calls.last().ok_or("no model call after reopen")?;
+            let count = last.body.matches(TEXT).count();
+            require(count == 1, || {
+                format!("the reopened session sent the prefixed notice {count} times")
+            })?;
+            Ok(calls.len() as u64)
+        },
+    )
+}
+
 fn reopened_budget(seed: u64, store: Store) -> Checked<u64> {
     run(seed, format!("reopened budget {store:?}"), |run| {
         let wire = Wire::new(false);
@@ -2517,7 +2566,7 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 62] = [
+    let cases: [(&str, Checked<u64>); 65] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2628,6 +2677,18 @@ pub(crate) fn run_checks(
         (
             "changed settings gates",
             changed_settings(seed, Store::Gates),
+        ),
+        (
+            "reopened developer notice in gates",
+            reopened_developer_notice(seed, Store::Gates, false),
+        ),
+        (
+            "reopened developer notice in a checkpoint store",
+            reopened_developer_notice(seed, Store::Sql, false),
+        ),
+        (
+            "reopened developer notice in a bounded store",
+            reopened_developer_notice(seed, Store::Bounded, true),
         ),
         (
             "reopened budget in gates",
