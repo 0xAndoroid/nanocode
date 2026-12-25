@@ -615,7 +615,7 @@ impl PromptCacheMutation {
             }
             Self::CodexResumedDeltaCleared => {
                 nanocode_backend_codex::sim::mutate(
-                    nanocode_backend_codex::sim::Mutation::ResumedDeltaCleared,
+                    nanocode_backend_codex::sim::Mutation::UnsentDeltaCleared,
                 );
             }
             Self::CodexFactsSessionIdUnrestored => {

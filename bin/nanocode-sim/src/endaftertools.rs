@@ -48,6 +48,7 @@ const DETACH_AFTER: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arrival {
     Tools,
+    Continued,
     Answer,
     Silent,
     Late,
@@ -72,7 +73,7 @@ impl Wire {
         self.bodies
             .update(|bodies| bodies.push(String::from_utf8_lossy(body).into_owned()));
         match (self.arrival, number) {
-            (Arrival::Tools | Arrival::Late, 1) => Reply::Tool(number),
+            (Arrival::Tools | Arrival::Continued | Arrival::Late, 1) => Reply::Tool(number),
             (Arrival::Late, 2) => {
                 self.held.store(true, Ordering::Release);
                 Reply::Text(ANSWER)
@@ -184,6 +185,7 @@ fn runtime(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Nanocode, 
     );
     config.thinking = Some(Thinking::Low);
     config.direct_tools = Some(true);
+    config.codex_store = (wire.arrival == Arrival::Continued).then_some(true);
     match backend {
         Backend::Pi => config.pi_tools = Some(tools(wire)?),
         _ => config.tools = Some(tools(wire)?),
@@ -292,7 +294,7 @@ fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
     let mut wrong = Vec::new();
     let requests = match arrival {
         Arrival::Late => 2,
-        Arrival::Tools | Arrival::Answer | Arrival::Silent => 1,
+        Arrival::Tools | Arrival::Continued | Arrival::Answer | Arrival::Silent => 1,
     };
     if seen.requests != requests {
         wrong.push(format!(
@@ -301,7 +303,7 @@ fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
         ));
     }
     let expected = match arrival {
-        Arrival::Tools | Arrival::Silent => "",
+        Arrival::Tools | Arrival::Continued | Arrival::Silent => "",
         Arrival::Answer | Arrival::Late => ANSWER,
     };
     if seen.first.final_message() != expected {
@@ -333,7 +335,9 @@ fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
     }
     match bodies.last() {
         Some(body) if bodies.len() > seen.requests && body.contains(NEXT_MARK) => {
-            if matches!(arrival, Arrival::Tools | Arrival::Late) && !body.contains(HELD) {
+            if matches!(arrival, Arrival::Tools | Arrival::Continued | Arrival::Late)
+                && !body.contains(HELD)
+            {
                 wrong
                     .push("the next turn's request lacks the ended batch's tool result".to_owned());
             }
@@ -342,6 +346,14 @@ fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
             }
         }
         _ => wrong.push("the next turn made no model request with its prompt".to_owned()),
+    }
+    let continued = bodies
+        .last()
+        .is_some_and(|body| body.contains("\"previous_response_id\":\"resp_end1\""));
+    if continued != (arrival == Arrival::Continued) {
+        wrong.push(format!(
+            "the next turn's request continued the ended turn's response: {continued}"
+        ));
     }
     wrong
 }
@@ -406,7 +418,7 @@ fn case(seed: u64, clock: &Arc<Clock>, backend: Backend, arrival: Arrival) -> Re
     if !wrong.is_empty() {
         return Err(format!("{label}: {}", wrong.join("; ")));
     }
-    if arrival == Arrival::Tools && backend != Backend::Pi {
+    if matches!(arrival, Arrival::Tools | Arrival::Continued) && backend != Backend::Pi {
         match epoch(seed, clock, &label, recover(backend, &wire, &kv)) {
             (Ended::Finished, Some(Ok(()))) => {}
             (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
@@ -432,7 +444,8 @@ pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
                 Arrival::Silent,
                 Arrival::Late,
             ],
-            Backend::Codex | Backend::Gemini | Backend::Pi => &[Arrival::Tools, Arrival::Answer],
+            Backend::Codex => &[Arrival::Tools, Arrival::Continued, Arrival::Answer],
+            Backend::Gemini | Backend::Pi => &[Arrival::Tools, Arrival::Answer],
         };
         for &arrival in arrivals {
             match case(seed, clock, backend, arrival) {

@@ -473,7 +473,6 @@ impl ManagedSessionState {
             return Err(ManagedSessionStateError::MissingResponseId);
         }
         self.context.commit_tail();
-        self.delta_start = self.context.len();
         Ok(())
     }
 
@@ -514,6 +513,7 @@ impl ManagedSessionState {
             None => self.reset_for_full_request(),
         }
         self.append(output);
+        self.clear_delta();
         Ok(())
     }
 

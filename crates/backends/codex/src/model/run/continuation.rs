@@ -356,15 +356,6 @@ impl ModelRun {
         if restored_continuation.is_none() {
             session.conversation.reset_for_full_request();
         }
-        session.preserve_inherited_delta =
-            !crate::sim::mutated(crate::sim::Mutation::ResumedDeltaCleared)
-                && session
-                    .conversation
-                    .managed
-                    .previous_response_id()
-                    .is_some()
-                && session.conversation.managed.delta_start()
-                    < session.conversation.managed.history().len();
         session.context = ContextState::new(
             self.context_source
                 .project_instructions(&saved.workspace)
@@ -413,7 +404,6 @@ impl ModelRun {
                 let (tools, factory) = self.session_tools(&session.workspace)?;
                 self.active_tools = Some(tools.control());
                 session.tools = Arc::new(tools);
-                session.preserve_inherited_delta = false;
                 factory
             } else {
                 self.attempt_factory(&session.tools)?

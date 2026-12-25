@@ -192,7 +192,6 @@ pub(crate) struct ModelCheckpoint {
     sent_prefix: Option<Arc<[ResponseItem]>>,
     prefix_settings: Option<Arc<str>>,
     prompt_cache_key: Arc<str>,
-    preserve_inherited_delta: bool,
     global_instructions: Option<Arc<str>>,
     context_baseline: ContextBaseline,
 }
@@ -338,7 +337,6 @@ impl ModelCheckpoint {
             host_binding: None,
             prefix_settings: None,
             prompt_cache_key,
-            preserve_inherited_delta: false,
             global_instructions,
             context_baseline,
         })
@@ -384,7 +382,6 @@ impl ModelCheckpoint {
             host_binding: None,
             prefix_settings: None,
             prompt_cache_key,
-            preserve_inherited_delta: false,
             global_instructions,
             context_baseline,
         })
@@ -523,7 +520,6 @@ impl ModelRun {
                 prefix_settings: checkpoint.prefix_settings,
                 conversation: checkpoint.conversation,
                 context,
-                preserve_inherited_delta: checkpoint.preserve_inherited_delta,
                 sent_prefix: checkpoint.sent_prefix,
             }),
             prepared: None,
@@ -710,7 +706,6 @@ impl ModelRun {
         }
         session.conversation.append_client([item]);
         session.conversation.commit_tail();
-        session.preserve_inherited_delta = true;
         Ok(ModelCheckpoint {
             workspace: session.workspace.clone(),
             provider_session_id: Arc::from(session.factory.profile().session_id()),
@@ -720,7 +715,6 @@ impl ModelRun {
             host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
-            preserve_inherited_delta: true,
             global_instructions: self.global_instructions.clone(),
             context_baseline: session.context.baseline(),
         })
@@ -828,7 +822,6 @@ impl ModelRun {
             host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
-            preserve_inherited_delta: true,
             global_instructions: self.global_instructions.clone(),
             context_baseline: session.context.baseline(),
         })
@@ -871,7 +864,6 @@ impl ModelRun {
             ),
             conversation: ConversationState::empty(canonical_context),
             context,
-            preserve_inherited_delta: false,
             sent_prefix: None,
         })
     }
@@ -948,7 +940,6 @@ fn code_only_checkpoint(mut checkpoint: ModelCheckpoint, runtime: &ToolRuntime) 
             .conversation
             .managed
             .replace_prepared_history(history);
-        checkpoint.preserve_inherited_delta = false;
     }
     checkpoint
 }
@@ -1004,9 +995,7 @@ pub(crate) fn prepare_resumed_checkpoint(
     session_id: &str,
     context_source: ContextSource,
 ) -> Result<PreparedCheckpoint> {
-    if checkpoint.conversation.prepare_replay_images() {
-        checkpoint.preserve_inherited_delta = false;
-    }
+    checkpoint.conversation.prepare_replay_images();
 
     let replaced = tools.replacement_workspace().is_some();
     if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
@@ -1023,17 +1012,7 @@ pub(crate) fn prepare_resumed_checkpoint(
             && (replaced || context_source.session_context().settings.overrides_prefix()));
     if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
-        checkpoint.preserve_inherited_delta = false;
     }
-    checkpoint.preserve_inherited_delta =
-        !crate::sim::mutated(crate::sim::Mutation::ResumedDeltaCleared)
-            && checkpoint
-                .conversation
-                .managed
-                .previous_response_id()
-                .is_some()
-            && checkpoint.conversation.managed.delta_start()
-                < checkpoint.conversation.managed.history().len();
     checkpoint.global_instructions = context_source.global_instructions().or({
         if replaced {
             None

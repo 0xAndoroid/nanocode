@@ -135,6 +135,7 @@ pub enum CarryMutation {
     ClaudeEndAfterToolsNudgesSilentAnswer,
     ClaudeEndAfterToolsResumesLateResult,
     CodexEndAfterToolsKeepsSteers,
+    CodexEndedBatchUnsent,
     AntigravityEndAfterToolsIgnored,
     AntigravityEndAfterToolsKeepsSteers,
     PiEndAfterToolsIgnored,
@@ -164,7 +165,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 92] = [
+    const ALL: [Self; 93] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -231,6 +232,7 @@ impl CarryMutation {
         Self::ClaudeEndAfterToolsNudgesSilentAnswer,
         Self::ClaudeEndAfterToolsResumesLateResult,
         Self::CodexEndAfterToolsKeepsSteers,
+        Self::CodexEndedBatchUnsent,
         Self::AntigravityEndAfterToolsIgnored,
         Self::AntigravityEndAfterToolsKeepsSteers,
         Self::PiEndAfterToolsIgnored,
@@ -339,6 +341,7 @@ impl CarryMutation {
                 "claude_end_after_tools_resumes_late_result"
             }
             Self::CodexEndAfterToolsKeepsSteers => "codex_end_after_tools_keeps_steers",
+            Self::CodexEndedBatchUnsent => "codex_ended_batch_unsent",
             Self::AntigravityEndAfterToolsIgnored => "antigravity_end_after_tools_ignored",
             Self::AntigravityEndAfterToolsKeepsSteers => "antigravity_end_after_tools_keeps_steers",
             Self::PiEndAfterToolsIgnored => "pi_end_after_tools_ignored",
@@ -451,6 +454,7 @@ impl CarryMutation {
             | Self::ClaudeEndAfterToolsNudgesSilentAnswer
             | Self::ClaudeEndAfterToolsResumesLateResult
             | Self::CodexEndAfterToolsKeepsSteers
+            | Self::CodexEndedBatchUnsent
             | Self::AntigravityEndAfterToolsIgnored
             | Self::AntigravityEndAfterToolsKeepsSteers
             | Self::PiEndAfterToolsIgnored
@@ -638,6 +642,9 @@ impl CarryMutation {
             }
             Self::CodexEndAfterToolsKeepsSteers => {
                 nanocode_backend_codex::sim::Mutation::EndAfterToolsKeepsSteers
+            }
+            Self::CodexEndedBatchUnsent => {
+                nanocode_backend_codex::sim::Mutation::UnsentDeltaCleared
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -1572,6 +1579,7 @@ async fn carry_turn(
         | CarryMutation::ClaudeEndAfterToolsNudgesSilentAnswer
         | CarryMutation::ClaudeEndAfterToolsResumesLateResult
         | CarryMutation::CodexEndAfterToolsKeepsSteers
+        | CarryMutation::CodexEndedBatchUnsent
         | CarryMutation::AntigravityEndAfterToolsIgnored
         | CarryMutation::AntigravityEndAfterToolsKeepsSteers
         | CarryMutation::PiEndAfterToolsIgnored
@@ -2547,7 +2555,6 @@ pub(crate) fn logical_turn(body: &str) -> Option<u64> {
         .next()?;
     id.rsplit(':').next()?.parse().ok()
 }
-
 
 fn check_read(seed: u64, clock: &Arc<Clock>, media: &Media, store: Store) -> Option<bool> {
     let seen = Atom::new(None);

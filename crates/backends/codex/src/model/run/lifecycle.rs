@@ -216,7 +216,6 @@ impl ModelRun {
                 .or_else(|| session.host_binding.clone()),
             conversation: session.conversation.clone(),
             context: session.context.clone(),
-            preserve_inherited_delta: false,
             sent_prefix: None,
         };
         Ok((next, candidate.staged))
@@ -250,7 +249,6 @@ impl ModelRun {
                 Some(idle) => {
                     idle.commit(Self::checkpoint_from_session(
                         next,
-                        false,
                         self.global_instructions.clone(),
                     ))
                     .await?;
@@ -412,11 +410,7 @@ impl ModelRun {
             )
             .await?,
             crate::durability::CutTemplate {
-                snapshot: Self::checkpoint_from_session(
-                    session,
-                    false,
-                    self.global_instructions.clone(),
-                ),
+                snapshot: Self::checkpoint_from_session(session, self.global_instructions.clone()),
                 render,
                 request: serde_json::Map::from_iter([
                     ("model".into(), Value::from(self.model.as_str())),

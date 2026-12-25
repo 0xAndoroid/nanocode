@@ -19,7 +19,6 @@ pub(super) struct ModelSessionState {
     pub(super) prefix_settings: Option<Arc<str>>,
     pub(super) conversation: ConversationState,
     pub(super) context: ContextState,
-    pub(super) preserve_inherited_delta: bool,
     pub(super) sent_prefix: Option<Arc<[ResponseItem]>>,
 }
 
@@ -171,7 +170,7 @@ impl ConversationState {
         Ok(state)
     }
 
-    pub(super) fn prepare_replay_images(&mut self) -> bool {
+    pub(super) fn prepare_replay_images(&mut self) {
         // Copy the history only when it holds an image to prepare: a resumed
         // history is otherwise held twice while the agent opens.
         let mut history = nanocode_code_mode::image::history_has_images(self.managed.history())
@@ -182,20 +181,14 @@ impl ConversationState {
         let context_changed = nanocode_code_mode::image::prepare_history_images(
             std::slice::from_mut(Arc::make_mut(&mut self.canonical_context)),
         );
-        let changed = history_changed || context_changed;
-        if changed {
+        if history_changed || context_changed {
             let history = history.unwrap_or_else(|| self.managed.flattened_history());
             self.managed.replace_prepared_history(history);
         }
-        changed
     }
 
     pub(super) fn flattened_history(&self) -> Vec<ResponseItem> {
         self.managed.flattened_history()
-    }
-
-    pub(super) fn clear_delta(&mut self) {
-        self.managed.clear_delta();
     }
 
     pub(super) fn append(&mut self, items: impl IntoIterator<Item = ResponseItem>) {

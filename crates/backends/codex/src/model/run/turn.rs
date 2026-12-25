@@ -271,7 +271,6 @@ impl ModelRun {
                             .managed
                             .repair_rejected_request(error.rejected_request_repair());
                         session.conversation.commit_interrupted();
-                        session.preserve_inherited_delta = false;
                     }
                     Vec::new()
                 } else {
@@ -307,7 +306,6 @@ impl ModelRun {
                     error,
                     checkpoint: Self::checkpoint_from_session(
                         session,
-                        false,
                         self.global_instructions.clone(),
                     ),
                 }
@@ -405,10 +403,8 @@ impl ModelRun {
         session: &mut ModelSessionState,
         task: &Prompt,
     ) -> Result<()> {
-        if session.preserve_inherited_delta {
-            session.preserve_inherited_delta = false;
-        } else {
-            session.conversation.clear_delta();
+        if crate::sim::mutated(crate::sim::Mutation::UnsentDeltaCleared) {
+            session.conversation.managed.clear_delta();
         }
         let current_context = session.context.capture(
             &session.tools.context_directory(),
@@ -608,7 +604,6 @@ impl ModelRun {
                 ),
                 conversation,
                 context,
-                preserve_inherited_delta: false,
                 sent_prefix: None,
             };
             session
@@ -745,7 +740,6 @@ impl ModelRun {
         }
         Ok(Self::checkpoint_from_session(
             session,
-            false,
             self.global_instructions.clone(),
         ))
     }
@@ -842,7 +836,6 @@ impl ModelRun {
         conversation.commit_interrupted();
         Ok(Self::checkpoint_from_session(
             session,
-            false,
             self.global_instructions.clone(),
         ))
     }
@@ -862,7 +855,6 @@ impl ModelRun {
 
     pub(super) fn checkpoint_from_session(
         session: &ModelSessionState,
-        preserve_inherited_delta: bool,
         global_instructions: Option<Arc<str>>,
     ) -> ModelCheckpoint {
         ModelCheckpoint {
@@ -874,7 +866,6 @@ impl ModelRun {
             host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
-            preserve_inherited_delta,
             global_instructions,
             context_baseline: session.context.baseline(),
         }
@@ -886,26 +877,10 @@ impl ModelRun {
         global_instructions: Option<&Arc<str>>,
     ) {
         session.conversation.commit_tail();
-        snapshots.send_replace(Some(Self::live_checkpoint(session, global_instructions)));
-    }
-
-    fn live_checkpoint(
-        session: &ModelSessionState,
-        global_instructions: Option<&Arc<str>>,
-    ) -> ModelCheckpoint {
-        ModelCheckpoint {
-            workspace: session.workspace.clone(),
-            provider_session_id: Arc::from(session.factory.profile().session_id()),
-            conversation: session.conversation.clone(),
-            request_prefix: session.factory.profile().shared_prefix(),
-            sent_prefix: session.sent_prefix.clone(),
-            host_binding: session.host_binding.clone(),
-            prefix_settings: session.prefix_settings.clone(),
-            prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
-            preserve_inherited_delta: true,
-            global_instructions: global_instructions.cloned(),
-            context_baseline: session.context.baseline(),
-        }
+        snapshots.send_replace(Some(Self::checkpoint_from_session(
+            session,
+            global_instructions.cloned(),
+        )));
     }
 
     fn append_persistent_context(
@@ -1182,7 +1157,6 @@ impl ModelRun {
                         .unwrap_or_default());
                 }
                 if end_turn == Some(false) {
-                    session.conversation.clear_delta();
                     continue;
                 }
                 loop {
@@ -1202,7 +1176,6 @@ impl ModelRun {
                 }
                 if !pending_steers.is_empty() {
                     persistence_final = None;
-                    session.conversation.clear_delta();
                     continue;
                 }
                 let message = final_message.filter(|message| !message.trim().is_empty());
@@ -1249,7 +1222,6 @@ impl ModelRun {
                         has_refusal,
                         "headless turn ended with a refusal in an authorized sandbox; continuing once"
                     );
-                    session.conversation.clear_delta();
                     self.append_notice(
                         &mut session.conversation,
                         call_index,
@@ -1280,7 +1252,6 @@ impl ModelRun {
                         model_call_index = call_index,
                         "headless turn ended with a message that admits incomplete work; continuing once"
                     );
-                    session.conversation.clear_delta();
                     self.append_notice(
                         &mut session.conversation,
                         call_index,
@@ -1290,7 +1261,6 @@ impl ModelRun {
                 }
                 if message.is_none() && !reprompted {
                     reprompted = true;
-                    session.conversation.clear_delta();
                     self.append_notice(
                         &mut session.conversation,
                         call_index,
@@ -1309,7 +1279,6 @@ impl ModelRun {
                         .is_some_and(|reminders| !reminders.last_passed())
                 {
                     finish_check = FinishCheck::Asked(message);
-                    session.conversation.clear_delta();
                     self.append_notice(
                         &mut session.conversation,
                         call_index,
@@ -1337,11 +1306,11 @@ impl ModelRun {
                 return Ok(message.unwrap_or_default());
             }
 
-            session.conversation.clear_delta();
-            self.prompt_cache.publish_live(Some(Self::live_checkpoint(
-                session,
-                self.global_instructions.as_ref(),
-            )));
+            self.prompt_cache
+                .publish_live(Some(Self::checkpoint_from_session(
+                    session,
+                    self.global_instructions.clone(),
+                )));
             let context = if replayed {
                 self.context_source
                     .session_context()

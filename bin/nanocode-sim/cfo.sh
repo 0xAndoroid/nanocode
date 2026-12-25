@@ -349,6 +349,7 @@ default_table='
 1 canary_claude_end_after_tools_nudges_silent_answer canary:8 --scenario steer_carry --mutation claude_end_after_tools_nudges_silent_answer
 1 canary_claude_end_after_tools_resumes_late_result canary:8 --scenario steer_carry --mutation claude_end_after_tools_resumes_late_result
 1 canary_codex_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation codex_end_after_tools_keeps_steers
+1 canary_codex_ended_batch_unsent canary:8 --scenario steer_carry --mutation codex_ended_batch_unsent
 1 canary_antigravity_end_after_tools_ignored canary:8 --scenario steer_carry --mutation antigravity_end_after_tools_ignored
 1 canary_antigravity_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation antigravity_end_after_tools_keeps_steers
 1 canary_pi_end_after_tools_ignored canary:8 --scenario steer_carry --mutation pi_end_after_tools_ignored

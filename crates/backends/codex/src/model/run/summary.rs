@@ -150,7 +150,7 @@ impl LiveHistory<'_> {
     }
 
     pub(crate) fn capture(&self) -> Option<Captured<Compactions>> {
-        ModelRun::checkpoint_from_session(self.session, false, self.run.global_instructions.clone())
+        ModelRun::checkpoint_from_session(self.session, self.run.global_instructions.clone())
             .captured(
                 Arc::clone(&self.run.config),
                 self.run.model,
@@ -191,9 +191,10 @@ impl ModelRun {
         )
         .await;
         self.interrupt.set(Interrupt::Enabled);
-        let checkpoint = installed.as_ref().is_ok_and(Option::is_some).then(|| {
-            Self::checkpoint_from_session(&session, false, self.global_instructions.clone())
-        });
+        let checkpoint = installed
+            .as_ref()
+            .is_ok_and(Option::is_some)
+            .then(|| Self::checkpoint_from_session(&session, self.global_instructions.clone()));
         self.session = Some(session);
         installed.map(|_| checkpoint)
     }

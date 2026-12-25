@@ -40,7 +40,7 @@ pub enum Mutation {
     SharedPrefixCacheKey,
     TurnEnvelopeDropped,
     UnpricedAsZero,
-    ResumedDeltaCleared,
+    UnsentDeltaCleared,
     FactsSessionIdUnrestored,
     ResumedContinuationPolicyUnseeded,
     ContinuationRestoredAfterImageRewrite,
