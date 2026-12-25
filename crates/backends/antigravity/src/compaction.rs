@@ -3,7 +3,7 @@ use crate::driver::{Inner, Job, OPEN, State, Turn};
 use crate::fold::Tail;
 use crate::turn::{CutStep, Spent, Summarized};
 use nanocode_agent_core::{
-    NanocodeError, Result,
+    CompactionRefusal, NanocodeError, Result,
     backend::{BackendFuture, CompactionContent},
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled, CompactionRun,
@@ -166,6 +166,7 @@ impl Busy {
 pub(crate) struct Live<'a> {
     state: &'a mut State,
     turn: Option<(&'a Turn, CutStep)>,
+    replaced: bool,
 }
 
 impl Inner {
@@ -219,6 +220,7 @@ impl Inner {
         let mut live = Live {
             state,
             turn: Some((turn, step)),
+            replaced: false,
         };
         let stopped = async {
             nanocode_sync::select! {
@@ -229,11 +231,12 @@ impl Inner {
         turn.settling_compaction.store(true, Ordering::Release);
         let reached = Compactor::at_boundary(self, &mut live, load, stopped).await;
         turn.settling_compaction.store(false, Ordering::Release);
+        let replaced = live.replaced;
         let reached = reached?;
         if turn.cancel.is_fired() || turn.stop.is_fired() {
             return Err(NanocodeError::TurnCancelled);
         }
-        if reached == AtBoundary::Overflow {
+        if reached == AtBoundary::Overflow && !replaced {
             self.run_compaction(state, turn, step).await?;
         }
         Ok(())
@@ -249,9 +252,13 @@ impl Inner {
         {
             return Ok(());
         }
-        Err(NanocodeError::InvalidRequest(
-            "an unfinished turn holds the session's history".into(),
-        ))
+        let refusal = CompactionRefusal::UnfinishedTurn;
+        Err(
+            match crate::sim::mutated(crate::sim::Mutation::UnfinishedTurnUntyped) {
+                true => NanocodeError::InvalidRequest(refusal.to_string()),
+                false => NanocodeError::CompactionRefused(refusal),
+            },
+        )
     }
 
     async fn install_idle(&self) -> Result<Option<Busy>> {
@@ -274,6 +281,7 @@ impl Inner {
         let mut live = Live {
             state: &mut state,
             turn: None,
+            replaced: false,
         };
         let installed = Compactor::install_ready(self, &mut live).await;
         if installed.is_err()
@@ -410,6 +418,8 @@ impl PreparedCompaction for Inner {
             if turn.is_none() {
                 self.settled.set(live.state.clone());
             }
+            live.replaced =
+                size.items == 0 && !crate::sim::mutated(crate::sim::Mutation::InstallCompactsAgain);
             Ok(CompactionInstalled {
                 tail: size,
                 input_tokens,

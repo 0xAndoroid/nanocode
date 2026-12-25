@@ -540,6 +540,10 @@ default_table='
 1 canary_antigravity_admitted_turn_unmarked canary:8 --scenario antigravity_durable --mutation antigravity_admitted_turn_unmarked
 1 canary_antigravity_unsent_uncounted canary:8 --scenario antigravity_durable --mutation antigravity_unsent_uncounted
 1 canary_antigravity_installed_unsent_counted_twice canary:8 --scenario antigravity_durable --mutation antigravity_installed_unsent_counted_twice
+1 canary_antigravity_unfinished_turn_untyped canary:8 --scenario antigravity_durable --mutation antigravity_unfinished_turn_untyped
+1 canary_antigravity_resumed_turn_marked canary:8 --scenario antigravity_durable --mutation antigravity_resumed_turn_marked
+1 canary_antigravity_install_compacts_again canary:8 --scenario antigravity_durable --mutation antigravity_install_compacts_again
+1 canary_antigravity_foreground_forgets_install canary:8 --scenario antigravity_durable --mutation antigravity_foreground_forgets_install
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress

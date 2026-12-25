@@ -182,10 +182,14 @@ pub enum AntigravityMutation {
     AdmittedTurnUnmarked,
     UnsentUncounted,
     InstalledUnsentCountedTwice,
+    UnfinishedTurnUntyped,
+    ResumedTurnMarked,
+    InstallCompactsAgain,
+    ForegroundForgetsInstall,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 106] = [
+    const ALL: [Self; 110] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -292,6 +296,10 @@ impl AntigravityMutation {
         Self::AdmittedTurnUnmarked,
         Self::UnsentUncounted,
         Self::InstalledUnsentCountedTwice,
+        Self::UnfinishedTurnUntyped,
+        Self::ResumedTurnMarked,
+        Self::InstallCompactsAgain,
+        Self::ForegroundForgetsInstall,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -393,6 +401,10 @@ impl AntigravityMutation {
             Self::AdmissionUnguarded => "antigravity_admission_unguarded",
             Self::ForkRefusalRaised => "antigravity_fork_refusal_raised",
             Self::UnfinishedTurnIgnored => "antigravity_unfinished_turn_ignored",
+            Self::UnfinishedTurnUntyped => "antigravity_unfinished_turn_untyped",
+            Self::ResumedTurnMarked => "antigravity_resumed_turn_marked",
+            Self::InstallCompactsAgain => "antigravity_install_compacts_again",
+            Self::ForegroundForgetsInstall => "antigravity_foreground_forgets_install",
             Self::UnfinishedInstallUnread => "antigravity_unfinished_install_unread",
             Self::StaleInstalled => "antigravity_stale_installed",
             Self::ThresholdReattempted => "antigravity_threshold_reattempted",
@@ -445,6 +457,9 @@ impl AntigravityMutation {
             Self::AdmissionUnguarded => Production::AdmissionUnguarded,
             Self::ForkRefusalRaised => Production::ForkRefusalRaised,
             Self::UnfinishedTurnIgnored => Production::UnfinishedTurnIgnored,
+            Self::UnfinishedTurnUntyped => Production::UnfinishedTurnUntyped,
+            Self::InstallCompactsAgain => Production::InstallCompactsAgain,
+            Self::ForegroundForgetsInstall => Production::ForegroundForgetsInstall,
             Self::UnfinishedInstallUnread => Production::UnfinishedInstallUnread,
             Self::UnreportedSpendExact => Production::UnreportedSpendExact,
             Self::InstallKeepsNotice => Production::InstallKeepsNotice,
@@ -493,6 +508,7 @@ impl AntigravityMutation {
             | Self::ReadPdfDropped
             | Self::NestedPdfHidden => Production::None,
             Self::TailTurnsUnread
+            | Self::ResumedTurnMarked
             | Self::DroppedSessionCompacts
             | Self::AdmittedTurnUnmarked
             | Self::StaleInstalled
@@ -549,6 +565,13 @@ impl AntigravityMutation {
         match self {
             Self::TailTurnsUnread => nanocode_durability_core::sim::Mutation::TailTurnsUnread,
             _ => nanocode_durability_core::sim::Mutation::None,
+        }
+    }
+
+    const fn turns(self) -> nanocode_agent::gate_log_sim::Mutation {
+        match self {
+            Self::ResumedTurnMarked => nanocode_agent::gate_log_sim::Mutation::ResumedTurnMarked,
+            _ => nanocode_agent::gate_log_sim::Mutation::None,
         }
     }
 
@@ -698,7 +721,11 @@ impl AntigravityMutation {
             | Self::DroppedSessionCompacts
             | Self::AdmittedTurnUnmarked
             | Self::UnsentUncounted
-            | Self::InstalledUnsentCountedTwice => Types::None,
+            | Self::InstalledUnsentCountedTwice
+            | Self::UnfinishedTurnUntyped
+            | Self::ResumedTurnMarked
+            | Self::InstallCompactsAgain
+            | Self::ForegroundForgetsInstall => Types::None,
         }
     }
 
@@ -1759,6 +1786,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_agent::backend::sim::mutate(mutation.agent());
     nanocode_durability_core::sim::mutate(mutation.log());
     nanocode::router_sim::mutate(mutation.router());
+    nanocode_agent::gate_log_sim::mutate(mutation.turns());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1940,6 +1968,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     nanocode_agent::backend::sim::mutate(nanocode_agent::backend::sim::Mutation::None);
+    nanocode_agent::gate_log_sim::mutate(nanocode_agent::gate_log_sim::Mutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     Outcome {
         digest,

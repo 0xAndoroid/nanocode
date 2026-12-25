@@ -3,6 +3,7 @@ use nanocode::compaction::{
     CompactionOutcome, CompactionReceipt, CompactionTicket, CompactionTrigger,
 };
 use nanocode::{Agent, AgentEvents, SteerPriority};
+use nanocode_agent_core::{CompactionRefusal, NanocodeError};
 use nanocode_durability_core::{FactLogs, Replay};
 use nanocode_gatelog::Fault;
 use nanocode_home::{SessionContext, SessionSettings, SessionShell};
@@ -22,6 +23,8 @@ const EARLY_POLLS: u64 = 8;
 const SETTLE: Duration = Duration::from_secs(2);
 const TRIGGER: u64 = 100_000;
 const WINDOW: u64 = 200_000;
+const TINY_WINDOW: u64 = 100;
+const ROUNDS: usize = 12;
 const SMALL: u64 = 100;
 const TIME: &str = "The current local time is: ";
 const TIME_END: &str = ".\\n</ADDITIONAL_METADATA>";
@@ -51,6 +54,7 @@ struct Script {
     summed: Atom<VecDeque<Summed>>,
     turns: Atom<Vec<Value>>,
     asked: Atom<Vec<Value>>,
+    signed: Atom<Vec<(bool, String)>>,
     held: Atom<Option<Arc<Signal>>>,
     paused: Atom<Option<(Arc<Signal>, Arc<Signal>)>>,
     calls: AtomicU64,
@@ -122,8 +126,16 @@ impl layer::Sender for Model {
         Box::pin(async move {
             let script = &self.0;
             let number = script.calls.fetch_add(1, Ordering::AcqRel);
+            let bearer = format!("{:?}", request.headers.get("authorization"));
             let body = String::from_utf8_lossy(&request.body.collect().await?).into_owned();
             let parsed = timeless(&body);
+            let plan = parsed["project"].is_string();
+            script.signed.update(|signed| {
+                signed.push((
+                    body.contains(ASK),
+                    format!("{bearer} {}", parsed["project"]),
+                ));
+            });
             if body.contains(ASK) {
                 script.asked.update(|asked| asked.push(parsed.clone()));
                 let held = script.held.get();
@@ -136,9 +148,10 @@ impl layer::Sender for Model {
                     .update(VecDeque::pop_front)
                     .unwrap_or(Summed::Text)
                 {
-                    Summed::Text => Ok(model_response_usage(
+                    Summed::Text => Ok(model_response_usage_for(
                         vec![json!({"text": format!("{SUMMARY}-{number}")})],
                         true,
+                        plan,
                         usage(input, output),
                     )),
                     Summed::Empty => Ok(model_response_usage(
@@ -165,12 +178,13 @@ impl layer::Sender for Model {
                 script.passed().await;
             }
             match answer {
-                Answer::Text(tokens) | Answer::Held(tokens) => Ok(model_response_usage(
+                Answer::Text(tokens) | Answer::Held(tokens) => Ok(model_response_usage_for(
                     vec![
                         json!({"text": "weighing it", "thought": true}),
                         json!({"text": format!("reply-{turn}"), "thoughtSignature": "c2lnbmVk"}),
                     ],
                     true,
+                    plan,
                     usage(tokens, 1),
                 )),
                 Answer::Calls(tokens) => Ok(model_response_usage(
@@ -241,6 +255,7 @@ struct Host {
     clearing: Option<(u32, u64)>,
     window: Option<u64>,
     auto_compact: Option<bool>,
+    login: Option<&'static str>,
 }
 
 struct World {
@@ -305,6 +320,17 @@ impl World {
         };
         let mut google = harness(Arc::new(Model(Arc::clone(&self.script))), true)
             .context_window_tokens(host.window);
+        if let Some(login) = host.login {
+            google = google.endpoint(Endpoint {
+                base_url: "http://model.sim".to_owned(),
+                auth: Auth::Bearer(format!("token-{login}")),
+                user_agent: "sim".to_owned(),
+                route: Route::Antigravity {
+                    project: format!("project-{login}"),
+                },
+                notice: None,
+            });
+        }
         if let Some((keep, least)) = host.clearing {
             google = google.tool_result_clearing(keep, least);
         }
@@ -819,6 +845,58 @@ async fn stale(world: &World) -> Result<(), String> {
     session.close().await
 }
 
+async fn unfinished_refused(session: &Session) -> Result<(), String> {
+    match session.agent.begin_compaction(None, None).await {
+        Err(NanocodeError::CompactionRefused(CompactionRefusal::UnfinishedTurn)) => Ok(()),
+        Err(error) => Err(format!(
+            "a compaction beside an unfinished turn was refused as {error:?}"
+        )),
+        Ok(_) => Err("a summary was asked for beside an unfinished turn".to_owned()),
+    }
+}
+
+async fn overtaken(world: &World, earlier: bool) -> Result<(), String> {
+    let script = &world.script;
+    let session = world.open(true, Host::default()).await?;
+    session
+        .agent
+        .set_auto_compact_token_limit(Some(TRIGGER))
+        .await
+        .map_err(failed("trigger"))?;
+    let release = script.hold();
+    script.plan(match earlier {
+        true => &[Answer::Calls(TRIGGER), Answer::Text(TRIGGER)],
+        false => &[Answer::Text(TRIGGER)],
+    });
+    session.turn(FIRST, "ASKFIRST").await?;
+    script.plan(&[Answer::Broken; 64]);
+    if session.turn(FLIGHT, "ASKFLIGHT").await.is_ok() {
+        return Err("the broken turn completed".to_owned());
+    }
+    let ticket = session
+        .agent
+        .open_compaction()
+        .map_err(failed("open ticket"))?
+        .ok_or("no ticket is open")?;
+    release.fire();
+    let status = if earlier { "failed" } else { "stale" };
+    receipt_is(&*ticket.receipt().await, status, true)?;
+    unfinished_refused(&session).await?;
+    script.plan(&[]);
+    session.turn(FLIGHT, "ASKFLIGHT").await?;
+    nanocode_platform::sleep(SETTLE).await;
+    session.turn(LAST, "ASKLAST").await?;
+    let asked = script.asked.read(Vec::len);
+    if asked != 2 {
+        return Err(format!(
+            "after an unfinished turn overtook a summary the session asked for {asked}"
+        ));
+    }
+    let sent = contents(&world.last()?);
+    summarized(&sent[..1], &["ASKFIRST", "ASKFLIGHT"], &[])?;
+    session.close().await
+}
+
 async fn unfinished(world: &World) -> Result<(), String> {
     let script = &world.script;
     let session = world.open(true, Host::default()).await?;
@@ -839,9 +917,7 @@ async fn unfinished(world: &World) -> Result<(), String> {
     script.plan(&[]);
     release.fire();
     receipt_is(&*ticket.receipt().await, "failed", true)?;
-    if session.begin().await.is_ok() {
-        return Err("a summary was asked for beside an unfinished turn".to_owned());
-    }
+    unfinished_refused(&session).await?;
     session.close().await?;
     let session = world.open(false, Host::default()).await?;
     session.turn(FLIGHT, "ASKFLIGHT").await?;
@@ -1165,6 +1241,149 @@ async fn refused_request(world: &World) -> Result<(), String> {
     let sent = contents(&world.last()?);
     summarized(&sent, &["ASKFIRST", "ASKFLIGHT"], &[])?;
     session.close().await
+}
+
+async fn foreground_after_install(world: &World) -> Result<(), String> {
+    let script = &world.script;
+    let session = world.open(true, Host::default()).await?;
+    session.turn(FIRST, "ASKFIRST").await?;
+    let ticket = session.begin().await?;
+    receipt_is(&*ticket.receipt().await, "installed", true)?;
+    session.turn("turn-one", "ASKONE").await?;
+    let last = session.agent.last_compaction().map_err(failed("last"))?;
+    script.plan(&[Answer::TooLarge, Answer::Text(SMALL)]);
+    session.turn(FLIGHT, "ASKFLIGHT").await?;
+    let live = contents(&world.last()?);
+    let kept = session.agent.last_compaction().map_err(failed("last"))?;
+    session.close().await?;
+    let session = world.open(false, Host::default()).await?;
+    let stored = session.agent.last_compaction().map_err(failed("stored"))?;
+    if last.is_none() || kept != last || stored != last {
+        return Err(format!(
+            "a foreground compaction after the install {last:?} left {kept:?} live and {stored:?} stored"
+        ));
+    }
+    session.turn(LAST, "ASKLAST").await?;
+    if !contents(&world.last()?).starts_with(&live) {
+        return Err("a reopen after a foreground compaction changed the history".to_owned());
+    }
+    session.close().await
+}
+
+async fn over_window(world: &World) -> Result<(), String> {
+    let script = &world.script;
+    let host = Host {
+        window: Some(TINY_WINDOW),
+        ..Host::default()
+    };
+    let session = world.open(true, host).await?;
+    session.turn(FIRST, "ASKFIRST").await?;
+    script.plan(&[Answer::Calls(SMALL); ROUNDS]);
+    session.turn(FLIGHT, "ASKFLIGHT").await?;
+    let (requests, paid) = (script.turns.read(Vec::len), script.asked.read(Vec::len));
+    if requests <= ROUNDS || paid == 0 || paid > requests {
+        return Err(format!(
+            "{requests} requests over the window paid for {paid} summaries"
+        ));
+    }
+    session.close().await
+}
+
+async fn other_login(world: &World) -> Result<(), String> {
+    let on = |login| Host {
+        login: Some(login),
+        ..Host::default()
+    };
+    let session = world.open(true, on("first")).await?;
+    session.turn(FIRST, "ASKFIRST").await?;
+    session.close().await?;
+    let opened = world.script.signed.read(Vec::len);
+    let session = world.open(false, on("second")).await?;
+    let ticket = session.begin().await?;
+    receipt_is(&*ticket.receipt().await, "installed", true)?;
+    session.turn(LAST, "ASKLAST").await?;
+    let signed = world.script.signed.get();
+    let [(true, summary), (false, turn)] = &signed[opened..] else {
+        return Err(format!("after the reopen the session sent {signed:?}"));
+    };
+    if summary != turn || summary.matches("second").count() != 2 || summary.contains("first") {
+        return Err(format!(
+            "the first summary on another login is signed {summary}, the next turn {turn}"
+        ));
+    }
+    session.close().await
+}
+
+async fn install_inside(world: &World, session: Session, prompt: Prompt) -> Result<(), String> {
+    let script = &world.script;
+    script.plan(&[
+        Answer::Calls(SMALL),
+        Answer::Calls(SMALL),
+        Answer::Text(SMALL),
+    ]);
+    let (reached, resume) = script.pause();
+    let turn = session
+        .agent
+        .prompt(PromptRequest::new(prompt).request_id(FLIGHT))
+        .await
+        .map_err(failed(FLIGHT))?;
+    reached.wait().await;
+    let ticket = session.begin().await?;
+    nanocode_platform::sleep(SETTLE).await;
+    resume.fire();
+    turn.result().await.map_err(failed(FLIGHT))?;
+    receipt_is(&*ticket.receipt().await, "installed", true)?;
+    session.turn("turn-one", "ASKONE").await?;
+    session.close().await?;
+    if let Ok(dropped) = world.rewind(FLIGHT).await {
+        return Err(format!(
+            "a rewind to a turn whose prompt is in the summary dropped {dropped:?}"
+        ));
+    }
+    let dropped = world.rewind("turn-one").await?;
+    if dropped != ["turn-one"] {
+        return Err(format!("a rewind to the later turn dropped {dropped:?}"));
+    }
+    let session = world.open(false, Host::default()).await?;
+    session.turn("turn-rewound", "ASKREWOUND").await?;
+    let sent = contents(&world.last()?);
+    if holding(&sent, SUMMARY) != [0]
+        || holding(&sent, "ASKFLIGHT") != [0]
+        || !holding(&sent, "ASKONE").is_empty()
+        || holding(&sent, "ASKREWOUND") != [sent.len() - 1]
+    {
+        return Err(format!(
+            "after the rewind the session sent {}",
+            Value::from(sent)
+        ));
+    }
+    session.close().await
+}
+
+async fn first_turn(world: &World) -> Result<(), String> {
+    let session = world.open(true, Host::default()).await?;
+    install_inside(world, session, Prompt::new("ASKFLIGHT")).await
+}
+
+async fn crash_inside(world: &World) -> Result<(), String> {
+    let script = &world.script;
+    let session = world.open(true, Host::default()).await?;
+    session.turn(FIRST, "ASKFIRST").await?;
+    script.plan(&[Answer::Calls(SMALL), Answer::Hang]);
+    let _turn = session.prompt(FLIGHT, "ASKFLIGHT").await?;
+    script.turns_sent(3).await;
+    session.kept().await
+}
+
+async fn resumed_turn(world: &World) -> Result<(), String> {
+    let session = world.open(false, Host::default()).await?;
+    let prompt = session
+        .runtime
+        .durable_prompt(&session.agent, FLIGHT)
+        .await
+        .map_err(failed("durable prompt"))?
+        .ok_or("the crashed turn's prompt is not stored")?;
+    install_inside(world, session, prompt).await
 }
 
 async fn refused_fork(world: &World) -> Result<(), String> {
@@ -1681,6 +1900,19 @@ impl Runs {
         self.done(&world);
     }
 
+    fn resumed_install(&mut self) {
+        let clock = Clock::new();
+        crate::host::enter(self.seed, &clock);
+        let world = self.world(&clock, Store::GateLog);
+        if self
+            .step(&clock, "crash in a turn", crash_inside(&world))
+            .is_some()
+        {
+            self.step(&clock, "install in a resumed turn", resumed_turn(&world));
+        }
+        self.done(&world);
+    }
+
     fn crash(&mut self, store: Store, installed: bool) {
         let clock = Clock::new();
         crate::host::enter(self.seed, &clock);
@@ -1788,9 +2020,25 @@ pub(super) fn simulate(seed: u64) -> (u64, u64, Vec<String>) {
     runs.crash(Store::GateLog, false);
     runs.crash(Store::GateLog, true);
     runs.crash(Store::Kv, true);
+    runs.resumed_install();
+    runs.alone("install in the first turn", Store::GateLog, first_turn);
+    runs.alone("over the window", Store::GateLog, over_window);
+    runs.alone("other login", Store::GateLog, other_login);
     runs.alone("stale", Store::GateLog, stale);
     for store in [Store::GateLog, Store::Kv] {
         runs.alone("unfinished", store, unfinished);
+        for earlier in [false, true] {
+            runs.alone(
+                &format!("overtaken earlier={earlier}"),
+                store,
+                async |world: &World| overtaken(world, earlier).await,
+            );
+        }
+        runs.alone(
+            "foreground after an install",
+            store,
+            foreground_after_install,
+        );
     }
     for (summed, ready) in [
         (None, false),

@@ -1219,6 +1219,9 @@ impl Inner {
         next.prompt_tokens = 0;
         next.context_step = 0;
         next.streak = 0;
+        if crate::sim::mutated(crate::sim::Mutation::ForegroundForgetsInstall) {
+            next.installed = None;
+        }
         if !crate::sim::mutated(crate::sim::Mutation::CompactionUsageUncounted) {
             let total = &mut next.progress.usage;
             total.input += usage.input_tokens();
