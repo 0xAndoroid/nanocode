@@ -9,8 +9,8 @@ use nanocode::{
 #[cfg(test)]
 pub(crate) use nanocode_embed::host::configure_pi_harness;
 pub use nanocode_embed::host::{
-    CacheTtlConfig, EmbedClients, EmbedHooks, EmbedHost, EmbedHostConfig, Error, Gateway, Listed,
-    Listing, PiEndpointConfig, Result, RunnerConfigs, Subagents, follows_native_harness, home_dir,
+    EmbedClients, EmbedHooks, EmbedHost, EmbedHostConfig, Error, Gateway, Listed, Listing,
+    PiEndpointConfig, Result, RunnerConfigs, Subagents, follows_native_harness, home_dir,
     listener_notice, native_model, on_harness, open_gate_listing, open_gate_store, parse_thinking,
     parse_tier, tab_notice,
 };
@@ -487,11 +487,9 @@ pub struct HostConfig {
     pub google: GoogleArgs,
     pub google_override: Option<nanocode::antigravity::GoogleConfig>,
     pub auth_mode: AuthModeArg,
-    pub system_prompt: Option<String>,
     pub clients: ModelClients,
     pub headless: bool,
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
-    pub cache_ttl: Option<CacheTtlConfig>,
     pub pi_endpoint: Option<PiEndpointConfig>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
@@ -523,11 +521,11 @@ impl HostConfig {
             google: self.google.clone(),
             google_override: self.google_override.clone(),
             auth_mode: self.auth_mode,
-            system_prompt: self.system_prompt.clone(),
+            system_prompt: None,
             clients: self.clients.embed.clone(),
             headless: self.headless,
             cyber_access_program: self.cyber_access_program,
-            cache_ttl: self.cache_ttl,
+            cache_ttl: None,
             pi_endpoint: self.pi_endpoint.clone(),
             context_window: self.context_window,
             max_output_tokens: self.max_output_tokens,

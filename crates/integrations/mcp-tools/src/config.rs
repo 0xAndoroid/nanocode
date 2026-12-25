@@ -69,7 +69,6 @@ pub struct McpServer {
 pub(crate) enum SecretUse {
     Env(String),
     Bearer,
-    Header(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -480,31 +479,6 @@ impl McpServer {
         self
     }
 
-    #[must_use]
-    pub fn header_secret(mut self, name: impl Into<String>, secret: impl Into<String>) -> Self {
-        if cfg!(target_family = "wasm") {
-            self.unsupported_option = Some("header_secret");
-            return self;
-        }
-        match &self.transport {
-            McpTransport::StreamableHttp { .. } => {
-                self.secrets
-                    .push((SecretUse::Header(name.into()), secret.into()));
-            }
-            _ => self.unsupported_option = Some("header_secret"),
-        }
-        self
-    }
-
-    #[must_use]
-    pub const fn clear_env(mut self) -> Self {
-        match &self.transport {
-            McpTransport::Stdio { .. } => self.environment = StdioEnvironment::Cleared,
-            _ => self.unsupported_option = Some("clear_env"),
-        }
-        self
-    }
-
     pub(crate) async fn with_secrets(
         &self,
         server_name: &str,
@@ -535,12 +509,9 @@ impl McpServer {
                 (SecretUse::Bearer, McpTransport::StreamableHttp { bearer, .. }) => {
                     *bearer = Some(SecretSource::Value(value.clone()));
                 }
-                (SecretUse::Header(header), McpTransport::StreamableHttp { headers, .. }) => {
-                    headers.insert(header.clone(), SecretSource::Value(value.clone()));
-                }
                 (_, McpTransport::Embedded(_))
                 | (SecretUse::Env(_), McpTransport::StreamableHttp { .. })
-                | (SecretUse::Bearer | SecretUse::Header(_), McpTransport::Stdio { .. }) => {
+                | (SecretUse::Bearer, McpTransport::Stdio { .. }) => {
                     return Err(format!(
                         "MCP server `{server_name}` uses secret `{name}` where its transport cannot"
                     ));
@@ -561,13 +532,6 @@ impl McpServer {
                     && named(&|usage| *usage == SecretUse::Bearer) =>
             {
                 Some("bearer_secret")
-            }
-            McpTransport::StreamableHttp { headers, .. }
-                if named(
-                    &|usage| matches!(usage, SecretUse::Header(name) if headers.contains_key(name)),
-                ) =>
-            {
-                Some("header_secret")
             }
             McpTransport::Stdio { env, .. }
                 if named(

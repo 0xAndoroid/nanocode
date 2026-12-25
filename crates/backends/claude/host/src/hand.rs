@@ -40,47 +40,6 @@ pub async fn command_web(
     .await
 }
 
-pub fn runner_tools(
-    workspace: PathBuf,
-    context: Arc<nanocode_home::SessionContext>,
-) -> Result<Tools, ToolsBuildError> {
-    let executor = Arc::new(nanocode_process::NativeForeground(Arc::clone(&context)));
-    runner_tools_with_executor(workspace, executor, context)
-}
-
-pub fn runner_tools_with_executor(
-    workspace: PathBuf,
-    executor: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
-    context: Arc<nanocode_home::SessionContext>,
-) -> Result<Tools, ToolsBuildError> {
-    let files = nanocode_backend_claude_tools::tools::ClaudeWorkspaceFiles::new(
-        &workspace,
-        Arc::clone(&context),
-    )
-    .map_err(|error| {
-        ToolsBuildError::HostInitialization(format!(
-            "Claude file tools require the runner workspace {}: {error}",
-            workspace.display()
-        ))
-    })?;
-    crate::claude_files::selection(
-        &Arc::new(files),
-        workspace.clone(),
-        Arc::new(nanocode_sync::Atom::new(workspace)),
-        None,
-        Arc::new(crate::claude_bash::Jobs::default()),
-        executor,
-        context,
-    )
-}
-
-pub fn hand_tools(
-    directory: PathBuf,
-    context: Arc<nanocode_home::SessionContext>,
-) -> Result<Tools, ToolsBuildError> {
-    hand_tools_with(directory, HandFiles::Machine, context)
-}
-
 pub fn hand_tools_with(
     directory: PathBuf,
     files: HandFiles,

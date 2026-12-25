@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     rng::{FNV_OFFSET, fnv},
-    sqlstore::SimSql,
     steercarry::{epoch, event_stream},
 };
 
@@ -149,12 +148,6 @@ enum Backend {
     Codex,
     Gemini,
     Pi,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Store {
-    Gates,
-    Sql,
 }
 
 #[derive(Default)]
@@ -335,89 +328,13 @@ fn facts(backend: Backend, gates: &Arc<MemoryGates>) -> Arc<GateFacts> {
     }))
 }
 
-enum Medium {
-    Gates(Arc<MemoryGates>, Arc<GateFacts>),
-    Sql(nanocode::durability::SessionStore),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Kept {
-    Gates(Stored),
-    Sql(Vec<nanocode::durability::SessionSummary>),
-}
-
-impl Kept {
-    fn changes(&self, after: &Self) -> String {
-        let ids = |summaries: &[nanocode::durability::SessionSummary]| {
-            summaries
-                .iter()
-                .map(|summary| summary.record.session_id.clone())
-                .collect::<Vec<_>>()
-        };
-        match (self, after) {
-            (Self::Gates(before), Self::Gates(after)) => {
-                format!("the gate store: {}", before.changes(after))
-            }
-            (Self::Sql(before), Self::Sql(after)) => format!(
-                "the session store: sessions {:?} -> {:?}, {before:?} -> {after:?}",
-                ids(before),
-                ids(after)
-            ),
-            _ => format!("{self:?} -> {after:?}"),
-        }
-    }
-}
-
-impl Medium {
-    fn open(backend: Backend, store: Store, seed: u64, clock: &Arc<Clock>) -> Result<Self, String> {
-        match store {
-            Store::Gates => {
-                let gates = Arc::new(MemoryGates::new());
-                let facts = facts(backend, &gates);
-                Ok(Self::Gates(gates, facts))
-            }
-            Store::Sql => {
-                let sessions = nanocode::session_store(SimSql::open(seed, clock).store())
-                    .map_err(|error| format!("session store: {error}"))?;
-                Ok(Self::Sql(sessions))
-            }
-        }
-    }
-
-    async fn claim(&self, session: &str) -> Result<(), String> {
-        match self {
-            Self::Gates(_, facts) => facts
-                .log(session)
-                .claim()
-                .await
-                .map_err(|error| format!("claim {session}: {error}")),
-            Self::Sql(..) => Ok(()),
-        }
-    }
-
-    async fn ack(&self, session: &str) -> Result<(), String> {
-        match self {
-            Self::Gates(_, facts) => facts
-                .log(session)
-                .ack()
-                .await
-                .map(drop)
-                .map_err(|error| format!("ack {session}: {error}")),
-            Self::Sql(..) => Ok(()),
-        }
-    }
-
-    async fn kept(&self) -> Result<Kept, String> {
-        match self {
-            Self::Gates(gates, _) => Ok(Kept::Gates(Stored::take(gates).await?)),
-            Self::Sql(sessions) => Ok(Kept::Sql(
-                sessions
-                    .list()
-                    .await
-                    .map_err(|error| format!("sessions: {error}"))?,
-            )),
-        }
-    }
+async fn ack(facts: &GateFacts, session: &str) -> Result<(), String> {
+    facts
+        .log(session)
+        .ack()
+        .await
+        .map(drop)
+        .map_err(|error| format!("ack {session}: {error}"))
 }
 
 fn app_data() -> std::path::PathBuf {
@@ -427,7 +344,7 @@ fn app_data() -> std::path::PathBuf {
     ))
 }
 
-fn runtime(backend: Backend, wire: &Arc<Wire>, medium: &Medium) -> Result<Nanocode, String> {
+fn runtime(backend: Backend, wire: &Arc<Wire>, facts: &Arc<GateFacts>) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -452,11 +369,8 @@ fn runtime(backend: Backend, wire: &Arc<Wire>, medium: &Medium) -> Result<Nanoco
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .instructions(INSTRUCTIONS)
-        .tools(tools);
-    let builder = match medium {
-        Medium::Gates(_, facts) => builder.gates(Arc::clone(facts)),
-        Medium::Sql(sessions) => builder.durability(sessions.clone()),
-    };
+        .tools(tools)
+        .gates(Arc::clone(facts));
     match backend {
         Backend::Claude => {
             let client = ClaudeClient::messages_api(
@@ -614,21 +528,20 @@ struct Ran {
     wrong: Vec<String>,
 }
 
-async fn run(
-    backend: Backend,
-    store: Store,
-    fork: bool,
-    seed: u64,
-    clock: &Arc<Clock>,
-) -> Result<Ran, String> {
+async fn run(backend: Backend, fork: bool) -> Result<Ran, String> {
     let wire = Arc::new(Wire::default());
-    let medium = Medium::open(backend, store, seed, clock)?;
-    let runtime = runtime(backend, &wire, &medium)?;
+    let gates = Arc::new(MemoryGates::new());
+    let facts = facts(backend, &gates);
+    let runtime = runtime(backend, &wire, &facts)?;
     let (agent, events) = spawn(&runtime, backend)
         .await
         .map_err(|error| format!("open: {error}"))?;
     drop(events);
-    medium.claim(SESSION).await?;
+    facts
+        .log(SESSION)
+        .claim()
+        .await
+        .map_err(|error| format!("claim {SESSION}: {error}"))?;
     let mut ran = Ran {
         bodies: vec![turn(&agent, &wire, FIRST, "first").await?],
         wrong: Vec::new(),
@@ -638,7 +551,7 @@ async fn run(
         .await
         .map_err(|error| format!("flush: {error}"))?;
     if fork {
-        let before = medium.kept().await?;
+        let before = Stored::take(&gates).await?;
         let (child, child_events) = agent
             .fork(ForkRequest::latest().transient())
             .await
@@ -650,7 +563,7 @@ async fn run(
             .flush()
             .await
             .map_err(|error| format!("flush transient fork: {error}"))?;
-        medium.ack(&child_id).await?;
+        ack(&facts, &child_id).await?;
         child
             .shutdown()
             .await
@@ -663,10 +576,10 @@ async fn run(
             ));
             drop(std::fs::remove_dir_all(app_data()));
         }
-        let after = medium.kept().await?;
+        let after = Stored::take(&gates).await?;
         if after != before {
             ran.wrong.push(format!(
-                "the transient fork wrote to {}",
+                "the transient fork wrote to the gate store: {}",
                 before.changes(&after)
             ));
         }
@@ -677,7 +590,7 @@ async fn run(
         .flush()
         .await
         .map_err(|error| format!("flush: {error}"))?;
-    medium.ack(SESSION).await?;
+    ack(&facts, SESSION).await?;
     agent
         .shutdown()
         .await
@@ -797,14 +710,9 @@ fn next_request(backend: Backend, body: &str) -> Result<String, String> {
     Ok(body)
 }
 
-async fn compare(
-    backend: Backend,
-    store: Store,
-    seed: u64,
-    clock: Arc<Clock>,
-) -> Result<(Vec<String>, usize), String> {
-    let control = run(backend, store, false, seed, &clock).await?;
-    let forked = run(backend, store, true, seed, &clock).await?;
+async fn compare(backend: Backend) -> Result<(Vec<String>, usize), String> {
+    let control = run(backend, false).await?;
+    let forked = run(backend, true).await?;
     let mut wrong = forked.wrong;
     let [first, side, second] = forked.bodies.as_slice() else {
         return Err(format!("forked run sent {} requests", forked.bodies.len()));
@@ -864,14 +772,9 @@ async fn compare(
     Ok((wrong, control.bodies.len() + forked.bodies.len()))
 }
 
-fn case(seed: u64, clock: &Arc<Clock>, backend: Backend, store: Store) -> Result<usize, String> {
-    let label = format!("fork_transient {backend:?} {store:?}");
-    match epoch(
-        seed,
-        clock,
-        &label,
-        compare(backend, store, seed, Arc::clone(clock)),
-    ) {
+fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<usize, String> {
+    let label = format!("fork_transient {backend:?}");
+    match epoch(seed, clock, &label, compare(backend)) {
         (Ended::Finished, Some(Ok((wrong, requests)))) if wrong.is_empty() => Ok(requests),
         (Ended::Finished, Some(Ok((wrong, _)))) => Err(format!("{label}: {}", wrong.join("; "))),
         (Ended::Finished, Some(Err(error))) => Err(format!("{label}: {error}")),
@@ -895,19 +798,14 @@ fn run_checks(
         Backend::Gemini,
         Backend::Pi,
     ] {
-        for store in [Store::Gates, Store::Sql] {
-            stats.cases += 1;
-            match case(seed, &clock, backend, store) {
-                Ok(requests) => {
-                    stats.forks += 1;
-                    stats.requests += requests as u64;
-                    digest = fnv(
-                        digest,
-                        format!("{backend:?} {store:?} {requests}").as_bytes(),
-                    );
-                }
-                Err(error) => wrong.push(error),
+        stats.cases += 1;
+        match case(seed, &clock, backend) {
+            Ok(requests) => {
+                stats.forks += 1;
+                stats.requests += requests as u64;
+                digest = fnv(digest, format!("{backend:?} {requests}").as_bytes());
             }
+            Err(error) => wrong.push(error),
         }
     }
     ForkTransientMutation::None.apply();

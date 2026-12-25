@@ -244,176 +244,93 @@ fn run_call(
     (ended, result, requests.load(Ordering::Acquire), elapsed_ns)
 }
 
+enum Expected {
+    Text(&'static str),
+    ExecCall,
+    Capped,
+}
+
+struct Case {
+    label: &'static str,
+    mode: Mode,
+    limit: Duration,
+    requests: usize,
+    earliest: Duration,
+    expected: Expected,
+}
+
 pub(super) fn verify(seed: u64) -> Result<(), String> {
     let deadline = model_progress_deadline_for_sim();
-    let deadline_ns = u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX);
-    let interval_ns = u64::try_from(deadline.saturating_sub(Duration::from_secs(1)).as_nanos())
-        .unwrap_or(u64::MAX);
-
-    let (ended, result, requests, elapsed_ns) = run_call(
-        seed,
-        "codex_stall_pre_header",
-        Mode::PreHeaderHang,
-        deadline,
-        deadline + RETRY_MARGIN,
-    );
-    match (ended, result) {
-        (Ended::Finished, Some(Ok(completed))) => {
-            if completed.output_text() != "pre-header-recovered" {
-                return Err(format!(
-                    "codex pre-header stall answered {:?}",
-                    completed.output_text()
-                ));
-            }
-            if requests != 2 {
-                return Err(format!(
-                    "codex pre-header stall sent {requests} requests instead of 2"
-                ));
-            }
-            if elapsed_ns < deadline_ns {
-                return Err(format!(
-                    "codex pre-header stall recovered early at {elapsed_ns} ns (< {deadline_ns} ns)"
-                ));
-            }
-        }
-        (ended, other) => {
-            return Err(format!(
-                "codex pre-header stall ended {ended:?} after {requests} requests: {other:?}"
-            ));
-        }
-    }
-
-    let (ended, result, requests, elapsed_ns) = run_call(
-        seed,
-        "codex_stall_sse_keepalives",
-        Mode::SseKeepalives,
-        deadline,
-        deadline + RETRY_MARGIN,
-    );
-    match (ended, result) {
-        (Ended::Finished, Some(Ok(completed))) => {
-            if completed.output_text() != "sse-recovered" {
-                return Err(format!(
-                    "codex SSE keepalive stall answered {:?}",
-                    completed.output_text()
-                ));
-            }
-            if requests != 2 {
-                return Err(format!(
-                    "codex SSE keepalive stall sent {requests} requests instead of 2"
-                ));
-            }
-            if elapsed_ns < deadline_ns {
-                return Err(format!(
-                    "codex SSE keepalive stall recovered early at {elapsed_ns} ns (< {deadline_ns} ns)"
-                ));
-            }
-        }
-        (ended, other) => {
-            return Err(format!(
-                "codex SSE keepalive stall ended {ended:?} after {requests} requests: {other:?}"
-            ));
-        }
-    }
-
-    let (ended, result, requests, _) = run_call(
-        seed,
-        "codex_stall_cap",
-        Mode::TwoStallsCap,
-        deadline,
-        deadline * 2 + RETRY_MARGIN,
-    );
-    match (ended, result) {
-        (Ended::Finished, Some(Err(error))) => {
-            if requests != 2 {
-                return Err(format!(
-                    "codex stall cap sent {requests} requests instead of 2 ({error})"
-                ));
-            }
-            if !error.contains("twice in a row") || !error.contains("last: response.in_progress") {
-                return Err(format!(
-                    "codex stall cap error missed expected detail: {error}"
-                ));
-            }
-        }
-        (ended, other) => {
-            return Err(format!(
-                "codex stall cap ended {ended:?} after {requests} requests: {other:?}"
-            ));
-        }
-    }
-
-    let (ended, result, requests, elapsed_ns) = run_call(
-        seed,
-        "codex_slow_text_deltas",
-        Mode::SlowTextDeltas,
-        deadline,
-        deadline * 3,
-    );
-    match (ended, result) {
-        (Ended::Finished, Some(Ok(completed))) => {
-            if requests != 1 {
-                return Err(format!(
-                    "codex slow text deltas retried ({requests} requests)"
-                ));
-            }
-            if completed.output_text() != "part1-part2" {
-                return Err(format!(
-                    "codex slow text deltas answered {:?}",
-                    completed.output_text()
-                ));
-            }
-            if elapsed_ns < 2 * interval_ns {
-                return Err(format!(
-                    "codex slow text deltas elapsed {elapsed_ns} ns (< {})",
-                    2 * interval_ns
-                ));
-            }
-        }
-        (ended, other) => {
-            return Err(format!(
-                "codex slow text deltas ended {ended:?} after {requests} requests: {other:?}"
-            ));
-        }
-    }
-
-    let (ended, result, requests, elapsed_ns) = run_call(
-        seed,
-        "codex_slow_tool_arg_deltas",
-        Mode::SlowToolArgDeltas,
-        deadline,
-        deadline * 4,
-    );
-    match (ended, result) {
-        (Ended::Finished, Some(Ok(completed))) => {
-            if requests != 1 {
-                return Err(format!(
-                    "codex slow tool-arg deltas retried ({requests} requests)"
-                ));
-            }
-            let tool_ok = completed.tool_calls().any(|item| {
+    let interval = deadline.saturating_sub(Duration::from_secs(1));
+    let cases = [
+        Case {
+            label: "codex_stall_pre_header",
+            mode: Mode::PreHeaderHang,
+            limit: deadline + RETRY_MARGIN,
+            requests: 2,
+            earliest: deadline,
+            expected: Expected::Text("pre-header-recovered"),
+        },
+        Case {
+            label: "codex_stall_sse_keepalives",
+            mode: Mode::SseKeepalives,
+            limit: deadline + RETRY_MARGIN,
+            requests: 2,
+            earliest: deadline,
+            expected: Expected::Text("sse-recovered"),
+        },
+        Case {
+            label: "codex_stall_cap",
+            mode: Mode::TwoStallsCap,
+            limit: deadline * 2 + RETRY_MARGIN,
+            requests: 2,
+            earliest: Duration::ZERO,
+            expected: Expected::Capped,
+        },
+        Case {
+            label: "codex_slow_text_deltas",
+            mode: Mode::SlowTextDeltas,
+            limit: deadline * 3,
+            requests: 1,
+            earliest: interval * 2,
+            expected: Expected::Text("part1-part2"),
+        },
+        Case {
+            label: "codex_slow_tool_arg_deltas",
+            mode: Mode::SlowToolArgDeltas,
+            limit: deadline * 4,
+            requests: 1,
+            earliest: interval * 3,
+            expected: Expected::ExecCall,
+        },
+    ];
+    for case in cases {
+        let (ended, result, requests, elapsed_ns) =
+            run_call(seed, case.label, case.mode, deadline, case.limit);
+        let answered = match (&case.expected, &result) {
+            (Expected::Text(text), Some(Ok(completed))) => completed.output_text() == *text,
+            (Expected::ExecCall, Some(Ok(completed))) => completed.tool_calls().any(|item| {
                 matches!(
                     item,
                     ResponseItem::FunctionCall { name, arguments, .. }
                         if name.as_ref() == "exec" && arguments.as_ref() == r#"{"cmd":"echo hi"}"#
                 )
-            });
-            if !tool_ok {
-                return Err("codex slow tool-arg deltas missed expected exec call".to_owned());
+            }),
+            (Expected::Capped, Some(Err(error))) => {
+                error.contains("twice in a row") && error.contains("last: response.in_progress")
             }
-            if elapsed_ns < 3 * interval_ns {
-                return Err(format!(
-                    "codex slow tool-arg deltas elapsed {elapsed_ns} ns (< {})",
-                    3 * interval_ns
-                ));
-            }
-        }
-        (ended, other) => {
+            _ => false,
+        };
+        if ended != Ended::Finished
+            || !answered
+            || requests != case.requests
+            || u128::from(elapsed_ns) < case.earliest.as_nanos()
+        {
             return Err(format!(
-                "codex slow tool-arg deltas ended {ended:?} after {requests} requests: {other:?}"
+                "{} ended {ended:?} after {requests} requests and {elapsed_ns} ns, expected {} requests and at least {:?}: {result:?}",
+                case.label, case.requests, case.earliest
             ));
         }
     }
-
     Ok(())
 }

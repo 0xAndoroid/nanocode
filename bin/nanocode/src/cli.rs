@@ -91,9 +91,6 @@ pub enum LoginCommand {
         account: Option<String>,
         no_browser: bool,
     },
-    Status {
-        json: bool,
-    },
     Google {
         google: GoogleArgs,
         account: Option<String>,
@@ -114,9 +111,6 @@ impl LoginArgs {
             "codex" => LoginCommand::Codex {
                 account: matches.text("account"),
                 no_browser: matches.flag("no_browser"),
-            },
-            "status" => LoginCommand::Status {
-                json: matches.flag("json"),
             },
             "opencode" => LoginCommand::OpenCode,
             "google" | "antigravity" | "google-ai-plan" | "vertex" => {
@@ -210,26 +204,6 @@ const CYBER_ACCESS_PROGRAM_CHOICES: [Choice; 3] = [
     Choice::new("daybreak_blue"),
     Choice::new("daybreak_red"),
 ];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CacheTtlArg {
-    FiveMinutes,
-    OneHour,
-}
-
-impl CacheTtlArg {
-    const ALL: [Self; 2] = [Self::FiveMinutes, Self::OneHour];
-    const CHOICES: [Choice; 2] = [Choice::new("5m"), Choice::new("1h")];
-}
-
-impl From<CacheTtlArg> for nanocode::claude::CacheTtl {
-    fn from(ttl: CacheTtlArg) -> Self {
-        match ttl {
-            CacheTtlArg::FiveMinutes => Self::FiveMinutes,
-            CacheTtlArg::OneHour => Self::OneHour,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodexOrchestrationArg {
@@ -392,9 +366,6 @@ const SESSION: Group = Group::new(&[
         .help(
             "Request an experimental Cyber access program on Codex models (OpenAI only, not with --gateway), as Codex's --cyber-access-program; omit to use server defaults",
         ),
-    Argument::value("cache_ttl", "TTL", Parser::Choice(&CacheTtlArg::CHOICES))
-        .long("cache-ttl")
-        .help("Claude prompt cache TTL (5m or 1h); sets Anthropic ephemeral cache_control ttl"),
     Argument::value("workspace", "WORKSPACE", Parser::Path)
         .short('C')
         .long("cd")
@@ -475,17 +446,6 @@ const SESSION: Group = Group::new(&[
         .long("time-limit")
         .env("NANOCODE_TIME_LIMIT")
         .help("Codex harness: exec_command, write_stdin and job results report the seconds left of this wall-clock limit, counted from the start of the run; Codex CLI reports none (off by default)"),
-    Argument::value("system_prompt", "TEXT", Parser::Text)
-        .long("system-prompt")
-        .conflicts(&["system_prompt_file"])
-        .help("Explicit system/developer instructions passed directly to the runtime (without truncation)"),
-    Argument::value("system_prompt_file", "PATH", Parser::Path)
-        .long("system-prompt-file")
-        .conflicts(&["system_prompt"])
-        .help("Read explicit system/developer instructions from PATH and pass directly to the runtime (without truncation)"),
-    Argument::repeated("pass_env", "NAME", Parser::NonEmptyText)
-        .long("pass-env")
-        .help("Forward the named environment variable from nc's environment to tool subprocesses while keeping its value redacted from tool output (repeatable)"),
     Argument::value("auth_mode", "MODE", Parser::Choice(&AUTH_MODE_CHOICES))
         .long("auth-mode")
         .env("NANOCODE_AUTH_MODE")
@@ -840,13 +800,6 @@ const LOGIN_ACCOUNT: Group = Group::named(
     ],
 );
 
-const LOGIN_STATUS: Group = Group::named(
-    "LoginStatus",
-    &[Argument::flag("json")
-        .long("json")
-        .help("Print signed-in providers and account names as JSON")],
-);
-
 const LOGIN_GOOGLE: Group = Group::named(
     "LoginGoogle",
     &[
@@ -898,9 +851,6 @@ const LOGIN: arguments::Command = arguments::Command::new("login")
             .aliases(&[Alias::visible("chatgpt"), Alias::visible("openai")])
             .about("Sign in to a ChatGPT/Codex subscription in $NANOCODE_HOME via OAuth (browser callback or pasted URL)")
             .groups(&[LOGIN_ACCOUNT, LOGIN_HOME]),
-        arguments::Command::new("status")
-            .about("Show which providers and account names are signed in under $NANOCODE_HOME (never prints secrets)")
-            .groups(&[LOGIN_STATUS, LOGIN_HOME]),
         arguments::Command::new("google")
             .aliases(&[Alias::visible("gemini")])
             .about("Sign in to your Antigravity subscription with Google's built-in OAuth client; explicit Google API key, gateway or Vertex configuration is preserved")
@@ -1100,7 +1050,6 @@ pub struct SessionArgs {
     pub hedge_cap_percent: Option<u64>,
     pub hedge_window: Option<u64>,
     pub cyber_access_program: Option<CyberAccessProgramArg>,
-    pub cache_ttl: Option<CacheTtlArg>,
     pub pi_provider: Option<String>,
     pub pi_base_url: Option<String>,
     pub workspace: Option<PathBuf>,
@@ -1126,9 +1075,6 @@ pub struct SessionArgs {
     pub lenient_patches: bool,
     pub min_wait_ms: Option<u64>,
     pub time_limit: Option<u64>,
-    pub system_prompt: Option<String>,
-    pub system_prompt_file: Option<PathBuf>,
-    pub pass_env: Vec<String>,
     pub auth_mode: Option<AuthModeArg>,
     pub account: Option<String>,
     pub gateway: GatewayArgs,
@@ -1194,9 +1140,6 @@ impl SessionArgs {
             cyber_access_program: matches
                 .choice("cyber_access_program")
                 .map(|index| CyberAccessProgramArg::ALL[index]),
-            cache_ttl: matches
-                .choice("cache_ttl")
-                .map(|index| CacheTtlArg::ALL[index]),
             pi_provider: None,
             pi_base_url: None,
             workspace: matches.path("workspace"),
@@ -1224,9 +1167,6 @@ impl SessionArgs {
             lenient_patches: matches.flag("lenient_patches"),
             min_wait_ms: matches.u64("min_wait_ms"),
             time_limit: matches.u64("time_limit"),
-            system_prompt: matches.text("system_prompt"),
-            system_prompt_file: matches.path("system_prompt_file"),
-            pass_env: matches.texts("pass_env"),
             auth_mode: matches
                 .choice("auth_mode")
                 .map(|index| AuthModeArg::ALL[index]),
@@ -1259,7 +1199,6 @@ impl SessionArgs {
             hedge_cap_percent: self.hedge_cap_percent.or(root.hedge_cap_percent),
             hedge_window: self.hedge_window.or(root.hedge_window),
             cyber_access_program: self.cyber_access_program.or(root.cyber_access_program),
-            cache_ttl: self.cache_ttl.or(root.cache_ttl),
             pi_provider: self.pi_provider.or(root.pi_provider),
             pi_base_url: self.pi_base_url.or(root.pi_base_url),
             workspace: self.workspace.or(root.workspace),
@@ -1287,15 +1226,6 @@ impl SessionArgs {
             lenient_patches: self.lenient_patches || root.lenient_patches,
             min_wait_ms: self.min_wait_ms.or(root.min_wait_ms),
             time_limit: self.time_limit.or(root.time_limit),
-            system_prompt: self.system_prompt.or(root.system_prompt),
-            system_prompt_file: self.system_prompt_file.or(root.system_prompt_file),
-            pass_env: if self.pass_env.is_empty() {
-                root.pass_env
-            } else {
-                let mut combined = root.pass_env;
-                combined.extend(self.pass_env);
-                combined
-            },
             auth_mode: self.auth_mode.or(root.auth_mode),
             account: self.account.or(root.account),
             gateway: GatewayArgs {

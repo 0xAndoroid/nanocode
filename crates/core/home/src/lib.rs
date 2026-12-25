@@ -54,36 +54,12 @@ pub const NANOCODE_HOME_ENV: &str = "NANOCODE_HOME";
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(try_from = "RawContextStepPolicy")]
 pub struct ContextStepPolicy {
     pub steps: Vec<u8>,
     pub hint_from_percent: Option<u8>,
     pub hint_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<NonZeroU64>,
-}
-
-#[derive(serde::Deserialize)]
-struct RawContextStepPolicy {
-    steps: Vec<u8>,
-    hint_from_percent: Option<u8>,
-    hint_text: Option<String>,
-    window: Option<NonZeroU64>,
-}
-
-impl TryFrom<RawContextStepPolicy> for ContextStepPolicy {
-    type Error = String;
-
-    fn try_from(raw: RawContextStepPolicy) -> Result<Self, Self::Error> {
-        let mut policy = Self {
-            steps: raw.steps,
-            hint_from_percent: raw.hint_from_percent,
-            hint_text: raw.hint_text,
-            window: raw.window,
-        };
-        policy.validate_and_normalize()?;
-        Ok(policy)
-    }
 }
 
 impl ContextStepPolicy {
@@ -329,128 +305,48 @@ impl AgentHome {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
-    use serde::Deserialize;
-    use serde::de::value::{Error as DeError, MapDeserializer, SeqDeserializer};
-    use serde::de::{Deserializer, IntoDeserializer, Visitor};
 
-    enum FieldValue<'a> {
-        Steps(Vec<u8>),
-        Percent(u8),
-        Text(&'a str),
-        Null,
-    }
-
-    impl<'de> Deserializer<'de> for FieldValue<'de> {
-        type Error = DeError;
-
-        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            match self {
-                Self::Steps(steps) => {
-                    SeqDeserializer::new(steps.into_iter()).deserialize_any(visitor)
-                }
-                Self::Percent(percent) => visitor.visit_u8(percent),
-                Self::Text(text) => visitor.visit_borrowed_str(text),
-                Self::Null => visitor.visit_none(),
-            }
+    fn policy(
+        steps: &[u8],
+        hint_from_percent: Option<u8>,
+        hint_text: Option<&str>,
+    ) -> ContextStepPolicy {
+        ContextStepPolicy {
+            steps: steps.to_vec(),
+            hint_from_percent,
+            hint_text: hint_text.map(str::to_owned),
+            window: None,
         }
-
-        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            match self {
-                Self::Null => visitor.visit_none(),
-                other => visitor.visit_some(other),
-            }
-        }
-
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
-            bytes byte_buf unit unit_struct newtype_struct seq tuple
-            tuple_struct map struct enum identifier ignored_any
-        }
-    }
-
-    impl<'de> IntoDeserializer<'de, DeError> for FieldValue<'de> {
-        type Deserializer = Self;
-
-        fn into_deserializer(self) -> Self::Deserializer {
-            self
-        }
-    }
-
-    fn deserialize_policy<'a>(
-        fields: impl IntoIterator<Item = (&'a str, FieldValue<'a>)>,
-    ) -> Result<ContextStepPolicy, DeError> {
-        ContextStepPolicy::deserialize(MapDeserializer::new(fields.into_iter()))
     }
 
     #[test]
-    fn context_step_policy_normalizes_and_validates_on_deserialize() {
-        let with_hint = deserialize_policy([
-            ("steps", FieldValue::Steps(vec![50, 25, 50, 100, 1])),
-            ("hint_from_percent", FieldValue::Percent(55)),
-            ("hint_text", FieldValue::Text("save progress")),
-        ])
-        .expect("valid policy with hint should deserialize");
-        assert_eq!(with_hint.steps, vec![1, 25, 50, 100]);
-        assert_eq!(with_hint.hint_from_percent, Some(55));
-        assert_eq!(with_hint.hint_text.as_deref(), Some("save progress"));
+    fn context_step_policy_sorts_dedups_and_accepts_a_blank_hint_without_percent() {
+        let mut with_hint = policy(&[50, 25, 50, 100, 1], Some(55), Some("save progress"));
+        with_hint.validate_and_normalize().expect("valid policy");
+        assert_eq!(
+            with_hint,
+            policy(&[1, 25, 50, 100], Some(55), Some("save progress"))
+        );
 
-        let without_hint = deserialize_policy([("steps", FieldValue::Steps(vec![40, 20]))])
-            .expect("valid policy without hint should deserialize");
-        assert_eq!(without_hint.steps, vec![20, 40]);
-        assert_eq!(without_hint.hint_from_percent, None);
-        assert_eq!(without_hint.hint_text, None);
-
-        let blank_hint_without_percent = deserialize_policy([
-            ("steps", FieldValue::Steps(vec![25])),
-            ("hint_from_percent", FieldValue::Null),
-            ("hint_text", FieldValue::Text("   ")),
-        ])
-        .expect("whitespace hint_text without hint_from_percent should be accepted");
-        assert_eq!(blank_hint_without_percent.steps, vec![25]);
+        let mut blank_hint = policy(&[25], None, Some("   "));
+        blank_hint
+            .validate_and_normalize()
+            .expect("a blank hint_text without hint_from_percent is accepted");
+        assert_eq!(blank_hint.steps, [25]);
     }
 
     #[test]
     fn context_step_policy_rejects_invalid_values() {
-        let invalid_cases = [
-            vec![("steps", FieldValue::Steps(vec![0, 50]))],
-            vec![("steps", FieldValue::Steps(vec![50, 101]))],
-            vec![
-                ("steps", FieldValue::Steps(vec![25])),
-                ("hint_from_percent", FieldValue::Percent(0)),
-                ("hint_text", FieldValue::Text("save")),
-            ],
-            vec![
-                ("steps", FieldValue::Steps(vec![25])),
-                ("hint_from_percent", FieldValue::Percent(101)),
-                ("hint_text", FieldValue::Text("save")),
-            ],
-            vec![
-                ("steps", FieldValue::Steps(vec![25])),
-                ("hint_from_percent", FieldValue::Percent(50)),
-            ],
-            vec![
-                ("steps", FieldValue::Steps(vec![25])),
-                ("hint_from_percent", FieldValue::Percent(50)),
-                ("hint_text", FieldValue::Text("   ")),
-            ],
-            vec![
-                ("steps", FieldValue::Steps(vec![25])),
-                ("hint_text", FieldValue::Text("save")),
-            ],
-        ];
-        for case in invalid_cases {
-            assert!(
-                deserialize_policy(case).is_err(),
-                "invalid ContextStepPolicy should be rejected at deserialize"
-            );
+        for mut invalid in [
+            policy(&[0, 50], None, None),
+            policy(&[50, 101], None, None),
+            policy(&[25], Some(0), Some("save")),
+            policy(&[25], Some(101), Some("save")),
+            policy(&[25], Some(50), None),
+            policy(&[25], Some(50), Some("   ")),
+            policy(&[25], None, Some("save")),
+        ] {
+            assert!(invalid.validate_and_normalize().is_err(), "{invalid:?}");
         }
-
-        let mut manual = ContextStepPolicy {
-            steps: vec![75, 25, 75],
-            hint_from_percent: Some(50),
-            hint_text: Some(" ".into()),
-            window: None,
-        };
-        assert!(manual.validate_and_normalize().is_err());
     }
 }

@@ -61,23 +61,6 @@ pub fn install_default_tools_with_process_routes(
     )
 }
 
-pub fn runner_tools(
-    workspace: PathBuf,
-    context: Arc<nanocode_home::SessionContext>,
-) -> Result<Tools> {
-    nanocode_backend_claude_host::runner_tools(workspace, context)
-        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
-}
-
-pub fn runner_tools_with_executor(
-    workspace: PathBuf,
-    executor: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
-    context: Arc<nanocode_home::SessionContext>,
-) -> Result<Tools> {
-    nanocode_backend_claude_host::runner_tools_with_executor(workspace, executor, context)
-        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
-}
-
 pub fn hand_tools(
     directory: PathBuf,
     context: Arc<nanocode_home::SessionContext>,

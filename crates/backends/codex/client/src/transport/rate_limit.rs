@@ -1,25 +1,6 @@
-use nanocode_http::types::header::HeaderMap;
+use nanocode_http::types::header::{HeaderMap, header_f64, header_u64};
 use nanocode_types::events::{RateLimitBucket, RateLimitObserved};
 use serde_json::Value;
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn header_f64(headers: &HeaderMap, name: &str) -> Option<f64> {
-    header_str(headers, name)?
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
-}
-
-fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
-    header_str(headers, name)?.parse::<u64>().ok()
-}
 
 fn status_for_used_percent(used_percent: f64) -> String {
     if used_percent >= 100.0 {
@@ -31,7 +12,7 @@ fn status_for_used_percent(used_percent: f64) -> String {
     }
 }
 
-fn bucket_id_for_window(prefix: &str, window_minutes: Option<u64>) -> String {
+pub fn bucket_id_for_window(prefix: &str, window_minutes: Option<u64>) -> String {
     match window_minutes {
         Some(minutes) if minutes >= 7 * 24 * 60 - 60 => "codex-weekly".to_owned(),
         Some(minutes) if (240..=360).contains(&minutes) => "codex-5h".to_owned(),
@@ -41,6 +22,36 @@ fn bucket_id_for_window(prefix: &str, window_minutes: Option<u64>) -> String {
             other => format!("codex-{other}"),
         },
     }
+}
+
+fn window_bucket(
+    prefix: &str,
+    window_minutes: Option<u64>,
+    used: Option<f64>,
+    resets_at: Option<u64>,
+) -> Option<RateLimitBucket> {
+    if used.is_none() && resets_at.is_none() {
+        return None;
+    }
+    Some(RateLimitBucket {
+        bucket_id: bucket_id_for_window(prefix, window_minutes),
+        remaining_fraction: used.map(|percent| (1.0 - percent / 100.0).clamp(0.0, 1.0)),
+        resets_at,
+        status: used.map(status_for_used_percent),
+        model_group: None,
+    })
+}
+
+fn observed(buckets: [Option<RateLimitBucket>; 2]) -> Option<RateLimitObserved> {
+    let buckets: Vec<_> = buckets.into_iter().flatten().collect();
+    (!buckets.is_empty()).then(|| RateLimitObserved {
+        provider: "codex".to_owned(),
+        account: None,
+        status: None,
+        representative_claim: None,
+        fallback: None,
+        buckets,
+    })
 }
 
 fn parse_header_window(
@@ -55,67 +66,22 @@ fn parse_header_window(
             .map(|after| now_secs.saturating_add(after))
     });
 
-    if used.is_none() && reset_at.is_none() {
-        return None;
-    }
-
-    let remaining_fraction = used.map(|percent| (1.0 - percent / 100.0).clamp(0.0, 1.0));
-    let status = used.map(status_for_used_percent);
-
-    Some(RateLimitBucket {
-        bucket_id: bucket_id_for_window(prefix, window_minutes),
-        remaining_fraction,
-        resets_at: reset_at,
-        status,
-        model_group: None,
-    })
+    window_bucket(prefix, window_minutes, used, reset_at)
 }
 
-pub fn parse_codex_rate_limit_headers(
-    headers: &HeaderMap,
-    rejected: bool,
-) -> Option<RateLimitObserved> {
+pub fn parse_codex_rate_limit_headers(headers: &HeaderMap) -> Option<RateLimitObserved> {
     let now_secs = nanocode_platform::unix_millis() / 1000;
-    parse_codex_rate_limit_headers_at(headers, now_secs, rejected)
+    parse_codex_rate_limit_headers_at(headers, now_secs)
 }
 
 pub fn parse_codex_rate_limit_headers_at(
     headers: &HeaderMap,
     now_secs: u64,
-    rejected: bool,
 ) -> Option<RateLimitObserved> {
-    let mut buckets = Vec::new();
-    if let Some(bucket) = parse_header_window(headers, "primary", now_secs) {
-        buckets.push(bucket);
-    }
-    if let Some(bucket) = parse_header_window(headers, "secondary", now_secs) {
-        buckets.push(bucket);
-    }
-    if buckets.is_empty() {
-        return None;
-    }
-    let status = if rejected
-        || buckets
-            .iter()
-            .any(|bucket| bucket.status.as_deref() == Some("rejected"))
-    {
-        Some("rejected".to_owned())
-    } else if buckets
-        .iter()
-        .any(|bucket| bucket.status.as_deref() == Some("allowed_warning"))
-    {
-        Some("allowed_warning".to_owned())
-    } else {
-        Some("allowed".to_owned())
-    };
-    Some(RateLimitObserved {
-        provider: "codex".to_owned(),
-        account: None,
-        status,
-        representative_claim: None,
-        fallback: None,
-        buckets,
-    })
+    observed([
+        parse_header_window(headers, "primary", now_secs),
+        parse_header_window(headers, "secondary", now_secs),
+    ])
 }
 
 fn parse_json_window(window: &Value, prefix: &str, now_secs: u64) -> Option<RateLimitBucket> {
@@ -145,20 +111,7 @@ fn parse_json_window(window: &Value, prefix: &str, now_secs: u64) -> Option<Rate
                 .map(|after| now_secs.saturating_add(after))
         });
 
-    if used.is_none() && resets_at.is_none() {
-        return None;
-    }
-
-    let remaining_fraction = used.map(|percent| (1.0 - percent / 100.0).clamp(0.0, 1.0));
-    let status = used.map(status_for_used_percent);
-
-    Some(RateLimitBucket {
-        bucket_id: bucket_id_for_window(prefix, window_minutes),
-        remaining_fraction,
-        resets_at,
-        status,
-        model_group: None,
-    })
+    window_bucket(prefix, window_minutes, used, resets_at)
 }
 
 pub fn parse_codex_rate_limit_event(raw: &str) -> Option<RateLimitObserved> {
@@ -173,45 +126,13 @@ pub fn parse_codex_rate_limit_event_at(raw: &str, now_secs: u64) -> Option<RateL
         .or_else(|| value.pointer("/response/rate_limits"))
         .or_else(|| value.pointer("/info/rate_limits"))?;
 
-    let mut buckets = Vec::new();
-    if let Some(primary) = rate_limits
-        .get("primary")
-        .or_else(|| rate_limits.get("primary_window"))
-        && let Some(bucket) = parse_json_window(primary, "primary", now_secs)
-    {
-        buckets.push(bucket);
-    }
-    if let Some(secondary) = rate_limits
-        .get("secondary")
-        .or_else(|| rate_limits.get("secondary_window"))
-        && let Some(bucket) = parse_json_window(secondary, "secondary", now_secs)
-    {
-        buckets.push(bucket);
-    }
-    if buckets.is_empty() {
-        return None;
-    }
-    let status = if buckets
-        .iter()
-        .any(|bucket| bucket.status.as_deref() == Some("rejected"))
-    {
-        Some("rejected".to_owned())
-    } else if buckets
-        .iter()
-        .any(|bucket| bucket.status.as_deref() == Some("allowed_warning"))
-    {
-        Some("allowed_warning".to_owned())
-    } else {
-        Some("allowed".to_owned())
+    let window = |prefix: &str| {
+        let window = rate_limits
+            .get(prefix)
+            .or_else(|| rate_limits.get(format!("{prefix}_window")))?;
+        parse_json_window(window, prefix, now_secs)
     };
-    Some(RateLimitObserved {
-        provider: "codex".to_owned(),
-        account: None,
-        status,
-        representative_claim: None,
-        fallback: None,
-        buckets,
-    })
+    observed([window("primary"), window("secondary")])
 }
 
 #[cfg(test)]
@@ -235,9 +156,8 @@ mod tests {
                 HeaderValue::from_str(value).unwrap(),
             );
         }
-        let observed = parse_codex_rate_limit_headers_at(&headers, 1765800000, false).unwrap();
+        let observed = parse_codex_rate_limit_headers_at(&headers, 1765800000).unwrap();
         assert_eq!(observed.provider, "codex");
-        assert_eq!(observed.status.as_deref(), Some("allowed_warning"));
         assert_eq!(observed.buckets.len(), 2);
         assert_eq!(observed.buckets[0].bucket_id, "codex-5h");
         assert!((observed.buckets[0].remaining_fraction.unwrap() - 0.65).abs() < 1e-9);
@@ -256,7 +176,6 @@ mod tests {
     fn parses_codex_rate_limits_from_sse_payload() {
         let raw = r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1765840000},"secondary":{"used_percent":40.0,"window_minutes":10080,"resets_in_seconds":3600}}}"#;
         let observed = parse_codex_rate_limit_event_at(raw, 1765800000).unwrap();
-        assert_eq!(observed.status.as_deref(), Some("rejected"));
         assert_eq!(observed.buckets[0].bucket_id, "codex-5h");
         assert_eq!(observed.buckets[0].remaining_fraction, Some(0.0));
         assert_eq!(observed.buckets[0].resets_at, Some(1765840000));

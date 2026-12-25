@@ -10,75 +10,31 @@ use std::{
 };
 
 use nanocode_code_mode::{
-    MCP_DISPATCH_TOOL, Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
-    contract::ToolCallFuture,
+    MCP_DISPATCH_TOOL, ToolDefinition, ToolOutput,
     embedded::{
         CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, HostFuture,
         OwnedToolContext,
     },
     remote::{
-        ExecutorOptions, HandActivity, HandBrain, HandCore, HandHost, HandSession, RemoteClient,
-        RemoteContext, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, RemoteTransport,
-        ResumingRequest,
+        DetachedObservers, ExecutorOptions, HandActivity, HandBrain, HandCore, HandHost,
+        HandSession, RemoteClient, RemoteContext, RemoteDelivery, RemoteFrame, RemoteLink,
+        RemoteOperation, RemoteTransport, ResumingRequest,
     },
 };
 use nanocode_sync::{Atom, Signal, Slot, mpsc};
 use serde_json::{Value, json};
 
-use super::{ORIGINAL, REPLACEMENT, catalog, poll};
-use crate::cellcalls::{Clock, cell_context};
+use super::{Effects, ORIGINAL, Probe, REPLACEMENT, catalog, hold_code9, poll};
+use crate::cellcalls::{
+    Clock, cell_context,
+    stubs::{idle_hand_session, plain_hand_host},
+};
 
-#[derive(Default)]
-struct HeldEffects {
-    started: AtomicU64,
-    finished: AtomicU64,
-    release: Signal,
-}
-
-struct HeldProbe {
-    effects: Arc<HeldEffects>,
-    client: RemoteClient,
-    hold: fn(&str, &str) -> bool,
-}
-
-impl Tool for HeldProbe {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition::function(MCP_DISPATCH_TOOL, "probe", json!({"type":"object"}))
-    }
-
-    fn execute<'a, 'b, 'c>(
-        &'a self,
-        _input: ToolInput,
-        context: ToolContext<'b>,
-    ) -> ToolCallFuture<'c, ToolResult>
-    where
-        'a: 'c,
-        'b: 'c,
-        Self: 'c,
-    {
-        Box::pin(async move {
-            self.effects.started.fetch_add(1, Ordering::SeqCst);
-            if (self.hold)(context.session_id(), context.call_id()) {
-                self.effects.release.wait().await;
-            }
-            if self.client.callback_usage_for_sim().0 == 0 {
-                return Ok(ToolOutput::error("uncharged callback request"));
-            }
-            self.effects.finished.fetch_add(1, Ordering::SeqCst);
-            Ok(ToolOutput::text("probe payload"))
-        })
-    }
-}
-
-fn hold_code9(_session: &str, call_id: &str) -> bool {
-    call_id.ends_with("/code-9")
-}
-
-fn hold_after_zero(_session: &str, call_id: &str) -> bool {
+fn hold_after_zero(call_id: &str) -> bool {
     !call_id.ends_with("/code-0")
 }
 
-const fn hold_never(_session: &str, _call_id: &str) -> bool {
+const fn hold_never(_call_id: &str) -> bool {
     false
 }
 
@@ -231,15 +187,6 @@ impl HandSession for WaiterSession {
         })
     }
 
-    fn wait<'a>(
-        &'a self,
-        _input: &'a str,
-        _context: OwnedToolContext,
-        _observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
-        Box::pin(async { Err(CodeModeHostError::new("wait unsupported")) })
-    }
-
     fn call<'a>(
         &'a self,
         _name: &'a str,
@@ -249,32 +196,7 @@ impl HandSession for WaiterSession {
         Box::pin(async { std::future::pending().await })
     }
 
-    fn cancel<'a>(&'a self, _observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn cancel_turn<'a>(&'a self, _observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn detach_turn<'a>(
-        &'a self,
-        _observers: nanocode_code_mode::remote::DetachedObservers<'a>,
-    ) -> HostFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn begin_turn(&self) {}
-
-    fn preempt(&self) -> HostFuture<'_, ()> {
-        Box::pin(async {})
-    }
-
-    fn settle_preempt(&self) {}
-
-    fn close(&self) -> HostFuture<'_, ()> {
-        Box::pin(async {})
-    }
+    idle_hand_session!();
 }
 
 struct WaiterHost {
@@ -299,10 +221,6 @@ impl HandHost for WaiterHost {
         None
     }
 
-    fn selects_tools(&self) -> bool {
-        false
-    }
-
     fn open(
         &self,
         _session_id: &str,
@@ -318,18 +236,7 @@ impl HandHost for WaiterHost {
         }))
     }
 
-    fn end_turn<'a>(
-        &'a self,
-        _session_id: &'a str,
-        _turn_id: &'a str,
-        _hook_event_name: &'a str,
-    ) -> HostFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn spawn(&self, task: HostFuture<'static, ()>) {
-        nanocode_platform::spawn(task);
-    }
+    plain_hand_host!();
 }
 
 #[derive(Default)]
@@ -578,7 +485,7 @@ fn check_core_modes(clock: &Clock, verbose: bool) -> Result<(), String> {
         let mut rig = Rig::open(Some(Duration::from_secs(30)), None, 0, None);
         let remote_host = rig.client.clone().into_host(Vec::new());
 
-        let effects_a = Arc::new(HeldEffects::default());
+        let effects_a = Arc::new(Effects::default());
         let mut ctx_a = cell_context(
             mode,
             if mode == "named-turn" {
@@ -588,11 +495,7 @@ fn check_core_modes(clock: &Clock, verbose: bool) -> Result<(), String> {
             },
         );
         ctx_a.turn_id = Some("turn-id".into());
-        let tool_a: Arc<dyn Tool> = Arc::new(HeldProbe {
-            effects: Arc::clone(&effects_a),
-            client: rig.client.clone(),
-            hold: hold_code9,
-        });
+        let tool_a = Probe::tool(MCP_DISPATCH_TOOL, &effects_a, Some(&rig.client), hold_code9);
         let mut call_a = remote_host.execute_with_local_tools(
             "held-mcp",
             ctx_a.as_context(),
@@ -603,15 +506,11 @@ fn check_core_modes(clock: &Clock, verbose: bool) -> Result<(), String> {
             return Err(format!("callback_retire: {mode} finished before callback"));
         }
 
-        let effects_b = Arc::new(HeldEffects::default());
+        let effects_b = Arc::new(Effects::default());
         let mut ctx_b = cell_context(mode, "cell-b");
         ctx_b.turn_id = Some("turn-id".into());
         let mut call_b = if mode == "named-turn" {
-            let tool_b: Arc<dyn Tool> = Arc::new(HeldProbe {
-                effects: Arc::clone(&effects_b),
-                client: rig.client.clone(),
-                hold: hold_code9,
-            });
+            let tool_b = Probe::tool(MCP_DISPATCH_TOOL, &effects_b, Some(&rig.client), hold_code9);
             let mut f = remote_host.execute_with_local_tools(
                 "held-mcp",
                 ctx_b.as_context(),
@@ -626,7 +525,7 @@ fn check_core_modes(clock: &Clock, verbose: bool) -> Result<(), String> {
             None
         };
 
-        let sibling_effects = Arc::new(HeldEffects::default());
+        let sibling_effects = Arc::new(Effects::default());
         let mut sibling_ctx = cell_context(mode, "sibling");
         sibling_ctx.turn_id = Some(if mode == "cancel-call" {
             "turn-id".into()
@@ -634,11 +533,12 @@ fn check_core_modes(clock: &Clock, verbose: bool) -> Result<(), String> {
             "other-turn".into()
         });
         let mut sibling_call = if matches!(mode, "cancel-call" | "named-turn") {
-            let sibling_tool: Arc<dyn Tool> = Arc::new(HeldProbe {
-                effects: Arc::clone(&sibling_effects),
-                client: rig.client.clone(),
-                hold: hold_code9,
-            });
+            let sibling_tool = Probe::tool(
+                MCP_DISPATCH_TOOL,
+                &sibling_effects,
+                Some(&rig.client),
+                hold_code9,
+            );
             let mut f = remote_host.execute_with_local_tools(
                 "held-mcp",
                 sibling_ctx.as_context(),
@@ -946,14 +846,15 @@ fn check_resumed_drop(verbose: bool) -> Result<(), String> {
         }],
         None,
     );
-    let effects = Arc::new(HeldEffects::default());
+    let effects = Arc::new(Effects::default());
     client2.adopt(
         &RemoteContext::new("resumed-drop".into(), "cell".into(), Some("turn-id".into())),
-        vec![Arc::new(HeldProbe {
-            effects: Arc::clone(&effects),
-            client: client2.clone(),
-            hold: hold_code9,
-        })],
+        vec![Probe::tool(
+            MCP_DISPATCH_TOOL,
+            &effects,
+            Some(&client2),
+            hold_code9,
+        )],
     );
     spawned.push(forward_hand(rx2, to_client));
     spawned.push(Box::pin(async move {
@@ -1077,12 +978,13 @@ fn check_retire_limit(clock: &Clock, verbose: bool) -> Result<(), String> {
         let remote_host = rig.client.clone().into_host(Vec::new());
         let mut ctx = cell_context("edge", "cell");
         ctx.turn_id = Some("named".into());
-        let effects = Arc::new(HeldEffects::default());
-        let tool: Arc<dyn Tool> = Arc::new(HeldProbe {
-            effects: Arc::clone(&effects),
-            client: rig.client.clone(),
-            hold: hold_after_zero,
-        });
+        let effects = Arc::new(Effects::default());
+        let tool = Probe::tool(
+            MCP_DISPATCH_TOOL,
+            &effects,
+            Some(&rig.client),
+            hold_after_zero,
+        );
         let source = format!("edge:{n}");
         let mut outer =
             remote_host.execute_with_local_tools(&source, ctx.as_context(), vec![tool], None);
@@ -1173,12 +1075,8 @@ fn check_answer_races(verbose: bool) -> Result<(), String> {
     let remote_host = rig.client.clone().into_host(Vec::new());
     let mut ctx = cell_context("answer-races", "cell");
     ctx.turn_id = Some("race-turn".into());
-    let effects = Arc::new(HeldEffects::default());
-    let tool: Arc<dyn Tool> = Arc::new(HeldProbe {
-        effects: Arc::clone(&effects),
-        client: rig.client.clone(),
-        hold: hold_never,
-    });
+    let effects = Arc::new(Effects::default());
+    let tool = Probe::tool(MCP_DISPATCH_TOOL, &effects, Some(&rig.client), hold_never);
     let mut outer =
         remote_host.execute_with_local_tools("answer-races", ctx.as_context(), vec![tool], None);
     if poll(outer.as_mut()).is_ready() {
@@ -1263,12 +1161,8 @@ fn check_reconnects_and_standalone(verbose: bool) -> Result<(), String> {
         let remote_host = rig.client.clone().into_host(Vec::new());
         let mut ctx = cell_context(label, "cell");
         ctx.turn_id = Some("turn-id".into());
-        let effects = Arc::new(HeldEffects::default());
-        let tool: Arc<dyn Tool> = Arc::new(HeldProbe {
-            effects: Arc::clone(&effects),
-            client: rig.client.clone(),
-            hold: hold_code9,
-        });
+        let effects = Arc::new(Effects::default());
+        let tool = Probe::tool(MCP_DISPATCH_TOOL, &effects, Some(&rig.client), hold_code9);
         let mut outer =
             remote_host.execute_with_local_tools("held-mcp", ctx.as_context(), vec![tool], None);
         if poll(outer.as_mut()).is_ready() {
@@ -1360,12 +1254,8 @@ fn check_reconnects_and_standalone(verbose: bool) -> Result<(), String> {
     let remote_host = rig.client.clone().into_host(Vec::new());
     let mut ctx1 = cell_context("same-key", "cell");
     ctx1.turn_id = Some("turn-id".into());
-    let effects1 = Arc::new(HeldEffects::default());
-    let tool1: Arc<dyn Tool> = Arc::new(HeldProbe {
-        effects: Arc::clone(&effects1),
-        client: rig.client.clone(),
-        hold: hold_code9,
-    });
+    let effects1 = Arc::new(Effects::default());
+    let tool1 = Probe::tool(MCP_DISPATCH_TOOL, &effects1, Some(&rig.client), hold_code9);
     let mut outer1 =
         remote_host.execute_with_local_tools("held-mcp", ctx1.as_context(), vec![tool1], None);
     let _ = poll(outer1.as_mut());
@@ -1429,12 +1319,8 @@ fn check_reconnects_and_standalone(verbose: bool) -> Result<(), String> {
     }
     let mut ctx2 = cell_context("same-key", "cell");
     ctx2.turn_id = Some("turn-id".into());
-    let effects2 = Arc::new(HeldEffects::default());
-    let tool2: Arc<dyn Tool> = Arc::new(HeldProbe {
-        effects: Arc::clone(&effects2),
-        client: rig.client.clone(),
-        hold: hold_code9,
-    });
+    let effects2 = Arc::new(Effects::default());
+    let tool2 = Probe::tool(MCP_DISPATCH_TOOL, &effects2, Some(&rig.client), hold_code9);
     let mut outer2 =
         remote_host.execute_with_local_tools("held-mcp", ctx2.as_context(), vec![tool2], None);
     if poll(outer2.as_mut()).is_ready() {

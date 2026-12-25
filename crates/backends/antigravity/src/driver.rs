@@ -60,7 +60,7 @@ pub(crate) struct Pinned {
 
 impl Pinned {
     pub(crate) fn new(template: crate::fold::PinnedTemplate) -> Self {
-        let prefix = Prefix::new(&template);
+        let prefix = Prefix::new(&template.system, &template.declarations);
         Self { template, prefix }
     }
 }

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
 use nanocode_code_mode::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolOutputBody, ToolOutputContent,
@@ -91,6 +91,12 @@ impl SimPythonHost {
             Ok(input) => input,
             Err(error) => return Ok(failed(error, Vec::new())),
         };
+        if input.timeout.is_some() {
+            return Ok(failed(
+                "the simulated Python has no cell timeout".to_owned(),
+                Vec::new(),
+            ));
+        }
         if let Some(gate) = context.cell_gate()
             && let Err(error) = gate.gate().await
         {
@@ -120,28 +126,12 @@ impl SimPythonHost {
             observer,
         };
 
-        let timeout = input
-            .timeout
-            .filter(|secs| secs.is_finite() && *secs > 0.0)
-            .map(Duration::from_secs_f64);
-
         let outcome = {
             let run = state.exec_block(&stmts);
             let mut run = std::pin::pin!(run);
-            match timeout {
-                Some(limit) => {
-                    let timer = nanocode_platform::sleep(limit);
-                    let mut timer = std::pin::pin!(timer);
-                    nanocode_sync::select! {
-                        res = &mut run => Outcome::Done(res),
-                        _ = cancel_rx.changed() => Outcome::Cancelled,
-                        () = &mut timer => Outcome::TimedOut,
-                    }
-                }
-                None => nanocode_sync::select! {
-                    res = &mut run => Outcome::Done(res),
-                    _ = cancel_rx.changed() => Outcome::Cancelled,
-                },
+            nanocode_sync::select! {
+                res = &mut run => Outcome::Done(res),
+                _ = cancel_rx.changed() => Outcome::Cancelled,
             }
         };
 
@@ -169,10 +159,6 @@ impl SimPythonHost {
             },
             Outcome::Done(Err(error)) => failed(error.message(), nested),
             Outcome::Cancelled => failed("Python execution cancelled".to_owned(), nested),
-            Outcome::TimedOut => failed(
-                nanocode_code_mode::sim::python_timeout(&crate::context(), timeout),
-                nested,
-            ),
         };
         if execution.success && !execution.truncated && !self.drop_receipts {
             for receipt in state.receipts {
@@ -262,7 +248,6 @@ impl CodeModeHost for SimPythonHost {
 enum Outcome {
     Done(Result<(), EvalError>),
     Cancelled,
-    TimedOut,
 }
 
 enum EvalError {
@@ -305,7 +290,6 @@ enum Expr {
     Dict(Vec<(Self, Self)>),
     Index(Box<Self>, Box<Self>),
     JsonDumps(Box<Self>),
-    Len(Box<Self>),
     ToolCall {
         name: String,
         kwargs: Vec<(String, Self)>,
@@ -431,16 +415,6 @@ impl EvalState<'_, '_, '_> {
                 Expr::JsonDumps(inner) => {
                     let val = self.eval(inner).await?;
                     Ok(Value::String(val.to_string()))
-                }
-                Expr::Len(inner) => {
-                    let val = self.eval(inner).await?;
-                    let n = match val {
-                        Value::Array(a) => a.len(),
-                        Value::Object(m) => m.len(),
-                        Value::String(s) => s.len(),
-                        _ => return Err(EvalError::Runtime("len() on unsized value".to_owned())),
-                    };
-                    Ok(Value::Number(serde_json::Number::from(n)))
                 }
                 Expr::ToolCall {
                     name,
@@ -698,41 +672,65 @@ fn is_ident(s: &str) -> bool {
             .all(|(i, b)| b == b'_' || (i > 0 && b.is_ascii_digit()) || b.is_ascii_alphabetic())
 }
 
-fn split_assign(line: &str) -> Option<(&str, &str)> {
-    let mut depth = 0_usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'=' if depth == 0 => {
-                let prev = i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
-                let next = bytes.get(i + 1).copied();
-                if prev != Some(b'=') && prev != Some(b'!') && next != Some(b'=') {
-                    let lhs = line[..i].trim();
-                    let rhs = line[i + 1..].trim();
-                    if is_ident(lhs) {
-                        return Some((lhs, rhs));
-                    }
-                }
-            }
-            _ => {}
+struct Unquoted<'a> {
+    bytes: std::iter::Enumerate<std::str::Bytes<'a>>,
+    depth: usize,
+    quote: Option<u8>,
+}
+
+impl<'a> Unquoted<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.bytes().enumerate(),
+            depth: 0,
+            quote: None,
         }
     }
-    None
+}
+
+impl Iterator for Unquoted<'_> {
+    type Item = (usize, u8, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (index, byte) = self.bytes.next()?;
+            if let Some(quote) = self.quote {
+                if byte == b'\\' {
+                    self.bytes.next();
+                } else if byte == quote {
+                    self.quote = None;
+                }
+                continue;
+            }
+            let depth = self.depth;
+            match byte {
+                b'"' | b'\'' => {
+                    self.quote = Some(byte);
+                    continue;
+                }
+                b'(' | b'[' | b'{' => self.depth += 1,
+                b')' | b']' | b'}' => {
+                    self.depth = depth.saturating_sub(1);
+                    return Some((index, byte, self.depth));
+                }
+                _ => {}
+            }
+            return Some((index, byte, depth));
+        }
+    }
+}
+
+fn split_assign(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    Unquoted::new(line)
+        .filter(|&(i, byte, depth)| {
+            byte == b'='
+                && depth == 0
+                && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!'))
+                && bytes.get(i + 1) != Some(&b'=')
+        })
+        .map(|(i, _, _)| (line[..i].trim(), line[i + 1..].trim()))
+        .find(|(lhs, _)| is_ident(lhs))
 }
 
 fn parse_expr(raw: &str) -> Result<Expr, String> {
@@ -741,7 +739,7 @@ fn parse_expr(raw: &str) -> Result<Expr, String> {
         return Err("empty expression".to_owned());
     }
     if s.ends_with(']')
-        && let Some((base, idx)) = split_trailing_index(s)?
+        && let Some((base, idx)) = split_trailing_index(s)
     {
         return Ok(Expr::Index(
             Box::new(parse_expr(base)?),
@@ -788,11 +786,6 @@ fn parse_expr(raw: &str) -> Result<Expr, String> {
     {
         return Ok(Expr::JsonDumps(Box::new(parse_expr(inner)?)));
     }
-    if let Some(rest) = s.strip_prefix("len(")
-        && let Some(inner) = rest.strip_suffix(')')
-    {
-        return Ok(Expr::Len(Box::new(parse_expr(inner)?)));
-    }
     if let Some(rest) = s.strip_prefix("tools.")
         && let Some((name, args_raw)) = rest.split_once('(')
         && let Some(inner) = args_raw.strip_suffix(')')
@@ -833,43 +826,16 @@ fn parse_expr(raw: &str) -> Result<Expr, String> {
     Err(format!("unsupported expression: {s:?}"))
 }
 
-fn split_trailing_index(s: &str) -> Result<Option<(&str, &str)>, String> {
-    let bytes = s.as_bytes();
-    let mut depth = 0_usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
+fn split_trailing_index(s: &str) -> Option<(&str, &str)> {
     let mut open_at = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' | b'{' => depth += 1,
-            b')' | b'}' => depth = depth.saturating_sub(1),
-            b'[' => {
-                if depth == 0 && i > 0 {
-                    open_at = Some(i);
-                }
-                depth += 1;
-            }
-            b']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 && i + 1 < bytes.len() {
-                    open_at = None;
-                }
-            }
+    for (i, byte, depth) in Unquoted::new(s) {
+        match byte {
+            b'[' if depth == 0 && i > 0 => open_at = Some(i),
+            b']' if depth == 0 && i + 1 < s.len() => open_at = None,
             _ => {}
         }
     }
-    Ok(open_at.map(|at| (&s[..at], &s[at + 1..s.len() - 1])))
+    open_at.map(|at| (&s[..at], &s[at + 1..s.len() - 1]))
 }
 
 fn is_single_string(s: &str) -> bool {
@@ -924,32 +890,14 @@ fn unescape_string(s: &str) -> Result<String, String> {
 fn split_top_level(input: &str, sep: char) -> Result<Vec<&str>, String> {
     let mut parts = Vec::new();
     let mut start = 0;
-    let mut depth = 0_usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    for (i, b) in input.bytes().enumerate() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            c if depth == 0 && c == sep as u8 => {
-                parts.push(input[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
+    let mut scan = Unquoted::new(input);
+    for (i, byte, depth) in scan.by_ref() {
+        if depth == 0 && byte == sep as u8 {
+            parts.push(input[start..i].trim());
+            start = i + 1;
         }
     }
-    if quote.is_some() || depth != 0 {
+    if scan.quote.is_some() || scan.depth != 0 {
         return Err(format!("unbalanced delimiters in {input:?}"));
     }
     parts.push(input[start..].trim());
@@ -957,29 +905,8 @@ fn split_top_level(input: &str, sep: char) -> Result<Vec<&str>, String> {
 }
 
 fn split_pair(input: &str, sep: char) -> Result<(&str, &str), String> {
-    let mut depth = 0_usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    for (i, b) in input.bytes().enumerate() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            c if depth == 0 && c == sep as u8 => {
-                return Ok((input[..i].trim(), input[i + 1..].trim()));
-            }
-            _ => {}
-        }
-    }
-    Err(format!("missing {sep} in {input:?}"))
+    Unquoted::new(input)
+        .find(|&(_, byte, depth)| depth == 0 && byte == sep as u8)
+        .map(|(i, _, _)| (input[..i].trim(), input[i + 1..].trim()))
+        .ok_or_else(|| format!("missing {sep} in {input:?}"))
 }

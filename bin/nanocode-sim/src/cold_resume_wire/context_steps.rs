@@ -880,30 +880,27 @@ pub(super) async fn check(seed: u64, stats: &mut ColdResumeWireStats) -> Result<
     if settings.overrides_prefix() || settings.context_steps.as_ref() != Some(&steps) {
         return Err("context step policy changed prefix settings".into());
     }
-    let normalized: SessionSettings = serde_json::from_value(json!({
-        "context_steps": {"steps": [50, 25, 50]}
-    }))
-    .map_err(|e| format!("unsorted policy rejected: {e}"))?;
-    if normalized
-        .context_steps
-        .as_ref()
-        .map(|p| p.steps.as_slice())
-        != Some(&[25, 50][..])
-    {
-        return Err("context step policy did not sort and dedup on deserialize".into());
+    let admit = |value: Value| -> Result<ContextStepPolicy, String> {
+        let mut policy: ContextStepPolicy =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        policy.validate_and_normalize()?;
+        Ok(policy)
+    };
+    if admit(json!({"steps": [50, 25, 50]}))?.steps != [25, 50] {
+        return Err("context step policy did not sort and dedup".into());
     }
     for invalid in [
-        json!({"context_steps": {"steps": [0, 50]}}),
-        json!({"context_steps": {"steps": [101]}}),
-        json!({"context_steps": {"steps": [25], "hint_from_percent": 0, "hint_text": "save"}}),
-        json!({"context_steps": {"steps": [25], "hint_from_percent": 101, "hint_text": "save"}}),
-        json!({"context_steps": {"steps": [25], "hint_from_percent": 50}}),
-        json!({"context_steps": {"steps": [25], "hint_from_percent": 50, "hint_text": "  "}}),
-        json!({"context_steps": {"steps": [25], "hint_text": "save"}}),
-        json!({"context_steps": {"steps": [25], "window": 0}}),
+        json!({"steps": [0, 50]}),
+        json!({"steps": [101]}),
+        json!({"steps": [25], "hint_from_percent": 0, "hint_text": "save"}),
+        json!({"steps": [25], "hint_from_percent": 101, "hint_text": "save"}),
+        json!({"steps": [25], "hint_from_percent": 50}),
+        json!({"steps": [25], "hint_from_percent": 50, "hint_text": "  "}),
+        json!({"steps": [25], "hint_text": "save"}),
+        json!({"steps": [25], "window": 0}),
     ] {
-        if serde_json::from_value::<SessionSettings>(invalid.clone()).is_ok() {
-            return Err(format!("invalid session policy accepted: {invalid}"));
+        if admit(invalid.clone()).is_ok() {
+            return Err(format!("invalid context step policy accepted: {invalid}"));
         }
     }
     let mut unordered = policy(None);

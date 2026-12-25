@@ -17,13 +17,6 @@ use crate::{
     writeset::Lite,
 };
 
-#[path = "../../../crates/integrations/agent-host/src/cell_journals.rs"]
-mod cell_journals;
-
-use nanocode_code_mode::code_mode::{
-    CELL_JOURNAL_VERSION, CellJournalHeader, CellJournalSink, CellJournalUpdate, JournalEntry,
-};
-
 const JOURNAL_SUFFIXES: [&str; 2] = [":subagents", ":cells"];
 pub(crate) const LOST_BATCH: &str = "sim: commit_many landed a journal head and reported it lost";
 pub(crate) const LOST_REPLACE: &str = "sim: replace landed a journal head and reported it lost";
@@ -262,100 +255,20 @@ impl Sql for Journals {
     }
 }
 
-const LEGACY: &str = "sim-legacy";
-
-fn update(cell_id: u64, seq: u64) -> CellJournalUpdate {
-    CellJournalUpdate {
-        session_id: LEGACY.into(),
-        cell_id,
-        seq,
-        header: (seq == 0).then(|| CellJournalHeader {
-            version: CELL_JOURNAL_VERSION,
-            origin_call_id: "origin".into(),
-            script: "Date.now()".into(),
-            tools: Arc::from([]),
-            stored: BTreeMap::new(),
-            started_at_ms: None,
-            prelude: false,
-            yield_time_ms: 0,
-            max_output_tokens: None,
-        }),
-        entries_from: 0,
-        entries: if seq == 0 {
-            Vec::new()
-        } else {
-            vec![JournalEntry::Clock { value: 0.0 }]
-        },
-        calls: Vec::new(),
-        observer_call_id: None,
-        observer_yield_ms: None,
-        observer_since_ms: None,
-        content_returned: 0,
-        finished: seq != 0,
-    }
-}
-
 pub(crate) fn check_journals(
     sql: &SimSql,
     seed: u64,
     clock: &Arc<Clock>,
     world: &World,
 ) -> Result<(), String> {
-    let scenario_losses = JOURNAL_LOSSES.with(|losses| losses.replace(0));
     let probe = async {
         for state in sql.takeovers()? {
             check_subagent_fence(sql, &state, world).await?;
         }
-        let legacy = SimSql::losing(seed, crate::rng::PPM, clock);
-        let mut errors = Vec::new();
-        if let Err(error) = exercise_cell_journal(seed, &legacy).await {
-            errors.push(error);
-        }
-        for state in legacy.takeovers()? {
-            if let Err(error) = check_cell_fence(seed, clock, &state, world).await {
-                errors.push(error);
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
-        }
+        Ok(())
     };
-    let (ended, result) = crate::steercarry::epoch(seed, clock, "cell journal", probe);
-    JOURNAL_LOSSES.with(|losses| losses.set(scenario_losses));
+    let (ended, result) = crate::steercarry::epoch(seed, clock, "subagent journal", probe);
     result.unwrap_or_else(|| Err(format!("journal check ended {ended:?}")))
-}
-
-fn open(sql: &SimSql) -> Result<Arc<cell_journals::DurableCellJournals>, String> {
-    nanocode_durability::SharedStore::new(sql.store())
-        .map(cell_journals::DurableCellJournals::new)
-        .map_err(|error| error.to_string())
-}
-
-async fn exercise_cell_journal(seed: u64, sql: &SimSql) -> Result<(), String> {
-    let journals = open(sql)?;
-    journals.save(update(seed, 0)).await?;
-    let saved = journals.save(update(seed, 1)).await;
-    if saved != Err(StoreError::Backend(LOST_REPLACE.to_owned()).to_string())
-        || journal_losses() != 1
-    {
-        return Err(format!(
-            "cell journal: expected one lost reply after commit, saw {saved:?}"
-        ));
-    }
-    let loaded = journals.load_cell(LEGACY, seed).await?;
-    if !loaded.is_some_and(|cell| cell.finished && cell.entries == update(seed, 1).entries) {
-        return Err("cell journal: the update with a lost reply did not land".into());
-    }
-    journals.forget(LEGACY, seed).await;
-    drop(journals);
-    if open(sql)?.load_cell(LEGACY, seed).await?.is_some() {
-        return Err(format!(
-            "cell_journal_stale_head: cell {seed} survived forget after a committed update lost its reply"
-        ));
-    }
-    Ok(())
 }
 
 async fn check_subagent_fence(sql: &SimSql, state: &str, world: &World) -> Result<(), String> {
@@ -441,26 +354,6 @@ async fn check_fence(
         .map_err(|error| error.to_string())?
     {
         return Err(format!("journal {state} did not release its new owner"));
-    }
-    Ok(())
-}
-
-async fn check_cell_fence(
-    seed: u64,
-    clock: &Arc<Clock>,
-    state: &str,
-    world: &World,
-) -> Result<(), String> {
-    let sql = SimSql::open(seed, clock);
-    let journals = open(&sql)?;
-    journals.save(update(seed, 0)).await?;
-    check_fence(&sql, state, world, journals.save(update(seed, 1))).await?;
-    journals.forget(LEGACY, seed).await;
-    drop(journals);
-    if open(&sql)?.load_cell(LEGACY, seed).await?.is_some() {
-        return Err(format!(
-            "cell_journal_stale_head: cell {seed} survived forget after a fenced update"
-        ));
     }
     Ok(())
 }

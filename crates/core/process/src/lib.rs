@@ -352,13 +352,6 @@ pub trait ForegroundExecutor: Send + Sync {
 }
 
 pub trait FileHost: Send + Sync {
-    /// None delegates to write. A failed private spill must not retry with weaker permissions.
-    fn spill_output<'a>(
-        &'a self,
-        _contents: &'a str,
-    ) -> Option<ProcessFuture<'a, Result<PathBuf, String>>> {
-        None
-    }
     fn read<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>>;
     fn write<'a>(
         &'a self,

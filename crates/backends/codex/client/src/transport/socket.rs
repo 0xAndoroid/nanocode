@@ -220,10 +220,7 @@ impl ResponsesSocket {
             server_model: header_string(response.headers(), "openai-model"),
             reasoning_included: response.headers().contains_key("x-reasoning-included"),
             turn_state: turn_state.clone(),
-            rate_limit: super::rate_limit::parse_codex_rate_limit_headers(
-                response.headers(),
-                false,
-            ),
+            rate_limit: super::rate_limit::parse_codex_rate_limit_headers(response.headers()),
         };
         Ok((
             Self {

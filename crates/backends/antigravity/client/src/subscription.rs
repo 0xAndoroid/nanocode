@@ -211,7 +211,7 @@ impl SubscriptionLogin {
     }
 }
 
-type Pending = Shared<oneshot::Receiver<Result<(String, u64), String>>>;
+type Pending = Shared<oneshot::Receiver<Result<String, String>>>;
 
 #[derive(Clone)]
 enum TokenState {
@@ -237,7 +237,7 @@ struct Inner {
     project: String,
     state: Atom<TokenState>,
     sender: Arc<dyn Sender>,
-    flight: SingleFlight<Result<(String, u64), String>>,
+    flight: SingleFlight<Result<String, String>>,
     search_model: OnceCell<String>,
     store: Atom<Option<SubscriptionStore>>,
 }
@@ -298,13 +298,8 @@ impl SubscriptionAuth {
     }
 
     pub async fn available_models(&self) -> Result<serde_json::Value, String> {
-        let (token, project) = self.snapshot().await?;
-        wire::available_models(self.inner.sender.as_ref(), &token, &project).await
-    }
-
-    pub(crate) async fn snapshot(&self) -> Result<(String, String), String> {
-        let (token, _) = self.inner.flight.run(|| self.resolve()).await?;
-        Ok((token, self.project().to_owned()))
+        let token = self.token().await?;
+        wire::available_models(self.inner.sender.as_ref(), &token, self.project()).await
     }
 
     pub(crate) async fn web_search_model(&self) -> Result<&str, SearchModelError> {
@@ -329,15 +324,15 @@ impl SubscriptionAuth {
     }
 
     pub async fn token(&self) -> Result<String, String> {
-        self.snapshot().await.map(|(token, _)| token)
+        self.inner.flight.run(|| self.resolve()).await
     }
 
-    async fn resolve(&self) -> Result<(String, u64), String> {
+    async fn resolve(&self) -> Result<String, String> {
         let (known, refused) = match self.inner.state.read(Clone::clone) {
             TokenState::Ready(credentials) => {
                 credentials.validate()?;
                 if credentials.remaining() > REFRESH_MARGIN_SECONDS {
-                    return Ok((credentials.access_token, credentials.expires_at));
+                    return Ok(credentials.access_token);
                 }
                 (credentials, None)
             }
@@ -365,7 +360,7 @@ impl SubscriptionAuth {
             }
         } else if credentials.remaining() > REFRESH_MARGIN_SECONDS {
             self.inner.state.set(TokenState::Ready(credentials.clone()));
-            return Ok((credentials.access_token, credentials.expires_at));
+            return Ok(credentials.access_token);
         }
         let (send, receive) = oneshot::channel();
         let pending = receive.shared();
@@ -392,7 +387,7 @@ impl SubscriptionAuth {
         }
     }
 
-    async fn refresh(&self, credentials: SubscriptionCredentials) -> Result<(String, u64), String> {
+    async fn refresh(&self, credentials: SubscriptionCredentials) -> Result<String, String> {
         match self.renew(&credentials).await {
             Ok(renewed) => {
                 self.inner.state.set(TokenState::Unsaved {
@@ -447,13 +442,13 @@ impl SubscriptionAuth {
         &self,
         previous: SubscriptionCredentials,
         credentials: SubscriptionCredentials,
-    ) -> Result<(String, u64), String> {
+    ) -> Result<String, String> {
         let saved = match self.inner.store.read(Clone::clone) {
             Some(store) => self.same_project(store.replace(&previous, credentials).await?)?,
             None => credentials,
         };
         self.inner.state.set(TokenState::Ready(saved.clone()));
-        Ok((saved.access_token, saved.expires_at))
+        Ok(saved.access_token)
     }
 
     pub fn invalidate(&self, rejected: &str) {
@@ -467,7 +462,7 @@ impl SubscriptionAuth {
     }
 }
 
-async fn joined(pending: Pending) -> Result<(String, u64), String> {
+async fn joined(pending: Pending) -> Result<String, String> {
     pending.await.unwrap_or_else(|_| {
         Err(
             "Antigravity token refresh was interrupted and its outcome is unknown; sign in again"

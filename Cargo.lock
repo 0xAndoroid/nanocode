@@ -770,7 +770,6 @@ dependencies = [
 name = "nanocode-code-mode-engine"
 version = "1.0.0"
 dependencies = [
- "nanocode-audio",
  "nanocode-cell-journal",
  "nanocode-compression",
  "nanocode-digest",

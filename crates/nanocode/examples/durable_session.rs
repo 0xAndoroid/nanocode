@@ -2,9 +2,6 @@
 #[path = "support/agents.rs"]
 mod agents;
 #[cfg(not(target_family = "wasm"))]
-#[path = "support/spawn.rs"]
-mod spawn;
-#[cfg(not(target_family = "wasm"))]
 #[path = "support/stream.rs"]
 mod stream;
 #[cfg(not(target_family = "wasm"))]
@@ -39,7 +36,7 @@ async fn run() -> support::Result<()> {
         .await?;
     let outcome: support::Result<()> = async {
         let (agent, mut events) = if args[2] == "-" {
-            spawn::spawn(&runtime, &args[0]).await?
+            agents::spawn(&runtime, &args[0]).await?
         } else {
             let restored = runtime.open_session(&args[2]).await?;
             if restored.0.harness_family().as_str() != args[0] {

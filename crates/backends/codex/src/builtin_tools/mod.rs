@@ -80,11 +80,6 @@ pub(crate) fn codex_web_mode(
     let fetch = settings.web_fetch_command.as_deref();
     let gateway = config.responses_gateway.is_some() || config.chat_gateway.is_some();
     let route = native_web_route(model, gateway);
-    let native_search = if settings.is_tool_hidden("web_search") {
-        CodexWebMode::Disabled
-    } else {
-        CodexWebMode::NativeResponsesSearch
-    };
     if python_only {
         use crate::sim::{Mutation, mutated};
         return match route {
@@ -94,7 +89,7 @@ pub(crate) fn codex_web_mode(
             Ok(NativeWebRoute::Responses)
                 if search.is_none() && !mutated(Mutation::PythonOnlyNativeSearch) =>
             {
-                native_search
+                CodexWebMode::NativeResponsesSearch
             }
             _ => CodexWebMode::Disabled,
         };
@@ -102,7 +97,7 @@ pub(crate) fn codex_web_mode(
     if !enabled {
         CodexWebMode::Disabled
     } else if route == Ok(NativeWebRoute::Responses) && search.is_none() && fetch.is_none() {
-        native_search
+        CodexWebMode::NativeResponsesSearch
     } else if (model.uses_responses_lite() || search.is_some() || fetch.is_some())
         && (search != Some(&[]) || fetch.is_some_and(|argv| !argv.is_empty()))
     {
@@ -120,8 +115,6 @@ pub fn tool_runtime(
 ) -> nanocode_tool_host::runtime::ToolRuntime {
     let workspace = workspace.as_ref();
     let settings = &session_context.settings;
-    let audio_enabled = config.supports_audio_input();
-    let pdf_enabled = config.supports_pdf_input();
     let tools = match tools.background_jobs_enabled()
         && settings.disable_background_tasks_tool != Some(true)
     {
@@ -130,11 +123,11 @@ pub fn tool_runtime(
             .clone()
             .with_code_mode_policy(code_mode_policy::jobs_hidden_policy()),
     };
-    let tools = match audio_enabled {
+    let tools = match config.supports_audio_input() {
         true => tools,
         false => tools.with_code_mode_policy(code_mode_policy::audio_hidden_policy()),
     };
-    let tools = match pdf_enabled {
+    let tools = match config.supports_pdf_input() {
         true => tools,
         false => tools.with_code_mode_policy(code_mode_policy::pdf_hidden_policy()),
     };
@@ -156,13 +149,11 @@ pub fn tool_runtime(
     #[cfg(not(target_family = "wasm"))]
     {
         let tools = if !hosted && tools.workspace_enabled() && tools.workspace_source().is_none() {
-            let source = WorkspaceTools::with_capabilities(
-                workspace,
-                tools.background_jobs_enabled(),
-                audio_enabled,
-                pdf_enabled,
-                std::sync::Arc::clone(&session_context),
-            );
+            let context = std::sync::Arc::clone(&session_context);
+            let source = match tools.background_jobs_enabled() {
+                true => WorkspaceTools::with_jobs(workspace, context),
+                false => WorkspaceTools::new(workspace, context),
+            };
             tools.with_workspace_source(source.into_source())
         } else {
             tools

@@ -14,7 +14,6 @@ pub enum Mutation {
     StepsRepeat,
     EnvironmentDropped,
     NoticesDropped,
-    ReadMediaAsText,
     ReadPdfDropped,
     NestedPdfHidden,
     ReadImageDropped,

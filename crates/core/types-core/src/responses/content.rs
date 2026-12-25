@@ -147,19 +147,6 @@ impl ContentItem {
     }
 
     #[must_use]
-    pub fn input_file(
-        file_data: impl Into<Box<str>>,
-        filename: Option<Box<str>>,
-        detail: Option<FileDetail>,
-    ) -> Self {
-        Self::InputFile {
-            file_data: file_data.into(),
-            filename,
-            detail,
-        }
-    }
-
-    #[must_use]
     pub fn output_text(text: impl Into<Box<str>>) -> Self {
         Self::OutputText {
             text: text.into(),

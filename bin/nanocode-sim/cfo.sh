@@ -616,7 +616,6 @@ default_table='
 1 canary_subagents_board_refresh_once canary:40 --scenario runtime --subagents-board-mutation refresh_once
 1 canary_board_fenced_unsettled canary:40 --scenario board --mutation fenced_unsettled
 1 canary_runtime_sql_subagent_journal_keeps_revision canary:100:20 --scenario runtime --store sql --mutation subagent_journal_keeps_revision
-1 canary_runtime_sql_cell_journal_keeps_head canary:200:20 --scenario runtime --store sql --mutation cell_journal_keeps_head
 1 canary_capture_redact_then_trim canary:4000 --scenario capture --mutation redact_then_trim
 8 cell_calls pass --scenario cell_calls
 2 cell_calls_twice pass --scenario cell_calls --twice
@@ -1108,10 +1107,8 @@ default_table='
 1 canary_audit_parity_arc_quiet_and_image_detail canary:8 --scenario audit_parity --mutation arc_quiet_and_image_detail
 1 canary_audit_parity_agy_gemini2_thinking_budget canary:8 --scenario audit_parity --mutation agy_gemini2_thinking_budget
 1 canary_audit_parity_original_by_default canary:8 --scenario audit_parity --mutation original_by_default
-1 canary_audit_parity_agy_read_media_as_text canary:8 --scenario audit_parity --mutation agy_read_media_as_text
 1 canary_audit_parity_uncapped_read canary:8 --scenario audit_parity --mutation uncapped_read
 1 canary_audit_parity_raw_command_output canary:8 --scenario audit_parity --mutation raw_command_output
-1 canary_audit_parity_agy_plan_document_as_image canary:8 --scenario audit_parity --mutation agy_plan_document_as_image
 1 canary_audit_parity_agy_plan_multimodal_and_schema canary:8 --scenario audit_parity --mutation agy_plan_multimodal_and_schema
 1 canary_audit_parity_agy_session_id_affinity canary:8 --scenario audit_parity --mutation agy_session_id_affinity
 1 canary_audit_parity_agy_signature_only_chunk canary:8 --scenario audit_parity --mutation agy_signature_only_chunk

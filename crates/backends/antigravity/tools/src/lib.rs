@@ -8,7 +8,7 @@ mod validate;
 
 use nanocode_process_contracts::ShellCommands;
 
-pub use engine::{Engine, Outcome, RunOutput, WebSearch, WebSearchFuture};
+pub use engine::{Engine, Outcome, WebSearch, WebSearchFuture};
 pub use files::{LocalFiles, MAX_IMAGE_BYTES, MAX_PDF_BYTES};
 pub use format::{
     REMINDER, TRUNCATE_LIMIT, local_timestamp, system_message, timestamp, truncate,

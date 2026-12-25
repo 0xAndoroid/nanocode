@@ -10,6 +10,7 @@ use nanocode_tool_host::image::{
 };
 
 use super::*;
+use nanocode_agent_core::events::AgentEventKind;
 
 struct ScriptedSender {
     bodies: Atom<Vec<Value>>,
@@ -260,7 +261,7 @@ async fn run_direct(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
         .model("gemini-4-neon")
         .build()
         .map_err(|e| format!("agy img runtime: {e}"))?;
-    let (agent, _events) = runtime
+    let (agent, mut events) = runtime
         .spawn()
         .build()
         .await
@@ -272,6 +273,15 @@ async fn run_direct(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
         .result()
         .await
         .map_err(|e| format!("agy img turn: {e}"))?;
+    while let Some(event) = events.try_recv() {
+        if event.kind == AgentEventKind::ToolResult
+            && [&fixtures.png_b64, &fixtures.jpeg_b64, &fixtures.pdf_b64]
+                .iter()
+                .any(|data| event.payload.get().contains(data.as_str()))
+        {
+            return Err("a direct read_file event holds the media bytes".to_owned());
+        }
+    }
     verify_direct_checkpoint_and_resume(&runtime, &agent, &blobs, &sender, fixtures).await
 }
 
@@ -510,8 +520,11 @@ fn verify_code_mode_bodies(bodies: &[Value], fixtures: &Fixtures) -> Result<(), 
         .and_then(|body| body.pointer("/contents/2/parts/0/functionResponse/response/output"))
         .and_then(Value::as_str)
         .ok_or("agy cm img missing output")?;
-    if !text.contains("image/png") || text.contains(&fixtures.png_b64) {
-        return Err("nested image reads must return a summary without base64".into());
+    if !text.contains("image/png")
+        || text.contains(&fixtures.png_b64)
+        || text.contains(&fixtures.pdf_b64)
+    {
+        return Err("nested media reads must return a summary without base64".into());
     }
     let fr_parts = bodies
         .get(1)
@@ -542,21 +555,6 @@ fn verify_code_mode_bodies(bodies: &[Value], fixtures: &Fixtures) -> Result<(), 
 }
 
 fn verify_custom_read_schema() -> Result<(), String> {
-    let agy_read = ToolDefinition::function(
-        "read_file",
-        "Read an image",
-        json!({"type":"object", "properties":{"Path":{"type":"string"}}}),
-    );
-    let desc = nanocode_code_mode::code_mode_description::exec_description(
-        &[agy_read],
-        &[],
-        false,
-        true,
-        false,
-    );
-    if !desc.contains("tools.read_file({ Path })") {
-        return Err("agy exec description missing tools.read_file({ Path })".into());
-    }
     let custom_read = ToolDefinition::function(
         "read_file",
         "Custom lowercase path reader",

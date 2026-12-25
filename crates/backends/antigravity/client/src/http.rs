@@ -804,14 +804,14 @@ impl Endpoint {
         }
     }
 
-    async fn authorized_headers(
-        &self,
-        subscription_token: Option<String>,
-    ) -> Result<(HeaderMap, Option<String>), ClientError> {
+    async fn authorized_headers(&self) -> Result<(HeaderMap, Option<String>), ClientError> {
         let mut headers = self.headers();
         let token = match &self.auth {
+            Auth::Subscription(auth) => {
+                Some(auth.token().await.map_err(ClientError::SubscriptionAuth)?)
+            }
             Auth::Plan(auth) => Some(auth.token().await.map_err(ClientError::PlanAuth)?),
-            _ => subscription_token,
+            Auth::ApiKey(_) | Auth::Bearer(_) | Auth::Google(_) | Auth::None => None,
         };
         if let Some(token) = token {
             let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
@@ -1089,37 +1089,19 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        body: &PreparedBody,
+        body: &RequestBody,
         admit: Option<impl Fn() -> F>,
     ) -> Result<nanocode_http::layer::Response, Attempt> {
-        let (subscription_token, project) = match &self.endpoint.auth {
-            Auth::Subscription(auth) => {
-                let (token, project) = auth
-                    .snapshot()
-                    .await
-                    .map_err(ClientError::SubscriptionAuth)
-                    .map_err(Attempt::Fatal)?;
-                (Some(token), Cow::Owned(project))
-            }
-            _ => {
-                let project = match &self.endpoint.route {
-                    Route::Antigravity { project } => project.as_str(),
-                    _ => "",
-                };
-                (None, Cow::Borrowed(project))
-            }
-        };
-        let body = body.encode(&project).map_err(Attempt::Fatal)?;
         let (headers, token) = self
             .endpoint
-            .authorized_headers(subscription_token)
+            .authorized_headers()
             .await
             .map_err(Attempt::Fatal)?;
         let request = Request {
             method,
             url: self.url(path),
             headers,
-            body,
+            body: body.clone(),
         };
         let response = match admit {
             Some(check) => {
@@ -1189,13 +1171,13 @@ impl Client {
         }
     }
 
-    async fn send_json(
+    async fn send(
         &self,
         method: Method,
         path: &str,
-        body: &PreparedBody,
+        body: &RequestBody,
         hint: Hint<'_>,
-    ) -> Result<Value, ClientError> {
+    ) -> Result<nanocode_http::layer::Response, ClientError> {
         let mut delay = self.retry.initial;
         let mut attempt = 0;
         let mut disabled = self.service_disabled_backoff().iter();
@@ -1217,11 +1199,7 @@ impl Client {
                 }
             }
         };
-        let response = result.map_err(|error| self.with_hint(error, path, hint))?;
-        let bytes = collect(response.body)
-            .await
-            .map_err(|error| ClientError::Transport(error.detail().to_owned()))?;
-        serde_json::from_slice(&bytes).map_err(|error| ClientError::Decode(error.to_string()))
+        result.map_err(|error| self.with_hint(error, path, hint))
     }
 
     pub async fn json(
@@ -1230,9 +1208,14 @@ impl Client {
         path: &str,
         body: &str,
     ) -> Result<serde_json::Value, ClientError> {
-        let request = PreparedBody::text(body.to_owned());
-        self.send_json(method, path, &request, Hint::Request(body))
+        let request = RequestBody::from(body.to_owned());
+        let response = self
+            .send(method, path, &request, Hint::Request(body))
+            .await?;
+        let bytes = collect(response.body)
             .await
+            .map_err(|error| ClientError::Transport(error.detail().to_owned()))?;
+        serde_json::from_slice(&bytes).map_err(|error| ClientError::Decode(error.to_string()))
     }
 
     fn is_default_gemini_api(&self) -> bool {
@@ -1240,15 +1223,15 @@ impl Client {
             && self.endpoint.base_url.trim_end_matches('/') == DEFAULT_BASE_URL
     }
 
-    fn request_body(
+    fn request_body<'a>(
         &self,
         model: &str,
-        body: &str,
+        body: &'a str,
         kind: GenerateKind,
-    ) -> Result<PreparedBody, ClientError> {
-        match &self.endpoint.route {
-            Route::Antigravity { .. } => {}
-            Route::GoogleAiPlan => return plan::request(model, body).map(PreparedBody::text),
+    ) -> Result<Cow<'a, str>, ClientError> {
+        let project = match &self.endpoint.route {
+            Route::Antigravity { project } => project,
+            Route::GoogleAiPlan => return plan::request(model, body).map(Cow::Owned),
             Route::GeminiApi => {
                 if self.is_default_gemini_api()
                     && !crate::sim::mutated(crate::sim::Mutation::GeminiApiSessionIdOmitted)
@@ -1266,14 +1249,25 @@ impl Client {
                         "sessionId".to_owned(),
                         Value::String(session_identity(&cascade)),
                     );
-                    return Ok(PreparedBody::text(Value::Object(request).to_string()));
+                    return Ok(Cow::Owned(Value::Object(request).to_string()));
                 }
-                return Ok(PreparedBody::text(body.to_owned()));
+                return Ok(Cow::Borrowed(body));
             }
             Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
-                return Ok(PreparedBody::text(body.to_owned()));
+                return Ok(Cow::Borrowed(body));
             }
         };
+        self.subscription_body(model, body, project, kind)
+            .map(Cow::Owned)
+    }
+
+    fn subscription_body(
+        &self,
+        model: &str,
+        body: &str,
+        project: &str,
+        kind: GenerateKind,
+    ) -> Result<String, ClientError> {
         subscription_model(model)?;
         let mut request: serde_json::Map<String, Value> = serde_json::from_str(body)
             .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
@@ -1309,16 +1303,27 @@ impl Client {
             .or_insert_with(|| Value::String(session));
         let request_id = subscription_request_id(request.get("labels"))?;
         let model = if matches!(kind, GenerateKind::Agent) && has_subscription_variants(model) {
-            subscription_variant(model, request.get("generationConfig"))?
+            Cow::Owned(subscription_variant(
+                model,
+                request.get("generationConfig"),
+            )?)
         } else {
-            model.to_owned()
+            Cow::Borrowed(model)
         };
-        Ok(PreparedBody::Subscription {
-            model,
-            request_id,
-            kind,
-            request: SubscriptionRequest::Json(Value::Object(request).to_string()),
-        })
+        let mut body = serde_json::json!({
+            "model": model,
+            "request": request,
+            "userAgent": "antigravity",
+            "requestType": match kind {
+                GenerateKind::Agent => "agent",
+                GenerateKind::WebSearch => "web_search",
+            },
+            "requestId": request_id,
+        });
+        if !project.is_empty() {
+            body["project"] = Value::String(project.to_owned());
+        }
+        Ok(body.to_string())
     }
 
     pub async fn generate(&self, model: &str, body: &str) -> Result<Reply, ClientError> {
@@ -1357,11 +1362,10 @@ impl Client {
         }
         let body = self.request_body(model, body, kind)?;
         let value = self
-            .send_json(
+            .json(
                 Method::POST,
                 &self.endpoint.model_path(model, "generateContent"),
                 &body,
-                Hint::Model(model),
             )
             .await?;
         let response = match self.endpoint.route {
@@ -1384,6 +1388,7 @@ impl Client {
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, ClientError> {
         let body = self.request_body(model, body, GenerateKind::Agent)?;
+        let body = RequestBody::from(body.into_owned());
         self.stream_request(model, &body, &mut |event| {
             if let StreamEvent::Part(part) = event {
                 on_part(part);
@@ -1450,12 +1455,16 @@ impl Client {
         model: &str,
         body: ContentsBody,
         facts: &BodyFacts,
-    ) -> Result<PreparedBody, ClientError> {
-        match &self.endpoint.route {
-            Route::Antigravity { .. } => {}
+    ) -> Result<RequestBody, ClientError> {
+        let stream = cfg!(target_family = "wasm");
+        let encode = |error: std::io::Error| {
+            ClientError::InvalidRequest(format!("encode the request: {error}"))
+        };
+        let project = match &self.endpoint.route {
+            Route::Antigravity { project } => project,
             Route::GoogleAiPlan => {
-                let text = body.encode().map_err(encode_error)?;
-                return plan::request(model, &text).map(PreparedBody::text);
+                let text = body.encode().map_err(encode)?;
+                return plan::request(model, &text).map(RequestBody::from);
             }
             Route::GeminiApi => {
                 if self.is_default_gemini_api()
@@ -1470,12 +1479,15 @@ impl Client {
                         ", \"sessionId\":{}",
                         Value::String(session_identity(cascade))
                     );
-                    return PreparedBody::contents(body.wrapped("", &field, ""));
+                    return body
+                        .wrapped("", &field, "")
+                        .into_request_body(stream)
+                        .map_err(encode);
                 }
-                return PreparedBody::contents(body);
+                return body.into_request_body(stream).map_err(encode);
             }
             Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
-                return PreparedBody::contents(body);
+                return body.into_request_body(stream).map_err(encode);
             }
         };
         let model = if has_subscription_variants(model) {
@@ -1489,15 +1501,18 @@ impl Client {
         } else {
             Cow::Borrowed(model)
         };
-        self.subscription_contents(&model, body, facts)
+        let wrap = self.subscription_wrap(&model, project, facts)?;
+        body.wrapped(&wrap.prefix, &wrap.field, &wrap.suffix)
+            .into_request_body(stream)
+            .map_err(encode)
     }
 
-    fn subscription_contents(
+    fn subscription_wrap(
         &self,
         model: &str,
-        body: ContentsBody,
+        project: &str,
         facts: &BodyFacts,
-    ) -> Result<PreparedBody, ClientError> {
+    ) -> Result<Wrap, ClientError> {
         subscription_model(model)?;
         if model.starts_with("gemini-2") && facts.thinking_level {
             return Err(gemini_2_thinking_level());
@@ -1516,6 +1531,7 @@ impl Client {
             .as_deref()
             .or(self.subscription_session.as_deref())
             .ok_or_else(|| ClientError::InvalidRequest("missing subscription session".into()))?;
+        let text = |value: &str| Value::String(value.to_owned()).to_string();
         let request_id = match facts
             .trajectory
             .as_ref()
@@ -1534,21 +1550,26 @@ impl Client {
             }
             None => format!("agent/{}", nanocode_platform::uuid_v4()),
         };
-        Ok(PreparedBody::Subscription {
-            model: model.to_owned(),
-            request_id,
-            kind: GenerateKind::Agent,
-            request: SubscriptionRequest::Contents {
-                body,
-                field: format!(", \"sessionId\":{}", Value::String(session.to_owned())),
-            },
+        let mut suffix = format!(
+            ",\"userAgent\":\"antigravity\",\"requestType\":\"agent\",\"requestId\":{}",
+            text(&request_id)
+        );
+        if !project.is_empty() {
+            suffix.push_str(",\"project\":");
+            suffix.push_str(&text(project));
+        }
+        suffix.push('}');
+        Ok(Wrap {
+            prefix: format!("{{\"model\":{},\"request\":", text(model)),
+            field: format!(", \"sessionId\":{}", text(session)),
+            suffix,
         })
     }
 
     async fn stream_request(
         &self,
         model: &str,
-        body: &PreparedBody,
+        body: &RequestBody,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
         self.stream_attempts(model, body, on_event, UNGATED).await
@@ -1557,7 +1578,7 @@ impl Client {
     async fn stream_attempts<F: Future<Output = bool>>(
         &self,
         model: &str,
-        body: &PreparedBody,
+        body: &RequestBody,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
         admit: Option<impl Fn() -> F>,
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
@@ -1635,7 +1656,7 @@ impl Client {
     async fn stream_once<F: Future<Output = bool>>(
         &self,
         path: &str,
-        body: &PreparedBody,
+        body: &RequestBody,
         attempt: u32,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
         admit: Option<impl Fn() -> F>,
@@ -1901,70 +1922,10 @@ pub struct Trajectory {
     pub step: u64,
 }
 
-enum PreparedBody {
-    Ready(RequestBody),
-    Subscription {
-        model: String,
-        request_id: String,
-        kind: GenerateKind,
-        request: SubscriptionRequest,
-    },
-}
-
-enum SubscriptionRequest {
-    Json(String),
-    Contents { body: ContentsBody, field: String },
-}
-
-impl PreparedBody {
-    fn text(body: String) -> Self {
-        Self::Ready(body.into())
-    }
-
-    fn contents(body: ContentsBody) -> Result<Self, ClientError> {
-        body.into_request_body(cfg!(target_family = "wasm"))
-            .map(Self::Ready)
-            .map_err(encode_error)
-    }
-
-    fn encode(&self, project: &str) -> Result<RequestBody, ClientError> {
-        let (model, request_id, kind, request) = match self {
-            Self::Ready(body) => return Ok(body.clone()),
-            Self::Subscription {
-                model,
-                request_id,
-                kind,
-                request,
-            } => (model, request_id, kind, request),
-        };
-        let text = |value: &str| Value::String(value.to_owned()).to_string();
-        let prefix = format!("{{\"model\":{},\"request\":", text(model));
-        let mut suffix = format!(
-            ",\"userAgent\":\"antigravity\",\"requestType\":\"{}\",\"requestId\":{}",
-            match kind {
-                GenerateKind::Agent => "agent",
-                GenerateKind::WebSearch => "web_search",
-            },
-            text(request_id)
-        );
-        if !project.is_empty() {
-            suffix.push_str(",\"project\":");
-            suffix.push_str(&text(project));
-        }
-        suffix.push('}');
-        match request {
-            SubscriptionRequest::Json(body) => Ok(format!("{prefix}{body}{suffix}").into()),
-            SubscriptionRequest::Contents { body, field } => body
-                .clone()
-                .wrapped(&prefix, field, &suffix)
-                .into_request_body(cfg!(target_family = "wasm"))
-                .map_err(encode_error),
-        }
-    }
-}
-
-fn encode_error(error: std::io::Error) -> ClientError {
-    ClientError::InvalidRequest(format!("encode the request: {error}"))
+struct Wrap {
+    prefix: String,
+    field: String,
+    suffix: String,
 }
 
 fn subscription_request_id(labels: Option<&Value>) -> Result<String, ClientError> {

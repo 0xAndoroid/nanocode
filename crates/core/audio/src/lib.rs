@@ -287,45 +287,25 @@ pub fn canonicalize_audio_data_url(audio_url: &str, media_type: AudioMediaType) 
     }
 }
 
-pub fn validate_audio_bytes(
+fn validate_pcm_bytes(
     bytes: &[u8],
-    media_type_hint: Option<AudioMediaType>,
     sample_rate: Option<u32>,
 ) -> Result<AudioInfo, AudioValidationError> {
-    if media_type_hint == Some(AudioMediaType::Pcm) {
-        let rate = sample_rate.ok_or(AudioValidationError::MissingPcmSampleRate)?;
-        if !(MIN_PCM_SAMPLE_RATE..=MAX_PCM_SAMPLE_RATE).contains(&rate) {
-            return Err(AudioValidationError::InvalidPcmSampleRate(rate));
-        }
-        if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
-            return Err(AudioValidationError::InvalidPcmByteLength(bytes.len()));
-        }
-        let duration_seconds = (bytes.len() / 2) as f64 / f64::from(rate);
-        let meta = AudioMetadata {
-            duration_seconds,
-            sample_rate: Some(rate),
-            channels: Some(1),
-            wav_decoded_bytes: Some(bytes.len() as u64),
-        };
-        return finalize_audio_info(AudioMediaType::Pcm, bytes.len(), meta, None);
+    let rate = sample_rate.ok_or(AudioValidationError::MissingPcmSampleRate)?;
+    if !(MIN_PCM_SAMPLE_RATE..=MAX_PCM_SAMPLE_RATE).contains(&rate) {
+        return Err(AudioValidationError::InvalidPcmSampleRate(rate));
     }
-
-    if let Some(media_type) = media_type_hint {
-        if sample_rate.is_some() {
-            return Err(AudioValidationError::SampleRateNotAllowed(media_type));
-        }
-        let meta = parse_container_as(media_type, bytes)
-            .ok_or(AudioValidationError::UnparsableContainer(media_type))?;
-        return finalize_audio_info(media_type, bytes.len(), meta, None);
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return Err(AudioValidationError::InvalidPcmByteLength(bytes.len()));
     }
-
-    let (media_type, meta) = sniff_and_parse_container(bytes).ok_or_else(|| {
-        AudioValidationError::UnsupportedFormat("unrecognized container header".to_owned())
-    })?;
-    if sample_rate.is_some() {
-        return Err(AudioValidationError::SampleRateNotAllowed(media_type));
-    }
-    finalize_audio_info(media_type, bytes.len(), meta, None)
+    let duration_seconds = (bytes.len() / 2) as f64 / f64::from(rate);
+    let meta = AudioMetadata {
+        duration_seconds,
+        sample_rate: Some(rate),
+        channels: Some(1),
+        wav_decoded_bytes: Some(bytes.len() as u64),
+    };
+    finalize_audio_info(AudioMediaType::Pcm, bytes.len(), meta, None)
 }
 
 pub fn load_audio_for_prompt(
@@ -339,7 +319,7 @@ pub fn load_audio_for_prompt(
         .and_then(AudioMediaType::from_extension);
 
     let info = if ext_hint == Some(AudioMediaType::Pcm) {
-        validate_audio_bytes(bytes, Some(AudioMediaType::Pcm), sample_rate)?
+        validate_pcm_bytes(bytes, sample_rate)?
     } else {
         if let Some(media_type) = ext_hint
             && sample_rate.is_some()
@@ -950,7 +930,7 @@ mod tests {
         // 48kHz stereo @ 128kbps MP3: ~360s = ~5.76 MB raw, but 48000*2*2*360 = 69.12 MB decoded > 64 MiB
         let frames = 15_000;
         let mp3 = make_mp3_cbr(1, 9, false, frames);
-        let err = validate_audio_bytes(&mp3, Some(AudioMediaType::Mpeg), None).unwrap_err();
+        let err = load_audio_for_prompt(Path::new("long.mp3"), &mp3, None).unwrap_err();
         assert!(matches!(err, AudioValidationError::DecodedTooLarge { .. }));
     }
 
@@ -1004,7 +984,7 @@ mod tests {
     fn enforces_1200_second_duration_limit() {
         // 8kHz mono PCM @ 1201s = 19.2 MB (< 64 MiB decoded and < 50 MiB URL), rejected by duration cap
         let pcm = vec![0u8; 8_000 * 2 * 1_201];
-        let err = validate_audio_bytes(&pcm, Some(AudioMediaType::Pcm), Some(8_000)).unwrap_err();
+        let err = validate_pcm_bytes(&pcm, Some(8_000)).unwrap_err();
         assert!(matches!(err, AudioValidationError::DurationTooLong { .. }));
     }
 }

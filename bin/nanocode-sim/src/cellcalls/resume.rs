@@ -23,7 +23,10 @@ use nanocode_sync::{Atom, Signal, Slot, mpsc};
 use nanocode_tool_runtime::remote::{RedialLeg, RedialLink, Redialed, Redialer, Sent};
 use serde_json::{Value, json};
 
-use super::{CellCallsMutation, Clock, cell_context};
+use super::{
+    CellCallsMutation, Clock, cell_context,
+    stubs::{idle_hand_session, plain_hand_host},
+};
 use crate::rng::Rng;
 
 const FRAME_BYTES: usize = 1_048_576;
@@ -57,10 +60,6 @@ impl HandHost for SleepHost {
         Some("/sim/resume".to_owned())
     }
 
-    fn selects_tools(&self) -> bool {
-        false
-    }
-
     fn open(
         &self,
         _session_id: &str,
@@ -74,18 +73,7 @@ impl HandHost for SleepHost {
         }))
     }
 
-    fn end_turn<'a>(
-        &'a self,
-        _session_id: &'a str,
-        _turn_id: &'a str,
-        _hook_event_name: &'a str,
-    ) -> HostFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn spawn(&self, task: HostFuture<'static, ()>) {
-        nanocode_platform::spawn(task);
-    }
+    plain_hand_host!();
 }
 
 struct SleepSession {
@@ -129,15 +117,6 @@ impl HandSession for SleepSession {
         })
     }
 
-    fn wait<'a>(
-        &'a self,
-        _input: &'a str,
-        _context: OwnedToolContext,
-        _observer: &'a mut dyn CodeModeObserver,
-    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
-        Box::pin(async { Err(CodeModeHostError::new("the resume hand runs no cells")) })
-    }
-
     fn call<'a>(
         &'a self,
         name: &'a str,
@@ -152,29 +131,7 @@ impl HandSession for SleepSession {
         })
     }
 
-    fn cancel<'a>(&'a self, _observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn cancel_turn<'a>(&'a self, _observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn detach_turn<'a>(&'a self, _observers: DetachedObservers<'a>) -> HostFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn begin_turn(&self) {}
-
-    fn preempt(&self) -> HostFuture<'_, ()> {
-        Box::pin(async {})
-    }
-
-    fn settle_preempt(&self) {}
-
-    fn close(&self) -> HostFuture<'_, ()> {
-        Box::pin(async {})
-    }
+    idle_hand_session!();
 }
 
 type FromHand = Arc<Slot<mpsc::UnboundedReceiver<String>>>;

@@ -92,49 +92,7 @@ pub fn validate_and_resolve(
     env: &[(String, String)],
 ) -> Result<ResolvedAuth> {
     match mode {
-        AuthMode::Auto => {
-            if let Some(name) = account {
-                let family = model.family();
-                if family == HarnessFamily::Claude {
-                    let accounts = claude_home_accounts(home)?;
-                    if !accounts.iter().any(|existing| existing == name) {
-                        return Err(format!(
-                            "Claude account {name:?} is not signed in at {}; run `nc login claude --account {name}`",
-                            home.join("claude.json").display()
-                        )
-                        .into());
-                    }
-                    return Ok(ResolvedAuth::ClaudePlan {
-                        account: Some(name.to_owned()),
-                    });
-                }
-                if family == HarnessFamily::Codex {
-                    nanocode::codex::auth::load_chatgpt_home_account_from(home, Some(name))?;
-                    return Ok(ResolvedAuth::CodexPlan {
-                        account: Some(name.to_owned()),
-                    });
-                }
-                if family.as_str() == nanocode::antigravity::FAMILY {
-                    let state = antigravity_account_file_in(home, Some(name))?;
-                    if !state.is_file() {
-                        return Err(format!(
-                            "Antigravity account {name:?} is not signed in at {}; run `nc login antigravity --account {name}`",
-                            state.display()
-                        )
-                        .into());
-                    }
-                    return Ok(ResolvedAuth::AntigravityPlan {
-                        method: AuthMethod::Antigravity,
-                        state,
-                    });
-                }
-                return Err(format!(
-                    "--account is only supported for the claude, codex, and antigravity harnesses (got {family})"
-                )
-                .into());
-            }
-            Ok(ResolvedAuth::Auto)
-        }
+        AuthMode::Auto => Ok(ResolvedAuth::Auto),
         AuthMode::ApiKey => {
             if !direct_native {
                 return Err(
@@ -737,24 +695,6 @@ mod tests {
             ResolvedAuth::AntigravityPlan {
                 method: AuthMethod::Antigravity,
                 state: accounts_dir.join("gemini2.json"),
-            }
-        );
-
-        let resolved_auto = validate_and_resolve(
-            AuthMode::Auto,
-            &agy,
-            true,
-            Some("gemini0"),
-            &google,
-            &home,
-            &[],
-        )
-        .expect("gemini0 in auto mode");
-        assert_eq!(
-            resolved_auto,
-            ResolvedAuth::AntigravityPlan {
-                method: AuthMethod::Antigravity,
-                state: accounts_dir.join("gemini0.json"),
             }
         );
 

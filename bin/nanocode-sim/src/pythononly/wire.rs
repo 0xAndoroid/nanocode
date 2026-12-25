@@ -6,7 +6,8 @@ use nanocode_sync::Atom;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use super::{CLAUDE_MODEL, GEMINI, Harness, PROBE, event_stream};
+use super::{CLAUDE_MODEL, GEMINI, Harness, PROBE};
+use crate::steercarry::event_stream;
 
 #[derive(Clone)]
 pub(super) struct Script {

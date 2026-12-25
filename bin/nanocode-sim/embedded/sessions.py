@@ -709,6 +709,9 @@ class Embedded(unittest.TestCase):
         path.write_bytes(png)
         with self.session("claude", tool_output_max_chars=200000, python_only=True, turns=6):
             self.tool_round("claude", "python", dict(code=f"tools.Read(file_path={str(path)!r})"))
+            python, = self.body["tools"]
+            for name in ("Bash", "Edit", "Read", "Write"):
+                self.assertIn(f"tools.{name}(", python["description"])
             blocks = self.body["messages"][-1]["content"][0]["content"]
             image, = [b["source"] for b in blocks if b["type"] == "image"]
             self.assertEqual(image["media_type"], "image/png")
@@ -2461,55 +2464,21 @@ print('x' * 9000)
             with self.subTest(harness=harness), self.session(harness, turns=0, compact=True):
                 self.assertIsNone(json.loads(self.line())["Ok"])
 
-    def gateway_turn(self, model, prompt, session):
-        args = [BINARY, "exec", "--json", "--harness", "antigravity", "--model", model, "--subagents"]
-        if session:
-            args.extend(["--resume", session])
-        self.next_turn = False
-        self.harness = "exec"
-        self.idle = []
-        env = self.env | dict(AGY_LLM_GATEWAY_URL=self.url, NANOCODE_HOME=str(self.home))
-        with subprocess.Popen([*args, prompt], cwd=self.home, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            try:
-                self.reply(self.request(), gemini(dict(text="done")))
-                self.assertIn(f"/models/{model}:streamGenerateContent", self.path)
-                stdout, stderr = proc.communicate(timeout=15)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-            self.assertEqual(proc.returncode, 0, stderr)
-            events = [json.loads(line) for line in stdout.splitlines()]
-            self.assertEqual(events[-1]["type"], "run.completed")
-            return events[0]["payload"]["session_id"]
-
-    def test_antigravity_spawn_agent_on_resume_and_fork(self):
-        for model in ("gemini-3-pro-high", "claude-sonnet-4-6"):
-            session = None
-            for turn in ("new", "resume", "fork"):
-                with self.subTest(model=model, turn=turn):
-                    if model.startswith("gemini"):
-                        with self.session("antigravity", model=model, resume=session, prompt=turn) as session:
-                            self.reply(self.request(), self.done_reply("antigravity"))
-                            self.terminal()
-                            self.assertEqual(self.requested_model, model)
-                    else:
-                        session = self.gateway_turn(model, turn, session)
-                    if turn == "fork":
-                        self.assertTrue(any("<USER_REQUEST>\nresume" in part.get("text", "")
-                                            for content in self.body["contents"] for part in content["parts"]))
-                    spawn = next(d for t in self.body["tools"] for d in t["functionDeclarations"]
-                                 if d["name"] == "spawn_agent")
-                    schema = spawn["parametersJsonSchema"]
-                    self.assertNotIn("$defs", schema)
-                    self.assertNotIn("$ref", json.dumps(schema))
-                    variants = schema["properties"]["output_contract"]["anyOf"][0]["anyOf"]
-                    array = next(v for v in variants if v["properties"]["kind"].get("const") == "array")
-                    self.assertEqual(array["required"], ["kind", "items"])
-                    self.assertEqual(array["properties"]["items"], {"type": "object"})
-                    if turn == "resume":
-                        with self.session("antigravity", model=model, resume=session, turns=0, fork=True):
-                            session = self.fork_result()["Ok"]
+    def test_antigravity_resume_and_fork_keep_the_earlier_turn(self):
+        model = "gemini-3-pro-high"
+        session = None
+        for turn in ("new", "resume", "fork"):
+            with self.subTest(turn=turn):
+                with self.session("antigravity", model=model, resume=session, prompt=turn) as session:
+                    self.reply(self.request(), self.done_reply("antigravity"))
+                    self.terminal()
+                    self.assertEqual(self.requested_model, model)
+                if turn == "fork":
+                    self.assertTrue(any("<USER_REQUEST>\nresume" in part.get("text", "")
+                                        for content in self.body["contents"] for part in content["parts"]))
+                if turn == "resume":
+                    with self.session("antigravity", model=model, resume=session, turns=0, fork=True):
+                        session = self.fork_result()["Ok"]
 
     def open_refusal(self, harness, *, model=None, auth_mode=None, cache_ttl=None):
         home = self.home / f"refuse-{uuid.uuid4().hex}"

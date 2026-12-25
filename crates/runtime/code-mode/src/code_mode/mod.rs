@@ -147,16 +147,6 @@ impl CodeModeRuntime {
         self.journals = Some(CellJournalMode::Recovery(journals));
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub fn set_nested_call_limit(&mut self, limit: usize) {
-        self.engine.set_nested_call_limit(limit);
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub fn set_cell_guard(&mut self, guard: CellGuard) {
-        self.engine.set_cell_guard(guard);
-    }
-
     #[must_use]
     pub fn quiet(&self) -> bool {
         self.engine.quiet()

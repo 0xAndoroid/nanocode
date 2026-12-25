@@ -7,7 +7,6 @@ pub(super) fn prepare<'a>(
     notify: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
     session_context: std::sync::Arc<nanocode_home::SessionContext>,
-    passed_env: Vec<(String, String)>,
 ) -> nanocode_sync::future::BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
         let workspace = match &args.workspace {
@@ -20,16 +19,6 @@ pub(super) fn prepare<'a>(
             (AuthModeArg::Auto, Some(_)) => AuthModeArg::Plan,
             (mode, _) => mode,
         };
-        let system_prompt = match (&args.system_prompt, &args.system_prompt_file) {
-            (Some(text), _) => Some(text.clone()),
-            (None, Some(path)) => Some(
-                std::fs::read_to_string(path)
-                    .map_err(|error| format!("--system-prompt-file {}: {error}", path.display()))?,
-            ),
-            (None, None) if session_context.settings.exact_instructions => Some(String::new()),
-            (None, None) => None,
-        };
-        let clients = clients.tool_environment(passed_env);
         let gateway = host::gateway(&args.gateway)?;
         if args.cyber_access_program.is_some() && gateway.is_some() {
             return Err(
@@ -223,13 +212,9 @@ pub(super) fn prepare<'a>(
             google: args.google.clone(),
             google_override,
             auth_mode,
-            system_prompt,
             clients,
             headless,
             cyber_access_program: args.cyber_access_program.map(Into::into),
-            cache_ttl: args
-                .cache_ttl
-                .map(|ttl| host::CacheTtlConfig::Claude(ttl.into())),
             pi_endpoint: if args.pi_provider.is_some() || args.pi_base_url.is_some() {
                 Some(host::PiEndpointConfig {
                     provider: args.pi_provider.clone(),
@@ -306,26 +291,12 @@ pub(super) fn prepare<'a>(
     })
 }
 
-pub(super) type PreparedContext = (
-    std::sync::Arc<nanocode_home::SessionContext>,
-    Vec<(String, String)>,
-);
-
 pub(super) fn build_session_context(
     home: PathBuf,
     args: &SessionArgs,
     settings: nanocode_home::SessionSettings,
     runner_token: Option<&str>,
-) -> Result<PreparedContext> {
-    let mut passed = Vec::new();
-    for name in &args.pass_env {
-        if name.eq_ignore_ascii_case(RUNNER_TOKEN) {
-            return Err("cannot pass runner credentials to tools".into());
-        }
-        if let Ok(value) = std::env::var(name) {
-            passed.push((name.clone(), value));
-        }
-    }
+) -> Result<std::sync::Arc<nanocode_home::SessionContext>> {
     let shell = nanocode_home::shell::chosen().ok_or("psh is not the chosen shell")?;
     let mut context = nanocode_home::SessionContext::from_process_env(
         home,
@@ -339,10 +310,6 @@ pub(super) fn build_session_context(
             context.nanocode_home.clone().into_os_string(),
         ));
     }
-    context.pass_env = passed
-        .iter()
-        .map(|(name, value)| (name.into(), value.into()))
-        .collect();
     context.pyrepl =
         nanocode::code_mode::pyrepl::discover_pyrepl_bin(&context.environment).map(|executable| {
             nanocode_home::Python {
@@ -356,7 +323,7 @@ pub(super) fn build_session_context(
     if let Some(token) = runner_token {
         context.register_output_secret(token);
     }
-    Ok((std::sync::Arc::new(context), passed))
+    Ok(std::sync::Arc::new(context))
 }
 
 #[cfg(test)]

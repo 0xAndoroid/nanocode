@@ -2,7 +2,7 @@ pub use nanocode_embed::login::{
     LoginStatusReport, ProviderLoginStatus, ProvidersLoginStatus, collect_status, login_at,
 };
 pub(crate) use nanocode_embed::login::{
-    browse, browse_if, browser_notice, cli_claude, cli_codex, cli_status, opens_browser,
+    browse, browse_if, browser_notice, cli_claude, cli_codex, opens_browser,
 };
 
 use nanocode::{

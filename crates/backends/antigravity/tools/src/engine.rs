@@ -9,7 +9,7 @@ use nanocode_process_contracts::{
 };
 use nanocode_sync::{Atom, Notify};
 use nanocode_sys::base64::STANDARD;
-use nanocode_types_core::tools::{ToolOutput, ToolOutputBody, ToolOutputContent};
+use nanocode_types_core::tools::{ToolOutput, ToolOutputContent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -37,7 +37,7 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RunOutput {
+enum RunOutput {
     Text(String),
     Pdf {
         text: String,
@@ -49,8 +49,6 @@ pub enum RunOutput {
         bytes: Vec<u8>,
     },
 }
-
-const MEDIA_REQUIRES_CONTENT: &str = "media reads require Engine::run_with_content";
 
 const MAX_IMAGE_DATA_URL_BYTES: usize = 5 * 1024 * 1024;
 
@@ -467,30 +465,6 @@ impl Engine {
         self.outcome(&session, None, name, args, next_step()).await
     }
 
-    pub async fn run(
-        &self,
-        environment: &SessionEnvironment,
-        name: &str,
-        args: &Value,
-    ) -> Result<String, String> {
-        self.run_with_output(environment, name, args)
-            .await
-            .map(|(text, _)| text)
-    }
-
-    pub async fn run_with_output(
-        &self,
-        environment: &SessionEnvironment,
-        name: &str,
-        args: &Value,
-    ) -> Result<(String, Option<String>), String> {
-        let output = self.run_with_content(environment, name, args).await?;
-        match output.output {
-            ToolOutputBody::Text(text) => Ok((text, output.event_text)),
-            ToolOutputBody::Content(_) => Err(MEDIA_REQUIRES_CONTENT.to_owned()),
-        }
-    }
-
     pub async fn run_with_content(
         &self,
         environment: &SessionEnvironment,
@@ -543,17 +517,6 @@ impl Engine {
                 ))
             }
         }
-    }
-
-    pub async fn run_output(
-        &self,
-        environment: &SessionEnvironment,
-        name: &str,
-        args: &Value,
-    ) -> Result<RunOutput, String> {
-        self.run_with_event(environment, name, args)
-            .await
-            .map(|(result, _)| result)
     }
 
     async fn run_with_event(

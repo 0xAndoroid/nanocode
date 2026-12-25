@@ -101,7 +101,7 @@ const EXEC_DESCRIPTION: &str = r#"Run JavaScript code to orchestrate tool calls 
 - `exit()`: Ends the script successfully at once (no `catch`/`finally`).
 - `text(value)`: Appends text (process results format as unescaped text; other non-strings use `JSON.stringify(...)`).
 - `image(imageUrlOrItem, detail?)`: Appends an image from a base64 `data:` URL, `{ image_url }` or `{ file_id }` (never a local path; optional `detail`: `"auto"|"low"|"high"|"original"|null`), or an MCP `ImageContent` block (`image(result.content[0])`, optional `_meta["codex/imageDetail"]`). The second `detail` arg overrides embedded detail.
-- `audio(audioUrlOrItem)`: Appends audio from a base64 `data:` URL, `{ audio_url }`, or MCP `AudioContent` block (forwarded when the model supports audio input).
+- `audio(audioUrlOrItem)`: Appends audio from a base64 `data:` URL, `{ audio_url }`, or MCP `AudioContent` block (reaches the model only as an omission note).
 - `generatedImage(result)`: Appends `{ image_url | file_id, output_hint? }` (no HTTP(S) URLs).
 - `store(key, value)` / `load(key)`: Persist/read serializable values across `exec` cells in the session.
 - `copy(from, to)`: Copies files or directories between hands (or locally) with SHA-256 verification via direct peer tunnel when reachable (`"hand:path"`, `"./path"`, or `{ hand?, path }`).
@@ -116,7 +116,7 @@ const EXEC_DESCRIPTION_COMPACT: &str = r#"Run JavaScript to orchestrate tool cal
 - Optional first line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}` sets when a cell that is still running yields (default 10000 ms, or when foreground commands finish) and output budget (default none, though the agent may still cut a long result, marked `…N tokens truncated…`).
 - Await every promise: timers drop when code ends, started nested calls still finish without returning values, and unhandled rejections fail the script.
 - Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided.
-- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `audio(urlOrItem)` (`data:` URL, `{ audio_url }`, or `AudioContent`); `generatedImage(result)`; `notify(value)`; `store(k, v)`/`load(k)`; `copy(from, to)` (`"hand:path"` direct tunnel); `yield_control()`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
+- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `audio(urlOrItem)` (omission note only); `generatedImage(result)`; `notify(value)`; `store(k, v)`/`load(k)`; `copy(from, to)` (`"hand:path"` direct tunnel); `yield_control()`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
 
 const EXEC_DESCRIPTION_HEADLESS: &str = r#"Run JavaScript code to orchestrate tool calls in a fresh async module.
 - Nested tools live on `tools` as normalized identifiers (for example `await tools.example_tool(...)`, `await tools.mcp__ologs__get_profile(...)`), accepting and returning a string or object per their description.
@@ -273,24 +273,6 @@ pub(super) fn exec_description_for(
             description,
             "\n- Nanocode extension: `image` takes an image file's path, which it reads with `tools.{name}({{ {field} }})`, so to show a chart, have the script save it to a file (with matplotlib, `savefig` rather than `show`) and pass that path to `image`. It also takes an array of image items, or a tool result whose `content` is one. Do not base64-encode it through a shell, whose output is cut off."
         );
-    }
-    if !layout.headless {
-        if definitions
-            .iter()
-            .any(|definition| definition.name() == "view_audio")
-        {
-            description.push_str(
-                "\n- Nanocode extension: `audio` accepts a base64 `data:` URL, `{ audio_url, format? }`, an MCP audio block, an array of these, or a tool result whose `content` contains them.",
-            );
-        }
-        if definitions
-            .iter()
-            .any(|definition| definition.name() == "view_pdf")
-        {
-            description.push_str(
-                "\n- Nanocode extension: `file(value, detail?)` attaches a PDF from a base64 `data:` URL, `{ file_data, filename?, detail? }`, an MCP file/document/resource block, an array of these, or a tool result whose `content` contains them (`detail`: `\"auto\"|\"low\"|\"high\"`).",
-            );
-        }
     }
     if !provider_summaries.is_empty() {
         description.push_str("\n\nAdditional runtime-provided nested tools:");
@@ -744,56 +726,5 @@ mod tests {
         let without = python_description_with(&[read], &[], false, true);
         assert!(!without.contains("MCP servers"));
         assert!(!without.contains("third-party data"));
-    }
-
-    #[test]
-    fn exec_description_adds_audio_and_file_reader_notes_only_when_non_headless() {
-        let defs = vec![
-            ToolDefinition::function(
-                "view_image",
-                "View an image",
-                serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
-            ),
-            ToolDefinition::function(
-                "view_audio",
-                "Listen to audio",
-                serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
-            ),
-            ToolDefinition::function(
-                "view_pdf",
-                "Read a PDF",
-                serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
-            ),
-        ];
-        let normal = exec_description_with(&defs, &[], false, true, false, &ExecLayout::default());
-        assert!(normal.contains("tools.view_image({ path })"), "{normal}");
-        assert!(
-            normal.contains("`audio` accepts a base64 `data:` URL"),
-            "{normal}"
-        );
-        assert!(
-            normal.contains("`file(value, detail?)` attaches a PDF"),
-            "{normal}"
-        );
-        assert!(!normal.contains("tools.view_audio({ path })"), "{normal}");
-        assert!(!normal.contains("tools.view_pdf({ path })"), "{normal}");
-
-        let headless = exec_description_with(
-            &defs,
-            &[],
-            false,
-            true,
-            false,
-            &ExecLayout {
-                headless: true,
-                ..ExecLayout::default()
-            },
-        );
-        assert!(
-            headless.contains("tools.view_image({ path })"),
-            "{headless}"
-        );
-        assert!(!headless.contains("`audio("), "{headless}");
-        assert!(!headless.contains("`file("), "{headless}");
     }
 }

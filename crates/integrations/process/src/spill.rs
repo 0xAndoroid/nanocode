@@ -296,10 +296,6 @@ impl SpillOutput {
         (text, note)
     }
 
-    pub fn save(text: &str) -> io::Result<PathBuf> {
-        Preview::start_spill(text).map(|(path, _)| path)
-    }
-
     pub fn take(&mut self) -> String {
         self.preview.take(true)
     }

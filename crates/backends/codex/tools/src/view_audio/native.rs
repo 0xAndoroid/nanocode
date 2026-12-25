@@ -13,22 +13,11 @@ use super::{
 
 pub(crate) struct ViewAudioHandler {
     workspace: PathBuf,
-    max_wire_bytes: Option<u64>,
 }
 
 impl ViewAudioHandler {
     pub(crate) const fn new(workspace: PathBuf) -> Self {
-        Self {
-            workspace,
-            max_wire_bytes: None,
-        }
-    }
-
-    pub(crate) const fn with_wire_limit(workspace: PathBuf, max_wire_bytes: u64) -> Self {
-        Self {
-            workspace,
-            max_wire_bytes: Some(max_wire_bytes),
-        }
+        Self { workspace }
     }
 }
 
@@ -78,17 +67,9 @@ impl Tool for ViewAudioHandler {
                     )));
                 }
             };
-            let inline_raw_limit = nanocode_audio::MAX_AUDIO_RAW_BYTES as u64;
-            let raw_limit = self.max_wire_bytes.map_or(inline_raw_limit, |wire| {
-                max_raw_bytes(wire).min(inline_raw_limit)
-            });
+            let raw_limit = nanocode_audio::MAX_AUDIO_RAW_BYTES as u64;
             if metadata.len() > raw_limit {
-                return Ok(oversized_audio_error(
-                    &path,
-                    metadata.len(),
-                    raw_limit,
-                    self.max_wire_bytes,
-                ));
+                return Ok(oversized_audio_error(&path, metadata.len(), raw_limit));
             }
             let bytes = match read_bounded(&mut file, metadata.len(), raw_limit).await {
                 Ok(BoundedRead::Complete(bytes)) => bytes,
@@ -97,7 +78,6 @@ impl Tool for ViewAudioHandler {
                         &path,
                         raw_limit.saturating_add(1),
                         raw_limit,
-                        self.max_wire_bytes,
                     ));
                 }
                 Err(error) => {
@@ -112,18 +92,7 @@ impl Tool for ViewAudioHandler {
     }
 }
 
-const DATA_URL_PREFIX_BYTES: u64 = "data:audio/mpeg;base64,".len() as u64;
-const VIEW_AUDIO_WIRE_HEADROOM_BYTES: u64 = 4 * 1024;
 const INITIAL_AUDIO_READ_CAPACITY_BYTES: u64 = 64 * 1024;
-
-fn max_raw_bytes(max_wire_bytes: u64) -> u64 {
-    let fixed_bytes = DATA_URL_PREFIX_BYTES.saturating_add(VIEW_AUDIO_WIRE_HEADROOM_BYTES);
-    max_wire_bytes
-        .saturating_sub(fixed_bytes)
-        .checked_div(4)
-        .unwrap_or(0)
-        .saturating_mul(3)
-}
 
 enum BoundedRead {
     Complete(Vec<u8>),
@@ -151,26 +120,10 @@ async fn read_bounded(
     }
 }
 
-fn oversized_audio_error(
-    path: &Path,
-    raw_bytes: u64,
-    raw_limit: u64,
-    max_wire_bytes: Option<u64>,
-) -> ToolOutput {
-    if let Some(wire_limit) = max_wire_bytes
-        && max_raw_bytes(wire_limit) < nanocode_audio::MAX_AUDIO_RAW_BYTES as u64
-    {
-        ToolOutput::error(format!(
-            "audio at `{}` is {raw_bytes} bytes, exceeding the {raw_limit}-byte raw limit for the \
-             {wire_limit}-byte tool frame; transcode or trim it (for example to mono 16kHz MP3/OGG \
-             with ffmpeg) and call view_audio on the smaller file",
-            path.display(),
-        ))
-    } else {
-        ToolOutput::error(format!(
-            "audio at `{}` is {raw_bytes} bytes, exceeding the {raw_limit}-byte limit for a \
-             50 MiB inline audio data URL; transcode or trim it and call view_audio on the smaller file",
-            path.display(),
-        ))
-    }
+fn oversized_audio_error(path: &Path, raw_bytes: u64, raw_limit: u64) -> ToolOutput {
+    ToolOutput::error(format!(
+        "audio at `{}` is {raw_bytes} bytes, exceeding the {raw_limit}-byte limit for a \
+         50 MiB inline audio data URL; transcode or trim it and call view_audio on the smaller file",
+        path.display(),
+    ))
 }

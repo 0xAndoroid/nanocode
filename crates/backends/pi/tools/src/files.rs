@@ -1,8 +1,6 @@
 use nanocode_process_contracts::{FileHost, ProcessFuture};
 use std::io::Write;
 use std::path::Path;
-#[cfg(not(target_family = "wasm"))]
-use std::path::PathBuf;
 
 #[derive(Clone, Copy, Default)]
 pub struct LocalFiles;
@@ -39,16 +37,6 @@ fn append_local(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 impl FileHost for LocalFiles {
-    #[cfg(not(target_family = "wasm"))]
-    fn spill_output<'a>(
-        &'a self,
-        contents: &'a str,
-    ) -> Option<ProcessFuture<'a, Result<PathBuf, String>>> {
-        Some(Box::pin(async move {
-            nanocode_process::SpillOutput::save(contents).map_err(|error| error.to_string())
-        }))
-    }
-
     fn read<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>> {
         Box::pin(async move {
             read_local(path)?

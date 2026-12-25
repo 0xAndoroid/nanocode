@@ -14,7 +14,7 @@ mod native {
         CallAttachments, MAX_UNFINISHED_IMAGES, Policy, attach, serve_bridge,
     };
     use super::worker::{Deadline, Worker};
-    use crate::code_mode::{CellGuard, failed};
+    use crate::code_mode::failed;
     use std::{
         collections::{BTreeMap, HashMap},
         ffi::{OsStr, OsString},
@@ -89,8 +89,6 @@ mod native {
         cancel: watch::Sender<u64>,
         preempted: AtomicBool,
         active_count: AtomicU64,
-        nested_limit: Atom<Option<usize>>,
-        guard: Atom<Option<CellGuard>>,
     }
 
     impl PyReplEngine {
@@ -105,16 +103,7 @@ mod native {
                 cancel,
                 preempted: AtomicBool::new(false),
                 active_count: AtomicU64::new(0),
-                nested_limit: Atom::default(),
-                guard: Atom::default(),
             }
-        }
-
-        pub fn set_nested_call_limit(&self, limit: usize) {
-            self.nested_limit.set(Some(limit));
-        }
-        pub fn set_cell_guard(&self, guard: CellGuard) {
-            self.guard.set(Some(guard));
         }
 
         pub fn set_working_directory(&self, directory: PathBuf) {
@@ -169,10 +158,7 @@ mod native {
                 }
                 None => None,
             };
-            let mut policy = Policy::new(
-                settings.nested_call_limit.or(*self.nested_limit.get()),
-                settings.cell_guard.or(*self.guard.get()),
-            );
+            let mut policy = Policy::new(settings.nested_call_limit, settings.cell_guard);
             let run = self.run(
                 raw_input,
                 tools,

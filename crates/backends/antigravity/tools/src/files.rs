@@ -133,7 +133,7 @@ pub(crate) async fn read_file(
         .read_bytes(file)
         .await?
         .ok_or_else(|| "file does not exist".to_owned())?;
-    let bytes = if bytes.is_empty() || crate::sim::mutated(crate::sim::Mutation::ReadMediaAsText) {
+    let bytes = if bytes.is_empty() {
         bytes
     } else if bytes.starts_with(b"%PDF-") {
         if start.is_some() || end.is_some() || offset.is_some() {

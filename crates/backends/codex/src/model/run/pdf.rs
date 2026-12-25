@@ -266,6 +266,14 @@ mod tests {
         format!("data:{mime};base64,{encoded}")
     }
 
+    fn input_file(file_data: String, filename: Option<&str>) -> ContentItem {
+        ContentItem::InputFile {
+            file_data: file_data.into(),
+            filename: filename.map(Into::into),
+            detail: None,
+        }
+    }
+
     #[test]
     fn capability_gates_pdf_for_astra_without_chat_gateway() {
         assert!(Model::Astra63.supports_pdf_input());
@@ -301,11 +309,11 @@ mod tests {
         let managed = ManagedSessionState::new(vec![
             ResponseItem::message(
                 crate::client::responses::MessageRole::User,
-                [ContentItem::input_file(
-                    valid_alias,
-                    Some("spec.pdf".into()),
-                    Some(nanocode_types::FileDetail::High),
-                )],
+                [ContentItem::InputFile {
+                    file_data: valid_alias.into(),
+                    filename: Some("spec.pdf".into()),
+                    detail: Some(nanocode_types::FileDetail::High),
+                }],
             ),
             call,
             ResponseItem::function_call_output(
@@ -445,10 +453,9 @@ mod tests {
 
         let mut managed = ManagedSessionState::new(vec![ResponseItem::message(
             crate::client::responses::MessageRole::User,
-            [ContentItem::input_file(
+            [input_file(
                 minimal_pdf_data_url("application/pdf"),
-                Some("big.pdf".into()),
-                None,
+                Some("big.pdf"),
             )],
         )]);
         assert!(managed.repair_rejected_request(repair));
@@ -608,11 +615,7 @@ mod tests {
 
         let mut managed = ManagedSessionState::new(vec![ResponseItem::message(
             crate::client::responses::MessageRole::User,
-            [ContentItem::input_file(
-                big_url.clone(),
-                Some("p1.pdf".into()),
-                None,
-            )],
+            [input_file(big_url.clone(), Some("p1.pdf"))],
         )]);
         let astra = ModelConfig::for_sim(Model::Astra63);
         let first_req = managed.generation_request();
@@ -634,11 +637,7 @@ mod tests {
         managed.commit().unwrap();
         managed.append([ResponseItem::message(
             crate::client::responses::MessageRole::User,
-            [ContentItem::input_file(
-                big_url,
-                Some("p2.pdf".into()),
-                None,
-            )],
+            [input_file(big_url, Some("p2.pdf"))],
         )]);
         let second_req = managed.generation_request();
         assert_eq!(second_req.previous_response_id(), Some("resp_pdf_1"));
@@ -702,8 +701,8 @@ mod tests {
         let managed = ManagedSessionState::new(vec![ResponseItem::message(
             crate::client::responses::MessageRole::User,
             [
-                ContentItem::input_file(pdf_url.clone(), None, None),
-                ContentItem::input_file(pdf_url, Some("../../bad\nname.pdf".into()), None),
+                input_file(pdf_url.clone(), None),
+                input_file(pdf_url, Some("../../bad\nname.pdf")),
             ],
         )]);
         let astra = ModelConfig::for_sim(Model::Astra63);
@@ -743,7 +742,7 @@ mod tests {
             crate::client::responses::MessageRole::User,
             [
                 ContentItem::input_text("summarize this deck"),
-                ContentItem::input_file(big_url, Some("deck.pdf".into()), None),
+                input_file(big_url, Some("deck.pdf")),
             ],
         )];
         let compaction_item: ResponseItem = serde_json::from_value(serde_json::json!({

@@ -3,6 +3,7 @@ mod lazy;
 mod receipts;
 mod restart;
 mod resume;
+mod stubs;
 
 use std::{
     collections::{HashMap, HashSet},

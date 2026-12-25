@@ -326,28 +326,3 @@ pub async fn collect_status(home: &Path) -> Result<LoginStatusReport> {
         },
     })
 }
-
-pub async fn cli_status(home: &Path, json: bool) -> Result<()> {
-    let report = collect_status(home).await?;
-    let mut out = std::io::stdout().lock();
-    if json {
-        serde_json::to_writer(&mut out, &report)?;
-        std::io::Write::write_all(&mut out, b"\n")?;
-    } else {
-        writeln!(out, "home: {}", report.home)?;
-        for (label, status) in [
-            ("claude", &report.providers.claude),
-            ("codex", &report.providers.codex),
-            ("antigravity", &report.providers.antigravity),
-            ("google-ai-plan", &report.providers.google_ai_plan),
-        ] {
-            if status.signed_in {
-                writeln!(out, "{label}: signed in ({})", status.accounts.join(", "))?;
-            } else {
-                writeln!(out, "{label}: not signed in")?;
-            }
-        }
-    }
-    std::io::Write::flush(&mut out)?;
-    Ok(())
-}

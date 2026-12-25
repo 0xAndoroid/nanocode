@@ -6,7 +6,6 @@ mod app;
 mod arguments;
 mod attempts;
 pub(crate) use nanocode_embed::auth_mode;
-mod cells;
 mod cli;
 mod commands;
 pub use nanocode_embed::continuation;
@@ -350,18 +349,13 @@ fn report_error_in(context: &nanocode_home::SessionContext, error: impl std::fmt
     );
 }
 
-fn cli_redaction_context<'a>(
-    pass_env: impl Iterator<Item = &'a String>,
-) -> nanocode_home::SessionContext {
-    let mut context = nanocode_home::SessionContext::from_process_env(
+fn cli_redaction_context() -> nanocode_home::SessionContext {
+    let context = nanocode_home::SessionContext::from_process_env(
         PathBuf::new(),
         nanocode_home::SessionSettings::default(),
         nanocode_home::SessionShell::Disabled,
         None,
     );
-    context.pass_env = pass_env
-        .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
-        .collect();
     if let Some(token) = runner_token() {
         context.register_output_secret(token);
     }
@@ -384,11 +378,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();
-    let extra = match &cli.command {
-        Some(Command::Exec(args)) => args.pass_env.as_slice(),
-        _ => &[],
-    };
-    let redaction = cli_redaction_context(cli.session.pass_env.iter().chain(extra));
+    let redaction = cli_redaction_context();
     if let Some(Command::Hand(args)) = &cli.command
         && let Err(error) = interactive::configure_hand(args, &redaction)
     {
@@ -416,10 +406,6 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             &redaction,
             format_args!("failed to make psh the shell: {chosen:?}"),
         );
-        return ExitCode::FAILURE;
-    }
-    if let Err(error) = cells::apply() {
-        report_error_in(&redaction, error);
         return ExitCode::FAILURE;
     }
     let home = match cli_home(&cli) {
@@ -570,7 +556,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             }
             _ if EXEC => Err("this executable runs only nanocode exec".into()),
             Some(Command::Hand(args)) => {
-                let (context, _) = prepare::build_session_context(
+                let context = prepare::build_session_context(
                     home,
                     &cli.session,
                     nanocode_home::SessionSettings::default(),
@@ -604,7 +590,6 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                     account,
                     no_browser,
                 } => login::cli_codex(&home, account, no_browser).await,
-                LoginCommand::Status { json } => login::cli_status(&home, json).await,
                 LoginCommand::OpenCode => opencode_login(&home).await,
                 LoginCommand::Google {
                     google,
@@ -688,13 +673,13 @@ async fn prepare(
     headless: bool,
 ) -> Result<Prepared> {
     let home = host::home_dir(args.home.as_deref())?;
-    let (session_context, passed_env) = prepare::build_session_context(
+    let session_context = prepare::build_session_context(
         home,
         args,
         nanocode_home::SessionSettings::default(),
         runner_token(),
     )?;
-    prepare::prepare(args, clients, notify, headless, session_context, passed_env).await
+    prepare::prepare(args, clients, notify, headless, session_context).await
 }
 
 fn working_state_policy(
@@ -1247,12 +1232,6 @@ mod tests {
             "exec",
             "--home",
             "/tmp/fixture-home",
-            "--system-prompt-file",
-            "/tmp/sys.md",
-            "--pass-env",
-            "FIXTURE_CLI_TOKEN",
-            "--pass-env",
-            "CUSTOM_SECRET",
             "--auth-mode",
             "api-key",
             "--account",
@@ -1269,11 +1248,6 @@ mod tests {
         let Some(Command::Exec(args)) = &cli.command else {
             panic!("expected exec subcommand");
         };
-        assert_eq!(
-            args.system_prompt_file.as_deref(),
-            Some(Path::new("/tmp/sys.md"))
-        );
-        assert_eq!(args.pass_env, vec!["FIXTURE_CLI_TOKEN", "CUSTOM_SECRET"]);
         assert_eq!(args.auth_mode, Some(AuthModeArg::ApiKey));
         assert_eq!(args.account.as_deref(), Some("work"));
         assert!(args.gateway.no_tempo_tools);
@@ -1311,16 +1285,6 @@ mod tests {
                 },
                 ..
             })) if name == "team"
-        ));
-
-        let login_status = parse(&["nc", "login", "status", "--json", "--home", "/tmp/h2"]);
-        assert_eq!(explicit_home(&login_status), Some(Path::new("/tmp/h2")));
-        assert!(matches!(
-            login_status.command,
-            Some(Command::Login(cli::LoginArgs {
-                command: LoginCommand::Status { json: true },
-                ..
-            }))
         ));
     }
 
@@ -1393,68 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_file_reads_over_32kib_without_truncation() {
-        crate::prepare::choose_test_shell();
-        let dir = std::env::temp_dir().join(format!(
-            "nanocode-sysprompt-{}",
-            nanocode_platform::uuid_v4()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let file = dir.join("prompt.md");
-        let large = "A".repeat(48 * 1024);
-        std::fs::write(&file, &large).expect("write prompt");
-
-        let runtime = nanocode_executor::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let cli = parse(&[
-            "nc",
-            "exec",
-            "--ephemeral",
-            "--home",
-            dir.to_str().expect("utf8 path"),
-            "--system-prompt-file",
-            file.to_str().expect("utf8 path"),
-            "-m",
-            "claude-sonnet-4-6",
-            "hi",
-        ]);
-        let Some(Command::Exec(args)) = cli.command else {
-            panic!("expected exec");
-        };
-        let prepared = runtime
-            .block_on(prepare(
-                &args,
-                ModelClients::default(),
-                &mut |_| Ok(()),
-                true,
-            ))
-            .expect("prepare should succeed");
-        assert_eq!(
-            prepared.host.config.system_prompt.as_deref().map(str::len),
-            Some(48 * 1024)
-        );
-
-        let missing = dir.join("does-not-exist.md");
-        let mut missing_args = args;
-        missing_args.system_prompt_file = Some(missing);
-        let err = runtime
-            .block_on(prepare(
-                &missing_args,
-                ModelClients::default(),
-                &mut |_| Ok(()),
-                true,
-            ))
-            .err()
-            .expect("missing file should fail");
-        assert!(err.to_string().contains("--system-prompt-file"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cli_parses_quota_cache_ttl_cyber_access_and_antigravity_account() {
+    fn cli_parses_quota_cyber_access_and_antigravity_account() {
         let quota = parse(&[
             "nc",
             "quota",
@@ -1499,8 +1402,6 @@ mod tests {
         let exec_flags = parse(&[
             "nc",
             "exec",
-            "--cache-ttl",
-            "1h",
             "--cyber-access-program",
             "daybreak_blue",
             "--tier",
@@ -1512,7 +1413,6 @@ mod tests {
         let Some(Command::Exec(exec_args)) = exec_flags.command else {
             panic!("expected exec");
         };
-        assert_eq!(exec_args.cache_ttl, Some(cli::CacheTtlArg::OneHour));
         assert_eq!(
             exec_args.cyber_access_program,
             Some(cli::CyberAccessProgramArg::DaybreakBlue)

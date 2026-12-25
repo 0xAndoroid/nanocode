@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use nanocode::antigravity::{Client, SubscriptionStore, antigravity_account_file_in};
+use nanocode::codex::transport::rate_limit::bucket_id_for_window;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -562,18 +563,20 @@ pub fn parse_claude_usage_quota(payload: &Value, account: &str) -> QuotaReport {
 pub fn parse_codex_usage_quota(payload: &Value, account: &str, now_secs: u64) -> QuotaReport {
     let mut buckets = Vec::new();
     if let Some(rate_limit) = payload.get("rate_limit").and_then(Value::as_object) {
-        for (field, default_bucket) in [
-            ("primary_window", "codex-5h"),
-            ("secondary_window", "codex-weekly"),
-        ] {
-            let Some(window) = rate_limit.get(field).and_then(Value::as_object) else {
+        for prefix in ["primary", "secondary"] {
+            let Some(window) = rate_limit
+                .get(&format!("{prefix}_window"))
+                .and_then(Value::as_object)
+            else {
                 continue;
             };
-            let bucket_id = match window.get("limit_window_seconds").and_then(Value::as_u64) {
-                Some(seconds) if seconds >= 7 * 24 * 3600 - 3600 => "codex-weekly",
-                Some(seconds) if (4 * 3600..=6 * 3600).contains(&seconds) => "codex-5h",
-                _ => default_bucket,
-            };
+            let bucket_id = bucket_id_for_window(
+                prefix,
+                window
+                    .get("limit_window_seconds")
+                    .and_then(Value::as_u64)
+                    .map(|seconds| seconds / 60),
+            );
             let used = window
                 .get("used_percent")
                 .and_then(Value::as_f64)
@@ -593,7 +596,7 @@ pub fn parse_codex_usage_quota(payload: &Value, account: &str, now_secs: u64) ->
             let remaining_fraction = used.map(|percent| (1.0 - percent / 100.0).clamp(0.0, 1.0));
             let status = status_from_remaining(remaining_fraction);
             buckets.push(QuotaBucket {
-                bucket_id: bucket_id.to_owned(),
+                bucket_id,
                 remaining_fraction,
                 resets_at,
                 status,

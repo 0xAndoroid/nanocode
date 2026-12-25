@@ -177,10 +177,6 @@ pub type OpenAiAuthFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub trait OpenAiAuthSource: Send + Sync {
     fn validate(&self) -> Result<(), OpenAiAuthError>;
 
-    fn is_current(&self, _snapshot: &OpenAiAuthSnapshot) -> bool {
-        true
-    }
-
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>>;
 
     fn recover_unauthorized(
@@ -277,10 +273,6 @@ impl OpenAiAuth {
 
     pub async fn snapshot(&self) -> Result<OpenAiAuthSnapshot, OpenAiAuthError> {
         self.source.snapshot().await
-    }
-
-    pub(crate) fn is_current(&self, snapshot: &OpenAiAuthSnapshot) -> bool {
-        self.source.is_current(snapshot)
     }
 
     pub async fn recover_unauthorized(

@@ -36,11 +36,36 @@ struct Effects {
     release: Signal,
 }
 
-struct Probe(&'static str, Arc<Effects>, Option<RemoteClient>);
+struct Probe {
+    name: &'static str,
+    effects: Arc<Effects>,
+    client: Option<RemoteClient>,
+    hold: fn(&str) -> bool,
+}
+
+impl Probe {
+    fn tool(
+        name: &'static str,
+        effects: &Arc<Effects>,
+        client: Option<&RemoteClient>,
+        hold: fn(&str) -> bool,
+    ) -> Arc<dyn Tool> {
+        Arc::new(Self {
+            name,
+            effects: Arc::clone(effects),
+            client: client.cloned(),
+            hold,
+        })
+    }
+}
+
+fn hold_code9(call_id: &str) -> bool {
+    call_id.ends_with("/code-9")
+}
 
 impl Tool for Probe {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition::function(self.0, "probe", json!({"type":"object"}))
+        ToolDefinition::function(self.name, "probe", json!({"type":"object"}))
     }
 
     fn execute<'a, 'b, 'c>(
@@ -54,18 +79,18 @@ impl Tool for Probe {
         Self: 'c,
     {
         Box::pin(async move {
-            self.1.started.fetch_add(1, Ordering::SeqCst);
-            if context.call_id().ends_with("/code-9") {
-                self.1.release.wait().await;
+            self.effects.started.fetch_add(1, Ordering::SeqCst);
+            if (self.hold)(context.call_id()) {
+                self.effects.release.wait().await;
             }
-            if let Some(client) = &self.2
+            if let Some(client) = &self.client
                 && client.callback_usage_for_sim().0 == 0
             {
                 return Ok(ToolOutput::error("uncharged callback request"));
             }
-            self.1.finished.fetch_add(1, Ordering::SeqCst);
+            self.effects.finished.fetch_add(1, Ordering::SeqCst);
             if context.session_id() == "pressure" {
-                return Ok(pressure::output(self.0, &input, context.call_id()));
+                return Ok(pressure::output(self.name, &input, context.call_id()));
             }
             if context.session_id() == "large" {
                 return Ok(ToolOutput::text("x".repeat(LARGE)));
@@ -143,7 +168,7 @@ fn execute(
     let host = client.clone().into_host(Vec::new());
     let tools = [MCP_DISPATCH_TOOL, DIRECT]
         .into_iter()
-        .map(|name| Arc::new(Probe(name, effects.clone(), Some(client.clone()))) as Arc<dyn Tool>)
+        .map(|name| Probe::tool(name, effects, Some(client), hold_code9))
         .collect();
     let mut execute = host.execute_with_local_tools(source, context.as_context(), tools, None);
     spin_remote(
@@ -280,7 +305,7 @@ fn stalled() -> Result<(), String> {
     for session in ["cancelled", "large", "sibling", "dropped"] {
         h.client.adopt(
             &RemoteContext::new(session.into(), "cell".into(), None),
-            vec![Arc::new(Probe(MCP_DISPATCH_TOOL, effects.clone(), None))],
+            vec![Probe::tool(MCP_DISPATCH_TOOL, &effects, None, hold_code9)],
         );
     }
     let call = |session: &str, id| RemoteFrame::Callback {
@@ -365,7 +390,7 @@ fn resumed() -> Result<(), String> {
     let effects = Arc::new(Effects::default());
     h.client.adopt(
         &context("cell"),
-        vec![Arc::new(Probe(DIRECT, effects.clone(), None))],
+        vec![Probe::tool(DIRECT, &effects, None, hold_code9)],
     );
     h.drive()?;
     resume(&mut h.sent, &[77, 78, 79])?;
@@ -430,7 +455,7 @@ pub(in crate::cellcalls) fn check() -> Result<(), String> {
     let tools = || {
         [DIRECT, MCP_DISPATCH_TOOL]
             .into_iter()
-            .map(|name| Arc::new(Probe(name, effects.clone(), None)) as Arc<dyn Tool>)
+            .map(|name| Probe::tool(name, &effects, None, hold_code9))
             .collect()
     };
     client.adopt(&context("cell"), tools());

@@ -1328,7 +1328,6 @@ pub(crate) async fn send_host(
     api_base_url: &str,
     auth: &OpenAiAuthSnapshot,
     profile: &crate::client::responses::RequestProfile,
-    dispatch: Option<&nanocode_http::layer::Dispatch>,
     request: &OutgoingRequest,
     prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
@@ -1351,7 +1350,6 @@ pub(crate) async fn send_host(
         None,
     )
     .with_plain_headers()
-    .with_dispatch(dispatch)
     .with_headers(&headers);
     let response = host
         .http(connect, &translated.body)

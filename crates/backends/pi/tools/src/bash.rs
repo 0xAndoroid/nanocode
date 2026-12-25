@@ -98,16 +98,10 @@ pub async fn run(
     if !shell.streams_tail() {
         let tail = truncate_tail(&full_output, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
         if tail.truncated {
-            let saved = match files.spill_output(&full_output) {
-                Some(spill) => spill.await,
-                None => {
-                    let path = Path::new("/tmp")
-                        .join(format!("pi-bash-{}.log", nanocode_platform::uuid_v4()));
-                    files.write(&path, &full_output).await.map(|()| path)
-                }
-            };
-            let note = match saved {
-                Ok(path) => format!("Full output: {}", path.display()),
+            let path =
+                Path::new("/tmp").join(format!("pi-bash-{}.log", nanocode_platform::uuid_v4()));
+            let note = match files.write(&path, &full_output).await {
+                Ok(()) => format!("Full output: {}", path.display()),
                 Err(_) => "Full output could not be saved to disk".to_owned(),
             };
             full_output = format!(
