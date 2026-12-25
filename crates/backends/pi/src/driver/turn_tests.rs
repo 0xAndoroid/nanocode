@@ -3,7 +3,7 @@ use crate::{PiExtract, PiHarness};
 use nanocode_agent::{GateTurns, PromptRequest, TurnControl, TurnLog, TurnState};
 use nanocode_agent_core::backend::{BackendRuntime, CrossHarnessOnly, DurableTurns};
 use nanocode_durability::StoreFuture;
-use nanocode_durability::facts::commit_fact;
+use nanocode_durability::facts::{RewindError, commit_fact};
 use nanocode_executor::Builder;
 use nanocode_gatelog::{
     ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Head, LiveSink, MemoryGates,
@@ -1666,5 +1666,45 @@ fn a_refused_notice_is_not_live_and_a_retry_writes_it() {
         let folded = fold_facts::<PiFold>(&*log).await.unwrap();
         assert_eq!(notices(&folded.state().messages), 1);
         assert_eq!(*driver.inner.messages.get(), folded.state().messages);
+    });
+}
+
+#[test]
+fn a_rewind_refuses_a_turn_that_two_compactions_summarized() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let tool = Arc::new(HeldTool::default());
+        tool.release.fire();
+        let rounds = std::sync::atomic::AtomicUsize::new(0);
+        let mut cfg = config(move |body| {
+            if summary(body) {
+                return Some(answer("condensed"));
+            }
+            Some(match rounds.fetch_add(1, Ordering::AcqRel) {
+                0 => tool_calls(&["a1", "b1"]),
+                1 => tool_calls(&["a2", "b2"]),
+                _ => answer("done"),
+            })
+        });
+        cfg.context_window = Some(3 * DEFAULT_KEEP_RECENT_TOKENS);
+        cfg.runtime = ToolRuntime::new("/workspace", vec![tool], session_context());
+        let log = gates(store);
+        let (agent, _) = open(cfg, log.clone()).await;
+        let mut events = agent.subscribe();
+        let request = PromptRequest::new(large()).request_id("running");
+        let turn = agent.prompt(request).await.unwrap();
+        assert_eq!(turn.await.unwrap().final_message, "done");
+
+        let installs = std::iter::from_fn(|| events.try_recv()).filter(|event| {
+            event.kind == AgentEventKind::CompactionSettled
+                && event.payload.get().contains("\"status\":\"installed\"")
+        });
+        assert_eq!(installs.count(), 2);
+        let rewound = Folded::<PiFold>::rewind(&*log, "running", PiFold::rewound).await;
+        assert!(
+            matches!(rewound, Err(RewindError::Refused(_))),
+            "the second summary keeps the turn, yet the rewind returned {:?}",
+            rewound.map(|(_, dropped)| dropped)
+        );
     });
 }

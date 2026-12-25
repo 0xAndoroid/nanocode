@@ -3,7 +3,7 @@ use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, ProviderKind,
 };
 use nanocode_agent_core::Thinking;
-use nanocode_agent_core::compaction::{InstalledCompaction, TurnMark};
+use nanocode_agent_core::compaction::InstalledCompaction;
 use nanocode_durability::facts::{
     Decision, DurableFold, Fact, FoldError, InputKind, Marker, Outcome, Seen, TailTurn, TurnStatus,
 };
@@ -352,7 +352,6 @@ impl PiFold {
         split: usize,
         summary: &str,
         installed: Option<InstalledCompaction>,
-        turns: &[TurnMark],
     ) -> Option<(PiDecision, PiCompacted)> {
         let tail = if crate::sim::mutated(crate::sim::Mutation::InstallRepeatsItem) {
             self.messages.get(split.checked_sub(1)?..)?
@@ -371,13 +370,6 @@ impl PiFold {
             let at = usize::try_from(at).ok()?.checked_sub(split)?;
             u32::try_from(at.checked_add(1)?).ok()
         };
-        let waiting = turns.iter().filter(|turn| {
-            turn.start.is_none()
-                && !self
-                    .turns
-                    .iter()
-                    .any(|held| held.request_id == turn.request_id)
-        });
         let tail_turns = self
             .turns
             .iter()
@@ -393,12 +385,6 @@ impl PiFold {
                     refusal: turn.refusal.clone(),
                 })
             })
-            .chain(waiting.map(|turn| TailTurn {
-                request_id: turn.request_id.clone(),
-                start: None,
-                end: None,
-                refusal: None,
-            }))
             .collect();
         let settling = if crate::sim::mutated(crate::sim::Mutation::InstallForgetsTurnEnd) {
             Settling::default()

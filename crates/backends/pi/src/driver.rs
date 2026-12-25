@@ -33,7 +33,7 @@ use nanocode_agent_core::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
         CompactionOwner, CompactionRun, CompactionTail, CompactionTrigger, Compactions, Compactor,
         ContextLoad, Install, InstalledCompaction, LiveInstructions, Preparation,
-        PreparedCompaction, Round, SummaryUsage, Ticket, TurnMark, prepared,
+        PreparedCompaction, Round, SummaryUsage, Ticket, prepared,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
@@ -2093,7 +2093,6 @@ impl Inner {
         cut: &CompactionCut<Hash>,
         summary: &str,
         installed: Option<InstalledCompaction>,
-        turns: Vec<TurnMark>,
     ) -> Result<Option<StagedToolDescription>> {
         let today = utc_date_ymd(nanocode_platform::unix_millis());
         let candidate = self
@@ -2143,7 +2142,7 @@ impl Inner {
                 .commit_cut_with(log.as_ref(), move |state: &PiFold| {
                     let (compacting, compacted) = (history_revision(&state.messages, split)
                         == Some(revision))
-                    .then(|| state.compacted(split, &summary, installed.clone(), &turns))
+                    .then(|| state.compacted(split, &summary, installed.clone()))
                     .flatten()
                     .ok_or_else(|| {
                         FoldError::Sink(StoreError::NotCommitted(HISTORY_CHANGED.to_owned()))
@@ -3479,15 +3478,12 @@ impl PreparedCompaction for Inner {
                 trigger,
                 cut,
                 summary,
-                turns,
                 ..
             } = install;
             if trigger != CompactionTrigger::Host {
                 self.check_reduced(live, cut.items, &summary)?;
             }
-            let host_binding = self
-                .replace(live, cut, &summary, Some(installed), turns)
-                .await?;
+            let host_binding = self.replace(live, cut, &summary, Some(installed)).await?;
             let model = self.model_name();
             let tail = &live.messages[1..];
             Ok(CompactionInstalled {
