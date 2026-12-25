@@ -3272,6 +3272,60 @@ impl ClaudeCarry {
         closed.and(forked)
     }
 
+    async fn bare_fork(&self, id: &str) -> Result<String, String> {
+        use nanocode_durability::facts::{Decision, Fact, FactLogs, Folded, Input, Marker};
+
+        let seeded = self.fork(id).await?;
+        let facts = self.facts();
+        let replay = facts
+            .scoped(&seeded, false)
+            .replay()
+            .await
+            .map_err(|e| format!("{seeded} replay: {e}"))?;
+        let mut seed = Vec::new();
+        let mut turn = None;
+        let mut dropped = 0_u32;
+        let mut unexpected = None;
+        replay
+            .visit(|_, fact| match fact {
+                Fact::Input(input) => {
+                    seed.push(Fact::Input(Input {
+                        turn: input.turn,
+                        kind: input.kind,
+                        value: input.value.to_owned(),
+                        metadata: input.metadata.to_owned(),
+                        hand: input.hand,
+                        first: input.first,
+                        session_id: input.session_id,
+                        item_id: input.item_id,
+                    }));
+                }
+                Fact::Decision(Decision::Backend(_)) => dropped += 1,
+                Fact::Marker(Marker::Status { turn: id, .. }) => turn = Some(id),
+                other => unexpected = Some(format!("{other:?}")),
+            })
+            .map_err(|e| format!("{seeded} visit: {e}"))?;
+        if let Some(other) = unexpected {
+            return Err(format!(
+                "{seeded}: unexpected fact in Claude fork seed: {other}"
+            ));
+        }
+        if dropped != 1 {
+            return Err(format!(
+                "{seeded}: expected 1 rendering template in Claude fork seed, found {dropped}"
+            ));
+        }
+        let turn = turn.ok_or_else(|| format!("{seeded}: missing fork seed status"))?;
+        let bare = format!("{seeded}-bare");
+        let log = facts.scoped(&bare, false);
+        Folded::<nanocode::gates::ClaudeFold>::default()
+            .commit_batch(&*log, seed, Some(turn))
+            .await
+            .map_err(|e| format!("{bare} seed: {e}"))?;
+        log.pin().await.map_err(|e| format!("{bare} pin: {e}"))?;
+        Ok(bare)
+    }
+
     async fn cut(&self, id: &str) -> Result<nanocode_gates::GateCut, String> {
         let history = self
             .facts()
@@ -3458,24 +3512,28 @@ async fn claude_compact_only() -> Result<(), String> {
     sim.turn(id, "claude-before", "claude-answer").await?;
     let cut = sim.cut(id).await?;
     let child = sim.fork(id).await?;
-    check_born::<nanocode::gates::ClaudeFold>(&sim.facts(), id, cut, &child).await?;
-    sim.compact(&child, None, "CLAUDE-ONLY-SUMMARY").await?;
-    if sim.carry(id, cut, &child).await? != 0 {
-        return Err("a standalone compaction carried turns from an empty suffix".to_owned());
+    let bare = sim.bare_fork(id).await?;
+    for fork in [child, bare] {
+        check_born::<nanocode::gates::ClaudeFold>(&sim.facts(), id, cut, &fork).await?;
+        sim.compact(&fork, None, "CLAUDE-ONLY-SUMMARY").await?;
+        if sim.carry(id, cut, &fork).await? != 0 {
+            return Err("a standalone compaction carried turns from an empty suffix".to_owned());
+        }
+        let lasting = sim.lasting(&fork).await?;
+        if lasting["turn"].as_str().is_none_or(str::is_empty)
+            || lasting.get("open").is_some()
+            || lasting["tasks"] != standing
+        {
+            return Err(format!("incorrect standalone compaction state: {lasting}"));
+        }
+        sim.resumed(
+            &fork,
+            &["CLAUDE-ONLY-SUMMARY"],
+            &["claude-before", "claude-answer"],
+        )
+        .await?;
     }
-    let lasting = sim.lasting(&child).await?;
-    if lasting["turn"].as_str().is_none_or(str::is_empty)
-        || lasting.get("open").is_some()
-        || lasting["tasks"] != standing
-    {
-        return Err(format!("incorrect standalone compaction state: {lasting}"));
-    }
-    sim.resumed(
-        &child,
-        &["CLAUDE-ONLY-SUMMARY"],
-        &["claude-before", "claude-answer"],
-    )
-    .await
+    Ok(())
 }
 
 async fn claude_recovery_open(sim: &ClaudeCarry) -> Result<(), String> {
@@ -3565,25 +3623,29 @@ async fn claude_fresh_fork_source(sim: &ClaudeCarry) -> Result<(), String> {
     )
     .await?;
     let forked = sim.fork("claude-direct").await?;
-    let cut = sim.cut(&forked).await?;
-    let proof = sim.fork(&forked).await?;
-    sim.compact(&proof, Some("keep the plan"), "CLAUDE-SUMMARY-FORK")
+    let bare = sim.bare_fork("claude-direct").await?;
+    for source in [forked, bare] {
+        let cut = sim.cut(&source).await?;
+        let proof = sim.fork(&source).await?;
+        sim.compact(&proof, Some("keep the plan"), "CLAUDE-SUMMARY-FORK")
+            .await?;
+        sim.turn(&source, "claude-after-fork", "claude-fork-answer")
+            .await?;
+        if sim.carry(&source, cut, &proof).await? != 1 {
+            return Err("the carry carried the wrong turns".to_owned());
+        }
+        sim.resumed(
+            &proof,
+            &[
+                "CLAUDE-SUMMARY-FORK",
+                "claude-after-fork",
+                "claude-fork-answer",
+            ],
+            &["claude-direct-prefix", "CLAUDE-SUMMARY-DIRECT"],
+        )
         .await?;
-    sim.turn(&forked, "claude-after-fork", "claude-fork-answer")
-        .await?;
-    if sim.carry(&forked, cut, &proof).await? != 1 {
-        return Err("the carry carried the wrong turns".to_owned());
     }
-    sim.resumed(
-        &proof,
-        &[
-            "CLAUDE-SUMMARY-FORK",
-            "claude-after-fork",
-            "claude-fork-answer",
-        ],
-        &["claude-direct-prefix", "CLAUDE-SUMMARY-DIRECT"],
-    )
-    .await
+    Ok(())
 }
 
 async fn check_carried_turns(
