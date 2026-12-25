@@ -598,8 +598,7 @@ impl AntigravityHarness {
             let name = executors.default_executor()?;
             Some(
                 executors
-                    .get(&name)
-                    .and_then(|host| host.describe())
+                    .hand_description(&name)
                     .is_some_and(|hand| hand.tools.iter().any(|tool| tool == "search_web")),
             )
         });

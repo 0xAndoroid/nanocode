@@ -86,6 +86,7 @@ nanocode-board-sync.workspace = true
 nanocode-machine.workspace = true
 nanocode-dispatch.workspace = true
 nanocode-dispatcher.workspace = true
+nanocode-embed.workspace = true
 nanocode-live.workspace = true
 nanocode-live-fold.workspace = true
 nanocode-tool-provider.workspace = true

@@ -56,12 +56,45 @@ impl ToolRuntime {
     ) -> Result<Vec<ToolDefinition>, String> {
         match &self.inner {
             Runtime::Native(runtime) => Ok(runtime.specs_for(
-                runtime.hand_catalog(session_id).as_deref(),
+                runtime.known_catalog(session_id).as_deref(),
                 mcp_description_override,
             )),
             Runtime::Host(runtime) => runtime
                 .render_contract(session_id, mcp_description_override)
                 .map(|(specs, _)| specs),
+        }
+    }
+
+    pub(crate) fn install_specs(
+        &self,
+        session_id: &str,
+        mcp_description_override: Option<&str>,
+    ) -> Result<Vec<ToolDefinition>, String> {
+        match &self.inner {
+            Runtime::Native(runtime) => {
+                let hand = if crate::sim::mutated(crate::sim::Mutation::InstallWithoutHandFacts) {
+                    runtime.known_catalog(session_id)
+                } else {
+                    runtime
+                        .hand_catalog(session_id)
+                        .map_err(|error| error.to_string())?
+                };
+                let binding = runtime.binding(session_id);
+                Ok(runtime.specs_for(
+                    hand.as_deref(),
+                    mcp_description_override
+                        .or(binding.as_ref().map(|binding| binding.lines.as_str())),
+                ))
+            }
+            Runtime::Host(runtime) => runtime.install_specs(session_id, mcp_description_override),
+        }
+    }
+
+    #[must_use]
+    pub fn hand_changed(&self) -> bool {
+        match &self.inner {
+            Runtime::Native(runtime) => runtime.hand_changed(),
+            Runtime::Host(_) => false,
         }
     }
 
@@ -237,7 +270,7 @@ impl ToolRuntime {
     #[must_use]
     pub fn context_shell(&self) -> Arc<str> {
         match &self.inner {
-            Runtime::Native(runtime) => Arc::from(runtime.default_shell_name()),
+            Runtime::Native(runtime) => runtime.context_shell(),
             Runtime::Host(runtime) => runtime.context_shell(),
         }
     }
@@ -245,7 +278,7 @@ impl ToolRuntime {
     #[must_use]
     pub fn context_directory(&self) -> Arc<str> {
         match &self.inner {
-            Runtime::Native(runtime) => Arc::from(runtime.working_directory()),
+            Runtime::Native(runtime) => runtime.context_directory(),
             Runtime::Host(runtime) => runtime.context_directory(),
         }
     }
@@ -749,6 +782,7 @@ struct NativeToolRuntime {
     default_shell_name: Arc<str>,
     working_directory: Arc<str>,
     executors: Option<CodeModeExecutors>,
+    opened_on: Option<u64>,
     sessions: Arc<Atom<HashSet<Arc<str>>>>,
     text_pins: Option<Arc<dyn crate::TextPins>>,
     layout: crate::code_mode_description::ExecLayout,
@@ -851,6 +885,7 @@ impl NativeToolRuntime {
             default_shell_name,
             working_directory,
             executors: None,
+            opened_on: None,
             sessions: Arc::default(),
             text_pins: None,
             layout: crate::code_mode_description::ExecLayout::default(),
@@ -921,6 +956,10 @@ impl NativeToolRuntime {
                     ),
                     None => executors.clone(),
                 });
+        self.opened_on = self
+            .executors
+            .as_ref()
+            .and_then(CodeModeExecutors::hand_revision);
         let pool = tools.runner_pool.clone().map(|pool| match &self.executors {
             Some(executors) => pool.with_code_mode_executors(executors.clone()),
             None => pool,
@@ -997,60 +1036,56 @@ impl NativeToolRuntime {
         }
     }
 
-    fn hand_tools(&self, hand: &HandRoute, session_id: &str) -> HandTools {
-        let Some(host) = &hand.host else {
-            return HandTools::default();
+    fn hand_tools(&self, session_id: &str) -> Result<HandTools, CodeModeHostError> {
+        let Some(executors) = &self.executors else {
+            return Ok(HandTools::default());
         };
-        let definitions = match host.tool_definitions(session_id) {
-            Ok(tools) => tools,
-            Err(error) => {
-                nanocode_trace::warn!(%error, "hand tool discovery failed");
-                return HandTools::default();
-            }
-        };
-        let callbacks = if host.supports_local_tools(session_id) {
+        let definitions = executors.tool_definitions(session_id)?;
+        let callbacks = if executors.supports_local_tools(session_id) {
             let names = definitions
                 .iter()
                 .map(|tool| tool.name().to_owned())
                 .collect();
             let mut callbacks = self.registry.callback_tools(&names);
-            if !host.forwards_mcp(session_id) {
+            if !executors.forwards_mcp(session_id) {
                 callbacks
                     .retain(|tool| tool.definition().name() != nanocode_tools::MCP_DISPATCH_TOOL);
             }
-            if self
-                .executors
-                .as_ref()
-                .and_then(CodeModeExecutors::required_executor)
-                .is_some()
-            {
+            if executors.required_executor().is_some() {
                 callbacks.retain(|tool| tool.brain_owned());
             }
             callbacks
         } else {
             Vec::new()
         };
-        HandTools {
+        Ok(HandTools {
             definitions,
             callbacks,
-        }
+        })
     }
 
-    fn hand_catalog(&self, session_id: &str) -> Option<Arc<Catalog>> {
-        let Placement::Hand(hand) = self.placement(session_id) else {
-            return None;
+    fn known_catalog(&self, session_id: &str) -> Option<Arc<Catalog>> {
+        self.hand_catalog(session_id).unwrap_or_else(|error| {
+            nanocode_trace::warn!(%error, "hand tool discovery failed");
+            Some(self.registry.hand_catalog(Vec::new()))
+        })
+    }
+
+    fn hand_catalog(&self, session_id: &str) -> Result<Option<Arc<Catalog>>, CodeModeHostError> {
+        let Placement::Hand(_) = self.placement(session_id) else {
+            return Ok(None);
         };
         if !self
             .exposure
             .unwrap_or_default()
             .is_available_in_code_mode()
         {
-            return None;
+            return Ok(None);
         }
         let HandTools {
             mut definitions,
             callbacks,
-        } = self.hand_tools(&hand, session_id);
+        } = self.hand_tools(session_id)?;
         definitions.retain(|tool| {
             !self.context.settings.is_tool_hidden(tool.name())
                 && !self
@@ -1060,7 +1095,30 @@ impl NativeToolRuntime {
                     .any(|policy| policy.hidden_host_tool(tool.name()))
         });
         definitions.extend(callbacks.iter().map(|tool| tool.definition()));
-        Some(self.registry.hand_catalog(definitions))
+        Ok(Some(self.registry.hand_catalog(definitions)))
+    }
+
+    fn hand_changed(&self) -> bool {
+        self.executors
+            .as_ref()
+            .is_some_and(|executors| executors.hand_revision() != self.opened_on)
+    }
+
+    fn context_shell(&self) -> Arc<str> {
+        self.executors
+            .as_ref()
+            .and_then(CodeModeExecutors::required_shell)
+            .map_or_else(|| Arc::clone(&self.default_shell_name), Arc::from)
+    }
+
+    fn context_directory(&self) -> Arc<str> {
+        self.executors
+            .as_ref()
+            .and_then(CodeModeExecutors::required_workspace)
+            .map_or_else(
+                || Arc::clone(&self.working_directory),
+                |(directory, _)| Arc::from(directory),
+            )
     }
 
     async fn execute_routed(
@@ -1073,7 +1131,10 @@ impl NativeToolRuntime {
             &self.executors,
             self.ready_placement(&context.session_id).await,
         ) {
-            let tools = self.hand_tools(&hand, &context.session_id).callbacks;
+            let tools = self
+                .hand_tools(&context.session_id)
+                .map(|tools| tools.callbacks)
+                .unwrap_or_default();
             return Ok(executors
                 .execute_on(hand, tools, source, context.as_context(), observer)
                 .await);
@@ -1140,7 +1201,7 @@ impl NativeToolRuntime {
     #[must_use]
     pub fn model_specs(&self, session_id: &str) -> Vec<ToolDefinition> {
         self.specs_for(
-            self.hand_catalog(session_id).as_deref(),
+            self.known_catalog(session_id).as_deref(),
             self.binding(session_id).as_ref().map(|v| v.lines.as_str()),
         )
     }
@@ -1244,7 +1305,7 @@ impl NativeToolRuntime {
         &self,
         session_id: &str,
     ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
-        let hand = self.hand_catalog(session_id);
+        let hand = self.known_catalog(session_id);
         (
             self.specs_for(
                 hand.as_deref(),
@@ -2799,11 +2860,9 @@ mod mcp_forwarding_tests {
             .expect("python spec")
             .description()
             .to_owned();
-        let Placement::Hand(hand) = runtime.placement("session") else {
-            panic!("the session runs on the hand");
-        };
         let callbacks = runtime
-            .hand_tools(&hand, "session")
+            .hand_tools("session")
+            .expect("facts")
             .callbacks
             .iter()
             .map(|tool| tool.definition().name().to_owned())

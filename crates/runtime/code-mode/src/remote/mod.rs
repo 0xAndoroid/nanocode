@@ -592,6 +592,101 @@ pub trait HandToolSelection: Send + Sync + 'static {
     fn allows(&self, session_id: &str, backend: &str, name: &str) -> bool;
 }
 
+fn select_tools(
+    definitions: &[ToolDefinition],
+    selection: Option<&dyn HandToolSelection>,
+    session_id: &str,
+    backend: Option<&str>,
+    brain_web: bool,
+    selects_tools: bool,
+) -> Result<Option<Vec<String>>, CodeModeHostError> {
+    if !brain_web && selection.is_none() {
+        return Ok(None);
+    }
+    let policy = match selection {
+        None => None,
+        Some(selection) => {
+            let backend = backend.ok_or_else(|| {
+                CodeModeHostError::unsent(
+                    "the session has no registered backend; nothing was dispatched",
+                )
+            })?;
+            Some((selection, backend))
+        }
+    };
+    let selected: Vec<String> = definitions
+        .iter()
+        .filter(|definition| {
+            let name = definition.name();
+            !(brain_web && web_tool(name))
+                && policy
+                    .as_ref()
+                    .is_none_or(|(selection, backend)| selection.allows(session_id, backend, name))
+        })
+        .map(|definition| definition.name().to_owned())
+        .collect();
+    if selected.len() == definitions.len() {
+        return Ok(None);
+    }
+    if !selects_tools {
+        return Err(CodeModeHostError::unsent(
+            "this hand does not support tool selection; nothing was dispatched",
+        ));
+    }
+    Ok(Some(selected))
+}
+
+fn selected_definitions(
+    definitions: &[ToolDefinition],
+    selected: Option<&[String]>,
+) -> Vec<ToolDefinition> {
+    definitions
+        .iter()
+        .filter(|definition| {
+            selected.is_none_or(|names| names.iter().any(|name| name == definition.name()))
+        })
+        .cloned()
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct HandFacts {
+    description: HandDescription,
+    definitions: Vec<ToolDefinition>,
+    selection: Option<Arc<dyn HandToolSelection>>,
+    selects_tools: bool,
+    forwards_mcp: bool,
+}
+
+impl HandFacts {
+    #[must_use]
+    pub const fn description(&self) -> &HandDescription {
+        &self.description
+    }
+
+    #[must_use]
+    pub const fn forwards_mcp(&self) -> bool {
+        self.forwards_mcp
+    }
+
+    pub fn tools(
+        &self,
+        session_id: &str,
+        backend: Option<&str>,
+        brain_web: bool,
+    ) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+        let selected = select_tools(
+            &self.definitions,
+            self.selection.as_deref(),
+            session_id,
+            backend,
+            brain_web,
+            self.selects_tools,
+        )?;
+        Ok(selected_definitions(&self.definitions, selected.as_deref()))
+    }
+}
+
 pub struct RemoteCodeModeHost {
     transport: Arc<dyn RemoteTransport>,
     definitions: Vec<ToolDefinition>,
@@ -697,44 +792,17 @@ impl RemoteCodeModeHost {
         let brain_web = self
             .brain_web
             .read(|sessions| sessions.contains(session_id));
-        if !brain_web && self.selection.is_none() {
-            return Ok(None);
-        }
-        let policy = match &self.selection {
-            None => None,
-            Some(selection) => {
-                let backend = self
-                    .backends
-                    .read(|backends| backends.get(session_id).cloned())
-                    .ok_or_else(|| {
-                        CodeModeHostError::unsent(
-                            "the session has no registered backend; nothing was dispatched",
-                        )
-                    })?;
-                Some((selection, backend))
-            }
-        };
-        let selected: Vec<String> = self
-            .definitions
-            .iter()
-            .filter(|definition| {
-                let name = definition.name();
-                !(brain_web && web_tool(name))
-                    && policy.as_ref().is_none_or(|(selection, backend)| {
-                        selection.allows(session_id, backend, name)
-                    })
-            })
-            .map(|definition| definition.name().to_owned())
-            .collect();
-        if selected.len() == self.definitions.len() {
-            return Ok(None);
-        }
-        if !self.transport.supports_tool_selection() {
-            return Err(CodeModeHostError::unsent(
-                "this hand does not support tool selection; nothing was dispatched",
-            ));
-        }
-        Ok(Some(selected))
+        let backend = self
+            .backends
+            .read(|backends| backends.get(session_id).cloned());
+        select_tools(
+            &self.definitions,
+            self.selection.as_deref(),
+            session_id,
+            backend.as_deref(),
+            brain_web,
+            self.transport.supports_tool_selection(),
+        )
     }
 
     async fn run<'a>(
@@ -772,6 +840,15 @@ impl CodeModeHost for RemoteCodeModeHost {
     }
     fn describe(&self) -> Option<HandDescription> {
         self.description.clone()
+    }
+    fn facts(&self) -> Option<HandFacts> {
+        Some(HandFacts {
+            description: self.description.clone()?,
+            definitions: self.definitions.clone(),
+            selection: self.selection.clone(),
+            selects_tools: self.transport.supports_tool_selection(),
+            forwards_mcp: self.forwards_mcp,
+        })
     }
     fn working_directory(&self, _session_id: &str) -> Option<String> {
         self.description.as_ref()?.workspace.clone()
@@ -929,16 +1006,7 @@ impl CodeModeHost for RemoteCodeModeHost {
     }
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
         let selected = self.selected_tools(session_id)?;
-        Ok(self
-            .definitions
-            .iter()
-            .filter(|definition| {
-                selected
-                    .as_ref()
-                    .is_none_or(|names| names.iter().any(|name| name == definition.name()))
-            })
-            .cloned()
-            .collect())
+        Ok(selected_definitions(&self.definitions, selected.as_deref()))
     }
     fn execute<'a>(
         &'a self,

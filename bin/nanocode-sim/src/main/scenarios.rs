@@ -5,6 +5,8 @@ pub(crate) enum Entry {
     ShellStop,
     #[cfg(unix)]
     ShellOutput,
+    #[cfg(unix)]
+    SessionHand,
     ShellMemory,
 }
 
@@ -21,6 +23,8 @@ macro_rules! scenarios {
             ("shell_stop", Entry::ShellStop),
             #[cfg(unix)]
             ("shell_output", Entry::ShellOutput),
+            #[cfg(unix)]
+            ("session_hand", Entry::SessionHand),
             ("shell_memory", Entry::ShellMemory),
         ];
     };

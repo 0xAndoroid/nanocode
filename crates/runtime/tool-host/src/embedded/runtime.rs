@@ -338,6 +338,25 @@ impl EmbeddedToolRuntime {
             .map(|(definitions, _)| definitions)
     }
 
+    pub(crate) fn install_specs(
+        &self,
+        session_id: &str,
+        mcp_description_override: Option<&str>,
+    ) -> Result<Vec<ToolDefinition>, String> {
+        match mcp_description_override {
+            Some(lines) => self
+                .render_contract(session_id, Some(lines))
+                .map(|(specs, _)| specs),
+            None => self.try_model_specs(session_id),
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub const fn hand_changed(&self) -> bool {
+        false
+    }
+
     #[cfg(target_family = "wasm")]
     pub fn render_specs(
         &self,

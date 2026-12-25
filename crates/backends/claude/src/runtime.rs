@@ -270,16 +270,23 @@ impl RuntimeBackend for ClaudeHarness {
                 Some((executors.default_executor()?, executors.clone()))
             }) {
                 Some((name, executors)) => {
-                    let advertised = executors.get(&name).and_then(|hand| hand.describe());
-                    if let Some((directory, _)) = executors.required_workspace() {
-                        let facts = advertised
-                            .as_ref()
-                            .and_then(|hand| hand.environment.clone());
+                    let advertised = executors.hand_description(&name);
+                    let bound = executors.required_executor().is_some();
+                    if bound {
+                        let described = executors.clone();
                         builder = builder.hand_environment(move |_| {
+                            let hand = described.required_hand()?;
                             Some(crate::ClaudeEnvironment::of_hand(
-                                directory.clone(),
-                                facts.clone(),
+                                hand.workspace?,
+                                hand.environment,
                             ))
+                        });
+                        let described = executors.clone();
+                        builder = builder.offered_tools(move |tool| {
+                            !matches!(tool, "WebFetch" | "WebSearch")
+                                || described
+                                    .required_hand()
+                                    .is_some_and(|hand| hand.tools.iter().any(|name| name == tool))
                         });
                     }
                     let context = services.session_context();
@@ -290,9 +297,10 @@ impl RuntimeBackend for ClaudeHarness {
                         if !context.settings.is_tool_hidden(tool)
                             && (!python_only
                                 || command.as_ref().is_some_and(|argv| !argv.is_empty()))
-                            && advertised
-                                .as_ref()
-                                .is_some_and(|hand| hand.tools.iter().any(|t| t == tool))
+                            && (bound
+                                || advertised
+                                    .as_ref()
+                                    .is_some_and(|hand| hand.tools.iter().any(|t| t == tool)))
                             && let Some(definition) = crate::upstream::tool_definition(tool)
                         {
                             let name = name.clone();
@@ -300,7 +308,9 @@ impl RuntimeBackend for ClaudeHarness {
                             builder = builder.tool_with_context(
                                 definition.clone(),
                                 move |input, invocation| {
-                                    let name = name.clone();
+                                    let name = executors
+                                        .required_executor()
+                                        .unwrap_or_else(|| name.clone());
                                     let executors = executors.clone();
                                     async move {
                                         let context =

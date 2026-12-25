@@ -40,7 +40,7 @@ impl Script {
     }
 }
 
-fn anthropic(n: usize, call: Option<(&str, Value)>) -> String {
+pub(crate) fn anthropic(n: usize, call: Option<(&str, Value)>) -> String {
     let (block, delta, stop) = match call {
         Some((name, args)) => (
             json!({"type":"tool_use","id":format!("toolu_probe{n}"),"name":name,"input":{}}),
@@ -62,7 +62,7 @@ fn anthropic(n: usize, call: Option<(&str, Value)>) -> String {
     )
 }
 
-fn gemini(call: Option<(&str, Value)>) -> String {
+pub(crate) fn gemini(call: Option<(&str, Value)>) -> String {
     let part = match call {
         Some((name, args)) => json!({"functionCall":{"name":name,"args":args}}),
         None => json!({"text":"done"}),
@@ -75,7 +75,7 @@ fn gemini(call: Option<(&str, Value)>) -> String {
     format!("data: {chunk}\n\n")
 }
 
-fn responses(n: usize, call: Option<(&str, Value)>) -> String {
+pub(crate) fn responses(n: usize, call: Option<(&str, Value)>) -> String {
     let id = format!("resp_probe{n}");
     let item = match call {
         Some(("tool_search", args)) => json!({

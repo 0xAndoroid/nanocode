@@ -1,5 +1,5 @@
 mod services;
-mod wire;
+pub(crate) mod wire;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 

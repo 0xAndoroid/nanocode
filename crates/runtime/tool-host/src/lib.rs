@@ -150,7 +150,7 @@ impl runtime::ToolRuntime {
                 .find_map(|p| p.stage_compaction_description(session_id))
         {
             let staged = stage.await?;
-            let specs = self.render_specs(session_id, Some(&staged.lines))?;
+            let specs = self.install_specs(session_id, Some(&staged.lines))?;
             return Ok(CompactionModelSpecs {
                 specs,
                 staged: Some(staged),
@@ -159,7 +159,7 @@ impl runtime::ToolRuntime {
         #[cfg(target_family = "wasm")]
         let _ = transient;
         Ok(CompactionModelSpecs {
-            specs: self.try_model_specs(session_id)?,
+            specs: self.install_specs(session_id, None)?,
             staged: None,
         })
     }

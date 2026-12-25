@@ -129,17 +129,10 @@ enum Keep {
 impl Session {
     pub async fn open(mut options: OpenOptions) -> Result<Self, Error> {
         let context = options.take_context()?;
-        Self::open_in(
-            context,
-            options,
-            #[cfg(test)]
-            None,
-        )
-        .await
+        Self::open_in(context, options, None).await
     }
 
-    #[cfg(test)]
-    async fn open_with_clients(
+    pub(crate) async fn open_with_clients(
         mut options: OpenOptions,
         clients: host::EmbedClients,
     ) -> Result<Self, Error> {
@@ -150,7 +143,7 @@ impl Session {
     async fn open_in(
         context: Arc<SessionContext>,
         options: OpenOptions,
-        #[cfg(test)] clients_override: Option<host::EmbedClients>,
+        clients: Option<host::EmbedClients>,
     ) -> Result<Self, Error> {
         let model = options.selection()?;
         let (store, gates) = host::open_gate_store(&options.home, &model, true).await?;
@@ -160,22 +153,17 @@ impl Session {
             return Err(Error::SessionNotFound);
         }
         let prepare_context = Arc::clone(&context);
-        let plan = nanocode_platform::spawn_blocking(move || {
+        let mut plan = nanocode_platform::spawn_blocking(move || {
             options.prepare(prepare_context, model, store, gates)
         })
         .await
         .map_err(host::Error::from)??;
-        #[cfg(test)]
-        let plan = {
-            let mut plan = plan;
-            if let Some(clients) = clients_override {
-                plan.config.clients = match plan.config.clients.mcp() {
-                    Some(dispatch) => clients.mcp_dispatch(dispatch.clone()),
-                    None => clients,
-                };
-            }
-            plan
-        };
+        if let Some(clients) = clients {
+            plan.config.clients = match plan.config.clients.mcp() {
+                Some(dispatch) => clients.mcp_dispatch(dispatch.clone()),
+                None => clients,
+            };
+        }
         let host = EmbedHost::build_inner(
             plan.config,
             &plan.model,
@@ -206,6 +194,16 @@ impl Session {
                 Err(error.into())
             }
         }
+    }
+
+    pub(crate) fn hand_connected(&self) -> bool {
+        !self
+            .host
+            .runtime
+            .runner_pool()
+            .code_mode_executors()
+            .names()
+            .is_empty()
     }
 
     #[must_use]

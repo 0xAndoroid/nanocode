@@ -25,6 +25,7 @@ pub enum Mutation {
     BeginTurnKeepsPreempt,
     ContextStepRepeated,
     ContextStepWindowIgnored,
+    InstallWithoutHandFacts,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

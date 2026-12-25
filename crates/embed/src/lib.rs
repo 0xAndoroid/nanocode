@@ -9,6 +9,8 @@ pub mod identity;
 pub mod login;
 pub mod models;
 pub mod quota;
+#[doc(hidden)]
+pub mod sim;
 
 pub mod tools {
     pub use nanocode_tool_contracts::*;

@@ -8,7 +8,7 @@ use nanocode_sync::Atom;
 
 use serde_json::{Value, json};
 
-use super::{HandDescription, HandPermission};
+use super::{HandDescription, HandEnvironment, HandFacts, HandPermission};
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     embedded::{
@@ -185,18 +185,18 @@ struct State {
     selections: nanocode_sync::Map<Box<str>, SessionSelection>,
     default: Option<Arc<str>>,
     required: Option<Arc<Replacement>>,
+    revision: u64,
     fallback: Option<Arc<str>>,
     awaiting: bool,
     sessions: nanocode_sync::Map<Box<str>, Session>,
     authorizer: Option<Arc<dyn HandAuthorizer>>,
 }
 
-#[derive(PartialEq, Eq)]
 struct Replacement {
     name: Arc<str>,
     advertised: Option<Arc<str>>,
     workspace: String,
-    platform: Option<String>,
+    facts: HandFacts,
 }
 
 impl Replacement {
@@ -205,12 +205,14 @@ impl Replacement {
         advertised: Option<&str>,
         host: &dyn CodeModeHost,
     ) -> Result<Self, CodeModeHostError> {
-        let hand = host
-            .describe()
-            .filter(|hand| !hand.tools_only && host.runs_cells())
+        let facts = host
+            .facts()
+            .filter(|facts| !facts.description().tools_only && host.runs_cells())
             .ok_or_else(|| CodeModeHostError::unsent("replacement hand must run Code Mode"))?;
-        let workspace = hand
+        let workspace = facts
+            .description()
             .workspace
+            .clone()
             .filter(|path| !path.trim().is_empty())
             .ok_or_else(|| {
                 CodeModeHostError::unsent("replacement hand must advertise its workspace")
@@ -219,8 +221,24 @@ impl Replacement {
             name,
             advertised: advertised.map(Arc::from),
             workspace,
-            platform: hand.environment.and_then(|facts| facts.platform),
+            facts,
         })
+    }
+
+    const fn environment(&self) -> Option<&HandEnvironment> {
+        self.facts.description().environment.as_ref()
+    }
+
+    fn platform(&self) -> Option<&str> {
+        self.environment()?.platform.as_deref()
+    }
+
+    fn same_hand(&self, other: &Self) -> bool {
+        self.name == other.name && self.advertised == other.advertised && self.same_place(other)
+    }
+
+    fn same_place(&self, other: &Self) -> bool {
+        self.workspace == other.workspace && self.platform() == other.platform()
     }
 }
 
@@ -889,14 +907,17 @@ impl CodeModeExecutors {
         let previous = self
             .state
             .try_update(|state| {
-                if let Some(required) = &state.required {
-                    if (replace || required.name == name)
-                        && binding.as_deref() != Some(required.as_ref())
-                    {
-                        return None;
-                    }
-                } else if let Some(binding) = &binding {
+                if let Some(required) = &state.required
+                    && (replace || required.name == name)
+                    && !binding
+                        .as_deref()
+                        .is_some_and(|binding| binding.same_hand(required))
+                {
+                    return None;
+                }
+                if let Some(binding) = &binding {
                     state.required = Some(Arc::clone(binding));
+                    state.revision += 1;
                 }
                 let previous = state.executors.insert(Arc::clone(&name), Arc::clone(&host));
                 if previous.is_some() {
@@ -1288,20 +1309,49 @@ impl CodeModeExecutors {
             .replacement()
             .await
             .ok_or_else(|| CodeModeHostError::unsent("no replacement hand connected"))?;
-        let current = self.state.read(|state| {
-            state
-                .required
-                .as_ref()
-                .is_some_and(|binding| binding.name == name)
-                && state
-                    .executors
-                    .get(&name)
-                    .is_some_and(|current| Arc::ptr_eq(current, &host))
-        });
-        if !current {
-            return Err(disconnected(&name));
+        self.state
+            .read(|state| {
+                let binding = state.required.as_ref().filter(|binding| {
+                    binding.name == name
+                        && state
+                            .executors
+                            .get(&name)
+                            .is_some_and(|current| Arc::ptr_eq(current, &host))
+                })?;
+                Some(binding.facts.description().clone())
+            })
+            .ok_or_else(|| disconnected(&name))
+    }
+
+    fn binding(&self) -> Option<Arc<Replacement>> {
+        if crate::sim::mutated(crate::sim::Mutation::HandFactsFromHost) {
+            return None;
         }
-        host.describe().ok_or_else(|| disconnected(&name))
+        self.state.read(|state| state.required.clone())
+    }
+
+    #[must_use]
+    pub fn hand_revision(&self) -> Option<u64> {
+        self.state
+            .read(|state| state.required.is_some().then_some(state.revision))
+    }
+
+    #[must_use]
+    pub fn required_shell(&self) -> Option<String> {
+        self.binding()?.environment()?.shell.clone()
+    }
+
+    #[must_use]
+    pub fn required_hand(&self) -> Option<HandDescription> {
+        Some(self.binding()?.facts.description().clone())
+    }
+
+    #[must_use]
+    pub fn hand_description(&self, name: &str) -> Option<HandDescription> {
+        match self.binding().filter(|binding| *binding.name == *name) {
+            Some(binding) => Some(binding.facts.description().clone()),
+            None => self.get(name)?.describe(),
+        }
     }
 
     #[must_use]
@@ -1318,7 +1368,10 @@ impl CodeModeExecutors {
     pub fn required_workspace(&self) -> Option<(String, Option<String>)> {
         self.state.read(|state| {
             let binding = state.required.as_ref()?;
-            Some((binding.workspace.clone(), binding.platform.clone()))
+            Some((
+                binding.workspace.clone(),
+                binding.platform().map(str::to_owned),
+            ))
         })
     }
 
@@ -1654,6 +1707,9 @@ impl CodeModeHost for CodeModeExecutors {
     }
 
     fn working_directory(&self, session_id: &str) -> Option<String> {
+        if let Some(binding) = self.binding() {
+            return Some(binding.workspace.clone());
+        }
         match self.read(session_id, |state| state.placement(session_id)) {
             Placement::Hand(HandRoute {
                 host: Some(host), ..
@@ -1663,6 +1719,9 @@ impl CodeModeHost for CodeModeExecutors {
     }
 
     fn shell(&self, session_id: &str) -> Option<String> {
+        if let Some(binding) = self.binding() {
+            return binding.environment()?.shell.clone();
+        }
         match self.read(session_id, |state| state.placement(session_id)) {
             Placement::Hand(HandRoute {
                 host: Some(host), ..
@@ -1671,7 +1730,10 @@ impl CodeModeHost for CodeModeExecutors {
         }
     }
 
-    fn environment(&self, session_id: &str) -> Option<super::HandEnvironment> {
+    fn environment(&self, session_id: &str) -> Option<HandEnvironment> {
+        if let Some(binding) = self.binding() {
+            return binding.environment().cloned();
+        }
         match self.read(session_id, |state| state.placement(session_id)) {
             Placement::Hand(HandRoute {
                 host: Some(host), ..
@@ -1681,6 +1743,9 @@ impl CodeModeHost for CodeModeExecutors {
     }
 
     fn supports_local_tools(&self, session_id: &str) -> bool {
+        if self.binding().is_some() {
+            return true;
+        }
         match self.placement(session_id) {
             Placement::Hand(HandRoute {
                 host: Some(host), ..
@@ -1690,6 +1755,9 @@ impl CodeModeHost for CodeModeExecutors {
     }
 
     fn forwards_mcp(&self, session_id: &str) -> bool {
+        if let Some(binding) = self.binding() {
+            return binding.facts.forwards_mcp();
+        }
         match self.placement(session_id) {
             Placement::Hand(HandRoute {
                 host: Some(host), ..
@@ -1710,6 +1778,14 @@ impl CodeModeHost for CodeModeExecutors {
     }
 
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+        if let Some(binding) = self.binding() {
+            let (backend, brain_web) = self.read(session_id, |state| {
+                (state.backend(session_id), state.brain_web(session_id))
+            });
+            return binding
+                .facts
+                .tools(session_id, backend.as_deref(), brain_web);
+        }
         match self.placement(session_id) {
             Placement::Hand(HandRoute {
                 host: Some(host), ..

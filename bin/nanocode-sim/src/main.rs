@@ -96,6 +96,8 @@ mod scope;
 mod scripted;
 mod secrets;
 mod server;
+#[cfg(unix)]
+mod sessionhand;
 mod shard_pack;
 mod shellmemory;
 #[cfg(unix)]
@@ -1546,6 +1548,7 @@ fn mutations() -> ExitCode {
             "shell_output",
             "hide_prompt|hold_line|background_stripped".to_owned(),
         );
+        add("session_hand", sessionhand::names());
     }
     add("shell_memory", "own_budget".to_owned());
     #[cfg(target_os = "linux")]
@@ -2427,6 +2430,10 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     if selected(Entry::ShellOutput) {
         return shelloutput::run(&args);
+    }
+    #[cfg(unix)]
+    if selected(Entry::SessionHand) {
+        return sessionhand::run(&args);
     }
     if selected(Entry::ShellMemory) {
         return shellmemory::run_scenario(&args);

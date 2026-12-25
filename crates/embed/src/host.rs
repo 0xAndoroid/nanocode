@@ -826,15 +826,19 @@ fn claude_environment(hand: &nanocode::HandDescription) -> nanocode::claude::Cla
     environment
 }
 
-fn codex_environment(hand: &nanocode::HandDescription) -> nanocode::agent::ExecutionEnvironment {
+fn codex_environment(
+    hand: &nanocode::HandDescription,
+    bound: bool,
+) -> nanocode::agent::ExecutionEnvironment {
     let mut environment = nanocode::agent::ExecutionEnvironment::local();
     if let Some(directory) = &hand.workspace {
         environment = environment.working_directory(directory.as_str());
     }
-    if let Some(shell) = hand
-        .environment
-        .as_ref()
-        .and_then(|described| described.shell.as_deref())
+    if !bound
+        && let Some(shell) = hand
+            .environment
+            .as_ref()
+            .and_then(|described| described.shell.as_deref())
     {
         environment = environment.shell(shell);
     }
@@ -902,6 +906,7 @@ impl EmbedHost {
         }
         let hand = Arc::new(nanocode_sync::Atom::new(None::<nanocode::HandDescription>));
         let described = Arc::clone(&hand);
+        let bound = config.replace;
         let codex_direct = config.codex_direct;
         let skip_finish_check = config.skip_finish_check;
         let no_reasoning_replay = config.no_reasoning_replay;
@@ -1025,7 +1030,7 @@ impl EmbedHost {
                         builder
                     };
                     Ok(match &*described.get() {
-                        Some(hand) => builder.execution_environment(codex_environment(hand)),
+                        Some(hand) => builder.execution_environment(codex_environment(hand, bound)),
                         None => builder,
                     })
                 });

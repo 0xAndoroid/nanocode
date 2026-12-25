@@ -1159,6 +1159,7 @@ pub fn default_auto_compact_token_limit(model: &str) -> u64 {
 
 type WorkspaceResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
 type HandEnvironmentResolver = Arc<dyn Fn(&str) -> Option<crate::ClaudeEnvironment> + Send + Sync>;
+type OfferedTools = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type SubagentTypeResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type ChildWorkspaceInit = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
 
@@ -1202,6 +1203,7 @@ pub struct ClaudeBuilder {
     workspace: String,
     workspace_resolver: Option<WorkspaceResolver>,
     hand_environment: Option<HandEnvironmentResolver>,
+    offered_tools: Option<OfferedTools>,
     child_workspace_init: Option<ChildWorkspaceInit>,
     system_resolver: Option<WorkspaceResolver>,
     tools: Vec<(ToolDefinition, Handler)>,
@@ -1327,6 +1329,7 @@ impl ClaudeBuilder {
             workspace: String::new(),
             workspace_resolver: None,
             hand_environment: None,
+            offered_tools: None,
             child_workspace_init: None,
             system_resolver: None,
             tools: Vec::new(),
@@ -1845,6 +1848,15 @@ impl ClaudeBuilder {
         F: Fn(&str) -> Option<crate::ClaudeEnvironment> + Send + Sync + 'static,
     {
         self.hand_environment = Some(Arc::new(resolver));
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn offered_tools<F>(mut self, offered: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.offered_tools = Some(Arc::new(offered));
         self
     }
 
@@ -4626,6 +4638,7 @@ struct State {
     workspace: String,
     workspace_resolver: Option<WorkspaceResolver>,
     hand_environment: Option<HandEnvironmentResolver>,
+    offered_tools: Option<OfferedTools>,
     child_workspace_init: Option<ChildWorkspaceInit>,
     system_resolver: Option<WorkspaceResolver>,
     host_context: Option<Arc<str>>,
@@ -8175,8 +8188,14 @@ impl State {
         }
     }
     fn fresh_tools(&self) -> Vec<ClaudeToolSpec> {
-        self.tools
+        let mut tools = self
+            .tools
             .iter()
+            .filter(|tool| {
+                self.offered_tools
+                    .as_ref()
+                    .is_none_or(|offered| offered(&tool.name))
+            })
             .cloned()
             .chain(
                 self.dynamic_catalog()
@@ -8191,7 +8210,16 @@ impl State {
                     .cloned()
                     .map(ClaudeToolSpec::Server),
             )
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(runtime) = self
+            .tool_runtime
+            .as_ref()
+            .filter(|runtime| runtime.hand_changed())
+            && let Some(python) = Self::python_tool(&mut tools)
+        {
+            Self::render_python(python, &runtime.model_specs(&self.session_id));
+        }
+        tools
     }
     fn pinned_dynamic_catalog(&self, cursor: &Cursor) -> Result<DynamicCatalog> {
         let mut catalog = self.dynamic_catalog();
