@@ -579,11 +579,9 @@ impl Inner {
             return Ok(false);
         };
         let intended = self.intended(call_id).await?;
-        let redispatches = facts.keeps_only_facts()
-            && crate::sim::mutated(crate::sim::Mutation::FactsRedispatches);
         Ok(match intended {
             Some(false) => true,
-            Some(true) => facts.proves_undispatched() || redispatches,
+            Some(true) => facts.proves_undispatched(),
             None => false,
         })
     }

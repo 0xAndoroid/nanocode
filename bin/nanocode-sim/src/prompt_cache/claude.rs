@@ -64,6 +64,7 @@ struct CapturedRequest {
 enum ScriptedReply {
     Sse { status: u16, body: String },
     Hang,
+    Delayed(Duration, u16, String),
 }
 
 struct MockTransport {
@@ -127,8 +128,11 @@ impl HttpTransport for TransportHandle {
         };
         let clock = Arc::clone(&self.0.clock);
         Box::pin(async move {
+            if let ScriptedReply::Delayed(delay, ..) = &reply {
+                clock.sleep(*delay).await;
+            }
             match reply {
-                ScriptedReply::Sse { status, body } => {
+                ScriptedReply::Sse { status, body } | ScriptedReply::Delayed(_, status, body) => {
                     let status_code = nanocode_http::types::StatusCode::from_u16(status)
                         .unwrap_or(nanocode_http::types::StatusCode::OK);
                     let mut headers = nanocode_http::header::HeaderMap::new();
@@ -304,16 +308,19 @@ fn sse_tool_use(
     tool_name: &str,
     input: &Value,
 ) -> String {
-    sse_tool_uses(msg_id, model, thinking, &[call_id], tool_name, input)
+    sse_tool_uses(
+        msg_id,
+        model,
+        thinking,
+        &[(call_id, tool_name, input.clone())],
+    )
 }
 
 fn sse_tool_uses(
     msg_id: &str,
     model: &str,
     thinking: Option<(&str, &str)>,
-    call_ids: &[&str],
-    tool_name: &str,
-    input: &Value,
+    calls: &[(&str, &str, Value)],
 ) -> String {
     let start = json!({
         "type": "message_start",
@@ -355,9 +362,13 @@ fn sse_tool_uses(
         ));
         next_index += 1;
     }
-    let input_json = input.to_string();
-    for (index, call_id) in (next_index..).zip(call_ids) {
-        out.push_str(&sse_tool_block(index, call_id, tool_name, &input_json));
+    for (index, (call_id, tool_name, input)) in (next_index..).zip(calls) {
+        out.push_str(&sse_tool_block(
+            index,
+            call_id,
+            tool_name,
+            &input.to_string(),
+        ));
     }
     let msg_delta = json!({
         "type": "message_delta",
@@ -3740,14 +3751,14 @@ fn check_media_recovery(seed: u64, png: &str, pdf: &str, digest: &mut u64) -> Re
     Ok(())
 }
 
-pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String> {
+fn noise_media(seed: u64, label: &str) -> Result<(String, String), String> {
     use nanocode_sys::base64::STANDARD;
     use nanocode_tool_host::image::{Image, Pixels, encode_png};
-    let mut rng = Rng::derive(seed, "tool_media");
+    let mut rng = Rng::derive(seed, label);
     let rgb = (0..256 * 256 * 3)
         .map(|_| rng.draw().to_le_bytes()[0])
         .collect();
-    let image = Image::new(256, 256, Pixels::Rgb8(rgb)).ok_or("invalid tool image")?;
+    let image = Image::new(256, 256, Pixels::Rgb8(rgb)).ok_or("invalid noise image")?;
     let png = STANDARD.encode(encode_png(&image));
     let pdf = STANDARD.encode(
         format!(
@@ -3756,6 +3767,11 @@ pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String
         )
         .as_bytes(),
     );
+    Ok((png, pdf))
+}
+
+pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String> {
+    let (png, pdf) = noise_media(seed, "tool_media")?;
     let small = TINY_PNG_DATA_URL.split_once(',').ok_or("missing PNG")?.1;
     let failures = [
         check_media_loop(seed, small),

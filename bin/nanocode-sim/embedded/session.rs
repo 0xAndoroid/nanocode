@@ -287,19 +287,7 @@ fn main() -> io::Result<()> {
     let case = env::args_os()
         .nth(1)
         .ok_or_else(|| io::Error::other("missing scenario"))?;
-    let mut config: Case = serde_json::from_slice(&fs::read(case)?)?;
-    if let Some(mutation) = env::args().nth(2) {
-        match mutation.as_str() {
-            "cancel_after_tools" => {
-                if matches!(config.interrupt, Interrupt::EndAfterTools) {
-                    config.interrupt = Interrupt::Cancel;
-                }
-            }
-            "no_deadline" => config.settings.tool_timeout_max_ms = None,
-            "drop_cache_ttl" => config.cache_ttl = None,
-            _ => return Err(io::Error::other("unknown scenario mutation")),
-        }
-    }
+    let config: Case = serde_json::from_slice(&fs::read(case)?)?;
     nanocode_executor::Builder::new_current_thread()
         .enable_all()
         .build()?

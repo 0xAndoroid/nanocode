@@ -113,18 +113,17 @@ async fn session(
     reopen: bool,
     stop: Stop,
 ) -> Result<Vec<CapturedRequest>, String> {
-    let calls: &[&str] = if matches!(stop, Stop::CancelPending) {
-        &[CALL, SECOND]
-    } else {
-        &[CALL]
-    };
+    let mut calls = vec![(CALL, TOOL, json!({}))];
+    if matches!(stop, Stop::CancelPending) {
+        calls.push((SECOND, TOOL, json!({})));
+    }
     let mut fixture = Fixture {
         gates: Arc::new(MemoryGates::new()),
         transport: MockTransport::scripted(
             clock,
             vec![ScriptedReply::Sse {
                 status: 200,
-                body: sse_tool_uses("msg_cd", MODEL_SONNET, None, calls, TOOL, &json!({})),
+                body: sse_tool_uses("msg_cd", MODEL_SONNET, None, &calls),
             }],
         ),
         directory: Arc::new(Atom::new(INITIAL.into())),

@@ -32,7 +32,6 @@ pub enum Mutation {
     TranscriptRewritten,
     FactsResumeExecutes,
     FactsTurnUnseeded,
-    FactsRedispatches,
     FactsQueuedAbandonSkipped,
     FactsQueuedResultIgnored,
     FactsRoundUnreplayed,

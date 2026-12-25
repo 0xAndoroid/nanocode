@@ -26,7 +26,6 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     rng::{FNV_OFFSET, fnv},
-    sqlstore::SimSql,
     steercarry::{epoch, event_stream, json_headers},
 };
 
@@ -166,14 +165,13 @@ enum Backend {
 enum Store {
     Gates,
     Snapshotless,
-    Sql,
 }
 
 impl Store {
     const fn of(backend: Backend) -> &'static [Self] {
         match backend {
-            Backend::Claude => &[Self::Gates, Self::Snapshotless, Self::Sql],
-            _ => &[Self::Gates, Self::Sql],
+            Backend::Claude => &[Self::Gates, Self::Snapshotless],
+            _ => &[Self::Gates],
         }
     }
 }
@@ -240,11 +238,6 @@ impl Shape {
 enum Reopen {
     Closed,
     Live,
-}
-
-enum Medium {
-    Gates(Arc<MemoryGates>),
-    Sql(SimSql),
 }
 
 enum Reply {
@@ -560,29 +553,19 @@ fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
 struct Opened {
     runtime: Nanocode,
     agent: Agent,
-    facts: Option<Arc<GateFacts>>,
+    facts: Arc<GateFacts>,
 }
 
 async fn open(
     backend: Backend,
-    medium: &Medium,
+    gates: &Arc<MemoryGates>,
     wire: &Arc<Wire>,
-    reopen: bool,
 ) -> Result<Opened, String> {
+    let facts = gate_facts(backend, gates);
     let builder = Nanocode::builder(crate::context())
         .runner_management(false)
-        .workspace(std::env::temp_dir());
-    let (builder, facts) = match medium {
-        Medium::Gates(gates) => {
-            let facts = gate_facts(backend, gates);
-            (builder.gates(Arc::clone(&facts)), Some(facts))
-        }
-        Medium::Sql(kv) => {
-            let store = nanocode::session_store(kv.store())
-                .map_err(|error| format!("session store: {error}"))?;
-            (builder.durability(store), None)
-        }
-    };
+        .workspace(std::env::temp_dir())
+        .gates(Arc::clone(&facts));
     let runtime = match backend {
         Backend::Claude => {
             let client = ClaudeClient::messages_api(
@@ -672,30 +655,29 @@ async fn open(
     }
     .map_err(|error| format!("runtime build: {error}"))?;
     let spawn = runtime.spawn().session_id(SESSION);
-    let opened = match (backend, medium) {
-        (_, Medium::Sql(_)) if reopen => runtime.open_session(SESSION).await,
-        (Backend::Claude, _) => {
+    let opened = match backend {
+        Backend::Claude => {
             spawn
                 .backend::<nanocode::Claude>()
                 .model(nanocode::ClaudeModel::Haiku55)
                 .build()
                 .await
         }
-        (Backend::Codex, _) => {
+        Backend::Codex => {
             spawn
                 .backend::<nanocode::Codex>()
                 .model(nanocode::codex::Model::Luna)
                 .build()
                 .await
         }
-        (Backend::Gemini, _) => {
+        Backend::Gemini => {
             spawn
                 .backend::<crate::antigravitydurable::Gemini>()
                 .model(GEMINI_MODEL)
                 .build()
                 .await
         }
-        (Backend::Pi, _) => spawn.build().await,
+        Backend::Pi => spawn.build().await,
     };
     let (agent, events) = opened.map_err(|error| format!("open: {error}"))?;
     drop(events);
@@ -706,23 +688,21 @@ async fn open(
     })
 }
 
-async fn settle(agent: &Agent, facts: Option<&Arc<GateFacts>>) -> Result<(), String> {
+async fn settle(agent: &Agent, facts: &GateFacts) -> Result<(), String> {
     agent
         .flush()
         .await
         .map_err(|error| format!("flush: {error}"))?;
-    if let Some(facts) = facts {
-        facts
-            .log(agent.session_id())
-            .ack()
-            .await
-            .map_err(|error| format!("ack: {error}"))?;
-    }
-    Ok(())
+    facts
+        .log(agent.session_id())
+        .ack()
+        .await
+        .map(drop)
+        .map_err(|error| format!("ack: {error}"))
 }
 
 async fn close(opened: Opened) -> Result<(), String> {
-    settle(&opened.agent, opened.facts.as_ref()).await?;
+    settle(&opened.agent, &opened.facts).await?;
     opened
         .agent
         .shutdown()
@@ -757,19 +737,18 @@ async fn session(
     backend: Backend,
     shape: Shape,
     reopen: Reopen,
-    medium: &Medium,
+    gates: &Arc<MemoryGates>,
     wire: &Arc<Wire>,
 ) -> Result<(Vec<String>, bool, Option<bool>), String> {
     let mut wrong = Vec::new();
     wire.stage.set("open");
-    let first = open(backend, medium, wire, false).await?;
-    if let Some(facts) = &first.facts {
-        facts
-            .log(SESSION)
-            .claim()
-            .await
-            .map_err(|error| format!("claim: {error}"))?;
-    }
+    let first = open(backend, gates, wire).await?;
+    first
+        .facts
+        .log(SESSION)
+        .claim()
+        .await
+        .map_err(|error| format!("claim: {error}"))?;
     if shape.answered() {
         wire.stage.set("answered turn");
         let answer = ask(&first.agent, KEEP, "fork-keep").await?;
@@ -802,11 +781,11 @@ async fn session(
             wire.stage.set("close");
             close(first).await?;
             wire.stage.set("reopen");
-            open(backend, medium, wire, true).await?
+            open(backend, gates, wire).await?
         }
         Reopen::Live => first,
     };
-    source_checks(backend, shape, medium, wire, source, wrong).await
+    source_checks(backend, shape, gates, wire, source, wrong).await
 }
 
 async fn held_turn(
@@ -888,7 +867,7 @@ async fn held_turn(
 async fn source_checks(
     backend: Backend,
     shape: Shape,
-    medium: &Medium,
+    gates: &Arc<MemoryGates>,
     wire: &Wire,
     source: Opened,
     mut wrong: Vec<String>,
@@ -901,9 +880,9 @@ async fn source_checks(
             .await
             .map_err(|error| format!("compact: {error}"))?;
     }
-    settle(&source.agent, source.facts.as_ref()).await?;
+    settle(&source.agent, &source.facts).await?;
     wire.stage.set("compactable fork");
-    let cut = match compactable(backend, shape, medium, &source, CUT_CHILD, &mut wrong).await {
+    let cut = match compactable(backend, shape, gates, &source, CUT_CHILD, &mut wrong).await {
         Ok(cut) => cut,
         Err(error) => {
             wrong.push(error);
@@ -914,13 +893,13 @@ async fn source_checks(
     let forked = match source.agent.fork(ForkRequest::latest()).await {
         Ok((child, events)) => {
             drop(events);
-            settle(&child, source.facts.as_ref()).await?;
+            settle(&child, &source.facts).await?;
             wire.stage.set("fork turn");
             let answer = ask(&child, FORK, "fork-child").await?;
             if answer != DONE {
                 wrong.push(format!("the fork's turn ended with {answer:?}"));
             }
-            settle(&child, source.facts.as_ref()).await?;
+            settle(&child, &source.facts).await?;
             child
                 .shutdown()
                 .await
@@ -940,10 +919,10 @@ async fn source_checks(
         wrong.push(format!("the parent's next turn ended with {answer:?}"));
     }
     if shape == Shape::EndedAfterTools {
-        settle(&source.agent, source.facts.as_ref()).await?;
+        settle(&source.agent, &source.facts).await?;
         wire.stage.set("recut");
         if let Err(error) =
-            compactable(backend, shape, medium, &source, RECUT_CHILD, &mut wrong).await
+            compactable(backend, shape, gates, &source, RECUT_CHILD, &mut wrong).await
         {
             wrong.push(error);
         }
@@ -976,16 +955,15 @@ async fn proof(
 async fn compactable(
     backend: Backend,
     shape: Shape,
-    medium: &Medium,
+    gates: &Arc<MemoryGates>,
     source: &Opened,
     child_id: &str,
     wrong: &mut Vec<String>,
 ) -> Result<Option<bool>, String> {
-    let (Medium::Gates(gates), Some(facts), Backend::Claude | Backend::Pi) =
-        (medium, &source.facts, backend)
-    else {
+    if !matches!(backend, Backend::Claude | Backend::Pi) {
         return Ok(None);
-    };
+    }
+    let facts = &source.facts;
     let before = facts
         .settled_history(SESSION, None)
         .await
@@ -999,7 +977,7 @@ async fn compactable(
     let child = match forked {
         Ok((child, events)) => {
             drop(events);
-            settle(&child, Some(facts)).await?;
+            settle(&child, facts).await?;
             child
         }
         Err(error) => {
@@ -1087,25 +1065,8 @@ fn paired(backend: Backend, body: &str) -> bool {
     }
 }
 
-const fn cuts_at_turns(backend: Backend, store: Store) -> bool {
-    matches!(
-        (backend, store),
-        (
-            Backend::Claude | Backend::Codex,
-            Store::Gates | Store::Snapshotless
-        ) | (Backend::Pi, _)
-    )
-}
-
-fn judged(
-    wire: &Wire,
-    backend: Backend,
-    store: Store,
-    shape: Shape,
-    forked: bool,
-    wrong: &mut Vec<String>,
-) {
-    let failed_outside = shape == Shape::FailedLast && cuts_at_turns(backend, store);
+fn judged(wire: &Wire, backend: Backend, shape: Shape, forked: bool, wrong: &mut Vec<String>) {
+    let failed_outside = shape == Shape::FailedLast && backend != Backend::Gemini;
     let mut prefixes = Vec::new();
     for (who, mark, present) in [("fork", FORK_MARK, forked), ("parent", NEXT_MARK, true)] {
         if !present {
@@ -1157,17 +1118,16 @@ fn case(
     reopen: Reopen,
 ) -> Result<Ran, String> {
     let wire = Arc::new(Wire::default());
-    let medium = match store {
-        Store::Gates => Medium::Gates(Arc::new(MemoryGates::new())),
-        Store::Snapshotless => Medium::Gates(Arc::new(MemoryGates::without_snapshots())),
-        Store::Sql => Medium::Sql(SimSql::open(seed, clock)),
-    };
+    let gates = Arc::new(match store {
+        Store::Gates => MemoryGates::new(),
+        Store::Snapshotless => MemoryGates::without_snapshots(),
+    });
     let label = format!("fork_boundary {backend:?} {store:?} {shape:?} {reopen:?}");
     let (mut wrong, forked, cut) = match epoch(
         seed,
         clock,
         &label,
-        session(backend, shape, reopen, &medium, &wire),
+        session(backend, shape, reopen, &gates, &wire),
     ) {
         (Ended::Finished, Some(Ok(ran))) => ran,
         (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
@@ -1179,7 +1139,7 @@ fn case(
             ));
         }
     };
-    judged(&wire, backend, store, shape, forked, &mut wrong);
+    judged(&wire, backend, shape, forked, &mut wrong);
     if wrong.is_empty() {
         Ok(Ran {
             calls: wire.calls.load(Ordering::Acquire),

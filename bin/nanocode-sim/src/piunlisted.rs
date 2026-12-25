@@ -226,42 +226,20 @@ impl Wire {
 }
 
 fn stream(id: &str, blocks: &[Value], stop: &str) -> String {
-    let mut list = vec![(
-        "message_start",
-        json!({"type":"message_start","message":{"id":format!("msg_{id}"),"type":"message","role":"assistant","model":PI_MODEL,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
-    )];
-    for (index, block) in blocks.iter().enumerate() {
-        let (start, delta) = match block["type"].as_str() {
+    let blocks = blocks
+        .iter()
+        .map(|block| match block["type"].as_str() {
             Some("tool_use") => (
                 block.clone(),
-                json!({"type": "input_json_delta", "partial_json": "{}"}),
+                vec![json!({"type": "input_json_delta", "partial_json": "{}"})],
             ),
             _ => (
                 json!({"type": "text", "text": ""}),
-                json!({"type": "text_delta", "text": block["text"]}),
+                vec![json!({"type": "text_delta", "text": block["text"]})],
             ),
-        };
-        list.push((
-            "content_block_start",
-            json!({"type":"content_block_start","index":index,"content_block":start}),
-        ));
-        list.push((
-            "content_block_delta",
-            json!({"type":"content_block_delta","index":index,"delta":delta}),
-        ));
-        list.push((
-            "content_block_stop",
-            json!({"type":"content_block_stop","index":index}),
-        ));
-    }
-    list.push((
-        "message_delta",
-        json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":1}}),
-    ));
-    list.push(("message_stop", json!({"type":"message_stop"})));
-    list.into_iter()
-        .map(|(name, event)| format!("event: {name}\ndata: {event}\n\n"))
-        .collect()
+        })
+        .collect::<Vec<_>>();
+    crate::cross_provider_parity::anthropic_reply(&format!("msg_{id}"), PI_MODEL, &blocks, stop, 1)
 }
 
 fn results(body: &str) -> Vec<Value> {

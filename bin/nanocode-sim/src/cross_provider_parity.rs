@@ -2920,6 +2920,88 @@ async fn check_codex_anthropic_headless_refusal_recovery(
     Ok(digest)
 }
 
+pub(crate) fn anthropic_reply(
+    id: &str,
+    model: &str,
+    blocks: &[(Value, Vec<Value>)],
+    stop: &str,
+    output_tokens: u64,
+) -> String {
+    let mut events = vec![(
+        "message_start",
+        json!({"type":"message_start", "message":{
+            "id":id, "type":"message", "role":"assistant", "model":model,
+            "content":[], "stop_reason":null, "usage":{"input_tokens":12, "output_tokens":0}}}),
+    )];
+    for (index, (block, deltas)) in blocks.iter().enumerate() {
+        events.push((
+            "content_block_start",
+            json!({"type":"content_block_start", "index":index, "content_block":block}),
+        ));
+        for delta in deltas {
+            events.push((
+                "content_block_delta",
+                json!({"type":"content_block_delta", "index":index, "delta":delta}),
+            ));
+        }
+        events.push((
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":index}),
+        ));
+    }
+    events.push((
+        "message_delta",
+        json!({"type":"message_delta", "delta":{"stop_reason":stop},
+            "usage":{"output_tokens":output_tokens}}),
+    ));
+    events.push(("message_stop", json!({"type":"message_stop"})));
+    anthropic_sse(&events)
+}
+
+async fn headless_claude_turn(
+    seed: u64,
+    clock: &Arc<Clock>,
+    client: ClaudeClient,
+    tools: Option<Tools>,
+    thinking: Option<Thinking>,
+    prompt: &str,
+) -> Result<AgentEvents, String> {
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let mut builder = Nanocode::builder(crate::context())
+        .runner_management(false)
+        .workspace(std::env::temp_dir());
+    if let Some(tools) = tools {
+        builder = builder.tools(tools);
+    }
+    let runtime = builder
+        .claude(ClaudeHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut spawn = runtime.spawn().harness_model(ModelSelection::new(
+        HarnessFamily::Claude,
+        "claude-opus-5-5",
+    ));
+    if let Some(thinking) = thinking {
+        spawn = spawn.thinking(thinking);
+    }
+    let (agent, events) = spawn.build().await.map_err(|error| error.to_string())?;
+    agent
+        .prompt(prompt)
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(events)
+}
+
 async fn check_hidden_thinking(
     seed: u64,
     clock: &Arc<Clock>,
@@ -2931,68 +3013,21 @@ async fn check_hidden_thinking(
     } else {
         json!({"type":"thinking", "thinking":"", "signature":"opaque"})
     };
-    let reply = anthropic_sse(&[
-        (
-            "message_start",
-            json!({"type":"message_start", "message":{
-            "id":"msg_hidden", "type":"message", "role":"assistant", "model":model,
-            "content":[], "usage":{"input_tokens":12, "output_tokens":0}}}),
-        ),
-        (
-            "content_block_start",
-            json!({"type":"content_block_start", "index":0, "content_block":hidden}),
-        ),
-        (
-            "content_block_stop",
-            json!({"type":"content_block_stop", "index":0}),
-        ),
-        (
-            "content_block_start",
-            json!({"type":"content_block_start", "index":1,
-            "content_block":{"type":"text", "text":"done"}}),
-        ),
-        (
-            "content_block_stop",
-            json!({"type":"content_block_stop", "index":1}),
-        ),
-        (
-            "message_delta",
-            json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"},
-            "usage":{"output_tokens":4}}),
-        ),
-        ("message_stop", json!({"type":"message_stop"})),
-    ]);
+    let reply = anthropic_reply(
+        "msg_hidden",
+        model,
+        &[
+            (hidden, vec![]),
+            (json!({"type":"text", "text":"done"}), vec![]),
+        ],
+        "end_turn",
+        4,
+    );
     let transport = Arc::new(ScriptedClaudeTransport::new(vec![reply]));
     let client = ClaudeClient::with_api_key("https://proxy.sim/v1/messages", "sk-sim")
         .with_transport(TransportProxy(transport));
-    let store = nanocode::session_store(SimSql::open(seed, clock).store())
-        .map_err(|error| error.to_string())?;
-    let runtime = Nanocode::builder(crate::context())
-        .runner_management(false)
-        .workspace(std::env::temp_dir())
-        .claude(ClaudeHarness::new(client).headless(true))
-        .durability(store)
-        .build()
-        .map_err(|error| error.to_string())?;
-    let (agent, mut events) = runtime
-        .spawn()
-        .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
-        .thinking(Thinking::Max)
-        .build()
-        .await
-        .map_err(|error| error.to_string())?;
-    agent
-        .prompt("answer")
-        .await
-        .map_err(|error| error.to_string())?
-        .result()
-        .await
-        .map_err(|error| error.to_string())?;
-    agent.shutdown().await.map_err(|error| error.to_string())?;
-    runtime
-        .shutdown()
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut events =
+        headless_claude_turn(seed, clock, client, None, Some(Thinking::Max), "answer").await?;
     let stream = std::iter::from_fn(|| events.try_recv()).filter(|event| {
         mutation != CrossProviderParityMutation::MissingReasoningStart
             || event.kind != AgentEventKind::ReasoningStarted
@@ -3003,75 +3038,34 @@ async fn check_hidden_thinking(
 
 async fn check_withheld_tool_input(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
     let model = "claude-opus-5-5";
-    let argument = |partial_json: &str| {
-        (
-            "content_block_delta",
-            json!({"type":"content_block_delta", "index":0,
-                "delta":{"type":"input_json_delta", "partial_json":partial_json}}),
-        )
-    };
-    let tool_turn = anthropic_sse(&[
-        (
-            "message_start",
-            json!({"type":"message_start", "message":{
-            "id":"msg_paced", "type":"message", "role":"assistant", "model":model,
-            "content":[], "usage":{"input_tokens":12, "output_tokens":0}}}),
-        ),
-        (
-            "content_block_start",
-            json!({"type":"content_block_start", "index":0, "content_block":{
-                "type":"tool_use", "id":"toolu_paced", "name":TOOL_PROBE, "input":{}}}),
-        ),
-        argument("{\"tag\""),
-        argument(":"),
-        argument("\"pa"),
-        argument("ced\""),
-        argument("}"),
-        (
-            "content_block_stop",
-            json!({"type":"content_block_stop", "index":0}),
-        ),
-        (
-            "message_delta",
-            json!({"type":"message_delta", "delta":{"stop_reason":"tool_use"},
-            "usage":{"output_tokens":4}}),
-        ),
-        ("message_stop", json!({"type":"message_stop"})),
-    ]);
+    let tool_turn = anthropic_reply(
+        "msg_paced",
+        model,
+        &[(
+            json!({"type":"tool_use", "id":"toolu_paced", "name":TOOL_PROBE, "input":{}}),
+            ["{\"tag\"", ":", "\"pa", "ced\"", "}"]
+                .map(|part| json!({"type":"input_json_delta", "partial_json":part}))
+                .to_vec(),
+        )],
+        "tool_use",
+        4,
+    );
     let transport = Arc::new(ScriptedClaudeTransport::paced(
         vec![tool_turn, make_anthropic_final_sse(model, "done")],
         WithheldToolInput::INTERVAL * 2 / 3,
     ));
     let client = ClaudeClient::with_api_key("https://proxy.sim/v1/messages", "sk-sim")
         .with_transport(TransportProxy(Arc::clone(&transport)));
-    let store = nanocode::session_store(SimSql::open(seed, clock).store())
-        .map_err(|error| error.to_string())?;
-    let runtime = Nanocode::builder(crate::context())
-        .tools(build_probe_tools("paced-probe")?)
-        .runner_management(false)
-        .workspace(std::env::temp_dir())
-        .claude(ClaudeHarness::new(client).headless(true))
-        .durability(store)
-        .build()
-        .map_err(|error| error.to_string())?;
-    let (agent, mut events) = runtime
-        .spawn()
-        .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
-        .build()
-        .await
-        .map_err(|error| error.to_string())?;
-    agent
-        .prompt("Run probe tool and confirm")
-        .await
-        .map_err(|error| error.to_string())?
-        .result()
-        .await
-        .map_err(|error| format!("paced tool turn: {error}"))?;
-    agent.shutdown().await.map_err(|error| error.to_string())?;
-    runtime
-        .shutdown()
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut events = headless_claude_turn(
+        seed,
+        clock,
+        client,
+        Some(build_probe_tools("paced-probe")?),
+        None,
+        "Run probe tool and confirm",
+    )
+    .await
+    .map_err(|error| format!("paced tool turn: {error}"))?;
     let calls = transport.captured().len();
     let mut signals = 0;
     while let Some(event) = events.try_recv() {
@@ -3203,34 +3197,16 @@ async fn check_eager_tool_turn(seed: u64, clock: &Arc<Clock>) -> Result<(), Stri
     ]));
     let client = ClaudeClient::official(ClaudeClient::http_client(), "sk-sim")
         .with_transport(TransportProxy(Arc::clone(&transport)));
-    let store = nanocode::session_store(SimSql::open(seed, clock).store())
-        .map_err(|error| error.to_string())?;
-    let runtime = Nanocode::builder(crate::context())
-        .tools(build_probe_tools("cut-probe")?)
-        .runner_management(false)
-        .workspace(std::env::temp_dir())
-        .claude(ClaudeHarness::new(client).headless(true))
-        .durability(store)
-        .build()
-        .map_err(|error| error.to_string())?;
-    let (agent, _events) = runtime
-        .spawn()
-        .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
-        .build()
-        .await
-        .map_err(|error| error.to_string())?;
-    agent
-        .prompt("Run probe tool and confirm")
-        .await
-        .map_err(|error| error.to_string())?
-        .result()
-        .await
-        .map_err(|error| format!("eager tool input: cut turn: {error}"))?;
-    agent.shutdown().await.map_err(|error| error.to_string())?;
-    runtime
-        .shutdown()
-        .await
-        .map_err(|error| error.to_string())?;
+    headless_claude_turn(
+        seed,
+        clock,
+        client,
+        Some(build_probe_tools("cut-probe")?),
+        None,
+        "Run probe tool and confirm",
+    )
+    .await
+    .map_err(|error| format!("eager tool input: cut turn: {error}"))?;
     let calls = transport.captured();
     let [first, second] = calls.as_slice() else {
         return Err(format!(
@@ -3342,34 +3318,16 @@ async fn check_cut_call_resend(seed: u64, clock: &Arc<Clock>) -> Result<(), Stri
         json!({"input_tokens":12, "output_tokens":4, "total_tokens":16}),
     );
     let claude = "claude-opus-5-5";
-    let anthropic_cut = anthropic_sse(&[
-        (
-            "message_start",
-            json!({"type":"message_start", "message":{
-                "id":"msg_cut", "type":"message", "role":"assistant", "model":claude,
-                "content":[], "usage":{"input_tokens":12, "output_tokens":0}}}),
-        ),
-        (
-            "content_block_start",
-            json!({"type":"content_block_start", "index":0, "content_block":{
-                "type":"tool_use", "id":"toolu_cut", "name":TOOL_PROBE, "input":{}}}),
-        ),
-        (
-            "content_block_delta",
-            json!({"type":"content_block_delta", "index":0,
-                "delta":{"type":"input_json_delta", "partial_json":"{\"tag\":\"cu"}}),
-        ),
-        (
-            "content_block_stop",
-            json!({"type":"content_block_stop", "index":0}),
-        ),
-        (
-            "message_delta",
-            json!({"type":"message_delta", "delta":{"stop_reason":"max_tokens"},
-                "usage":{"output_tokens":128_000}}),
-        ),
-        ("message_stop", json!({"type":"message_stop"})),
-    ]);
+    let anthropic_cut = anthropic_reply(
+        "msg_cut",
+        claude,
+        &[(
+            json!({"type":"tool_use", "id":"toolu_cut", "name":TOOL_PROBE, "input":{}}),
+            vec![json!({"type":"input_json_delta", "partial_json":"{\"tag\":\"cu"})],
+        )],
+        "max_tokens",
+        128_000,
+    );
     let chat_cut = chat_sse(
         &json!({"role":"assistant", "tool_calls":[{"index":0, "id":"call_cut", "type":"function",
             "function":{"name":TOOL_PROBE, "arguments":"{\"tag\":\"cu"}}]}),

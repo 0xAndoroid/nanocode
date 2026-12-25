@@ -50,7 +50,6 @@ pub enum Mutation {
     CompactionPaceUnrestored,
     CompactionBeforeReplay,
     FactsChildInMemory,
-    FactsRedispatches,
     FactsReconcileIgnored,
     AsyncWaitLosesResult,
     FinalAnswerAsked,

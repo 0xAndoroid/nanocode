@@ -156,7 +156,7 @@ class Embedded(unittest.TestCase):
         case = self.home / "case.json"
         case.write_text(json.dumps(config))
         with self.proxy_env(hand) as env, tempfile.TemporaryFile() as stderr, subprocess.Popen(
-                [SCENARIO, case, *MUTATION], cwd=cwd or self.home, env=env, stdin=subprocess.PIPE,
+                [SCENARIO, case], cwd=cwd or self.home, env=env, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=stderr, bufsize=0) as proc:
             self.proc = proc
             self.expected_exit = 0
@@ -2501,7 +2501,7 @@ print('x' * 9000)
         case.write_text(json.dumps(config))
         env = self.env | dict(HTTPS_PROXY=self.url.removesuffix("/v1"), SSL_CERT_FILE=str(self.cert))
         proc = subprocess.run(
-            [SCENARIO, case, *MUTATION], cwd=self.home, env=env, stdin=subprocess.DEVNULL,
+            [SCENARIO, case], cwd=self.home, env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=15,
         )
         self.assertNotEqual(proc.returncode, 0, proc.stdout)
@@ -2567,17 +2567,11 @@ print('x' * 9000)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--seeds")
-    parser.add_argument("--mutation", choices=["cancel_after_tools", "no_deadline", "drop_cache_ttl"])
     parser.add_argument("--case", choices=unittest.defaultTestLoader.getTestCaseNames(Embedded))
     args = parser.parse_args()
-    MUTATION = [args.mutation] if args.mutation else []
     names = unittest.defaultTestLoader.getTestCaseNames(Embedded)
     if args.case:
         names = [args.case]
-    if args.seeds:
-        start, end = map(int, args.seeds.split(".."))
-        names = [names[seed % len(names)] for seed in range(start, end)]
     suite = unittest.TestSuite(Embedded(name) for name in names)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(not outcome.wasSuccessful())

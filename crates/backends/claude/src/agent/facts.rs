@@ -1083,9 +1083,6 @@ impl State {
         }) else {
             return Ok(false);
         };
-        if crate::sim::mutated(crate::sim::Mutation::FactsRedispatches) {
-            return Ok(false);
-        }
         let id = id.to_owned();
         facts
             .read(move |fold| {

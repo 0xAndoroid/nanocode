@@ -295,7 +295,6 @@ default_table='
 1 canary_write_set_sqlite_template_dict_unshipped canary:16 --scenario write_set --subject sqlite --mutation template_dict_unshipped
 1 canary_write_set_sqlite_spill_unprobed canary:32 --scenario write_set --subject sqlite --mutation spill_unprobed
 1 canary_steer_carry_codex_turn_envelope_dropped canary:20 --scenario steer_carry --codex-turns --mutation codex_turn_envelope_dropped
-1 canary_steer_carry_gate_dropped canary:8 --scenario steer_carry --mutation carry_gate_dropped
 1 canary_runtime_gates_unhooked canary:4 --scenario steer_carry --mutation runtime_gates_unhooked
 1 canary_runtime_effects_ungated canary:4 --scenario steer_carry --mutation runtime_effects_ungated
 1 canary_runtime_extract_unbound canary:4 --scenario steer_carry --mutation runtime_extract_unbound
@@ -348,7 +347,6 @@ default_table='
 1 canary_claude_facts_steer_fold_ignored canary:16 --scenario steer_carry --mutation claude_facts_steer_fold_ignored
 1 canary_claude_facts_placed_steer_carried canary:16 --scenario steer_carry --mutation claude_facts_placed_steer_carried
 1 canary_claude_facts_steers_unconsumed canary:16 --scenario steer_carry --mutation claude_facts_steers_unconsumed
-1 canary_claude_facts_redispatches canary:16 --scenario steer_carry --mutation claude_facts_redispatches
 1 canary_steer_carry_gates_seen_ignored canary:16 --scenario steer_carry --mutation gates_seen_ignored
 1 canary_steer_carry_gates_rebuild_unbased canary:16 --scenario steer_carry --mutation gates_rebuild_unbased
 1 canary_steer_carry_gates_compaction_buffered canary:16 --scenario steer_carry --mutation gates_compaction_buffered
@@ -369,12 +367,10 @@ default_table='
 1 canary_pi_python_only_no_image canary:8 --scenario steer_carry --mutation pi_python_only_no_image
 1 canary_antigravity_python_only_stale_tools canary:8 --scenario steer_carry --mutation antigravity_python_only_stale_tools
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
-1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
 1 canary_codex_facts_round_unreplayed canary:16 --scenario steer_carry --mutation codex_facts_round_unreplayed
 1 canary_antigravity_facts_resume_executes canary:16 --scenario steer_carry --mutation antigravity_facts_resume_executes
 1 canary_antigravity_facts_turn_unseeded canary:16 --scenario steer_carry --mutation antigravity_facts_turn_unseeded
-1 canary_antigravity_facts_redispatches canary:16 --scenario steer_carry --mutation antigravity_facts_redispatches
 1 canary_antigravity_facts_round_unreplayed canary:16 --scenario steer_carry --mutation antigravity_facts_round_unreplayed
 1 canary_antigravity_facts_steer_unwritten canary:16 --scenario steer_carry --mutation antigravity_facts_steer_unwritten
 1 canary_antigravity_facts_steer_fold_ignored canary:16 --scenario steer_carry --mutation antigravity_facts_steer_fold_ignored

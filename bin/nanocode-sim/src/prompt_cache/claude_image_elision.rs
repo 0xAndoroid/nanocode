@@ -7,13 +7,13 @@ use std::{
 };
 
 use nanocode::{
-    Claude, ClaudeClient, DurableAgentExt, PromptRequest, Thinking,
+    Claude, DurableAgentExt, NanocodeError, PromptRequest, Thinking,
+    backend::AgentHandle,
     claude::{
         CacheControl, ClaudeToolReply, ClaudeToolSpec, ClaudeTools, ContentBlock, ImageElision,
         Message, MessageLayout, MessagesRequest, Role, ToolDefinition, ToolResultContent,
         durability::{Resumed, resumed, spliced},
         sim as claude_sim,
-        transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
     durability::{DurableSession, SessionRecord},
 };
@@ -21,174 +21,47 @@ use nanocode_durability::{
     FactLog,
     facts::{Decision as FactDecision, Fact, Marker, Outcome as FactOutcome, TurnStatus},
 };
-use nanocode_gatelog::{
-    AtRisk, Codec, GateStore, MemoryGates, Session, ThinkingRetention as GateThinkingRetention,
-};
-use nanocode_gates::{GateFactLog, GateStateStore, Policy, Window};
-use nanocode_sync::{Atom, Budget, future::join};
+use nanocode_gatelog::{GateStore, MemoryGates, Session};
+use nanocode_gates::{GateFactLog, GateStateStore};
+use nanocode_sync::{Budget, future::join};
 use nanocode_types_core::{Prompt, UserInput};
 use serde_json::{Value, json};
 
 use super::{
     MODEL_OPUS, MODEL_SONNET, MockTransport, NoEffects, ScriptedReply, TINY_PNG_DATA_URL,
-    gate_facts, has_cache_marker, messages_contain_text, parse_wire, record_wires, run_prompt,
-    run_sync, sim_client, sse_text, sse_tool_use,
+    gate_facts, gate_policy, has_cache_marker, messages_contain_text, noise_media, parse_wire,
+    record_wires, run_prompt, run_sync, sim_client, sse_text, sse_text_usage_stop, sse_tool_use,
+    sse_tool_uses,
 };
-use crate::{
-    executor::Clock,
-    prompt_cache::PromptCacheStats,
-    rng::{Rng, fnv},
-};
-
-type DelayedHandler =
-    Arc<dyn Fn(usize, &super::CapturedRequest) -> (Duration, ScriptedReply) + Send + Sync>;
-
-struct DelayedTransport {
-    requests: Arc<Atom<Vec<super::CapturedRequest>>>,
-    clock: Arc<Clock>,
-    handler: DelayedHandler,
-}
-
-impl DelayedTransport {
-    fn new(
-        clock: &Arc<Clock>,
-        handler: impl Fn(usize, &super::CapturedRequest) -> (Duration, ScriptedReply)
-        + Send
-        + Sync
-        + 'static,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            requests: Arc::new(Atom::new(Vec::new())),
-            clock: Arc::clone(clock),
-            handler: Arc::new(handler),
-        })
-    }
-
-    fn captured(&self) -> Vec<super::CapturedRequest> {
-        (*self.requests.get()).clone()
-    }
-}
-
-struct DelayedHandle(Arc<DelayedTransport>);
-
-impl HttpTransport for DelayedHandle {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        let captured = super::CapturedRequest {
-            body: String::from_utf8_lossy(request.body.as_bytes()).into_owned(),
-        };
-        let index = self.0.requests.update(|list| {
-            let idx = list.len();
-            list.push(captured.clone());
-            idx
-        });
-        let (delay, reply) = (self.0.handler)(index, &captured);
-        let clock = Arc::clone(&self.0.clock);
-        Box::pin(async move {
-            if !delay.is_zero() {
-                clock.sleep(delay).await;
-            }
-            match reply {
-                ScriptedReply::Sse { status, body } => {
-                    let status_code = nanocode_http::types::StatusCode::from_u16(status)
-                        .unwrap_or(nanocode_http::types::StatusCode::OK);
-                    let mut headers = nanocode_http::header::HeaderMap::new();
-                    let content_type = if status == 200 {
-                        "text/event-stream"
-                    } else {
-                        "application/json"
-                    };
-                    headers.insert(
-                        nanocode_http::header::CONTENT_TYPE,
-                        nanocode_http::header::HeaderValue::from_static(content_type),
-                    );
-                    Ok(HttpResponse::new(
-                        status_code,
-                        headers,
-                        Box::pin(nanocode_sync::stream::once(async { Ok(body.into_bytes()) })),
-                    ))
-                }
-                ScriptedReply::Hang => {
-                    clock.sleep(Duration::from_secs(3_600)).await;
-                    Err(HttpError::Transport {
-                        detail: "simulated hang timeout".into(),
-                        retryable: false,
-                        timeout: true,
-                        unsent: false,
-                    })
-                }
-            }
-        })
-    }
-}
-
-fn delayed_client(transport: Arc<DelayedTransport>) -> Result<ClaudeClient, String> {
-    let client = ClaudeClient::messages_api(
-        "http://claude.sim",
-        "sk-ant-sim-key",
-        Duration::from_secs(600),
-        Duration::from_secs(600),
-    )
-    .map_err(|err| format!("build delayed sim client: {err}"))?;
-    Ok(client.with_transport(DelayedHandle(transport)))
-}
-
-fn sse_multi_tool_use(msg_id: &str, model: &str, calls: &[(&str, &str, Value)]) -> String {
-    let start = json!({
-        "type": "message_start",
-        "message": {
-            "id": msg_id,
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": [],
-            "stop_reason": null,
-            "stop_sequence": null,
-            "usage": { "input_tokens": 180, "output_tokens": 0 }
-        }
-    });
-    let mut out = format!("event: message_start\ndata: {start}\n\n");
-    for (index, (call_id, tool_name, input)) in calls.iter().enumerate() {
-        let tool_start = json!({
-            "type": "content_block_start",
-            "index": index,
-            "content_block": {
-                "type": "tool_use",
-                "id": call_id,
-                "name": tool_name,
-                "input": {}
-            }
-        });
-        let input_json = serde_json::to_string(input).expect("tool input json");
-        let tool_delta = json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": { "type": "input_json_delta", "partial_json": input_json }
-        });
-        let tool_stop = json!({ "type": "content_block_stop", "index": index });
-        out.push_str(&format!(
-            "event: content_block_start\ndata: {tool_start}\n\n\
-             event: content_block_delta\ndata: {tool_delta}\n\n\
-             event: content_block_stop\ndata: {tool_stop}\n\n"
-        ));
-    }
-    let msg_delta = json!({
-        "type": "message_delta",
-        "delta": { "stop_reason": "tool_use", "stop_sequence": null },
-        "usage": { "output_tokens": 32 }
-    });
-    let msg_stop = json!({ "type": "message_stop" });
-    out.push_str(&format!(
-        "event: message_delta\ndata: {msg_delta}\n\n\
-         event: message_stop\ndata: {msg_stop}\n\n"
-    ));
-    out
-}
+use crate::{executor::Clock, prompt_cache::PromptCacheStats, rng::fnv};
 
 fn tiny_png_b64() -> &'static str {
     TINY_PNG_DATA_URL
         .split_once(',')
         .expect("tiny png data url")
         .1
+}
+
+fn read_png_tools(
+    png: String,
+) -> impl Fn(AgentHandle) -> Result<ClaudeTools, NanocodeError> + Send + Sync + 'static {
+    move |_| {
+        let png = png.clone();
+        Ok(ClaudeTools::new().tool_with_context(
+            tool_def("Read", Some("file_path")),
+            move |_input: Value, _inv| {
+                let png = png.clone();
+                async move {
+                    Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
+                        json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": "image/png", "data": png }
+                        }),
+                    ])))
+                }
+            },
+        ))
+    }
 }
 
 fn tool_def(name: &str, prop: Option<&str>) -> ToolDefinition {
@@ -324,9 +197,10 @@ fn check_boundary_steers_and_notices(
                 vec![
                     ScriptedReply::Sse {
                         status: 200,
-                        body: sse_multi_tool_use(
+                        body: sse_tool_uses(
                             "msg_ie_1",
                             MODEL_SONNET,
+                            None,
                             &[
                                 (
                                     "tu_read_1",
@@ -547,9 +421,9 @@ fn check_boundary_steers_and_notices(
         let clock = Arc::clone(&clock_b);
         let png = png.clone();
         async move {
-            let transport = DelayedTransport::new(&clock, move |index, _req| match index {
-                0 => (
-                    Duration::ZERO,
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
                     ScriptedReply::Sse {
                         status: 200,
                         body: sse_tool_use(
@@ -561,46 +435,25 @@ fn check_boundary_steers_and_notices(
                             &json!({ "file_path": "/tmp/sar.png" }),
                         ),
                     },
-                ),
-                1 => (
-                    Duration::from_millis(50),
-                    ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text("msg_sar_2", MODEL_SONNET, "initial_answer", 220, 16),
-                    },
-                ),
-                _ => (
-                    Duration::ZERO,
+                    ScriptedReply::Delayed(
+                        Duration::from_millis(50),
+                        200,
+                        sse_text("msg_sar_2", MODEL_SONNET, "initial_answer", 220, 16),
+                    ),
                     ScriptedReply::Sse {
                         status: 200,
                         body: sse_text("msg_sar_3", MODEL_SONNET, "steered_answer", 240, 16),
                     },
-                ),
-            });
+                ],
+            );
 
             let (agent, _events) = Claude::builder(
-                delayed_client(Arc::clone(&transport))?,
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
                 crate::context(),
             )
             .image_elision(ImageElision::FinishedTurns)
-            .tools_factory(move |_| {
-                let png = png.clone();
-                Ok(ClaudeTools::new().tool_with_context(
-                    tool_def("Read", Some("file_path")),
-                    move |_input: Value, _inv| {
-                        let png = png.clone();
-                        async move {
-                            Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                json!({
-                                    "type": "image",
-                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                }),
-                            ])))
-                        }
-                    },
-                ))
-            })
+            .tools_factory(read_png_tools(png))
             .build()
             .map_err(|err| format!("build steer-after-reply agent: {err}"))?;
 
@@ -684,23 +537,7 @@ fn check_boundary_steers_and_notices(
                 crate::context(),
             )
             .image_elision(ImageElision::FinishedTurns)
-            .tools_factory(move |_| {
-                let png = png.clone();
-                Ok(ClaudeTools::new().tool_with_context(
-                    tool_def("Read", Some("file_path")),
-                    move |_input: Value, _inv| {
-                        let png = png.clone();
-                        async move {
-                            Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                json!({
-                                    "type": "image",
-                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                }),
-                            ])))
-                        }
-                    },
-                ))
-            })
+            .tools_factory(read_png_tools(png))
             .build()
             .map_err(|err| format!("build cancelled agent: {err}"))?;
 
@@ -827,23 +664,7 @@ fn check_floor_choice_and_subscription(
                 crate::context(),
             )
             .image_elision(ImageElision::FinishedTurns)
-            .tools_factory(move |_| {
-                let png = png.clone();
-                Ok(ClaudeTools::new().tool_with_context(
-                    tool_def("Read", Some("file_path")),
-                    move |_input: Value, _inv| {
-                        let png = png.clone();
-                        async move {
-                            Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                json!({
-                                    "type": "image",
-                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                }),
-                            ])))
-                        }
-                    },
-                ))
-            })
+            .tools_factory(read_png_tools(png))
             .build()
             .map_err(|err| format!("build floor choice agent: {err}"))?;
 
@@ -1153,23 +974,7 @@ fn check_request_only_and_compaction(
             .image_elision(ImageElision::FinishedTurns)
             .context_window_tokens(20_000)
             .auto_compact_window_tokens(10_000)
-            .tools_factory(move |_| {
-                let png = png.clone();
-                Ok(ClaudeTools::new().tool_with_context(
-                    tool_def("Read", Some("file_path")),
-                    move |_input: Value, _inv| {
-                        let png = png.clone();
-                        async move {
-                            Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                json!({
-                                    "type": "image",
-                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                }),
-                            ])))
-                        }
-                    },
-                ))
-            })
+            .tools_factory(read_png_tools(png))
             .build()
             .map_err(|err| format!("build compaction elision agent: {err}"))?;
 
@@ -1434,23 +1239,7 @@ fn check_policy_off_parity(
                         crate::context(),
                     )
                     .session_id(format!("sim-off-{seed}"))
-                    .tools_factory(move |_| {
-                        let png = png.clone();
-                        Ok(ClaudeTools::new().tool_with_context(
-                            tool_def("Read", Some("file_path")),
-                            move |_input: Value, _inv| {
-                                let png = png.clone();
-                                async move {
-                                    Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                        json!({
-                                            "type": "image",
-                                            "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                        }),
-                                    ])))
-                                }
-                            },
-                        ))
-                    });
+                    .tools_factory(read_png_tools(png));
                     if explicit_off {
                         builder = builder.image_elision(ImageElision::Off);
                     }
@@ -1551,11 +1340,8 @@ pub(crate) fn check_image_elision_spliced(seed: u64, digest: &mut u64) -> Result
     let session_id = format!("sim-ie-spliced-{seed}");
     let text_session_id = format!("sim-ie-spliced-text-{seed}");
 
-    let (spliced_img_declined, resumed_body, live_body, text_spliced_ok) = run_sync(
-        seed,
-        "image_elision_spliced",
-        &clock,
-        {
+    let (spliced_img_declined, resumed_body, live_body, text_spliced_ok) =
+        run_sync(seed, "image_elision_spliced", &clock, {
             let clock = Arc::clone(&clock);
             async move {
                 let gates = Arc::new(MemoryGates::new());
@@ -1607,26 +1393,7 @@ pub(crate) fn check_image_elision_spliced(seed: u64, digest: &mut u64) -> Result
                     .session_id(session_id.clone())
                     .system_blocks(sys_blocks.clone())
                     .image_elision(ImageElision::FinishedTurns)
-                    .tools_factory({
-                        let png = png.clone();
-                        move |_| {
-                            let png = png.clone();
-                            Ok(ClaudeTools::new().tool_with_context(
-                                tool_def("Read", Some("file_path")),
-                                move |_input: Value, _inv| {
-                                    let png = png.clone();
-                                    async move {
-                                        Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                            json!({
-                                                "type": "image",
-                                                "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                            }),
-                                        ])))
-                                    }
-                                },
-                            ))
-                        }
-                    })
+                    .tools_factory(read_png_tools(png.clone()))
                     .durability(state)
                     .await
                     .map_err(|err| format!("spliced durability 1: {err}"))?
@@ -1654,12 +1421,7 @@ pub(crate) fn check_image_elision_spliced(seed: u64, digest: &mut u64) -> Result
                         .map_err(|err| format!("shutdown spliced agent 1: {err}"))?;
                 }
 
-                let gate_policy = Policy {
-                    codec: Codec::Plain,
-                    at_risk: AtRisk::default(),
-                    seen: Window::Turns(16),
-                    thinking: GateThinkingRetention::Session,
-                };
+                let gate_policy = gate_policy();
                 let cloned_gates = Arc::clone(&gates);
                 let store: Arc<dyn GateStore> = cloned_gates;
                 let next_prompt = Prompt::new(format!("sp-t2-{seed}"));
@@ -1708,26 +1470,7 @@ pub(crate) fn check_image_elision_spliced(seed: u64, digest: &mut u64) -> Result
                     .session_id(session_id.clone())
                     .system_blocks(sys_blocks.clone())
                     .image_elision(ImageElision::FinishedTurns)
-                    .tools_factory({
-                        let png = png.clone();
-                        move |_| {
-                            let png = png.clone();
-                            Ok(ClaudeTools::new().tool_with_context(
-                                tool_def("Read", Some("file_path")),
-                                move |_input: Value, _inv| {
-                                    let png = png.clone();
-                                    async move {
-                                        Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                            json!({
-                                                "type": "image",
-                                                "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                            }),
-                                        ])))
-                                    }
-                                },
-                            ))
-                        }
-                    })
+                    .tools_factory(read_png_tools(png.clone()))
                     .durability(state)
                     .await
                     .map_err(|err| format!("spliced durability 2: {err}"))?
@@ -1816,8 +1559,7 @@ pub(crate) fn check_image_elision_spliced(seed: u64, digest: &mut u64) -> Result
                     text_spliced_reason,
                 ))
             }
-        },
-    )?;
+        })?;
 
     if !spliced_img_declined {
         return Err(
@@ -1854,22 +1596,7 @@ fn check_elision_estimates(
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
-    use nanocode_sys::base64::STANDARD;
-    use nanocode_tool_host::image::{Image, Pixels, encode_png};
-
-    let mut rng = Rng::derive(seed, "image_elision_estimates");
-    let rgb = (0..256 * 256 * 3)
-        .map(|_| rng.draw().to_le_bytes()[0])
-        .collect();
-    let image = Image::new(256, 256, Pixels::Rgb8(rgb)).ok_or("invalid estimate image")?;
-    let png = STANDARD.encode(encode_png(&image));
-    let pdf = STANDARD.encode(
-        format!(
-            "%PDF-1.4\n1 0 obj << /Type /Pages /Count 2 /Kids [2 0 R 3 0 R] >> endobj\n%{}\n%%EOF",
-            "x".repeat(150_000)
-        )
-        .as_bytes(),
-    );
+    let (png, pdf) = noise_media(seed, "image_elision_estimates")?;
 
     let tool_msg = Message::tool_results(vec![ContentBlock::tool_result_blocks(
         "tu_est_1",
@@ -2115,23 +1842,7 @@ fn check_identity_mapping_with_dropped_effort_update(
             .thinking(Thinking::High)
             .map_err(|err| format!("thinking high: {err}"))?
             .image_elision(ImageElision::FinishedTurns)
-            .tools_factory(move |_| {
-                let png = png.clone();
-                Ok(ClaudeTools::new().tool_with_context(
-                    tool_def("Read", Some("file_path")),
-                    move |_input: Value, _inv| {
-                        let png = png.clone();
-                        async move {
-                            Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                json!({
-                                    "type": "image",
-                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                }),
-                            ])))
-                        }
-                    },
-                ))
-            })
+            .tools_factory(read_png_tools(png))
             .build()
             .map_err(|err| format!("build identity agent: {err}"))?;
 
@@ -2192,46 +1903,14 @@ fn check_refusal_recovery_keeps_images(
 ) -> Result<(), String> {
     let clock = Clock::new();
     let png = tiny_png_b64().to_owned();
-    let sse_refusal = {
-        let start = json!({
-            "type": "message_start",
-            "message": {
-                "id": "msg_ref_2",
-                "type": "message",
-                "role": "assistant",
-                "model": MODEL_SONNET,
-                "content": [],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": { "input_tokens": 220, "output_tokens": 0 }
-            }
-        });
-        let bstart = json!({
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": { "type": "text", "text": "" }
-        });
-        let delta = json!({
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": { "type": "text_delta", "text": "partial kept reply" }
-        });
-        let bstop = json!({ "type": "content_block_stop", "index": 0 });
-        let mdelta = json!({
-            "type": "message_delta",
-            "delta": { "stop_reason": "refusal", "stop_sequence": null },
-            "usage": { "output_tokens": 12 }
-        });
-        let mstop = json!({ "type": "message_stop" });
-        format!(
-            "event: message_start\ndata: {start}\n\n\
-             event: content_block_start\ndata: {bstart}\n\n\
-             event: content_block_delta\ndata: {delta}\n\n\
-             event: content_block_stop\ndata: {bstop}\n\n\
-             event: message_delta\ndata: {mdelta}\n\n\
-             event: message_stop\ndata: {mstop}\n\n"
-        )
-    };
+    let sse_refusal = sse_text_usage_stop(
+        "msg_ref_2",
+        MODEL_SONNET,
+        "partial kept reply",
+        json!({ "input_tokens": 220, "output_tokens": 0 }),
+        12,
+        "refusal",
+    );
 
     let wires = run_sync(seed, "image_elision_refusal_recovery", &clock, {
         let clock = Arc::clone(&clock);
@@ -2275,23 +1954,7 @@ fn check_refusal_recovery_keeps_images(
             )
             .refusal_continuations(2)
             .image_elision(ImageElision::FinishedTurns)
-            .tools_factory(move |_| {
-                let png = png.clone();
-                Ok(ClaudeTools::new().tool_with_context(
-                    tool_def("Read", Some("file_path")),
-                    move |_input: Value, _inv| {
-                        let png = png.clone();
-                        async move {
-                            Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                json!({
-                                    "type": "image",
-                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                }),
-                            ])))
-                        }
-                    },
-                ))
-            })
+            .tools_factory(read_png_tools(png))
             .build()
             .map_err(|err| format!("build refusal agent: {err}"))?;
 
@@ -2406,26 +2069,7 @@ fn check_index_only_non_resident_elision(
                 )
                 .session_id(session_id.clone())
                 .image_elision(ImageElision::FinishedTurns)
-                .tools_factory({
-                    let png = png.clone();
-                    move |_| {
-                        let png = png.clone();
-                        Ok(ClaudeTools::new().tool_with_context(
-                            tool_def("Read", Some("file_path")),
-                            move |_input: Value, _inv| {
-                                let png = png.clone();
-                                async move {
-                                    Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                        json!({
-                                            "type": "image",
-                                            "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                        }),
-                                    ])))
-                                }
-                            },
-                        ))
-                    }
-                })
+                .tools_factory(read_png_tools(png.clone()))
                 .durability(state)
                 .await
                 .map_err(|err| format!("index-only durability 1: {err}"))?
@@ -2457,23 +2101,7 @@ fn check_index_only_non_resident_elision(
                 )
                 .session_id(session_id)
                 .image_elision(ImageElision::FinishedTurns)
-                .tools_factory(move |_| {
-                    let png = png.clone();
-                    Ok(ClaudeTools::new().tool_with_context(
-                        tool_def("Read", Some("file_path")),
-                        move |_input: Value, _inv| {
-                            let png = png.clone();
-                            async move {
-                                Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
-                                    json!({
-                                        "type": "image",
-                                        "source": { "type": "base64", "media_type": "image/png", "data": png }
-                                    }),
-                                ])))
-                            }
-                        },
-                    ))
-                })
+                .tools_factory(read_png_tools(png))
                 .durability(state)
                 .await
                 .map_err(|err| format!("index-only durability 2: {err}"))?
