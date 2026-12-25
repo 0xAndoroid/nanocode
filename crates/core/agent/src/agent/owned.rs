@@ -5,7 +5,7 @@ use super::backend::{
     sim::{Mutation, mutated},
 };
 use super::compaction::Compactions;
-use super::handle::{Interrupted, OwnershipProbe, Requests, Signal, Turns};
+use super::handle::{Interrupted, OwnershipProbe, Signal, Turns};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use std::sync::atomic::AtomicU8;
@@ -66,24 +66,22 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         .turns
         .as_ref()
         .map(|turns| Arc::new(Swap::from_pointee(Arc::clone(&turns.log))));
-    let queued = Arc::new(Swap::from_pointee(std::collections::HashMap::new()));
-    let backend: Arc<dyn LifecycleBackend> = Arc::new(Owned(Arc::new(Shared {
+    let shared = Arc::new(Shared {
         inner: Swap::from_pointee(Arc::clone(&agent.backend)),
         probe: SwapOption::from(agent.ownership.clone().map(Arc::new)),
         turns: turns.clone(),
-        queued: Arc::clone(&queued),
         owner: Arc::downgrade(owner),
         key,
         session_id: Arc::from(agent.session_id()),
         events: agent.events.downgrade(),
         interrupted: Arc::clone(&agent.interrupted),
-        requests: Arc::clone(&agent.requests),
-        next_turn: Arc::clone(&agent.next_turn),
         healing: SwapOption::empty(),
         life: Lifecycle::new(),
-    })));
+    });
+    let backend: Arc<dyn LifecycleBackend> = Arc::new(Owned(Arc::clone(&shared)));
     let owned = Agent {
         backend,
+        owned: Some(shared),
         events: agent.events.clone(),
         next_turn: Arc::clone(&agent.next_turn),
         agent_id: Arc::clone(&agent.agent_id),
@@ -93,7 +91,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         interrupted: Arc::clone(&agent.interrupted),
         requests: Arc::clone(&agent.requests),
         ownership: None,
-        turns: turns.map(|turns| Turns::new(Arc::new(OwnedTurns { turns, queued }))),
+        turns: turns.map(|turns| Turns::new(Arc::new(OwnedTurns(turns)))),
     };
     if owner.adopt(key, owned.clone()) {
         return Ok(owned);
@@ -126,23 +124,20 @@ async fn adopt_created(
     Ok((agent, events))
 }
 
-struct Shared {
+pub(super) struct Shared {
     inner: Swap<Arc<dyn LifecycleBackend>>,
     probe: SwapOption<OwnershipProbe>,
     turns: Option<Arc<Swap<Arc<dyn DurableTurns>>>>,
-    queued: Arc<Swap<std::collections::HashMap<String, Prompt>>>,
     owner: std::sync::Weak<dyn AgentOwner>,
     key: usize,
     session_id: Arc<str>,
     events: nanocode_types::events::WeakAgentEventPublisher,
     interrupted: Arc<Interrupted>,
-    requests: Arc<Requests>,
-    next_turn: Arc<AtomicU64>,
     healing: SwapOption<Signal>,
     life: Lifecycle,
 }
 
-struct Healing<'a> {
+pub(super) struct Healing<'a> {
     healing: &'a SwapOption<Signal>,
     signal: Arc<Signal>,
 }
@@ -157,57 +152,112 @@ impl Drop for Healing<'_> {
     }
 }
 
+pub(super) enum HealPermit<'a> {
+    Leader(Healing<'a>),
+    Healed,
+}
+
 impl Shared {
-    fn backend(&self) -> Arc<dyn LifecycleBackend> {
+    pub(super) fn backend(&self) -> Arc<dyn LifecycleBackend> {
         Arc::clone(&self.inner.load())
     }
 
-    fn observe<T>(&self, result: Result<T>) -> Result<T> {
+    pub(super) fn turns(&self) -> Option<Arc<dyn DurableTurns>> {
+        self.turns.as_ref().map(|turns| Arc::clone(&**turns.load()))
+    }
+
+    pub(super) fn is_healing(&self) -> bool {
+        self.healing.load_full().is_some()
+    }
+
+    fn observe_on<T>(&self, target: &Arc<dyn LifecycleBackend>, result: Result<T>) -> Result<T> {
         if let Err(error) = &result
             && requires_reopen(error)
+            && Arc::ptr_eq(&self.backend(), target)
         {
             self.life.turn(Life::Live, Life::Stale);
         }
         result
     }
 
-    fn observed_turn(self: &Arc<Self>, turn: BackendTurn) -> BackendTurn {
+    fn observed_turn(
+        self: &Arc<Self>,
+        target: Arc<dyn LifecycleBackend>,
+        turn: BackendTurn,
+    ) -> BackendTurn {
         let shared = Arc::clone(self);
         let result = turn.result;
         BackendTurn {
             request_id: turn.request_id,
-            result: Box::pin(async move { shared.observe(result.await) }),
+            result: Box::pin(async move { shared.observe_on(&target, result.await) }),
         }
     }
 
-    fn heals(&self, error: &NanocodeError, prompt: &BackendPrompt) -> bool {
-        requires_reopen(error)
-            && self.life.get() != Life::Closed
-            && !prompt.events.turn_is_terminal()
+    pub(super) fn submit_on(
+        self: &Arc<Self>,
+        target: &Arc<dyn LifecycleBackend>,
+        prompt: BackendPrompt,
+    ) -> BackendFuture<Result<BackendTurn>> {
+        let shared = Arc::clone(self);
+        let target = Arc::clone(target);
+        let submitted = target.submit(prompt);
+        Box::pin(async move {
+            shared
+                .observe_on(&target, submitted.await)
+                .map(|turn| shared.observed_turn(target, turn))
+        })
     }
 
-    fn stale(&self) -> bool {
+    pub(super) fn route_on(
+        self: &Arc<Self>,
+        target: &Arc<dyn LifecycleBackend>,
+        prompt: BackendPrompt,
+    ) -> BackendFuture<Result<BackendPromptRoute>> {
+        let shared = Arc::clone(self);
+        let target = Arc::clone(target);
+        let routed = target.route(prompt);
+        Box::pin(async move {
+            shared
+                .observe_on(&target, routed.await)
+                .map(|route| match route {
+                    BackendPromptRoute::Started(turn) => {
+                        BackendPromptRoute::Started(shared.observed_turn(target, turn))
+                    }
+                    BackendPromptRoute::Steered => BackendPromptRoute::Steered,
+                })
+        })
+    }
+
+    pub(super) fn heals_error(&self, error: &NanocodeError) -> bool {
+        requires_reopen(error) && self.life.get() != Life::Closed
+    }
+
+    pub(super) fn heals(
+        &self,
+        error: &NanocodeError,
+        events: &nanocode_types::events::AgentEventPublisher,
+    ) -> bool {
+        self.heals_error(error) && !events.turn_is_terminal()
+    }
+
+    pub(super) fn stale(&self) -> bool {
         self.life.get() == Life::Stale
     }
 
-    async fn healed(&self, retry: &mut BackendPrompt) -> Arc<dyn LifecycleBackend> {
-        let backend = self.backend();
-        let events = retry.events.clone();
-        self.heal(&backend, &events, Some(retry))
-            .await
-            .unwrap_or(backend)
+    pub(super) async fn wait_healing(&self) {
+        while let Some(running) = self.healing.load_full() {
+            running.wait().await;
+        }
     }
 
-    async fn heal(
-        &self,
-        failed: &Arc<dyn LifecycleBackend>,
-        events: &nanocode_types::events::AgentEventPublisher,
-        mut retry: Option<&mut BackendPrompt>,
-    ) -> Result<Arc<dyn LifecycleBackend>> {
+    pub(super) async fn acquire_heal(&self, failed: &Arc<dyn LifecycleBackend>) -> HealPermit<'_> {
         loop {
-            let current = self.backend();
-            if !Arc::ptr_eq(&current, failed) {
-                return Ok(current);
+            if let Some(running) = self.healing.load_full() {
+                running.wait().await;
+                continue;
+            }
+            if !Arc::ptr_eq(&self.backend(), failed) {
+                return HealPermit::Healed;
             }
             let signal = Arc::new(Signal::new());
             let previous = self
@@ -217,19 +267,29 @@ impl Shared {
                 running.wait().await;
                 continue;
             }
-            let _healing = Healing {
+            let guard = Healing {
                 healing: &self.healing,
                 signal,
             };
-            return self.reopen(events, retry.take()).await;
+            if !Arc::ptr_eq(&self.backend(), failed) {
+                return HealPermit::Healed;
+            }
+            return HealPermit::Leader(guard);
         }
     }
 
-    async fn reopen(
+    pub(super) async fn heal(
         &self,
-        events: &nanocode_types::events::AgentEventPublisher,
-        retry: Option<&mut BackendPrompt>,
+        failed: &Arc<dyn LifecycleBackend>,
+        wait_shutdown: bool,
     ) -> Result<Arc<dyn LifecycleBackend>> {
+        match self.acquire_heal(failed).await {
+            HealPermit::Healed => Ok(self.backend()),
+            HealPermit::Leader(_healing) => self.reopen(wait_shutdown).await,
+        }
+    }
+
+    pub(super) async fn reopen(&self, wait_shutdown: bool) -> Result<Arc<dyn LifecycleBackend>> {
         let owner = self.owner.upgrade().ok_or(NanocodeError::AgentStopped)?;
         let reopened = owner
             .reopen(&self.session_id)
@@ -247,6 +307,8 @@ impl Shared {
                 next.carry_instructions(&failed.instructions());
             }
         }
+        let turns = self.interrupted.resumable(agent.interrupted.take_turns());
+        self.interrupted.replace(turns);
         let previous = self.inner.swap(Arc::new(Arc::clone(&backend)));
         self.probe.store(agent.ownership.clone().map(Arc::new));
         self.life.turn(Life::Stale, Life::Live);
@@ -256,128 +318,10 @@ impl Shared {
             let _ = previous.shutdown().await;
             let _ = stopped.send(());
         });
-        let mut turns = self.interrupted.resumable(agent.interrupted.take_turns());
-        let Some(retry) = retry else {
-            self.interrupted.replace(turns);
-            if !mutated(Mutation::ReopenDetachesShutdown) {
-                let _ = shutdown.await;
-            }
-            return Ok(backend);
-        };
-        let mut prompts = Vec::with_capacity(turns.len());
-        for (_, input) in &turns {
-            prompts.push(backend.decode_durable_prompt(input.clone())?);
-        }
-        let retried = serde_json::to_value(&retry.prompt).ok();
-        let matched =
-            turns
-                .iter()
-                .zip(&prompts)
-                .position(|((id, _), prompt)| match &retry.request_id {
-                    Some(request_id) => request_id == id,
-                    None => serde_json::to_value(prompt).ok() == retried,
-                });
-        let later = match matched {
-            Some(position) => {
-                let later = turns.split_off(position + 1);
-                if let Some((id, _)) = turns.pop() {
-                    retry.request_id = Some(id);
-                }
-                later
-            }
-            None => Vec::new(),
-        };
-        for (index, ((id, _), prompt)) in turns.iter().zip(prompts).enumerate() {
-            let outcome = async {
-                let durable = match &agent.turns {
-                    Some(turns) => match super::handle::begun(turns, id, &prompt, false).await? {
-                        super::handle::Begun::Run(turn) => Some(turn),
-                        super::handle::Begun::AlreadyFinished(_) => return Ok(()),
-                    },
-                    None => None,
-                };
-                let (turn_events, _turn) = events.mirrored_channel();
-                let begun = durable.as_ref().map(super::handle::LoggedTurn::begun);
-                let submitted = backend
-                    .submit(BackendPrompt {
-                        key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
-                        prompt,
-                        request_id: Some(id.clone()),
-                        carried_steers: Vec::new(),
-                        cancel_on_admission: false,
-                        events: turn_events.with_turn_id(id.clone()),
-                        begun,
-                    })
-                    .await;
-                let turn = match submitted {
-                    Ok(turn) => turn,
-                    Err(error) => {
-                        return Err(super::handle::refused(
-                            durable.as_deref(),
-                            &self.requests,
-                            error,
-                        )
-                        .await);
-                    }
-                };
-                if let Some(logged) = durable {
-                    return finish_resubmitted(
-                        logged,
-                        Arc::clone(&self.requests),
-                        id.clone(),
-                        turn.result,
-                    )
-                    .await;
-                }
-                Ok(())
-            }
-            .await;
-            if let Err(error) = outcome {
-                let mut remaining = turns[index..].to_vec();
-                remaining.extend(later);
-                self.interrupted.replace(remaining);
-                return Err(error);
-            }
-        }
-        self.interrupted.replace(later);
-        if matched.is_none()
-            && let (Some(next), Some(request_id)) = (&agent.turns, retry.request_id.as_ref())
-            && !mutated(Mutation::ReopenedTurnsKept)
-        {
-            let prompt = self
-                .queued
-                .load()
-                .get(request_id)
-                .cloned()
-                .unwrap_or_else(|| retry.prompt.clone());
-            next.log.queue(request_id.clone(), prompt).await?;
+        if wait_shutdown && !mutated(Mutation::ReopenDetachesShutdown) {
+            let _ = shutdown.await;
         }
         Ok(backend)
-    }
-
-    fn refresh_cancel(&self, prompt: &mut BackendPrompt) {
-        if prompt
-            .request_id
-            .as_deref()
-            .is_some_and(|id| self.requests.is_cancelled(id))
-        {
-            prompt.cancel_on_admission = true;
-        }
-    }
-
-    async fn route_healed(
-        &self,
-        backend: &Arc<dyn LifecycleBackend>,
-        mut prompt: BackendPrompt,
-    ) -> Result<BackendPromptRoute> {
-        self.refresh_cancel(&mut prompt);
-        if !prompt.cancel_on_admission {
-            return backend.route(prompt).await;
-        }
-        backend
-            .submit(prompt)
-            .await
-            .map(BackendPromptRoute::Started)
     }
 }
 
@@ -395,44 +339,6 @@ fn forward_events(
     });
 }
 
-async fn finish_resubmitted(
-    logged: Arc<super::handle::LoggedTurn>,
-    requests: Arc<Requests>,
-    id: String,
-    result: BackendFuture<Result<TurnResult>>,
-) -> Result<()> {
-    let (sender, receiver) = nanocode_sync::oneshot::channel();
-    let forward = async move {
-        let result = result.await;
-        let ending = super::handle::turn_ending(&result);
-        let unfinished = ending.is_none();
-        let outcome = match logged.end(ending).await {
-            Ok(()) => {
-                if !unfinished {
-                    requests.clear_cancelled(&id);
-                }
-                match unfinished {
-                    true => result.map(drop),
-                    false => Ok(()),
-                }
-            }
-            Err(error) => Err(error),
-        };
-        drop(sender.send(outcome));
-    };
-    #[cfg(not(target_family = "wasm"))]
-    match nanocode_platform::Handle::try_current() {
-        Ok(runtime) => runtime.spawn(forward),
-        Err(_) => {
-            forward.await;
-            return receiver.await.unwrap_or(Err(NanocodeError::TurnStopped));
-        }
-    }
-    #[cfg(target_family = "wasm")]
-    nanocode_platform::spawn_local(forward);
-    receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
-}
-
 #[cfg(not(target_family = "wasm"))]
 fn spawn_detached(future: impl Future<Output = ()> + Send + 'static) {
     if let Ok(runtime) = nanocode_platform::Handle::try_current() {
@@ -447,25 +353,11 @@ fn spawn_detached(future: impl Future<Output = ()> + 'static) {
 
 struct Owned(Arc<Shared>);
 
-struct OwnedTurns {
-    turns: Arc<Swap<Arc<dyn DurableTurns>>>,
-    queued: Arc<Swap<std::collections::HashMap<String, Prompt>>>,
-}
+struct OwnedTurns(Arc<Swap<Arc<dyn DurableTurns>>>);
 
 impl OwnedTurns {
     fn current(&self) -> Arc<dyn DurableTurns> {
-        Arc::clone(&self.turns.load())
-    }
-
-    fn clear_queued(&self, request_id: &str) {
-        if !self.queued.load().contains_key(request_id) {
-            return;
-        }
-        self.queued.rcu(|queued| {
-            let mut queued = std::collections::HashMap::clone(queued);
-            queued.remove(request_id);
-            queued
-        });
+        Arc::clone(&self.0.load())
     }
 }
 
@@ -477,32 +369,15 @@ impl DurableTurns for OwnedTurns {
         self.current().begin(request_id, prompt)
     }
     fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>> {
-        let turns = self.current();
-        let queued = Arc::clone(&self.queued);
-        let id = request_id.clone();
-        let saved = prompt.clone();
-        Box::pin(async move {
-            let admission = turns.queue(request_id, prompt).await?;
-            if matches!(admission, TurnAdmission::Run) {
-                queued.rcu(|map| {
-                    let mut map = std::collections::HashMap::clone(map);
-                    map.insert(id.clone(), saved.clone());
-                    map
-                });
-            }
-            Ok(admission)
-        })
+        self.current().queue(request_id, prompt)
     }
     fn start(&self, request_id: String) -> BackendFuture<Result<()>> {
-        self.clear_queued(&request_id);
         self.current().start(request_id)
     }
     fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>> {
-        self.clear_queued(&request_id);
         self.current().routed(request_id, started)
     }
     fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>> {
-        self.clear_queued(&request_id);
         self.current().end(request_id, ending)
     }
     fn acknowledge(&self) -> BackendFuture<Result<()>> {
@@ -543,67 +418,12 @@ impl LifecycleBackend for Owned {
     }
 
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
-        let shared = Arc::clone(&self.0);
-        let mut retry = prompt.clone();
-        let backend = shared.backend();
-        let eager = (!shared.stale()).then(|| backend.submit(prompt));
-        Box::pin(async move {
-            let (backend, submitted) = match eager {
-                Some(submitted) => (backend, submitted.await),
-                None => {
-                    let backend = shared.healed(&mut retry).await;
-                    shared.refresh_cancel(&mut retry);
-                    let submitted = backend.submit(retry.clone()).await;
-                    (backend, submitted)
-                }
-            };
-            let turn = match submitted {
-                Err(error) if shared.heals(&error, &retry) => {
-                    let events = retry.events.clone();
-                    match shared.heal(&backend, &events, Some(&mut retry)).await {
-                        Ok(backend) => {
-                            shared.refresh_cancel(&mut retry);
-                            backend.submit(retry).await
-                        }
-                        Err(_) => Err(error),
-                    }
-                }
-                outcome => outcome,
-            };
-            shared.observe(turn).map(|turn| shared.observed_turn(turn))
-        })
+        let target = self.0.backend();
+        self.0.submit_on(&target, prompt)
     }
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
-        let shared = Arc::clone(&self.0);
-        let mut retry = prompt.clone();
-        let backend = shared.backend();
-        let eager = (!shared.stale()).then(|| backend.route(prompt));
-        Box::pin(async move {
-            let (backend, routed) = match eager {
-                Some(routed) => (backend, routed.await),
-                None => {
-                    let backend = shared.healed(&mut retry).await;
-                    let routed = shared.route_healed(&backend, retry.clone()).await;
-                    (backend, routed)
-                }
-            };
-            let route = match routed {
-                Err(error) if shared.heals(&error, &retry) => {
-                    let events = retry.events.clone();
-                    match shared.heal(&backend, &events, Some(&mut retry)).await {
-                        Ok(backend) => shared.route_healed(&backend, retry).await,
-                        Err(_) => Err(error),
-                    }
-                }
-                outcome => outcome,
-            };
-            shared.observe(route).map(|route| match route {
-                BackendPromptRoute::Started(turn) => {
-                    BackendPromptRoute::Started(shared.observed_turn(turn))
-                }
-                BackendPromptRoute::Steered => BackendPromptRoute::Steered,
-            })
-        })
+        let target = self.0.backend();
+        self.0.route_on(&target, prompt)
     }
     fn is_stopped(&self) -> bool {
         self.0.life.get() != Life::Live || self.0.backend().is_stopped()
@@ -634,7 +454,7 @@ impl LifecycleBackend for Owned {
     }
     fn reopen(
         &self,
-        events: nanocode_types::events::AgentEventPublisher,
+        _events: nanocode_types::events::AgentEventPublisher,
     ) -> BackendFuture<Result<()>> {
         let shared = Arc::clone(&self.0);
         Box::pin(async move {
@@ -642,12 +462,12 @@ impl LifecycleBackend for Owned {
                 return Err(NanocodeError::AgentStopped);
             }
             let backend = shared.backend();
-            shared.heal(&backend, &events, None).await.map(drop)
+            shared.heal(&backend, true).await.map(drop)
         })
     }
     fn reopen_unanswered(
         &self,
-        events: nanocode_types::events::AgentEventPublisher,
+        _events: nanocode_types::events::AgentEventPublisher,
     ) -> BackendFuture<Result<bool>> {
         let shared = Arc::clone(&self.0);
         Box::pin(async move {
@@ -665,7 +485,7 @@ impl LifecycleBackend for Owned {
             if shared.life.get() == Life::Closed {
                 return Err(NanocodeError::AgentStopped);
             }
-            shared.heal(&backend, &events, None).await.map(|_| true)
+            shared.heal(&backend, true).await.map(|_| true)
         })
     }
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {

@@ -1481,12 +1481,12 @@ fn same_id_retry_during_heal_returns() {
         let retry_done = std::sync::atomic::AtomicBool::new(false);
         let finish = nanocode_sync::future::join(
             async {
-                let out = second.await.map(drop).map_err(|error| error.to_string());
+                let out = second.await;
                 second_done.store(true, Ordering::Release);
                 out
             },
             async {
-                let out = retry.await.map(drop).map_err(|error| error.to_string());
+                let out = retry.await;
                 retry_done.store(true, Ordering::Release);
                 out
             },
@@ -1496,14 +1496,33 @@ fn same_id_retry_during_heal_returns() {
                 YieldOnce(false).await;
             }
         };
-        nanocode_sync::select! {
-            _ = finish => {}
+        let (second_res, retry_res) = nanocode_sync::select! {
+            both = finish => both,
             () = spin => panic!(
                 "wedged after 200000 yields: second returned={}, same-ID retry returned={}, model calls={}",
                 second_done.load(Ordering::Acquire),
                 retry_done.load(Ordering::Acquire),
                 calls.load(Ordering::Acquire),
             ),
-        }
+        };
+        let second_turn = second_res.expect("healing prompt must succeed");
+        let retry_turn = retry_res.expect("same-ID retry must not be refused");
+        assert_eq!(second_turn.await.unwrap().final_message, "done");
+        assert_eq!(retry_turn.await.unwrap().final_message, "done");
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+
+        let fresh_log = gates(store);
+        let fresh_turns = GateTurns::open(fresh_log.clone(), "session").await.unwrap();
+        assert!(fresh_turns.interrupted().await.unwrap().is_empty());
+        let first_record = nanocode_agent::turn_log::TurnLog::turn(fresh_turns.log(), "first")
+            .await
+            .unwrap()
+            .expect("first turn record");
+        assert_eq!(first_record.state, nanocode_agent::TurnState::Completed);
+        let second_record = nanocode_agent::turn_log::TurnLog::turn(fresh_turns.log(), "second")
+            .await
+            .unwrap()
+            .expect("second turn record");
+        assert_eq!(second_record.state, nanocode_agent::TurnState::Completed);
     });
 }

@@ -1,16 +1,40 @@
 use super::*;
 
+pub(super) type Resumed<'a> = (bool, Option<ResumptionClaim<'a>>);
+
+pub(super) enum HealError {
+    ReopenFailed,
+    ResumeFailed(NanocodeError),
+}
+
+pub(super) struct AdmitError {
+    pub(super) error: NanocodeError,
+    pub(super) failed: Option<Arc<dyn LifecycleBackend>>,
+}
+
 #[inline(never)]
 pub(super) fn resume_turn<'a>(
     this: &'a Agent,
     id: String,
     input: serde_json::Value,
+    in_heal: bool,
 ) -> HandleFuture<'a, Result<()>> {
     Box::pin(async move {
         let prompt = this.backend.decode_durable_prompt(input)?;
         let claim = this.claim_request(&id).await;
         let key = claim.admitted.key;
-        let durable = match &this.turns {
+        let pinned = this
+            .owned
+            .as_ref()
+            .map(|shared| (shared.backend(), shared.turns()));
+        if let (Some(shared), Some((target, _))) = (&this.owned, &pinned)
+            && ((!in_heal && shared.is_healing()) || !Arc::ptr_eq(&shared.backend(), target))
+        {
+            return Err(NanocodeError::AgentStopped);
+        }
+        let attempt_turns =
+            this.attempt_turns(pinned.as_ref().and_then(|(_, turns)| turns.as_ref()));
+        let durable = match &attempt_turns {
             Some(_)
                 if super::super::backend::sim::mutated(
                     super::super::backend::sim::Mutation::ResumedUnhooked,
@@ -24,21 +48,27 @@ pub(super) fn resume_turn<'a>(
             },
             None => None,
         };
+        if let (Some(shared), Some((target, _))) = (&this.owned, &pinned)
+            && ((!in_heal && shared.is_healing()) || !Arc::ptr_eq(&shared.backend(), target))
+        {
+            return Err(NanocodeError::AgentStopped);
+        }
         let (events, _turn_events) = this.events.mirrored_channel();
         let events = events.with_turn_id(id.clone());
         let begun = durable.as_ref().map(super::LoggedTurn::begun);
-        let submitted = this
-            .backend
-            .submit(BackendPrompt {
-                key,
-                prompt,
-                request_id: Some(id.clone()),
-                carried_steers: Vec::new(),
-                cancel_on_admission: false,
-                events,
-                begun,
-            })
-            .await;
+        let backend_prompt = BackendPrompt {
+            key,
+            prompt,
+            request_id: Some(id.clone()),
+            carried_steers: Vec::new(),
+            cancel_on_admission: false,
+            events,
+            begun,
+        };
+        let submitted = match (&this.owned, &pinned) {
+            (Some(shared), Some((target, _))) => shared.submit_on(target, backend_prompt).await,
+            _ => this.backend.submit(backend_prompt).await,
+        };
         let turn = match submitted {
             Ok(turn) => turn,
             Err(error) => {
@@ -73,10 +103,14 @@ pub(super) fn resume_turn<'a>(
 }
 
 #[inline(never)]
-pub(super) fn resume_interrupted<'a>(
+pub(super) fn resume_interrupted<'a, 'b>(
     this: &'a Agent,
-    request_id: Option<&'a str>,
-) -> HandleFuture<'a, Result<(bool, Option<ResumptionClaim<'a>>)>> {
+    request_id: Option<&'b str>,
+    in_heal: bool,
+) -> HandleFuture<'b, Result<Resumed<'a>>>
+where
+    'a: 'b,
+{
     Box::pin(async move {
         loop {
             let Some(resumption) = this.interrupted.turns.load_full() else {
@@ -95,7 +129,12 @@ pub(super) fn resume_interrupted<'a>(
                 remaining: None,
             };
             let (result, remaining) = this
-                .resume_turns(&claim.resumption.turns, request_id, &mut claim.resumed)
+                .resume_turns(
+                    &claim.resumption.turns,
+                    request_id,
+                    &mut claim.resumed,
+                    in_heal,
+                )
                 .await;
             claim.remaining = Some(remaining);
             let held = (interrupted
@@ -114,6 +153,7 @@ pub(super) fn resume_turns<'a>(
     turns: &'a [InterruptedTurn],
     request_id: Option<&'a str>,
     progress: &'a mut usize,
+    in_heal: bool,
 ) -> HandleFuture<'a, (Result<()>, Vec<InterruptedTurn>)> {
     Box::pin(async move {
         let (resumed, mut kept) =
@@ -122,7 +162,7 @@ pub(super) fn resume_turns<'a>(
                 None => (turns, Vec::new()),
             };
         for (index, (id, input)) in resumed.iter().enumerate() {
-            match this.resume_turn(id.clone(), input.clone()).await {
+            match this.resume_turn(id.clone(), input.clone(), in_heal).await {
                 Ok(()) => {}
                 Err(error)
                     if error.execution_policy_disposition()
@@ -136,6 +176,72 @@ pub(super) fn resume_turns<'a>(
             *progress = index + 1;
         }
         (Ok(()), kept)
+    })
+}
+
+fn match_interrupted_prompt(this: &Agent, prompt: &Prompt) -> Result<Option<String>> {
+    let Some(resumption) = this.interrupted.turns.load_full() else {
+        return Ok(None);
+    };
+    let retried = serde_json::to_value(prompt).ok();
+    for (id, input) in &resumption.turns {
+        let decoded = this.backend.decode_durable_prompt(input.clone())?;
+        if serde_json::to_value(&decoded).ok() == retried {
+            return Ok(Some(id.clone()));
+        }
+    }
+    Ok(None)
+}
+
+#[inline(never)]
+pub(super) fn heal_for_prompt<'a, 'b>(
+    this: &'a Agent,
+    shared: &'a super::super::owned::Shared,
+    failed: &'b Arc<dyn LifecycleBackend>,
+    request_id: &'b mut Option<String>,
+    prompt: &'b Prompt,
+) -> HandleFuture<'b, std::result::Result<Option<Resumed<'a>>, HealError>>
+where
+    'a: 'b,
+{
+    Box::pin(async move {
+        let _healing = match shared.acquire_heal(failed).await {
+            super::super::owned::HealPermit::Leader(guard) => guard,
+            super::super::owned::HealPermit::Healed => return Ok(None),
+        };
+        shared
+            .reopen(false)
+            .await
+            .map_err(|_| HealError::ReopenFailed)?;
+        if request_id.is_none() {
+            *request_id =
+                match_interrupted_prompt(this, prompt).map_err(HealError::ResumeFailed)?;
+        }
+        let resumed = this
+            .resume_interrupted(request_id.as_deref(), true)
+            .await
+            .map_err(HealError::ResumeFailed)?;
+        Ok(Some(resumed))
+    })
+}
+
+#[inline(never)]
+pub(super) fn claim_after_resume<'a, 'b>(
+    this: &'a Agent,
+    id: Option<&'b str>,
+    interrupted: bool,
+    resuming: Option<ResumptionClaim<'a>>,
+) -> HandleFuture<'b, Admission<'a>>
+where
+    'a: 'b,
+{
+    Box::pin(async move {
+        let Some(id) = id else {
+            return (None, this.next_key(), false, resuming);
+        };
+        let claim = this.claim_request(id).await;
+        let key = claim.admitted.key;
+        (Some(claim), key, interrupted, resuming)
     })
 }
 
@@ -222,18 +328,29 @@ pub(super) fn claim_request<'a>(this: &'a Agent, id: &'a str) -> HandleFuture<'a
 }
 
 #[inline(never)]
-pub(super) fn admit<'a>(
+pub(super) fn admit<'a, 'b>(
     this: &'a Agent,
-    id: Option<&'a str>,
-) -> HandleFuture<'a, Result<Admission<'a>>> {
+    id: Option<&'b str>,
+) -> HandleFuture<'b, std::result::Result<Admission<'a>, AdmitError>>
+where
+    'a: 'b,
+{
     Box::pin(async move {
         if id.is_some_and(|id| id.trim().is_empty()) {
-            return Err(NanocodeError::InvalidRequest(
-                "request ID must not be empty".to_owned(),
-            ));
+            return Err(AdmitError {
+                error: NanocodeError::InvalidRequest("request ID must not be empty".to_owned()),
+                failed: None,
+            });
         }
-        this.reopen_unanswered().await?;
-        let (interrupted, resuming) = this.resume_interrupted(id).await?;
+        let failed = this.owned.as_ref().map(|shared| shared.backend());
+        if let Err(error) = this.reopen_unanswered().await {
+            return Err(AdmitError { error, failed });
+        }
+        let failed = this.owned.as_ref().map(|shared| shared.backend());
+        let (interrupted, resuming) = match this.resume_interrupted(id, false).await {
+            Ok(resumed) => resumed,
+            Err(error) => return Err(AdmitError { error, failed }),
+        };
         let Some(id) = id else {
             return Ok((None, this.next_key(), false, resuming));
         };

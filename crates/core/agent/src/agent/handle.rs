@@ -17,6 +17,7 @@ type HandleFuture<'a, T> = nanocode_sync::future::LocalBoxFuture<'a, T>;
 
 pub struct Agent {
     pub(super) backend: Arc<dyn LifecycleBackend>,
+    pub(super) owned: Option<Arc<super::owned::Shared>>,
     pub(super) events: nanocode_types::events::AgentEventPublisher,
     pub(super) next_turn: Arc<AtomicU64>,
     pub(super) agent_id: Arc<str>,
@@ -312,9 +313,16 @@ impl Turns {
             open: Arc::default(),
         }
     }
+
+    fn pinned(&self, log: Arc<dyn super::backend::DurableTurns>) -> Self {
+        Self {
+            log,
+            open: Arc::clone(&self.open),
+        }
+    }
 }
 
-pub(super) struct LoggedTurn {
+struct LoggedTurn {
     turns: Turns,
     id: String,
     routed: bool,
@@ -322,7 +330,7 @@ pub(super) struct LoggedTurn {
 }
 
 impl LoggedTurn {
-    pub(super) fn begun(self: &Arc<Self>) -> super::backend::TurnBegun {
+    fn begun(self: &Arc<Self>) -> super::backend::TurnBegun {
         let turn = Arc::clone(self);
         Arc::new(move || {
             let turn = Arc::clone(&turn);
@@ -359,7 +367,7 @@ impl LoggedTurn {
         }
     }
 
-    pub(super) async fn end(&self, ending: Option<super::backend::TurnEnding>) -> Result<()> {
+    async fn end(&self, ending: Option<super::backend::TurnEnding>) -> Result<()> {
         let ended = match ending {
             Some(ending) => self.turns.log.end(self.id.clone(), ending).await,
             None => Ok(()),
@@ -379,12 +387,12 @@ impl Drop for LoggedTurn {
     }
 }
 
-pub(super) enum Begun {
+enum Begun {
     Run(Arc<LoggedTurn>),
     AlreadyFinished(Option<TurnResult>),
 }
 
-pub(super) async fn begun(turns: &Turns, id: &str, prompt: &Prompt, routed: bool) -> Result<Begun> {
+async fn begun(turns: &Turns, id: &str, prompt: &Prompt, routed: bool) -> Result<Begun> {
     let admission = turns.log.queue(id.to_owned(), prompt.clone()).await?;
     Ok(match admission {
         super::backend::TurnAdmission::Run => Begun::Run(Arc::new(LoggedTurn {
@@ -452,7 +460,7 @@ fn finished(id: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(format!("request ID `{id}` already finished"))
 }
 
-pub(super) async fn refused(
+async fn refused(
     durable: Option<&LoggedTurn>,
     requests: &Requests,
     error: NanocodeError,
@@ -525,7 +533,7 @@ fn gated_result(
     })
 }
 
-pub(super) fn turn_ending(result: &Result<TurnResult>) -> Option<super::backend::TurnEnding> {
+fn turn_ending(result: &Result<TurnResult>) -> Option<super::backend::TurnEnding> {
     match result {
         Ok(turn) => Some(super::backend::TurnEnding::Completed {
             final_message: turn.final_message.clone(),
@@ -539,6 +547,7 @@ impl Clone for Agent {
     fn clone(&self) -> Self {
         Self {
             backend: Arc::clone(&self.backend),
+            owned: self.owned.clone(),
             events: self.events.clone(),
             next_turn: Arc::clone(&self.next_turn),
             agent_id: Arc::clone(&self.agent_id),
@@ -556,6 +565,7 @@ impl Clone for Agent {
 #[derive(Clone)]
 pub struct WeakAgent {
     backend: std::sync::Weak<dyn LifecycleBackend>,
+    owned: Option<std::sync::Weak<super::owned::Shared>>,
     events: nanocode_types::events::WeakAgentEventPublisher,
     next_turn: Arc<AtomicU64>,
     agent_id: Arc<str>,
@@ -587,6 +597,7 @@ impl WeakAgent {
         });
         Some(Agent {
             backend,
+            owned: self.owned.as_ref().and_then(std::sync::Weak::upgrade),
             events,
             next_turn: Arc::clone(&self.next_turn),
             agent_id: Arc::clone(&self.agent_id),
@@ -925,6 +936,7 @@ impl Agent {
     pub fn downgrade(&self) -> WeakAgent {
         WeakAgent {
             backend: Arc::downgrade(&self.backend),
+            owned: self.owned.as_ref().map(Arc::downgrade),
             events: self.events.downgrade(),
             next_turn: Arc::clone(&self.next_turn),
             agent_id: Arc::clone(&self.agent_id),
@@ -1042,7 +1054,35 @@ impl Agent {
 
     #[doc(hidden)]
     pub async fn resume_interrupted_turns(&self) -> Result<()> {
-        self.resume_interrupted(None).await.map(drop)
+        let mut pre_healed = false;
+        let mut submit_healed = false;
+        loop {
+            if let Some(shared) = &self.owned {
+                shared.wait_healing().await;
+                if shared.stale() && !pre_healed {
+                    pre_healed = true;
+                    let failed = shared.backend();
+                    if shared.heal(&failed, false).await.is_err() {
+                        submit_healed = true;
+                    }
+                }
+            }
+            let failed = self.owned.as_ref().map(|shared| shared.backend());
+            match self.resume_interrupted(None, false).await {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if !submit_healed
+                        && let (Some(shared), Some(failed)) = (&self.owned, failed)
+                        && shared.heals_error(&error) =>
+                {
+                    submit_healed = true;
+                    if shared.heal(&failed, false).await.is_err() {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     #[must_use]
@@ -1062,11 +1102,23 @@ impl Agent {
         self.backend.follows_reopen()
     }
 
-    async fn resume_interrupted<'a>(
+    fn attempt_turns(&self, log: Option<&Arc<dyn super::backend::DurableTurns>>) -> Option<Turns> {
+        let turns = self.turns.as_ref()?;
+        Some(match log {
+            Some(log) => turns.pinned(Arc::clone(log)),
+            None => turns.clone(),
+        })
+    }
+
+    async fn resume_interrupted<'a, 'b>(
         &'a self,
-        request_id: Option<&'a str>,
-    ) -> Result<(bool, Option<ResumptionClaim<'a>>)> {
-        resume::resume_interrupted(self, request_id).await
+        request_id: Option<&'b str>,
+        in_heal: bool,
+    ) -> Result<resume::Resumed<'a>>
+    where
+        'a: 'b,
+    {
+        resume::resume_interrupted(self, request_id, in_heal).await
     }
 
     async fn resume_turns(
@@ -1074,20 +1126,52 @@ impl Agent {
         turns: &[InterruptedTurn],
         request_id: Option<&str>,
         progress: &mut usize,
+        in_heal: bool,
     ) -> (Result<()>, Vec<InterruptedTurn>) {
-        resume::resume_turns(self, turns, request_id, progress).await
+        resume::resume_turns(self, turns, request_id, progress, in_heal).await
     }
 
-    async fn resume_turn(&self, id: String, input: serde_json::Value) -> Result<()> {
-        resume::resume_turn(self, id, input).await
+    async fn resume_turn(&self, id: String, input: serde_json::Value, in_heal: bool) -> Result<()> {
+        resume::resume_turn(self, id, input, in_heal).await
     }
 
     fn next_key(&self) -> BackendTurnKey {
         BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed))
     }
 
-    async fn admit<'a>(&'a self, id: Option<&'a str>) -> Result<Admission<'a>> {
+    async fn admit<'a, 'b>(
+        &'a self,
+        id: Option<&'b str>,
+    ) -> std::result::Result<Admission<'a>, resume::AdmitError>
+    where
+        'a: 'b,
+    {
         resume::admit(self, id).await
+    }
+
+    async fn claim_after_resume<'a, 'b>(
+        &'a self,
+        id: Option<&'b str>,
+        interrupted: bool,
+        resuming: Option<ResumptionClaim<'a>>,
+    ) -> Admission<'a>
+    where
+        'a: 'b,
+    {
+        resume::claim_after_resume(self, id, interrupted, resuming).await
+    }
+
+    async fn heal_for_prompt<'a, 'b>(
+        &'a self,
+        shared: &'a super::owned::Shared,
+        failed: &'b Arc<dyn LifecycleBackend>,
+        request_id: &'b mut Option<String>,
+        prompt: &'b Prompt,
+    ) -> std::result::Result<Option<resume::Resumed<'a>>, resume::HealError>
+    where
+        'a: 'b,
+    {
+        resume::heal_for_prompt(self, shared, failed, request_id, prompt).await
     }
 
     async fn claim_request(&self, id: &str) -> RequestClaim {
@@ -1288,49 +1372,12 @@ impl Agent {
             .validate()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         validate_carried_steers(&carried_steers)?;
-        let request_id = self.durable_request_id(request_id);
-        let admitted_id = request_id.clone();
-        let (request, key, _, resuming) = self.admit(admitted_id.as_deref()).await?;
-        let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
-                Begun::Run(turn) => Some(turn),
-                Begun::AlreadyFinished(stored) => {
-                    self.requests.clear_cancelled(id);
-                    if check.is_some() {
-                        return Err(finished(id));
-                    }
-                    let rerun =
-                        super::backend::sim::mutated(super::backend::sim::Mutation::FinishedRerun);
-                    match stored {
-                        Some(stored) if !rerun => {
-                            let turn_id = nanocode_platform::uuid_v7().to_string();
-                            let (events, event_stream) = self.events.mirrored_channel();
-                            drop(events);
-                            return Ok(Turn {
-                                result: Self::turn_result(
-                                    &turn_id,
-                                    Box::pin(async move { Ok(stored) }),
-                                ),
-                                turn_id,
-                                control: TurnControl {
-                                    key,
-                                    backend: Arc::clone(&self.backend),
-                                },
-                                request_id,
-                                events: event_stream,
-                            });
-                        }
-                        _ if rerun || self.backend.finished_request(id.clone()).await? => None,
-                        _ => return Err(finished(id)),
-                    }
-                }
-            },
-            _ => None,
-        };
-        let cancel_on_admission = cancel_on_admission
-            || request_id
-                .as_deref()
-                .is_some_and(|id| self.is_request_cancelled(id));
+        let mut request_id = self.durable_request_id(request_id);
+        if request_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+            return Err(NanocodeError::InvalidRequest(
+                "request ID must not be empty".to_owned(),
+            ));
+        }
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let gate = check.map(|(id, check)| {
             Arc::new(AttemptGate::new(
@@ -1342,50 +1389,212 @@ impl Agent {
         });
         let (events, event_stream) = self.events.turn_channel(gate.clone());
         let events = events.with_turn_id(turn_id.clone());
-        let (prompt, claimed) = self.claim_seed(prompt).await?;
-        let begun = durable.as_ref().map(LoggedTurn::begun);
-        let submitted = self
-            .backend
-            .submit(BackendPrompt {
+        let mut healed_from: Option<resume::Resumed<'_>> = None;
+        let mut pre_healed = false;
+        let mut submit_healed = false;
+        loop {
+            if healed_from.is_none()
+                && let Some(shared) = &self.owned
+            {
+                shared.wait_healing().await;
+                if shared.stale() && !pre_healed {
+                    pre_healed = true;
+                    let failed = shared.backend();
+                    match self
+                        .heal_for_prompt(shared, &failed, &mut request_id, &prompt)
+                        .await
+                    {
+                        Ok(Some(resumed)) => healed_from = Some(resumed),
+                        Ok(None) => continue,
+                        Err(resume::HealError::ReopenFailed) => {
+                            submit_healed = true;
+                        }
+                        Err(resume::HealError::ResumeFailed(error)) => return Err(error),
+                    }
+                }
+            }
+            let admitted_id = request_id.clone();
+            let (request, key, _, resuming) = match healed_from.take() {
+                Some((interrupted, resuming)) => {
+                    self.claim_after_resume(admitted_id.as_deref(), interrupted, resuming)
+                        .await
+                }
+                None => match self.admit(admitted_id.as_deref()).await {
+                    Ok(admitted) => admitted,
+                    Err(resume::AdmitError {
+                        error,
+                        failed: Some(failed),
+                    }) if !submit_healed
+                        && let Some(shared) = &self.owned
+                        && shared.heals(&error, &events) =>
+                    {
+                        submit_healed = true;
+                        match self
+                            .heal_for_prompt(shared, &failed, &mut request_id, &prompt)
+                            .await
+                        {
+                            Ok(resumed) => {
+                                healed_from = resumed;
+                                continue;
+                            }
+                            Err(resume::HealError::ReopenFailed) => return Err(error),
+                            Err(resume::HealError::ResumeFailed(resume_error)) => {
+                                return Err(resume_error);
+                            }
+                        }
+                    }
+                    Err(resume::AdmitError { error, .. }) => return Err(error),
+                },
+            };
+            let pinned = self
+                .owned
+                .as_ref()
+                .map(|shared| (shared.backend(), shared.turns()));
+            if let (Some(shared), Some((target, _))) = (&self.owned, &pinned)
+                && (shared.is_healing()
+                    || !Arc::ptr_eq(&shared.backend(), target)
+                    || (!pre_healed && shared.stale()))
+            {
+                drop(resuming);
+                drop(request);
+                continue;
+            }
+            let attempt_turns =
+                self.attempt_turns(pinned.as_ref().and_then(|(_, turns)| turns.as_ref()));
+            let durable = match (&attempt_turns, &request_id) {
+                (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
+                    Begun::Run(turn) => Some(turn),
+                    Begun::AlreadyFinished(stored) => {
+                        self.requests.clear_cancelled(id);
+                        if gate.is_some() {
+                            return Err(finished(id));
+                        }
+                        let rerun = super::backend::sim::mutated(
+                            super::backend::sim::Mutation::FinishedRerun,
+                        );
+                        match stored {
+                            Some(stored) if !rerun => {
+                                let turn_id = nanocode_platform::uuid_v7().to_string();
+                                let (events, event_stream) = self.events.mirrored_channel();
+                                drop(events);
+                                return Ok(Turn {
+                                    result: Self::turn_result(
+                                        &turn_id,
+                                        Box::pin(async move { Ok(stored) }),
+                                    ),
+                                    turn_id,
+                                    control: TurnControl {
+                                        key,
+                                        backend: Arc::clone(&self.backend),
+                                    },
+                                    request_id,
+                                    events: event_stream,
+                                });
+                            }
+                            _ if rerun
+                                || pinned
+                                    .as_ref()
+                                    .map_or(&self.backend, |(target, _)| target)
+                                    .finished_request(id.clone())
+                                    .await? =>
+                            {
+                                None
+                            }
+                            _ => return Err(finished(id)),
+                        }
+                    }
+                },
+                _ => None,
+            };
+            let cancel_now = cancel_on_admission
+                || request_id
+                    .as_deref()
+                    .is_some_and(|id| self.is_request_cancelled(id));
+            let (seeded_prompt, claimed) = self.claim_seed(prompt.clone()).await?;
+            if let (Some(shared), Some((target, _))) = (&self.owned, &pinned)
+                && (shared.is_healing()
+                    || !Arc::ptr_eq(&shared.backend(), target)
+                    || (!pre_healed && shared.stale()))
+            {
+                drop(resuming);
+                drop(claimed);
+                drop(durable);
+                drop(request);
+                continue;
+            }
+            let begun_hook = durable.as_ref().map(LoggedTurn::begun);
+            let backend_prompt = BackendPrompt {
                 key,
-                prompt,
-                request_id,
-                carried_steers,
-                cancel_on_admission,
-                events,
-                begun,
-            })
-            .await;
-        drop(resuming);
-        let BackendTurn { request_id, result } = match submitted {
-            Ok(turn) => turn,
-            Err(error) => return Err(refused(durable.as_deref(), &self.requests, error).await),
-        };
-        let control = TurnControl {
-            key,
-            backend: Arc::clone(&self.backend),
-        };
-        let late_cancel = (!cancel_on_admission
-            && admitted_id
-                .as_deref()
-                .is_some_and(|id| self.is_request_cancelled(id)))
-        .then(|| TurnControl {
-            key,
-            backend: Arc::clone(&self.backend),
-        });
-        let result = match gate {
-            None => result,
-            Some(gate) => gated_result(gate, result),
-        };
-        let result = self.finishing(durable, claimed, request, late_cancel, result);
-        let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
-        Ok(Turn {
-            result: Self::turn_result(&turn_id, result),
-            turn_id,
-            control,
-            request_id,
-            events: event_stream,
-        })
+                prompt: seeded_prompt,
+                request_id: request_id.clone(),
+                carried_steers: carried_steers.clone(),
+                cancel_on_admission: cancel_now,
+                events: events.clone(),
+                begun: begun_hook,
+            };
+            let submitted = match (&self.owned, &pinned) {
+                (Some(shared), Some((target, _))) => shared.submit_on(target, backend_prompt).await,
+                _ => self.backend.submit(backend_prompt).await,
+            };
+            match submitted {
+                Ok(BackendTurn { request_id, result }) => {
+                    drop(resuming);
+                    let control = TurnControl {
+                        key,
+                        backend: Arc::clone(&self.backend),
+                    };
+                    let late_cancel = (!cancel_now
+                        && admitted_id
+                            .as_deref()
+                            .is_some_and(|id| self.is_request_cancelled(id)))
+                    .then(|| TurnControl {
+                        key,
+                        backend: Arc::clone(&self.backend),
+                    });
+                    let result = match gate {
+                        None => result,
+                        Some(gate) => gated_result(gate, result),
+                    };
+                    let result = self.finishing(durable, claimed, request, late_cancel, result);
+                    let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
+                    return Ok(Turn {
+                        result: Self::turn_result(&turn_id, result),
+                        turn_id,
+                        control,
+                        request_id,
+                        events: event_stream,
+                    });
+                }
+                Err(error)
+                    if !submit_healed
+                        && let (Some(shared), Some((failed, _))) = (&self.owned, &pinned)
+                        && shared.heals(&error, &events) =>
+                {
+                    submit_healed = true;
+                    drop(resuming);
+                    drop(claimed);
+                    drop(durable);
+                    drop(request);
+                    match self
+                        .heal_for_prompt(shared, failed, &mut request_id, &prompt)
+                        .await
+                    {
+                        Ok(resumed) => {
+                            healed_from = resumed;
+                            continue;
+                        }
+                        Err(resume::HealError::ReopenFailed) => return Err(error),
+                        Err(resume::HealError::ResumeFailed(resume_error)) => {
+                            return Err(resume_error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    drop(resuming);
+                    return Err(refused(durable.as_deref(), &self.requests, error).await);
+                }
+            }
+        }
     }
 
     fn durable_request_id(&self, request_id: Option<String>) -> Option<String> {
@@ -1460,92 +1669,223 @@ impl Agent {
                 "carried steers start a new turn: submit them with prompt, not route_prompt".into(),
             ));
         }
-        let request_id = self.durable_request_id(request_id);
-        let admitted_id = request_id.clone();
-        let (request, key, interrupted, resuming) = self.admit(admitted_id.as_deref()).await?;
-        let cancel_on_admission = cancel_on_admission
-            || request_id
-                .as_deref()
-                .is_some_and(|id| self.is_request_cancelled(id));
-        let submit_directly = interrupted || cancel_on_admission;
-        let durable = match (&self.turns, &request_id) {
-            (Some(_), Some(_))
-                if !submit_directly
-                    && super::backend::sim::mutated(
-                        super::backend::sim::Mutation::RoutedUnhooked,
-                    ) =>
-            {
-                None
-            }
-            (Some(turns), Some(id)) => {
-                Some(running(turns, &self.requests, id, &prompt, !submit_directly).await?)
-            }
-            _ => None,
-        };
+        let mut request_id = self.durable_request_id(request_id);
+        if request_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+            return Err(NanocodeError::InvalidRequest(
+                "request ID must not be empty".to_owned(),
+            ));
+        }
         let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
-        let (prompt, claimed) = self.claim_seed(prompt).await?;
-        let begun = durable.as_ref().map(LoggedTurn::begun);
-        let prompt = BackendPrompt {
-            key,
-            prompt,
-            request_id,
-            carried_steers: Vec::new(),
-            cancel_on_admission,
-            events,
-            begun,
-        };
-        let routed = if submit_directly {
-            self.backend
-                .submit(prompt)
-                .await
-                .map(BackendPromptRoute::Started)
-        } else {
-            self.backend.route(prompt).await
-        };
-        drop(resuming);
-        match routed {
-            Ok(BackendPromptRoute::Started(BackendTurn { request_id, result })) => {
-                let control = TurnControl {
-                    key,
-                    backend: Arc::clone(&self.backend),
-                };
-                let late_cancel = (!cancel_on_admission
-                    && admitted_id
-                        .as_deref()
-                        .is_some_and(|id| self.is_request_cancelled(id)))
-                .then(|| TurnControl {
-                    key,
-                    backend: Arc::clone(&self.backend),
-                });
-                let result = self.finishing(durable, claimed, request, late_cancel, result);
-                let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
-                Ok(PromptRoute::Started(Turn {
-                    result: Self::turn_result(&turn_id, result),
-                    turn_id,
-                    control,
-                    request_id,
-                    events: event_stream,
-                }))
+        let mut healed_from: Option<resume::Resumed<'_>> = None;
+        let mut pre_healed = false;
+        let mut submit_healed = false;
+        loop {
+            if healed_from.is_none()
+                && let Some(shared) = &self.owned
+            {
+                shared.wait_healing().await;
+                if shared.stale() && !pre_healed {
+                    pre_healed = true;
+                    let failed = shared.backend();
+                    match self
+                        .heal_for_prompt(shared, &failed, &mut request_id, &prompt)
+                        .await
+                    {
+                        Ok(Some(resumed)) => healed_from = Some(resumed),
+                        Ok(None) => continue,
+                        Err(resume::HealError::ReopenFailed) => {
+                            submit_healed = true;
+                        }
+                        Err(resume::HealError::ResumeFailed(error)) => return Err(error),
+                    }
+                }
             }
-            Ok(BackendPromptRoute::Steered) => {
-                if let Some(turn) = &durable {
-                    turn.steered().await?;
+            let admitted_id = request_id.clone();
+            let (request, key, interrupted, resuming) = match healed_from.take() {
+                Some((interrupted, resuming)) => {
+                    self.claim_after_resume(admitted_id.as_deref(), interrupted, resuming)
+                        .await
                 }
-                if let Some(id) = admitted_id.as_deref() {
-                    self.requests.clear_cancelled(id);
-                }
-                Ok(PromptRoute::Steered)
+                None => match self.admit(admitted_id.as_deref()).await {
+                    Ok(admitted) => admitted,
+                    Err(resume::AdmitError {
+                        error,
+                        failed: Some(failed),
+                    }) if !submit_healed
+                        && let Some(shared) = &self.owned
+                        && shared.heals(&error, &events) =>
+                    {
+                        submit_healed = true;
+                        match self
+                            .heal_for_prompt(shared, &failed, &mut request_id, &prompt)
+                            .await
+                        {
+                            Ok(resumed) => {
+                                healed_from = resumed;
+                                continue;
+                            }
+                            Err(resume::HealError::ReopenFailed) => return Err(error),
+                            Err(resume::HealError::ResumeFailed(resume_error)) => {
+                                return Err(resume_error);
+                            }
+                        }
+                    }
+                    Err(resume::AdmitError { error, .. }) => return Err(error),
+                },
+            };
+            let pinned = self
+                .owned
+                .as_ref()
+                .map(|shared| (shared.backend(), shared.turns()));
+            if let (Some(shared), Some((target, _))) = (&self.owned, &pinned)
+                && (shared.is_healing()
+                    || !Arc::ptr_eq(&shared.backend(), target)
+                    || (!pre_healed && shared.stale()))
+            {
+                drop(resuming);
+                drop(request);
+                continue;
             }
-            Err(error) => match durable {
-                Some(turn) if turn.routed => {
-                    turn.steered().await?;
-                    Err(error)
+            let cancel_now = cancel_on_admission
+                || request_id
+                    .as_deref()
+                    .is_some_and(|id| self.is_request_cancelled(id));
+            let submit_directly = interrupted || cancel_now;
+            let attempt_turns =
+                self.attempt_turns(pinned.as_ref().and_then(|(_, turns)| turns.as_ref()));
+            let durable = match (&attempt_turns, &request_id) {
+                (Some(_), Some(_))
+                    if !submit_directly
+                        && super::backend::sim::mutated(
+                            super::backend::sim::Mutation::RoutedUnhooked,
+                        ) =>
+                {
+                    None
                 }
-                Some(turn) => Err(refused(Some(&turn), &self.requests, error).await),
-                None => Err(error),
-            },
+                (Some(turns), Some(id)) => {
+                    Some(running(turns, &self.requests, id, &prompt, !submit_directly).await?)
+                }
+                _ => None,
+            };
+            let (seeded_prompt, claimed) = self.claim_seed(prompt.clone()).await?;
+            if let (Some(shared), Some((target, _))) = (&self.owned, &pinned)
+                && (shared.is_healing()
+                    || !Arc::ptr_eq(&shared.backend(), target)
+                    || (!pre_healed && shared.stale()))
+            {
+                drop(resuming);
+                drop(claimed);
+                drop(durable);
+                drop(request);
+                continue;
+            }
+            let begun_hook = durable.as_ref().map(LoggedTurn::begun);
+            let backend_prompt = BackendPrompt {
+                key,
+                prompt: seeded_prompt,
+                request_id: request_id.clone(),
+                carried_steers: Vec::new(),
+                cancel_on_admission: cancel_now,
+                events: events.clone(),
+                begun: begun_hook,
+            };
+            let routed = match (&self.owned, &pinned) {
+                (Some(shared), Some((target, _))) => {
+                    if submit_directly {
+                        shared
+                            .submit_on(target, backend_prompt)
+                            .await
+                            .map(BackendPromptRoute::Started)
+                    } else {
+                        shared.route_on(target, backend_prompt).await
+                    }
+                }
+                _ => {
+                    if submit_directly {
+                        self.backend
+                            .submit(backend_prompt)
+                            .await
+                            .map(BackendPromptRoute::Started)
+                    } else {
+                        self.backend.route(backend_prompt).await
+                    }
+                }
+            };
+            match routed {
+                Ok(BackendPromptRoute::Started(BackendTurn { request_id, result })) => {
+                    drop(resuming);
+                    let control = TurnControl {
+                        key,
+                        backend: Arc::clone(&self.backend),
+                    };
+                    let late_cancel = (!cancel_now
+                        && admitted_id
+                            .as_deref()
+                            .is_some_and(|id| self.is_request_cancelled(id)))
+                    .then(|| TurnControl {
+                        key,
+                        backend: Arc::clone(&self.backend),
+                    });
+                    let result = self.finishing(durable, claimed, request, late_cancel, result);
+                    let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
+                    return Ok(PromptRoute::Started(Turn {
+                        result: Self::turn_result(&turn_id, result),
+                        turn_id,
+                        control,
+                        request_id,
+                        events: event_stream,
+                    }));
+                }
+                Ok(BackendPromptRoute::Steered) => {
+                    drop(resuming);
+                    if let Some(turn) = &durable {
+                        turn.steered().await?;
+                    }
+                    if let Some(id) = admitted_id.as_deref() {
+                        self.requests.clear_cancelled(id);
+                    }
+                    return Ok(PromptRoute::Steered);
+                }
+                Err(error)
+                    if !submit_healed
+                        && let (Some(shared), Some((failed, _))) = (&self.owned, &pinned)
+                        && shared.heals(&error, &events) =>
+                {
+                    submit_healed = true;
+                    drop(resuming);
+                    drop(claimed);
+                    drop(durable);
+                    drop(request);
+                    match self
+                        .heal_for_prompt(shared, failed, &mut request_id, &prompt)
+                        .await
+                    {
+                        Ok(resumed) => {
+                            healed_from = resumed;
+                            continue;
+                        }
+                        Err(resume::HealError::ReopenFailed) => return Err(error),
+                        Err(resume::HealError::ResumeFailed(resume_error)) => {
+                            return Err(resume_error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    drop(resuming);
+                    return match durable {
+                        Some(turn) if turn.routed => {
+                            if failure(&error).is_some() {
+                                turn.steered().await?;
+                            }
+                            Err(error)
+                        }
+                        Some(turn) => Err(refused(Some(&turn), &self.requests, error).await),
+                        None => Err(error),
+                    };
+                }
+            }
         }
     }
 

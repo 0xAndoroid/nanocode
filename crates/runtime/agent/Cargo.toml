@@ -55,3 +55,6 @@ serde_json.workspace = true
 
 [[test]]
 name = "gatelog_parity"
+
+[[test]]
+name = "healed_reopen"

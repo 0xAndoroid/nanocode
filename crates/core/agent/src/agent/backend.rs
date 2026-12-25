@@ -893,6 +893,7 @@ impl BackendRuntime {
         };
         Agent {
             backend: Arc::new(backend),
+            owned: None,
             events: self.events,
             next_turn: Arc::new(AtomicU64::new(1)),
             agent_id: self.agent_id,
