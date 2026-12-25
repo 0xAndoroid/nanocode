@@ -78,6 +78,10 @@ const MUTATIONS: &[(&str, Broken)] = &[
         Broken::Claude(Claude::RecoveryForgetsInstall),
     ),
     (
+        "resume_estimates_context",
+        Broken::Claude(Claude::ResumeEstimatesContext),
+    ),
+    (
         "rewound_tail_refusal_read",
         Broken::Claude(Claude::RewoundTailRefusalRead),
     ),
@@ -2000,6 +2004,37 @@ fn changed_settings(seed: u64, store: Store) -> Checked<u64> {
     })
 }
 
+fn reopened_budget(seed: u64, store: Store) -> Checked<u64> {
+    run(seed, format!("reopened budget {store:?}"), |run| {
+        let wire = Wire::new(false);
+        let medium = run.medium(store, false);
+        let size = async |session: &Session| {
+            session
+                .agent
+                .context_budget()
+                .await
+                .map(|budget| budget.estimated_input)
+                .map_err(|error| format!("context budget: {error}"))
+        };
+        let live = run.act("live", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", &format!("{SIZE}{OVER_TRIGGER}")).await?;
+            let live = size(&session).await?;
+            session.close().await?;
+            Ok(live)
+        })?;
+        run.act("reopen", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            let found = size(&session).await?;
+            require(live >= OVER_TRIGGER && found == live, || {
+                format!("the reopened session holds {found} tokens, the live one held {live}")
+            })?;
+            session.close().await
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
 fn recovered_behind_install(seed: u64, store: Store) -> Checked<u64> {
     run(
         seed,
@@ -2280,7 +2315,7 @@ fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 47] = [
+    let cases: [(&str, Checked<u64>); 49] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2379,6 +2414,14 @@ fn run_checks(
         (
             "changed settings gates",
             changed_settings(seed, Store::Gates),
+        ),
+        (
+            "reopened budget in gates",
+            reopened_budget(seed, Store::Gates),
+        ),
+        (
+            "reopened budget in a checkpoint store",
+            reopened_budget(seed, Store::Sql),
         ),
         (
             "recovered behind an install in gates",

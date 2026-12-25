@@ -120,7 +120,6 @@ pub enum Mutation {
     SeenUnaged,
     PromptsDropped,
     AckSkipped,
-    ResumeEstimatesContext,
     ResumeForgetsUsage,
     ResumeDropsUsage,
     ResumeDropsRevision,
@@ -135,7 +134,7 @@ pub enum Mutation {
     ClaudePromptTwice,
 }
 
-pub const ALL: [Mutation; 23] = [
+pub const ALL: [Mutation; 22] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -146,7 +145,6 @@ pub const ALL: [Mutation; 23] = [
     Mutation::SeenUnaged,
     Mutation::PromptsDropped,
     Mutation::AckSkipped,
-    Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
     Mutation::ResumeDropsUsage,
     Mutation::ResumeDropsRevision,
@@ -166,7 +164,6 @@ impl Mutation {
         match self {
             Self::ExecUngated => "runtime_exec_ungated",
             Self::FoldResumeReadmits => "runtime_fold_resume_readmits",
-            Self::ResumeEstimatesContext => "runtime_resume_estimates_context",
             Self::ResumeForgetsUsage => "runtime_resume_forgets_usage",
             Self::ResumeDropsUsage => "runtime_resume_drops_usage",
             Self::ResumeDropsRevision => "runtime_resume_drops_revision",
@@ -196,7 +193,6 @@ impl Mutation {
             Self::RedispatchOnResume
             | Self::RecoverSkipped
             | Self::ExecUngated
-            | Self::ResumeEstimatesContext
             | Self::ReconcileIgnored => Invariant::D3,
             Self::FoldResumeReadmits
             | Self::ResumeForgetsUsage
@@ -228,7 +224,6 @@ impl Mutation {
             Self::AckSkipped => nanocode_gates::sim::Mutation::AckSkipped,
             Self::ExecUngated
             | Self::FoldResumeReadmits
-            | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
             | Self::ResumeDropsUsage
             | Self::ResumeDropsRevision
@@ -247,7 +242,6 @@ impl Mutation {
     const fn claude(self) -> nanocode::claude::sim::Mutation {
         match self {
             Self::FoldResumeReadmits => nanocode::claude::sim::Mutation::FoldResumeReadmits,
-            Self::ResumeEstimatesContext => nanocode::claude::sim::Mutation::ResumeEstimatesContext,
             Self::ResumeForgetsUsage => nanocode::claude::sim::Mutation::ResumeForgetsUsage,
             Self::ResumeDropsUsage => nanocode::claude::sim::Mutation::ResumeDropsUsage,
             Self::ResumeDropsRevision => nanocode::claude::sim::Mutation::ResumeDropsRevision,
@@ -285,7 +279,6 @@ impl Mutation {
             | Self::SeenUnaged
             | Self::PromptsDropped
             | Self::AckSkipped
-            | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
             | Self::ResumeDropsUsage
             | Self::ResumeDropsRevision

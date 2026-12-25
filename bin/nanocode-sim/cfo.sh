@@ -763,7 +763,6 @@ default_table='
 1 canary_write_set_runtime_seen_unaged canary:16 --scenario write_set --subject runtime --mutation runtime_seen_unaged
 1 canary_write_set_runtime_compaction_prompts_dropped canary:16 --scenario write_set --subject runtime --mutation runtime_compaction_prompts_dropped
 1 canary_write_set_runtime_ack_skipped canary:16 --scenario write_set --subject runtime --mutation runtime_ack_skipped
-1 canary_write_set_runtime_resume_estimates_context canary:16 --scenario write_set --subject runtime --mutation runtime_resume_estimates_context
 1 canary_write_set_runtime_resume_forgets_usage canary:16 --scenario write_set --subject runtime --mutation runtime_resume_forgets_usage
 1 canary_write_set_runtime_resume_drops_usage canary:16 --scenario write_set --subject runtime --mutation runtime_resume_drops_usage
 1 canary_write_set_runtime_resume_drops_revision canary:16 --scenario write_set --subject runtime --mutation runtime_resume_drops_revision
@@ -998,6 +997,7 @@ default_table='
 1 canary_prepared_compaction_ticket_usage_in_turn canary:8 --scenario prepared_compaction --mutation ticket_usage_in_turn
 1 canary_prepared_compaction_tail_refusal_unread canary:8 --scenario prepared_compaction --mutation tail_refusal_unread
 1 canary_prepared_compaction_rewound_tail_refusal_read canary:8 --scenario prepared_compaction --mutation rewound_tail_refusal_read
+1 canary_prepared_compaction_resume_estimates_context canary:8 --scenario prepared_compaction --mutation resume_estimates_context
 1 canary_prepared_compaction_recovery_forgets_install canary:8 --scenario prepared_compaction --mutation recovery_forgets_install
 1 canary_prepared_compaction_summary_cut_off_exact canary:8 --scenario prepared_compaction --mutation summary_cut_off_exact
 1 canary_prepared_compaction_summary_repins canary:8 --scenario prepared_compaction --mutation summary_repins
