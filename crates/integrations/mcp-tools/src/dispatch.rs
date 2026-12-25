@@ -410,7 +410,7 @@ impl McpDispatch {
         }
         let replacement = next.shared.state.get();
         let routes = Arc::new(replacement.routes.fresh());
-        let replaced = self.shared.state.update(|state| {
+        let (replaced, kept) = self.shared.state.update(|state| {
             let previous = std::mem::replace(&mut state.routes, Arc::clone(&routes));
             state.observer.clone_from(&replacement.observer);
             if replacement.compaction_description.is_some() {
@@ -422,9 +422,19 @@ impl McpDispatch {
                 state.on_commit.clone_from(&replacement.on_commit);
             }
             let mut old = std::mem::take(&mut state.servers);
+            let mut kept = Vec::new();
             for server in routes.servers.iter() {
                 let current = match old.remove(&server.name) {
-                    Some(current) if previous.keeps(server) => current,
+                    Some(current) if previous.keeps(server) => {
+                        if replacement.observer.is_some()
+                            && let Phase::Ready(running) = &current.phase
+                            && running.connection.available()
+                            && running.fresh()
+                        {
+                            kept.push((server.name.clone(), Arc::downgrade(running)));
+                        }
+                        current
+                    }
                     Some(current) => {
                         let drained = current.drained();
                         old.insert(server.name.clone(), current);
@@ -439,10 +449,36 @@ impl McpDispatch {
                     state.servers.insert(name.clone(), current.drained());
                 }
             }
-            old
+            (old, kept)
         });
         for server in replaced.values() {
             server.cancel_listing();
+        }
+        if let Some(observer) = &replacement.observer {
+            for (name, catalog) in kept {
+                let observer = Arc::clone(observer);
+                let routes = Arc::clone(&routes);
+                self.shared.catalogs.send(move |state| {
+                    let Some(running) = catalog.upgrade() else {
+                        return;
+                    };
+                    if let Ok(server) = routes.server(&name)
+                        && running.fresh()
+                    {
+                        let tools = running
+                            .permitted(&server.config)
+                            .map(|entry| describe(entry))
+                            .collect::<Vec<_>>();
+                        if state.read(|state| {
+                            Arc::ptr_eq(&state.routes, &routes)
+                                && state.owns(&name, &running.connection)
+                        }) && running.fresh()
+                        {
+                            observer.observed(&name, &tools);
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -2359,6 +2395,61 @@ server.serve_forever()
             let (_, tools) = observed.try_recv().unwrap();
             assert!(tools.iter().all(|tool| tool["tool"] != "echo"));
             assert!(tools.iter().any(|tool| tool["tool"] == "environment"));
+        });
+    }
+
+    #[test]
+    fn replacement_reports_only_fresh_ready_kept_catalogs_to_the_new_observer() {
+        let scratch = Scratch::new("replace-reemit");
+        scratch.catalog("stale", &json!({"first": page(&["echo", "announce"])}));
+        let build = |denied: &'static str,
+                     observer: mpsc::UnboundedSender<(String, Vec<Value>)>| {
+            let ready = scratch
+                .server("ready")
+                .identity("ready")
+                .tool_filter(Arc::new(move |tool| tool != denied));
+            let stale = scratch.server("stale").identity("stale");
+            let stopped = scratch.server("stopped").identity("stopped");
+            Mcp::builder()
+                .server("ready", ready)
+                .server("stale", stale)
+                .server("stopped", stopped)
+                .secrets(Arc::new(Secrets))
+                .build_dispatch()
+                .unwrap()
+                .with_catalog_observer(Arc::new(Catalog(observer)))
+        };
+        let (old_send, mut old_observed) = mpsc::unbounded_channel();
+        let (new_send, mut new_observed) = mpsc::unbounded_channel();
+        let dispatch = build("environment", old_send);
+        runtime().block_on(async {
+            assert!(
+                call(&dispatch, "mcp__ready__echo", json!({"text": "ok"}))
+                    .await
+                    .success
+            );
+            assert!(
+                call(&dispatch, "mcp__stale__announce", json!({}))
+                    .await
+                    .success
+            );
+            while old_observed.try_recv().is_ok() {}
+            assert_eq!(scratch.lists("ready"), 1);
+            assert_eq!(scratch.lists("stale"), 1);
+            assert_eq!(scratch.starts("stopped"), 0);
+
+            dispatch.replace(build("echo", new_send));
+
+            let (server, tools) = new_observed.try_recv().unwrap();
+            assert_eq!(server, "ready");
+            assert!(tools.iter().all(|tool| tool["tool"] != "echo"));
+            assert!(tools.iter().any(|tool| tool["tool"] == "environment"));
+            assert!(new_observed.try_recv().is_err());
+            assert!(old_observed.try_recv().is_err());
+            assert_eq!(scratch.lists("ready"), 1);
+            assert_eq!(scratch.starts("ready"), 1);
+            assert_eq!(scratch.lists("stale"), 1);
+            assert_eq!(scratch.starts("stopped"), 0);
         });
     }
 
