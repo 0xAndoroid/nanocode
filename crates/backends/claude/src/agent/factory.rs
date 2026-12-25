@@ -119,7 +119,6 @@ pub(super) fn fork(
             .filter(|facts| facts.facts_only());
         let boundary = match (&point, facts) {
             (ForkPoint::Latest, Some(facts)) => facts.fork_boundary().await?,
-            (ForkPoint::Compactable, Some(facts)) => facts.compactable_seed().await?,
             _ => None,
         };
         let mut template = None;
@@ -130,11 +129,6 @@ pub(super) fn fork(
             *committed
                 .restored
                 .ok_or(NanocodeError::ForkBeforeCompletedTurn)?
-        } else if matches!(point, ForkPoint::Compactable)
-            && facts.is_some()
-            && crate::sim::mutated(crate::sim::Mutation::CompactableSeedLive)
-        {
-            state.fork_point(ForkPoint::Latest).await?
         } else {
             if let (ForkPoint::Latest, Some(facts)) = (&point, facts)
                 && !crate::sim::mutated(crate::sim::Mutation::LatestForkDropsTemplate)

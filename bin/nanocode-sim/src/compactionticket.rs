@@ -201,10 +201,11 @@ fn usage() -> TurnUsage {
 }
 
 fn unresolved() -> NanocodeError {
-    NanocodeError::UnresolvedCompaction {
-        usage: Box::default(),
-        source: Box::new(NanocodeError::InvalidRequest("the commit was lost".into())),
-    }
+    NanocodeError::execution_policy_with_disposition(
+        "compaction",
+        ExecutionPolicyDisposition::Reopen,
+        NanocodeError::InvalidRequest("the commit was lost".into()),
+    )
 }
 
 impl Mock {

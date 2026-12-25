@@ -13,7 +13,7 @@ use nanocode_gatelog::{
     ChunkRow, Codec, Content, Entry, GateStore, Header, InputClass, Kind, SQLITE_SPAN, Session,
     SnapshotBytes, SnapshotRows, SqlGates, encode, fork_cut_key, hash,
 };
-use nanocode_store_sqlite::{ForkWrite, Sqlite, Synchronous};
+use nanocode_store_sqlite::{Sqlite, Synchronous};
 use nanocode_sync::block_on;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -430,46 +430,6 @@ fn prune_session_with_spill_removes_target_spills_after_reopen() {
         );
 
         db.close().await.expect("close db");
-    });
-}
-
-#[test]
-fn fork_write_uses_shared_fork_cut_key_cleaned_by_prune() {
-    block_on(async {
-        let dir = TempDir::new("fork-cut-prune");
-        let fork = ForkWrite::begin(&dir.path).await.expect("begin fork");
-        let child = Session::new("fork-child");
-        let head = fork.gates().claim(&child).await.expect("claim child");
-        fork.gates()
-            .append(&child, head, &encode_gate(&child, 1, b"fork-gate"))
-            .await
-            .expect("append child gate");
-        fork.commit(child.id(), "{\"cut\":1}")
-            .await
-            .expect("commit fork");
-
-        assert_eq!(
-            ForkWrite::lookup(&dir.path, child.id())
-                .await
-                .expect("lookup fork")
-                .as_deref(),
-            Some("{\"cut\":1}")
-        );
-
-        let db = Arc::new(
-            Sqlite::open(&dir.join("gates.sqlite"), Synchronous::Full).expect("open sqlite"),
-        );
-        let store = SqlGates::sole(Arc::clone(&db)).await.expect("sole");
-        let outcome = store.prune_session(&child).await.expect("prune child");
-        assert!(outcome.deleted);
-        db.close().await.expect("close db");
-
-        assert!(
-            ForkWrite::lookup(&dir.path, child.id())
-                .await
-                .expect("lookup after prune")
-                .is_none()
-        );
     });
 }
 

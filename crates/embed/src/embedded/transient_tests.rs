@@ -1,4 +1,4 @@
-use std::{path::Path, sync::PoisonError};
+use std::path::Path;
 
 use nanocode::{
     durability::facts::FactLog,
@@ -10,7 +10,7 @@ use nanocode::{
 };
 use serde_json::{Value, json};
 
-use super::carry_tests::{Home, MUTATION, Outcome, block_on};
+use super::claude_script::{Home, Outcome, block_on};
 use crate::host;
 
 const SERVER: &str = r#"
@@ -149,7 +149,6 @@ async fn session(home: &Home, transient: bool) -> Outcome<String> {
 
 #[test]
 fn a_transient_fork_leaves_its_session_runtime_mcp_and_rows_untouched() {
-    let _serial = MUTATION.lock().unwrap_or_else(PoisonError::into_inner);
     let home = Home::new("claude-transient").expect("home");
     let control = block_on(session(&home, false)).expect("control session");
     let forked = block_on(session(&home, true)).expect("session with a transient fork");

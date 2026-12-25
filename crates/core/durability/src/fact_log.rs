@@ -717,46 +717,16 @@ where
     .await
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForkPolicy {
-    Ordinary,
-    Compactable,
-}
-
-impl ForkPolicy {
-    #[must_use]
-    pub fn compactable() -> Self {
-        if crate::sim::mutated(crate::sim::Mutation::CompactableForkOrdinary) {
-            Self::Ordinary
-        } else {
-            Self::Compactable
-        }
-    }
-
-    fn closes(self, outcome: Outcome) -> bool {
-        match outcome {
-            Outcome::Completed => true,
-            Outcome::Cancelled => {
-                self == Self::Ordinary
-                    && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable)
-            }
-            Outcome::Failed => {
-                self == Self::Ordinary
-                    && crate::sim::mutated(crate::sim::Mutation::FailedTurnForkable)
-            }
-        }
+fn closes(outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Completed => true,
+        Outcome::Cancelled => !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable),
+        Outcome::Failed => crate::sim::mutated(crate::sim::Mutation::FailedTurnForkable),
     }
 }
 
-pub fn incomplete_turn<'a, V: 'a, D: 'a>(
+fn incomplete_turn<'a, V: 'a, D: 'a>(
     facts: impl IntoIterator<Item = &'a Fact<V, D>>,
-) -> Option<usize> {
-    incomplete_turn_by(facts, ForkPolicy::Compactable)
-}
-
-pub fn incomplete_turn_by<'a, V: 'a, D: 'a>(
-    facts: impl IntoIterator<Item = &'a Fact<V, D>>,
-    policy: ForkPolicy,
 ) -> Option<usize> {
     let mut pending = None;
     for (index, fact) in facts.into_iter().enumerate() {
@@ -767,7 +737,7 @@ pub fn incomplete_turn_by<'a, V: 'a, D: 'a>(
             Fact::Marker(Marker::Status {
                 status: TurnStatus::Finished { outcome, .. },
                 ..
-            }) if policy.closes(*outcome) => pending = None,
+            }) if closes(*outcome) => pending = None,
             _ => {}
         }
     }
@@ -778,13 +748,9 @@ impl<F: DurableFold + Send + 'static> Folded<F>
 where
     F::Decision: Send + 'static,
 {
-    pub async fn before_incomplete_turn_by(
-        log: &dyn FactLog,
-        policy: ForkPolicy,
-    ) -> Result<Option<Self>, StoreError> {
+    pub async fn before_incomplete_turn(log: &dyn FactLog) -> Result<Option<Self>, StoreError> {
         let mut replay = log.replay().await?;
-        let Some(index) = incomplete_turn_by(replay.facts.iter().map(|(_, fact)| fact), policy)
-        else {
+        let Some(index) = incomplete_turn(replay.facts.iter().map(|(_, fact)| fact)) else {
             return Ok(None);
         };
         replay.facts.truncate(index);

@@ -29,7 +29,6 @@ pub enum Mutation {
     ReadServesAhead,
     RewindLiveKeepsDead,
     CancelledTurnUnforkable,
-    CompactableForkOrdinary,
     FailedTurnForkable,
     TailTurnsUnread,
     CutBuiltBeforeAppend,

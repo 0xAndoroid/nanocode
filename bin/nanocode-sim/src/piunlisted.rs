@@ -12,7 +12,7 @@ use nanocode::{
 use nanocode_durability::facts::{Fact, FactLog, FoldError, Folded, RewindError, Rewinding};
 use nanocode_durability_core::fold_facts;
 use nanocode_gatelog::{Key, Kind, MemoryGates};
-use nanocode_gates::{Continuation, SharedGates, UNKNOWN_OUTCOME};
+use nanocode_gates::{SharedGates, UNKNOWN_OUTCOME};
 use nanocode_sync::Atom;
 use nanocode_tool_host::effects::{EffectClass, Recovered};
 use serde_json::{Value, json};
@@ -699,8 +699,9 @@ async fn reopen_mid_run(
     let folded = fold_facts::<PiFold>(&*log)
         .await
         .map_err(|error| format!("fold after reconcile: {error}"))?;
-    if let Err(error) = folded.state().closed_history() {
-        wrong.push(format!("reconciled history failed validation: {error}"));
+    let state = folded.state();
+    if state.active_turn.is_some() || !state.pending_tool_calls().is_empty() {
+        wrong.push("the reconciled history holds an open turn or tool call".to_owned());
     }
     if let Err(error) = reject_legacy_bare_result(&*log).await {
         wrong.push(error);

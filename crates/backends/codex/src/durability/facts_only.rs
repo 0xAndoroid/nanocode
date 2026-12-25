@@ -12,7 +12,7 @@ use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStat
 use nanocode_durability::{
     Admission, BeginStep, DurableSession, EncodedPayload, SharedStore, StateStore, StepRecovery,
     StepStatus, agent_error, agent_store_error,
-    facts::{FactLog, Folded, ForkPolicy},
+    facts::{FactLog, Folded},
 };
 use nanocode_sync::SwapOption;
 use serde_json::Value;
@@ -234,10 +234,9 @@ impl SessionSnapshot {
             .facts()
             .ok_or_else(|| invalid("has no parent fact log"))?;
         let log = logs.scoped(parent, true);
-        let Some(folded) =
-            Folded::<CodexFold>::before_incomplete_turn_by(&*log, ForkPolicy::Ordinary)
-                .await
-                .map_err(agent_store_error)?
+        let Some(folded) = Folded::<CodexFold>::before_incomplete_turn(&*log)
+            .await
+            .map_err(agent_store_error)?
         else {
             return Ok(None);
         };

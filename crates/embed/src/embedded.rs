@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod carry_tests;
+mod claude_script;
 mod compaction;
 mod foreground;
 mod hand;
@@ -22,10 +22,7 @@ pub use nanocode::compaction::{
     CompactionTail, CompactionTicket, CompactionTrigger, InstalledCompaction, InstructionsFor,
     InstructionsSource, Stale, SummaryUsage,
 };
-use nanocode::{
-    Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
-    backend::CompactionResult,
-};
+use nanocode::{Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn};
 pub use nanocode_agent::CompactionRefusal;
 pub use nanocode_agent::events::{AttemptBoundary, AttemptDecision, BeforeAttempt};
 pub use nanocode_home::{
@@ -36,18 +33,10 @@ use nanocode_sync::FutureExt;
 pub use options::{Hand, OpenOptions};
 pub use rewind::{PromptTurn, Refusal, Rewind, RewindError, Rewound, Trigger, rewind, turns};
 
-pub use crate::continuation::CutAttestation;
-use crate::{
-    continuation::{self, Bound, Home, Receipt},
-    host::{self, EmbedHost, apply_tier},
-};
+use crate::host::{self, EmbedHost, apply_tier};
 
 #[derive(Debug)]
 pub enum Error {
-    UnresolvedCompaction {
-        usage: Box<nanocode_agent::TurnUsage>,
-        source: Box<nanocode_agent::NanocodeError>,
-    },
     CompactionRefused(CompactionRefusal),
     SessionNotFound,
     NoHand,
@@ -60,9 +49,6 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnresolvedCompaction { source, .. } => {
-                write!(f, "compaction persistence unresolved: {source}")
-            }
             Self::CompactionRefused(refusal) => refusal.fmt(f),
             Self::SessionNotFound => f.write_str("session not found"),
             Self::NoHand => f.write_str("the session has no hand connected"),
@@ -79,7 +65,6 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UnresolvedCompaction { source, .. } => Some(source),
             Self::CompactionRefused(_)
             | Self::SessionNotFound
             | Self::NoHand
@@ -101,25 +86,6 @@ impl From<host::Error> for Error {
     fn from(error: host::Error) -> Self {
         Self::Host(error)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForkCut {
-    pub session_id: String,
-    pub source_session_id: String,
-    pub cut_token: String,
-}
-
-pub struct Compaction {
-    pub result: Option<CompactionResult>,
-    pub attestation: Result<CutAttestation, Error>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Carried {
-    pub session_id: String,
-    pub source_session_id: String,
-    pub carried_turns: u64,
 }
 
 pub struct Session {
@@ -340,9 +306,9 @@ impl Session {
     fn stored(&self) -> host::Result<()> {
         match self.keep {
             Keep::Stored => Ok(()),
-            Keep::Transient => Err(
-                "a transient session keeps nothing in the store to fork, compact or carry".into(),
-            ),
+            Keep::Transient => {
+                Err("a transient session keeps nothing in the store to fork or compact".into())
+            }
         }
     }
 
@@ -423,107 +389,6 @@ impl Session {
                 .map_err(|error| Error::Host(error.into())),
             None => Ok(Vec::new()),
         }
-    }
-
-    fn home(&self) -> Home<'_> {
-        Home {
-            path: &self.context.nanocode_home,
-            host: &self.host,
-            model: &self.model,
-        }
-    }
-
-    pub async fn fork_with_cut(&mut self) -> Result<ForkCut, Error> {
-        self.fork_cut().boxed().await.map_err(Error::Host)
-    }
-
-    async fn fork_cut(&self) -> host::Result<ForkCut> {
-        self.stored()?;
-        self.require_idle()?;
-        self.describe_hand().await?;
-        let cut = continuation::capture(self.home(), &self.agent)
-            .boxed()
-            .await?;
-        let session_id = self.fork_child(ForkRequest::compactable()).boxed().await?;
-        let cut_token = Receipt::born(self.home(), self.id(), &session_id, cut)
-            .boxed()
-            .await?;
-        Ok(ForkCut {
-            session_id,
-            source_session_id: self.id().to_owned(),
-            cut_token,
-        })
-    }
-
-    pub async fn compact(&mut self, instructions: Option<String>) -> Result<Compaction, Error> {
-        self.compact_saved(instructions.as_deref())
-            .boxed()
-            .await
-            .map_err(
-                |error| match error.downcast::<nanocode_agent::NanocodeError>() {
-                    Ok(error) => match *error {
-                        nanocode_agent::NanocodeError::UnresolvedCompaction { usage, source } => {
-                            Error::UnresolvedCompaction { usage, source }
-                        }
-                        nanocode_agent::NanocodeError::CompactionRefused(refusal) => {
-                            Error::CompactionRefused(refusal)
-                        }
-                        other => Error::Host(Box::new(other)),
-                    },
-                    Err(other) => Error::Host(other),
-                },
-            )
-    }
-
-    async fn compact_saved(&self, instructions: Option<&str>) -> host::Result<Compaction> {
-        self.stored()?;
-        if !self.agent.turn_controls().is_empty() {
-            return Err("a session turn is already active".into());
-        }
-        let (result, attested) = continuation::compact(self.home(), &self.agent, instructions)
-            .boxed()
-            .await?;
-        let attestation = match attested {
-            Ok(CutAttestation::Attested) => Ok(CutAttestation::Attested),
-            Ok(other) => save(&self.host, &self.agent).await.map(|()| other),
-            Err(error) => Err(error),
-        };
-        Ok(Compaction {
-            result,
-            attestation: attestation.map_err(Error::Host),
-        })
-    }
-
-    pub async fn carry_closed(
-        self,
-        source_session_id: &str,
-        cut_token: &str,
-    ) -> Result<Carried, Error> {
-        self.carry(source_session_id, cut_token)
-            .boxed()
-            .await
-            .map_err(Error::Host)
-    }
-
-    async fn carry(self, source_session_id: &str, cut_token: &str) -> host::Result<Carried> {
-        let session_id = self.id().to_owned();
-        let bound = match self.stored() {
-            Ok(()) if self.agent.turn_controls().is_empty() => {
-                Bound::new(self.home(), &session_id, source_session_id, cut_token)
-                    .boxed()
-                    .await
-            }
-            Ok(()) => Err("cannot carry while a turn is active".into()),
-            Err(error) => Err(error),
-        };
-        let closed = self.shutdown(false, CloseCompaction::Cancel).boxed().await;
-        let bound = bound?;
-        closed?;
-        Ok(Carried {
-            session_id,
-            source_session_id: source_session_id.to_owned(),
-            carried_turns: bound.seal().boxed().await?,
-        })
     }
 
     pub async fn close(

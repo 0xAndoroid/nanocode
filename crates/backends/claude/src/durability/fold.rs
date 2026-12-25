@@ -18,7 +18,6 @@ use serde_json::{Value, value::RawValue};
 use super::Referenced;
 
 mod cold_section;
-mod continuation;
 mod wire_text;
 use crate::agent::RenderPolicy;
 use crate::{

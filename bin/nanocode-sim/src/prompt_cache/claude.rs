@@ -2438,7 +2438,7 @@ fn check_manual_compaction_rejected_usage(
             .map_err(|err| format!("build rejected compaction agent: {err}"))?;
             run_prompt(&agent, PromptRequest::new(format!("cr1-{seed}"))).await?;
             let mut sub = agent.subscribe();
-            let result = agent.compact_with_result(None).await;
+            let result = agent.compact().await;
             let mut events = Vec::new();
             while let Some(event) = sub.try_recv() {
                 events.push(event);

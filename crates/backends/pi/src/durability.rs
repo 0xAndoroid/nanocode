@@ -20,10 +20,6 @@ pub struct PiCheckpointPayload {
     pub messages: Vec<PiMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completed: Option<crate::fold::ForkBoundary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ends: Option<Vec<crate::fold::TurnEnd>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) boundary_ends: Option<Vec<crate::fold::TurnEnd>>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<crate::fold::PiPinnedTemplate>,
@@ -71,8 +67,6 @@ impl PiCheckpointPayload {
             messages,
             template: None,
             completed: None,
-            ends: None,
-            boundary_ends: None,
             cache_one_hour: false,
             cache_retention: None,
             last_request_unix_ms: 0,

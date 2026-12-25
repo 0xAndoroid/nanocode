@@ -12,8 +12,7 @@ use nanocode_types::events::{
 use serde::{Deserialize, Serialize};
 
 use super::backend::{
-    BackendFuture, CompactionContent, CompactionResult, CompactionStatus, LifecycleBackend,
-    StagedToolDescription, TurnMarks,
+    BackendFuture, CompactionContent, LifecycleBackend, StagedToolDescription, TurnMarks,
     sim::{Mutation, mutated},
 };
 use super::instructions::{Answer, Asking};
@@ -1152,7 +1151,10 @@ impl<B: PreparedCompaction> Compactor<B> {
                 claim.finish(CompactionOutcome::Installed(installed));
                 Ok(Some(fit))
             }
-            Err(error) if CompactionStatus::failure(&error) == CompactionStatus::Unresolved => {
+            Err(error)
+                if error.execution_policy_disposition()
+                    == Some(crate::ExecutionPolicyDisposition::Reopen) =>
+            {
                 claim.finish(CompactionOutcome::Failed(CompactionFailure::Unresolved(
                     error.to_string(),
                 )));
@@ -1458,8 +1460,6 @@ impl<B: PreparedCompaction> Drop for Claim<'_, B> {
 pub trait Compactions: Send + Sync + 'static {
     fn begin(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionTicket>>>;
 
-    fn compact(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionResult>>>;
-
     fn open(&self) -> Option<CompactionTicket>;
 
     fn last_installed(&self) -> Option<InstalledCompaction>;
@@ -1491,45 +1491,12 @@ async fn begin_host<B: PreparedCompaction>(
     Compactor::begin(backend, CompactionTrigger::Host, captured, focus).map(Some)
 }
 
-async fn compact_with_result<B: PreparedCompaction>(
-    backend: Arc<B>,
-    focus: Option<String>,
-) -> Result<Option<CompactionResult>> {
-    let Some(ticket) = begin_host(&backend, focus).await? else {
-        return Ok(None);
-    };
-    drop(backend);
-    let receipt = ticket.receipt().await;
-    match &receipt.outcome {
-        CompactionOutcome::Installed(installed) => Ok(Some(CompactionResult {
-            status: CompactionStatus::Completed,
-            host_binding: installed.host_binding.clone(),
-            usage: receipt.usage.reported().clone(),
-            content: installed.content.clone(),
-        })),
-        CompactionOutcome::Cancelled => Err(NanocodeError::TurnCancelled),
-        CompactionOutcome::Failed(CompactionFailure::Unresolved(detail)) => {
-            Err(NanocodeError::UnresolvedCompaction {
-                usage: Box::new(receipt.usage.reported().clone()),
-                source: Box::new(NanocodeError::InvalidRequest(detail.clone())),
-            })
-        }
-        CompactionOutcome::Failed(failure) => Err(NanocodeError::CompactionFailed {
-            detail: failure.to_string(),
-        }),
-    }
-}
-
 struct Engine<B>(Arc<B>);
 
 impl<B: PreparedCompaction> Compactions for Engine<B> {
     fn begin(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionTicket>>> {
         let backend = Arc::clone(&self.0);
         Box::pin(async move { begin_host(&backend, focus).await })
-    }
-
-    fn compact(&self, focus: Option<String>) -> BackendFuture<Result<Option<CompactionResult>>> {
-        Box::pin(compact_with_result(Arc::clone(&self.0), focus))
     }
 
     fn open(&self) -> Option<CompactionTicket> {

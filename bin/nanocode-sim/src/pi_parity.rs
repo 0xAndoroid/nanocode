@@ -49,22 +49,10 @@ pub enum PiParityMutation {
     ReplayTextBlock,
     GoogleWireDrift,
     CompactionDrift,
-    CutPrefixUnchecked,
-    ContinuationAnswerUnchecked,
-    ContinuationRoundUnpaired,
-    ForkCompletionDropped,
-    CompactionCompletionDropped,
-    FailedTurnUnrecorded,
-    BoundaryCompletionDropped,
-    ClaudeHeadRequired,
-    ClaudeRenderUnchecked,
     ClaudeManualCompactionKeepsOpen,
-    CutAtLastClose,
-    ForkPointAtLastClose,
     FoldReasoningDrift,
     CancelAdmissionCorruptsState,
     TurnUsageExclusive,
-    CompactableForkOrdinary,
 }
 
 impl PiParityMutation {
@@ -79,22 +67,10 @@ impl PiParityMutation {
         Self::ReplayTextBlock,
         Self::GoogleWireDrift,
         Self::CompactionDrift,
-        Self::CutPrefixUnchecked,
-        Self::ContinuationAnswerUnchecked,
-        Self::ContinuationRoundUnpaired,
-        Self::ForkCompletionDropped,
-        Self::CompactionCompletionDropped,
-        Self::FailedTurnUnrecorded,
-        Self::BoundaryCompletionDropped,
-        Self::ClaudeHeadRequired,
-        Self::ClaudeRenderUnchecked,
         Self::ClaudeManualCompactionKeepsOpen,
-        Self::CutAtLastClose,
-        Self::ForkPointAtLastClose,
         Self::FoldReasoningDrift,
         Self::CancelAdmissionCorruptsState,
         Self::TurnUsageExclusive,
-        Self::CompactableForkOrdinary,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -110,22 +86,10 @@ impl PiParityMutation {
             Self::ReplayTextBlock => "replay_text_block",
             Self::GoogleWireDrift => "google_wire_drift",
             Self::CompactionDrift => "compaction_drift",
-            Self::CutPrefixUnchecked => nanocode_gates::sim::Mutation::CutPrefixUnchecked.name(),
-            Self::ContinuationAnswerUnchecked => "continuation_answer_unchecked",
-            Self::ContinuationRoundUnpaired => "continuation_round_unpaired",
-            Self::ForkCompletionDropped => "fork_completion_dropped",
-            Self::CompactionCompletionDropped => "compaction_completion_dropped",
-            Self::FailedTurnUnrecorded => "failed_turn_unrecorded",
-            Self::BoundaryCompletionDropped => "boundary_completion_dropped",
-            Self::ClaudeHeadRequired => "claude_continuation_head_required",
-            Self::ClaudeRenderUnchecked => "claude_continuation_render_unchecked",
             Self::ClaudeManualCompactionKeepsOpen => "claude_manual_compaction_keeps_open",
-            Self::CutAtLastClose => nanocode_gates::sim::Mutation::CutAtLastClose.name(),
-            Self::ForkPointAtLastClose => "fork_point_at_last_close",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
             Self::CancelAdmissionCorruptsState => "cancel_admission_corrupts_state",
             Self::TurnUsageExclusive => "turn_usage_exclusive",
-            Self::CompactableForkOrdinary => "compactable_fork_ordinary",
         }
     }
 
@@ -2138,12 +2102,22 @@ fn check_pi_terminal_usage(
                 .result()
                 .await
                 .map_err(|e| e.to_string())?;
-            let compacted = agent
-                .compact_with_result(None)
+            let ticket = agent
+                .begin_compaction(None)
                 .await
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Pi manual compaction found nothing to compact".to_owned())?
-                .usage;
+                .ok_or_else(|| "Pi manual compaction found nothing to compact".to_owned())?;
+            let receipt = ticket.receipt().await;
+            match &receipt.outcome {
+                nanocode::compaction::CompactionOutcome::Installed(_) => {}
+                nanocode::compaction::CompactionOutcome::Cancelled => {
+                    return Err("Pi manual compaction was cancelled".to_owned());
+                }
+                nanocode::compaction::CompactionOutcome::Failed(failure) => {
+                    return Err(format!("Pi manual compaction failed: {failure}"));
+                }
+            }
+            let compacted = receipt.usage.reported();
             inclusive_usage(
                 "manual compaction",
                 (
@@ -2184,9 +2158,9 @@ impl nanocode_gates::Tools for PiNoTools {
 }
 
 struct GatedOpenAiSender {
+    reply: String,
     entered: Arc<nanocode_sync::Signal>,
     release: Arc<nanocode_sync::Signal>,
-    reply: String,
     calls: std::sync::atomic::AtomicU64,
 }
 
@@ -2213,78 +2187,11 @@ impl Sender for GatedOpenAiSender {
     }
 }
 
-async fn check_fork_cut(
-    harness: PiHarness,
-    facts: &Arc<nanocode_gates::GateFacts>,
-    seed: u64,
-    mutation: PiParityMutation,
-) -> Result<(), String> {
-    use nanocode::pi::PiBuilder;
-    use nanocode_gates::{GatesError, sim};
-
-    let runtime = nanocode::Nanocode::builder(crate::context())
-        .runner_management(false)
-        .gates(Arc::clone(facts))
-        .pi(harness)
-        .for_backend::<nanocode::pi::Pi>()
-        .model("gpt-6.2-astra".to_owned())
-        .workspace("/workspace")
-        .build()
-        .map_err(|e| e.to_string())?;
-    let source = "pi-cut-source";
-    let changed = "pi-cut-rewritten";
-    for (id, first) in [(source, seed), (changed, !seed)] {
-        let (agent, _events) = runtime
-            .spawn()
-            .session_id(id)
-            .build()
-            .await
-            .map_err(|e| e.to_string())?;
-        for (turn, text) in [
-            ("first", first.to_string()),
-            ("last", "same tip".to_owned()),
-        ] {
-            let reply = agent
-                .prompt(nanocode::PromptRequest::new(text).request_id(turn))
-                .await
-                .map_err(|e| e.to_string())?;
-            reply.result().await.map_err(|e| e.to_string())?;
-        }
-        agent.shutdown().await.map_err(|e| e.to_string())?;
-    }
-    let original = facts
-        .settled_history(source, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    let cut = original.cut();
-    facts
-        .settled_history(source, Some(cut))
-        .await
-        .map_err(|e| e.to_string())?;
-    let rewritten = facts
-        .settled_history(changed, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    if original.head().map_err(|e| e.to_string())? != rewritten.head().map_err(|e| e.to_string())? {
-        return Err("replacement moved the gate head".to_owned());
-    }
-    if mutation == PiParityMutation::CutPrefixUnchecked {
-        sim::mutate(sim::Mutation::CutPrefixUnchecked);
-    }
-    let result = facts.settled_history(changed, Some(cut)).await;
-    sim::mutate(sim::Mutation::None);
-    match result {
-        Err(GatesError::Facts(_)) => Ok(()),
-        Err(error) => Err(error.to_string()),
-        Ok(_) => Err("fork cut accepted a replaced prefix with the same tip".to_owned()),
-    }
-}
-
 fn anthropic_reply(blocks: &[(Value, Value)], stop: &str) -> String {
     let mut events = vec![(
         "message_start",
         json!({"type": "message_start", "message": {
-            "id": "msg_carry", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "id": "msg_claude", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
             "content": [], "stop_reason": null, "usage": {"input_tokens": 100, "output_tokens": 1},
         }}),
     )];
@@ -2324,701 +2231,9 @@ fn reply_text(text: &str) -> (Value, Value) {
     )
 }
 
-fn reply_tool(id: &str, name: &str, path: &str) -> (Value, Value) {
-    (
-        json!({"type": "tool_use", "id": id, "name": name, "input": {}}),
-        json!({"type": "input_json_delta", "partial_json": json!({"path": path}).to_string()}),
-    )
-}
-
-fn carry_cases() -> [(&'static str, Vec<String>, bool); 4] {
-    let answer = anthropic_reply(&[reply_text("ANSWER")], "end_turn");
-    let summaries = vec![anthropic_reply(&[reply_text("SUMMARY")], "end_turn"); 3];
-    let tools = |calls: &[(&str, &str, &str)]| {
-        let blocks = calls
-            .iter()
-            .map(|(id, name, path)| reply_tool(id, name, path))
-            .collect::<Vec<_>>();
-        anthropic_reply(&blocks, "tool_use")
-    };
-    let partial = anthropic_reply(&[reply_text("PART")], "max_tokens");
-    [
-        (
-            "pi-carry-truncated",
-            vec![
-                anthropic_reply(&[reply_text("CUT")], "model_context_window_exceeded"),
-                answer.clone(),
-            ],
-            false,
-        ),
-        (
-            "pi-carry-unlisted",
-            vec![
-                tools(&[
-                    ("call_unlisted", "not_listed", "/workspace/a.txt"),
-                    ("call_listed", "read", "/workspace/b.txt"),
-                ]),
-                answer.clone(),
-                answer.clone(),
-            ],
-            true,
-        ),
-        (
-            "pi-carry-exhausted",
-            [vec![partial; 4], vec![answer.clone()]].concat(),
-            false,
-        ),
-        (
-            "pi-carry-paired",
-            vec![
-                tools(&[("call_first", "read", "/workspace/a.txt")]),
-                tools(&[("call_second", "read", "/workspace/b.txt")]),
-                answer.clone(),
-                answer,
-            ],
-            true,
-        ),
-    ]
-    .map(|(id, replies, complete)| (id, [replies, summaries.clone()].concat(), complete))
-}
-
-fn carry_runtime(
-    facts: &Arc<nanocode_gates::GateFacts>,
-    sender: Arc<dyn Sender>,
-    context: Arc<nanocode_home::SessionContext>,
-) -> Result<nanocode::Nanocode, String> {
-    use nanocode::pi::PiBuilder;
-
-    let tools = host_tools(
-        PathBuf::from("/workspace"),
-        Arc::new(MemFiles::new()),
-        Arc::new(MockShell),
-        Arc::clone(&context),
-    )
-    .map_err(|e| e.to_string())?;
-    let harness = PiHarness::new()
-        .anthropic(nanocode_backend_pi::AnthropicEndpoint {
-            base_url: "https://sim.anthropic.local".to_owned(),
-            api_key: Some("sim-key".to_owned()),
-            subscription: false,
-        })
-        .anthropic_sender(sender)
-        .workspace("/workspace")
-        .tools(tools);
-    nanocode::Nanocode::builder(context)
-        .runner_management(false)
-        .gates(Arc::clone(facts))
-        .pi(harness)
-        .for_backend::<nanocode::pi::Pi>()
-        .model("claude-opus-5-5".to_owned())
-        .workspace("/workspace")
-        .build()
-        .map_err(|e| e.to_string())
-}
-
-async fn check_proof(
-    facts: &Arc<nanocode_gates::GateFacts>,
-    id: &str,
-    complete: bool,
-    path: &str,
-) -> Result<(), String> {
-    let proof = facts
-        .settled_history(id, None)
-        .await
-        .map_err(|e| format!("{id} {path}: {e}"))?
-        .proof::<nanocode_backend_pi::PiFold>();
-    match (proof, complete) {
-        (Ok(_), true) | (Err(nanocode_gates::GatesError::Facts(_)), false) => Ok(()),
-        (Ok(_), false) => Err(format!(
-            "{id} {path}: a continuation proof accepted an incomplete turn"
-        )),
-        (Err(error), _) => Err(format!("{id} {path}: {error}")),
-    }
-}
-
-async fn carried_turns(facts: &Arc<nanocode_gates::GateFacts>) -> Result<(), String> {
-    for (id, replies, complete) in carry_cases() {
-        let runtime = carry_runtime(
-            facts,
-            Arc::new(ScriptedOpenAiSender::new(replies)),
-            crate::context(),
-        )?;
-        let spawn = || runtime.spawn().session_id(id).build();
-        let (agent, _events) = spawn().await.map_err(|e| e.to_string())?;
-        for turn in ["first", "second"] {
-            let result = agent
-                .prompt(nanocode::PromptRequest::new(turn).request_id(format!("{id}-{turn}")))
-                .await
-                .map_err(|e| e.to_string())?
-                .result()
-                .await;
-            match (result, id == "pi-carry-exhausted" && turn == "first") {
-                (Ok(_), false) | (Err(_), true) => {}
-                (Ok(_), true) => return Err(format!("{id} {turn}: exhausted output completed")),
-                (Err(e), false) => return Err(format!("{id} {turn}: {e}")),
-            }
-        }
-        let (child, _events) = agent
-            .fork(nanocode::ForkRequest::latest())
-            .await
-            .map_err(|e| format!("{id} fork: {e}"))?;
-        let forked = child.session_id().to_owned();
-        child.shutdown().await.map_err(|e| e.to_string())?;
-        agent.shutdown().await.map_err(|e| e.to_string())?;
-        check_proof(facts, id, complete, "source").await?;
-        check_proof(facts, &forked, complete, "fork seed").await?;
-        let (agent, _events) = spawn().await.map_err(|e| e.to_string())?;
-        agent
-            .compact()
-            .await
-            .map_err(|e| format!("{id} compact: {e}"))?;
-        agent.shutdown().await.map_err(|e| e.to_string())?;
-        check_proof(facts, id, complete, "compaction").await?;
-        let (agent, _events) = spawn().await.map_err(|e| e.to_string())?;
-        check_boundary_fork(facts, &agent, id, complete).await?;
-    }
-    Ok(())
-}
-
-async fn check_boundary_fork(
-    facts: &Arc<nanocode_gates::GateFacts>,
-    agent: &nanocode::Agent,
-    id: &str,
-    complete: bool,
-) -> Result<(), String> {
-    agent
-        .append_developer_message("keep the plan")
-        .await
-        .map_err(|e| format!("{id} instructions: {e}"))?;
-    for _ in 0..2 {
-        agent
-            .compact()
-            .await
-            .map_err(|e| format!("{id} instructed compact: {e}"))?;
-    }
-    let (child, _events) = agent
-        .fork(nanocode::ForkRequest::latest())
-        .await
-        .map_err(|e| format!("{id} boundary fork: {e}"))?;
-    let forked = child.session_id().to_owned();
-    child.shutdown().await.map_err(|e| e.to_string())?;
-    agent.shutdown().await.map_err(|e| e.to_string())?;
-    check_proof(facts, &forked, complete, "boundary fork").await
-}
-
-struct HeldSender {
-    replies: Atom<Vec<Option<String>>>,
-    holds: Atom<Vec<Arc<nanocode_sync::Signal>>>,
-    bodies: Atom<Vec<Value>>,
-}
-
-impl HeldSender {
-    fn messages(&self) -> Vec<Value> {
-        self.bodies
-            .read(|bodies| bodies.last().cloned())
-            .and_then(|body| body["messages"].as_array().cloned())
-            .unwrap_or_default()
-    }
-}
-
-impl Sender for HeldSender {
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
-        Box::pin(async move {
-            if let Some(body) = request
-                .body
-                .as_bytes()
-                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
-            {
-                let mut body = Some(body);
-                self.bodies.update(|bodies| bodies.extend(body.take()));
-            }
-            let reply = self.replies.update(|replies| {
-                if replies.is_empty() {
-                    Some(String::new())
-                } else {
-                    replies.remove(0)
-                }
-            });
-            let Some(sse) = reply else {
-                let entered = self
-                    .holds
-                    .update(|holds| (!holds.is_empty()).then(|| holds.remove(0)));
-                if let Some(entered) = entered {
-                    entered.fire();
-                }
-                return std::future::pending().await;
-            };
-            Ok(Response::new(
-                StatusCode::OK,
-                HeaderMap::new(),
-                Box::pin(nanocode_sync::stream::iter(vec![Ok(sse.into_bytes())])),
-            ))
-        })
-    }
-}
-
-/// Pi sessions on sole SQLite gates; each open builds its own runtime and
-/// gate facts, as an embedded host does.
-struct PiClosed {
-    store: nanocode_gates::SharedGates,
-    sender: Arc<HeldSender>,
-}
-
-impl PiClosed {
-    async fn new() -> Result<Self, String> {
-        let store = nanocode_gatelog::SqlGates::sole(crate::writeset::Lite::open()?)
-            .await
-            .map_err(|e| format!("sole sqlite gates: {e}"))?;
-        Ok(Self {
-            store: Arc::new(store),
-            sender: Arc::new(HeldSender {
-                replies: Atom::new(Vec::new()),
-                holds: Atom::new(Vec::new()),
-                bodies: Atom::new(Vec::new()),
-            }),
-        })
-    }
-
-    fn facts(&self) -> Arc<nanocode_gates::GateFacts> {
-        use nanocode_gatelog::{Codec, ThinkingRetention};
-        use nanocode_gates::{GateConfig, GateFacts, Policy, Window};
-
-        Arc::new(GateFacts::new(GateConfig {
-            store: Arc::clone(&self.store),
-            policy: Policy {
-                codec: Codec::Plain,
-                at_risk: Default::default(),
-                seen: Window::Turns(8),
-                thinking: ThinkingRetention::Session,
-            },
-            extract: Arc::new(PiExtract::new(
-                HAND_TOOLS.iter().map(|s| (*s).to_owned()).collect(),
-            )),
-            tools: Arc::new(PiNoTools),
-            workspace: None,
-        }))
-    }
-
-    async fn open(
-        &self,
-        id: &str,
-        context: Arc<nanocode_home::SessionContext>,
-    ) -> Result<(nanocode::Nanocode, nanocode::Agent), String> {
-        let runtime = carry_runtime(
-            &self.facts(),
-            Arc::clone(&self.sender) as Arc<dyn Sender>,
-            context,
-        )?;
-        let (agent, _events) = runtime
-            .spawn()
-            .session_id(id)
-            .build()
-            .await
-            .map_err(|e| format!("open {id}: {e}"))?;
-        Ok((runtime, agent))
-    }
-
-    async fn close(runtime: nanocode::Nanocode, agent: nanocode::Agent) -> Result<(), String> {
-        let stopped = agent.shutdown().await.map_err(|e| e.to_string());
-        runtime.shutdown().await.map_err(|e| e.to_string())?;
-        stopped
-    }
-
-    /// Runs `turns` on `id`; a `None` reply holds its turn until it is cancelled.
-    async fn turns(
-        &self,
-        id: &str,
-        turns: &[(&str, Vec<Option<String>>, bool)],
-    ) -> Result<(), String> {
-        self.turns_in(id, turns, crate::context()).await
-    }
-
-    async fn turns_in(
-        &self,
-        id: &str,
-        turns: &[(&str, Vec<Option<String>>, bool)],
-        context: Arc<nanocode_home::SessionContext>,
-    ) -> Result<(), String> {
-        let (runtime, agent) = self.open(id, context).await?;
-        let ran = self.run(&agent, turns).await;
-        Self::close(runtime, agent).await.and(ran)
-    }
-
-    async fn run(
-        &self,
-        agent: &nanocode::Agent,
-        turns: &[(&str, Vec<Option<String>>, bool)],
-    ) -> Result<(), String> {
-        for (prompt, replies, completes) in turns {
-            let mut planned = Some(replies.clone());
-            self.sender
-                .replies
-                .update(|queued| queued.extend(planned.take().into_iter().flatten()));
-            let entered = Arc::new(nanocode_sync::Signal::new());
-            let held = replies.contains(&None);
-            if held {
-                let mut hold = Some(Arc::clone(&entered));
-                self.sender.holds.update(|holds| holds.extend(hold.take()));
-            }
-            let turn = agent
-                .prompt(nanocode::PromptRequest::new(*prompt).request_id(*prompt))
-                .await
-                .map_err(|e| format!("{prompt}: {e}"))?;
-            if held {
-                entered.wait().await;
-                agent
-                    .cancel_request(prompt)
-                    .await
-                    .map_err(|e| format!("{prompt} cancel: {e}"))?;
-            }
-            match (turn.result().await, completes) {
-                (Ok(_), true) | (Err(_), false) => {}
-                (Ok(_), false) => return Err(format!("{prompt}: a closed turn completed")),
-                (Err(e), true) => return Err(format!("{prompt}: {e}")),
-            }
-        }
-        Ok(())
-    }
-
-    async fn resumed(&self, id: &str) -> Result<Vec<Value>, String> {
-        let answer = anthropic_reply(&[reply_text("PI-CLOSED-VERIFIED")], "end_turn");
-        self.turns(id, &[("pi-closed-verify", vec![Some(answer)], true)])
-            .await?;
-        Ok(self.sender.messages())
-    }
-}
-
-impl PiClosed {
-    async fn cut(&self, id: &str) -> Result<nanocode_gates::GateCut, String> {
-        let history = self
-            .facts()
-            .settled_history(id, None)
-            .await
-            .map_err(|e| format!("{id} cut: {e}"))?;
-        history
-            .proof::<nanocode_backend_pi::PiFold>()
-            .map_err(|e| format!("{id} proof: {e}"))?;
-        Ok(history.cut())
-    }
-
-    async fn fork(&self, id: &str) -> Result<String, String> {
-        let (runtime, agent) = self.open(id, crate::context()).await?;
-        let forked = async {
-            let (child, _events) = agent.fork(nanocode::ForkRequest::compactable()).await?;
-            let forked = child.session_id().to_owned();
-            child.shutdown().await.map(|()| forked)
-        }
-        .await
-        .map_err(|e| format!("{id} fork: {e}"));
-        Self::close(runtime, agent).await.and(forked)
-    }
-
-    async fn recut(&self, id: &str) -> Result<(), String> {
-        let cut = self.cut(id).await?;
-        let child = self.fork(id).await?;
-        check_born::<nanocode_backend_pi::PiFold>(&self.facts(), id, cut, &child).await
-    }
-
-    async fn compact(&self, id: &str, focus: Option<&str>, summary: &str) -> Result<(), String> {
-        let reply = anthropic_reply(&[reply_text(summary)], "end_turn");
-        let mut summaries = Some(vec![Some(reply); 3]);
-        self.sender
-            .replies
-            .update(|queued| queued.extend(summaries.take().into_iter().flatten()));
-        let (runtime, agent) = self.open(id, crate::context()).await?;
-        let compacted = async {
-            if let Some(focus) = focus {
-                agent.append_developer_message(focus).await?;
-            }
-            agent.compact().await
-        }
-        .await
-        .map(drop)
-        .map_err(|e| format!("{id} compact: {e}"));
-        let closed = Self::close(runtime, agent).await;
-        self.sender.replies.update(Vec::clear);
-        compacted.and(closed)
-    }
-
-    async fn carry(
-        &self,
-        source: &str,
-        cut: nanocode_gates::GateCut,
-        child: &str,
-    ) -> Result<u64, String> {
-        use nanocode_backend_pi::PiFold;
-
-        let facts = self.facts();
-        let after = facts
-            .settled_history(source, Some(cut))
-            .await
-            .map_err(|e| format!("{source} suffix: {e}"))?;
-        let target = facts
-            .settled_history(child, None)
-            .await
-            .map_err(|e| format!("{child} target: {e}"))?;
-        let (turns, expected) = target
-            .carry::<PiFold>(after)
-            .await
-            .map_err(|e| format!("{child} carry: {e}"))?;
-        let merged = self
-            .facts()
-            .settled_history(child, None)
-            .await
-            .and_then(|history| history.messages::<PiFold>())
-            .map_err(|e| format!("{child} merged: {e}"))?;
-        if merged != expected {
-            return Err(format!("{child}: the stored continuation differs"));
-        }
-        Ok(turns)
-    }
-}
-
-/// A reply long enough that compaction summarizes its turn instead of
-/// keeping it among the recent turns.
-fn long_answer(marker: &str) -> Option<String> {
-    let keep = usize::try_from(nanocode_backend_pi::DEFAULT_KEEP_RECENT_TOKENS).unwrap_or(0);
-    let text = format!("{marker} {}", "x".repeat(keep * 5));
-    Some(anthropic_reply(&[reply_text(&text)], "end_turn"))
-}
-
-async fn check_born<F: nanocode_gates::Continuation>(
-    facts: &nanocode_gates::GateFacts,
-    source: &str,
-    cut: nanocode_gates::GateCut,
-    child: &str,
-) -> Result<(), String> {
-    let original = facts
-        .settled_history(source, None)
-        .await
-        .map_err(|e| format!("recut source: {e}"))?;
-    if original.cut() != cut {
-        return Err("the source moved while forking".to_owned());
-    }
-    let proof = original
-        .proof::<F>()
-        .map_err(|e| format!("recut proof: {e}"))?;
-    let seed = facts
-        .settled_history(child, None)
-        .await
-        .and_then(|history| history.proof::<F>())
-        .map_err(|e| format!("recut seed: {e}"))?;
-    if proof != seed {
-        return Err(format!(
-            "recut proof ({} messages) differs from the fork seed ({} messages)",
-            proof.len(),
-            seed.len()
-        ));
-    }
-    Ok(())
-}
-
-async fn caller_owned_empty_answer() -> Result<(), String> {
-    let context = Arc::new(nanocode_home::SessionContext::new(
-        PathBuf::from("/sim-home"),
-        nanocode_home::SessionSettings {
-            persistence_nudge: Some(false),
-            ..Default::default()
-        },
-        Vec::new(),
-        nanocode_home::SessionShell::Disabled,
-        None,
-    ));
-    let claude = ClaudeCarry::new().await?;
-    let source = "claude-empty";
-    claude.turn(source, "claude-first", "done").await?;
-    let cut = claude.cut(source).await?;
-    let forked = claude.fork(source).await?;
-    claude
-        .turn_in(source, "claude-empty-stop", "", Arc::clone(&context))
-        .await?;
-    claude.cut(source).await?;
-    if claude.carry(source, cut, &forked).await? != 1 {
-        return Err("expected one carried Claude turn".to_owned());
-    }
-    claude.cut(&forked).await?;
-    let sim = PiClosed::new().await?;
-    let id = "pi-empty-after-tool";
-    let first = anthropic_reply(&[reply_text("done")], "end_turn");
-    sim.turns(id, &[("before", vec![Some(first)], true)])
-        .await?;
-    let cut = sim.cut(id).await?;
-    let forked = sim.fork(id).await?;
-    let tool = anthropic_reply(
-        &[reply_tool("call_read", "read", "/workspace/a.txt")],
-        "tool_use",
-    );
-    let empty = anthropic_reply(&[reply_text("")], "end_turn");
-    sim.turns_in(
-        id,
-        &[("read", vec![Some(tool), Some(empty)], true)],
-        context,
-    )
-    .await?;
-    sim.recut(id).await?;
-    if sim.carry(id, cut, &forked).await? != 1 {
-        return Err("expected one carried Pi turn after an empty answer".to_owned());
-    }
-    sim.recut(&forked).await
-}
-
-async fn pi_recut_after_carry() -> Result<(), String> {
-    let answer = |text: &str| Some(anthropic_reply(&[reply_text(text)], "end_turn"));
-    let partial = Some(anthropic_reply(
-        &[reply_text("PI-RECUT-PARTIAL")],
-        "max_tokens",
-    ));
-    let mut failures = Vec::new();
-    for (id, focus, suffix) in [
-        (
-            "pi-recut-completed",
-            None,
-            vec![("after", vec![answer("PI-RECUT-AFTER")], true)],
-        ),
-        (
-            "pi-recut-cancelled",
-            None,
-            vec![
-                ("after", vec![answer("PI-RECUT-AFTER")], true),
-                ("cancelled", vec![None], false),
-            ],
-        ),
-        (
-            "pi-recut-failed",
-            None,
-            vec![("failed", vec![partial; 4], false)],
-        ),
-        (
-            "pi-recut-focused",
-            Some("keep the plan"),
-            vec![("cancelled", vec![None], false)],
-        ),
-    ] {
-        let sim = PiClosed::new().await?;
-        sim.turns(
-            id,
-            &[
-                ("first", vec![long_answer("PI-RECUT-ONE")], true),
-                ("second", vec![answer("PI-RECUT-KEPT")], true),
-            ],
-        )
-        .await?;
-        let cut = sim.cut(id).await?;
-        let forked = sim.fork(id).await?;
-        sim.compact(&forked, focus, "PI-RECUT-SUMMARY").await?;
-        sim.turns(id, &suffix).await?;
-        let turns = sim.carry(id, cut, &forked).await?;
-        if turns != suffix.len() as u64 {
-            return Err(format!("{id}: carried {turns} turns, not {}", suffix.len()));
-        }
-        sim.recut(id)
-            .await
-            .map_err(|e| format!("{id} source: {e}"))?;
-        if let Err(error) = sim.recut(&forked).await {
-            failures.push(format!("{id} carried fork: {error}"));
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
-}
-
-/// A cut after a cancelled last turn carries that turn, a failed turn and a
-/// trailing cancelled turn; resuming the fork sends the source's suffix.
-async fn pi_closed_suffix() -> Result<(), String> {
-    let id = "pi-closed-suffix";
-    let sim = PiClosed::new().await?;
-    let answer = |text: &str| Some(anthropic_reply(&[reply_text(text)], "end_turn"));
-    let partial = Some(anthropic_reply(&[reply_text("PI-PARTIAL")], "max_tokens"));
-    sim.turns(
-        id,
-        &[
-            ("pi-closed-first", vec![long_answer("PI-CLOSED-ONE")], true),
-            ("pi-closed-second", vec![answer("PI-CLOSED-KEPT")], true),
-            ("pi-closed-cancelled", vec![None], false),
-        ],
-    )
-    .await?;
-    let cut = sim.cut(id).await?;
-    let forked = sim.fork(id).await?;
-    sim.compact(&forked, None, "PI-CLOSED-SUMMARY").await?;
-    sim.turns(
-        id,
-        &[
-            ("pi-closed-failed", vec![partial; 4], false),
-            ("pi-closed-after", vec![answer("PI-CLOSED-TWO")], true),
-            ("pi-closed-last", vec![None], false),
-        ],
-    )
-    .await?;
-    let turns = sim.carry(id, cut, &forked).await?;
-    if turns != 4 {
-        return Err(format!("{forked}: carried {turns} closed turns, not 4"));
-    }
-    let source = sim.resumed(id).await?;
-    let resumed = sim.resumed(&forked).await?;
-    resumes_suffix(
-        &source,
-        &resumed,
-        "pi-closed-cancelled",
-        "PI-CLOSED-SUMMARY",
-        "PI-CLOSED-ONE",
-    )
-    .map_err(|e| format!("{forked}: {e}"))
-}
-
-/// The fork's resumed request ends with the source's from the message that
-/// holds `first`, the first carried prompt. The message holding `first` may
-/// also hold the summary, so only its tail must match.
-fn resumes_suffix(
-    source: &[Value],
-    resumed: &[Value],
-    first: &str,
-    summary: &str,
-    compacted: &str,
-) -> Result<(), String> {
-    let text = |messages: &[Value]| {
-        let text = Value::Array(messages.to_vec()).to_string();
-        text.chars().take(4000).collect::<String>()
-    };
-    let from = source
-        .iter()
-        .position(|message| message.to_string().contains(first))
-        .ok_or_else(|| format!("the source lost {first}"))?;
-    let tail = &source[from + 1..];
-    let joined = resumed
-        .len()
-        .checked_sub(tail.len() + 1)
-        .and_then(|at| resumed.get(at).map(|message| (at, message)));
-    let joins = joined.is_some_and(|(_, message)| {
-        let blocks = |message: &Value| message["content"].as_array().cloned().unwrap_or_default();
-        message["role"] == source[from]["role"]
-            && blocks(message).ends_with(&blocks(&source[from]))
-            && !blocks(&source[from]).is_empty()
-    });
-    if !resumed.ends_with(tail) || !joins {
-        return Err(format!(
-            "resuming the fork sends {} instead of the source's suffix {}",
-            text(resumed),
-            text(&source[from..])
-        ));
-    }
-    let resumed = Value::Array(resumed.to_vec()).to_string();
-    if resumed.matches(summary).count() != 1 || resumed.contains(compacted) {
-        return Err(format!(
-            "the fork does not resume from its summary: {}",
-            resumed.chars().take(4000).collect::<String>()
-        ));
-    }
-    Ok(())
-}
-
 #[derive(Clone)]
 enum Planned {
     Reply(String),
-    Hold(Arc<nanocode_sync::Signal>),
     Refuse(&'static str),
 }
 
@@ -3091,10 +2306,6 @@ impl nanocode::claude::transport::HttpTransport for ClaudeTransport {
             }
             let reply = match planned {
                 Some(Planned::Reply(reply)) => reply,
-                Some(Planned::Hold(entered)) => {
-                    entered.fire();
-                    return std::future::pending().await;
-                }
                 Some(Planned::Refuse(message)) => {
                     let mut headers = nanocode_http::types::HeaderMap::new();
                     headers.insert(
@@ -3126,13 +2337,13 @@ impl nanocode::claude::transport::HttpTransport for ClaudeTransport {
     }
 }
 
-struct ClaudeCarry {
+struct ClaudeCompactions {
     store: nanocode_gates::SharedGates,
     script: Arc<ClaudeScript>,
     tasks: Option<Arc<nanocode::claude_tools::ClaudeTasks>>,
 }
 
-impl ClaudeCarry {
+impl ClaudeCompactions {
     async fn new() -> Result<Self, String> {
         let store = nanocode_gatelog::SqlGates::sole(crate::writeset::Lite::open()?)
             .await
@@ -3165,11 +2376,7 @@ impl ClaudeCarry {
         }))
     }
 
-    async fn open(
-        &self,
-        id: &str,
-        context: Arc<nanocode_home::SessionContext>,
-    ) -> Result<(nanocode::Nanocode, nanocode::Agent), String> {
+    async fn open(&self, id: &str) -> Result<(nanocode::Nanocode, nanocode::Agent), String> {
         let client = nanocode::ClaudeClient::messages_api(
             "http://model.sim/v1",
             "sk-sim",
@@ -3182,7 +2389,7 @@ impl ClaudeCarry {
         if let Some(tasks) = self.tasks.clone() {
             harness = harness.configure(move |builder| Ok(builder.tasks(Arc::clone(&tasks))));
         }
-        let runtime = nanocode::Nanocode::builder(context)
+        let runtime = nanocode::Nanocode::builder(crate::context())
             .runner_management(false)
             .tools(
                 nanocode::Tools::builder()
@@ -3212,27 +2419,12 @@ impl ClaudeCarry {
     }
 
     async fn turn(&self, id: &str, prompt: &str, answer: &str) -> Result<(), String> {
-        self.turn_in(id, prompt, answer, crate::context()).await
-    }
-
-    async fn turn_in(
-        &self,
-        id: &str,
-        prompt: &str,
-        answer: &str,
-        context: Arc<nanocode_home::SessionContext>,
-    ) -> Result<(), String> {
         self.script.expect(prompt, answer);
-        self.scripted_turn(id, prompt, context).await
+        self.scripted_turn(id, prompt).await
     }
 
-    async fn scripted_turn(
-        &self,
-        id: &str,
-        prompt: &str,
-        context: Arc<nanocode_home::SessionContext>,
-    ) -> Result<(), String> {
-        let (runtime, agent) = self.open(id, context).await?;
+    async fn scripted_turn(&self, id: &str, prompt: &str) -> Result<(), String> {
+        let (runtime, agent) = self.open(id).await?;
         let answered = async {
             agent
                 .prompt(nanocode::PromptRequest::new(prompt).request_id(prompt))
@@ -3247,26 +2439,22 @@ impl ClaudeCarry {
         answered.and(closed).and(self.script.answered())
     }
 
-    async fn compact(&self, id: &str, focus: Option<&str>, summary: &str) -> Result<(), String> {
+    async fn compact(&self, id: &str, summary: &str) -> Result<(), String> {
         self.script.expect(ClaudeScript::SUMMARY_REQUEST, summary);
-        let (runtime, agent) = self.open(id, crate::context()).await?;
-        let compacted = async {
-            if let Some(focus) = focus {
-                agent.append_developer_message(focus).await?;
-            }
-            agent.compact().await
-        }
-        .await
-        .map(drop)
-        .map_err(|e| format!("{id} compact: {e}"));
+        let (runtime, agent) = self.open(id).await?;
+        let compacted = agent
+            .compact()
+            .await
+            .map(drop)
+            .map_err(|e| format!("{id} compact: {e}"));
         let closed = Self::close(runtime, agent).await;
         compacted.and(closed).and(self.script.answered())
     }
 
     async fn fork(&self, id: &str) -> Result<String, String> {
-        let (runtime, agent) = self.open(id, crate::context()).await?;
+        let (runtime, agent) = self.open(id).await?;
         let forked = async {
-            let (child, _events) = agent.fork(nanocode::ForkRequest::compactable()).await?;
+            let (child, _events) = agent.fork(nanocode::ForkRequest::latest()).await?;
             let forked = child.session_id().to_owned();
             child.shutdown().await.map(|()| forked)
         }
@@ -3330,49 +2518,6 @@ impl ClaudeCarry {
         Ok(bare)
     }
 
-    async fn cut(&self, id: &str) -> Result<nanocode_gates::GateCut, String> {
-        let history = self
-            .facts()
-            .settled_history(id, None)
-            .await
-            .map_err(|e| format!("{id} cut: {e}"))?;
-        history
-            .proof::<nanocode::gates::ClaudeFold>()
-            .map_err(|e| format!("{id} proof: {e}"))?;
-        Ok(history.cut())
-    }
-
-    async fn carry(
-        &self,
-        source: &str,
-        cut: nanocode_gates::GateCut,
-        child: &str,
-    ) -> Result<u64, String> {
-        let facts = self.facts();
-        let after = facts
-            .settled_history(source, Some(cut))
-            .await
-            .map_err(|e| format!("{source} suffix: {e}"))?;
-        let target = facts
-            .settled_history(child, None)
-            .await
-            .map_err(|e| format!("{child} target: {e}"))?;
-        let (turns, expected) = target
-            .carry::<nanocode::gates::ClaudeFold>(after)
-            .await
-            .map_err(|e| format!("{child} carry: {e}"))?;
-        let merged = self
-            .facts()
-            .settled_history(child, None)
-            .await
-            .and_then(|history| history.messages::<nanocode::gates::ClaudeFold>())
-            .map_err(|e| format!("{child} merged: {e}"))?;
-        if merged != expected {
-            return Err(format!("{child}: the stored continuation differs"));
-        }
-        Ok(turns)
-    }
-
     async fn lasting(&self, id: &str) -> Result<Value, String> {
         self.facts()
             .identify_template(id, |decision| decision["compacted"].get("lasting").cloned())
@@ -3382,7 +2527,7 @@ impl ClaudeCarry {
     }
 
     async fn resumed(&self, id: &str, kept: &[&str], dropped: &[&str]) -> Result<(), String> {
-        self.turn(id, "claude-carry-verify", "claude-carry-verified")
+        self.turn(id, "claude-compact-verify", "claude-compact-verified")
             .await?;
         let body = self
             .script
@@ -3390,7 +2535,7 @@ impl ClaudeCarry {
             .read(|bodies| bodies.last().cloned())
             .unwrap_or_default();
         let mut rest = body.as_str();
-        for marker in kept.iter().chain(&["claude-carry-verify"]) {
+        for marker in kept.iter().chain(&["claude-compact-verify"]) {
             let count = body.matches(marker).count();
             if count != 1 {
                 return Err(format!("{id}: {marker} is resumed {count} times"));
@@ -3407,88 +2552,8 @@ impl ClaudeCarry {
     }
 }
 
-impl ClaudeCarry {
-    /// A turn the source closes without completing it: cancelled while its
-    /// request is held, or failed by a refused request.
-    async fn closed_turn(&self, id: &str, prompt: &str, cancel: bool) -> Result<(), String> {
-        let entered = Arc::new(nanocode_sync::Signal::new());
-        self.script.plan(
-            prompt,
-            if cancel {
-                Planned::Hold(Arc::clone(&entered))
-            } else {
-                Planned::Refuse("sim refusal")
-            },
-        );
-        let (runtime, agent) = self.open(id, crate::context()).await?;
-        let closed = async {
-            let turn = agent
-                .prompt(nanocode::PromptRequest::new(prompt).request_id(prompt))
-                .await
-                .map_err(|e| format!("{prompt}: {e}"))?;
-            if cancel {
-                entered.wait().await;
-                agent
-                    .cancel_request(prompt)
-                    .await
-                    .map_err(|e| format!("{prompt} cancel: {e}"))?;
-            }
-            match turn.result().await {
-                Ok(_) => Err(format!("{prompt}: a closed turn completed")),
-                Err(_) => Ok(()),
-            }
-        }
-        .await;
-        let stopped = Self::close(runtime, agent).await;
-        closed.and(stopped).and(self.script.answered())
-    }
-
-    async fn messages(&self, id: &str) -> Result<Vec<Value>, String> {
-        self.turn(id, "claude-closed-verify", "claude-closed-verified")
-            .await?;
-        self.script
-            .bodies
-            .read(|bodies| bodies.last().cloned())
-            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-            .and_then(|body| body["messages"].as_array().cloned())
-            .ok_or_else(|| format!("{id}: no resumed request"))
-    }
-}
-
-/// The Claude counterpart of [`pi_closed_suffix`].
-async fn claude_closed_suffix(sim: &ClaudeCarry) -> Result<(), String> {
-    let id = "claude-closed";
-    sim.turn(id, "claude-closed-first", "CLAUDE-CLOSED-ONE")
-        .await?;
-    sim.closed_turn(id, "claude-closed-cancelled", true).await?;
-    let cut = sim.cut(id).await?;
-    let forked = sim.fork(id).await?;
-    sim.compact(&forked, None, "CLAUDE-CLOSED-SUMMARY").await?;
-    sim.closed_turn(id, "claude-closed-failed", false).await?;
-    sim.turn(id, "claude-closed-after", "CLAUDE-CLOSED-TWO")
-        .await?;
-    sim.closed_turn(id, "claude-closed-last", true).await?;
-    let turns = sim.carry(id, cut, &forked).await?;
-    if turns != 4 {
-        return Err(format!("{forked}: carried {turns} closed turns, not 4"));
-    }
-    let recut = sim.cut(&forked).await?;
-    let child = sim.fork(&forked).await?;
-    check_born::<nanocode::gates::ClaudeFold>(&sim.facts(), &forked, recut, &child).await?;
-    let source = sim.messages(id).await?;
-    let resumed = sim.messages(&forked).await?;
-    resumes_suffix(
-        &source,
-        &resumed,
-        "claude-closed-cancelled",
-        "CLAUDE-CLOSED-SUMMARY",
-        "CLAUDE-CLOSED-ONE",
-    )
-    .map_err(|e| format!("{forked}: {e}"))
-}
-
 async fn claude_compact_only() -> Result<(), String> {
-    let mut sim = ClaudeCarry::new().await?;
+    let mut sim = ClaudeCompactions::new().await?;
     let tasks = Arc::new(nanocode::claude_tools::ClaudeTasks::new());
     tasks
         .execute(
@@ -3500,15 +2565,10 @@ async fn claude_compact_only() -> Result<(), String> {
     sim.tasks = Some(tasks);
     let id = "claude-compact-only";
     sim.turn(id, "claude-before", "claude-answer").await?;
-    let cut = sim.cut(id).await?;
     let child = sim.fork(id).await?;
     let bare = sim.bare_fork(id).await?;
     for fork in [child, bare] {
-        check_born::<nanocode::gates::ClaudeFold>(&sim.facts(), id, cut, &fork).await?;
-        sim.compact(&fork, None, "CLAUDE-ONLY-SUMMARY").await?;
-        if sim.carry(id, cut, &fork).await? != 0 {
-            return Err("a standalone compaction carried turns from an empty suffix".to_owned());
-        }
+        sim.compact(&fork, "CLAUDE-ONLY-SUMMARY").await?;
         let lasting = sim.lasting(&fork).await?;
         if lasting["turn"].as_str().is_none_or(str::is_empty)
             || lasting.get("open").is_some()
@@ -3526,7 +2586,7 @@ async fn claude_compact_only() -> Result<(), String> {
     Ok(())
 }
 
-async fn claude_recovery_open(sim: &ClaudeCarry) -> Result<(), String> {
+async fn claude_recovery_open(sim: &ClaudeCompactions) -> Result<(), String> {
     let id = "claude-recovery";
     let prompt = "compact-real-turn";
     sim.script
@@ -3535,7 +2595,7 @@ async fn claude_recovery_open(sim: &ClaudeCarry) -> Result<(), String> {
         .expect(ClaudeScript::SUMMARY_REQUEST, "CLAUDE-RECOVERY-SUMMARY");
     sim.script
         .expect("This session is being continued", "recovered");
-    sim.scripted_turn(id, prompt, crate::context()).await?;
+    sim.scripted_turn(id, prompt).await?;
     let lasting = sim.lasting(id).await?;
     if lasting["turn"] != prompt
         || lasting["open"]["turn"] != prompt
@@ -3543,231 +2603,25 @@ async fn claude_recovery_open(sim: &ClaudeCarry) -> Result<(), String> {
     {
         return Err(format!("context recovery lost the open turn: {lasting}"));
     }
-    sim.cut(id).await.map(drop)
-}
-
-async fn claude_carried_turns() -> Result<(), String> {
-    claude_compact_only()
-        .await
-        .map_err(|e| format!("standalone compaction after syncing tasks: {e}"))?;
-    let sim = ClaudeCarry::new().await?;
-    claude_recovery_open(&sim).await?;
-    claude_recut_after_focus(&sim)
-        .await
-        .map_err(|e| format!("a recut after a focused compaction: {e}"))?;
-    claude_fresh_fork_source(&sim)
-        .await
-        .map_err(|e| format!("a fresh fork as the source: {e}"))?;
-    claude_closed_suffix(&sim)
-        .await
-        .map_err(|e| format!("closed turns after the cut: {e}"))
-}
-
-async fn claude_recut_after_focus(sim: &ClaudeCarry) -> Result<(), String> {
-    sim.turn("claude-main", "claude-before-cut", "claude-old-answer")
-        .await?;
-    let cut = sim.cut("claude-main").await?;
-    let first = sim.fork("claude-main").await?;
-    sim.compact(&first, Some("keep the plan"), "CLAUDE-SUMMARY-ONE")
-        .await?;
-    sim.turn("claude-main", "claude-during-one", "claude-answer-one")
-        .await?;
-    if sim.carry("claude-main", cut, &first).await? != 1 {
-        return Err("the focused compaction carried the wrong turns".to_owned());
-    }
-    let cut = sim.cut(&first).await?;
-    let second = sim.fork(&first).await?;
-    sim.compact(&second, None, "CLAUDE-SUMMARY-TWO").await?;
-    sim.turn(&first, "claude-during-two", "claude-answer-two")
-        .await?;
-    if sim.carry(&first, cut, &second).await? != 1 {
-        return Err("the recut carried the wrong turns".to_owned());
-    }
-    sim.resumed(
-        &second,
-        &[
-            "CLAUDE-SUMMARY-TWO",
-            "claude-during-two",
-            "claude-answer-two",
-        ],
-        &[
-            "claude-before-cut",
-            "CLAUDE-SUMMARY-ONE",
-            "claude-during-one",
-        ],
-    )
-    .await
-}
-
-async fn claude_fresh_fork_source(sim: &ClaudeCarry) -> Result<(), String> {
-    sim.turn(
-        "claude-direct",
-        "claude-direct-prefix",
-        "claude-direct-answer",
-    )
-    .await?;
-    sim.compact(
-        "claude-direct",
-        Some("remember everything"),
-        "CLAUDE-SUMMARY-DIRECT",
-    )
-    .await?;
-    let forked = sim.fork("claude-direct").await?;
-    let bare = sim.bare_fork("claude-direct").await?;
-    for source in [forked, bare] {
-        let cut = sim.cut(&source).await?;
-        let proof = sim.fork(&source).await?;
-        sim.compact(&proof, Some("keep the plan"), "CLAUDE-SUMMARY-FORK")
-            .await?;
-        sim.turn(&source, "claude-after-fork", "claude-fork-answer")
-            .await?;
-        if sim.carry(&source, cut, &proof).await? != 1 {
-            return Err("the carry carried the wrong turns".to_owned());
-        }
-        sim.resumed(
-            &proof,
-            &[
-                "CLAUDE-SUMMARY-FORK",
-                "claude-after-fork",
-                "claude-fork-answer",
-            ],
-            &["claude-direct-prefix", "CLAUDE-SUMMARY-DIRECT"],
-        )
-        .await?;
-    }
     Ok(())
 }
 
-async fn check_carried_turns(
-    facts: &Arc<nanocode_gates::GateFacts>,
-    mutation: PiParityMutation,
-) -> Result<(), String> {
-    use nanocode_backend_pi::sim::{Mutation, mutate};
-
-    let mutated = match mutation {
-        PiParityMutation::ContinuationAnswerUnchecked => Mutation::ContinuationAnswerUnchecked,
-        PiParityMutation::ContinuationRoundUnpaired => Mutation::ContinuationRoundUnpaired,
-        PiParityMutation::ForkCompletionDropped => Mutation::ForkCompletionDropped,
-        PiParityMutation::CompactionCompletionDropped => Mutation::CompactionCompletionDropped,
-        PiParityMutation::FailedTurnUnrecorded => Mutation::FailedTurnUnrecorded,
-        PiParityMutation::BoundaryCompletionDropped => Mutation::BoundaryCompletionDropped,
-        PiParityMutation::ForkPointAtLastClose => Mutation::ForkPointAtLastClose,
-        _ => Mutation::None,
-    };
-    mutate(mutated);
-    nanocode_durability_core::sim::mutate(
-        if mutation == PiParityMutation::CompactableForkOrdinary {
-            nanocode_durability_core::sim::Mutation::CompactableForkOrdinary
-        } else {
-            nanocode_durability_core::sim::Mutation::None
-        },
-    );
-    nanocode_gates::sim::mutate(if mutation == PiParityMutation::CutAtLastClose {
-        nanocode_gates::sim::Mutation::CutAtLastClose
-    } else {
-        nanocode_gates::sim::Mutation::None
-    });
-    let result = async {
-        check_unpaired_compacted_round()?;
-        caller_owned_empty_answer().await?;
-        pi_closed_suffix().await?;
-        pi_recut_after_carry().await?;
-        carried_turns(facts).await
-    }
-    .await;
-    mutate(Mutation::None);
-    if let Err(error) = result {
-        nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
-        nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
-        return Err(error);
-    }
+async fn check_claude_compactions(mutation: PiParityMutation) -> Result<(), String> {
     nanocode::claude::sim::mutate(match mutation {
-        PiParityMutation::ClaudeHeadRequired => {
-            nanocode::claude::sim::Mutation::ContinuationHeadRequired
-        }
-        PiParityMutation::ClaudeRenderUnchecked => {
-            nanocode::claude::sim::Mutation::ContinuationRenderUnchecked
-        }
         PiParityMutation::ClaudeManualCompactionKeepsOpen => {
             nanocode::claude::sim::Mutation::ManualCompactionKeepsOpen
         }
         _ => nanocode::claude::sim::Mutation::None,
     });
-    let result = claude_unrendered_suffix();
-    let result = match result {
-        Ok(()) => claude_carried_turns().await,
-        Err(error) => Err(error),
-    };
+    let result = async {
+        claude_compact_only()
+            .await
+            .map_err(|e| format!("standalone compaction after syncing tasks: {e}"))?;
+        claude_recovery_open(&ClaudeCompactions::new().await?).await
+    }
+    .await;
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
-    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
-    nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     result
-}
-
-fn check_unpaired_compacted_round() -> Result<(), String> {
-    use nanocode_backend_pi::PiDecision;
-    use nanocode_durability::facts::{Decision, DurableFold, Fact};
-    use nanocode_gates::Continuation;
-
-    let mut fold = new_pi_fold()?;
-    let fact: Fact<Box<serde_json::value::RawValue>, PiDecision> =
-        Fact::Decision(Decision::Backend(PiDecision::Compacted {
-            context_step: 0,
-            messages: vec![PiMessage::Assistant {
-                content: vec![PiContent::ToolCall {
-                    id: "unpaired".to_owned(),
-                    name: "read".to_owned(),
-                    arguments: serde_json::json!({"path": "a.txt"}),
-                }],
-                model: None,
-                provider: None,
-            }],
-        }));
-    fold.apply(1, fact.seen())
-        .map_err(|error| error.to_string())?;
-    match fold.closed_history() {
-        Err(nanocode_gates::GatesError::Facts(_)) => Ok(()),
-        Ok(_) => Err("an unpaired compacted Pi tool call passed a closed-history proof".into()),
-        Err(error) => Err(format!(
-            "an unpaired Pi tool round failed otherwise: {error}"
-        )),
-    }
-}
-
-fn claude_unrendered_suffix() -> Result<(), String> {
-    use nanocode_durability_core::{Fact, Marker, ModelOut, Outcome, TurnStatus};
-    use nanocode_gates::Continuation;
-
-    let unrendered = nanocode::gates::ClaudeFold::default();
-    let raw = |text: &str| serde_json::value::RawValue::from_string(text.to_owned());
-    let mut suffix = vec![
-        Fact::ModelOut(ModelOut {
-            turn: "claude-unrendered".to_owned(),
-            response: raw("{}").map_err(|e| e.to_string())?,
-            content: None,
-            duration_ns: None,
-            attempt: None,
-            time_to_first_event_ns: None,
-            time_to_first_output_ns: None,
-            replayed: false,
-        }),
-        Fact::Marker(Marker::Status {
-            turn: "claude-unrendered".to_owned(),
-            status: TurnStatus::Finished {
-                last: 0,
-                outcome: Outcome::Completed,
-                result: raw("null").map_err(|e| e.to_string())?,
-                cost_usd: None,
-            },
-        }),
-    ];
-    match unrendered.prepare(&unrendered, &mut suffix) {
-        Err(error) if error.to_string().contains("missing source rendering") => Ok(()),
-        Err(error) => Err(format!(
-            "an unrendered Claude suffix failed otherwise: {error}"
-        )),
-        Ok(()) => Err("a Claude suffix carried model output rendered from no template".to_owned()),
-    }
 }
 
 fn check_pi_cancel_on_admission(
@@ -3912,9 +2766,7 @@ fn check_pi_cancel_on_admission(
                 ));
             }
             let _ = agent.shutdown().await;
-            let replies = Arc::new(ScriptedOpenAiSender::new(vec![sse_done.clone(); 4]));
-            check_fork_cut(harness.sender(replies), &facts, seed, mutation).await?;
-            check_carried_turns(&facts, mutation).await?;
+            check_claude_compactions(mutation).await?;
 
             let resume_session = "pi-resume-session";
             let resume_req = "pi-resumed-cancel";

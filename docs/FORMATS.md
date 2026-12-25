@@ -94,6 +94,14 @@ The frozen gate log families are `gatelog 1`, `gatelog_log 1`, and `gatelog_shar
 
   Some writers marked that bounded dictionary `0x44`. For `0x44` after a predecessor larger than 64 KiB, readers first try the full predecessor. Only a plain checksum mismatch permits the window interpretation, which must pass both checksums and the record length check.
 - A compressed gate's framed chunk row (`gatelog_frame` 1, `crates/core/gatelog/src/wire.rs` `frame_chunks` and `GateChunks`): a gate written through zstd keeps its new chunks as one chunk row in place of a zstd frame per chunk. The row's hash is 32 zero bytes (no blake3 digest is), and its body is the dictionary id and the chunk count as varints, each chunk's hash and plain length as a varint, then one zstd frame, at the gate's level against the shipped dictionary, of the chunks end to end, so each chunk compresses against the ones before it in the gate (on the T workload's tool outputs, 0.330 of their plain bytes against 0.391 for a frame per chunk). The gate's flags set bit 4 (framed) and its decoded `compressed` is none: every store opens the frame where it reads a gate's chunk rows (`chunks_sqlite` for sole SQLite and Durable Objects, `chunks_log` and the live read of the append-only Postgres log, which also selects a framed gate's row 0 for the ordinals it is asked, the shard layout's `chunks_now`, `MemoryGates`) and hands each chunk out plain under its own ordinal and hash, which readers check as before; a host gate shard (nanocode-ts `gate_shard`) is given the plain rows the frame was made from. Gates written before keep one zstd frame per chunk row and readers decompress each as before (the golden `gatelog` fixtures hold them); no writer writes them. A reader without this version refuses the framed flag, so a build before it can't read a store a framed gate was written to. Its registry line is `unreleased`; it carries no 1.0 promise.
+- Carried forks (`crates/runtime/gates/src/continuation.rs`, `crates/core/gatelog/src/store.rs`): earlier builds
+  could append a source session's later turns to its compacted fork. No build writes these
+  records now, and sessions that hold them open as before. The decision
+  `nanocode:continuation:<session>` closes such an append: the Claude fold drops the container and
+  the previous message ID and estimates the context again, and the Pi fold clears its token counts.
+  The Pi decision `nanocode:pi:compacted-fork-point` moves the fork boundary to the end of the
+  compacted history. The fork's receipt is a `mws_template` row keyed
+  `\0nanocode-fork-cut\0<session>` that nothing reads; `prune_session` deletes it.
 - Pi unlisted tool use (`gatelog_pi_unlisted` 1, `crates/backends/pi/src/extract.rs`):
   a Pi gate stores each tool call outside its tool list as a native block after the raw reply.
   The block keeps the call ID, name, arguments and content order. The gate reader indexes,
@@ -108,9 +116,11 @@ The frozen gate log families are `gatelog 1`, `gatelog_log 1`, and `gatelog_shar
   Compaction can retire the first marker. Its Pi summary carries the tool-log format,
   and the fold checks that format before reopening or forking. The compaction decision may
   hold `tail_turns` (each turn whose prompt is in the kept messages, with its request ID, start
-  and end) and `installed` (the ticket's ID and usage). The summary may hold `tail_stop`,
-  `empty_answer`, `ended_after_tools` and `awaiting_outcome`, the state of a turn that has
-  answered but is not closed. All are optional, and a build that does not know them ignores them.
+  and end) and `installed` (the ticket's ID and usage). The summary may hold `tail_stop` and
+  `awaiting_outcome`, the state of a turn that has answered but is not closed. All are optional,
+  and a build that does not know them ignores them. Older summaries and checkpoints also hold
+  `ends` and `boundary_ends`, and older summaries `empty_answer` and `ended_after_tools`. No build
+  writes them now, and a reader ignores them and the decision `nanocode:pi:ended-after-tools`.
 
   `pi_unlisted_tools` checks tools from a factory and a provider, dropped tool listings,
   and crash recovery. It rejects old bare results and old logs without the format marker.

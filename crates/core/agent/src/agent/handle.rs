@@ -1647,18 +1647,27 @@ impl Agent {
     }
 
     pub async fn compact(&self) -> Result<()> {
-        self.compact_with_result(None).await.map(drop)
-    }
-
-    pub async fn compact_with_result(
-        &self,
-        instructions: Option<&str>,
-    ) -> Result<Option<backend::CompactionResult>> {
-        let compacted = self
-            .backend
-            .compactions()?
-            .compact(instructions.map(str::to_owned));
-        compacted.await
+        let Some(ticket) = self.begin_compaction(None).await? else {
+            return Ok(());
+        };
+        match &ticket.receipt().await.outcome {
+            compaction::CompactionOutcome::Installed(_) => Ok(()),
+            compaction::CompactionOutcome::Cancelled => Err(NanocodeError::TurnCancelled),
+            compaction::CompactionOutcome::Failed(compaction::CompactionFailure::Unresolved(
+                detail,
+            )) => Err(NanocodeError::execution_policy_with_disposition(
+                "compaction",
+                crate::ExecutionPolicyDisposition::Reopen,
+                NanocodeError::InvalidRequest(format!(
+                    "compaction persistence unresolved: {detail}"
+                )),
+            )),
+            compaction::CompactionOutcome::Failed(failure) => {
+                Err(NanocodeError::CompactionFailed {
+                    detail: failure.to_string(),
+                })
+            }
+        }
     }
 
     pub async fn preconnect(&self) -> Result<()> {

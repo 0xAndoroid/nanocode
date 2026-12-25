@@ -939,10 +939,6 @@ impl Session {
 
     async fn same_after(&self, next: &str) -> Result<Sent, String> {
         self.flushed().await?;
-        self.facts
-            .settled_history(SESSION, None)
-            .await
-            .map_err(failed("history"))?;
         let reopened = self.copied().await?;
         if self.last_installed()? != reopened.last_installed()? {
             return Err(format!(

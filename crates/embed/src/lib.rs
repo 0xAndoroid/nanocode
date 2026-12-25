@@ -2,7 +2,6 @@
 
 pub mod auth_mode;
 pub mod config;
-pub mod continuation;
 pub mod embedded;
 pub mod host;
 pub mod identity;
@@ -21,7 +20,7 @@ pub mod tools {
 }
 
 pub use host::{apply_tier, read_committed_host_binding};
-pub use nanocode::backend::{CompactionResult, CompactionStatus, StagedToolDescription};
+pub use nanocode::backend::StagedToolDescription;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeWebSupport {

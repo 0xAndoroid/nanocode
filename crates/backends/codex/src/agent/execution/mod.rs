@@ -568,9 +568,6 @@ impl Execution {
         operation_id: Option<&str>,
         outcome: Result<T>,
     ) -> Result<T> {
-        if matches!(outcome, Err(NanocodeError::UnresolvedCompaction { .. })) {
-            return outcome;
-        }
         match (self.policy.as_ref(), operation_id, outcome) {
             (Some(policy), Some(operation_id), Err(error)) => {
                 Err(policy.recover_failure(operation_id.to_owned(), error).await)

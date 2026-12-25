@@ -22,8 +22,7 @@ use nanocode_agent_core::{
     events::AgentEvents,
 };
 use nanocode_durability::{
-    CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error,
-    facts::{ForkPolicy, fold_facts},
+    CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error, facts::fold_facts,
 };
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
@@ -68,24 +67,18 @@ impl AgentFactory for PiFactory {
         let store = self.store.clone();
         let spawn_factory = Arc::clone(&self.router);
         Box::pin(async move {
-            let policy = match request.point() {
-                ForkPoint::Latest if request.origin() == Origin::Fork => ForkPolicy::Ordinary,
-                ForkPoint::Compactable if request.origin() == Origin::Fork => {
-                    ForkPolicy::compactable()
-                }
-                _ => {
-                    return Err(NanocodeError::UnsupportedCapability {
-                        capability: "fork_at",
-                    });
-                }
-            };
+            if !matches!(request.point(), ForkPoint::Latest) || request.origin() != Origin::Fork {
+                return Err(NanocodeError::UnsupportedCapability {
+                    capability: "fork_at",
+                });
+            }
             let transient = request.is_transient();
             harness.transient = transient;
             let owner = owner.ok_or(NanocodeError::AgentStopped)?;
             if !crate::sim::mutated(crate::sim::Mutation::ForkForgetsInstructions) {
                 harness.instructions = owner.instructions();
             }
-            let snapshot = owner.fork_point(policy, transient).await?;
+            let snapshot = owner.fork_point(transient).await?;
             let session_id = request.requested_session_id().map_or_else(
                 || format!("pi-{}", nanocode_platform::uuid_v7()),
                 str::to_owned,
@@ -797,9 +790,6 @@ impl RuntimeBackend for PiHarness {
                 .map(|fold| fold.state().steps)
                 .or_else(|| checkpoint_payload.as_ref().map(|payload| payload.steps))
                 .unwrap_or_default();
-            let fork_ends = checkpoint_payload
-                .as_ref()
-                .and_then(|payload| payload.ends.clone());
             let initial_completed = checkpoint_payload
                 .filter(|_| fact_log.is_none())
                 .and_then(|payload| payload.completed);
@@ -854,7 +844,7 @@ impl RuntimeBackend for PiHarness {
                 .set(Arc::downgrade(&driver.inner))
                 .map_err(|_| NanocodeError::AgentStopped)?;
             if forking {
-                driver.inner.seed_fork(fork_ends).await?;
+                driver.inner.seed_fork().await?;
             }
             let agent = backend_runtime.bind(driver);
             Ok((agent, events))

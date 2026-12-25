@@ -19,7 +19,6 @@ use crate::{
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000d1c01";
-const FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c02";
 const BARE_FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c03";
 const LATEST_FORK: &str = "0190f5a2-7c1e-7000-8000-0000000d1c04";
 const PYTHON_ONLY: &str = "0190f5a2-7c1e-7000-8000-0000000d1c05";
@@ -559,7 +558,7 @@ struct Harness<'a> {
 }
 
 impl Harness<'_> {
-    async fn fork(&self, request: ForkRequest, child: &str) -> Result<(), String> {
+    async fn fork(&self, child: &str) -> Result<(), String> {
         let facts = facts(self.backend, self.gates);
         let runtime = runtime(
             self,
@@ -573,7 +572,7 @@ impl Harness<'_> {
             .map_err(|error| format!("open the source of {child}: {error}"))?;
         drop(events);
         let (forked, events) = agent
-            .fork(request.session_id(child))
+            .fork(ForkRequest::latest().session_id(child))
             .await
             .map_err(|error| format!("fork {child}: {error}"))?;
         drop(events);
@@ -626,13 +625,23 @@ impl Harness<'_> {
             Compaction::No => format!("turn {index}"),
             Compaction::NoLong => format!("turn {index} {}", FILLER.repeat(4_000)),
             Compaction::Manual => {
-                agent
-                    .compact_with_result(None)
+                let ticket = agent
+                    .begin_compaction(None)
                     .await
                     .map_err(|error| format!("compact before turn {index}: {error}"))?
                     .ok_or_else(|| {
                         format!("compact before turn {index} found nothing to compact")
                     })?;
+                let receipt = ticket.receipt().await;
+                match &receipt.outcome {
+                    nanocode::compaction::CompactionOutcome::Installed(_) => {}
+                    nanocode::compaction::CompactionOutcome::Cancelled => {
+                        return Err(format!("compact before turn {index} was cancelled"));
+                    }
+                    nanocode::compaction::CompactionOutcome::Failed(failure) => {
+                        return Err(format!("compact before turn {index} failed: {failure}"));
+                    }
+                }
                 format!("turn {index}")
             }
             Compaction::InTurn => {
@@ -986,11 +995,22 @@ async fn edited_open(harness: &Harness<'_>, ran: &mut Ran) -> Result<(), String>
         [7, 6, 2],
     );
     open.host.edit(SEVENTH);
-    open.agent
-        .compact_with_result(None)
+    let ticket = open
+        .agent
+        .begin_compaction(None)
         .await
         .map_err(|error| format!("compact: {error}"))?
         .ok_or("the open session held nothing to compact")?;
+    let receipt = ticket.receipt().await;
+    match &receipt.outcome {
+        nanocode::compaction::CompactionOutcome::Installed(_) => {}
+        nanocode::compaction::CompactionOutcome::Cancelled => {
+            return Err("compact was cancelled".to_owned());
+        }
+        nanocode::compaction::CompactionOutcome::Failed(failure) => {
+            return Err(format!("compact failed: {failure}"));
+        }
+    }
     let compacted = open.ask(&open.agent, 13).await?;
     if !compacted.prefix.contains(SEVENTH_MARK) || compacted.conversation.contains(SEVENTH_MARK) {
         ran.wrong.push(format!(
@@ -1313,37 +1333,31 @@ fn tool_names(body: &Value) -> Vec<String> {
 
 async fn forked(harness: &Harness<'_>, live: usize, ran: &mut Ran) -> Result<(), String> {
     let wrong = ran.wrong.len();
-    for (kind, request, session, index) in [
-        ("compactable", ForkRequest::compactable(), FORK, 11),
-        ("latest", ForkRequest::latest(), LATEST_FORK, 14),
-    ] {
-        harness.fork(request, session).await?;
-        let child = Harness {
-            session,
-            thinking: Some(Thinking::Low),
-            ..*harness
-        };
-        let summary = harness.wire.calls();
-        let compacted = child
-            .turn(
-                SEVENTH,
-                false,
-                index,
-                Compaction::Manual,
-                nanocode_home::SessionSettings::default(),
-            )
-            .await?;
-        ran.opens += 1;
-        if let Some(difference) = harness.wire.summary_differs(live, summary) {
-            ran.wrong.push(format!(
-                "a stored {kind} fork's summary differs from its source's last request: {difference}"
-            ));
-        }
-        if !compacted.prefix.contains(SEVENTH_MARK) || compacted.prefix.contains(FIFTH_MARK) {
-            ran.wrong.push(format!(
-                "a stored {kind} fork compacted and kept its source's instructions"
-            ));
-        }
+    harness.fork(LATEST_FORK).await?;
+    let child = Harness {
+        session: LATEST_FORK,
+        thinking: Some(Thinking::Low),
+        ..*harness
+    };
+    let summary = harness.wire.calls();
+    let compacted = child
+        .turn(
+            SEVENTH,
+            false,
+            14,
+            Compaction::Manual,
+            nanocode_home::SessionSettings::default(),
+        )
+        .await?;
+    ran.opens += 1;
+    if let Some(difference) = harness.wire.summary_differs(live, summary) {
+        ran.wrong.push(format!(
+            "a stored fork's summary differs from its source's last request: {difference}"
+        ));
+    }
+    if !compacted.prefix.contains(SEVENTH_MARK) || compacted.prefix.contains(FIFTH_MARK) {
+        ran.wrong
+            .push("a stored fork compacted and kept its source's instructions".to_owned());
     }
     harness
         .turn(
@@ -1372,7 +1386,7 @@ async fn forked(harness: &Harness<'_>, live: usize, ran: &mut Ran) -> Result<(),
         );
     }
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::ForkDropsTemplate);
-    let bare = harness.fork(ForkRequest::compactable(), BARE_FORK).await;
+    let bare = harness.fork(BARE_FORK).await;
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     bare?;
     let child = Harness {
@@ -1395,7 +1409,7 @@ async fn forked(harness: &Harness<'_>, live: usize, ran: &mut Ran) -> Result<(),
             .push("a fork stored without a template compacted without instructions".to_owned());
     }
     if ran.wrong.len() == wrong {
-        ran.compactions += 4;
+        ran.compactions += 3;
     }
     Ok(())
 }

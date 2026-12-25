@@ -15,7 +15,7 @@ mod waypoints;
 mod writer;
 
 pub use compact::Window;
-pub use continuation::{Continuation, GateCut, History, HistoryFact, continuation_id};
+pub use continuation::continuation_id;
 pub use effects::{GateEffects, Tools, Workspace};
 pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized, Used, used};
 pub use facts::{AppendReceipt, GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};

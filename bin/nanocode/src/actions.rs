@@ -1,6 +1,6 @@
 use nanocode::{
     AgentStatus, AgentUpdate, ModelSelection, Mutability, ScopedAgentUpdate, ServiceTier, Thinking,
-    agent::events::AgentEventKind,
+    agent::events::AgentEventKind, compaction::CompactionOutcome,
 };
 use nanocode_tui::{
     transcript::{CellKind, NoticeLevel},
@@ -478,8 +478,18 @@ impl App {
         let since = self.transcript.len();
         self.flash("compacting…");
         nanocode_platform::spawn_task(async move {
-            let event = match agent.compact().await {
-                Ok(()) => AppEvent::Compacted { since },
+            let event = match agent.begin_compaction(None).await {
+                Ok(Some(ticket)) => match &ticket.receipt().await.outcome {
+                    CompactionOutcome::Installed(_) => AppEvent::Compacted { since },
+                    CompactionOutcome::Cancelled => {
+                        AppEvent::Notice(NoticeLevel::Error, "compaction cancelled".to_owned())
+                    }
+                    CompactionOutcome::Failed(failure) => AppEvent::Notice(
+                        NoticeLevel::Error,
+                        format!("compaction failed: {failure}"),
+                    ),
+                },
+                Ok(None) => AppEvent::Compacted { since },
                 Err(error) => {
                     AppEvent::Notice(NoticeLevel::Error, format!("compaction failed: {error}"))
                 }

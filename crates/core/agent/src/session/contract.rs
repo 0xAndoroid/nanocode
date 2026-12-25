@@ -442,8 +442,6 @@ pub enum ForkPoint {
     Turn(TurnResult),
 
     Checkpoint(SessionCheckpoint),
-
-    Compactable,
 }
 
 #[derive(Clone, Debug)]
@@ -459,16 +457,6 @@ impl ForkRequest {
     pub const fn latest() -> Self {
         Self {
             point: ForkPoint::Latest,
-            origin: Origin::Fork,
-            session_id: None,
-            transient: false,
-        }
-    }
-
-    #[must_use]
-    pub const fn compactable() -> Self {
-        Self {
-            point: ForkPoint::Compactable,
             origin: Origin::Fork,
             session_id: None,
             transient: false,

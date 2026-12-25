@@ -2,10 +2,9 @@ use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, prompt_messages};
 use crate::fold::ContextSteps;
 use crate::fold::{
-    ENDED_AFTER_TOOLS, ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT,
-    PI_TOOL_LOG_FORMAT, PiCompacted, PiDecision, PiFold, PiPinnedTemplate, Settling, TurnEnd,
-    before_trailing_users, compacted_boundary, compacted_messages, compacted_steps, output_limit,
-    successful_stop,
+    ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT, PI_TOOL_LOG_FORMAT,
+    PiCompacted, PiDecision, PiFold, PiPinnedTemplate, Settling, before_trailing_users,
+    compacted_boundary, compacted_messages, compacted_steps, output_limit, successful_stop,
 };
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
@@ -22,13 +21,13 @@ use crate::types::{
     estimate_model_messages_tokens, has_preservable_reasoning,
 };
 use nanocode_agent_core::{
-    Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
-    ModelSelection, Mutability, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
-    SpawnOptions, SteerPriority, Thinking, TurnResult,
+    Agent, AgentHandle, AgentSessionContext, Capabilities, ExecutionPolicyDisposition, ForkRequest,
+    HarnessFamily, Lineage, ModelSelection, Mutability, NanocodeError, Persistence, Result,
+    SessionCheckpoint, SideAnswer, SpawnOptions, SteerPriority, Thinking, TurnResult,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionContent, CompactionStatus, ContextBudget, LifecycleBackend,
-        StagedToolDescription, SteerReceiptStatus,
+        CompactionContent, ContextBudget, LifecycleBackend, StagedToolDescription,
+        SteerReceiptStatus,
     },
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
@@ -42,8 +41,8 @@ use nanocode_agent_core::{
 use nanocode_durability::{
     DurableOwner, EncodedPayload, StoreError, agent_error,
     facts::{
-        BlockRef, Decision, EffectResult, Fact, FactLog, FoldError, Folded, ForkPolicy, Intent,
-        IntentTarget, ModelOut, OwnedFact, commit_fact_with, fold_facts,
+        BlockRef, Decision, EffectResult, Fact, FactLog, FoldError, Folded, Intent, IntentTarget,
+        ModelOut, OwnedFact, commit_fact_with, fold_facts,
     },
 };
 use nanocode_gatelog::Hash;
@@ -1357,8 +1356,6 @@ impl Inner {
             payload.messages = std::mem::take(&mut state.messages);
             payload.completed = state.completed.take();
             payload.steps = state.steps;
-            payload.ends = Some(std::mem::take(&mut state.ends));
-            payload.boundary_ends = state.boundary_ends.take();
             payload.template = state.template.take();
             payload.last_request_unix_ms = state.last_request_unix_ms;
             payload.last_input_tokens = state.last_input_tokens;
@@ -1377,11 +1374,7 @@ impl Inner {
         Ok(payload)
     }
 
-    pub(crate) async fn fork_point(
-        &self,
-        policy: ForkPolicy,
-        transient: bool,
-    ) -> Result<SessionCheckpoint> {
+    pub(crate) async fn fork_point(&self, transient: bool) -> Result<SessionCheckpoint> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
@@ -1389,30 +1382,10 @@ impl Inner {
             return Err(NanocodeError::ForkBeforeCompletedTurn);
         }
         let mut payload = self.checkpoint_payload().await?;
-        if policy == ForkPolicy::Compactable {
-            let Some(log) = &self.config.fact_log else {
-                return Err(NanocodeError::UnsupportedCapability {
-                    capability: "fork_at",
-                });
-            };
-            if let Some(mut prefix) =
-                Folded::<PiFold>::before_incomplete_turn_by(log.as_ref(), policy)
-                    .await
-                    .map_err(|error| agent_error(error.into()))?
-            {
-                let state = prefix.state_mut();
-                payload.messages = std::mem::take(&mut state.messages);
-                payload.completed = state.completed.take();
-                payload.steps = state.steps;
-                payload.ends = Some(std::mem::take(&mut state.ends));
-                payload.boundary_ends = state.boundary_ends.take();
-            }
-        }
         let boundary = payload
             .completed
             .take()
             .ok_or(NanocodeError::ForkBeforeCompletedTurn)?;
-        payload.ends = boundary.ends(payload.ends.take(), payload.boundary_ends.take());
         payload.messages = boundary
             .history(&payload.messages)
             .ok_or_else(|| {
@@ -1440,7 +1413,7 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) async fn seed_fork(&self, ends: Option<Vec<TurnEnd>>) -> Result<()> {
+    pub(crate) async fn seed_fork(&self) -> Result<()> {
         if let Some(log) = &self.config.fact_log {
             if let Some(template) = self.pinned_template.get().as_ref() {
                 self.commit_standalone_pi_decision(PiDecision::Template(template.clone()))
@@ -1456,12 +1429,6 @@ impl Inner {
                 steps: *self.steps.get(),
                 completed: Some(ForkBoundary::Prefix(messages.len())),
                 output_limits: None,
-                ends: if crate::sim::mutated(crate::sim::Mutation::ForkCompletionDropped) {
-                    Some(Vec::new())
-                } else {
-                    ends
-                },
-                boundary_ends: None,
                 messages,
                 settling: Settling::default(),
             };
@@ -2441,12 +2408,6 @@ impl Inner {
                 break Err(NanocodeError::TurnCancelled);
             }
             if std::mem::take(&mut batched) && self.ending_after_tools() {
-                if !crate::sim::mutated(crate::sim::Mutation::ToolOnlyEndUnrecorded) {
-                    self.commit_pi_fact(Fact::Decision(Decision::Id {
-                        id: ENDED_AFTER_TOOLS.to_owned(),
-                    }))
-                    .await?;
-                }
                 break Ok(TurnResult {
                     request_id: prompt.request_id.clone(),
                     turn_id: Some(turn_id.clone()),
@@ -3468,7 +3429,7 @@ impl PreparedCompaction for Inner {
             let _idle = self.occupy().await;
             let installed = self.install_idle().await;
             if let Err(error) = &installed
-                && CompactionStatus::failure(error) == CompactionStatus::Unresolved
+                && error.execution_policy_disposition() == Some(ExecutionPolicyDisposition::Reopen)
                 && !crate::sim::mutated(crate::sim::Mutation::UnresolvedInstallKeepsDriver)
             {
                 self.life.store(STOPPED, Ordering::Release);

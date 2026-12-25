@@ -9,7 +9,7 @@ use std::{
 
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_gatelog::{GateStore, Session, SqlGates, snapshot_key};
-use nanocode_store_sqlite::{ForkWrite, GATES, Sqlite, Synchronous};
+use nanocode_store_sqlite::{GATES, Sqlite, Synchronous};
 use nanocode_sync::future::join;
 use rusqlite::Connection;
 
@@ -308,10 +308,11 @@ pub(super) async fn check(dir: &Path, unbounded: bool) -> Result<(), StoreError>
         )));
     }
     let impatient = Sqlite::waiting(&path, Synchronous::Full, Duration::ZERO)?;
-    let fork = ForkWrite::begin(&home).await?;
-    fork.gates().claim(&session).await?;
+    let writer = Sqlite::open(&path, Synchronous::Full)?;
+    execute(&writer, "BEGIN IMMEDIATE").await?;
+    execute(&writer, "UPDATE progress SET live = 1").await?;
     if !sqlite_sim::writer_depth(&path, 1).await {
-        return Err(error("fork released its turn before commit"));
+        return Err(error("an open transaction released its turn before commit"));
     }
     static REJECTIONS: AtomicU64 = AtomicU64::new(0);
     nanocode_store_sqlite::set_write_failure_observer(|operation, error| {
@@ -335,7 +336,8 @@ pub(super) async fn check(dir: &Path, unbounded: bool) -> Result<(), StoreError>
     if REJECTIONS.load(Ordering::Relaxed) == before {
         return Err(error("lost SQLite writer failure"));
     }
-    fork.commit(session.id(), "cut").await?;
+    execute(&writer, "COMMIT").await?;
+    writer.close().await?;
     execute(&impatient, "UPDATE progress SET live = 0").await?;
     impatient.close().await?;
     if !sqlite_sim::writer_registered(&path) {

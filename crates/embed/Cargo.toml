@@ -8,7 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Headless embedded Nanocode session host, continuation, quota, and login runtime"
+description = "Headless embedded Nanocode session host, quota, and login runtime"
 
 [package.metadata.typos.default.extend-identifiers]
 decode_flate_response = "decode_flate_response"

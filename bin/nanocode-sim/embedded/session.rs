@@ -8,7 +8,8 @@ use std::{
 
 use nanocode::agent::events::AgentEventKind;
 use nanocode_cli::embedded::{
-    Hand, OpenOptions, PolicyCommand, PythonLease, PythonWorker, Session, SessionSettings,
+    CompactionOutcome, Hand, OpenOptions, PolicyCommand, PythonLease, PythonWorker, Session,
+    SessionSettings,
 };
 use nanocode_io::AsyncReadExt;
 use serde::Deserialize;
@@ -282,16 +283,21 @@ async fn run_session(mut case: Case, endpoint: Option<String>) -> io::Result<()>
         }
     }
     if compact {
-        let details = session
-            .compact(None)
-            .await
-            .and_then(|compacted| {
-                compacted.attestation?;
-                Ok(compacted
-                    .result
-                    .map(|result| (result.usage, result.content)))
-            })
-            .map_err(|error| error.to_string());
+        let details = match session.begin_compaction(None).await {
+            Ok(Some(ticket)) => {
+                let receipt = ticket.receipt().await;
+                match &receipt.outcome {
+                    CompactionOutcome::Installed(installed) => Ok(Some((
+                        receipt.usage.reported().clone(),
+                        installed.content.clone(),
+                    ))),
+                    CompactionOutcome::Cancelled => Err("compaction cancelled".to_owned()),
+                    CompactionOutcome::Failed(failure) => Err(failure.to_string()),
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
         writeln!(io::stdout(), "{}", serde_json::to_string(&details)?)?;
     }
     if fork {

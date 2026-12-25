@@ -21,10 +21,10 @@ pub mod facts {
     pub use nanocode_durability_core::{
         Append, Base, BlobRef, BlockRef, COMPLETION_REQUEST_PREFIX, ContentRef, DIGEST_BYTES,
         Decision, Digest, Divergence, DurableFold, EffectResult, Fact, FactLog, FactLogs, FactSink,
-        FoldError, Folded, ForkPolicy, Input, InputKind, Intent, IntentTarget, MOVED, Marker,
-        ModelOut, Opening, Outcome, OwnedFact, PENDING_AFTER, PackRead, PackSource, Packed,
-        PromptTurn, Replay, Resolved, RewindError, Rewinding, SectionSource, Seen, Snapshot, Split,
-        Start, StoredFact, TailTurn, TurnStatus, VALUE_INLINE_BYTES, Value, Values, commit_fact,
+        FoldError, Folded, Input, InputKind, Intent, IntentTarget, MOVED, Marker, ModelOut,
+        Opening, Outcome, OwnedFact, PENDING_AFTER, PackRead, PackSource, Packed, PromptTurn,
+        Replay, Resolved, RewindError, Rewinding, SectionSource, Seen, Snapshot, Split, Start,
+        StoredFact, TailTurn, TurnStatus, VALUE_INLINE_BYTES, Value, Values, commit_fact,
         commit_fact_with, fold_facts, referenced,
     };
 }

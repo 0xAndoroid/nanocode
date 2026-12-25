@@ -9,10 +9,8 @@ use std::{
 use nanocode::{
     ForkRequest, NanocodeError, PromptRequest, Tools,
     claude::{ClaudeToolReply, ClaudeTools, ToolDefinition, ToolResultContent},
-    gates::{ClaudeFold, PiFold},
 };
-use nanocode_gatelog::{GateStore, MemoryGates};
-use nanocode_gates::GateFacts;
+use nanocode_gatelog::MemoryGates;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
@@ -28,8 +26,6 @@ use crate::{
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da78";
-const CUT_CHILD: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da79";
-const RECUT_CHILD: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da7a";
 const TOOL: &str = "probe";
 const LATE_TOOL: &str = "late_probe";
 const KEEP: &str = "KEEPMARK read the ledger";
@@ -60,20 +56,14 @@ pub enum ForkBoundaryMutation {
     None,
     FactsCancelledTurnUnforkable,
     PiCancelledTurnUnforkable,
-    CompactableForkOrdinary,
-    PiToolOnlyEndUnrecorded,
     FactsFailedTurnForkable,
-    ClaudeCompactableSeedLive,
 }
 
 impl ForkBoundaryMutation {
     pub const ALL: &'static [Self] = &[
         Self::FactsCancelledTurnUnforkable,
         Self::PiCancelledTurnUnforkable,
-        Self::CompactableForkOrdinary,
-        Self::PiToolOnlyEndUnrecorded,
         Self::FactsFailedTurnForkable,
-        Self::ClaudeCompactableSeedLive,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -81,10 +71,7 @@ impl ForkBoundaryMutation {
             Self::None => "none",
             Self::FactsCancelledTurnUnforkable => "facts_cancelled_turn_unforkable",
             Self::PiCancelledTurnUnforkable => "pi_cancelled_turn_unforkable",
-            Self::CompactableForkOrdinary => "compactable_fork_ordinary",
-            Self::PiToolOnlyEndUnrecorded => "pi_tool_only_end_unrecorded",
             Self::FactsFailedTurnForkable => "facts_failed_turn_forkable",
-            Self::ClaudeCompactableSeedLive => "claude_compactable_seed_live",
         }
     }
 
@@ -92,9 +79,6 @@ impl ForkBoundaryMutation {
         nanocode_durability_core::sim::mutate(match self {
             Self::FactsCancelledTurnUnforkable => {
                 nanocode_durability_core::sim::Mutation::CancelledTurnUnforkable
-            }
-            Self::CompactableForkOrdinary => {
-                nanocode_durability_core::sim::Mutation::CompactableForkOrdinary
             }
             Self::FactsFailedTurnForkable => {
                 nanocode_durability_core::sim::Mutation::FailedTurnForkable
@@ -105,14 +89,7 @@ impl ForkBoundaryMutation {
             Self::PiCancelledTurnUnforkable => {
                 nanocode_backend_pi::sim::Mutation::CancelledTurnUnforkable
             }
-            Self::PiToolOnlyEndUnrecorded => {
-                nanocode_backend_pi::sim::Mutation::ToolOnlyEndUnrecorded
-            }
             _ => nanocode_backend_pi::sim::Mutation::None,
-        });
-        nanocode::claude::sim::mutate(match self {
-            Self::ClaudeCompactableSeedLive => nanocode::claude::sim::Mutation::CompactableSeedLive,
-            _ => nanocode::claude::sim::Mutation::None,
         });
     }
 }
@@ -121,8 +98,6 @@ impl ForkBoundaryMutation {
 pub struct ForkBoundaryStats {
     pub cases: u64,
     pub forks: u64,
-    pub cuts: u64,
-    pub refused_cuts: u64,
     pub model_calls: u64,
 }
 
@@ -130,8 +105,6 @@ impl ForkBoundaryStats {
     pub const fn add(&mut self, other: &Self) {
         self.cases += other.cases;
         self.forks += other.forks;
-        self.cuts += other.cuts;
-        self.refused_cuts += other.refused_cuts;
         self.model_calls += other.model_calls;
     }
 }
@@ -175,13 +148,6 @@ impl Shape {
 
     const fn answered(self) -> bool {
         !matches!(self, Self::Cancelled | Self::EndedAfterTools)
-    }
-
-    const fn provable(self) -> bool {
-        matches!(
-            self,
-            Self::AnsweredThenCancelled | Self::EndedAfterTools | Self::FailedLast
-        )
     }
 
     const fn holds_tool(self) -> bool {
@@ -454,7 +420,7 @@ async fn session(
     reopen: Reopen,
     gates: &Arc<MemoryGates>,
     wire: &Arc<Wire>,
-) -> Result<(Vec<String>, bool, Option<bool>), String> {
+) -> Result<(Vec<String>, bool), String> {
     let mut wrong = Vec::new();
     wire.stage.set("open");
     let first = open(backend, gates, wire).await?;
@@ -500,7 +466,7 @@ async fn session(
         }
         Reopen::Live => first,
     };
-    source_checks(backend, shape, gates, wire, source, wrong).await
+    source_checks(shape, wire, source, wrong).await
 }
 
 async fn held_turn(
@@ -580,13 +546,11 @@ async fn held_turn(
 }
 
 async fn source_checks(
-    backend: Backend,
     shape: Shape,
-    gates: &Arc<MemoryGates>,
     wire: &Wire,
     source: Opened,
     mut wrong: Vec<String>,
-) -> Result<(Vec<String>, bool, Option<bool>), String> {
+) -> Result<(Vec<String>, bool), String> {
     if shape == Shape::CancelledThenCompacted {
         wire.stage.set("compact");
         source
@@ -596,14 +560,6 @@ async fn source_checks(
             .map_err(|error| format!("compact: {error}"))?;
     }
     settle(&source.agent, &source.facts).await?;
-    wire.stage.set("compactable fork");
-    let cut = match compactable(backend, shape, gates, &source, CUT_CHILD, &mut wrong).await {
-        Ok(cut) => cut,
-        Err(error) => {
-            wrong.push(error);
-            return Err(wrong.join("; "));
-        }
-    };
     wire.stage.set("fork");
     let forked = match source.agent.fork(ForkRequest::latest()).await {
         Ok((child, events)) => {
@@ -633,125 +589,13 @@ async fn source_checks(
     if answer != DONE {
         wrong.push(format!("the parent's next turn ended with {answer:?}"));
     }
-    if shape == Shape::EndedAfterTools {
-        settle(&source.agent, &source.facts).await?;
-        wire.stage.set("recut");
-        if let Err(error) =
-            compactable(backend, shape, gates, &source, RECUT_CHILD, &mut wrong).await
-        {
-            wrong.push(error);
-        }
-    }
     wire.stage.set("close source");
     source.close().await?;
     let effects = wire.effects.load(Ordering::Acquire);
     if effects != 1 {
         wrong.push(format!("the probe ran {effects} times, not once"));
     }
-    Ok((wrong, forked, cut))
-}
-
-async fn proof(
-    backend: Backend,
-    facts: &GateFacts,
-    session: &str,
-) -> Result<Vec<nanocode_gatelog::Hash>, String> {
-    let history = facts
-        .settled_history(session, None)
-        .await
-        .map_err(|error| format!("{session} history: {error}"))?;
-    match backend {
-        Backend::Claude => history.proof::<ClaudeFold>(),
-        _ => history.proof::<PiFold>(),
-    }
-    .map_err(|error| format!("{session} proof: {error}"))
-}
-
-async fn compactable(
-    backend: Backend,
-    shape: Shape,
-    gates: &Arc<MemoryGates>,
-    source: &Opened,
-    child_id: &str,
-    wrong: &mut Vec<String>,
-) -> Result<Option<bool>, String> {
-    if !matches!(backend, Backend::Claude | Backend::Pi) {
-        return Ok(None);
-    }
-    let facts = &source.facts;
-    let before = facts
-        .settled_history(SESSION, None)
-        .await
-        .map_err(|error| format!("capture: {error}"))?
-        .cut();
-    let captured = proof(backend, facts, SESSION).await;
-    let forked = source
-        .agent
-        .fork(ForkRequest::compactable().session_id(child_id))
-        .await;
-    let child = match forked {
-        Ok((child, events)) => {
-            drop(events);
-            settle(&child, facts).await?;
-            child
-        }
-        Err(error) => {
-            let exists = gates
-                .tip(&nanocode_gatelog::Session::new(child_id))
-                .await
-                .map_err(|error| format!("child tip: {error}"))?
-                .is_some();
-            if exists {
-                wrong.push(format!(
-                    "a refused compactable fork left a child session behind: {error}"
-                ));
-            }
-            match (shape, captured) {
-                (Shape::Cancelled, _) if matches!(error, NanocodeError::ForkBeforeCompletedTurn) => {}
-                (Shape::Cancelled, _) => wrong.push(format!(
-                    "a compactable fork with no completed turn failed with {error}, not ForkBeforeCompletedTurn"
-                )),
-                (shape, _) if shape.provable() => wrong.push(format!(
-                    "a compactable fork of a {shape:?} source refused: {error}"
-                )),
-                (_, Err(_)) => {}
-                (_, Ok(_)) => wrong.push(format!(
-                    "the capture proved the source but the compactable fork refused: {error}"
-                )),
-            }
-            return Ok(Some(false));
-        }
-    };
-    let seed = proof(backend, facts, child_id).await;
-    child
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown compactable fork: {error}"))?;
-    let after = facts
-        .settled_history(SESSION, None)
-        .await
-        .map_err(|error| format!("recapture: {error}"))?
-        .cut();
-    if before != after {
-        wrong.push("the source moved during the compactable fork".to_owned());
-    }
-    match (shape, captured, seed) {
-        (Shape::Cancelled, _, _) => {
-            wrong.push("a compactable fork with no completed turn made a child".to_owned());
-        }
-        (shape, Err(error), _) if shape.provable() => {
-            wrong.push(format!("the capture refused a {shape:?} source: {error}"));
-        }
-        (_, Err(_), _) => {}
-        (_, Ok(_), Err(error)) => wrong.push(format!("the compactable fork's seed: {error}")),
-        (_, Ok(captured), Ok(seed)) if captured != seed => wrong.push(format!(
-            "the compactable fork's seed proves {} messages, the capture {}",
-            seed.len(),
-            captured.len()
-        )),
-        (_, Ok(_), Ok(_)) => {}
-    }
-    Ok(Some(true))
+    Ok((wrong, forked))
 }
 
 fn marks(body: &str, end: &str) -> Vec<&'static str> {
@@ -821,7 +665,6 @@ fn judged(wire: &Wire, backend: Backend, shape: Shape, forked: bool, wrong: &mut
 struct Ran {
     calls: u64,
     forked: bool,
-    cut: Option<bool>,
 }
 
 fn case(
@@ -838,7 +681,7 @@ fn case(
         Store::Snapshotless => MemoryGates::without_snapshots(),
     });
     let label = format!("fork_boundary {backend:?} {store:?} {shape:?} {reopen:?}");
-    let (mut wrong, forked, cut) = match epoch(
+    let (mut wrong, forked) = match epoch(
         seed,
         clock,
         &label,
@@ -859,7 +702,6 @@ fn case(
         Ok(Ran {
             calls: wire.calls.load(Ordering::Acquire),
             forked,
-            cut,
         })
     } else {
         Err(format!("{label}: {}", wrong.join("; ")))
@@ -889,14 +731,12 @@ pub(crate) fn run_checks(
                     match case(seed, &clock, backend, store, shape, reopen) {
                         Ok(ran) => {
                             stats.forks += u64::from(ran.forked);
-                            stats.cuts += u64::from(ran.cut == Some(true));
-                            stats.refused_cuts += u64::from(ran.cut == Some(false));
                             stats.model_calls += ran.calls;
                             digest = fnv(
                                 digest,
                                 format!(
-                                    "{backend:?} {store:?} {shape:?} {reopen:?} {} {} {:?}",
-                                    ran.calls, ran.forked, ran.cut
+                                    "{backend:?} {store:?} {shape:?} {reopen:?} {} {}",
+                                    ran.calls, ran.forked
                                 )
                                 .as_bytes(),
                             );

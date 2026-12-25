@@ -829,18 +829,8 @@ impl Session {
             .map_err(failed("shutdown runtime"))
     }
 
-    async fn same_when_reopened(&self, closed: bool) -> Result<(), String> {
+    async fn same_when_reopened(&self) -> Result<(), String> {
         self.flushed().await?;
-        let settled = self
-            .facts
-            .settled_history(SESSION, None)
-            .await
-            .map_err(failed("history"))?;
-        if closed {
-            settled
-                .proof::<PiFold>()
-                .map_err(failed("the settled history does not prove"))?;
-        }
         let reopened = self.copied().await?;
         if self.last_installed()? != reopened.last_installed()? {
             return Err(format!(
@@ -1129,7 +1119,7 @@ async fn tail(completed: usize) -> Result<(), String> {
         ordered(&conversation, &marks, &gone)?;
     }
     refused(session.rewound("mark-edge").await)?;
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     session.close().await
 }
 
@@ -1172,7 +1162,7 @@ async fn turn_open_at_cut() -> Result<(), String> {
     if dropped != ["mark-after"] {
         return Err(format!("a rewind after the install dropped {dropped:?}"));
     }
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     session.close().await
 }
 
@@ -1211,7 +1201,28 @@ async fn ready_at_turn_end(noted: bool) -> Result<(), String> {
     {
         return Err(format!("the turn that ended at the install is {turns:?}"));
     }
-    session.same_when_reopened(!noted).await?;
+    if !noted {
+        let (fork, events) = session
+            .agent
+            .fork(ForkRequest::latest())
+            .await
+            .map_err(failed("fork after turn end"))?;
+        drop(events);
+        fork.prompt(PromptRequest::new(NEXT).request_id("fork-after-end"))
+            .await
+            .map_err(failed("fork prompt"))?
+            .result()
+            .await
+            .map_err(failed("fork result"))?;
+        let sent = session.wire.conversation(&session.wire.last_turn());
+        ordered(
+            &sent,
+            &[SUMMARY_FIRST, "answer-2.", "mark-last", "answer-3.", NEXT],
+            &["mark-old"],
+        )?;
+        fork.shutdown().await.map_err(failed("shutdown fork"))?;
+    }
+    session.same_when_reopened().await?;
     let mut marks = vec![SUMMARY_FIRST, "answer-2.", "mark-last"];
     if !noted {
         marks.push("answer-3.");
@@ -1296,7 +1307,7 @@ async fn before_turn_starts(written: Written) -> Result<(), String> {
         if written == Written::Note {
             ordered(&conversation, &["mark-note"], &["mark-later"])?;
         }
-        session.same_when_reopened(false).await?;
+        session.same_when_reopened().await?;
         session.close().await?;
     }
     Ok(())
@@ -1322,7 +1333,7 @@ async fn refused_append() -> Result<(), String> {
         &["mark-old", "mark-after"],
         &["mark-note"],
     )?;
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     session.close().await
 }
 
@@ -1354,7 +1365,7 @@ async fn stale_history() -> Result<(), String> {
         ));
     }
     spent(&receipt, 2, true)?;
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     ordered(
         &session.wire.conversation(&session.wire.last_turn()),
         &["mark-old", "answer-1.", NEXT],
@@ -1405,7 +1416,7 @@ async fn failure(failure: Failure) -> Result<(), String> {
             "a {failure:?} summary is reported as {installed:?}"
         ));
     }
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     ordered(
         &session.wire.conversation(&session.wire.last_turn()),
         &["mark-old", "answer-1.", "mark-edge", "answer-2.", NEXT],
@@ -1465,7 +1476,7 @@ async fn two_thresholds() -> Result<(), String> {
             "two crossings of the trigger settled {seen:?} and installed {first:?}, then {second:?}"
         ));
     }
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     ordered(
         &session.wire.conversation(&session.wire.last_turn()),
         &["mark-c", "mark-d", NEXT],
@@ -1491,7 +1502,7 @@ async fn failed_threshold(reply: SummaryReply) -> Result<(), String> {
             seen.0, seen.1
         ));
     }
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     ordered(
         &session.wire.conversation(&session.wire.last_turn()),
         &[
@@ -1604,7 +1615,7 @@ async fn size_refusal() -> Result<(), String> {
         ],
         &["mark-old", "mark-edge", SUMMARY_FIRST],
     )?;
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     session.close().await
 }
 
@@ -1649,7 +1660,7 @@ async fn failed_turn() -> Result<(), String> {
             "a rewind before the failed turn dropped {dropped:?}"
         ));
     }
-    session.same_when_reopened(false).await?;
+    session.same_when_reopened().await?;
     session.close().await
 }
 
@@ -1933,7 +1944,7 @@ async fn unresolved_install(applied: bool) -> Result<(), String> {
             &[SUMMARY],
         )?,
     }
-    session.same_when_reopened(true).await?;
+    session.same_when_reopened().await?;
     session.close().await
 }
 

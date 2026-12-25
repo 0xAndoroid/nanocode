@@ -26,12 +26,9 @@ use rusqlite::{
     types::{Value, ValueRef},
 };
 
-mod fork;
 mod log_dump;
 pub mod sim;
 mod writer;
-
-pub use fork::ForkWrite;
 pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
 
 pub const GATES: &str = "gates.sqlite";

@@ -108,83 +108,6 @@ impl ForkBoundary {
             Self::BeforeCompaction(history) => Some(history),
         }
     }
-
-    pub(crate) fn ends(
-        &self,
-        ends: Option<Vec<TurnEnd>>,
-        boundary_ends: Option<Vec<TurnEnd>>,
-    ) -> Option<Vec<TurnEnd>> {
-        match self {
-            Self::Prefix(len) => TurnEnd::within(ends?, *len),
-            Self::BeforeCompaction(history) => TurnEnd::within(boundary_ends?, history.len()),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Completion {
-    Answered,
-    Unanswered {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_reason: Option<String>,
-    },
-    ToolCallPending,
-    Failed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_reason: Option<String>,
-    },
-    Cancelled,
-    Unrecorded,
-}
-
-impl Completion {
-    fn refusal(&self) -> Option<String> {
-        match self {
-            Self::Answered | Self::Cancelled => None,
-            Self::Unrecorded => None,
-            Self::Unanswered { stop_reason } => Some(format!(
-                "a completed Pi turn lacks a successful provider answer \
-                 (stop_reason={stop_reason:?})"
-            )),
-            Self::ToolCallPending => {
-                Some("a completed Pi turn ended with a pending tool call".to_owned())
-            }
-            Self::Failed { stop_reason } => Some(format!(
-                "a failed Pi turn left retained output (stop_reason={stop_reason:?})"
-            )),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TurnEnd {
-    pub(crate) at: usize,
-    pub(crate) completion: Completion,
-}
-
-impl TurnEnd {
-    pub(crate) fn recorded(ends: Option<Vec<Self>>, len: usize) -> Vec<Self> {
-        ends.unwrap_or_else(|| {
-            (len > 0)
-                .then_some(Self {
-                    at: len,
-                    completion: Completion::Unrecorded,
-                })
-                .into_iter()
-                .collect()
-        })
-    }
-
-    fn within(ends: Vec<Self>, len: usize) -> Option<Vec<Self>> {
-        if ends
-            .iter()
-            .any(|end| end.at > len && end.completion == Completion::Unrecorded)
-        {
-            return None;
-        }
-        Some(ends.into_iter().filter(|end| end.at <= len).collect())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -211,10 +134,6 @@ pub struct PiCompacted {
     pub(crate) completed: Option<ForkBoundary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) output_limits: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ends: Option<Vec<TurnEnd>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) boundary_ends: Option<Vec<TurnEnd>>,
     #[serde(flatten)]
     pub(crate) settling: Settling,
 }
@@ -223,10 +142,6 @@ pub struct PiCompacted {
 pub(crate) struct Settling {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tail_stop: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    empty_answer: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    ended_after_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awaiting_outcome: Option<String>,
 }
@@ -255,18 +170,10 @@ pub struct PiFold {
     pub(crate) steps: ContextSteps,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completed: Option<ForkBoundary>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) ends: Vec<TurnEnd>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) boundary_ends: Option<Vec<TurnEnd>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<String>,
     #[serde(default)]
     pub(crate) tail_stop: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    empty_answer: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    ended_after_tools: bool,
     #[serde(default)]
     pub(crate) output_limits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,7 +208,6 @@ pub struct PiFold {
 
 pub(crate) const PI_TOOL_LOG_FORMAT: &str = "nanocode:pi:tool-log/1";
 const COMPACTED_FORK_POINT: &str = "nanocode:pi:compacted-fork-point";
-pub(crate) const ENDED_AFTER_TOOLS: &str = "nanocode:pi:ended-after-tools";
 
 pub(crate) const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
 pub(crate) const OUTPUT_CONTINUATION_PROMPT: &str =
@@ -461,29 +367,6 @@ impl PiFold {
             tail.len() + 1,
             self.active_turn.is_some(),
         );
-        let boundary_ends = match (&completed, &self.completed) {
-            (Some(ForkBoundary::BeforeCompaction(_)), _)
-                if crate::sim::mutated(crate::sim::Mutation::BoundaryCompletionDropped) =>
-            {
-                Some(Vec::new())
-            }
-            (Some(ForkBoundary::BeforeCompaction(_)), Some(boundary)) => {
-                boundary.ends(Some(self.ends.clone()), self.boundary_ends.clone())
-            }
-            _ => None,
-        };
-        let ends = if crate::sim::mutated(crate::sim::Mutation::CompactionCompletionDropped) {
-            Vec::new()
-        } else {
-            self.ends
-                .iter()
-                .filter(|end| end.at > split)
-                .map(|end| TurnEnd {
-                    at: end.at - split + 1,
-                    completion: end.completion.clone(),
-                })
-                .collect()
-        };
         let moved = |at: u32| {
             let at = usize::try_from(at).ok()?.checked_sub(split)?;
             u32::try_from(at.checked_add(1)?).ok()
@@ -522,8 +405,6 @@ impl PiFold {
         } else {
             Settling {
                 tail_stop: self.tail_stop.clone(),
-                empty_answer: self.empty_answer,
-                ended_after_tools: self.ended_after_tools,
                 awaiting_outcome: self.awaiting_outcome.clone(),
             }
         };
@@ -541,8 +422,6 @@ impl PiFold {
                 steps: compacted_steps(completed.as_ref(), self.steps),
                 completed,
                 output_limits: self.active_turn.as_ref().map(|_| self.output_limits),
-                ends: Some(ends),
-                boundary_ends,
                 settling,
             },
         ))
@@ -733,24 +612,6 @@ impl PiFold {
         (!text.trim().is_empty()).then_some(text)
     }
 
-    fn completion(&self) -> Completion {
-        if self.empty_answer || self.ended_after_tools || self.completed_tail_text().is_some() {
-            return Completion::Answered;
-        }
-        match self.messages.last() {
-            Some(PiMessage::Assistant { content, .. })
-                if content
-                    .iter()
-                    .any(|block| matches!(block, PiContent::ToolCall { .. })) =>
-            {
-                Completion::ToolCallPending
-            }
-            _ => Completion::Unanswered {
-                stop_reason: self.tail_stop.clone(),
-            },
-        }
-    }
-
     fn index(seq: u64, at: usize) -> Result<u32, FoldError> {
         u32::try_from(at).map_err(|_| FoldError::Rejected {
             seq,
@@ -776,291 +637,18 @@ impl PiFold {
         Ok(())
     }
 
-    fn finish(&mut self, outcome: Outcome, finished: bool) {
-        let completion = match outcome {
-            Outcome::Completed if finished => {
-                self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
-                self.steps.completed_context_step = self.steps.context_step;
-                self.boundary_ends = None;
-                self.completion()
+    fn finish(&mut self, outcome: Outcome) {
+        let forkable = match outcome {
+            Outcome::Completed => true,
+            Outcome::Cancelled => {
+                !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable)
             }
-            Outcome::Cancelled
-                if finished
-                    && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable) =>
-            {
-                self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
-                self.steps.completed_context_step = self.steps.context_step;
-                self.boundary_ends = None;
-                Completion::Cancelled
-            }
-            Outcome::Cancelled => Completion::Cancelled,
-            Outcome::Completed | Outcome::Failed => {
-                if crate::sim::mutated(crate::sim::Mutation::FailedTurnUnrecorded) {
-                    return;
-                }
-                Completion::Failed {
-                    stop_reason: self.tail_stop.clone(),
-                }
-            }
+            Outcome::Failed => false,
         };
-        self.empty_answer = false;
-        self.ended_after_tools = false;
-        self.ends.push(TurnEnd {
-            at: self.messages.len(),
-            completion,
-        });
-    }
-}
-
-impl nanocode_gates::Continuation for PiFold {
-    fn history(&self) -> Result<Vec<nanocode_gatelog::Hash>, nanocode_gates::GatesError> {
-        if !matches!(self.completed, Some(ForkBoundary::Prefix(n)) if n == self.messages.len()) {
-            return Err(nanocode_gates::GatesError::Facts(
-                "Pi source has uncommitted inputs".into(),
-            ));
+        if forkable {
+            self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
+            self.steps.completed_context_step = self.steps.context_step;
         }
-        self.compacted_history()
-    }
-
-    fn compacted_history(&self) -> Result<Vec<nanocode_gatelog::Hash>, nanocode_gates::GatesError> {
-        let history = self.closed_history()?;
-        if !crate::sim::mutated(crate::sim::Mutation::ContinuationAnswerUnchecked) {
-            self.validate_completions()?;
-        }
-        Ok(history)
-    }
-
-    fn closed_history(&self) -> Result<Vec<nanocode_gatelog::Hash>, nanocode_gates::GatesError> {
-        use nanocode_gates::GatesError;
-        if !self.format_ready() {
-            return Err(GatesError::Facts(
-                "Pi history has no current tool-log format".into(),
-            ));
-        }
-        if self.active_turn.is_some()
-            || self.awaiting_outcome.is_some()
-            || self.compacting.is_some()
-            || !self.intended_calls.is_empty()
-            || self.completed.is_none()
-        {
-            return Err(GatesError::Facts(
-                "Pi history is not at a closed boundary".into(),
-            ));
-        }
-        if !crate::sim::mutated(crate::sim::Mutation::ContinuationRoundUnpaired) {
-            self.validate_tool_rounds()?;
-        }
-        self.messages
-            .iter()
-            .map(|message| {
-                serde_json::to_vec(message)
-                    .map(|bytes| nanocode_gatelog::hash(&bytes))
-                    .map_err(|error| GatesError::Facts(error.to_string()))
-            })
-            .collect()
-    }
-
-    fn committed_template(
-        &self,
-    ) -> Result<Option<nanocode_gates::HistoryFact>, nanocode_gates::GatesError> {
-        self.template
-            .clone()
-            .map(|template| {
-                serde_json::value::to_raw_value(&PiDecision::Template(template))
-                    .map(|value| Fact::Decision(Decision::Backend(value)))
-                    .map_err(|error| nanocode_gates::GatesError::Facts(error.to_string()))
-            })
-            .transpose()
-    }
-
-    fn prepare(
-        &self,
-        target: &Self,
-        suffix: &mut Vec<nanocode_gates::HistoryFact>,
-    ) -> Result<(), nanocode_gates::GatesError> {
-        use nanocode_gates::GatesError;
-        enum Turn {
-            Idle,
-            Running(String),
-            Finished(String),
-        }
-        let mut turn = Turn::Idle;
-        for fact in suffix.iter() {
-            match fact {
-                Fact::Decision(Decision::Backend(body)) => {
-                    let decision = serde_json::from_str::<PiDecision>(body.get())
-                        .map_err(|error| GatesError::Facts(error.to_string()))?;
-                    match decision {
-                        PiDecision::TurnStarted { request_id, .. }
-                            if matches!(turn, Turn::Idle) =>
-                        {
-                            turn = Turn::Running(request_id);
-                        }
-                        PiDecision::TurnFinished { request_id } => {
-                            if !matches!(&turn, Turn::Running(id) if id == &request_id) {
-                                return Err(GatesError::Facts("mismatched Pi turn".into()));
-                            }
-                            turn = Turn::Finished(request_id);
-                        }
-                        PiDecision::UserMessage { .. }
-                        | PiDecision::Template(_)
-                        | PiDecision::CacheState { .. }
-                        | PiDecision::Settings { .. }
-                        | PiDecision::ContextPrefix { .. } => {}
-                        _ => {
-                            return Err(GatesError::Facts(
-                                "unsupported Pi source transition".into(),
-                            ));
-                        }
-                    }
-                }
-                Fact::Marker(Marker::Status { turn: id, status }) => {
-                    let completed = matches!(
-                        status,
-                        TurnStatus::Finished {
-                            outcome: Outcome::Completed,
-                            ..
-                        }
-                    );
-                    match &turn {
-                        Turn::Idle if completed && id.starts_with("idle-") => {}
-                        Turn::Idle if !completed => {}
-                        Turn::Finished(request) if request == id => turn = Turn::Idle,
-                        Turn::Running(request) if request == id && !completed => {
-                            turn = Turn::Idle;
-                        }
-                        _ => return Err(GatesError::Facts("unfinished Pi turn".into())),
-                    }
-                }
-                Fact::ModelOut(out) if !matches!(&turn, Turn::Running(id) if id == &out.turn) => {
-                    return Err(GatesError::Facts("Pi output outside its turn".into()));
-                }
-                _ => {}
-            }
-        }
-        self.restore_standing(target, suffix)
-    }
-}
-
-impl PiFold {
-    fn validate_completions(&self) -> Result<(), nanocode_gates::GatesError> {
-        match self.ends.iter().find_map(|end| end.completion.refusal()) {
-            Some(reason) => Err(nanocode_gates::GatesError::Facts(reason)),
-            None => Ok(()),
-        }
-    }
-
-    fn validate_tool_rounds(&self) -> Result<(), nanocode_gates::GatesError> {
-        use nanocode_gates::GatesError;
-        let mut pending = std::collections::BTreeMap::new();
-        for message in &self.messages {
-            match message {
-                PiMessage::ToolResult {
-                    tool_call_id,
-                    tool_name,
-                    ..
-                } => {
-                    if pending.remove(tool_call_id.as_str()) != Some(tool_name.as_str()) {
-                        return Err(GatesError::Facts("unmatched Pi tool result".into()));
-                    }
-                }
-                _ if !pending.is_empty() => {
-                    return Err(GatesError::Facts("missing Pi tool result".into()));
-                }
-                PiMessage::Assistant { content, .. } => {
-                    for block in content {
-                        if let PiContent::ToolCall { id, name, .. } = block
-                            && (id.is_empty()
-                                || name.is_empty()
-                                || pending.insert(id.as_str(), name.as_str()).is_some())
-                        {
-                            return Err(GatesError::Facts(
-                                "invalid or duplicate Pi tool call".into(),
-                            ));
-                        }
-                    }
-                }
-                PiMessage::User { .. } => {}
-            }
-        }
-        if !pending.is_empty() {
-            return Err(GatesError::Facts("unfinished Pi tool round".into()));
-        }
-        Ok(())
-    }
-
-    fn restore_standing(
-        &self,
-        target: &Self,
-        suffix: &mut Vec<nanocode_gates::HistoryFact>,
-    ) -> Result<(), nanocode_gates::GatesError> {
-        use nanocode_gates::GatesError;
-        let mut decisions = Vec::new();
-        if !suffix.is_empty() && self.template != target.template {
-            let template = self
-                .template
-                .clone()
-                .ok_or_else(|| GatesError::Facts("missing Pi source template".into()))?;
-            decisions.push(PiDecision::Template(template));
-        }
-        if let Some(thinking) = self.thinking
-            && target.thinking != self.thinking
-        {
-            decisions.push(PiDecision::Settings { thinking });
-        }
-        if self.resolved_cache_retention() != target.resolved_cache_retention()
-            || self.last_request_unix_ms > target.last_request_unix_ms
-        {
-            decisions.push(PiDecision::CacheState {
-                cache_one_hour: self.cache_one_hour,
-                cache_retention: self.cache_retention,
-                last_request_unix_ms: self.last_request_unix_ms.max(target.last_request_unix_ms),
-            });
-        }
-        let before_compaction = matches!(target.completed, Some(ForkBoundary::BeforeCompaction(_)));
-        if suffix.is_empty() && (!decisions.is_empty() || before_compaction) {
-            let turn = format!("idle-{}", nanocode_platform::uuid_v7());
-            let null = serde_json::value::RawValue::NULL;
-            suffix.push(Fact::Input(nanocode_durability::facts::Input {
-                turn: turn.clone(),
-                kind: nanocode_durability::facts::InputKind::Harness,
-                value: null.to_owned(),
-                metadata: null.to_owned(),
-                hand: None,
-                first: None,
-                session_id: None,
-                item_id: None,
-            }));
-            suffix.push(Fact::Marker(Marker::Status {
-                turn,
-                status: TurnStatus::Finished {
-                    last: 0,
-                    outcome: Outcome::Completed,
-                    result: null.to_owned(),
-                    cost_usd: None,
-                },
-            }));
-        }
-        let prefix = decisions
-            .iter()
-            .map(|d| {
-                serde_json::value::to_raw_value(d)
-                    .map(|value| Fact::Decision(Decision::Backend(value)))
-            })
-            .collect::<serde_json::Result<Vec<_>>>()
-            .map_err(|error| GatesError::Facts(error.to_string()))?;
-        suffix.splice(..0, prefix);
-        let at_last_close = crate::sim::mutated(crate::sim::Mutation::ForkPointAtLastClose);
-        if before_compaction || (at_last_close && !suffix.is_empty()) {
-            let at = if at_last_close { suffix.len() - 1 } else { 0 };
-            suffix.insert(
-                at,
-                Fact::Decision(Decision::Id {
-                    id: COMPACTED_FORK_POINT.to_owned(),
-                }),
-            );
-        }
-        Ok(())
     }
 }
 
@@ -1086,18 +674,14 @@ impl DurableFold for PiFold {
                     .map_err(|reason| FoldError::Decode { seq, reason })?;
                 self.log_format = PiToolLog::Current;
                 self.messages = payload.messages;
-                self.empty_answer = false;
-                self.ended_after_tools = false;
                 self.tail_stop = None;
                 self.active_turn = None;
                 self.answered_calls.clear();
                 self.intended_calls.clear();
-                self.ends = TurnEnd::recorded(payload.ends, self.messages.len());
                 self.turns.clear();
                 self.installed = None;
                 self.completed = payload.completed;
                 self.steps = payload.steps;
-                self.boundary_ends = payload.boundary_ends;
                 self.template = payload.template;
                 self.cache_one_hour = payload.cache_one_hour;
                 self.cache_retention = payload
@@ -1121,8 +705,6 @@ impl DurableFold for PiFold {
                     steers,
                 } => {
                     self.active_turn = Some(request_id.clone());
-                    self.empty_answer = false;
-                    self.ended_after_tools = false;
                     self.tail_stop = None;
                     self.output_limits = 0;
                     self.answered_calls.clear();
@@ -1138,8 +720,6 @@ impl DurableFold for PiFold {
                     }
                 }
                 PiDecision::UserMessage { content } => {
-                    self.empty_answer = false;
-                    self.ended_after_tools = false;
                     if let [PiContent::Text { text }] = content.as_slice()
                         && text == OUTPUT_CONTINUATION_PROMPT
                         && self.output_limits <= MAX_OUTPUT_CONTINUATIONS
@@ -1158,11 +738,7 @@ impl DurableFold for PiFold {
                         context_step: *context_step,
                         completed_context_step: *context_step,
                     };
-                    self.empty_answer = false;
-                    self.ended_after_tools = false;
                     self.tail_stop = None;
-                    self.ends = TurnEnd::recorded(None, messages.len());
-                    self.boundary_ends = None;
                     self.turns.retain(|turn| {
                         turn.start
                             .is_some_and(|start| (start as usize) < messages.len())
@@ -1250,14 +826,10 @@ impl DurableFold for PiFold {
                         });
                     }
                     self.log_format = PiToolLog::Current;
-                    self.ends = TurnEnd::recorded(compacted.ends, compacted.messages.len());
-                    self.boundary_ends = compacted.boundary_ends;
                     self.messages = compacted.messages;
                     self.completed = compacted.completed;
                     self.steps = compacted.steps;
                     self.active_turn = active_turn;
-                    self.empty_answer = compacted.settling.empty_answer;
-                    self.ended_after_tools = compacted.settling.ended_after_tools;
                     self.tail_stop = compacted.settling.tail_stop;
                     self.awaiting_outcome = compacted.settling.awaiting_outcome;
                     self.output_limits = compacted.output_limits.unwrap_or_default();
@@ -1293,8 +865,6 @@ impl DurableFold for PiFold {
                     .iter()
                     .any(|item| matches!(item, PiContent::ToolCall { .. }));
                 let has_visible = !response.text().trim().is_empty() || has_tools;
-                self.empty_answer = !has_visible && response.is_empty_answer();
-                self.ended_after_tools = false;
                 self.tail_stop = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
                 if has_tools {
                     self.tail_stop = None;
@@ -1338,14 +908,10 @@ impl DurableFold for PiFold {
                 }
             }
             Fact::Intent(intent) => {
-                self.empty_answer = false;
-                self.ended_after_tools = false;
                 self.intended_calls.insert(intent.call_id);
             }
             Fact::EffectResult(result) => {
                 let (tool_name, content, is_error) = self.decode_result(seq, &result)?;
-                self.empty_answer = false;
-                self.ended_after_tools = false;
                 self.intended_calls.remove(&result.call_id);
                 if self.answered_calls.insert(result.call_id.clone()) {
                     self.messages.insert(
@@ -1365,27 +931,21 @@ impl DurableFold for PiFold {
             }) => {
                 let finished = self.awaiting_outcome.as_ref() == Some(&turn);
                 let running = self.active_turn.as_ref() == Some(&turn);
-                if finished {
-                    self.awaiting_outcome = None;
-                }
                 if running {
                     self.active_turn = None;
                 }
-                if finished || running {
-                    self.finish(outcome, finished);
+                if finished {
+                    self.awaiting_outcome = None;
+                    self.finish(outcome);
                 }
                 let end = Self::index(seq, self.messages.len())?;
                 if let Some(ended) = self.turns.iter_mut().find(|held| held.request_id == turn) {
                     ended.end = Some(end);
                 }
             }
-            Fact::Decision(Decision::Id { id }) if id == ENDED_AFTER_TOOLS => {
-                self.ended_after_tools = true;
-            }
             Fact::Decision(Decision::Id { id }) if id == COMPACTED_FORK_POINT => {
                 self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
                 self.steps.completed_context_step = self.steps.context_step;
-                self.boundary_ends = None;
             }
             Fact::Decision(Decision::Id { id })
                 if nanocode_gates::continuation_id(&id).is_some() =>

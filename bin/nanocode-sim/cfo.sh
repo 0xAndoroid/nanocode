@@ -1103,10 +1103,7 @@ default_table='
 1 fork_boundary pass --scenario fork_boundary
 1 canary_fork_boundary_facts_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation facts_cancelled_turn_unforkable
 1 canary_fork_boundary_pi_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation pi_cancelled_turn_unforkable
-1 canary_fork_boundary_compactable_fork_ordinary canary:8 --scenario fork_boundary --mutation compactable_fork_ordinary
-1 canary_fork_boundary_pi_tool_only_end_unrecorded canary:8 --scenario fork_boundary --mutation pi_tool_only_end_unrecorded
 1 canary_fork_boundary_facts_failed_turn_forkable canary:8 --scenario fork_boundary --mutation facts_failed_turn_forkable
-1 canary_fork_boundary_claude_compactable_seed_live canary:8 --scenario fork_boundary --mutation claude_compactable_seed_live
 2 pi_compaction pass --scenario pi_compaction
 1 pi_compaction_twice pass --scenario pi_compaction --twice
 1 canary_pi_compaction_stale_installed canary:8 --scenario pi_compaction --mutation stale_installed
@@ -1207,19 +1204,7 @@ default_table='
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice
 1 canary_pi_parity_replay_text_block canary:17 --scenario pi_parity --mutation replay_text_block
-1 canary_pi_parity_cut_prefix_unchecked canary:8 --scenario pi_parity --mutation gates_cut_prefix_unchecked
-1 canary_pi_parity_continuation_answer_unchecked canary:8 --scenario pi_parity --mutation continuation_answer_unchecked
-1 canary_pi_parity_continuation_round_unpaired canary:8 --scenario pi_parity --mutation continuation_round_unpaired
-1 canary_pi_parity_fork_completion_dropped canary:8 --scenario pi_parity --mutation fork_completion_dropped
-1 canary_pi_parity_compaction_completion_dropped canary:8 --scenario pi_parity --mutation compaction_completion_dropped
-1 canary_pi_parity_failed_turn_unrecorded canary:8 --scenario pi_parity --mutation failed_turn_unrecorded
-1 canary_pi_parity_boundary_completion_dropped canary:8 --scenario pi_parity --mutation boundary_completion_dropped
-1 canary_pi_parity_claude_continuation_head_required canary:8 --scenario pi_parity --mutation claude_continuation_head_required
-1 canary_pi_parity_claude_continuation_render_unchecked canary:8 --scenario pi_parity --mutation claude_continuation_render_unchecked
 1 canary_pi_parity_claude_manual_compaction_keeps_open canary --scenario pi_parity --mutation claude_manual_compaction_keeps_open
-1 canary_pi_parity_gates_cut_at_last_close canary:8 --scenario pi_parity --mutation gates_cut_at_last_close
-1 canary_pi_parity_fork_point_at_last_close canary:8 --scenario pi_parity --mutation fork_point_at_last_close
-1 canary_pi_parity_compactable_fork_ordinary canary:8 --scenario pi_parity --mutation compactable_fork_ordinary
 4 cross_provider_parity pass --scenario cross_provider_parity
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_cross_provider_parity_unpriced_as_zero canary --scenario cross_provider_parity --mutation unpriced_as_zero
