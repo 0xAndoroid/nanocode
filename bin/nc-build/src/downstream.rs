@@ -13,7 +13,10 @@ use nanocode_build_opt::check::worktree_dir;
 
 pub(crate) const LIST: &str = "NANOCODE_DOWNSTREAM";
 const CLONES: &str = "NANOCODE_DOWNSTREAM_DIR";
-const UPSTREAM: &str = "https://github.com/nanocodexyz/nanocode";
+const UPSTREAMS: [&str; 2] = [
+    "https://github.com/nanocodexyz/nanocode",
+    "https://github.com/0xAndoroid/nanocode",
+];
 const SKIPPED: [&str; 4] = ["target", "output", "node_modules", "vendor"];
 const SHAPE: &str = "name source [deployed <commit> [<YYYY-MM-DD>]] [excluded (reason)] then cargo [dir...], run command or pinned reason";
 const SIGNAL_EXIT: i32 = 128;
@@ -103,7 +106,12 @@ impl fmt::Display for Error {
                 second.display()
             ),
             Self::NoUpstream { lock } => {
-                write!(f, "{} takes no crate from {UPSTREAM}", lock.display())
+                write!(
+                    f,
+                    "{} takes no crate from {}",
+                    lock.display(),
+                    UPSTREAMS.join(" or ")
+                )
             }
             Self::NoCheckout { path } => write!(f, "{} is not a directory", path.display()),
             Self::Git { args, exit } => write!(f, "git {args} exited {exit}"),
@@ -352,8 +360,16 @@ fn crates(root: &Path) -> Result<BTreeMap<String, PathBuf>, Error> {
     Ok(found)
 }
 
-fn upstream(lock: &str) -> BTreeSet<String> {
+fn upstream_repo(source: &str) -> Option<&'static str> {
+    let url = source.strip_prefix("git+")?;
+    let base = url.split(['?', '#']).next()?;
+    let normalized = base.strip_suffix(".git").unwrap_or(base);
+    UPSTREAMS.iter().copied().find(|&repo| repo == normalized)
+}
+
+fn upstream(lock: &str) -> (BTreeSet<String>, BTreeSet<&'static str>) {
     let mut names = BTreeSet::new();
+    let mut repos = BTreeSet::new();
     let mut name = None;
     for line in lock.lines() {
         if line == "[[package]]" {
@@ -362,19 +378,20 @@ fn upstream(lock: &str) -> BTreeSet<String> {
             name = Some(value.trim_matches('"'));
         } else if let Some(value) = line.strip_prefix("source = ")
             && let Some(name) = name
-            && value
-                .trim_matches('"')
-                .strip_prefix("git+")
-                .and_then(|source| source.strip_prefix(UPSTREAM))
-                .is_some_and(|rest| rest.starts_with(['?', '#']) || rest.starts_with(".git"))
+            && let Some(repo) = upstream_repo(value.trim_matches('"'))
         {
             names.insert(name.to_owned());
+            repos.insert(repo);
         }
     }
-    names
+    (names, repos)
 }
 
-fn patches(names: &BTreeSet<String>, crates: &BTreeMap<String, PathBuf>) -> (String, Vec<String>) {
+fn patches(
+    names: &BTreeSet<String>,
+    repos: &BTreeSet<&'static str>,
+    crates: &BTreeMap<String, PathBuf>,
+) -> (String, Vec<String>) {
     let entries: String = names
         .iter()
         .filter_map(|name| {
@@ -387,10 +404,15 @@ fn patches(names: &BTreeSet<String>, crates: &BTreeMap<String, PathBuf>) -> (Str
         .filter(|name| !crates.contains_key(*name))
         .cloned()
         .collect();
-    let config = format!("[patch.\"{UPSTREAM}\"]\n{entries}[patch.crates-io]\n{entries}");
+    let mut config = String::new();
+    for repo in repos {
+        config.push_str(&format!("[patch.\"{repo}\"]\n{entries}"));
+    }
+    config.push_str("[patch.crates-io]\n");
+    config.push_str(&entries);
     assert!(
-        config.len() >= entries.len() * 2,
-        "both patch tables hold every entry"
+        config.len() >= entries.len() * (repos.len() + 1),
+        "every patch table holds every entry"
     );
     (config, absent)
 }
@@ -475,11 +497,11 @@ fn cargo(
         let manifest = checkout.join(dir);
         let lock_path = manifest.join("Cargo.lock");
         let lock = read(&lock_path)?;
-        let names = upstream(&lock);
+        let (names, repos) = upstream(&lock);
         if names.is_empty() {
             return Err(Error::NoUpstream { lock: lock_path });
         }
-        let (config, absent) = patches(&names, &place.crates);
+        let (config, absent) = patches(&names, &repos, &place.crates);
         let io = |path: &Path| {
             let path = path.to_path_buf();
             move |error| Error::Io { path, error }
@@ -588,9 +610,7 @@ fn pins(checkout: &Path, dirs: &[String]) -> BTreeSet<String> {
                 continue;
             };
             let source = source.trim_matches('"');
-            if source
-                .strip_prefix("git+")
-                .is_some_and(|rest| rest.starts_with(UPSTREAM))
+            if upstream_repo(source).is_some()
                 && let Some((_, commit)) = source.rsplit_once('#')
             {
                 pins.extend(commits(commit));
