@@ -1,3 +1,5 @@
+mod overflow;
+
 use std::{
     ops::Range,
     process::ExitCode,
@@ -73,6 +75,17 @@ const MUTATIONS: &[(&str, Mutation)] = &[
     ("failed_answer_ignored", Mutation::FailedAnswerIgnored),
     ("earlier_answer_wins", Mutation::EarlierAnswerWins),
     ("equal_answer_counts", Mutation::EqualAnswerCounts),
+    ("overflow_repeats", Mutation::OverflowRepeats),
+    ("overflow_outlives_turn", Mutation::OverflowOutlivesTurn),
+    (
+        "overflow_keeps_open_ticket",
+        Mutation::OverflowKeepsOpenTicket,
+    ),
+    ("overflow_render_fails", Mutation::OverflowRenderFails),
+    (
+        "empty_tail_summarized_again",
+        Mutation::EmptyTailSummarizedAgain,
+    ),
 ];
 
 const TURN_LOG_MUTATIONS: &[(&str, gate_log_sim::Mutation)] = &[
@@ -1313,6 +1326,18 @@ fn run_checks(
         lost_task,
         typed_refusals,
     );
+    {
+        use overflow::*;
+        cases!(
+            overflow_once,
+            overflow_cancels_open,
+            overflow_stops,
+            overflow_after_failed_summary,
+            overflow_empty_tail,
+            overflow_failed_render,
+            overflow_transient,
+        );
+    }
     match check(seed, &clock, "schedules", schedules(seed)) {
         Ok((tickets, turns)) => {
             stats.cases += 1;

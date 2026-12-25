@@ -510,6 +510,11 @@ pub mod sim {
         RenderedInstructionsDropped,
         ReopenForgetsSource,
         ReopenForgetsText,
+        OverflowRepeats,
+        OverflowOutlivesTurn,
+        OverflowKeepsOpenTicket,
+        OverflowRenderFails,
+        EmptyTailSummarizedAgain,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

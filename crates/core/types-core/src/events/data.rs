@@ -773,6 +773,9 @@ pub struct CompactionTicketSettled {
 
     #[serde(default)]
     pub error: Option<String>,
+
+    #[serde(default)]
+    pub render_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

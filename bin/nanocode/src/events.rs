@@ -756,7 +756,19 @@ impl EventMapper {
                 ));
                 true
             }
-            AgentEventKind::ModelCompactionCompleted => {
+            AgentEventKind::CompactionStarted => {
+                let held = payload["trigger"] == "overflow";
+                self.compaction_start = match held {
+                    true => transcript.push(CellKind::Notice(
+                        NoticeLevel::Info,
+                        "compacting context…".into(),
+                    )),
+                    false => transcript.len(),
+                };
+                held
+            }
+            AgentEventKind::CompactionSettled if payload["status"] != "installed" => false,
+            AgentEventKind::ModelCompactionCompleted | AgentEventKind::CompactionSettled => {
                 let fresh = !transcript.has_notice_since(
                     self.compaction_start,
                     NoticeLevel::Info,

@@ -52,6 +52,7 @@ impl fmt::Display for CompactionId {
 pub enum CompactionTrigger {
     Threshold,
     Host,
+    Overflow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +164,7 @@ pub struct CompactionReceipt {
     pub usage: SummaryUsage,
     pub waited_ms: u64,
     pub duration_ms: u64,
+    pub render_error: Option<String>,
 }
 
 impl CompactionReceipt {
@@ -212,6 +214,8 @@ struct TicketSettled<'a> {
     refusal_fallback: Option<&'a RefusalFallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render_error: Option<&'a str>,
 }
 
 fn publish<T: Serialize>(events: &AgentEventPublisher, kind: AgentEventKind, payload: &T) {
@@ -241,6 +245,7 @@ struct TicketState {
     waiting: Slot<Instant>,
     waited_ms: AtomicU64,
     usage: SetOnce<SummaryUsage>,
+    render_error: SetOnce<String>,
     receipt: SetOnce<Arc<CompactionReceipt>>,
 }
 
@@ -268,6 +273,7 @@ impl TicketState {
             waiting: Slot::default(),
             waited_ms: AtomicU64::new(0),
             usage: SetOnce::new(),
+            render_error: SetOnce::new(),
             receipt: SetOnce::new(),
         }
     }
@@ -369,6 +375,7 @@ impl TicketState {
             usage: self.reported_usage(),
             waited_ms: self.waited_ms.load(Ordering::Acquire),
             duration_ms: millis(nanocode_platform::elapsed(self.started)),
+            render_error: self.render_error.get().cloned(),
         })
     }
 
@@ -532,6 +539,10 @@ pub trait PreparedCompaction: Send + Sync + Sized + 'static {
     fn cut(&self, live: &Self::Live<'_>, items: usize) -> Option<CompactionCut<Self::Revision>>;
 
     fn capture(&self, live: &Self::Live<'_>) -> Option<Captured<Self>>;
+
+    fn capture_overflow(&self, live: &Self::Live<'_>) -> Option<Captured<Self>> {
+        self.capture(live)
+    }
 
     fn capture_last_boundary(self: Arc<Self>) -> BackendFuture<Result<Option<Captured<Self>>>>;
 
@@ -1032,6 +1043,7 @@ impl<B: PreparedCompaction> Compactor<B> {
                     CompactionOutcome::Failed(failure) => Some(failure.to_string()),
                     CompactionOutcome::Installed(_) | CompactionOutcome::Cancelled => None,
                 },
+                render_error: receipt.render_error.as_deref(),
             },
         );
         self.standing.update(|standing| {
@@ -1049,14 +1061,15 @@ impl<B: PreparedCompaction> Compactor<B> {
 
     pub async fn install_ready(backend: &B, live: &mut B::Live<'_>) -> Result<Option<u64>> {
         backend.compactor().rendered().await;
-        Self::install_rendered(backend, live).await
+        let installed = Self::install_rendered(backend, live).await?;
+        Ok(installed.map(|(input, _)| input))
     }
 
     async fn install_in_turn(
         backend: &B,
         live: &mut B::Live<'_>,
         cancelled: impl Future<Output = ()> + MaybeSend,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, CompactionTail)>> {
         if let Some(ready) = backend.compactor().ready() {
             let rendered = Arc::clone(&ready).rendered();
             if mutated(Mutation::TurnWaitsForRender) {
@@ -1068,7 +1081,10 @@ impl<B: PreparedCompaction> Compactor<B> {
         Self::install_rendered(backend, live).await
     }
 
-    async fn install_rendered(backend: &B, live: &mut B::Live<'_>) -> Result<Option<u64>> {
+    async fn install_rendered(
+        backend: &B,
+        live: &mut B::Live<'_>,
+    ) -> Result<Option<(u64, CompactionTail)>> {
         let this = backend.compactor();
         this.resolved()?;
         let claimed = this.standing.update(|standing| match &standing.phase {
@@ -1100,6 +1116,12 @@ impl<B: PreparedCompaction> Compactor<B> {
                 this.instructions.accept(answer);
             }
             Ok(_) => {}
+            Err(error)
+                if state.trigger == CompactionTrigger::Overflow
+                    && !mutated(Mutation::OverflowRenderFails) =>
+            {
+                let _ = state.render_error.set(error.to_string());
+            }
             Err(error) => {
                 claim.finish(CompactionOutcome::Failed(CompactionFailure::Install(error)));
                 return Ok(None);
@@ -1126,9 +1148,9 @@ impl<B: PreparedCompaction> Compactor<B> {
         };
         match backend.install(install, live).await {
             Ok(installed) => {
-                let input = installed.input_tokens;
+                let fit = (installed.input_tokens, installed.tail);
                 claim.finish(CompactionOutcome::Installed(installed));
-                Ok(Some(input))
+                Ok(Some(fit))
             }
             Err(error) if CompactionStatus::failure(&error) == CompactionStatus::Unresolved => {
                 claim.finish(CompactionOutcome::Failed(CompactionFailure::Unresolved(
@@ -1149,20 +1171,28 @@ impl<B: PreparedCompaction> Compactor<B> {
         load: ContextLoad,
         cancelled: impl Future<Output = ()> + MaybeSend,
     ) -> Result<AtBoundary> {
+        Self::boundary(backend, live, load, None, cancelled.shared()).await
+    }
+
+    async fn boundary(
+        backend: &Arc<B>,
+        live: &mut B::Live<'_>,
+        load: ContextLoad,
+        round: Option<&mut Round>,
+        cancelled: impl Future<Output = ()> + Clone + MaybeSend,
+    ) -> Result<AtBoundary> {
         let this = backend.compactor();
-        let installed = |input: u64| match input > load.window && load.trigger.is_some() {
-            true => AtBoundary::Overflow,
-            false => AtBoundary::Installed,
-        };
-        let cancelled = cancelled.shared();
+        let unfit = |input: u64| input > load.window && load.trigger.is_some();
         let stopped = || cancelled.clone().now_or_never().is_some();
-        if let Some(input) = Self::install_in_turn(backend, live, cancelled.clone()).await? {
-            return Ok(installed(input));
+        if let Some((input, tail)) = Self::install_in_turn(backend, live, cancelled.clone()).await?
+        {
+            return Self::installed(backend, live, (unfit(input), tail), round, cancelled).await;
         }
         if load.trigger.is_some_and(|trigger| load.input >= trigger)
             && this.idle()
             && (!stopped() || mutated(Mutation::StoppedTurnBegins))
             && !this.attempted(backend, live)
+            && round.as_ref().is_none_or(|round| !round.summarized)
             && let Some(captured) = backend.capture(live)
         {
             let begun = Self::begin(backend, CompactionTrigger::Threshold, captured, None);
@@ -1177,8 +1207,11 @@ impl<B: PreparedCompaction> Compactor<B> {
             return Ok(AtBoundary::Unchanged);
         }
         while !stopped() {
-            if let Some(input) = Self::install_in_turn(backend, live, cancelled.clone()).await? {
-                return Ok(installed(input));
+            if let Some((input, tail)) =
+                Self::install_in_turn(backend, live, cancelled.clone()).await?
+            {
+                return Self::installed(backend, live, (unfit(input), tail), round, cancelled)
+                    .await;
             }
             let Some((open, settling)) = this.settling() else {
                 break;
@@ -1191,12 +1224,104 @@ impl<B: PreparedCompaction> Compactor<B> {
             };
             open.hold_turn(until, cancelled.clone()).await;
         }
-        Ok(
-            match over && load.trigger.is_some() && this.idle() && !stopped() {
+        if !(over && load.trigger.is_some() && this.idle() && !stopped()) {
+            return Ok(AtBoundary::Unchanged);
+        }
+        match round {
+            None => Ok(AtBoundary::Overflow),
+            Some(round) => Ok(
+                match Self::overflow(backend, live, round, cancelled).await? {
+                    true => AtBoundary::Installed,
+                    false => AtBoundary::Unchanged,
+                },
+            ),
+        }
+    }
+
+    async fn installed(
+        backend: &Arc<B>,
+        live: &mut B::Live<'_>,
+        (unfit, tail): (bool, CompactionTail),
+        round: Option<&mut Round>,
+        cancelled: impl Future<Output = ()> + Clone + MaybeSend,
+    ) -> Result<AtBoundary> {
+        let Some(round) = round else {
+            return Ok(match unfit {
                 true => AtBoundary::Overflow,
-                false => AtBoundary::Unchanged,
-            },
-        )
+                false => AtBoundary::Installed,
+            });
+        };
+        if unfit {
+            if tail.items == 0 && !mutated(Mutation::EmptyTailSummarizedAgain) {
+                round.summarized = true;
+            }
+            Self::overflow(backend, live, round, cancelled).await?;
+        }
+        Ok(AtBoundary::Installed)
+    }
+
+    async fn overflow(
+        backend: &Arc<B>,
+        live: &mut B::Live<'_>,
+        round: &mut Round,
+        cancelled: impl Future<Output = ()> + Clone + MaybeSend,
+    ) -> Result<bool> {
+        if round.summarized && !mutated(Mutation::OverflowRepeats) {
+            return Ok(false);
+        }
+        let this = backend.compactor();
+        let stopped = || cancelled.clone().now_or_never().is_some();
+        let ticket = loop {
+            if stopped() {
+                return Ok(false);
+            }
+            let Some(captured) = backend.capture_overflow(live) else {
+                return Ok(false);
+            };
+            match Self::begin(backend, CompactionTrigger::Overflow, captured, None) {
+                Ok(ticket) => break ticket.0,
+                Err(NanocodeError::CompactionRefused(CompactionRefusal::TicketOpen))
+                    if !mutated(Mutation::OverflowKeepsOpenTicket) =>
+                {
+                    this.cancel_open().await;
+                }
+                Err(error)
+                    if error.execution_policy_disposition().is_some()
+                        || mutated(Mutation::TransientRefusalEscapes) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => return Ok(false),
+            }
+        };
+        round.summarized = true;
+        let own = Own(Arc::clone(&ticket));
+        loop {
+            let preparing = !ticket.prepared.is_fired();
+            if Self::install_in_turn(backend, live, cancelled.clone())
+                .await?
+                .is_some()
+            {
+                return Ok(true);
+            }
+            if ticket.receipt.get().is_some() {
+                return Ok(false);
+            }
+            if stopped() || ticket.stopped() {
+                drop(own);
+                if ticket.stopped() {
+                    ticket.receipt.wait().await;
+                }
+                return Ok(false);
+            }
+            let until = async {
+                match preparing {
+                    true => ticket.prepared.wait().await,
+                    false => drop(ticket.receipt.wait().await),
+                }
+            };
+            ticket.hold_turn(until, cancelled.clone()).await;
+        }
     }
 
     fn settling(&self) -> Option<(Arc<TicketState>, bool)> {
@@ -1267,6 +1392,56 @@ impl<B: PreparedCompaction> Drop for Foreground<'_, B> {
         self.0
             .standing
             .update(|standing| standing.phase = Phase::Idle);
+    }
+}
+
+struct Own(Arc<TicketState>);
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        if self.0.receipt.get().is_none() && !mutated(Mutation::OverflowOutlivesTurn) {
+            self.0.cancel();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Round {
+    summarized: bool,
+}
+
+impl Round {
+    #[must_use]
+    pub const fn resumed(summarized: bool) -> Self {
+        Self { summarized }
+    }
+
+    #[must_use]
+    pub const fn summarized(&self) -> bool {
+        self.summarized
+    }
+
+    pub const fn accepted(&mut self) {
+        self.summarized = false;
+    }
+
+    pub async fn at_boundary<B: PreparedCompaction>(
+        &mut self,
+        backend: &Arc<B>,
+        live: &mut B::Live<'_>,
+        load: ContextLoad,
+        cancelled: impl Future<Output = ()> + MaybeSend,
+    ) -> Result<AtBoundary> {
+        Compactor::boundary(backend, live, load, Some(self), cancelled.shared()).await
+    }
+
+    pub async fn overflow<B: PreparedCompaction>(
+        &mut self,
+        backend: &Arc<B>,
+        live: &mut B::Live<'_>,
+        cancelled: impl Future<Output = ()> + MaybeSend,
+    ) -> Result<bool> {
+        Compactor::overflow(backend, live, self, cancelled.shared()).await
     }
 }
 

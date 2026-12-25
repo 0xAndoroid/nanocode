@@ -990,6 +990,11 @@ default_table='
 1 canary_compaction_ticket_failed_answer_ignored canary:8 --scenario compaction_ticket --mutation failed_answer_ignored
 1 canary_compaction_ticket_earlier_answer_wins canary:8 --scenario compaction_ticket --mutation earlier_answer_wins
 1 canary_compaction_ticket_equal_answer_counts canary:8 --scenario compaction_ticket --mutation equal_answer_counts
+1 canary_compaction_ticket_overflow_repeats canary:8 --scenario compaction_ticket --mutation overflow_repeats
+1 canary_compaction_ticket_overflow_outlives_turn canary:8 --scenario compaction_ticket --mutation overflow_outlives_turn
+1 canary_compaction_ticket_overflow_keeps_open_ticket canary:8 --scenario compaction_ticket --mutation overflow_keeps_open_ticket
+1 canary_compaction_ticket_overflow_render_fails canary:8 --scenario compaction_ticket --mutation overflow_render_fails
+1 canary_compaction_ticket_empty_tail_summarized_again canary:8 --scenario compaction_ticket --mutation empty_tail_summarized_again
 1 prepared_compaction pass --scenario prepared_compaction
 1 canary_prepared_compaction_install_drops_tail canary:8 --scenario prepared_compaction --mutation install_drops_tail
 1 canary_prepared_compaction_install_forgets_effort canary:8 --scenario prepared_compaction --mutation install_forgets_effort

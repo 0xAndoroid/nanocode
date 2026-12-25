@@ -122,7 +122,7 @@ pub(super) struct Summary {
 
 const fn trigger_name(trigger: CompactionTrigger) -> &'static str {
     match trigger {
-        CompactionTrigger::Threshold => "auto",
+        CompactionTrigger::Threshold | CompactionTrigger::Overflow => "auto",
         CompactionTrigger::Host => "manual",
     }
 }
@@ -540,10 +540,12 @@ impl State {
         next.previous_message_id = Some(response.id.clone());
         next.context_step = 0;
         next.rapid_compactions = match install.trigger {
-            CompactionTrigger::Threshold if next.rounds_since_compaction < 3 => {
+            CompactionTrigger::Threshold | CompactionTrigger::Overflow
+                if next.rounds_since_compaction < 3 =>
+            {
                 next.rapid_compactions.saturating_add(1)
             }
-            CompactionTrigger::Threshold => 1,
+            CompactionTrigger::Threshold | CompactionTrigger::Overflow => 1,
             CompactionTrigger::Host => 0,
         };
         next.rounds_since_compaction = 0;
