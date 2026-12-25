@@ -314,6 +314,25 @@ pub fn chatgpt_auth_status(
     Ok(credentials.status())
 }
 
+pub fn chatgpt_stored_account_id(
+    auth_file: impl AsRef<Path>,
+) -> Result<Option<String>, ChatGptAuthError> {
+    let auth_file = auth_file.as_ref();
+    let document = match read_document(auth_file) {
+        Err(ChatGptAuthError::Storage { source, .. })
+            if source.kind() == io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        document => document?,
+    };
+    if document.tokens.is_none() {
+        return Ok(None);
+    }
+    StoredCredentials::from_document(&document, auth_file)
+        .map(|credentials| Some(credentials.account_id))
+}
+
 pub fn logout_chatgpt(auth_file: impl AsRef<Path>) -> Result<bool, ChatGptAuthError> {
     let auth_file = auth_file.as_ref();
     if !auth_file

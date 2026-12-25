@@ -14,7 +14,7 @@ mod subscription;
 #[cfg(not(target_family = "wasm"))]
 pub use chatgpt::{
     ChatGptAuthError, ChatGptAuthStatus, ChatGptLogin, chatgpt_access_token, chatgpt_auth_status,
-    load_chatgpt_auth, logout_chatgpt, resolve_chatgpt_auth_status,
+    chatgpt_stored_account_id, load_chatgpt_auth, logout_chatgpt, resolve_chatgpt_auth_status,
 };
 pub use subscription::{
     ChatGptCredential, ChatGptCredentialSeed, ChatGptLoginStatus, ChatGptSubscription,

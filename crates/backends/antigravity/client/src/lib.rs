@@ -28,11 +28,13 @@ pub use plan::{
 };
 pub use project::{Discovery, Probe, Project, Projects, STATE_FILE, Saved, Store, VERTEX_SERVICE};
 pub use sse::SseDecoder;
+#[cfg(not(target_family = "wasm"))]
+pub use subscription::antigravity_account_subject;
 pub use subscription::{
-    SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_REDIRECT_URI, SUBSCRIPTION_STATE_FILE,
-    SubscriptionAuth, SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage,
-    SubscriptionStore, antigravity_account_file_in, antigravity_signed_in_accounts,
-    validate_account_name,
+    ACCOUNT_CHANGED as SUBSCRIPTION_ACCOUNT_CHANGED, SUBSCRIPTION_ACCOUNTS_DIR,
+    SUBSCRIPTION_REDIRECT_URI, SUBSCRIPTION_STATE_FILE, SubscriptionAuth, SubscriptionCredentials,
+    SubscriptionLogin, SubscriptionStorage, SubscriptionStore, antigravity_account_file_in,
+    antigravity_signed_in_accounts, validate_account_name,
 };
 pub use wire::{
     Content, FunctionCall, FunctionResponse, GenerateResponse, InlineData, Part, Reply, Usage,

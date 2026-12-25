@@ -5,6 +5,7 @@ pub mod config;
 pub mod continuation;
 pub mod embedded;
 pub mod host;
+pub mod identity;
 pub mod login;
 pub mod models;
 pub mod quota;

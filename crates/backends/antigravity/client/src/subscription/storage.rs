@@ -88,6 +88,25 @@ pub fn antigravity_signed_in_accounts(home: &Path) -> Result<Vec<String>, String
     Ok(accounts)
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub fn antigravity_account_subject(
+    home: &Path,
+    account: Option<&str>,
+) -> Result<Option<String>, String> {
+    let path = antigravity_account_file_in(home, account)?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("could not read {}: {error}", path.display())),
+    };
+    let credentials: SubscriptionCredentials = serde_json::from_slice(&bytes)
+        .map_err(|_| format!("{} is not a saved Antigravity login", path.display()))?;
+    if credentials.validate().is_err() {
+        return Ok(None);
+    }
+    Ok(credentials.subject)
+}
+
 pub trait SubscriptionStorage: Send + Sync {
     fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Vec<u8>, String>>;
     fn write<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), String>>;
@@ -197,7 +216,23 @@ impl SubscriptionStore {
     }
 
     pub async fn load_auth(&self, sender: Arc<dyn Sender>) -> Result<SubscriptionAuth, String> {
-        Ok(SubscriptionAuth::new(self.load().await?, sender).with_store(self.clone()))
+        self.load_auth_held(sender, None).await
+    }
+
+    pub async fn load_auth_held(
+        &self,
+        sender: Arc<dyn Sender>,
+        subject: Option<String>,
+    ) -> Result<SubscriptionAuth, String> {
+        let credentials = self.load().await?;
+        if let (Some(held), Some(saved)) = (&subject, &credentials.subject)
+            && held != saved
+        {
+            return Err(super::ACCOUNT_CHANGED.into());
+        }
+        Ok(SubscriptionAuth::new(credentials, sender)
+            .with_store(self.clone())
+            .held_to(subject))
     }
 }
 
@@ -324,6 +359,7 @@ mod tests {
             refresh_token: format!("1//refresh-{project}"),
             expires_at: 9_999_999_999,
             project: project.to_owned(),
+            subject: None,
         }
     }
 

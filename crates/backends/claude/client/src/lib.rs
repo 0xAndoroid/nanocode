@@ -47,7 +47,9 @@ pub use auth::{
 #[cfg(not(target_family = "wasm"))]
 pub use federation::{ClaudeIdentityTokenSource, ClaudeTokenCache, ClaudeWorkloadIdentity};
 #[cfg(not(target_family = "wasm"))]
-pub use home::{ClaudeHomeLogin, claude_home_access_token_at, claude_home_accounts};
+pub use home::{
+    ClaudeHomeLogin, claude_home_access_token_at, claude_home_accounts, claude_home_identity,
+};
 pub use openai_responses::is_openai_model;
 pub use pool::ClaudeAuthPool;
 pub use rate_limit::{parse_unified_rate_limit, unified_reset_unix_secs};
@@ -2794,13 +2796,22 @@ pub trait ClaudeAuthProvider: Send + Sync {
 
 #[derive(Debug)]
 pub struct ClaudeAuthUnavailable {
-    reason: std::borrow::Cow<'static, str>,
+    cause: AuthUnavailableCause,
+}
+
+#[derive(Debug)]
+enum AuthUnavailableCause {
+    Reason(std::borrow::Cow<'static, str>),
+    AccountChanged,
 }
 
 impl std::fmt::Display for ClaudeAuthUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { reason } = self;
-        write!(formatter, "Claude authentication unavailable: {reason}")
+        write!(
+            formatter,
+            "Claude authentication unavailable: {}",
+            self.reason()
+        )
     }
 }
 
@@ -2809,12 +2820,29 @@ impl std::error::Error for ClaudeAuthUnavailable {}
 impl ClaudeAuthUnavailable {
     pub fn new(reason: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self {
-            reason: reason.into(),
+            cause: AuthUnavailableCause::Reason(reason.into()),
         }
     }
 
+    #[must_use]
+    pub const fn account_changed() -> Self {
+        Self {
+            cause: AuthUnavailableCause::AccountChanged,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_account_changed(&self) -> bool {
+        matches!(self.cause, AuthUnavailableCause::AccountChanged)
+    }
+
     pub fn reason(&self) -> &str {
-        &self.reason
+        match &self.cause {
+            AuthUnavailableCause::Reason(reason) => reason,
+            AuthUnavailableCause::AccountChanged => {
+                "the stored Claude account or organization changed while the client was active"
+            }
+        }
     }
 }
 

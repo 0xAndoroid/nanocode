@@ -19,10 +19,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ClaudeAuthFuture, ClaudeAuthPool, ClaudeAuthProvider, ClaudeAuthUnavailable,
     subscription::{
-        ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
-        ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
-        ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionLock,
-        ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, WeakClaudeSubscription, now,
+        ClaudeIdentity, ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionCommit,
+        ClaudeSubscriptionConfig, ClaudeSubscriptionError, ClaudeSubscriptionHost,
+        ClaudeSubscriptionHostError, ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse,
+        ClaudeSubscriptionLock, ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue,
+        WeakClaudeSubscription, now,
     },
 };
 
@@ -333,6 +334,43 @@ async fn reply(stream: &mut TcpStream, status: u16, body: &str) {
     drop(stream.shutdown().await);
 }
 
+type Opened = Arc<Atom<Option<ClaudeIdentity>>>;
+
+struct OpenedOn {
+    subscription: ClaudeSubscription,
+    opened: Opened,
+}
+
+impl ClaudeAuthProvider for OpenedOn {
+    fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
+        Box::pin(async move {
+            let (headers, identity) = self
+                .subscription
+                .resolve_headers()
+                .await
+                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?;
+            self.opened.modify(|opened| match opened {
+                Some(opened) if *opened != identity => {
+                    Err(ClaudeAuthUnavailable::account_changed())
+                }
+                Some(_) => Ok(()),
+                None => {
+                    *opened = Some(identity.clone());
+                    Ok(())
+                }
+            })?;
+            Ok(headers)
+        })
+    }
+
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+        self.subscription.recover_unauthorized(rejected)
+    }
+}
+
 struct HomeMembers {
     keys: Vec<String>,
     subscriptions: Vec<ClaudeSubscription>,
@@ -340,7 +378,11 @@ struct HomeMembers {
 }
 
 impl HomeMembers {
-    fn new(host: &Arc<HomeHost>, keys: Vec<String>) -> Result<Self, ClaudeAuthUnavailable> {
+    fn new(
+        host: &Arc<HomeHost>,
+        keys: Vec<String>,
+        opened: Option<&Opened>,
+    ) -> Result<Self, ClaudeAuthUnavailable> {
         let subscriptions = keys
             .iter()
             .map(|key| {
@@ -350,7 +392,13 @@ impl HomeMembers {
             .collect::<Result<Vec<_>, _>>()?;
         let members = subscriptions
             .iter()
-            .map(|subscription| Arc::new(subscription.clone()) as Arc<dyn ClaudeAuthProvider>)
+            .map(|subscription| match opened {
+                Some(opened) => Arc::new(OpenedOn {
+                    subscription: subscription.clone(),
+                    opened: Arc::clone(opened),
+                }) as Arc<dyn ClaudeAuthProvider>,
+                None => Arc::new(subscription.clone()),
+            })
             .collect();
         Ok(Self {
             keys,
@@ -417,7 +465,7 @@ impl HomeFirst {
         let members = match &current.members {
             _ if keys.is_empty() => None,
             Some(members) if members.keys == keys => Some(Arc::clone(members)),
-            _ => Some(Arc::new(HomeMembers::new(host, keys)?)),
+            _ => Some(Arc::new(HomeMembers::new(host, keys, None)?)),
         };
         self.accounts.set(HomeAccounts {
             revision: Some(revision),
@@ -452,6 +500,17 @@ pub fn claude_home_accounts(home: &Path) -> io::Result<Vec<String>> {
     Ok(accounts)
 }
 
+pub fn claude_home_identity(home: &Path, account: &str) -> io::Result<Option<ClaudeIdentity>> {
+    let key = account_key(account).map_err(io::Error::other)?;
+    let Some(payload) = HomeHost::read(&home.join(FILE))?
+        .remove(&key)
+        .and_then(|entry| entry.payload)
+    else {
+        return Ok(None);
+    };
+    crate::subscription::stored_identity(&payload).map_err(io::Error::other)
+}
+
 fn account_key(account: &str) -> Result<String, ClaudeSubscriptionError> {
     if account == "default" {
         return Ok(KEY.to_owned());
@@ -466,6 +525,7 @@ pub(crate) struct HomeOnly {
     home: Arc<HomeHost>,
     key: Option<String>,
     accounts: Atom<HomeAccounts>,
+    opened: Opened,
 }
 
 impl HomeOnly {
@@ -475,7 +535,18 @@ impl HomeOnly {
             home: HomeHost::at(home),
             key,
             accounts: Atom::default(),
+            opened: Opened::default(),
         })
+    }
+
+    pub(crate) fn held(
+        home: &Path,
+        account: &str,
+        identity: ClaudeIdentity,
+    ) -> Result<Self, ClaudeSubscriptionError> {
+        let held = Self::at(home, Some(account))?;
+        held.opened.set(Some(identity));
+        Ok(held)
     }
 
     async fn members(&self) -> Result<Option<Arc<HomeMembers>>, ClaudeAuthUnavailable> {
@@ -500,7 +571,11 @@ impl HomeOnly {
         let members = match &current.members {
             _ if keys.is_empty() => None,
             Some(members) if members.keys == keys => Some(Arc::clone(members)),
-            _ => Some(Arc::new(HomeMembers::new(&self.home, keys)?)),
+            _ => Some(Arc::new(HomeMembers::new(
+                &self.home,
+                keys,
+                self.key.as_ref().map(|_| &self.opened),
+            )?)),
         };
         self.accounts.set(HomeAccounts {
             revision: Some(revision),
@@ -575,6 +650,15 @@ impl crate::ClaudeClient {
             Some(name) => client.with_account(name),
             None => client,
         })
+    }
+
+    pub fn home_subscription_held_at(
+        home: &Path,
+        account: &str,
+        identity: ClaudeIdentity,
+    ) -> Result<Self, ClaudeSubscriptionError> {
+        let login = Arc::new(HomeOnly::held(home, account, identity)?);
+        Ok(Self::subscription(Self::http_client(), login).with_account(account))
     }
 }
 

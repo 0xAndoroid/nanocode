@@ -88,7 +88,12 @@ impl ClaudeAuthProvider for ClaudeAuthPool {
             self.0
                 .issue()
                 .await
-                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))
+                .map_err(|error| match error.0.as_slice() {
+                    [(_, sole)] if sole.is_account_changed() => {
+                        ClaudeAuthUnavailable::account_changed()
+                    }
+                    _ => ClaudeAuthUnavailable::new(error.to_string()),
+                })
         })
     }
 

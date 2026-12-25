@@ -4,6 +4,7 @@ use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderValue};
 use nanocode_http::layer::{Request, Sender};
 use nanocode_sync::StreamExt;
+use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -17,6 +18,12 @@ pub(super) struct Token {
     pub refresh_token: Option<String>,
     expires_in: u64,
     token_type: Option<String>,
+    id_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IdClaims {
+    sub: String,
 }
 
 impl Token {
@@ -34,6 +41,23 @@ impl Token {
             .checked_add(self.expires_in)
             .filter(|expiry| *expiry > now())
             .ok_or_else(|| "Google returned an invalid Antigravity token expiry".into())
+    }
+}
+
+impl Token {
+    pub fn subject(&self) -> Result<Option<String>, String> {
+        let Some(id_token) = &self.id_token else {
+            return Ok(None);
+        };
+        id_token
+            .split('.')
+            .nth(1)
+            .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+            .and_then(|payload| serde_json::from_slice::<IdClaims>(&payload).ok())
+            .map(|claims| claims.sub)
+            .filter(|subject| !subject.trim().is_empty())
+            .map(Some)
+            .ok_or_else(|| "Google returned an invalid Antigravity ID token".into())
     }
 }
 

@@ -230,6 +230,7 @@ impl GoogleOptions {
             project: self.project.clone(),
             location: self.location.clone(),
             state: None,
+            subject: None,
         }
     }
 }

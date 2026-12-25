@@ -25,18 +25,20 @@ pub use nanocode_backend_claude::ClaudeHarness;
     not(any(nanocode_claude_only, nanocode_claude_codex_only))
 ))]
 pub mod antigravity {
+    #[cfg(not(target_family = "wasm"))]
+    pub use nanocode_backend_antigravity::antigravity_account_subject;
     pub use nanocode_backend_antigravity::{
         AntigravityHarness, Auth, AuthMethod, Client, ClientError, DEFAULT_MODEL, Endpoint, FAMILY,
         Failure, GoogleAuth, GoogleConfig, HOST_TOOLS, LocalFiles, ModelFailure,
         PLAN_CALLBACK_PATH, PLAN_CLIENT_ID_VAR, PLAN_CLIENT_SECRET_VAR, PLAN_LOGIN_COMMAND,
         PLAN_STATE_FILE, PLAN_USER_AGENT, PlanAuth, PlanClient, PlanCredentials, PlanLogin,
         PlanStorage, PlanStore, Probe, Profile, Project, ProjectSource, Projects, RetryPolicy,
-        Route, SETUP_COMMAND, SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_BASE_URL,
-        SUBSCRIPTION_LOGIN_COMMAND, SUBSCRIPTION_REDIRECT_URI, SUBSCRIPTION_STATE_FILE, Saved,
-        Store, SubscriptionAuth, SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage,
-        SubscriptionStore, USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
-        antigravity_account_file_in, antigravity_signed_in_accounts, host_tools,
-        validate_account_name, vertex_base_url,
+        Route, SETUP_COMMAND, SUBSCRIPTION_ACCOUNT_CHANGED, SUBSCRIPTION_ACCOUNTS_DIR,
+        SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND, SUBSCRIPTION_REDIRECT_URI,
+        SUBSCRIPTION_STATE_FILE, Saved, Store, SubscriptionAuth, SubscriptionCredentials,
+        SubscriptionLogin, SubscriptionStorage, SubscriptionStore, USER_AGENT_SUBSCRIPTION,
+        VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE, antigravity_account_file_in,
+        antigravity_signed_in_accounts, host_tools, validate_account_name, vertex_base_url,
     };
 
     pub trait GoogleBuilder {

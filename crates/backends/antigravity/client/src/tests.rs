@@ -67,6 +67,7 @@ fn a_subscription_refresh_outlives_its_cancelled_caller() {
         refresh_token: "refresh".into(),
         expires_at: 1,
         project: "project".into(),
+        subject: None,
     };
     let auth = SubscriptionAuth::new(expired, endpoint.clone());
     a_cancelled_caller_leaves_its_refresh_to_the_next(|| auth.token(), &endpoint, reply);
@@ -121,10 +122,25 @@ fn login(name: &str, expires_at: u64) -> SubscriptionCredentials {
         refresh_token: format!("{name}-refresh"),
         expires_at,
         project: "project".into(),
+        subject: None,
     }
 }
 
-fn idle_session<const N: usize>(
+fn login_of(subject: &str, name: &str, expires_at: u64) -> SubscriptionCredentials {
+    SubscriptionCredentials {
+        subject: Some(subject.into()),
+        ..login(name, expires_at)
+    }
+}
+
+fn renewed_for(subject: &str) -> &'static str {
+    let claims = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{subject}"}}"#));
+    format!(r#"{{"access_token":"renewed","expires_in":3600,"id_token":"e30.{claims}.sig"}}"#)
+        .leak()
+}
+
+fn session<const N: usize>(
+    own: SubscriptionCredentials,
     replies: [(u16, &'static str, Option<SubscriptionCredentials>); N],
     check: impl AsyncFnOnce(SubscriptionAuth, Arc<Replies>),
 ) {
@@ -135,11 +151,156 @@ fn idle_session<const N: usize>(
         store: store.clone(),
     });
     nanocode_sync::block_on(async {
-        store.save(&login("own", 1)).await.unwrap();
+        store.save(&own).await.unwrap();
         let auth = store.load_auth(endpoint.clone()).await.unwrap();
-        store.save(&login("sibling", 1)).await.unwrap();
         check(auth, endpoint).await;
     });
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+fn idle_session<const N: usize>(
+    replies: [(u16, &'static str, Option<SubscriptionCredentials>); N],
+    check: impl AsyncFnOnce(SubscriptionAuth, Arc<Replies>),
+) {
+    session(login("own", 1), replies, async |auth, endpoint| {
+        endpoint.store.save(&login("sibling", 1)).await.unwrap();
+        check(auth, endpoint).await;
+    });
+}
+
+#[test]
+fn a_login_saved_without_a_subject_gains_it_at_its_next_refresh() {
+    let own = login("own", 1);
+    assert!(!serde_json::to_string(&own).unwrap().contains("subject"));
+    session(
+        own,
+        [(200, RENEWED, None), (200, renewed_for("first"), None)],
+        async |auth, endpoint| {
+            assert_eq!(auth.token().await.unwrap(), "renewed");
+            assert_eq!(endpoint.store.load().await.unwrap().subject, None);
+            auth.invalidate("renewed");
+            assert_eq!(auth.token().await.unwrap(), "renewed");
+            let stored = endpoint.store.load().await.unwrap();
+            assert_eq!(stored.subject.as_deref(), Some("first"));
+            assert_eq!(stored.project, "project");
+        },
+    );
+}
+
+#[test]
+fn a_session_refuses_a_login_saved_for_another_subject() {
+    session(login_of("first", "own", 1), [], async |auth, endpoint| {
+        let other = login_of("second", "other", 9_999_999_999);
+        endpoint.store.save(&other).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                auth.token().await.unwrap_err(),
+                crate::subscription::ACCOUNT_CHANGED
+            );
+        }
+        assert_eq!(endpoint.store.load().await.unwrap(), other);
+    });
+}
+
+#[test]
+fn a_client_held_to_a_subject_refuses_another_at_its_first_load_and_refresh() {
+    let saved = login_of("second", "own", 9_999_999_999);
+    session(saved, [], async |_, endpoint| {
+        let held = |subject: &str| {
+            endpoint
+                .store
+                .load_auth_held(endpoint.clone(), Some(subject.into()))
+        };
+        assert_eq!(
+            held("first").await.unwrap_err(),
+            crate::subscription::ACCOUNT_CHANGED
+        );
+        assert_eq!(held("second").await.unwrap().token().await.unwrap(), "own");
+    });
+    session(
+        login("own", 1),
+        [(200, renewed_for("second"), None)],
+        async |_, endpoint| {
+            let auth = endpoint
+                .store
+                .load_auth_held(endpoint.clone(), Some("first".into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                auth.token().await.unwrap_err(),
+                crate::subscription::ACCOUNT_CHANGED
+            );
+            assert_eq!(endpoint.store.load().await.unwrap(), login("own", 1));
+        },
+    );
+}
+
+#[test]
+fn a_session_follows_its_subject_to_another_project() {
+    session(login_of("first", "own", 1), [], async |auth, endpoint| {
+        let moved = SubscriptionCredentials {
+            project: "other-project".into(),
+            ..login_of("first", "again", 9_999_999_999)
+        };
+        endpoint.store.save(&moved).await.unwrap();
+        assert_eq!(auth.token().await.unwrap(), "again");
+    });
+}
+
+#[test]
+fn a_refresh_answered_for_another_subject_is_refused() {
+    let own = login_of("first", "own", 1);
+    session(
+        own.clone(),
+        [(200, renewed_for("second"), None)],
+        async |auth, endpoint| {
+            for _ in 0..2 {
+                assert_eq!(
+                    auth.token().await.unwrap_err(),
+                    crate::subscription::ACCOUNT_CHANGED
+                );
+            }
+            assert_eq!(endpoint.store.load().await.unwrap(), own);
+        },
+    );
+}
+
+#[test]
+fn a_sign_in_as_another_subject_during_a_refresh_is_refused() {
+    let signed_in = login_of("second", "signed-in", 9_999_999_999);
+    session(
+        login("own", 1),
+        [(200, renewed_for("first"), Some(signed_in.clone()))],
+        async |auth, endpoint| {
+            assert_eq!(
+                auth.token().await.unwrap_err(),
+                crate::subscription::ACCOUNT_CHANGED
+            );
+            assert_eq!(endpoint.store.load().await.unwrap(), signed_in);
+        },
+    );
+}
+
+#[test]
+fn a_saved_login_names_its_subject_only_once_it_has_one() {
+    use crate::{SUBSCRIPTION_ACCOUNTS_DIR, antigravity_account_subject};
+    let home = std::env::temp_dir().join(nanocode_platform::uuid_v4().to_string());
+    let accounts = home.join(SUBSCRIPTION_ACCOUNTS_DIR);
+    std::fs::create_dir_all(&accounts).unwrap();
+    let save = |name: &str, login: &SubscriptionCredentials| {
+        let path = accounts.join(format!("{name}.json"));
+        std::fs::write(path, serde_json::to_vec(login).unwrap()).unwrap();
+    };
+    let subject = |name: &str| antigravity_account_subject(&home, Some(name));
+    assert_eq!(subject("absent"), Ok(None));
+    save("old", &login("old", 1));
+    assert_eq!(subject("old"), Ok(None));
+    save("known", &login_of("first", "known", 1));
+    assert_eq!(subject("known"), Ok(Some("first".into())));
+    save("unfinished", &login_of("first", "", 1));
+    assert_eq!(subject("unfinished"), Ok(None));
+    std::fs::write(accounts.join("torn.json"), b"{").unwrap();
+    assert!(subject("torn").is_err());
     std::fs::remove_dir_all(home).unwrap();
 }
 

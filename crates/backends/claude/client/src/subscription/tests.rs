@@ -1,13 +1,13 @@
 use super::{
-    ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
+    ClaudeIdentity, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
     ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
     ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionLock,
-    ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, Identity, Restore, State, Token,
-    TokenResolution, is_authenticated_payload, now,
+    ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, Restore, State, Token, TokenResolution,
+    is_authenticated_payload, now,
 };
 use crate::{
     ClaudeAuthFuture, ClaudeAuthProvider,
-    home::{HomeHost, HomeOnly},
+    home::{HomeHost, HomeOnly, claude_home_identity},
 };
 use nanocode_executor::Builder;
 use nanocode_http::types::header::AUTHORIZATION;
@@ -126,8 +126,8 @@ fn token(access: &str, expires_at: u64) -> Token {
     }
 }
 
-fn identity() -> Identity {
-    Identity {
+fn identity() -> ClaudeIdentity {
+    ClaudeIdentity {
         account: "account".into(),
         organization: "org".into(),
     }
@@ -373,6 +373,135 @@ fn a_held_home_account_reports_its_hold() {
                 .unwrap_err();
             let hold = ClaudeSubscriptionError::AccountOnHold.to_string();
             assert!(error.reason().ends_with(&hold), "{error}");
+            std::fs::remove_dir_all(&home).unwrap();
+        });
+}
+
+#[test]
+fn a_named_client_holds_the_account_and_organization_it_opened_on() {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let home = scratch_home();
+            let stored = HomeHost::at(&home)
+                .subscription("claude/acct".into())
+                .unwrap();
+            let login = |access: &str, account: &str, organization: &str| State::Ready {
+                token: token(access, now() + 3_600_000),
+                identity: ClaudeIdentity {
+                    account: account.into(),
+                    organization: organization.into(),
+                },
+            };
+            let session = HomeOnly::at(&home, Some("acct")).unwrap();
+            async fn bearer(client: &HomeOnly) -> Result<String, crate::ClaudeAuthUnavailable> {
+                let headers = client.headers().await?;
+                Ok(headers[AUTHORIZATION].to_str().unwrap().to_owned())
+            }
+            let mut revision = stored
+                .save(0, login("first", "account", "org"))
+                .await
+                .unwrap();
+            assert_eq!(bearer(&session).await.unwrap(), "Bearer first");
+            revision = stored
+                .save(revision, login("refreshed", "account", "org"))
+                .await
+                .unwrap();
+            assert_eq!(bearer(&session).await.unwrap(), "Bearer refreshed");
+            for (account, organization) in [("other", "org"), ("account", "other")] {
+                revision = stored
+                    .save(revision, login("moved", account, organization))
+                    .await
+                    .unwrap();
+                let refused = bearer(&session).await.unwrap_err();
+                assert!(refused.is_account_changed(), "{refused}");
+            }
+            let later = HomeOnly::at(&home, Some("acct")).unwrap();
+            assert_eq!(bearer(&later).await.unwrap(), "Bearer moved");
+
+            stored
+                .save(revision, login("back", "account", "org"))
+                .await
+                .unwrap();
+            assert_eq!(bearer(&session).await.unwrap(), "Bearer back");
+            assert!(bearer(&later).await.unwrap_err().is_account_changed());
+            let held = |account: &str| {
+                let identity = ClaudeIdentity {
+                    account: account.into(),
+                    organization: "org".into(),
+                };
+                HomeOnly::held(&home, "acct", identity).unwrap()
+            };
+            let refused = bearer(&held("other")).await.unwrap_err();
+            assert!(refused.is_account_changed(), "{refused}");
+            assert_eq!(bearer(&held("account")).await.unwrap(), "Bearer back");
+            std::fs::remove_dir_all(&home).unwrap();
+        });
+}
+
+#[test]
+fn a_saved_login_names_its_identity_only_once_it_has_one() {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let home = scratch_home();
+            let named = || claude_home_identity(&home, "acct").unwrap();
+            assert_eq!(named(), None);
+            let stored = HomeHost::at(&home)
+                .subscription("claude/acct".into())
+                .unwrap();
+            let fresh = || token("fresh", now() + 3_600_000);
+            let mut revision = 0;
+            for (state, identity) in [
+                (
+                    State::Pending {
+                        verifier: "verifier".into(),
+                        state: "state".into(),
+                        redirect: "https://localhost/callback".into(),
+                        expires_at: now() + 60_000,
+                    },
+                    None,
+                ),
+                (State::Exchanging { restore: None }, None),
+                (
+                    State::Validating {
+                        token: fresh(),
+                        prior: None,
+                    },
+                    None,
+                ),
+                (
+                    State::Ready {
+                        token: fresh(),
+                        identity: identity(),
+                    },
+                    Some(identity()),
+                ),
+                (
+                    State::Exchanging {
+                        restore: Some(Restore {
+                            token: fresh(),
+                            identity: identity(),
+                        }),
+                    },
+                    Some(identity()),
+                ),
+                (
+                    State::Validating {
+                        token: fresh(),
+                        prior: Some(identity()),
+                    },
+                    Some(identity()),
+                ),
+                (State::AccountOnHold, None),
+                (State::SignedOut, None),
+            ] {
+                revision = stored.save(revision, state).await.unwrap();
+                assert_eq!(named(), identity);
+            }
+            assert_eq!(claude_home_identity(&home, "other").unwrap(), None);
             std::fs::remove_dir_all(&home).unwrap();
         });
 }

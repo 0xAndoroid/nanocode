@@ -132,6 +132,7 @@ async fn run(wire: Arc<DefaultWire>, media: &Media) -> Result<(), String> {
                 refresh_token: "sim-refresh".to_owned(),
                 expires_at: u64::MAX,
                 project: PROJECT.to_owned(),
+                subject: None,
             },
             sender,
         );

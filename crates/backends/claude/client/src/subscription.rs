@@ -260,7 +260,7 @@ struct Inner {
     key: String,
     config: ClaudeSubscriptionConfig,
     binding: String,
-    resolving: SingleFlight<Result<HeaderMap>>,
+    resolving: SingleFlight<Result<(HeaderMap, ClaudeIdentity)>>,
     refreshing: Atom<Weak<Renewal>>,
 }
 redacted_debug!(ClaudeSubscription);
@@ -301,6 +301,29 @@ pub(crate) fn is_authenticated_payload(payload: &str) -> bool {
             envelope.version == 1 && matches!(envelope.state, State::Ready { .. })
         })
 }
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn stored_identity(payload: &str) -> Result<Option<ClaudeIdentity>> {
+    let envelope: Envelope =
+        serde_json::from_str(payload).map_err(|_| ClaudeSubscriptionError::Invalid)?;
+    if envelope.version != 1 {
+        return Err(ClaudeSubscriptionError::Invalid);
+    }
+    Ok(match envelope.state {
+        State::Ready { identity, .. }
+        | State::Exchanging {
+            restore: Some(Restore { identity, .. }),
+        }
+        | State::Validating {
+            prior: Some(identity),
+            ..
+        } => Some(identity),
+        State::SignedOut
+        | State::AccountOnHold
+        | State::Pending { .. }
+        | State::Exchanging { restore: None }
+        | State::Validating { prior: None, .. } => None,
+    })
+}
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind")]
 enum State {
@@ -318,22 +341,22 @@ enum State {
     },
     Validating {
         token: Token,
-        prior: Option<Identity>,
+        prior: Option<ClaudeIdentity>,
     },
     Ready {
         token: Token,
-        identity: Identity,
+        identity: ClaudeIdentity,
     },
 }
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Identity {
-    account: String,
-    organization: String,
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaudeIdentity {
+    pub account: String,
+    pub organization: String,
 }
 #[derive(Serialize, Deserialize)]
 struct Restore {
     token: Token,
-    identity: Identity,
+    identity: ClaudeIdentity,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Token {
@@ -635,7 +658,7 @@ impl ClaudeSubscription {
         mut claim: u64,
         mut body: serde_json::Value,
         old_token: Option<Token>,
-        prior: Option<Identity>,
+        prior: Option<ClaudeIdentity>,
     ) -> Result<()> {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", HeaderValue::from_static("application/json"));
@@ -825,7 +848,7 @@ impl ClaudeSubscription {
         &self,
         revision: u64,
         mut token: Token,
-        prior: Option<Identity>,
+        prior: Option<ClaudeIdentity>,
     ) -> Result<()> {
         let mut headers = token_headers(&token.access)?;
         headers.remove("anthropic-beta");
@@ -850,7 +873,7 @@ impl ClaudeSubscription {
         }
         let profile: Profile =
             serde_json::from_str(&response.body).map_err(|_| ClaudeSubscriptionError::Invalid)?;
-        let identity = Identity {
+        let identity = ClaudeIdentity {
             account: profile.account.uuid,
             organization: profile.organization.uuid,
         };
@@ -878,7 +901,7 @@ impl ClaudeSubscription {
         &self,
         revision: u64,
         token: Token,
-        prior: Option<Identity>,
+        prior: Option<ClaudeIdentity>,
         resolution: &mut TokenResolution,
     ) -> Result<()> {
         if token.expires_at.saturating_sub(now()) <= self.inner.config.refresh_margin_millis {
@@ -893,7 +916,7 @@ impl ClaudeSubscription {
         &self,
         revision: u64,
         token: Token,
-        prior: Option<Identity>,
+        prior: Option<ClaudeIdentity>,
     ) -> Result<()> {
         let (send, receive) = oneshot::channel();
         let result = receive.shared();
@@ -925,7 +948,12 @@ impl ClaudeSubscription {
         result.await.map_err(|_| ClaudeSubscriptionError::Host)?
     }
 
-    async fn renew(&self, revision: u64, token: Token, prior: Option<Identity>) -> Result<()> {
+    async fn renew(
+        &self,
+        revision: u64,
+        token: Token,
+        prior: Option<ClaudeIdentity>,
+    ) -> Result<()> {
         if token
             .refresh_expires_at
             .is_some_and(|expiry| now() >= expiry)
@@ -1017,20 +1045,23 @@ impl ClaudeSubscription {
         Err(ClaudeSubscriptionError::Conflict)
     }
 
-    async fn resolve_headers(&self) -> Result<HeaderMap> {
+    pub(crate) async fn resolve_headers(&self) -> Result<(HeaderMap, ClaudeIdentity)> {
         let subscription = self.clone();
         self.inner
             .resolving
             .run(|| async move {
-                let (access, _) = subscription
+                let (access, identity) = subscription
                     .resolve_token(&mut TokenResolution::Client)
                     .await?;
-                token_headers(&access)
+                Ok((token_headers(&access)?, identity))
             })
             .await
     }
 
-    async fn resolve_token(&self, resolution: &mut TokenResolution) -> Result<(String, u64)> {
+    async fn resolve_token(
+        &self,
+        resolution: &mut TokenResolution,
+    ) -> Result<(String, ClaudeIdentity)> {
         for _ in 0..RETRIES {
             let (revision, state) = self.load_for_use().await?;
             let abandoned = match state {
@@ -1053,7 +1084,7 @@ impl ClaudeSubscription {
                         TokenResolution::Refresh => true,
                     };
                     if remaining > 0 && fresh {
-                        return Ok((token.access, token.expires_at));
+                        return Ok((token.access, identity));
                     }
                     match self.refresh_token(revision, token, Some(identity)).await {
                         Err(ClaudeSubscriptionError::Conflict) => continue,
@@ -1187,6 +1218,7 @@ impl ClaudeAuthProvider for ClaudeSubscription {
         Box::pin(async move {
             self.resolve_headers()
                 .await
+                .map(|(headers, _)| headers)
                 .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))
         })
     }

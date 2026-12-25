@@ -1433,6 +1433,7 @@ mod tests {
                 refresh_token: format!("secret-refresh-{name}"),
                 expires_at: 9_999_999_999,
                 project: format!("proj-{name}"),
+                subject: None,
             };
             std::fs::write(
                 accounts_dir.join(format!("{name}.json")),

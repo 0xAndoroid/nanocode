@@ -156,6 +156,7 @@ pub struct GoogleConfig {
     pub project: Option<String>,
     pub location: Option<String>,
     pub state: Option<PathBuf>,
+    pub subject: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -647,7 +648,7 @@ impl Endpoint {
         };
         match config.method {
             Some(AuthMethod::Antigravity) => {
-                let auth = SubscriptionAuth::discover(config.state.clone(), &get, sender).await
+                let auth = SubscriptionAuth::discover_held(config.state.clone(), config.subject.clone(), &get, sender).await
                     .map_err(|error| format!("--google-auth antigravity: {error}\nhint: run `{SUBSCRIPTION_LOGIN_COMMAND}`; Application Default Credentials are not Antigravity subscription credentials"))?;
                 Ok(Self::for_subscription(&auth, None))
             }

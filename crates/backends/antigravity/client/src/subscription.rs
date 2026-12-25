@@ -1,6 +1,8 @@
 pub(crate) mod storage;
 mod wire;
 
+#[cfg(not(target_family = "wasm"))]
+pub use storage::antigravity_account_subject;
 pub use storage::{
     SubscriptionStorage, SubscriptionStore, antigravity_account_file_in,
     antigravity_signed_in_accounts, validate_account_name,
@@ -26,6 +28,7 @@ const CLIENT_SECRET: &str = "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";
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode openid";
+pub const ACCOUNT_CHANGED: &str = "Antigravity login changed; reload credentials";
 const REFRESH_MARGIN_SECONDS: u64 = 60;
 const STATE_RANDOM_BYTES: usize = 16;
 const PKCE_RANDOM_BYTES: usize = 32;
@@ -36,6 +39,8 @@ pub struct SubscriptionCredentials {
     pub refresh_token: String,
     pub expires_at: u64,
     pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
 
 impl fmt::Debug for SubscriptionCredentials {
@@ -199,12 +204,14 @@ impl SubscriptionLogin {
                 "Google returned no refresh token; start a new login with consent".to_owned()
             })?;
         let expires_at = token.expiry(started)?;
+        let subject = token.subject()?;
         let project = wire::discover_project(sender.as_ref(), &token.access_token).await?;
         let credentials = SubscriptionCredentials {
             access_token: token.access_token,
             refresh_token,
             expires_at,
             project,
+            subject,
         };
         credentials.validate()?;
         Ok(credentials)
@@ -240,6 +247,7 @@ struct Inner {
     flight: SingleFlight<Result<String, String>>,
     search_model: OnceCell<String>,
     store: Atom<Option<SubscriptionStore>>,
+    subject: Atom<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -273,8 +281,21 @@ impl SubscriptionAuth {
                 flight: SingleFlight::default(),
                 search_model: OnceCell::new(),
                 store: Atom::new(None),
+                subject: Atom::new(None),
             }),
         }
+    }
+
+    pub(crate) fn held_to(self, subject: Option<String>) -> Self {
+        self.inner.subject.set(subject);
+        self
+    }
+
+    fn subject(&self, credentials: &SubscriptionCredentials) -> Option<String> {
+        credentials
+            .subject
+            .clone()
+            .or_else(|| self.inner.subject.read(Clone::clone))
     }
 
     #[must_use]
@@ -288,8 +309,17 @@ impl SubscriptionAuth {
         lookup: &(dyn Fn(&str) -> Option<String> + Sync),
         sender: Arc<dyn Sender>,
     ) -> Result<Self, String> {
+        Self::discover_held(configured, None, lookup, sender).await
+    }
+
+    pub async fn discover_held(
+        configured: Option<PathBuf>,
+        subject: Option<String>,
+        lookup: &(dyn Fn(&str) -> Option<String> + Sync),
+        sender: Arc<dyn Sender>,
+    ) -> Result<Self, String> {
         SubscriptionStore::locate(configured, lookup)?
-            .load_auth(sender)
+            .load_auth_held(sender, subject)
             .await
     }
 
@@ -356,7 +386,7 @@ impl SubscriptionAuth {
             None => None,
         };
         let credentials = match &store {
-            Some(store) => self.same_project(store.load().await?)?,
+            Some(store) => self.same_account(&known, store.load().await?)?,
             None => known.clone(),
         };
         if credentials == known {
@@ -381,14 +411,19 @@ impl SubscriptionAuth {
         joined(pending).await
     }
 
-    fn same_project(
+    fn same_account(
         &self,
+        held: &SubscriptionCredentials,
         stored: SubscriptionCredentials,
     ) -> Result<SubscriptionCredentials, String> {
-        if stored.project == self.inner.project {
+        let same = match (self.subject(held), &stored.subject) {
+            (Some(held), Some(stored)) => held == *stored,
+            (None, _) | (_, None) => stored.project == self.inner.project,
+        };
+        if same {
             Ok(stored)
         } else {
-            Err("Antigravity login changed; reload credentials".into())
+            Err(ACCOUNT_CHANGED.into())
         }
     }
 
@@ -431,6 +466,12 @@ impl SubscriptionAuth {
         )
         .await?;
         let expires_at = token.expiry(started)?;
+        let subject = match (token.subject()?, self.subject(credentials)) {
+            (Some(answered), Some(held)) if answered != held => {
+                return Err(wire::Failure::Refused(ACCOUNT_CHANGED.into()));
+            }
+            (answered, _) => answered.or_else(|| credentials.subject.clone()),
+        };
         let renewed = SubscriptionCredentials {
             access_token: token.access_token,
             refresh_token: token
@@ -438,6 +479,7 @@ impl SubscriptionAuth {
                 .unwrap_or_else(|| credentials.refresh_token.clone()),
             expires_at,
             project: credentials.project.clone(),
+            subject,
         };
         renewed.validate()?;
         Ok(renewed)
@@ -449,7 +491,10 @@ impl SubscriptionAuth {
         credentials: SubscriptionCredentials,
     ) -> Result<String, String> {
         let saved = match self.inner.store.read(Clone::clone) {
-            Some(store) => self.same_project(store.replace(&previous, credentials).await?)?,
+            Some(store) => {
+                let stored = store.replace(&previous, credentials.clone()).await?;
+                self.same_account(&credentials, stored)?
+            }
             None => credentials,
         };
         self.inner.state.set(TokenState::Ready(saved.clone()));

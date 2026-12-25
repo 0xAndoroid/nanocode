@@ -6,16 +6,22 @@ use nanocode::{
         AuthMethod, GoogleConfig, PLAN_STATE_FILE, SUBSCRIPTION_STATE_FILE,
         antigravity_account_file_in, antigravity_signed_in_accounts,
     },
-    claude::{ANTHROPIC_MESSAGES_URL, ClaudeClient, claude_home_accounts},
+    claude::{
+        ANTHROPIC_MESSAGES_URL, ClaudeClient, claude_home_accounts, subscription::ClaudeIdentity,
+    },
     codex::{
         OpenAiAuth, OpenAiAuthError,
-        auth::{chatgpt_account_file, chatgpt_auth_file, load_chatgpt_home_account_from},
+        auth::{
+            chatgpt_account_file, chatgpt_auth_file, chatgpt_stored_account_id,
+            load_chatgpt_home_account_from,
+        },
     },
 };
 
 use crate::{
     config::{AuthMode, GoogleAuth, GoogleOptions},
     host::{self, EmbedClients, Result},
+    identity::SlotIdentity,
     quota::{PlanError, QuotaHarness},
 };
 
@@ -339,6 +345,76 @@ pub fn validate_and_resolve(
 pub fn apply(
     resolved: ResolvedAuth,
     home: &Path,
+    clients: EmbedClients,
+) -> Result<(EmbedClients, Option<GoogleConfig>)> {
+    apply_held(resolved, None, home, clients)
+}
+
+pub fn apply_held(
+    resolved: ResolvedAuth,
+    identity: Option<&SlotIdentity>,
+    home: &Path,
+    mut clients: EmbedClients,
+) -> Result<(EmbedClients, Option<GoogleConfig>)> {
+    let Some(identity) = identity else {
+        return apply_plain(resolved, home, clients);
+    };
+    match (resolved, identity) {
+        (
+            ResolvedAuth::ClaudePlan {
+                account: Some(name),
+            },
+            SlotIdentity::Claude {
+                account,
+                organization,
+            },
+        ) => {
+            let identity = ClaudeIdentity {
+                account: account.clone(),
+                organization: organization.clone(),
+            };
+            let client = ClaudeClient::home_subscription_held_at(home, &name, identity)
+                .map_err(|error| format!("Claude subscription auth failed: {error}"))?;
+            clients = clients.claude(move || client.clone());
+            Ok((clients, None))
+        }
+        (
+            ResolvedAuth::CodexPlan {
+                account: Some(name),
+            },
+            SlotIdentity::Codex { account_id },
+        ) => {
+            let auth = load_chatgpt_home_account_from(home, Some(&name))?;
+            let stored = chatgpt_stored_account_id(chatgpt_account_file(home, &name)?)?;
+            if stored.as_ref() != Some(account_id) {
+                return Err(OpenAiAuthError::AccountChanged.into());
+            }
+            clients = clients.openai(move || OpenAi::builder(auth.clone()));
+            Ok((clients, None))
+        }
+        (
+            ResolvedAuth::AntigravityPlan {
+                method: AuthMethod::Antigravity,
+                state,
+            },
+            SlotIdentity::Antigravity { subject },
+        ) => Ok((
+            clients,
+            Some(GoogleConfig {
+                method: Some(AuthMethod::Antigravity),
+                project: None,
+                location: None,
+                state: Some(state),
+                subject: Some(subject.clone()),
+            }),
+        )),
+        _ => Err("the session's identity does not belong to the login this launch uses".into()),
+    }
+}
+
+fn apply_plain(
+    resolved: ResolvedAuth,
+    home: &Path,
     mut clients: EmbedClients,
 ) -> Result<(EmbedClients, Option<GoogleConfig>)> {
     match resolved {
@@ -380,6 +456,7 @@ pub fn apply(
                 project: None,
                 location: None,
                 state: Some(state),
+                subject: None,
             }),
         )),
     }
@@ -437,6 +514,39 @@ mod tests {
             serde_json::to_vec(&entries).expect("encode claude.json"),
         )
         .expect("write claude.json");
+    }
+
+    #[test]
+    fn a_launch_held_to_an_identity_refuses_a_slot_signed_in_to_another() {
+        let home = temp_home("held");
+        std::fs::create_dir_all(home.join("chatgpt-accounts")).expect("accounts dir");
+        std::fs::write(
+            home.join("chatgpt-accounts/work.json"),
+            serde_json::json!({"tokens": {"id_token": "e30.e30.fixture", "access_token": "fixture", "refresh_token": "fixture", "account_id": "workspace-1"}})
+                .to_string(),
+        )
+        .expect("write login");
+        let held = |identity: SlotIdentity| {
+            let plan = ResolvedAuth::CodexPlan {
+                account: Some("work".to_owned()),
+            };
+            apply_held(plan, Some(&identity), &home, EmbedClients::default()).map(|_| ())
+        };
+        let codex = |id: &str| SlotIdentity::Codex {
+            account_id: id.to_owned(),
+        };
+        held(codex("workspace-1")).expect("the same account opens");
+        let refused = held(codex("workspace-2")).expect_err("another account");
+        assert!(matches!(
+            refused.downcast_ref::<OpenAiAuthError>(),
+            Some(OpenAiAuthError::AccountChanged)
+        ));
+        let foreign = held(SlotIdentity::Antigravity {
+            subject: "subject-1".to_owned(),
+        })
+        .expect_err("another provider's identity");
+        assert!(foreign.downcast_ref::<OpenAiAuthError>().is_none());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -687,6 +797,7 @@ mod tests {
                 refresh_token: format!("1//refresh-{name}"),
                 expires_at: 9_999_999_999,
                 project: format!("proj-{name}"),
+                subject: None,
             };
             std::fs::write(
                 accounts_dir.join(format!("{name}.json")),

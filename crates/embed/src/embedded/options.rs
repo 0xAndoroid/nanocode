@@ -46,6 +46,7 @@ pub struct OpenOptions {
     pub provider_routing: Option<serde_json::Value>,
     pub auth_mode: Option<String>,
     pub account: Option<String>,
+    pub identity: Option<crate::identity::SlotIdentity>,
     pub resume_session_id: Option<String>,
     pub instructions: Option<String>,
     pub instructions_file: Option<String>,
@@ -424,7 +425,7 @@ impl OpenOptions {
         if let Some(dispatch) = &self.mcp {
             clients = clients.mcp_dispatch(dispatch.clone());
         }
-        auth_mode::apply(resolved, &self.home, clients)
+        auth_mode::apply_held(resolved, self.identity.as_ref(), &self.home, clients)
     }
 }
 
