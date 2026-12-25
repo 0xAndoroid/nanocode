@@ -4670,6 +4670,9 @@ impl nanocode_sync::Stream for JoinedParts {
 fn spawn_joined_pipeline(
     joined: Arc<Joined>,
 ) -> Option<nanocode_sync::mpsc::Receiver<nanocode_bytes::Bytes>> {
+    if nanocode_platform::host().is_some_and(|host| host.drives_blocking()) {
+        return None;
+    }
     let section_count = joined
         .sealed
         .iter()
