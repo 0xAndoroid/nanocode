@@ -4,10 +4,11 @@ use nanocode_process_contracts::{OutputCut, Redactor, Spill, SpilledOutput, form
 use std::{
     fs::File,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 pub(super) struct Preview {
+    directory: PathBuf,
     text: String,
     mode: Mode,
     spill: Option<io::Result<(PathBuf, File)>>,
@@ -33,26 +34,30 @@ enum Mode {
 }
 
 impl Preview {
-    pub(super) const fn bytes(limit: usize) -> Self {
-        Self::new(Mode::Bytes { limit, cut: None })
+    pub(super) const fn bytes(limit: usize, directory: PathBuf) -> Self {
+        Self::new(Mode::Bytes { limit, cut: None }, directory)
     }
 
-    pub(super) const fn head(remaining: usize) -> Self {
-        Self::new(Mode::Head { remaining, sent: 0 })
+    pub(super) const fn head(remaining: usize, directory: PathBuf) -> Self {
+        Self::new(Mode::Head { remaining, sent: 0 }, directory)
     }
 
-    pub(super) const fn tail(bytes: usize, lines: usize) -> Self {
-        Self::new(Mode::Tail {
-            bytes,
-            lines,
-            total_lines: 1,
-            current_line: 0,
-            previous_line: 0,
-        })
+    pub(super) const fn tail(bytes: usize, lines: usize, directory: PathBuf) -> Self {
+        Self::new(
+            Mode::Tail {
+                bytes,
+                lines,
+                total_lines: 1,
+                current_line: 0,
+                previous_line: 0,
+            },
+            directory,
+        )
     }
 
-    const fn new(mode: Mode) -> Self {
+    const fn new(mode: Mode, directory: PathBuf) -> Self {
         Self {
+            directory,
             text: String::new(),
             mode,
             spill: None,
@@ -60,8 +65,8 @@ impl Preview {
         }
     }
 
-    fn start_spill(previous: &str) -> io::Result<(PathBuf, File)> {
-        let path = std::env::temp_dir().join(format!(
+    fn start_spill(directory: &Path, previous: &str) -> io::Result<(PathBuf, File)> {
+        let path = directory.join(format!(
             "nanocode-output-{}.log",
             nanocode_platform::uuid_v4()
         ));
@@ -84,7 +89,7 @@ impl Preview {
         let cut = cut.take()?;
         let mut note = String::new();
         self.note(&mut note);
-        *self = Self::bytes(limit);
+        *self = Self::bytes(limit, std::mem::take(&mut self.directory));
         Some(SpilledOutput { cut, note })
     }
 
@@ -245,7 +250,7 @@ impl CaptureText for Preview {
         };
         let spill = self
             .spill
-            .get_or_insert_with(|| Self::start_spill(&self.text));
+            .get_or_insert_with(|| Self::start_spill(&self.directory, &self.text));
         if matches!(self.mode, Mode::Bytes { .. }) {
             self.text = String::new();
         }
@@ -274,9 +279,9 @@ pub struct SpillOutput {
 
 impl SpillOutput {
     #[must_use]
-    pub fn new(limit: usize, secrets: &Redactor) -> Self {
+    pub fn new(context: &crate::SessionContext, limit: usize, secrets: &Redactor) -> Self {
         Self {
-            preview: Preview::head(limit),
+            preview: Preview::head(limit, context.temp_dir()),
             secrets: secrets.clone(),
         }
     }
@@ -291,8 +296,9 @@ impl SpillOutput {
             return (text, None);
         };
         super::output_redactor(context, &[]).text(&mut text);
-        let note = (offset == 0 && text.len() > limit)
-            .then(|| Preview::record(&Preview::start_spill(&text)).to_string());
+        let note = (offset == 0 && text.len() > limit).then(|| {
+            Preview::record(&Preview::start_spill(&context.temp_dir(), &text)).to_string()
+        });
         (text, note)
     }
 

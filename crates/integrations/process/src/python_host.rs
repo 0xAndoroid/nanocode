@@ -39,7 +39,7 @@ impl nanocode_home::PythonHost for NativePythonHost {
         stdout: BufReader<ChildStdout>,
         stderr: ChildStderr,
     ) -> BoxFuture<'static, io::Result<(String, bool)>> {
-        let capture = SpillOutput::new(limit, &crate::output_redactor(context, extra));
+        let capture = SpillOutput::new(context, limit, &crate::output_redactor(context, extra));
         Box::pin(capture.read_with_truncation(stdout, stderr))
     }
 

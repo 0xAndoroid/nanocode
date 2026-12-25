@@ -219,6 +219,14 @@ impl SessionContext {
             .map(|(_, value)| value.clone())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn temp_dir(&self) -> PathBuf {
+        self.var_os("TMPDIR")
+            .filter(|directory| !directory.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+    }
+
     pub fn agent_home(&self) -> Result<AgentHome, HomeError> {
         if self.settings.load_user_settings == Some(false) {
             return Ok(AgentHome::new(

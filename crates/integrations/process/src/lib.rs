@@ -1113,7 +1113,7 @@ impl Session {
             },
         };
         let preview = match context.settings.tool_output_max_chars {
-            Some(limit) => Some(spill::Preview::head(limit)),
+            Some(limit) => Some(spill::Preview::head(limit, context.temp_dir())),
             None => launch.preview.take(),
         };
         let output = output::Capture::new(
@@ -1963,7 +1963,7 @@ impl ShellExecutor for ShellSessions {
     ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
         let preview = spill
             .as_ref()
-            .map(|_| spill::Preview::bytes(self.output_limit));
+            .map(|_| spill::Preview::bytes(self.output_limit, self.context.temp_dir()));
         self.launch(command, workspace, None, preview, spill, Some(admission))
     }
 
@@ -1987,7 +1987,10 @@ impl ShellExecutor for ShellSessions {
             command,
             workspace,
             None,
-            Some(spill::Preview::bytes(self.output_limit)),
+            Some(spill::Preview::bytes(
+                self.output_limit,
+                self.context.temp_dir(),
+            )),
             Some(spill),
             None,
         )
@@ -2028,7 +2031,7 @@ impl ShellExecutor for ShellSessions {
             command,
             workspace,
             timeout,
-            Some(spill::Preview::tail(bytes, lines)),
+            Some(spill::Preview::tail(bytes, lines, self.context.temp_dir())),
             None,
             None,
         )
@@ -2157,6 +2160,50 @@ mod wait_floor_tests {
             SessionShell::System(selection::default_shell_path().into()),
             Some(Arc::new(|_, _| Ok(()))),
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cut_output_is_saved_in_the_session_temporary_directory() {
+        let scratch =
+            std::env::temp_dir().join(format!("nanocode-spill-{}", nanocode_platform::uuid_v4()));
+        std::fs::create_dir(&scratch).expect("scratch directory");
+        let context = Arc::new(SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings {
+                tool_output_max_chars: Some(4),
+                ..Default::default()
+            },
+            vec![("TMPDIR".into(), scratch.clone().into())],
+            SessionShell::System(selection::default_shell_path().into()),
+            Some(Arc::new(|_, _| Ok(()))),
+        ));
+        let output = run_async(async {
+            let sessions =
+                ShellSessions::with_environment(context, Arc::new(std::env::vars_os().collect()));
+            let result = sessions
+                .execute(
+                    ExecCommand::new(
+                        "printf 123456789".to_owned(),
+                        None,
+                        None,
+                        Some(false),
+                        false,
+                        Some(10_000),
+                        None,
+                    ),
+                    &scratch,
+                )
+                .await;
+            sessions.terminate_all().await;
+            result.output
+        });
+        let saved = std::fs::read_dir(&scratch)
+            .expect("scratch entries")
+            .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("saved"))
+            .collect::<Vec<_>>();
+        std::fs::remove_dir_all(&scratch).expect("scratch removed");
+        assert_eq!(saved, ["123456789"], "{output}");
     }
 
     #[cfg(unix)]

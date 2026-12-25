@@ -463,6 +463,7 @@ async fn check_command_output(
             input.concat()
         } else {
             nanocode_process::SpillOutput::new(
+                &crate::context(),
                 expected.len(),
                 &nanocode_process_contracts::Redactor::raw(1),
             )

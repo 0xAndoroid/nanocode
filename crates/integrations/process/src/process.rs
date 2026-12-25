@@ -794,7 +794,7 @@ pub async fn run_web_commands(
             nanocode_process_contracts::DEFAULT_MAX_OUTPUT_TOKENS,
         ))
     });
-    let mut capture = super::SpillOutput::new(limit, &secrets);
+    let mut capture = super::SpillOutput::new(context, limit, &secrets);
     let run = async {
         for call in commands {
             let (program, args) = call.argv.split_first().ok_or("web tool disabled")?;

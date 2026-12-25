@@ -236,7 +236,10 @@ async fn collect<O: Pipe, E: Pipe>(
     output: Option<&dyn OutputSink>,
     tracked: bool,
 ) -> std::io::Result<ForegroundOutput> {
-    let mut spill = context.settings.tool_output_max_chars.map(Preview::head);
+    let mut spill = context
+        .settings
+        .tool_output_max_chars
+        .map(|limit| Preview::head(limit, context.temp_dir()));
     let mut out = vec![0; crate::output::READ_BUFFER_LENGTH];
     let mut err = vec![0; crate::output::READ_BUFFER_LENGTH];
     let mut code = None;
