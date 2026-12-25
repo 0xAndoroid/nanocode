@@ -159,6 +159,7 @@ mutations! {
     InstallKeepsNotice => "install_keeps_notice", codex;
     RenderHoldsDriver => "render_holds_driver", codex;
     RetriedTurnCounted => "retried_turn_counted", codex;
+    AdmissionHoldsTurn => "admission_holds_turn", codex;
     UnresolvedKeepsDriver => "unresolved_keeps_driver", codex;
     FailedTurnKeepsHistory => "failed_turn_keeps_history", codex;
     InstallBehindFailedTurn => "install_behind_failed_turn", codex;
@@ -2412,6 +2413,35 @@ async fn failed_tool_turn_retried() -> Result<(), String> {
     session.close().await
 }
 
+async fn queued_beside_install() -> Result<(), String> {
+    let every = (2 * POLL + STAGING + PACE).as_millis() as u64;
+    for ahead in 0..=every {
+        let session = Session::started(Open::default()).await?;
+        let ticket = session.begin_held().await?;
+        session.wire.hold_tool.store(true, Ordering::Release);
+        let turn = session.prompt("mark-open TOOLS", "mark-open").await?;
+        until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
+        session.release_summary().await;
+        session.wire.hold_tool.store(false, Ordering::Release);
+        nanocode_platform::sleep(Duration::from_millis(ahead)).await;
+        let queued = within(
+            &format!("a prompt {ahead} ms after a turn's tools"),
+            session.prompt("mark-queued", "mark-queued"),
+        )
+        .await??;
+        turn.result().await.map_err(failed("running turn"))?;
+        installed(&*ticket.receipt().await)?;
+        queued.result().await.map_err(failed("queued turn"))?;
+        ordered(
+            &session.wire.last_turn(),
+            &[SUMMARY_FIRST, "mark-open", "mark-queued"],
+            &["answer-1.", "answer-2."],
+        )?;
+        session.close().await?;
+    }
+    Ok(())
+}
+
 async fn ready_behind_failed_turn() -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
     let ticket = session.begin_held().await?;
@@ -3093,6 +3123,9 @@ const CASES: &[Case] = &[
     }),
     ("a failed tool turn sent again", || {
         Box::pin(failed_tool_turn_retried())
+    }),
+    ("queued beside an install in a turn", || {
+        Box::pin(queued_beside_install())
     }),
     ("ready behind a failed turn", || {
         Box::pin(ready_behind_failed_turn())

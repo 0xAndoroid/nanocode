@@ -21,6 +21,42 @@ use nanocode_agent_core::{
 };
 use telemetry::{ReasoningSettings, agent_turn_span, emit_replayed_terminal};
 
+struct Running<'a, T> {
+    turn: ExecutionFuture<'a, T>,
+    ended: Option<T>,
+}
+
+impl<'a, T: Unpin> Running<'a, T> {
+    const fn new(turn: ExecutionFuture<'a, T>) -> Self {
+        Self { turn, ended: None }
+    }
+
+    async fn beside<W>(&mut self, mut work: ExecutionFuture<'_, W>) -> W {
+        while self.ended.is_none() && !crate::sim::mutated(crate::sim::Mutation::AdmissionHoldsTurn)
+        {
+            nanocode_sync::select! {
+                done = &mut work => return done,
+                ended = &mut self.turn => self.ended = Some(ended),
+            }
+        }
+        work.await
+    }
+}
+
+impl<T: Unpin> Future for Running<'_, T> {
+    type Output = T;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<T> {
+        match self.ended.take() {
+            Some(ended) => std::task::Poll::Ready(ended),
+            None => self.turn.as_mut().poll(context),
+        }
+    }
+}
+
 pub(super) struct AgentDriver {
     pub(super) shutdown: DriverShutdown,
     pub(super) commands: mpsc::Receiver<Command>,
@@ -962,7 +998,7 @@ impl AgentDriver {
                 default_service_tier,
                 self.spawner.config.reasoning_mode,
             ));
-            let mut execution: ExecutionFuture<'_, Result<ModelTurnEnd>> = Box::pin(
+            let execution: ExecutionFuture<'_, Result<ModelTurnEnd>> = Box::pin(
                 model
                     .execute(
                         prompt,
@@ -986,9 +1022,10 @@ impl AgentDriver {
                     )
                     .instrument(turn_span.clone()),
             );
+            let mut execution = Running::new(execution);
             let completed = loop {
                 if !intake.is_open() {
-                    break execution.as_mut().await;
+                    break (&mut execution).await;
                 }
                 nanocode_sync::select! {
                     changed = fork_snapshot_rx.changed(), if fork_snapshots_open => {
@@ -1012,7 +1049,7 @@ impl AgentDriver {
                     command = self.commands.recv() => {
                         let mut reopen = false;
                         let command = match command {
-                            Some(command) => match Box::pin(accept_execution_command(
+                            Some(command) => match execution.beside(Box::pin(accept_execution_command(
                                 &self.execution,
                                 &self.checkpoints,
                                 latest_fork_checkpoint.as_ref(),
@@ -1020,7 +1057,7 @@ impl AgentDriver {
                                 default_thinking,
                                 command,
                                 &mut reopen,
-                            )).await {
+                            ))).await {
                                 Some(command) => Some(command),
                                 None if reopen => None,
                                 None => continue,
@@ -1039,7 +1076,7 @@ impl AgentDriver {
                             )
                             .await;
                             intake.close();
-                            break execution.as_mut().await;
+                            break (&mut execution).await;
                         }
                         match command {
                             Some(Command::Prompt {
@@ -1102,7 +1139,7 @@ impl AgentDriver {
                                     )
                                     .await;
                                     intake.close();
-                                    break execution.as_mut().await;
+                                    break (&mut execution).await;
                                 }
                             }
                             Some(Command::SteerWithId { key: target, id, prompt, priority, result }) => {
@@ -1137,7 +1174,7 @@ impl AgentDriver {
                                     if let Some(cancel) = cancel.take() { let _ = cancel.send(()); }
                                     begin_shutdown(&mut self.commands, &mut queued_turns, default_thinking, default_service_tier).await;
                                     intake.close();
-                                    break execution.as_mut().await;
+                                    break (&mut execution).await;
                                 }
                             }
                             Some(Command::WithdrawSteer { key: target, id, result }) => {
@@ -1159,7 +1196,7 @@ impl AgentDriver {
                                     if let Some(cancel) = cancel.take() { let _ = cancel.send(()); }
                                     begin_shutdown(&mut self.commands, &mut queued_turns, default_thinking, default_service_tier).await;
                                     intake.close();
-                                    break execution.as_mut().await;
+                                    break (&mut execution).await;
                                 }
                             }
                             Some(Command::RoutePrompt {
@@ -1246,7 +1283,7 @@ impl AgentDriver {
                                         )
                                         .await;
                                         intake.close();
-                                        break execution.as_mut().await;
+                                        break (&mut execution).await;
                                     }
                                     continue;
                                 }
@@ -1264,7 +1301,7 @@ impl AgentDriver {
                                     )
                                     .await;
                                     intake.close();
-                                    break execution.as_mut().await;
+                                    break (&mut execution).await;
                                 }
                             }
                             Some(Command::Cancel { key: target, result: cancellation }) => {
@@ -1321,7 +1358,7 @@ impl AgentDriver {
                                         )
                                         .await;
                                         intake.close();
-                                        break execution.as_mut().await;
+                                        break (&mut execution).await;
                                     }
                                     continue;
                                 }
@@ -1333,7 +1370,7 @@ impl AgentDriver {
                                 };
                                 let _ = cancel.send(());
                                 cancel_result = Some(cancellation);
-                                break execution.as_mut().await;
+                                break (&mut execution).await;
                             }
                             Some(Command::CancelActive { result: cancellation }) => {
                                 let Some(cancel) = cancel.take() else {
@@ -1344,7 +1381,7 @@ impl AgentDriver {
                                 };
                                 let _ = cancel.send(());
                                 cancel_result = Some(cancellation);
-                                break execution.as_mut().await;
+                                break (&mut execution).await;
                             }
                             Some(Command::SideQuestion { question, result }) => {
                                 let side_checkpoint = prompt_cache
