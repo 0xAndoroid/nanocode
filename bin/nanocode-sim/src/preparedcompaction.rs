@@ -27,8 +27,8 @@ use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use stage::{
     Answer, BATCHES, Checked, EXHAUST, FALLBACK_MODEL, HOLD, HUGE, Login, Medium, Options,
-    PacedGates, REFUSE, RELEASE, REST, SEARCH, SESSION, SIZE, SPENT, Session, Store, TOO_LONG,
-    TOOLS, UNSIGNED, Wire, facts, marks, open,
+    PacedGates, REFUSE, RELEASE, REST, SEARCH, SESSION, SIZE, SLOW, SPENT, Session, Store,
+    TOO_LONG, TOOLS, UNSIGNED, Wire, facts, marks, open,
 };
 
 use crate::{
@@ -2629,7 +2629,7 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 66] = [
+    let cases: [(&str, Checked<u64>); 67] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2822,6 +2822,10 @@ pub(crate) fn run_checks(
         (
             "overflow: stopped as the summary completes",
             overflow::stopped_summary(seed, true),
+        ),
+        (
+            "overflow: a kept turn after a cancelled ticket",
+            overflow::kept_after_cancelled_ticket(seed),
         ),
     ];
     PreparedCompactionMutation::NONE.apply();

@@ -253,3 +253,79 @@ pub(super) fn stopped_summary(seed: u64, late: bool) -> Checked<u64> {
         })
     })
 }
+
+async fn cancelled(turn: nanocode::Turn) -> Checked {
+    turn.cancel()
+        .await
+        .map_err(|error| format!("cancel: {error}"))?;
+    let ended = turn.result().await;
+    require(matches!(ended, Err(NanocodeError::TurnCancelled)), || {
+        format!("a cancelled turn ended as {:?}", ended.map(|_| "completed"))
+    })
+}
+
+async fn leaves_unread_image(session: &Session, wire: &Wire, id: &str) -> Checked {
+    wire.images.store(true, Ordering::Release);
+    wire.tools.close();
+    let turn = session.begun(id, &format!("{TOOLS}1")).await?;
+    sleep(REST).await;
+    wire.hangs.store(true, Ordering::Release);
+    wire.tools.open();
+    sleep(REST).await;
+    cancelled(turn).await?;
+    wire.hangs.store(false, Ordering::Release);
+    wire.images.store(false, Ordering::Release);
+    let sent = wire.last(false)?;
+    require(sent.contains("\"type\":\"image\""), || {
+        "the cancelled request holds no tool image".to_owned()
+    })
+}
+
+fn rewinds_to(run: &Run, medium: &Medium, turn: &str, expected: &[&str]) -> Checked {
+    let gates = medium.gates()?;
+    let dropped = run.act("rewind", async {
+        rewound(gates, turn)
+            .await
+            .map_err(|error| format!("rewind to {turn}: {error:?}"))
+    })?;
+    require(dropped == expected, || {
+        format!("a rewind to {turn} dropped {dropped:?}, not {expected:?}")
+    })
+}
+
+fn settled_as(session: &mut Session, expected: [(&str, &str); 2]) -> Checked {
+    let settled = tickets(session)?;
+    let same = settled
+        .iter()
+        .map(|(trigger, status)| (trigger.as_str(), status.as_str()))
+        .eq(expected);
+    require(same, || {
+        format!("the compactions settled as {settled:?}, not {expected:?}")
+    })
+}
+
+pub(super) fn kept_after_cancelled_ticket(seed: u64) -> Checked<u64> {
+    run(seed, "overflow after a wider ticket".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, false);
+        run.act("turns", async {
+            let mut session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            leaves_unread_image(&session, &wire, "p1").await?;
+            wire.too_long.store(1, Ordering::SeqCst);
+            let turn = session.begun("p2", SLOW).await?;
+            sleep(REST).await;
+            session.compact().await?;
+            turn.result()
+                .await
+                .map_err(|error| format!("turn p2: {error}"))?;
+            settled_as(
+                &mut session,
+                [("host", "cancelled"), ("overflow", "installed")],
+            )?;
+            session.close().await
+        })?;
+        rewinds_to(run, &medium, "p2", &["p2"])?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}

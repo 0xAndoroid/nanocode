@@ -31,7 +31,7 @@ use crate::{
     executor::Clock,
     rng::Rng,
     sqlstore::SimSql,
-    steercarry::{event_stream, json_headers},
+    steercarry::{HELD_IMAGE, event_stream, json_headers},
 };
 
 pub(super) type Checked<T = ()> = Result<T, String>;
@@ -54,6 +54,8 @@ pub(super) const UNSIGNED: &str = "UNSIGNED";
 pub(super) const RELEASE: &str = "RELEASE";
 pub(super) const HUGE: &str = "HUGE";
 pub(super) const EXHAUST: &str = "EXHAUST";
+pub(super) const SLOW: &str = "SLOW";
+const SLOWED: Duration = Duration::from_secs(4);
 pub(super) const TOO_LONG: &str = "prompt is too long: 250000 tokens > 200000 maximum";
 pub(super) const TOOLS: &str = "TOOLS:";
 pub(super) const BATCHES: &str = "BATCHES:";
@@ -144,6 +146,8 @@ pub(super) struct Wire {
     pub(super) paid: AtomicU64,
     pub(super) oversized_batches: AtomicU64,
     pub(super) exhausts: AtomicU64,
+    pub(super) too_long: AtomicU64,
+    pub(super) images: AtomicBool,
     unsigned: AtomicBool,
     server: bool,
 }
@@ -161,6 +165,8 @@ impl Wire {
             paid: AtomicU64::new(0),
             oversized_batches: AtomicU64::new(0),
             exhausts: AtomicU64::new(0),
+            too_long: AtomicU64::new(0),
+            images: AtomicBool::new(false),
             unsigned: AtomicBool::new(false),
             server,
         })
@@ -406,7 +412,16 @@ impl Wire {
         if asked(UNSIGNED) && !self.unsigned.swap(true, Ordering::AcqRel) {
             return invalid("Invalid `signature` in `thinking` block");
         }
-        if asked(HUGE) {
+        if asked(SLOW) {
+            sleep(SLOWED).await;
+        }
+        let too_long = self
+            .too_long
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if too_long || asked(HUGE) {
             return invalid(TOO_LONG);
         }
         let exhausts = self
@@ -523,6 +538,11 @@ impl nanocode::FunctionHandler for Probe {
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             self.0.tools.passed().await;
+            if self.0.images.load(Ordering::Acquire) {
+                let image =
+                    json!({"type": "input_image", "image_url": HELD_IMAGE, "detail": "auto"});
+                return Ok(json!({"content": [image]}));
+            }
             let mark = input["mark"].as_str().unwrap_or_default();
             Ok(Value::String(mark.replacen("@@c-", "@@r-", 1)))
         })
@@ -738,6 +758,7 @@ pub(super) async fn open(
             json!({"type": "object", "properties": {"mark": {"type": "string"}}}),
             Arc::new(Probe(Arc::clone(wire))),
         )
+        .content_results(true)
     };
     let tools = Tools::builder()
         .without_defaults()

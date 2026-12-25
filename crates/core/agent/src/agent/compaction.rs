@@ -495,6 +495,12 @@ impl CompactionRun {
     }
 }
 
+/// A turn whose items a later install may keep in its tail. `start` and `end` index the live
+/// history. Until the backend calls [`Compactor::turn_started`], the turn waits with neither.
+///
+/// A started mark leaves only at an install. A ticket that ends otherwise keeps every mark, because
+/// a later ticket may cut earlier. An install receives the waiting turns and those that started at
+/// or after its cut. It then drops the started marks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnMark {
     pub request_id: String,
@@ -903,8 +909,6 @@ impl<B: PreparedCompaction> Compactor<B> {
         if trigger == CompactionTrigger::Threshold {
             this.attempted.set(Some(ticket.cut.clone()));
         }
-        this.turns
-            .update(|turns| turns.retain(|turn| turn.follows(ticket.cut.items)));
         publish(&this.events, AgentEventKind::CompactionStarted, &started);
         let run = CompactionRun {
             focus,
