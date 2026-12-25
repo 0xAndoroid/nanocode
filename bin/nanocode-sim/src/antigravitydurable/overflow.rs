@@ -1,8 +1,9 @@
 use super::*;
+use crate::mocks::{
+    OverflowSeen as Seen, drain_turn_usage, expect_overflow as expect, rejected, settled_tickets,
+};
 use nanocode::{AgentEvents, Turn};
-use nanocode_agent_core::events::AgentEventKind;
 use nanocode_http::layer::{self, Response};
-use nanocode_http::types::StatusCode;
 use std::{future::Future, pin::Pin};
 
 const ASK: &str = "Write a continuation summary";
@@ -14,14 +15,6 @@ const SUMMARY_INPUT: u64 = 900;
 const TRIGGER: u64 = 100_000;
 const WINDOW: u64 = 200_000;
 const SETTLED: Duration = Duration::from_secs(1);
-
-#[derive(Debug, PartialEq, Eq)]
-struct Seen {
-    tickets: Vec<(String, String)>,
-    summaries: u64,
-    answered: Result<u64, &'static str>,
-    installed: bool,
-}
 
 #[derive(Default)]
 struct OverflowWire {
@@ -37,20 +30,12 @@ struct OverflowWire {
 struct OverflowSender(Arc<OverflowWire>);
 
 fn refused() -> Response {
-    let body = json!({
+    rejected(json!({
         "error": {
             "code": 400,
             "message": "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1148539."
         }
-    })
-    .to_string();
-    Response::new(
-        StatusCode::BAD_REQUEST,
-        nanocode_http::types::HeaderMap::new(),
-        Box::pin(nanocode_sync::stream::once(
-            async move { Ok(body.into_bytes()) },
-        )),
-    )
+    }))
 }
 
 fn usage(input: u64) -> Value {
@@ -98,15 +83,6 @@ impl layer::Sender for OverflowSender {
                 usage(wire.input.load(Ordering::Acquire)),
             ))
         })
-    }
-}
-
-fn class(error: &nanocode::NanocodeError) -> &'static str {
-    let text = error.to_string();
-    match (text.contains(TOO_LARGE), text.contains("cancelled")) {
-        (true, _) => "too large",
-        (false, true) => "cancelled",
-        (false, false) => "another error",
     }
 }
 
@@ -170,25 +146,11 @@ impl Session {
     }
 
     fn tickets(&mut self) -> Vec<(String, String)> {
-        std::iter::from_fn(|| self.stream.try_recv())
-            .filter(|event| event.kind == AgentEventKind::CompactionSettled)
-            .filter_map(|event| serde_json::from_str::<Value>(event.payload.get()).ok())
-            .map(|payload| {
-                let text = |name: &str| payload[name].as_str().unwrap_or_default().to_owned();
-                (text("trigger"), text("status"))
-            })
-            .collect()
+        settled_tickets(&mut self.stream)
     }
 
-    async fn seen(&mut self, mut turn: Turn, from: u64) -> Result<Seen, String> {
-        while nanocode_sync::StreamExt::next(&mut turn).await.is_some() {}
-        let answered = match turn.await {
-            Ok(result) => Ok(result
-                .usage
-                .as_ref()
-                .map_or(0, nanocode::TurnUsage::input_tokens)),
-            Err(error) => Err(class(&error)),
-        };
+    async fn seen(&mut self, turn: Turn, from: u64) -> Result<Seen, String> {
+        let answered = drain_turn_usage(turn, TOO_LARGE).await;
         nanocode_platform::sleep(SETTLED).await;
         Ok(Seen {
             tickets: self.tickets(),
@@ -205,13 +167,6 @@ impl Session {
     async fn close(self) -> Result<u64, String> {
         self.agent.shutdown().await.map_err(failed("shutdown"))?;
         Ok(self.wire.calls.load(Ordering::Acquire))
-    }
-}
-
-fn expect(what: &str, seen: &Seen, expected: &Seen) -> Result<(), String> {
-    match seen == expected {
-        true => Ok(()),
-        false => Err(format!("{what}: saw {seen:?}, not {expected:?}")),
     }
 }
 

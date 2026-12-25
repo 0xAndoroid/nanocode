@@ -5,28 +5,26 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
-use nanocode::{
-    Agent, AgentEvents, ClaudeClient, Nanocode, NanocodeError, PromptRequest, Tools,
-    antigravity::GoogleBuilder,
-    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    pi::{AnthropicEndpoint, PiBuilder, PiExtract, PiHarness},
-};
-use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode::{Agent, AgentEvents, Nanocode, NanocodeError, PromptRequest};
+use nanocode_gatelog::MemoryGates;
+use nanocode_gates::GateFacts;
 use nanocode_sync::Atom;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::{
     executor::{Clock, Ended},
+    mocks::{
+        Backend, Durability, RuntimeConfig, WireResponse, anthropic_refusal_sse,
+        anthropic_text_sse, body_model, build_runtime, codex_message, codex_output_sse,
+        empty_tools, gate_facts as facts, gemini_sse, gemini_url_model, scripted_sync,
+    },
     rng::{FNV_OFFSET, fnv},
-    steercarry::{epoch, event_stream},
+    steercarry::epoch,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-000000e0de11";
-const BASE_URL: &str = "http://model.sim/v1";
 const CLAUDE_FIRST: nanocode::ClaudeModel = nanocode::ClaudeModel::Sonnet46;
 const CLAUDE_SECOND: nanocode::ClaudeModel = nanocode::ClaudeModel::Opus55;
 const CLAUDE_FALLBACK: &str = "claude-opus-4-8";
@@ -126,33 +124,23 @@ impl ReopenModelStats {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Claude,
-    Codex,
-    Gemini,
-    Pi,
+fn models(backend: Backend) -> (String, String) {
+    match backend {
+        Backend::Claude => (
+            CLAUDE_FIRST.as_str().to_owned(),
+            CLAUDE_SECOND.as_str().to_owned(),
+        ),
+        Backend::Codex => (
+            CODEX_FIRST.as_str().to_owned(),
+            CODEX_SECOND.as_str().to_owned(),
+        ),
+        Backend::Gemini => (GEMINI_FIRST.to_owned(), GEMINI_SECOND.to_owned()),
+        Backend::Pi => (PI_FIRST.to_owned(), PI_SECOND.to_owned()),
+    }
 }
 
-impl Backend {
-    fn models(self) -> (String, String) {
-        match self {
-            Self::Claude => (
-                CLAUDE_FIRST.as_str().to_owned(),
-                CLAUDE_SECOND.as_str().to_owned(),
-            ),
-            Self::Codex => (
-                CODEX_FIRST.as_str().to_owned(),
-                CODEX_SECOND.as_str().to_owned(),
-            ),
-            Self::Gemini => (GEMINI_FIRST.to_owned(), GEMINI_SECOND.to_owned()),
-            Self::Pi => (PI_FIRST.to_owned(), PI_SECOND.to_owned()),
-        }
-    }
-
-    const fn switches(self) -> bool {
-        matches!(self, Self::Claude | Self::Pi)
-    }
+const fn switches(backend: Backend) -> bool {
+    matches!(backend, Backend::Claude | Backend::Pi)
 }
 
 #[derive(Default)]
@@ -175,272 +163,48 @@ impl Wire {
     }
 }
 
-fn body_model(body: &[u8]) -> String {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|body| body.get("model").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default()
-}
-
-fn anthropic_sse(model: &str, refusal: bool) -> String {
-    let start = json!({
-        "type": "message_start",
-        "message": {
-            "id": "msg_reopen",
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": [],
-            "stop_reason": null,
-            "stop_sequence": null,
-            "usage": {"input_tokens": 100, "output_tokens": 0},
-        },
-    });
-    let block_start = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}});
-    let delta = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}});
-    let block_stop = json!({"type": "content_block_stop", "index": 0});
-    let stop = if refusal {
-        json!({"stop_reason": "refusal", "stop_sequence": null, "stop_details": {"type": "refusal", "category": "cyber"}})
-    } else {
-        json!({"stop_reason": "end_turn", "stop_sequence": null})
+fn reply(backend: Backend, wire: &Wire, url: &str, body: &[u8]) -> WireResponse {
+    let model = match backend {
+        Backend::Gemini => gemini_url_model(url),
+        _ => body_model(body),
     };
-    let message_delta =
-        json!({"type": "message_delta", "delta": stop, "usage": {"output_tokens": 1}});
-    let message_stop = json!({"type": "message_stop"});
-    format!(
-        "event: message_start\ndata: {start}\n\n\
-         event: content_block_start\ndata: {block_start}\n\n\
-         event: content_block_delta\ndata: {delta}\n\n\
-         event: content_block_stop\ndata: {block_stop}\n\n\
-         event: message_delta\ndata: {message_delta}\n\n\
-         event: message_stop\ndata: {message_stop}\n\n"
-    )
-}
-
-struct ClaudeWire(Arc<Wire>);
-
-impl HttpTransport for ClaudeWire {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            let model = body_model(request.body.as_bytes());
-            drop(request);
-            self.0.record(model.clone());
-            let refusal = model == CLAUDE_FIRST.as_str()
-                && self.0.refusals.fetch_add(1, Ordering::AcqRel) == 0;
-            let sse = anthropic_sse(&model, refusal);
-            Ok(HttpResponse::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
-    }
-}
-
-struct PiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for PiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let model = body_model(&request.body.collect().await?);
-            self.0.record(model.clone());
-            let sse = anthropic_sse(&model, false);
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
-    }
-}
-
-struct GeminiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for GeminiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let model = request
-                .url
-                .split_once("/models/")
-                .and_then(|(_, rest)| rest.split(':').next())
-                .unwrap_or_default()
-                .to_owned();
-            drop(request.body.collect().await?);
-            self.0.record(model);
-            let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [{"text": "done"}]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 1, "totalTokenCount": 101},
-            });
-            let sse = format!("data: {chunk}\n\n");
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
-    }
-}
-
-struct CodexWire(Arc<Wire>);
-
-impl nanocode::http::Layer for CodexWire {
-    fn send<'a>(
-        &'a self,
-        request: nanocode::http::Request,
-        _next: nanocode::http::Next<'a>,
-    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let model = body_model(&request.body.collect().await?);
-            self.0.record(model);
-            let events = [
-                json!({"type": "response.created", "response": {"id": "resp_reopen"}}),
-                json!({"type": "response.output_item.done", "output_index": 0, "item": {
-                    "type": "message",
-                    "id": "msg_reopen",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "done"}],
-                }}),
-                json!({"type": "response.completed", "response": {"id": "resp_reopen", "status": "completed", "output": [], "usage": {"input_tokens": 100, "output_tokens": 1, "total_tokens": 101}}}),
-            ];
-            let sse: String = events
-                .iter()
-                .map(|event| {
-                    format!(
-                        "event: {}\ndata: {event}\n\n",
-                        event
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                    )
-                })
-                .collect();
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
-    }
-}
-
-struct ExternalEffects;
-
-impl nanocode_gates::Tools for ExternalEffects {
-    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
-        nanocode_tool_host::effects::EffectClass::External
-    }
-}
-
-fn facts(backend: Backend, gates: &Arc<MemoryGates>) -> Arc<GateFacts> {
-    let extract: Arc<dyn nanocode_gates::Extract> = match backend {
-        Backend::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
-        Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-            false,
-            Vec::new(),
-        )),
-        Backend::Gemini => Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(
-            Vec::new(),
-        )),
-        Backend::Pi => Arc::new(PiExtract::new(Vec::new())),
+    wire.record(model.clone());
+    let sse = match backend {
+        Backend::Claude => {
+            let refusal =
+                model == CLAUDE_FIRST.as_str() && wire.refusals.fetch_add(1, Ordering::AcqRel) == 0;
+            match refusal {
+                true => anthropic_refusal_sse("msg_reopen", &model, Some("done"), 100, 1),
+                false => anthropic_text_sse("msg_reopen", &model, "done", 100, 1),
+            }
+        }
+        Backend::Pi => anthropic_text_sse("msg_reopen", &model, "done", 100, 1),
+        Backend::Gemini => gemini_sse(json!({"text": "done"}), 100, None),
+        Backend::Codex => codex_output_sse("resp_reopen", codex_message("msg_reopen", "done"), 100),
     };
-    Arc::new(GateFacts::new(GateConfig {
-        store: Arc::clone(gates) as SharedGates,
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: Default::default(),
-            seen: Window::Turns(16),
-            thinking: ThinkingRetention::Session,
-        },
-        extract,
-        tools: Arc::new(ExternalEffects),
-        workspace: None,
-    }))
+    WireResponse::Sse(sse)
 }
 
 fn runtime(backend: Backend, wire: &Arc<Wire>, facts: Arc<GateFacts>) -> Result<Nanocode, String> {
-    let builder = Nanocode::builder(crate::context())
-        .runner_management(false)
-        .tools_factory(|_| Tools::builder().without_defaults().build())
-        .workspace(std::env::temp_dir())
-        .gates(facts);
-    match backend {
-        Backend::Claude => {
-            let client = ClaudeClient::messages_api(
-                BASE_URL,
-                "sk-sim",
-                Duration::from_secs(10),
-                Duration::from_secs(600),
-            )
-            .map_err(|error| format!("claude client: {error}"))?
-            .with_transport(ClaudeWire(Arc::clone(wire)));
-            builder
-                .claude(nanocode::ClaudeHarness::new(client).configure(|claude| {
-                    Ok(claude
-                        .refusal_fallback_scope(nanocode::claude::RefusalFallbackScope::Session))
-                }))
-                .build()
-        }
-        Backend::Codex => {
-            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                .api_base_url(BASE_URL)
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                .http_layer(CodexWire(Arc::clone(wire)))
-                .model(CODEX_FIRST)
-                .build()
-                .map_err(|error| format!("openai client: {error}"))?;
-            builder.openai(nanocode::CodexHarness::new(openai)).build()
-        }
-        Backend::Gemini => builder
-            .google(
-                nanocode::antigravity::AntigravityHarness::new()
-                    .endpoint(nanocode::antigravity::Endpoint {
-                        base_url: "http://model.sim".to_owned(),
-                        auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
-                        user_agent: "sim".to_owned(),
-                        route: nanocode::antigravity::Route::GeminiApi,
-                        notice: None,
-                    })
-                    .sender(Arc::new(GeminiWire(Arc::clone(wire))))
-                    .app_data(std::env::temp_dir().join("nanocode-sim-reopen-model")),
-            )
-            .build(),
-        Backend::Pi => builder
-            .pi(PiHarness::new()
-                .anthropic(AnthropicEndpoint {
-                    base_url: "https://api.anthropic.com".to_owned(),
-                    api_key: Some("sim-key".to_owned()),
-                    subscription: false,
-                })
-                .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
-                .workspace(std::env::temp_dir())
-                .tools(
-                    Tools::builder()
-                        .without_defaults()
-                        .build()
-                        .map_err(|error| format!("tools: {error}"))?,
-                ))
-            .for_backend::<nanocode::pi::Pi>()
-            .model(PI_FIRST.to_owned())
-            .build(),
-    }
-    .map_err(|error| format!("runtime build: {error}"))
+    let wire = Arc::clone(wire);
+    let mut config = RuntimeConfig::new(
+        Durability::Gates(facts),
+        std::env::temp_dir().join("nanocode-sim-reopen-model"),
+    );
+    config.tools_factory = true;
+    config.pi_tools = Some(empty_tools()?);
+    config.codex_model = CODEX_FIRST;
+    config.pi_model = PI_FIRST.to_owned();
+    config.claude = Some(Box::new(|harness| {
+        harness.configure(|claude| {
+            Ok(claude.refusal_fallback_scope(nanocode::claude::RefusalFallbackScope::Session))
+        })
+    }));
+    build_runtime(
+        backend,
+        scripted_sync(move |url, body| reply(backend, &wire, &url, &body)),
+        config,
+    )
 }
 
 async fn spawn(
@@ -509,12 +273,12 @@ async fn session(
     turn: usize,
     ran: &mut Ran,
 ) -> Result<(), String> {
-    let (first_model, second_model) = backend.models();
+    let (first_model, second_model) = models(backend);
     let requested = if second { &second_model } else { &first_model };
     let facts = facts(backend, gates);
     let runtime = runtime(backend, wire, Arc::clone(&facts))?;
     let opened = spawn(&runtime, backend, second).await;
-    let refusing = second && !backend.switches();
+    let refusing = second && !switches(backend);
     let agent = match opened {
         Ok((agent, events)) => {
             drop(events);

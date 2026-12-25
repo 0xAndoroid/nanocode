@@ -8,28 +8,27 @@ use std::{
 };
 
 use nanocode::{
-    Agent, Nanocode, PromptRequest, Tools,
+    Nanocode, Tools,
     gates::PiFold,
-    pi::{AnthropicEndpoint, Pi, PiBuilder, PiExtract, PiHarness},
+    pi::{Pi, PiBuilder},
     tools::ToolOutput,
 };
 use nanocode_durability::facts::{Fact, FactLog, FoldError, Folded, RewindError, Rewinding};
-use nanocode_durability_core::{StoreError, StoreFuture, fold_facts};
-use nanocode_gatelog::{
-    ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, Key, Kind, LiveSink,
-    MemoryGates, Session, ThinkingRetention, Tip,
-};
-use nanocode_gates::{
-    Continuation, GateConfig, GateFacts, Policy, SharedGates, UNKNOWN_OUTCOME, Window,
-};
+use nanocode_durability_core::fold_facts;
+use nanocode_gatelog::{Key, Kind, MemoryGates};
+use nanocode_gates::{Continuation, SharedGates, UNKNOWN_OUTCOME};
 use nanocode_sync::Atom;
 use nanocode_tool_host::effects::{EffectClass, Recovered};
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
+    mocks::{
+        Backend, CLAUDE_MODEL as PI_MODEL, CrashAfterGates, Opened, WireResponse, ask,
+        gate_facts_with, pi_anthropic_harness, scripted_sync,
+    },
     rng::{FNV_OFFSET, fnv},
-    steercarry::{epoch, event_stream},
+    steercarry::epoch,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000910b7b2";
@@ -37,7 +36,6 @@ const PROBE_TOOL: &str = "mcp__ledger__probe";
 const READ_TOOL: &str = "ledger_read";
 const PROBE_ID: &str = "toolu_unlisted1";
 const READ_ID: &str = "toolu_listed1";
-const PI_MODEL: &str = "claude-haiku-5-5";
 const ASK: &str = "ASKMARK use the ledger";
 const ASK_MARK: &str = "ASKMARK";
 const PROBED: &str = "PROBEMARK probed";
@@ -289,28 +287,6 @@ fn answered_with_error(results: &[Value], id: &str, text: &str, is_error: bool) 
     })
 }
 
-struct PiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for PiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            let sse = self.0.reply(&body);
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
-    }
-}
-
 struct Run {
     wire: Arc<Wire>,
     listed: bool,
@@ -400,100 +376,13 @@ impl nanocode_gates::Tools for ExternalEffects {
     }
 }
 
-struct CrashAfterEffectGates {
-    inner: Arc<MemoryGates>,
-    crashed: Arc<AtomicBool>,
-}
-
-impl CrashAfterEffectGates {
-    fn new(inner: Arc<MemoryGates>, crashed: Arc<AtomicBool>) -> Arc<Self> {
-        Arc::new(Self { inner, crashed })
-    }
-}
-
-impl GateStore for CrashAfterEffectGates {
-    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.claim(session)
-    }
-
-    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
-        self.inner.tip(session)
-    }
-
-    fn append<'a>(
-        &'a self,
-        session: &'a Session,
-        head: Head,
-        gate: &'a Encoded,
-    ) -> StoreFuture<'a, Result<Head, GateError>> {
-        Box::pin(async move {
-            let crash = gate.header.kind == Kind::Effect && !self.crashed.load(Ordering::Acquire);
-            let next = self.inner.append(session, head, gate).await?;
-            if crash {
-                self.crashed.store(true, Ordering::Release);
-                std::future::pending::<()>().await;
-            }
-            Ok(next)
-        })
-    }
-
-    fn live<'a>(
-        &'a self,
-        session: &'a Session,
-        sink: &'a mut dyn LiveSink,
-    ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.live(session, sink)
-    }
-
-    fn chunks<'a>(
-        &'a self,
-        session: &'a Session,
-        keys: &'a [ChunkKey],
-        sink: &'a mut dyn ChunkSink,
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.chunks(session, keys, sink)
-    }
-
-    fn template<'a>(
-        &'a self,
-        digest: &'a Hash,
-    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        self.inner.template(digest)
-    }
-
-    fn put_template<'a>(
-        &'a self,
-        digest: &'a Hash,
-        body: &'a [u8],
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.put_template(digest, body)
-    }
-}
-
-struct Opened {
-    runtime: Nanocode,
-    agent: Agent,
-    facts: Arc<GateFacts>,
-}
-
 async fn open(
     store: SharedGates,
     effects: Arc<dyn nanocode_gates::Tools>,
     wire: &Arc<Wire>,
     reopened: bool,
 ) -> Result<Opened, String> {
-    let facts = Arc::new(GateFacts::new(GateConfig {
-        store,
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: Default::default(),
-            seen: Window::Turns(16),
-            thinking: ThinkingRetention::Session,
-        },
-        extract: Arc::new(PiExtract::new(Vec::new())),
-        tools: effects,
-        workspace: None,
-    }));
+    let facts = gate_facts_with(Backend::Pi, store, effects, Vec::new());
     let builder = Nanocode::builder(crate::context())
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -526,15 +415,14 @@ async fn open(
             )
             .tool_provider(Provider(Arc::new(tool(wire, false)))),
     };
+    let sender_wire = Arc::clone(wire);
     let runtime = builder
-        .pi(PiHarness::new()
-            .anthropic(AnthropicEndpoint {
-                base_url: "https://api.anthropic.com".to_owned(),
-                api_key: Some("sim-key".to_owned()),
-                subscription: false,
-            })
-            .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
-            .workspace(std::env::temp_dir()))
+        .pi(pi_anthropic_harness(
+            Arc::new(scripted_sync(move |_, body| {
+                WireResponse::Sse(sender_wire.reply(&body))
+            })),
+            std::env::temp_dir(),
+        ))
         .for_backend::<Pi>()
         .model(PI_MODEL.to_owned())
         .build()
@@ -551,42 +439,6 @@ async fn open(
         agent,
         facts,
     })
-}
-
-async fn close(opened: Opened) -> Result<(), String> {
-    opened
-        .agent
-        .flush()
-        .await
-        .map_err(|error| format!("flush: {error}"))?;
-    opened
-        .facts
-        .log(SESSION)
-        .ack()
-        .await
-        .map_err(|error| format!("ack: {error}"))?;
-    opened
-        .agent
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown agent: {error}"))?;
-    opened
-        .runtime
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown runtime: {error}"))
-}
-
-async fn ask(agent: &Agent, prompt: &str, request: &str) -> Result<String, String> {
-    Ok(agent
-        .prompt(PromptRequest::new(prompt).request_id(request))
-        .await
-        .map_err(|error| format!("{request}: {error}"))?
-        .result()
-        .await
-        .map_err(|error| format!("{request} result: {error}"))?
-        .final_message()
-        .to_owned())
 }
 
 async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
@@ -625,7 +477,7 @@ async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
                 .collect::<Vec<_>>()
         ));
     }
-    close(first).await?;
+    first.close().await?;
     let second = open(
         Arc::clone(&gates) as SharedGates,
         ExternalEffects::plain(),
@@ -647,7 +499,7 @@ async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
     {
         wrong.push("after reopening, a tool ran again".to_owned());
     }
-    close(second).await?;
+    second.close().await?;
     Ok(wrong)
 }
 
@@ -758,7 +610,9 @@ fn crash_mid_run(
 ) -> Result<Arc<MemoryGates>, String> {
     let gates = Arc::new(MemoryGates::new());
     let crashed = Arc::new(AtomicBool::new(false));
-    let crash_gates = CrashAfterEffectGates::new(Arc::clone(&gates), Arc::clone(&crashed));
+    let crash_gates = CrashAfterGates::new(Arc::clone(&gates), Arc::clone(&crashed), |gate| {
+        gate.header.kind == Kind::Effect
+    });
     let (ended, first_out) = epoch(seed, clock, &format!("{label} crash"), async {
         let first = open(
             Arc::clone(&crash_gates) as SharedGates,
@@ -768,7 +622,7 @@ fn crash_mid_run(
         )
         .await?;
         ask(&first.agent, ASK, "unlisted-ask").await?;
-        close(first).await
+        first.close().await
     });
     if !crashed.load(Ordering::Acquire) {
         return Err(format!(
@@ -873,7 +727,7 @@ async fn reopen_mid_run(
     if let Err(error) = reject_unmarked_rewind() {
         wrong.push(error);
     }
-    close(second).await?;
+    second.close().await?;
     Ok(reconciled)
 }
 
@@ -910,7 +764,7 @@ async fn cold_reopen(
             "cold reopen ran {probes} unlisted and {reads} listed tools"
         ));
     }
-    close(third).await
+    third.close().await
 }
 
 fn run_kill_mid_run(

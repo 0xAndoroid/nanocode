@@ -6,12 +6,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode::{
-    HandEnvironment,
-    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    hand::HandEvent,
-    http::{BoxFuture, Error, Layer, Next, Request, Response, Sender},
-};
+use nanocode::{HandEnvironment, hand::HandEvent};
 use nanocode_embed::{
     embedded::{AttemptDecision, CloseCompaction, Hand, OpenOptions, Session, SessionSettings},
     host::EmbedClients,
@@ -21,15 +16,17 @@ use nanocode_sync::{Atom, Signal, oneshot, watch};
 use serde_json::{Value, json};
 
 use crate::{
+    mocks::{
+        BASE_URL, WireResponse, claude_client_with_timeout, codex_output_sse, gemini_harness,
+        pi_anthropic_harness_at, scripted,
+    },
     pythononly::wire::{anthropic, gemini, responses},
-    steercarry::event_stream,
 };
 
 pub(super) type Checked<T = ()> = Result<T, String>;
 
 pub(super) const REFUSED: &str = "nothing was dispatched";
 const TOKEN: &str = "sim-hand-token";
-const BASE_URL: &str = "http://model.sim/v1";
 const CLAUDE: &str = "claude-opus-5-5";
 pub(super) const WITHIN: Duration = Duration::from_secs(30);
 
@@ -230,104 +227,41 @@ struct Wire {
     bodies: Atom<Vec<Arc<str>>>,
 }
 
-#[derive(Clone)]
-struct Script(Arc<Wire>);
-
-impl Script {
-    async fn reply(&self, body: &str) -> String {
-        let number = self.0.bodies.update(|bodies| {
-            bodies.push(Arc::from(body));
-            bodies.len()
-        });
-        let planned = self.0.moves.update(VecDeque::pop_front);
-        if let Some(held) = planned.as_ref().and_then(|planned| planned.held.as_ref()) {
-            held.body.set(Arc::from(body));
-            held.asked.fire();
-            held.released.wait().await;
-        }
-        let next = planned.map_or(Move::Reply, |planned| planned.next.clone());
-        let call = match &next {
-            Move::Call((name, input)) => Some((*name, input.clone())),
-            Move::Reply | Move::Summary => None,
-        };
-        match (self.0.harness, next) {
-            (Harness::Claude | Harness::Pi, _) => anthropic(number, call),
-            (Harness::Codex, Move::Summary) => compacted(number),
-            (Harness::Codex, Move::Call(("apply_patch", patch))) => patched(number, &patch),
-            (Harness::Codex, _) => responses(number, call),
-            (Harness::Gemini, _) => gemini(call),
-        }
+async fn reply(wire: Arc<Wire>, body: Vec<u8>) -> WireResponse {
+    let body = String::from_utf8_lossy(&body);
+    let number = wire.bodies.update(|bodies| {
+        bodies.push(Arc::from(body.as_ref()));
+        bodies.len()
+    });
+    let planned = wire.moves.update(VecDeque::pop_front);
+    if let Some(held) = planned.as_ref().and_then(|planned| planned.held.as_ref()) {
+        held.body.set(Arc::from(body.as_ref()));
+        held.asked.fire();
+        held.released.wait().await;
     }
-}
-
-fn patched(number: usize, patch: &Value) -> String {
-    output(
-        &format!("resp_patch{number}"),
-        &json!({"type": "custom_tool_call", "id": format!("ctc_{number}"),
-            "call_id": format!("call_patch{number}"), "name": "apply_patch", "input": patch}),
-    )
-}
-
-fn compacted(number: usize) -> String {
-    output(
-        &format!("resp_summary{number}"),
-        &json!({"type": "compaction", "id": format!("cmp_{number}"),
-            "encrypted_content": format!("summary-{number}")}),
-    )
-}
-
-fn output(id: &str, item: &Value) -> String {
-    [
-        json!({"type": "response.created", "response": {"id": id}}),
-        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-        json!({"type": "response.completed", "response": {"id": id, "status": "completed",
-            "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
-    ]
-    .iter()
-    .map(|event| {
-        format!(
-            "event: {}\ndata: {event}\n\n",
-            event["type"].as_str().unwrap_or_default()
-        )
-    })
-    .collect()
-}
-
-impl HttpTransport for Script {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            let reply = self.reply(&request.body).await;
-            Ok(HttpResponse::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(reply.into_bytes())
-                })),
-            ))
-        })
-    }
-}
-
-impl Sender for Script {
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
-        Box::pin(async move {
-            let bytes = request.body.collect().await?;
-            let reply = self.reply(&String::from_utf8_lossy(&bytes)).await;
-            Ok(Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(reply.into_bytes())
-                })),
-            ))
-        })
-    }
-}
-
-impl Layer for Script {
-    fn send<'a>(&'a self, request: Request, _: Next<'a>) -> BoxFuture<'a, Result<Response, Error>> {
-        Sender::send(self, request)
-    }
+    let next = planned.map_or(Move::Reply, |planned| planned.next.clone());
+    let call = match &next {
+        Move::Call((name, input)) => Some((*name, input.clone())),
+        Move::Reply | Move::Summary => None,
+    };
+    let sse = match (wire.harness, next) {
+        (Harness::Claude | Harness::Pi, _) => anthropic(number, call),
+        (Harness::Codex, Move::Summary) => codex_output_sse(
+            &format!("resp_summary{number}"),
+            json!({"type": "compaction", "id": format!("cmp_{number}"),
+                "encrypted_content": format!("summary-{number}")}),
+            1,
+        ),
+        (Harness::Codex, Move::Call(("apply_patch", patch))) => codex_output_sse(
+            &format!("resp_patch{number}"),
+            json!({"type": "custom_tool_call", "id": format!("ctc_{number}"),
+                "call_id": format!("call_patch{number}"), "name": "apply_patch", "input": patch}),
+            1,
+        ),
+        (Harness::Codex, _) => responses(number, call),
+        (Harness::Gemini, _) => gemini(call),
+    };
+    WireResponse::Sse(sse)
 }
 
 pub(super) struct Machine {
@@ -664,18 +598,12 @@ impl Stage {
     }
 
     fn clients(&self) -> Checked<EmbedClients> {
-        let script = Script(Arc::clone(&self.wire));
+        let wire = Arc::clone(&self.wire);
+        let script = scripted(move |_, body| reply(Arc::clone(&wire), body));
         let mut clients = EmbedClients::new();
         match self.wire.harness {
             Harness::Claude => {
-                let client = nanocode::ClaudeClient::messages_api(
-                    BASE_URL,
-                    "sk-sim",
-                    Duration::from_secs(10),
-                    WITHIN,
-                )
-                .map_err(|error| format!("claude client: {error}"))?
-                .with_transport(script);
+                let client = claude_client_with_timeout(script, WITHIN)?;
                 clients = clients.claude(move || client.clone());
             }
             Harness::Codex => {
@@ -688,29 +616,17 @@ impl Stage {
                 });
             }
             Harness::Pi => {
-                clients.pi = Some(
-                    nanocode::pi::PiHarness::new()
-                        .anthropic(nanocode::pi::AnthropicEndpoint {
-                            base_url: BASE_URL.to_owned(),
-                            api_key: Some("sk-sim".to_owned()),
-                            subscription: false,
-                        })
-                        .anthropic_sender(Arc::new(script)),
-                );
+                clients.pi = Some(pi_anthropic_harness_at(
+                    BASE_URL,
+                    "sk-sim",
+                    Arc::new(script),
+                ));
             }
             Harness::Gemini => {
-                clients.antigravity = Some(
-                    nanocode::antigravity::AntigravityHarness::new()
-                        .endpoint(nanocode::antigravity::Endpoint {
-                            base_url: "http://model.sim".to_owned(),
-                            auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
-                            user_agent: "sim".to_owned(),
-                            route: nanocode::antigravity::Route::GeminiApi,
-                            notice: None,
-                        })
-                        .sender(Arc::new(script))
-                        .app_data(self.home.path().join("antigravity")),
-                );
+                clients.antigravity = Some(gemini_harness(
+                    Arc::new(script),
+                    self.home.path().join("antigravity"),
+                ));
             }
         }
         Ok(clients)

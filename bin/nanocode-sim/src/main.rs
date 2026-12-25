@@ -67,6 +67,7 @@ mod machines;
 mod maxtokens;
 mod mcp_events;
 mod memory;
+mod mocks;
 mod mpp;
 mod nestedmeta;
 mod network;

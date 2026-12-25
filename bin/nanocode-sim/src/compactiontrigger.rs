@@ -5,29 +5,25 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
-use nanocode::{
-    ClaudeClient, Nanocode, NanocodeError, PromptRequest, Thinking, Tools,
-    antigravity::GoogleBuilder,
-    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    pi::{AnthropicEndpoint, Pi, PiBuilder, PiHarness},
-};
+use nanocode::{NanocodeError, PromptRequest, Thinking};
 use nanocode_types_core::events::AgentEventKind;
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
+    mocks::{
+        Backend, CLAUDE_MODEL, Durability, GEMINI_MODEL, RuntimeConfig, WireResponse,
+        anthropic_text_sse, build_runtime, codex_message, codex_output_sse, empty_tools,
+        gemini_sse, scripted_sync, spawn_default,
+    },
     rng::{FNV_OFFSET, fnv},
     sqlstore::SimSql,
-    steercarry::{epoch, event_stream, json_headers},
+    steercarry::epoch,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000c0a77e16";
-const BASE_URL: &str = "http://model.sim/v1";
-const CLAUDE_MODEL: &str = "claude-haiku-5-5";
-const GEMINI_MODEL: &str = "gemini-4-neon";
 const SUMMARY: &str = "<summary>compacted history</summary>";
 const CODEX_COMPACTION: &str = "\"type\":\"compaction_trigger\"";
 const BELOW: u64 = 1_000;
@@ -120,20 +116,10 @@ impl CompactionTriggerStats {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Claude,
-    Codex,
-    Gemini,
-    Pi,
-}
-
-impl Backend {
-    const fn trigger(self) -> u64 {
-        match self {
-            Self::Gemini => 600_000,
-            Self::Claude | Self::Codex | Self::Pi => 100_000,
-        }
+const fn trigger(backend: Backend) -> u64 {
+    match backend {
+        Backend::Gemini => 600_000,
+        Backend::Claude | Backend::Codex | Backend::Pi => 100_000,
     }
 }
 
@@ -149,263 +135,59 @@ impl Wire {
     }
 }
 
-fn anthropic_sse(number: u64, usage: u64) -> String {
-    let start = json!({
-        "type": "message_start",
-        "message": {
-            "id": format!("msg_trigger{number}"),
-            "type": "message",
-            "role": "assistant",
-            "model": CLAUDE_MODEL,
-            "content": [],
-            "stop_reason": null,
-            "stop_sequence": null,
-            "usage": {"input_tokens": usage, "output_tokens": 0},
-        },
-    });
-    let block_start = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}});
-    let delta = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": SUMMARY}});
-    let block_stop = json!({"type": "content_block_stop", "index": 0});
-    let message_delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}});
-    let message_stop = json!({"type": "message_stop"});
-    format!(
-        "event: message_start\ndata: {start}\n\n\
-         event: content_block_start\ndata: {block_start}\n\n\
-         event: content_block_delta\ndata: {delta}\n\n\
-         event: content_block_stop\ndata: {block_stop}\n\n\
-         event: message_delta\ndata: {message_delta}\n\n\
-         event: message_stop\ndata: {message_stop}\n\n"
-    )
-}
-
-struct ClaudeWire(Arc<Wire>);
-
-impl HttpTransport for ClaudeWire {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            let server_compaction = serde_json::from_str::<Value>(&request.body)
-                .is_ok_and(|body| body.get("compaction").is_some());
-            drop(request);
-            if server_compaction {
-                return Ok(HttpResponse::new(
-                    nanocode_http::types::StatusCode::BAD_REQUEST,
-                    json_headers(),
-                    Box::pin(nanocode_sync::stream::once(async move {
-                        Ok(json!({"type": "error", "error": {"type": "invalid_request_error", "message": "compaction parameter is not supported"}}).to_string().into_bytes())
-                    })),
-                ));
-            }
-            let (number, usage) = self.0.reply();
-            Ok(HttpResponse::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(anthropic_sse(number, usage).into_bytes())
-                })),
-            ))
-        })
-    }
-}
-
-struct PiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for PiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+fn reply(backend: Backend, wire: &Wire, body: &[u8]) -> WireResponse {
+    if backend == Backend::Claude
+        && serde_json::from_slice::<Value>(body).is_ok_and(|body| body.get("compaction").is_some())
     {
-        Box::pin(async move {
-            drop(request.body.collect().await?);
-            let (number, usage) = self.0.reply();
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(anthropic_sse(number, usage).into_bytes())
-                })),
-            ))
-        })
+        return WireResponse::Rejected(json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "compaction parameter is not supported"},
+        }));
     }
-}
-
-struct GeminiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for GeminiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            drop(request.body.collect().await?);
-            let (_, usage) = self.0.reply();
-            let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [{"text": SUMMARY}]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": usage, "candidatesTokenCount": 1, "totalTokenCount": usage + 1},
-                "modelVersion": GEMINI_MODEL,
-            });
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(format!("data: {chunk}\n\n").into_bytes())
-                })),
-            ))
-        })
-    }
-}
-
-struct CodexWire(Arc<Wire>);
-
-impl nanocode::http::Layer for CodexWire {
-    fn send<'a>(
-        &'a self,
-        request: nanocode::http::Request,
-        _next: nanocode::http::Next<'a>,
-    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            drop(request);
-            let (number, usage) = self.0.reply();
+    let (number, usage) = wire.reply();
+    let sse = match backend {
+        Backend::Claude | Backend::Pi => anthropic_text_sse(
+            &format!("msg_trigger{number}"),
+            CLAUDE_MODEL,
+            SUMMARY,
+            usage,
+            1,
+        ),
+        Backend::Gemini => gemini_sse(json!({"text": SUMMARY}), usage, Some(GEMINI_MODEL)),
+        Backend::Codex => {
             let id = format!("resp_trigger{number}");
-            let item = if String::from_utf8_lossy(&body).contains(CODEX_COMPACTION) {
+            let item = if String::from_utf8_lossy(body).contains(CODEX_COMPACTION) {
                 json!({"type": "compaction", "id": format!("cmp_trigger{number}"), "encrypted_content": format!("COMPACTED{number}")})
             } else {
-                json!({
-                    "type": "message",
-                    "id": format!("msg_trigger{number}"),
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": SUMMARY}],
-                })
+                codex_message(&format!("msg_trigger{number}"), SUMMARY)
             };
-            let events = [
-                json!({"type": "response.created", "response": {"id": id}}),
-                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-                json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": usage, "output_tokens": 1, "total_tokens": usage + 1}}}),
-            ];
-            let sse: String = events
-                .iter()
-                .map(|event| {
-                    format!(
-                        "event: {}\ndata: {event}\n\n",
-                        event
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                    )
-                })
-                .collect();
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
-    }
+            codex_output_sse(&id, item, usage)
+        }
+    };
+    WireResponse::Sse(sse)
 }
 
 async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
-    let tools = || {
-        Tools::builder()
-            .without_defaults()
-            .build()
-            .map_err(|error| format!("tools: {error}"))
-    };
-    let builder = Nanocode::builder(crate::context())
-        .runner_management(false)
-        .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(store);
-    let runtime = match backend {
-        Backend::Claude => {
-            let client = ClaudeClient::messages_api(
-                BASE_URL,
-                "sk-sim",
-                Duration::from_secs(10),
-                Duration::from_secs(600),
-            )
-            .map_err(|error| format!("claude client: {error}"))?
-            .with_transport(ClaudeWire(Arc::clone(wire)));
-            builder
-                .tools(tools()?)
-                .claude(nanocode::ClaudeHarness::new(client))
-                .build()
-        }
-        Backend::Codex => {
-            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                .api_base_url(BASE_URL)
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                .http_layer(CodexWire(Arc::clone(wire)))
-                .model(nanocode::codex::Model::Luna)
-                .build()
-                .map_err(|error| format!("openai client: {error}"))?;
-            builder
-                .tools(tools()?)
-                .openai(nanocode::CodexHarness::new(openai))
-                .build()
-        }
-        Backend::Gemini => builder
-            .tools(tools()?)
-            .google(
-                nanocode::antigravity::AntigravityHarness::new()
-                    .endpoint(nanocode::antigravity::Endpoint {
-                        base_url: "http://model.sim".to_owned(),
-                        auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
-                        user_agent: "sim".to_owned(),
-                        route: nanocode::antigravity::Route::GeminiApi,
-                        notice: None,
-                    })
-                    .sender(Arc::new(GeminiWire(Arc::clone(wire))))
-                    .app_data(std::env::temp_dir().join("nanocode-sim-compaction-trigger")),
-            )
-            .build(),
-        Backend::Pi => builder
-            .pi(PiHarness::new()
-                .anthropic(AnthropicEndpoint {
-                    base_url: "https://api.anthropic.com".to_owned(),
-                    api_key: Some("sim-key".to_owned()),
-                    subscription: false,
-                })
-                .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
-                .workspace(std::env::temp_dir())
-                .tools(tools()?))
-            .for_backend::<Pi>()
-            .model(CLAUDE_MODEL.to_owned())
-            .build(),
+    let wire = Arc::clone(wire);
+    let mut config = RuntimeConfig::new(
+        Durability::Store(store),
+        std::env::temp_dir().join("nanocode-sim-compaction-trigger"),
+    );
+    config.thinking = Some(Thinking::Low);
+    match backend {
+        Backend::Pi => config.pi_tools = Some(empty_tools()?),
+        _ => config.tools = Some(empty_tools()?),
     }
-    .map_err(|error| format!("runtime build: {error}"))?;
-    let spawn = runtime.spawn().session_id(SESSION);
-    let opened = match backend {
-        Backend::Claude => {
-            spawn
-                .backend::<nanocode::Claude>()
-                .model(nanocode::ClaudeModel::Haiku55)
-                .build()
-                .await
-        }
-        Backend::Codex => {
-            spawn
-                .backend::<nanocode::Codex>()
-                .model(nanocode::codex::Model::Luna)
-                .build()
-                .await
-        }
-        Backend::Gemini => {
-            spawn
-                .backend::<crate::antigravitydurable::Gemini>()
-                .model(GEMINI_MODEL)
-                .build()
-                .await
-        }
-        Backend::Pi => spawn.build().await,
-    };
-    let (agent, events) = opened.map_err(|error| format!("open: {error}"))?;
+    let runtime = build_runtime(
+        backend,
+        scripted_sync(move |_, body| reply(backend, &wire, &body)),
+        config,
+    )?;
+    let (agent, events) = spawn_default(&runtime, backend, SESSION)
+        .await
+        .map_err(|error| format!("open: {error}"))?;
     drop(events);
     Ok(agent)
 }
@@ -426,7 +208,7 @@ async fn budget(agent: &nanocode::Agent) -> Result<nanocode::backend::ContextBud
 
 async fn run(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Ran, String> {
     let agent = open(backend, wire, kv).await?;
-    let trigger = backend.trigger();
+    let trigger = trigger(backend);
     let window = budget(&agent).await?.window;
     if trigger >= window {
         return Err(format!(

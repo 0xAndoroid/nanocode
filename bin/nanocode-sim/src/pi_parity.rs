@@ -3053,7 +3053,9 @@ impl ClaudeScript {
     }
 }
 
-impl nanocode::claude::transport::HttpTransport for ClaudeScript {
+struct ClaudeTransport(Arc<ClaudeScript>);
+
+impl nanocode::claude::transport::HttpTransport for ClaudeTransport {
     fn post(
         &self,
         request: nanocode::claude::transport::HttpRequest,
@@ -3075,14 +3077,15 @@ impl nanocode::claude::transport::HttpTransport for ClaudeScript {
                         .collect()
                 })
                 .unwrap_or_default();
-            let planned = self.replies.update(|replies| {
+            let planned = self.0.replies.update(|replies| {
                 let at = replies.iter().position(|(expected, _)| {
                     asked.iter().any(|text| text.starts_with(expected.as_str()))
                 })?;
                 Some(replies.remove(at).1)
             });
             if planned.is_some() {
-                self.bodies
+                self.0
+                    .bodies
                     .update(|bodies| bodies.push(request.body.clone()));
             }
             let reply = match planned {
@@ -3481,20 +3484,6 @@ async fn claude_closed_suffix(sim: &ClaudeCarry) -> Result<(), String> {
         "CLAUDE-CLOSED-ONE",
     )
     .map_err(|e| format!("{forked}: {e}"))
-}
-
-struct ClaudeTransport(Arc<ClaudeScript>);
-
-impl nanocode::claude::transport::HttpTransport for ClaudeTransport {
-    fn post(
-        &self,
-        request: nanocode::claude::transport::HttpRequest,
-    ) -> nanocode::claude::transport::HttpFuture<
-        '_,
-        Result<nanocode::claude::transport::HttpResponse, nanocode::claude::transport::HttpError>,
-    > {
-        self.0.post(request)
-    }
 }
 
 async fn claude_compact_only() -> Result<(), String> {

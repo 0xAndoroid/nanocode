@@ -1,24 +1,8 @@
 use super::*;
+use crate::mocks::{OverflowSeen as Seen, expect_overflow as expect, overflow_class};
 
 const WINDOW: u64 = 200_000;
 const OVER_WINDOW: u64 = 250_000;
-
-#[derive(Debug, PartialEq, Eq)]
-struct Seen {
-    tickets: Vec<(String, String)>,
-    summaries: u64,
-    answered: Result<u64, &'static str>,
-    installed: bool,
-}
-
-fn class(error: &NanocodeError) -> &'static str {
-    let text = error.to_string();
-    match (text.contains(TOO_LONG), text.contains("cancelled")) {
-        (true, _) => "too large",
-        (false, true) => "cancelled",
-        (false, false) => "another error",
-    }
-}
 
 fn tickets(session: &mut Session) -> Checked<Vec<(String, String)>> {
     let text = |event: &Value, name: &str| event[name].as_str().unwrap_or_default().to_owned();
@@ -39,7 +23,7 @@ async fn seen(
     while nanocode_sync::StreamExt::next(&mut turn).await.is_some() {}
     let answered = match turn.result().await {
         Ok(result) => Ok(spent(&result)),
-        Err(error) => Err(class(&error)),
+        Err(error) => Err(overflow_class(&error, TOO_LONG)),
     };
     sleep(REST).await;
     Ok(Seen {
@@ -51,12 +35,6 @@ async fn seen(
             .last_compaction()
             .map_err(|error| format!("last compaction: {error}"))?
             .is_some(),
-    })
-}
-
-fn expect(what: &str, seen: &Seen, expected: &Seen) -> Checked {
-    require(seen == expected, || {
-        format!("{what}: saw {seen:?}, not {expected:?}")
     })
 }
 

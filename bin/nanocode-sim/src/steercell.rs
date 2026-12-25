@@ -6,26 +6,24 @@ use std::{
     time::Duration,
 };
 
-use nanocode::{
-    ClaudeClient, Nanocode, PromptRequest, SteerPriority, Thinking, Tools,
-    antigravity::GoogleBuilder,
-    backend::Prompt,
-    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    pi::{AnthropicEndpoint, Pi, PiBuilder, PiHarness},
-};
+use nanocode::{PromptRequest, SteerPriority, Thinking, Tools, backend::Prompt};
 use nanocode_code_mode::{
     ToolContext, ToolDefinition, ToolOutputBody,
     embedded::{CodeModeExecution, CodeModeHost, CodeModeHostError, HostFuture},
 };
-use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode_gatelog::MemoryGates;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
+    mocks::{
+        self, CLAUDE_MODEL, Durability, GEMINI_MODEL, RuntimeConfig, WireResponse, build_runtime,
+        codex_function_call, codex_message, codex_sse, gate_facts, gemini_sse, scripted,
+        spawn_default,
+    },
     sqlstore::SimSql,
-    steercarry::{epoch, event_stream},
+    steercarry::epoch,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000ce11a7e";
@@ -35,9 +33,6 @@ const HELD: &str = "CELLDONEMARK";
 const INTERRUPTED: &str = "CELLINTERRUPTEDMARK";
 const WRITING: &str = "CELLWRITINGMARK";
 const WRITTEN: &str = " written";
-const BASE_URL: &str = "http://model.sim/v1";
-const CLAUDE_MODEL: &str = "claude-haiku-5-5";
-const GEMINI_MODEL: &str = "gemini-4-neon";
 const PROMPT: &str = "CELLTURN check the ledger";
 const REQUEST: &str = "turn-cell";
 const STEER_ID: &str = "steer-cell";
@@ -64,6 +59,17 @@ enum Backend {
     CodexFacts,
     Gemini,
     Pi,
+}
+
+impl Backend {
+    const fn provider(self) -> mocks::Backend {
+        match self {
+            Self::Claude => mocks::Backend::Claude,
+            Self::Codex | Self::CodexGated | Self::CodexFacts => mocks::Backend::Codex,
+            Self::Gemini => mocks::Backend::Gemini,
+            Self::Pi => mocks::Backend::Pi,
+        }
+    }
 }
 
 struct Wire {
@@ -112,27 +118,24 @@ fn whole((head, held): (String, Option<String>)) -> (String, Option<String>) {
     (head + held.as_deref().unwrap_or_default(), None)
 }
 
-fn chunks<E: Send + 'static>(
-    wire: &Arc<Wire>,
-    (head, held): (String, Option<String>),
-) -> impl nanocode_sync::Stream<Item = Result<Vec<u8>, E>> + Send + 'static {
-    let wire = Arc::clone(wire);
-    nanocode_sync::stream::unfold((Some(head), held), move |(head, held)| {
-        let wire = Arc::clone(&wire);
-        async move {
-            if let Some(head) = head {
-                if held.is_some() {
-                    wire.started.store(true, Ordering::Release);
-                }
-                return Some((Ok(head.into_bytes()), (None, held)));
+fn into_response(wire: &Arc<Wire>, (head, held): (String, Option<String>)) -> WireResponse {
+    match held {
+        None => WireResponse::Sse(head),
+        Some(tail) => {
+            let on_start = Arc::clone(wire);
+            let wait = Arc::clone(wire);
+            WireResponse::Split {
+                head,
+                on_head: Box::new(move || on_start.started.store(true, Ordering::Release)),
+                tail: Box::pin(async move {
+                    while !wait.released.load(Ordering::Acquire) {
+                        nanocode_platform::sleep(POLL).await;
+                    }
+                    tail
+                }),
             }
-            let held = held?;
-            while !wire.released.load(Ordering::Acquire) {
-                nanocode_platform::sleep(POLL).await;
-            }
-            Some((Ok(held.into_bytes()), (None, None)))
         }
-    })
+    }
 }
 
 fn held_at(sse: &str, at: &str) -> (String, Option<String>) {
@@ -236,68 +239,14 @@ fn anthropic_events(reply: Reply) -> (String, Option<String>) {
     }
 }
 
-fn streamed(wire: &Arc<Wire>, body: (String, Option<String>)) -> nanocode::http::Response {
-    nanocode::http::Response::new(
-        nanocode_http::types::StatusCode::OK,
-        event_stream(),
-        Box::pin(chunks(wire, body)),
-    )
-}
-
-struct ClaudeWire(Arc<Wire>);
-
-impl HttpTransport for ClaudeWire {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            let reply = self.0.reply(request.body.as_bytes());
-            drop(request);
-            self.0.hold(reply).await;
-            Ok(HttpResponse::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(chunks(&self.0, anthropic_events(reply))),
-            ))
-        })
-    }
-}
-
-struct PiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for PiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            let reply = self.0.reply(&body);
-            self.0.hold(reply).await;
-            Ok(streamed(&self.0, anthropic_events(reply)))
-        })
-    }
-}
-
-struct GeminiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for GeminiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            let last = |part: Value| {
-                let chunk = json!({
-                    "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
-                    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
-                    "modelVersion": GEMINI_MODEL,
-                });
-                format!("data: {chunk}\n\n")
-            };
-            let reply = self.0.reply(&body);
-            self.0.hold(reply).await;
+async fn respond(provider: mocks::Backend, wire: Arc<Wire>, body: Vec<u8>) -> WireResponse {
+    let reply = wire.reply(&body);
+    let number = wire.calls.load(Ordering::Acquire);
+    wire.hold(reply).await;
+    let body = match provider {
+        mocks::Backend::Claude | mocks::Backend::Pi => anthropic_events(reply),
+        mocks::Backend::Gemini => {
+            let last = |part: Value| gemini_sse(part, 1, Some(GEMINI_MODEL));
             let writing = || {
                 let chunk = json!({
                     "candidates": [{"content": {"role": "model", "parts": [{"text": WRITING}]}}],
@@ -308,7 +257,7 @@ impl nanocode::http::Sender for GeminiWire {
                     Some(last(json!({"text": WRITTEN}))),
                 )
             };
-            let body = match reply {
+            match reply {
                 Reply::Cell => (
                     last(json!({"functionCall": {"name": PYTHON, "args": {"code": CODE}}})),
                     None,
@@ -316,46 +265,22 @@ impl nanocode::http::Sender for GeminiWire {
                 Reply::Writing => writing(),
                 Reply::Silent => whole(writing()),
                 Reply::Done => (last(json!({"text": DONE})), None),
-            };
-            Ok(streamed(&self.0, body))
-        })
-    }
-}
-
-struct CodexWire(Arc<Wire>);
-
-impl nanocode::http::Layer for CodexWire {
-    fn send<'a>(
-        &'a self,
-        request: nanocode::http::Request,
-        _next: nanocode::http::Next<'a>,
-    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            drop(request);
-            let reply = self.0.reply(&body);
-            let number = self.0.calls.load(Ordering::Acquire);
-            self.0.hold(reply).await;
+            }
+        }
+        mocks::Backend::Codex => {
             let id = format!("resp_cell{number}");
-            let message = |text: &str| {
-                json!({
-                    "type": "message",
-                    "id": format!("msg_cell{number}"),
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": text}],
-                })
-            };
+            let msg_id = format!("msg_cell{number}");
             let item = match reply {
-                Reply::Cell => json!({
-                    "type": "function_call",
-                    "id": "fc_cell1",
-                    "call_id": "call_cell1",
-                    "name": PYTHON,
-                    "arguments": json!({"code": CODE}).to_string(),
-                }),
-                Reply::Writing | Reply::Silent => message(&format!("{WRITING}{WRITTEN}")),
-                Reply::Done => message(DONE),
+                Reply::Cell => codex_function_call(
+                    "fc_cell1",
+                    "call_cell1",
+                    PYTHON,
+                    &json!({"code": CODE}).to_string(),
+                ),
+                Reply::Writing | Reply::Silent => {
+                    codex_message(&msg_id, &format!("{WRITING}{WRITTEN}"))
+                }
+                Reply::Done => codex_message(&msg_id, DONE),
             };
             let created = codex_sse(&[json!({"type": "response.created", "response": {"id": id}})]);
             let rest = codex_sse(&[
@@ -365,29 +290,14 @@ impl nanocode::http::Layer for CodexWire {
             let delta = codex_sse(&[
                 json!({"type": "response.output_text.delta", "output_index": 0, "delta": WRITING}),
             ]);
-            let body = match reply {
+            match reply {
                 Reply::Writing => (created + &delta, Some(rest)),
                 Reply::Silent => (created + &delta + &rest, None),
                 Reply::Cell | Reply::Done => (created + &rest, None),
-            };
-            Ok(streamed(&self.0, body))
-        })
-    }
-}
-
-fn codex_sse(events: &[Value]) -> String {
-    events
-        .iter()
-        .map(|event| {
-            format!(
-                "event: {}\ndata: {event}\n\n",
-                event
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-            )
-        })
-        .collect()
+            }
+        }
+    };
+    into_response(&wire, body)
 }
 
 fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
@@ -398,131 +308,39 @@ fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
         .map_err(|error| format!("tools: {error}"))
 }
 
-struct ExternalEffects;
-
-impl nanocode_gates::Tools for ExternalEffects {
-    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
-        nanocode_tool_host::effects::EffectClass::External
-    }
-}
-
-fn facts() -> Arc<GateFacts> {
-    Arc::new(GateFacts::new(GateConfig {
-        store: Arc::new(MemoryGates::new()) as SharedGates,
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: Default::default(),
-            seen: Window::Turns(16),
-            thinking: ThinkingRetention::Session,
-        },
-        extract: Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-            false,
-            Vec::new(),
-        )),
-        tools: Arc::new(ExternalEffects),
-        workspace: None,
-    }))
-}
-
 async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
-    let builder = Nanocode::builder(crate::context())
-        .runner_management(false)
-        .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir());
-    let builder = match backend {
-        Backend::CodexFacts => builder.gates(facts()),
+    let provider = backend.provider();
+    let durability = match backend {
+        Backend::CodexFacts => Durability::Gates(gate_facts(
+            mocks::Backend::Codex,
+            &Arc::new(MemoryGates::new()),
+        )),
         Backend::Claude | Backend::Codex | Backend::CodexGated | Backend::Gemini | Backend::Pi => {
-            builder.durability(
+            Durability::Store(
                 nanocode::session_store(kv.store())
                     .map_err(|error| format!("session store: {error}"))?,
             )
         }
     };
-    let runtime = match backend {
-        Backend::Claude => {
-            let client = ClaudeClient::messages_api(
-                BASE_URL,
-                "sk-sim",
-                Duration::from_secs(10),
-                Duration::from_secs(600),
-            )
-            .map_err(|error| format!("claude client: {error}"))?
-            .with_transport(ClaudeWire(Arc::clone(wire)));
-            builder
-                .tools(tools(wire)?)
-                .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| false))
-                .build()
-        }
-        Backend::Codex | Backend::CodexGated | Backend::CodexFacts => {
-            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                .api_base_url(BASE_URL)
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                .http_layer(CodexWire(Arc::clone(wire)))
-                .model(nanocode::codex::Model::Luna)
-                .build()
-                .map_err(|error| format!("openai client: {error}"))?;
-            builder
-                .tools(tools(wire)?)
-                .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| false))
-                .build()
-        }
-        Backend::Gemini => builder
-            .tools(tools(wire)?)
-            .google(
-                nanocode::antigravity::AntigravityHarness::new()
-                    .direct_tools_for(|_| false)
-                    .endpoint(nanocode::antigravity::Endpoint {
-                        base_url: "http://model.sim".to_owned(),
-                        auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
-                        user_agent: "sim".to_owned(),
-                        route: nanocode::antigravity::Route::GeminiApi,
-                        notice: None,
-                    })
-                    .sender(Arc::new(GeminiWire(Arc::clone(wire))))
-                    .app_data(std::env::temp_dir().join("nanocode-sim-steer-cell")),
-            )
-            .build(),
-        Backend::Pi => builder
-            .pi(PiHarness::new()
-                .anthropic(AnthropicEndpoint {
-                    base_url: "https://api.anthropic.com".to_owned(),
-                    api_key: Some("sim-key".to_owned()),
-                    subscription: false,
-                })
-                .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
-                .workspace(std::env::temp_dir())
-                .tools(tools(wire)?))
-            .for_backend::<Pi>()
-            .model(CLAUDE_MODEL.to_owned())
-            .build(),
+    let mut config = RuntimeConfig::new(
+        durability,
+        std::env::temp_dir().join("nanocode-sim-steer-cell"),
+    );
+    config.thinking = Some(Thinking::Low);
+    config.direct_tools = Some(false);
+    match provider {
+        mocks::Backend::Pi => config.pi_tools = Some(tools(wire)?),
+        _ => config.tools = Some(tools(wire)?),
     }
-    .map_err(|error| format!("runtime build: {error}"))?;
-    let spawn = runtime.spawn().session_id(SESSION);
-    let opened = match backend {
-        Backend::Claude => {
-            spawn
-                .backend::<nanocode::Claude>()
-                .model(nanocode::ClaudeModel::Haiku55)
-                .build()
-                .await
-        }
-        Backend::Codex | Backend::CodexGated | Backend::CodexFacts => {
-            spawn
-                .backend::<nanocode::Codex>()
-                .model(nanocode::codex::Model::Luna)
-                .build()
-                .await
-        }
-        Backend::Gemini => {
-            spawn
-                .backend::<crate::antigravitydurable::Gemini>()
-                .model(GEMINI_MODEL)
-                .build()
-                .await
-        }
-        Backend::Pi => spawn.build().await,
-    };
-    let (agent, events) = opened.map_err(|error| format!("open: {error}"))?;
+    let wire = Arc::clone(wire);
+    let runtime = build_runtime(
+        provider,
+        scripted(move |_, body| respond(provider, Arc::clone(&wire), body)),
+        config,
+    )?;
+    let (agent, events) = spawn_default(&runtime, provider, SESSION)
+        .await
+        .map_err(|error| format!("open: {error}"))?;
     drop(events);
     Ok(agent)
 }

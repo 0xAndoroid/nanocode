@@ -8,23 +8,25 @@ use std::{
 };
 
 use nanocode::{
-    Agent, Nanocode, PromptRequest, Tools,
-    pi::{AnthropicEndpoint, Pi, PiBuilder, PiExtract, PiHarness},
+    Nanocode, Tools,
+    pi::{Pi, PiBuilder},
 };
-use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode_gatelog::MemoryGates;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
+    mocks::{
+        Backend, CLAUDE_MODEL as PI_MODEL, Opened, WireResponse, ask, gate_facts,
+        pi_anthropic_harness, scripted_sync,
+    },
     rng::{FNV_OFFSET, fnv},
-    steercarry::{epoch, event_stream},
+    steercarry::epoch,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000910b7a1";
 const TOOL: &str = "ledger_probe";
-const PI_MODEL: &str = "claude-haiku-5-5";
 const PROBE: &str = "PROBEMARK probe the ledger";
 const PROBE_MARK: &str = "PROBEMARK";
 const RESULT: &str = "TOOLMARK probed";
@@ -125,28 +127,6 @@ impl Wire {
     }
 }
 
-struct PiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for PiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            let sse = self.0.reply(&body);
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
-    }
-}
-
 struct Probe(Arc<Wire>);
 
 impl nanocode::FunctionHandler for Probe {
@@ -163,33 +143,8 @@ impl nanocode::FunctionHandler for Probe {
     }
 }
 
-struct ExternalEffects;
-
-impl nanocode_gates::Tools for ExternalEffects {
-    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
-        nanocode_tool_host::effects::EffectClass::External
-    }
-}
-
-struct Opened {
-    runtime: Nanocode,
-    agent: Agent,
-    facts: Arc<GateFacts>,
-}
-
 async fn open(gates: &Arc<MemoryGates>, wire: &Arc<Wire>) -> Result<Opened, String> {
-    let facts = Arc::new(GateFacts::new(GateConfig {
-        store: Arc::clone(gates) as SharedGates,
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: Default::default(),
-            seen: Window::Turns(16),
-            thinking: ThinkingRetention::Session,
-        },
-        extract: Arc::new(PiExtract::new(Vec::new())),
-        tools: Arc::new(ExternalEffects),
-        workspace: None,
-    }));
+    let facts = gate_facts(Backend::Pi, gates);
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -200,19 +155,18 @@ async fn open(gates: &Arc<MemoryGates>, wire: &Arc<Wire>) -> Result<Opened, Stri
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
+    let sender_wire = Arc::clone(wire);
     let runtime = Nanocode::builder(crate::context())
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .gates(Arc::clone(&facts))
-        .pi(PiHarness::new()
-            .anthropic(AnthropicEndpoint {
-                base_url: "https://api.anthropic.com".to_owned(),
-                api_key: Some("sim-key".to_owned()),
-                subscription: false,
-            })
-            .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
-            .workspace(std::env::temp_dir())
-            .tools(tools))
+        .pi(pi_anthropic_harness(
+            Arc::new(scripted_sync(move |_, body| {
+                WireResponse::Sse(sender_wire.reply(&body))
+            })),
+            std::env::temp_dir(),
+        )
+        .tools(tools))
         .for_backend::<Pi>()
         .model(PI_MODEL.to_owned())
         .build()
@@ -229,42 +183,6 @@ async fn open(gates: &Arc<MemoryGates>, wire: &Arc<Wire>) -> Result<Opened, Stri
         agent,
         facts,
     })
-}
-
-async fn close(opened: Opened) -> Result<(), String> {
-    opened
-        .agent
-        .flush()
-        .await
-        .map_err(|error| format!("flush: {error}"))?;
-    opened
-        .facts
-        .log(SESSION)
-        .ack()
-        .await
-        .map_err(|error| format!("ack: {error}"))?;
-    opened
-        .agent
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown agent: {error}"))?;
-    opened
-        .runtime
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown runtime: {error}"))
-}
-
-async fn ask(agent: &Agent, prompt: &str, request: &str) -> Result<String, String> {
-    Ok(agent
-        .prompt(PromptRequest::new(prompt).request_id(request))
-        .await
-        .map_err(|error| format!("{request}: {error}"))?
-        .result()
-        .await
-        .map_err(|error| format!("{request} result: {error}"))?
-        .final_message()
-        .to_owned())
 }
 
 async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
@@ -284,7 +202,7 @@ async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
             wire.probes.load(Ordering::Acquire)
         ));
     }
-    close(first).await?;
+    first.close().await?;
     let second = open(&gates, wire).await?;
     let from = wire.calls();
     ask(&second.agent, NEXT, "harness-next").await?;
@@ -295,7 +213,7 @@ async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
             next.len()
         ));
     }
-    close(second).await?;
+    second.close().await?;
     Ok(wrong)
 }
 

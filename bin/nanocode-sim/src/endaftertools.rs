@@ -7,27 +7,25 @@ use std::{
 };
 
 use nanocode::{
-    ClaudeClient, Nanocode, NanocodeError, PromptRequest, SteerReceiptStatus, Thinking, Tools,
-    antigravity::GoogleBuilder,
-    backend::Prompt,
-    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    pi::{AnthropicEndpoint, Pi, PiBuilder, PiHarness},
+    Nanocode, NanocodeError, PromptRequest, SteerReceiptStatus, Thinking, Tools, backend::Prompt,
 };
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
+    mocks::{
+        Backend, CLAUDE_MODEL, Durability, GEMINI_MODEL, RuntimeConfig, WireResponse,
+        build_runtime, codex_function_call, codex_message, codex_output_sse, gemini_sse, scripted,
+        spawn_default,
+    },
     sqlstore::SimSql,
-    steercarry::{epoch, event_stream},
+    steercarry::epoch,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000e0daf7e";
 const TOOL: &str = "hold";
 const HELD: &str = "HELDMARK";
-const BASE_URL: &str = "http://model.sim/v1";
-const CLAUDE_MODEL: &str = "claude-haiku-5-5";
-const GEMINI_MODEL: &str = "gemini-4-neon";
 const PROMPT: &str = "ENDTURN check the ledger";
 const REQUEST: &str = "turn-end";
 const NEXT_PROMPT: &str = "NEXTTURN what changed";
@@ -46,14 +44,6 @@ const NEXT_MARK: &str = "NEXTTURN";
 const DONE: &str = "done";
 const POLL: Duration = Duration::from_millis(5);
 const DETACH_AFTER: Duration = Duration::from_millis(50);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Claude,
-    Codex,
-    Gemini,
-    Pi,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arrival {
@@ -143,124 +133,32 @@ fn anthropic_events(reply: &Reply) -> String {
     }
 }
 
-fn streamed(sse: String) -> nanocode::http::Response {
-    nanocode::http::Response::new(
-        nanocode_http::types::StatusCode::OK,
-        event_stream(),
-        Box::pin(nanocode_sync::stream::once(
-            async move { Ok(sse.into_bytes()) },
-        )),
-    )
-}
-
-struct ClaudeWire(Arc<Wire>);
-
-impl HttpTransport for ClaudeWire {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            let reply = self.0.reply(request.body.as_bytes()).await;
-            drop(request);
-            let sse = anthropic_events(&reply);
-            Ok(HttpResponse::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
-    }
-}
-
-struct PiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for PiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            let reply = self.0.reply(&body).await;
-            Ok(streamed(anthropic_events(&reply)))
-        })
-    }
-}
-
-struct GeminiWire(Arc<Wire>);
-
-impl nanocode::http::Sender for GeminiWire {
-    fn send(
-        &self,
-        request: nanocode::http::Request,
-    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            let part = match self.0.reply(&body).await {
+async fn respond(backend: Backend, wire: Arc<Wire>, body: Vec<u8>) -> WireResponse {
+    let reply = wire.reply(&body).await;
+    let sse = match backend {
+        Backend::Claude | Backend::Pi => anthropic_events(&reply),
+        Backend::Gemini => {
+            let part = match reply {
                 Reply::Tool(_) => json!({"functionCall": {"name": TOOL, "args": {}}}),
                 Reply::Text(text) => json!({"text": text}),
             };
-            let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
-                "modelVersion": GEMINI_MODEL,
-            });
-            Ok(streamed(format!("data: {chunk}\n\n")))
-        })
-    }
-}
-
-struct CodexWire(Arc<Wire>);
-
-impl nanocode::http::Layer for CodexWire {
-    fn send<'a>(
-        &'a self,
-        request: nanocode::http::Request,
-        _next: nanocode::http::Next<'a>,
-    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
-    {
-        Box::pin(async move {
-            let body = request.body.collect().await?;
-            drop(request);
-            let reply = self.0.reply(&body).await;
-            let number = self.0.calls.load(Ordering::Acquire);
-            let id = format!("resp_end{number}");
+            gemini_sse(part, 1, Some(GEMINI_MODEL))
+        }
+        Backend::Codex => {
+            let number = wire.calls.load(Ordering::Acquire);
             let item = match reply {
-                Reply::Tool(number) => json!({
-                    "type": "function_call",
-                    "id": format!("fc_end{number}"),
-                    "call_id": format!("call_end{number}"),
-                    "name": TOOL,
-                    "arguments": "{}",
-                }),
-                Reply::Text(text) => json!({
-                    "type": "message",
-                    "id": format!("msg_end{number}"),
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": text}],
-                }),
+                Reply::Tool(number) => codex_function_call(
+                    &format!("fc_end{number}"),
+                    &format!("call_end{number}"),
+                    TOOL,
+                    "{}",
+                ),
+                Reply::Text(text) => codex_message(&format!("msg_end{number}"), text),
             };
-            let sse: String = [
-                json!({"type": "response.created", "response": {"id": id}}),
-                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-                json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
-            ]
-            .iter()
-            .map(|event| {
-                format!(
-                    "event: {}\ndata: {event}\n\n",
-                    event
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                )
-            })
-            .collect();
-            Ok(streamed(sse))
-        })
-    }
+            codex_output_sse(&format!("resp_end{number}"), item, 1)
+        }
+    };
+    WireResponse::Sse(sse)
 }
 
 fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
@@ -279,110 +177,38 @@ fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
 fn runtime(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Nanocode, String> {
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
-    let builder = Nanocode::builder(crate::context())
-        .runner_management(false)
-        .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(store);
+    let detaching = wire.arrival == Arrival::Late;
+    let mut config = RuntimeConfig::new(
+        Durability::Store(store),
+        std::env::temp_dir().join("nanocode-sim-end-after-tools"),
+    );
+    config.thinking = Some(Thinking::Low);
+    config.direct_tools = Some(true);
     match backend {
-        Backend::Claude => {
-            let client = ClaudeClient::messages_api(
-                BASE_URL,
-                "sk-sim",
-                Duration::from_secs(10),
-                Duration::from_secs(600),
-            )
-            .map_err(|error| format!("claude client: {error}"))?
-            .with_transport(ClaudeWire(Arc::clone(wire)));
-            let detaching = wire.arrival == Arrival::Late;
-            builder
-                .tools(tools(wire)?)
-                .claude(
-                    nanocode::ClaudeHarness::new(client)
-                        .direct_tools_for(|_| true)
-                        .configure(move |claude| {
-                            Ok(match detaching {
-                                true => claude.async_tools(true).async_tool_yield(DETACH_AFTER),
-                                false => claude,
-                            })
-                        }),
-                )
-                .build()
-        }
-        Backend::Codex => {
-            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                .api_base_url(BASE_URL)
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                .http_layer(CodexWire(Arc::clone(wire)))
-                .model(nanocode::codex::Model::Luna)
-                .build()
-                .map_err(|error| format!("openai client: {error}"))?;
-            builder
-                .tools(tools(wire)?)
-                .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
-                .build()
-        }
-        Backend::Gemini => builder
-            .tools(tools(wire)?)
-            .google(
-                nanocode::antigravity::AntigravityHarness::new()
-                    .direct_tools_for(|_| true)
-                    .endpoint(nanocode::antigravity::Endpoint {
-                        base_url: "http://model.sim".to_owned(),
-                        auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
-                        user_agent: "sim".to_owned(),
-                        route: nanocode::antigravity::Route::GeminiApi,
-                        notice: None,
-                    })
-                    .sender(Arc::new(GeminiWire(Arc::clone(wire))))
-                    .app_data(std::env::temp_dir().join("nanocode-sim-end-after-tools")),
-            )
-            .build(),
-        Backend::Pi => builder
-            .pi(PiHarness::new()
-                .anthropic(AnthropicEndpoint {
-                    base_url: "https://api.anthropic.com".to_owned(),
-                    api_key: Some("sim-key".to_owned()),
-                    subscription: false,
-                })
-                .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
-                .workspace(std::env::temp_dir())
-                .tools(tools(wire)?))
-            .for_backend::<Pi>()
-            .model(CLAUDE_MODEL.to_owned())
-            .build(),
+        Backend::Pi => config.pi_tools = Some(tools(wire)?),
+        _ => config.tools = Some(tools(wire)?),
     }
-    .map_err(|error| format!("runtime build: {error}"))
+    config.claude = Some(Box::new(move |harness| {
+        harness.configure(move |claude| {
+            Ok(match detaching {
+                true => claude.async_tools(true).async_tool_yield(DETACH_AFTER),
+                false => claude,
+            })
+        })
+    }));
+    let wire = Arc::clone(wire);
+    build_runtime(
+        backend,
+        scripted(move |_, body| respond(backend, Arc::clone(&wire), body)),
+        config,
+    )
 }
 
 async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
     let runtime = runtime(backend, wire, kv)?;
-    let spawn = runtime.spawn().session_id(SESSION);
-    let opened = match backend {
-        Backend::Claude => {
-            spawn
-                .backend::<nanocode::Claude>()
-                .model(nanocode::ClaudeModel::Haiku55)
-                .build()
-                .await
-        }
-        Backend::Codex => {
-            spawn
-                .backend::<nanocode::Codex>()
-                .model(nanocode::codex::Model::Luna)
-                .build()
-                .await
-        }
-        Backend::Gemini => {
-            spawn
-                .backend::<crate::antigravitydurable::Gemini>()
-                .model(GEMINI_MODEL)
-                .build()
-                .await
-        }
-        Backend::Pi => spawn.build().await,
-    };
-    let (agent, events) = opened.map_err(|error| format!("open: {error}"))?;
+    let (agent, events) = spawn_default(&runtime, backend, SESSION)
+        .await
+        .map_err(|error| format!("open: {error}"))?;
     drop(events);
     Ok(agent)
 }

@@ -1,64 +1,25 @@
 use super::*;
-
-#[derive(Debug, PartialEq, Eq)]
-struct Seen {
-    tickets: Vec<(String, String)>,
-    summaries: usize,
-    answered: Result<u64, &'static str>,
-    installed: bool,
-}
+use crate::mocks::{
+    OverflowSeen as Seen, drain_turn_usage, expect_overflow as expect, settled_tickets as tickets,
+};
 
 const TOO_LARGE: &str = "exceeded the context window";
 const WINDOW: u64 = 2 * TRIGGER;
 
-fn class(error: &NanocodeError) -> &'static str {
-    let text = error.to_string();
-    match (text.contains(TOO_LARGE), text.contains("cancelled")) {
-        (true, _) => "too large",
-        (false, true) => "cancelled",
-        (false, false) => "another error",
-    }
-}
-
-fn tickets(stream: &mut AgentEvents) -> Vec<(String, String)> {
-    std::iter::from_fn(|| stream.try_recv())
-        .filter(|event| event.kind == AgentEventKind::CompactionSettled)
-        .filter_map(|event| serde_json::from_str::<Value>(event.payload.get()).ok())
-        .map(|payload| {
-            let text = |name: &str| payload[name].as_str().unwrap_or_default().to_owned();
-            (text("trigger"), text("status"))
-        })
-        .collect()
-}
-
 async fn seen(
     session: &Session,
     stream: &mut AgentEvents,
-    mut turn: Turn,
+    turn: Turn,
     from: usize,
 ) -> Result<Seen, String> {
-    while nanocode_sync::StreamExt::next(&mut turn).await.is_some() {}
-    let answered = match turn.await {
-        Ok(result) => Ok(result
-            .usage
-            .as_ref()
-            .map_or(0, nanocode::TurnUsage::input_tokens)),
-        Err(error) => Err(class(&error)),
-    };
+    let answered = drain_turn_usage(turn, TOO_LARGE).await;
     nanocode_platform::sleep(SETTLED).await;
     Ok(Seen {
         tickets: tickets(stream),
-        summaries: session.wire.asked_summaries() - from,
+        summaries: u64::try_from(session.wire.asked_summaries() - from).unwrap_or(u64::MAX),
         answered,
         installed: session.last_installed()?.is_some(),
     })
-}
-
-fn expect(what: &str, seen: &Seen, expected: &Seen) -> Result<(), String> {
-    match seen == expected {
-        true => Ok(()),
-        false => Err(format!("{what}: saw {seen:?}, not {expected:?}")),
-    }
 }
 
 async fn refused_request(refusals: u64) -> Result<(), String> {

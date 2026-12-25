@@ -1,5 +1,4 @@
 use std::{
-    cell::RefCell,
     ops::Range,
     process::ExitCode,
     sync::{
@@ -10,43 +9,37 @@ use std::{
 };
 
 use nanocode::{
-    Agent, ClaudeClient, FunctionHandler, FunctionTool, HostFuture, PromptRequest, Tools,
-    claude::{
-        durability::ClaudeExtract,
-        transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    },
+    FunctionHandler, FunctionTool, HostFuture, PromptRequest, Tools,
     tools::{ToolContext, ToolOutput},
 };
 use nanocode_agent_core::compaction::CompactionTicket;
 use nanocode_agent_core::events::{
     AgentEventData, AgentEventKind, ModelEvent, RefusalFallback, RunEvent, RunFailureReason,
 };
-use nanocode_durability_core::{StoreError, StoreFuture};
-use nanocode_gatelog::{
-    ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink, MemoryGates,
-    Session, ThinkingRetention, Tip,
-};
-use nanocode_gates::{GateConfig, GateEffects, GateFacts, Policy, SharedGates, Window};
-use nanocode_http::types::{HeaderMap, HeaderValue, StatusCode, header};
+use nanocode_gatelog::{Encoded, MemoryGates};
+use nanocode_gates::{GateEffects, GateFacts, SharedGates};
 use nanocode_sync::{Atom, Signal};
 use nanocode_tool_host::effects::{EffectClass, EffectGate, Recovered};
 use serde_json::{Value, json};
 
 use crate::{
-    claudefacts,
-    executor::{Clock, Ended, Executor, Task},
+    executor::{Clock, Ended},
     host,
-    rng::{FNV_OFFSET, Rng, fnv},
+    mocks::{
+        Backend, ClaudeLog, CrashAfterGates, Opened as BaseOpened, WireResponse,
+        anthropic_refusal_sse, anthropic_text_sse, anthropic_tool_use_sse, claude_client,
+        current_turn_contains, gate_facts_with, models, scripted,
+    },
+    rng::{FNV_OFFSET, fnv},
+    steercarry::epoch,
 };
 
-const BASE_URL: &str = "http://model.sim/v1";
 const MAIN_MODEL: &str = "claude-sonnet-4-6";
 const HAIKU_MODEL: &str = "claude-haiku-5-5";
 const FALLBACK_MODEL: &str = "claude-opus-4-8";
 const PROBE_TOOL: &str = "probe";
 const SUMMARY_CUE: &str = "Your task is to create a detailed summary of the conversation so far";
 const TOOL_ROUNDS: u64 = 4;
-const EPOCH_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalFallbackMutation {
@@ -172,83 +165,13 @@ impl FunctionHandler for ProbeTool {
     }
 }
 
-struct CrashAfterReturnedGates {
-    inner: Arc<MemoryGates>,
-    crashed: Arc<AtomicBool>,
-}
-
-impl CrashAfterReturnedGates {
-    fn new(inner: Arc<MemoryGates>, crashed: Arc<AtomicBool>) -> Arc<Self> {
-        Arc::new(Self { inner, crashed })
-    }
-
-    fn holds_returned(gate: &Encoded) -> bool {
-        const NEEDLE: &[u8] = b"\"fallback_latch\":\"returned\"";
-        gate.bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE)
-            || gate
-                .plain_chunks()
-                .iter()
-                .any(|chunk| chunk.body.windows(NEEDLE.len()).any(|w| w == NEEDLE))
-    }
-}
-
-impl GateStore for CrashAfterReturnedGates {
-    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.claim(session)
-    }
-
-    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
-        self.inner.tip(session)
-    }
-
-    fn append<'a>(
-        &'a self,
-        session: &'a Session,
-        head: Head,
-        gate: &'a Encoded,
-    ) -> StoreFuture<'a, Result<Head, GateError>> {
-        Box::pin(async move {
-            let crash = Self::holds_returned(gate) && !self.crashed.load(Ordering::Acquire);
-            let next = self.inner.append(session, head, gate).await?;
-            if crash {
-                self.crashed.store(true, Ordering::Release);
-                std::future::pending::<()>().await;
-            }
-            Ok(next)
-        })
-    }
-
-    fn live<'a>(
-        &'a self,
-        session: &'a Session,
-        sink: &'a mut dyn LiveSink,
-    ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.live(session, sink)
-    }
-
-    fn chunks<'a>(
-        &'a self,
-        session: &'a Session,
-        keys: &'a [ChunkKey],
-        sink: &'a mut dyn ChunkSink,
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.chunks(session, keys, sink)
-    }
-
-    fn template<'a>(
-        &'a self,
-        digest: &'a Hash,
-    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        self.inner.template(digest)
-    }
-
-    fn put_template<'a>(
-        &'a self,
-        digest: &'a Hash,
-        body: &'a [u8],
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.put_template(digest, body)
-    }
+fn holds_returned(gate: &Encoded) -> bool {
+    const NEEDLE: &[u8] = b"\"fallback_latch\":\"returned\"";
+    gate.bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+        || gate
+            .plain_chunks()
+            .iter()
+            .any(|chunk| chunk.body.windows(NEEDLE.len()).any(|w| w == NEEDLE))
 }
 
 fn open_facts(
@@ -256,31 +179,15 @@ fn open_facts(
     recover_output: Option<String>,
     recovered: Arc<AtomicU64>,
 ) -> Arc<GateFacts> {
-    Arc::new(GateFacts::new(GateConfig {
+    gate_facts_with(
+        Backend::Claude,
         store,
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: Default::default(),
-            seen: Window::Turns(16),
-            thinking: ThinkingRetention::Session,
-        },
-        extract: Arc::new(ClaudeExtract::new(vec![PROBE_TOOL.to_owned()])),
-        tools: Arc::new(ProbeEffects {
+        Arc::new(ProbeEffects {
             recover_output,
             recovered,
         }),
-        workspace: None,
-    }))
-}
-
-fn event_stream_headers() -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream"),
-    );
-    headers.insert("request-id", HeaderValue::from_static("req_refusal_fb"));
-    headers
+        vec![PROBE_TOOL.to_owned()],
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -293,9 +200,8 @@ enum MockMode {
 struct MockClaude {
     mode: MockMode,
     seed: u64,
-    calls: AtomicU64,
     rounds: AtomicU64,
-    requests: Atom<Vec<Value>>,
+    log: ClaudeLog,
     held: Atom<Option<Arc<Signal>>>,
 }
 
@@ -304,138 +210,73 @@ impl MockClaude {
         Arc::new(Self {
             mode,
             seed,
-            calls: AtomicU64::new(0),
             rounds: AtomicU64::new(0),
-            requests: Atom::new(Vec::new()),
+            log: ClaudeLog::default(),
             held: Atom::new(None),
         })
     }
 
     fn asking(&self, needle: &str) -> Vec<Value> {
-        self.requests
-            .get()
-            .iter()
-            .filter(|body| current_turn_contains(body, needle))
-            .cloned()
-            .collect()
+        self.log.asking(needle)
     }
-}
 
-fn current_turn_contains(body: &Value, needle: &str) -> bool {
-    body.get("messages")
-        .and_then(Value::as_array)
-        .is_some_and(|messages| {
-            messages
-                .iter()
-                .rev()
-                .take_while(|message| {
-                    message.get("role").and_then(Value::as_str) != Some("assistant")
-                })
-                .any(|message| message.to_string().contains(needle))
-        })
-}
-
-struct Transport(Arc<MockClaude>);
-
-impl HttpTransport for Transport {
-    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            let parsed: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
-            let normalized = claudefacts::normalized(parsed.clone());
-            self.0.requests.update(|seen| seen.push(normalized.clone()));
-            let call = self.0.calls.fetch_add(1, Ordering::AcqRel) + 1;
-            let model = parsed
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or(MAIN_MODEL);
-            let current_refuses = current_turn_contains(&parsed, "REFUSE");
-            let every_model_refuses = current_turn_contains(&parsed, "REFUSE-EVERYWHERE");
-            let has_tool_result = current_turn_contains(&parsed, "tool_result");
-            let summarizes =
-                parsed.get("compaction").is_some() || current_turn_contains(&parsed, SUMMARY_CUE);
-            if summarizes && let Some(held) = Option::clone(&self.0.held.get()) {
-                held.wait().await;
+    async fn respond(self: Arc<Self>, body: Vec<u8>) -> WireResponse {
+        let (call, parsed) = self.log.record(&body);
+        let model = parsed
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(MAIN_MODEL);
+        let current_refuses = current_turn_contains(&parsed, "REFUSE");
+        let every_model_refuses = current_turn_contains(&parsed, "REFUSE-EVERYWHERE");
+        let has_tool_result = current_turn_contains(&parsed, "tool_result");
+        let summarizes =
+            parsed.get("compaction").is_some() || current_turn_contains(&parsed, SUMMARY_CUE);
+        if summarizes && let Some(held) = Option::clone(&self.held.get()) {
+            held.wait().await;
+        }
+        let id = format!("msg_rf_{call}");
+        let answer = |text: &str| anthropic_text_sse(&id, model, text, 16, 4);
+        let tool = |tool_id: &str| anthropic_tool_use_sse(&id, model, tool_id, PROBE_TOOL, 120, 25);
+        let refusal = || anthropic_refusal_sse(&id, model, None, 16, 1);
+        let sse = match self.mode {
+            MockMode::TextOnly => {
+                if every_model_refuses || (current_refuses && model != FALLBACK_MODEL) {
+                    refusal()
+                } else {
+                    answer(&format!("reply-{call}"))
+                }
             }
-            let sse = match self.0.mode {
-                MockMode::TextOnly => {
-                    if every_model_refuses || (current_refuses && model != FALLBACK_MODEL) {
-                        refusal_sse(model, call)
-                    } else {
-                        answer_sse(model, call, &format!("reply-{call}"))
-                    }
+            MockMode::ToolRounds => {
+                if current_turn_contains(&parsed, "PROBE") {
+                    self.rounds.store(TOOL_ROUNDS, Ordering::Release);
                 }
-                MockMode::ToolRounds => {
-                    if current_turn_contains(&parsed, "PROBE") {
-                        self.0.rounds.store(TOOL_ROUNDS, Ordering::Release);
-                    }
-                    let left = self.0.rounds.load(Ordering::Acquire);
-                    if summarizes {
-                        answer_sse(model, call, "summary")
-                    } else if current_refuses && model != FALLBACK_MODEL {
-                        refusal_sse(model, call)
-                    } else if left > 0 {
-                        self.0.rounds.store(left - 1, Ordering::Release);
-                        tool_use_sse(model, call, &format!("toolu_round_{call}"))
-                    } else {
-                        answer_sse(model, call, &format!("reply-{call}"))
-                    }
+                let left = self.rounds.load(Ordering::Acquire);
+                if summarizes {
+                    answer("summary")
+                } else if current_refuses && model != FALLBACK_MODEL {
+                    refusal()
+                } else if left > 0 {
+                    self.rounds.store(left - 1, Ordering::Release);
+                    tool(&format!("toolu_round_{call}"))
+                } else {
+                    answer(&format!("reply-{call}"))
                 }
-                MockMode::ToolOnFallback => {
-                    if current_refuses && !has_tool_result && model != FALLBACK_MODEL {
-                        refusal_sse(model, call)
-                    } else if !has_tool_result && model == FALLBACK_MODEL {
-                        tool_use_sse(model, call, &format!("toolu_probe_{}", self.0.seed))
-                    } else {
-                        answer_sse(model, call, "settled-done")
-                    }
+            }
+            MockMode::ToolOnFallback => {
+                if current_refuses && !has_tool_result && model != FALLBACK_MODEL {
+                    refusal()
+                } else if !has_tool_result && model == FALLBACK_MODEL {
+                    tool(&format!("toolu_probe_{}", self.seed))
+                } else {
+                    answer("settled-done")
                 }
-            };
-            Ok(HttpResponse::new(
-                StatusCode::OK,
-                event_stream_headers(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
-        })
+            }
+        };
+        WireResponse::SseWithId(sse, "req_refusal_fb")
     }
 }
 
-fn answer_sse(model: &str, call: u64, text: &str) -> String {
-    let start = json!({"type":"message_start","message":{"id":format!("msg_rf_{call}"),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":16,"output_tokens":0}}});
-    let block =
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}});
-    let delta =
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}});
-    let stop = json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}});
-    format!(
-        "event: message_start\ndata: {start}\n\nevent: content_block_start\ndata: {block}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {stop}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
-    )
-}
-
-fn tool_use_sse(model: &str, call: u64, tool_id: &str) -> String {
-    let start = json!({"type":"message_start","message":{"id":format!("msg_rf_{call}"),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":120,"output_tokens":0}}});
-    let block = json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":tool_id,"name":PROBE_TOOL,"input":{}}});
-    let delta = json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}});
-    let stop = json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":25}});
-    format!(
-        "event: message_start\ndata: {start}\n\nevent: content_block_start\ndata: {block}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {stop}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
-    )
-}
-
-fn refusal_sse(model: &str, call: u64) -> String {
-    let start = json!({"type":"message_start","message":{"id":format!("msg_rf_{call}"),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":16,"output_tokens":0}}});
-    let stop = json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber"}},"usage":{"output_tokens":1}});
-    format!(
-        "event: message_start\ndata: {start}\n\nevent: message_delta\ndata: {stop}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
-    )
-}
-
-struct Opened {
-    runtime: nanocode::Nanocode,
-    agent: Agent,
-    facts: Arc<GateFacts>,
-}
+struct Opened(BaseOpened);
 
 impl Opened {
     async fn open(
@@ -447,14 +288,8 @@ impl Opened {
         mock: &Arc<MockClaude>,
         tool_runs: Option<Arc<AtomicU64>>,
     ) -> Result<Self, String> {
-        let client = ClaudeClient::messages_api(
-            BASE_URL,
-            "sk-sim",
-            Duration::from_secs(10),
-            Duration::from_secs(600),
-        )
-        .map_err(|e| format!("claude client: {e}"))?
-        .with_transport(Transport(Arc::clone(mock)));
+        let mock = Arc::clone(mock);
+        let client = claude_client(scripted(move |_, body| Arc::clone(&mock).respond(body)))?;
         let tools = match tool_runs {
             Some(runs) => {
                 let gate: Arc<dyn EffectGate> = Arc::new(GateEffects::new(facts.log(session_id)));
@@ -508,11 +343,11 @@ impl Opened {
                 .await
                 .map_err(|e| format!("claim: {e}"))?;
         }
-        Ok(Self {
+        Ok(Self(BaseOpened {
             runtime,
             agent,
             facts,
-        })
+        }))
     }
 
     async fn turn(
@@ -522,11 +357,13 @@ impl Opened {
         expected: Option<&[RefusalFallback]>,
     ) -> Result<String, String> {
         let mut turn = self
+            .0
             .agent
             .prompt(PromptRequest::new(prompt).request_id(id))
             .await
             .map_err(|e| format!("prompt {id}: {e}"))?;
-        self.agent
+        self.0
+            .agent
             .acknowledge()
             .await
             .map_err(|e| format!("acknowledge {id}: {e}"))?;
@@ -558,7 +395,8 @@ impl Opened {
     }
 
     async fn begin_compaction(&self) -> Result<CompactionTicket, String> {
-        self.agent
+        self.0
+            .agent
             .begin_compaction(None)
             .await
             .map_err(|e| format!("begin compaction: {e}"))?
@@ -567,6 +405,7 @@ impl Opened {
 
     async fn refused_turn(&self, id: &str, prompt: &str) -> Result<(), String> {
         let mut turn = self
+            .0
             .agent
             .prompt(PromptRequest::new(prompt).request_id(id))
             .await
@@ -591,25 +430,7 @@ impl Opened {
     }
 
     async fn close(self) -> Result<(), String> {
-        let id = self.agent.session_id().to_owned();
-        self.agent
-            .flush()
-            .await
-            .map_err(|e| format!("flush: {e}"))?;
-        self.facts
-            .log(&id)
-            .ack()
-            .await
-            .map_err(|e| format!("ack: {e}"))?;
-        self.agent
-            .shutdown()
-            .await
-            .map_err(|e| format!("shutdown agent: {e}"))?;
-        self.runtime
-            .shutdown()
-            .await
-            .map_err(|e| format!("shutdown runtime: {e}"))?;
-        Ok(())
+        self.0.close().await
     }
 }
 
@@ -624,30 +445,6 @@ async fn settled(ticket: &CompactionTicket) -> Result<Option<RefusalFallback>, S
                 receipt.status()
             )
         })
-}
-
-fn models(bodies: &[Value]) -> Vec<String> {
-    bodies
-        .iter()
-        .filter_map(|body| body.get("model").and_then(Value::as_str).map(str::to_owned))
-        .collect()
-}
-
-fn run_epoch<T>(
-    seed: u64,
-    clock: &Arc<Clock>,
-    label: &str,
-    work: impl std::future::Future<Output = Result<T, String>>,
-) -> (Ended, Option<Result<T, String>>) {
-    let result = RefCell::new(None);
-    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, label));
-    let task: Task<'_> = Box::pin(async {
-        result.replace(Some(work.await));
-    });
-    let limit = u64::try_from(EPOCH_LIMIT.as_nanos()).unwrap_or(u64::MAX);
-    let ended = executor.run(vec![task], Some(clock.now_ns().saturating_add(limit)));
-    while !host::spawned().is_empty() {}
-    (ended, result.into_inner())
 }
 
 async fn check_single_refusal_reopen_returns_to_main(
@@ -827,11 +624,12 @@ async fn check_compaction_returns_to_main(
     second.turn("c6", &refused("c6"), Some(&served)).await?;
     second.turn("c7", &refused("c7"), Some(&latches)).await?;
     second
+        .0
         .agent
         .set_auto_compact_token_limit(Some(1))
         .await
         .map_err(|e| format!("compaction trigger: {e}"))?;
-    let before = mock.requests.get().len();
+    let before = mock.log.requests().len();
     second
         .turn(
             "c8",
@@ -841,7 +639,7 @@ async fn check_compaction_returns_to_main(
         .await?;
     second.close().await?;
     let rounds = models(
-        &mock.requests.get()[before..]
+        &mock.log.requests()[before..]
             .iter()
             .filter(|body| {
                 body.get("compaction").is_none() && !current_turn_contains(body, SUMMARY_CUE)
@@ -891,13 +689,14 @@ fn check_crash_after_served_tool_intent_replays_settled(
     let session = format!("0190f5a2-7c1e-7000-8601-{seed:012x}");
     let gates = Arc::new(MemoryGates::new());
     let crashed = Arc::new(AtomicBool::new(false));
-    let crash_gates = CrashAfterReturnedGates::new(Arc::clone(&gates), Arc::clone(&crashed));
+    let crash_gates =
+        CrashAfterGates::new(Arc::clone(&gates), Arc::clone(&crashed), holds_returned);
     let mock = MockClaude::new(MockMode::ToolOnFallback, seed);
     let tool_runs = Arc::new(AtomicU64::new(0));
     let recovered = Arc::new(AtomicU64::new(0));
     let prompt = format!("probe REFUSE-{seed}");
 
-    let (ended, first_out) = run_epoch(seed, clock, "refusal_fallback_crash", async {
+    let (ended, first_out) = epoch(seed, clock, "refusal_fallback_crash", async {
         let opened = Opened::open(
             &session,
             true,
@@ -926,14 +725,14 @@ fn check_crash_after_served_tool_intent_replays_settled(
             "crash-after-served-tool-intent expected stuck/crashed epoch, got {ended:?}"
         ));
     }
-    let before_reopen = mock.requests.get().len();
+    let before_reopen = mock.log.requests().len();
     if before_reopen != 2 {
         return Err(format!(
             "expected 2 model requests before crash (refusal + fallback tool_use), got {before_reopen}"
         ));
     }
 
-    let (reopen_ended, reopen_out) = run_epoch(seed, clock, "refusal_fallback_reopen", async {
+    let (reopen_ended, reopen_out) = epoch(seed, clock, "refusal_fallback_reopen", async {
         let opened = Opened::open(
             &session,
             true,
@@ -977,7 +776,7 @@ fn check_crash_after_served_tool_intent_replays_settled(
             tool_runs.load(Ordering::Acquire)
         ));
     }
-    let requests = mock.requests.get();
+    let requests = mock.log.requests();
     let resumed = &requests[before_reopen..];
     let resumed_models = models(resumed);
     if resumed_models != [HAIKU_MODEL] {
@@ -1012,7 +811,7 @@ fn run_seed(
         let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
 
         let result: Result<(), String> = (|| {
-            let (ended, out) = run_epoch(seed, &clock, "refusal_fallback_single", async {
+            let (ended, out) = epoch(seed, &clock, "refusal_fallback_single", async {
                 nanocode_platform::sleep(Duration::from_secs(seed % 3_600)).await;
                 check_single_refusal_reopen_returns_to_main(seed, &mut stats).await
             });
@@ -1030,7 +829,7 @@ fn run_seed(
                 check_crash_after_served_tool_intent_replays_settled(seed, &clock, &mut stats)?;
             digest = fnv(digest, &d2.to_le_bytes());
 
-            let (ended, out) = run_epoch(
+            let (ended, out) = epoch(
                 seed,
                 &clock,
                 "refusal_fallback_compaction",
