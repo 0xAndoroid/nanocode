@@ -398,10 +398,12 @@ impl RuntimeBackend for ClaudeHarness {
                         spec.parent.as_ref().map(AgentHandle::session_id),
                     )
                 {
-                    let (deferred, existing, _seed) = builder
-                        .clone()
-                        .deferred_durability(&state, record, text.clone())
-                        .await?;
+                    let (deferred, existing, _seed) = Box::pin(
+                        builder
+                            .clone()
+                            .deferred_durability(&state, record, text.clone()),
+                    )
+                    .await?;
                     let deferred = if spec.parent.is_some() {
                         deferred.subagent_defaults()
                     } else {
@@ -418,10 +420,10 @@ impl RuntimeBackend for ClaudeHarness {
                         Err(error) => return Err(error),
                     }
                 }
-                builder = nanocode_trace::Instrument::instrument(
+                builder = Box::pin(nanocode_trace::Instrument::instrument(
                     builder.durability(state),
                     nanocode_trace::info_span!(target: "nanocode", "claude.open.durability"),
-                )
+                ))
                 .await?;
             } else if let Some(session_id) = spec.options.session_id.clone() {
                 builder = builder.session_id(session_id);

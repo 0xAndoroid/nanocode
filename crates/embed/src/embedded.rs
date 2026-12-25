@@ -142,7 +142,7 @@ enum Keep {
 impl Session {
     pub async fn open(mut options: OpenOptions) -> Result<Self, Error> {
         let context = options.take_context()?;
-        Self::open_in(context, options, None).await
+        Self::open_in(context, options, None).boxed().await
     }
 
     pub(crate) async fn open_with_clients(
@@ -150,7 +150,7 @@ impl Session {
         clients: host::EmbedClients,
     ) -> Result<Self, Error> {
         let context = options.take_context()?;
-        Self::open_in(context, options, Some(clients)).await
+        Self::open_in(context, options, Some(clients)).boxed().await
     }
 
     async fn open_in(
@@ -228,6 +228,7 @@ impl Session {
         instructions: Option<String>,
     ) -> Result<Turn, Error> {
         self.start_turn(prompt, request_id, thinking, instructions, None)
+            .boxed()
             .await
     }
 
@@ -246,6 +247,7 @@ impl Session {
             instructions,
             Some(before_attempt),
         )
+        .boxed()
         .await
     }
 
@@ -346,7 +348,7 @@ impl Session {
     }
 
     pub async fn fork(&mut self) -> Result<String, Error> {
-        self.fork_latest().await.map_err(Error::Host)
+        self.fork_latest().boxed().await.map_err(Error::Host)
     }
 
     async fn fork_latest(&self) -> host::Result<String> {
@@ -358,7 +360,7 @@ impl Session {
     }
 
     pub async fn fork_transient(&mut self) -> Result<Self, Error> {
-        self.transient_child().await.map_err(Error::Host)
+        self.transient_child().boxed().await.map_err(Error::Host)
     }
 
     async fn transient_child(&self) -> host::Result<Self> {
@@ -419,16 +421,20 @@ impl Session {
     }
 
     pub async fn fork_with_cut(&mut self) -> Result<ForkCut, Error> {
-        self.fork_cut().await.map_err(Error::Host)
+        self.fork_cut().boxed().await.map_err(Error::Host)
     }
 
     async fn fork_cut(&self) -> host::Result<ForkCut> {
         self.stored()?;
         self.require_idle()?;
         self.describe_hand().await?;
-        let cut = continuation::capture(self.home(), &self.agent).await?;
-        let session_id = self.fork_child(ForkRequest::compactable()).await?;
-        let cut_token = Receipt::born(self.home(), self.id(), &session_id, cut).await?;
+        let cut = continuation::capture(self.home(), &self.agent)
+            .boxed()
+            .await?;
+        let session_id = self.fork_child(ForkRequest::compactable()).boxed().await?;
+        let cut_token = Receipt::born(self.home(), self.id(), &session_id, cut)
+            .boxed()
+            .await?;
         Ok(ForkCut {
             session_id,
             source_session_id: self.id().to_owned(),
@@ -438,6 +444,7 @@ impl Session {
 
     pub async fn compact(&mut self, instructions: Option<String>) -> Result<Compaction, Error> {
         self.compact_saved(instructions.as_deref())
+            .boxed()
             .await
             .map_err(
                 |error| match error.downcast::<nanocode_agent::NanocodeError>() {
@@ -460,8 +467,9 @@ impl Session {
         if !self.agent.turn_controls().is_empty() {
             return Err("a session turn is already active".into());
         }
-        let (result, attested) =
-            continuation::compact(self.home(), &self.agent, instructions).await?;
+        let (result, attested) = continuation::compact(self.home(), &self.agent, instructions)
+            .boxed()
+            .await?;
         let attestation = match attested {
             Ok(CutAttestation::Attested) => Ok(CutAttestation::Attested),
             Ok(other) => save(&self.host, &self.agent).await.map(|()| other),
@@ -479,6 +487,7 @@ impl Session {
         cut_token: &str,
     ) -> Result<Carried, Error> {
         self.carry(source_session_id, cut_token)
+            .boxed()
             .await
             .map_err(Error::Host)
     }
@@ -487,18 +496,20 @@ impl Session {
         let session_id = self.id().to_owned();
         let bound = match self.stored() {
             Ok(()) if self.agent.turn_controls().is_empty() => {
-                Bound::new(self.home(), &session_id, source_session_id, cut_token).await
+                Bound::new(self.home(), &session_id, source_session_id, cut_token)
+                    .boxed()
+                    .await
             }
             Ok(()) => Err("cannot carry while a turn is active".into()),
             Err(error) => Err(error),
         };
-        let closed = self.shutdown(false, CloseCompaction::Cancel).await;
+        let closed = self.shutdown(false, CloseCompaction::Cancel).boxed().await;
         let bound = bound?;
         closed?;
         Ok(Carried {
             session_id,
             source_session_id: source_session_id.to_owned(),
-            carried_turns: bound.seal().await?,
+            carried_turns: bound.seal().boxed().await?,
         })
     }
 
@@ -508,6 +519,7 @@ impl Session {
         compaction: CloseCompaction,
     ) -> Result<Option<Arc<CompactionReceipt>>, Error> {
         self.shutdown(retire_pyrepl, compaction)
+            .boxed()
             .await
             .map_err(Error::Host)
     }

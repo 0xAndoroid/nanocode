@@ -235,8 +235,8 @@ impl Receipt {
             _ => return Err("the fork is not at its compacted cut or sealed head".into()),
         }
         let (turns, expected) = match self.family {
-            Family::Claude => target.carry::<ClaudeFold>(source).await?,
-            Family::Pi => target.carry::<PiFold>(source).await?,
+            Family::Claude => Box::pin(target.carry::<ClaudeFold>(source)).await?,
+            Family::Pi => Box::pin(target.carry::<PiFold>(source)).await?,
         };
         let merged = gates.settled_history(&self.child, None).await?;
         if self.family.messages(&merged)? != expected {
