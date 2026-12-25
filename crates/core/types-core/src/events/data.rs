@@ -330,8 +330,6 @@ pub struct RunMetrics {
 
     pub steers: u32,
 
-    pub compactions: u32,
-
     pub tool_calls: u32,
 
     pub connection_attempts: u32,
@@ -347,8 +345,6 @@ pub struct RunMetrics {
     pub retry_backoff_duration_ns: u64,
 
     pub model_duration_ns: u64,
-
-    pub compaction_duration_ns: u64,
 
     pub warmup_duration_ns: u64,
 
@@ -714,12 +710,6 @@ pub struct ModelCallFailed {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum ContextEvent {
-    CompactionStarted(CompactionStarted),
-
-    CompactionCompleted(CompactionCompleted),
-
-    CompactionFailed(CompactionFailed),
-
     TicketStarted(CompactionTicketStarted),
 
     TicketSettled(Box<CompactionTicketSettled>),
@@ -776,46 +766,6 @@ pub struct CompactionTicketSettled {
 
     #[serde(default)]
     pub render_error: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CompactionStarted {
-    pub after_model_call_index: u32,
-
-    pub active_context_tokens: u64,
-
-    #[serde(default)]
-    pub auto_compact_token_limit: Option<u64>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CompactionCompleted {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_binding: Option<crate::StagedToolDescription>,
-    pub after_model_call_index: u32,
-
-    pub attempt: u32,
-
-    pub connection_generation: u32,
-
-    pub status: String,
-
-    pub duration_ns: u64,
-
-    pub time_to_first_event_ns: u64,
-
-    pub time_to_first_output_ns: Option<u64>,
-
-    pub usage: Option<Usage>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CompactionFailed {
-    pub after_model_call_index: u32,
-
-    pub duration_ns: u64,
-
-    pub error: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

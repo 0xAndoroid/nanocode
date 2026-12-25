@@ -11,19 +11,9 @@ pub enum ExecutionPolicyDisposition {
     Fatal,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-pub enum CompactionRecovery {
-    #[default]
-    None,
-
-    ReplaceRejectedImages,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompactionRefusal {
     TicketOpen,
-
-    ForegroundRunning,
 
     TransientSession,
 
@@ -34,7 +24,6 @@ impl std::fmt::Display for CompactionRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::TicketOpen => "a compaction is already open",
-            Self::ForegroundRunning => "a foreground compaction is running",
             Self::TransientSession => "a transient session does not compact",
             Self::UnfinishedTurn => "an unfinished turn holds the session's history",
         })
@@ -79,10 +68,6 @@ pub enum NanocodeError {
 
     CompactionFailed {
         detail: String,
-
-        requires_session_stop: bool,
-
-        recovery: CompactionRecovery,
     },
 
     CompactionRefused(CompactionRefusal),
@@ -206,7 +191,7 @@ impl std::fmt::Display for NanocodeError {
             Self::UnresolvedCompaction { source, .. } => {
                 write!(formatter, "compaction persistence unresolved: {source}")
             }
-            Self::CompactionFailed { detail, .. } => {
+            Self::CompactionFailed { detail } => {
                 write!(formatter, "compaction failed: {detail}")
             }
             Self::CompactionRefused(refusal) => std::fmt::Display::fmt(refusal, formatter),
@@ -438,11 +423,6 @@ impl NanocodeError {
     #[must_use]
     pub fn requires_image_repair(&self) -> bool {
         match self {
-            Self::CompactionFailed {
-                recovery,
-                requires_session_stop,
-                ..
-            } => !requires_session_stop && *recovery == CompactionRecovery::ReplaceRejectedImages,
             Self::Shutdown(source) => source.requires_image_repair(),
             Self::Response(error) => error.requires_image_repair(),
             _ => false,

@@ -934,17 +934,8 @@ pub(crate) fn check_rejected_compaction_usage(
 ) -> Result<(), String> {
     let mut receipts = Vec::new();
     for event in events {
-        match event.data() {
-            Ok(AgentEventData::Context(ContextEvent::CompactionCompleted(compaction))) => {
-                receipts.push(compaction.status);
-            }
-            Ok(AgentEventData::Context(ContextEvent::CompactionFailed(_))) => {
-                receipts.push("failed without usage".to_owned());
-            }
-            Ok(AgentEventData::Context(ContextEvent::TicketSettled(settled))) => {
-                receipts.push(settled.status.clone());
-            }
-            _ => {}
+        if let Ok(AgentEventData::Context(ContextEvent::TicketSettled(settled))) = event.data() {
+            receipts.push(settled.status.clone());
         }
     }
     if receipts != ["failed"] {
@@ -961,15 +952,10 @@ pub(crate) fn check_compaction_usage(
     expected: &CompactionTokens,
 ) -> Result<(), String> {
     let mut usages = Vec::new();
-    for event in events.iter().filter(|event| {
-        matches!(
-            event.kind,
-            AgentEventKind::ModelCompactionStarted
-                | AgentEventKind::ModelCompactionCompleted
-                | AgentEventKind::ModelCompactionFailed
-                | AgentEventKind::CompactionSettled
-        )
-    }) {
+    for event in events
+        .iter()
+        .filter(|event| event.kind == AgentEventKind::CompactionSettled)
+    {
         let data = event.data().map_err(|error| {
             format!(
                 "{label}: {:?} payload does not decode: {error}: {}",
@@ -977,33 +963,18 @@ pub(crate) fn check_compaction_usage(
                 event.payload.get()
             )
         })?;
-        match data {
-            AgentEventData::Context(ContextEvent::CompactionCompleted(completed)) => {
-                usages.push(completed.usage.map(|usage| {
-                    let details = usage.input_tokens_details.unwrap_or_default();
-                    (
-                        usage.input_tokens,
-                        details.cached_tokens,
-                        details.cache_write_tokens,
-                        usage.output_tokens,
-                        usage.total_tokens,
-                    )
-                }));
-            }
-            AgentEventData::Context(ContextEvent::TicketSettled(settled)) => {
-                let usage = &settled.usage["exact"];
-                let count = |key: &str| usage[key].as_u64();
-                usages.push((|| {
-                    Some((
-                        count("input_tokens")?,
-                        count("cached_input_tokens")?,
-                        count("cache_write_input_tokens")?,
-                        count("output_tokens")?,
-                        count("total_tokens")?,
-                    ))
-                })());
-            }
-            _ => {}
+        if let AgentEventData::Context(ContextEvent::TicketSettled(settled)) = data {
+            let usage = &settled.usage["exact"];
+            let count = |key: &str| usage[key].as_u64();
+            usages.push((|| {
+                Some((
+                    count("input_tokens")?,
+                    count("cached_input_tokens")?,
+                    count("cache_write_input_tokens")?,
+                    count("output_tokens")?,
+                    count("total_tokens")?,
+                ))
+            })());
         }
     }
     let [Some(reported)] = usages.as_slice() else {

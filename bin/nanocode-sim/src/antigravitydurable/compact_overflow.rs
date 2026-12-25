@@ -409,14 +409,8 @@ async fn run_rejected_compaction(
     }
     let mut receipts = Vec::new();
     for event in &seen {
-        match event.data() {
-            Ok(AgentEventData::Context(ContextEvent::TicketSettled(settled))) => {
-                receipts.push(settled.status);
-            }
-            Ok(AgentEventData::Context(
-                ContextEvent::CompactionCompleted(_) | ContextEvent::CompactionFailed(_),
-            )) => receipts.push("announced in the turn".to_owned()),
-            _ => {}
+        if let Ok(AgentEventData::Context(ContextEvent::TicketSettled(settled))) = event.data() {
+            receipts.push(settled.status);
         }
     }
     if receipts != ["failed"] {

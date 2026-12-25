@@ -5,7 +5,6 @@ const OVER_WINDOW: u64 = 250_000;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
-    in_turn: [usize; 3],
     tickets: Vec<(String, String)>,
     summaries: u64,
     answered: Result<u64, &'static str>,
@@ -37,23 +36,13 @@ async fn seen(
     mut turn: nanocode::Turn,
     from: u64,
 ) -> Checked<Seen> {
-    let mut events = Vec::new();
-    while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
-        events.push(event.kind);
-    }
+    while nanocode_sync::StreamExt::next(&mut turn).await.is_some() {}
     let answered = match turn.result().await {
         Ok(result) => Ok(spent(&result)),
         Err(error) => Err(class(&error)),
     };
     sleep(REST).await;
-    let count = |kind| events.iter().filter(|seen| **seen == kind).count();
     Ok(Seen {
-        in_turn: [
-            AgentEventKind::ModelCompactionStarted,
-            AgentEventKind::ModelCompactionCompleted,
-            AgentEventKind::ModelCompactionFailed,
-        ]
-        .map(count),
         tickets: tickets(session)?,
         summaries: wire.paid.load(Ordering::SeqCst) - from,
         answered,
@@ -88,7 +77,6 @@ pub(super) fn refused_request(seed: u64) -> Checked<u64> {
             let turn = session.begun("p1", HUGE).await?;
             let seen = seen(&mut session, &wire, turn, 0).await?;
             let expected = Seen {
-                in_turn: [0, 0, 0],
                 tickets: vec![("overflow".to_owned(), "installed".to_owned())],
                 summaries: 1,
                 answered: Ok(100),
@@ -118,7 +106,6 @@ pub(super) fn exhausted_response(seed: u64) -> Checked<u64> {
             let turn = session.begun("p1", EXHAUST).await?;
             let seen = seen(&mut session, &wire, turn, 0).await?;
             let expected = Seen {
-                in_turn: [0, 0, 0],
                 tickets: vec![("overflow".to_owned(), "installed".to_owned())],
                 summaries: 1,
                 answered: Ok(200),
@@ -152,7 +139,6 @@ pub(super) fn exhausted_again(seed: u64) -> Checked<u64> {
             let turn = session.begun("p1", "").await?;
             let seen = seen(&mut session, &wire, turn, 0).await?;
             let expected = Seen {
-                in_turn: [0, 0, 0],
                 tickets: vec![("overflow".to_owned(), "installed".to_owned())],
                 summaries: 1,
                 answered: Err("another error"),
@@ -196,7 +182,6 @@ pub(super) fn unfit_request(seed: u64) -> Checked<u64> {
             let turn = session.begun("p2", "").await?;
             let seen = seen(&mut session, &wire, turn, from).await?;
             let expected = Seen {
-                in_turn: [0, 0, 0],
                 tickets: vec![("overflow".to_owned(), "installed".to_owned())],
                 summaries: 1,
                 answered: Ok(100),
@@ -219,7 +204,6 @@ pub(super) fn over_after_install(seed: u64) -> Checked<u64> {
             let turn = session.begun("p1", "").await?;
             let seen = seen(&mut session, &wire, turn, 0).await?;
             let expected = Seen {
-                in_turn: [0, 0, 0],
                 tickets: vec![("threshold".to_owned(), "installed".to_owned())],
                 summaries: 1,
                 answered: Ok(100),
@@ -254,7 +238,6 @@ pub(super) fn stopped_summary(seed: u64) -> Checked<u64> {
             let seen = seen(&mut session, &wire, turn, 0).await?;
             wire.summary.open();
             let expected = Seen {
-                in_turn: [0, 0, 0],
                 tickets: vec![("overflow".to_owned(), "cancelled".to_owned())],
                 summaries: 0,
                 answered: Err("cancelled"),

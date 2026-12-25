@@ -1242,9 +1242,7 @@ async fn tail(completed: usize) -> Result<(), String> {
     if events.iter().any(|event| {
         matches!(
             event.kind,
-            AgentEventKind::ModelCompactionStarted
-                | AgentEventKind::CompactionStarted
-                | AgentEventKind::CompactionSettled
+            AgentEventKind::CompactionStarted | AgentEventKind::CompactionSettled
         )
     }) {
         return Err("the turn's stream carries a ticket's events".to_owned());
@@ -1920,10 +1918,7 @@ async fn size_refusal(refusals: u64) -> Result<(), String> {
     let ticket = session.begin_held().await?;
     session.wire.overflows.store(refusals, Ordering::Release);
     let mut refused = session.prompt("mark-refused", "mark-refused").await?;
-    let mut events = Vec::new();
-    while let Some(event) = nanocode_sync::StreamExt::next(&mut refused).await {
-        events.push(event);
-    }
+    while nanocode_sync::StreamExt::next(&mut refused).await.is_some() {}
     let result = refused.await;
     let receipt = ticket.receipt().await;
     if receipt.status() != "cancelled" {
@@ -1933,14 +1928,8 @@ async fn size_refusal(refusals: u64) -> Result<(), String> {
         ));
     }
     spent(&receipt, 0, false)?;
-    let compactions = (
-        count(&events, AgentEventKind::ModelCompactionStarted),
-        count(&events, AgentEventKind::ModelCompactionCompleted),
-    );
-    if compactions != (0, 0) || session.last_installed()?.is_none() {
-        return Err(format!(
-            "{refusals} size refusals announced {compactions:?} compactions in the turn"
-        ));
+    if session.last_installed()?.is_none() {
+        return Err(format!("{refusals} size refusals installed nothing"));
     }
     match (refusals, result) {
         (1, Ok(result)) => {

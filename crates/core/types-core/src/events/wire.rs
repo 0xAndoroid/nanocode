@@ -92,15 +92,6 @@ pub enum AgentEventKind {
     #[serde(rename = "model.call.failed")]
     ModelCallFailed,
 
-    #[serde(rename = "model.compaction.started")]
-    ModelCompactionStarted,
-
-    #[serde(rename = "model.compaction.completed")]
-    ModelCompactionCompleted,
-
-    #[serde(rename = "model.compaction.failed")]
-    ModelCompactionFailed,
-
     #[serde(rename = "compaction.started")]
     CompactionStarted,
 
@@ -243,15 +234,6 @@ impl AgentEvent {
             }
             AgentEventKind::ModelCallFailed => {
                 AgentEventData::Model(ModelEvent::CallFailed(self.decode_payload()?))
-            }
-            AgentEventKind::ModelCompactionStarted => {
-                AgentEventData::Context(ContextEvent::CompactionStarted(self.decode_payload()?))
-            }
-            AgentEventKind::ModelCompactionCompleted => {
-                AgentEventData::Context(ContextEvent::CompactionCompleted(self.decode_payload()?))
-            }
-            AgentEventKind::ModelCompactionFailed => {
-                AgentEventData::Context(ContextEvent::CompactionFailed(self.decode_payload()?))
             }
             AgentEventKind::CompactionStarted => {
                 AgentEventData::Context(ContextEvent::TicketStarted(self.decode_payload()?))

@@ -22,7 +22,7 @@ use nanocode_agent_core::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
         CompactionOwner, CompactionRun, CompactionTail, CompactionTicket, Compactions, Compactor,
         ContextLoad, Install, LiveInstructions, Preparation, PreparedCompaction, RefusalTrigger,
-        SummaryUsage, Ticket, TurnMark, TurnRefusal, prepared,
+        Round, SummaryUsage, Ticket, TurnMark, TurnRefusal, prepared,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AttemptDecision},
     input::Prompt,
@@ -299,7 +299,8 @@ impl Mock {
 
     async fn boundary(self: &Arc<Self>, items: &mut Vec<u64>, load: ContextLoad) -> AtBoundary {
         let mut live = Live(items);
-        Compactor::at_boundary(self, &mut live, load, std::future::pending())
+        Round::default()
+            .at_boundary(self, &mut live, load, std::future::pending())
             .await
             .unwrap_or(AtBoundary::Unchanged)
     }
@@ -680,28 +681,33 @@ async fn attempts() -> Checked {
         format!("one failed history was summarized {} times", mock.paid())
     })?;
     let over = mock.boundary(&mut items, load(101, 100)).await;
-    expect(over == AtBoundary::Overflow, || {
-        format!("a request over the window without a ticket met the boundary as {over:?}")
+    expect(over == AtBoundary::Unchanged && mock.paid() == 2, || {
+        format!(
+            "a request over the window after a failed summary met the boundary as {over:?} after {} summaries",
+            mock.paid()
+        )
     })?;
     mock.model.set("second".to_owned());
     mock.boundary(&mut items, load(7, 100)).await;
     sleep(TICK).await;
-    expect(mock.paid() == 2, || {
+    expect(mock.paid() == 3, || {
         "a new model did not start a new threshold ticket".to_owned()
     })
 }
 
 async fn attempts_after_install() -> Checked {
-    for foreground in [false, true] {
+    for overflow in [false, true] {
         let (mock, _events) = Mock::open(vec![1, 1, 1], false);
         let mut items = mock.lend().await;
         mock.boundary(&mut items, load(3, 100)).await;
         sleep(TICK).await;
-        if foreground {
-            mock.compactor
-                .foreground(async { Ok(()) })
+        if overflow {
+            mock.latency.set(Some(TICK));
+            let mut live = Live(&mut items);
+            Round::default()
+                .overflow(&mock, &mut live, std::future::pending())
                 .await
-                .map_err(|error| format!("foreground: {error}"))?;
+                .map_err(|error| format!("overflow: {error}"))?;
         } else {
             mock.answer.fire();
             sleep(TICK).await;
@@ -710,9 +716,10 @@ async fn attempts_after_install() -> Checked {
         let mut grown = vec![1, 1, 1, 1];
         mock.boundary(&mut grown, load(4, 100)).await;
         sleep(TICK).await;
-        expect(mock.paid() == 2, || {
+        let paid = 2 + u64::from(overflow);
+        expect(mock.paid() == paid, || {
             format!(
-                "a history that grew back after a compaction (foreground {foreground}) was summarized {} times",
+                "a history that grew back after a compaction (overflow {overflow}) was summarized {} times",
                 mock.paid()
             )
         })?;
@@ -802,17 +809,16 @@ async fn transient() -> Checked {
     mock.engine().never_compact();
     let mut items = mock.lend().await;
     let at = mock.boundary(&mut items, load(101, 100)).await;
-    let replaced = mock.compactor.foreground(async { Ok(()) }).await;
+    mock.rest(items);
+    let refused = mock.refused().await?;
     expect(
         at == AtBoundary::Unchanged
             && mock.compactor.open().is_none()
             && matches!(
-                replaced,
-                Err(NanocodeError::CompactionRefused(
-                    CompactionRefusal::TransientSession
-                ))
+                refused,
+                NanocodeError::CompactionRefused(CompactionRefusal::TransientSession)
             ),
-        || format!("a transient session over its window met a boundary as {at:?} and {replaced:?}"),
+        || format!("a transient session over its window met a boundary as {at:?} and {refused}"),
     )
 }
 
@@ -826,8 +832,11 @@ async fn summary_fails_over_window() -> Checked {
     };
     let boundary = mock.boundary(&mut items, load(101, 100));
     let (at, ()) = nanocode_sync::join!(boundary, failing);
-    expect(at == AtBoundary::Overflow, || {
-        format!("a turn over the window met a failed summary as {at:?}")
+    expect(at == AtBoundary::Unchanged && mock.paid() == 2, || {
+        format!(
+            "a turn over the window met a failed summary as {at:?} after {} summaries",
+            mock.paid()
+        )
     })
 }
 
@@ -871,7 +880,8 @@ async fn stop_during_render() -> Checked {
     mock.answer.fire();
     sleep(TICK).await;
     let mut live = Live(&mut items);
-    let stopped = Compactor::at_boundary(&mock, &mut live, load(1, 100), sleep(TICK));
+    let mut round = Round::default();
+    let stopped = round.at_boundary(&mock, &mut live, load(1, 100), sleep(TICK));
     let stopped = nanocode_platform::timeout(WAIT, stopped).await;
     expect(matches!(stopped, Ok(Ok(AtBoundary::Unchanged))), || {
         "a stopped turn waited for the host to render its instructions".to_owned()
@@ -1023,33 +1033,38 @@ fn reopens(error: &NanocodeError) -> bool {
 }
 
 async fn unresolved_install() -> Checked {
-    for foreground in [false, true] {
+    for overflow in [false, true] {
         let (mock, _events) = Mock::open(vec![1, 2, 3], true);
-        if foreground {
-            let lost = mock
-                .compactor
-                .foreground(async { Err::<(), _>(unresolved()) });
-            expect(lost.await.is_err(), || {
-                "a lost foreground commit was reported as done".to_owned()
+        mock.commit_unresolved.set(true);
+        mock.answer.fire();
+        if overflow {
+            let mut items = mock.lend().await;
+            let lost = Round::default()
+                .overflow(&mock, &mut Live(&mut items), std::future::pending())
+                .await;
+            mock.rest(items);
+            expect(lost.is_err(), || {
+                "a lost overflow commit was reported as done".to_owned()
             })?;
         } else {
-            mock.commit_unresolved.set(true);
-            mock.answer.fire();
             settled(&mock.begin().await?, "unresolved", true).await?;
         }
         let begun = mock.refused().await?;
         let mut items = mock.lend().await;
         let mut live = Live(&mut items);
-        let boundary =
-            Compactor::at_boundary(&mock, &mut live, load(1, 100), std::future::pending()).await;
-        let replaced = mock.compactor.foreground(async { Ok(()) }).await;
+        let boundary = Round::default()
+            .at_boundary(&mock, &mut live, load(1, 100), std::future::pending())
+            .await;
+        let refused = Round::default()
+            .overflow(&mock, &mut live, std::future::pending())
+            .await;
         expect(
             reopens(&begun)
                 && boundary.as_ref().is_err_and(reopens)
-                && replaced.as_ref().is_err_and(reopens),
+                && refused.as_ref().is_err_and(reopens),
             || {
                 format!(
-                    "after a lost commit the session goes on: begin {begun}, boundary {boundary:?}, foreground {replaced:?}"
+                    "after a lost commit (overflow {overflow}) the session goes on: begin {begun}, boundary {boundary:?}, overflow {refused:?}"
                 )
             },
         )?;
@@ -1098,7 +1113,9 @@ async fn stopped_turn() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
     let mut items = mock.lend().await;
     let mut live = Live(&mut items);
-    let at = Compactor::at_boundary(&mock, &mut live, load(3, 100), std::future::ready(())).await;
+    let at = Round::default()
+        .at_boundary(&mock, &mut live, load(3, 100), std::future::ready(()))
+        .await;
     expect(
         matches!(at, Ok(AtBoundary::Unchanged)) && mock.compactor.open().is_none(),
         || "a stopped turn began a compaction".to_owned(),
@@ -1124,23 +1141,14 @@ async fn typed_refusals() -> Checked {
     let (mock, _events) = Mock::open(vec![1, 2, 3], true);
     let ticket = mock.begin().await?;
     let open = mock.refused().await?;
-    let engine = mock.engine();
-    let running = mock
-        .compactor
-        .foreground(async { engine.begin(None).await.map(|_| ()) })
-        .await;
     expect(
         matches!(
             open,
             NanocodeError::CompactionRefused(CompactionRefusal::TicketOpen)
-        ) && matches!(
-            running,
-            Err(NanocodeError::CompactionRefused(
-                CompactionRefusal::ForegroundRunning
-            ))
         ),
-        || format!("a second compaction was refused with {open} and {running:?}"),
+        || format!("a second compaction was refused with {open}"),
     )?;
+    ticket.cancel();
     settled(&ticket, "cancelled", false).await?;
     let (empty, _events) = Mock::open(Vec::new(), true);
     let nothing = empty.engine().begin(None).await;
@@ -1204,6 +1212,7 @@ async fn schedules(seed: u64) -> Checked<(u64, u64)> {
         whole(&items, next)?;
         let id = format!("turn-{turn}");
         mock.compactor.turn_started(&id, items.len());
+        let mut round = Round::default();
         for _ in 0..rng.below(6) {
             items.push(next);
             next += 1;
@@ -1220,26 +1229,15 @@ async fn schedules(seed: u64) -> Checked<(u64, u64)> {
                 }
             };
             let mut live = Live(&mut items);
-            let boundary = Compactor::at_boundary(&mock, &mut live, load, stopped);
-            let reached = match rng.below(12) {
+            let boundary = round.at_boundary(&mock, &mut live, load, stopped);
+            match rng.below(12) {
                 0 => {
                     let within = Duration::from_micros(rng.below(2_000));
-                    nanocode_platform::timeout(within, boundary).await.ok()
+                    drop(nanocode_platform::timeout(within, boundary).await);
                 }
-                _ => Some(boundary.await),
-            };
-            if let Some(Ok(AtBoundary::Overflow)) = reached {
-                let summary = SUMMARY + mock.paid.fetch_add(1, Ordering::SeqCst);
-                let items = &mut items;
-                mock.compactor
-                    .foreground(async move {
-                        items.clear();
-                        items.push(summary);
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|error| format!("foreground: {error}"))?;
+                _ => drop(boundary.await),
             }
+            round.accepted();
             whole(&items, next)?;
             sleep(Duration::from_micros(rng.below(1_500))).await;
         }

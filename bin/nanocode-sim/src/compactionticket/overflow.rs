@@ -1,5 +1,3 @@
-use nanocode_agent_core::compaction::Round;
-
 use super::*;
 
 async fn overflowed(mock: &Arc<Mock>, round: &mut Round, items: &mut Vec<u64>) -> Checked<bool> {

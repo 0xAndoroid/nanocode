@@ -17,7 +17,6 @@ const SETTLED: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
-    in_turn: [usize; 3],
     tickets: Vec<(String, String)>,
     summaries: u64,
     answered: Result<u64, &'static str>,
@@ -182,10 +181,7 @@ impl Session {
     }
 
     async fn seen(&mut self, mut turn: Turn, from: u64) -> Result<Seen, String> {
-        let mut events = Vec::new();
-        while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
-            events.push(event);
-        }
+        while nanocode_sync::StreamExt::next(&mut turn).await.is_some() {}
         let answered = match turn.await {
             Ok(result) => Ok(result
                 .usage
@@ -194,14 +190,7 @@ impl Session {
             Err(error) => Err(class(&error)),
         };
         nanocode_platform::sleep(SETTLED).await;
-        let count = |kind| events.iter().filter(|event| event.kind == kind).count();
         Ok(Seen {
-            in_turn: [
-                AgentEventKind::ModelCompactionStarted,
-                AgentEventKind::ModelCompactionCompleted,
-                AgentEventKind::ModelCompactionFailed,
-            ]
-            .map(count),
             tickets: self.tickets(),
             summaries: self.wire.summaries.load(Ordering::Acquire) - from,
             answered,
@@ -234,7 +223,6 @@ async fn refused_request(media: Media, store: Store, refusals: u64) -> Result<u6
     let turn = session.prompt("overflow-refused").await?;
     let seen = session.seen(turn, 0).await?;
     let expected = Seen {
-        in_turn: [0, 0, 0],
         tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 1,
         answered: match refusals {
@@ -280,7 +268,6 @@ async fn unfit_request(media: Media) -> Result<u64, String> {
     let turn = session.prompt("overflow-unfit").await?;
     let seen = session.seen(turn, from).await?;
     let expected = Seen {
-        in_turn: [0, 0, 0],
         tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 1,
         answered: Ok(TURN_INPUT),
@@ -304,7 +291,6 @@ async fn stopped_summary(media: Media) -> Result<u64, String> {
     let seen = session.seen(turn, 0).await?;
     session.wire.hold_summary.store(false, Ordering::Release);
     let expected = Seen {
-        in_turn: [0, 0, 0],
         tickets: vec![("overflow".to_owned(), "cancelled".to_owned())],
         summaries: 1,
         answered: Err("cancelled"),

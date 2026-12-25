@@ -1067,9 +1067,7 @@ async fn tail(completed: usize) -> Result<(), String> {
     if events.iter().any(|event| {
         matches!(
             event.kind,
-            AgentEventKind::ModelCompactionStarted
-                | AgentEventKind::CompactionStarted
-                | AgentEventKind::CompactionSettled
+            AgentEventKind::CompactionStarted | AgentEventKind::CompactionSettled
         )
     }) {
         return Err("the turn's stream carries a ticket's events".to_owned());
@@ -1593,7 +1591,7 @@ async fn size_refusal() -> Result<(), String> {
     let ticket = session.begin_held().await?;
     session.wire.overflows.store(1, Ordering::Release);
     let refused = session.prompt("mark-refused", "mark-refused").await?;
-    let (events, input) = ended(refused).await?;
+    let (_, input) = ended(refused).await?;
     let receipt = ticket.receipt().await;
     if receipt.status() != "cancelled" {
         return Err(format!(
@@ -1602,13 +1600,9 @@ async fn size_refusal() -> Result<(), String> {
         ));
     }
     spent(&receipt, 0, false)?;
-    let compactions = (
-        count(&events, AgentEventKind::ModelCompactionStarted),
-        count(&events, AgentEventKind::ModelCompactionCompleted),
-    );
-    if compactions != (0, 0) || input != TURN_INPUT || session.last_installed()?.is_none() {
+    if input != TURN_INPUT || session.last_installed()?.is_none() {
         return Err(format!(
-            "a size refusal announced {compactions:?} compactions in the turn, which reports {input} input tokens"
+            "a size refusal left a turn that reports {input} input tokens"
         ));
     }
     ordered(

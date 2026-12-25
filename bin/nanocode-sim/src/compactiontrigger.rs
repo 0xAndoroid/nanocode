@@ -483,10 +483,7 @@ async fn run(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Ran, Str
             ticket.receipt().await;
         }
         while let Some(event) = session.try_recv() {
-            if matches!(
-                event.kind,
-                AgentEventKind::ModelCompactionStarted | AgentEventKind::CompactionStarted
-            ) {
+            if event.kind == AgentEventKind::CompactionStarted {
                 started.push(
                     serde_json::from_str::<Value>(event.payload.get())
                         .map_err(|error| format!("compaction event: {error}"))?,

@@ -579,7 +579,6 @@ enum Phase<B: PreparedCompaction> {
     Preparing(Arc<Ticket<B>>),
     Ready(Arc<Ticket<B>>, Arc<Slot<B::Summary>>),
     Installing(Arc<Ticket<B>>),
-    Foreground,
 }
 
 impl<B: PreparedCompaction> Clone for Phase<B> {
@@ -589,7 +588,6 @@ impl<B: PreparedCompaction> Clone for Phase<B> {
             Self::Preparing(ticket) => Self::Preparing(Arc::clone(ticket)),
             Self::Ready(ticket, summary) => Self::Ready(Arc::clone(ticket), Arc::clone(summary)),
             Self::Installing(ticket) => Self::Installing(Arc::clone(ticket)),
-            Self::Foreground => Self::Foreground,
         }
     }
 }
@@ -600,7 +598,7 @@ impl<B: PreparedCompaction> Phase<B> {
             Self::Preparing(ticket) | Self::Ready(ticket, _) | Self::Installing(ticket) => {
                 Some(ticket)
             }
-            Self::Idle | Self::Foreground => None,
+            Self::Idle => None,
         }
     }
 
@@ -659,9 +657,6 @@ impl<B: PreparedCompaction> Standing<B> {
                 self.phase = phase;
                 Ok(())
             }
-            Phase::Foreground => Err(NanocodeError::CompactionRefused(
-                CompactionRefusal::ForegroundRunning,
-            )),
             Phase::Preparing(_) | Phase::Ready(..) | Phase::Installing(_) => Err(
                 NanocodeError::CompactionRefused(CompactionRefusal::TicketOpen),
             ),
@@ -680,7 +675,6 @@ pub struct ContextLoad {
 pub enum AtBoundary {
     Unchanged,
     Installed,
-    Overflow,
 }
 
 pub struct Compactor<B: PreparedCompaction> {
@@ -1165,20 +1159,11 @@ impl<B: PreparedCompaction> Compactor<B> {
         }
     }
 
-    pub async fn at_boundary(
-        backend: &Arc<B>,
-        live: &mut B::Live<'_>,
-        load: ContextLoad,
-        cancelled: impl Future<Output = ()> + MaybeSend,
-    ) -> Result<AtBoundary> {
-        Self::boundary(backend, live, load, None, cancelled.shared()).await
-    }
-
     async fn boundary(
         backend: &Arc<B>,
         live: &mut B::Live<'_>,
         load: ContextLoad,
-        round: Option<&mut Round>,
+        round: &mut Round,
         cancelled: impl Future<Output = ()> + Clone + MaybeSend,
     ) -> Result<AtBoundary> {
         let this = backend.compactor();
@@ -1192,7 +1177,7 @@ impl<B: PreparedCompaction> Compactor<B> {
             && this.idle()
             && (!stopped() || mutated(Mutation::StoppedTurnBegins))
             && !this.attempted(backend, live)
-            && round.as_ref().is_none_or(|round| !round.summarized)
+            && !round.summarized
             && let Some(captured) = backend.capture(live)
         {
             let begun = Self::begin(backend, CompactionTrigger::Threshold, captured, None);
@@ -1227,30 +1212,21 @@ impl<B: PreparedCompaction> Compactor<B> {
         if !(over && load.trigger.is_some() && this.idle() && !stopped()) {
             return Ok(AtBoundary::Unchanged);
         }
-        match round {
-            None => Ok(AtBoundary::Overflow),
-            Some(round) => Ok(
-                match Self::overflow(backend, live, round, cancelled).await? {
-                    true => AtBoundary::Installed,
-                    false => AtBoundary::Unchanged,
-                },
-            ),
-        }
+        Ok(
+            match Self::overflow(backend, live, round, cancelled).await? {
+                true => AtBoundary::Installed,
+                false => AtBoundary::Unchanged,
+            },
+        )
     }
 
     async fn installed(
         backend: &Arc<B>,
         live: &mut B::Live<'_>,
         (unfit, tail): (bool, CompactionTail),
-        round: Option<&mut Round>,
+        round: &mut Round,
         cancelled: impl Future<Output = ()> + Clone + MaybeSend,
     ) -> Result<AtBoundary> {
-        let Some(round) = round else {
-            return Ok(match unfit {
-                true => AtBoundary::Overflow,
-                false => AtBoundary::Installed,
-            });
-        };
         if unfit {
             if tail.items == 0 && !mutated(Mutation::EmptyTailSummarizedAgain) {
                 round.summarized = true;
@@ -1329,7 +1305,7 @@ impl<B: PreparedCompaction> Compactor<B> {
             Phase::Preparing(ticket) => Some((Arc::clone(&ticket.state), false)),
             Phase::Ready(ticket, _) => Some((Arc::clone(&ticket.state), ticket.state.stopped())),
             Phase::Installing(ticket) => Some((Arc::clone(&ticket.state), true)),
-            Phase::Idle | Phase::Foreground => None,
+            Phase::Idle => None,
         })
     }
 
@@ -1348,50 +1324,10 @@ impl<B: PreparedCompaction> Compactor<B> {
         }) && !mutated(Mutation::ThresholdReattempted)
     }
 
-    pub async fn foreground<T>(
-        &self,
-        replace: impl Future<Output = Result<T>> + MaybeSend,
-    ) -> Result<T> {
-        let foreground = self.begin_foreground().await?;
-        let replaced = replace.await;
-        match &replaced {
-            Ok(_) => self.replaced(),
-            Err(error) if CompactionStatus::failure(error) == CompactionStatus::Unresolved => {
-                self.unresolved(&error.to_string());
-            }
-            Err(_) => {}
-        }
-        drop(foreground);
-        replaced
-    }
-
-    async fn begin_foreground(&self) -> Result<Foreground<'_, B>> {
-        loop {
-            self.cancel_open().await;
-            match self
-                .standing
-                .modify(|standing| standing.claim(Phase::Foreground))
-            {
-                Err(NanocodeError::CompactionRefused(CompactionRefusal::TicketOpen)) => {}
-                claimed => return claimed.map(|()| Foreground(self)),
-            }
-        }
-    }
-
     pub async fn cancel_open(&self) -> Option<Arc<CompactionReceipt>> {
         let open = self.open()?;
         open.cancel();
         Some(open.receipt().await)
-    }
-}
-
-struct Foreground<'a, B: PreparedCompaction>(&'a Compactor<B>);
-
-impl<B: PreparedCompaction> Drop for Foreground<'_, B> {
-    fn drop(&mut self) {
-        self.0
-            .standing
-            .update(|standing| standing.phase = Phase::Idle);
     }
 }
 
@@ -1432,7 +1368,7 @@ impl Round {
         load: ContextLoad,
         cancelled: impl Future<Output = ()> + MaybeSend,
     ) -> Result<AtBoundary> {
-        Compactor::boundary(backend, live, load, Some(self), cancelled.shared()).await
+        Compactor::boundary(backend, live, load, self, cancelled.shared()).await
     }
 
     pub async fn overflow<B: PreparedCompaction>(
@@ -1574,8 +1510,6 @@ async fn compact_with_result<B: PreparedCompaction>(
         }
         CompactionOutcome::Failed(failure) => Err(NanocodeError::CompactionFailed {
             detail: failure.to_string(),
-            requires_session_stop: false,
-            recovery: crate::CompactionRecovery::None,
         }),
     }
 }

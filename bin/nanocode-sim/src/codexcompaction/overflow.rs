@@ -2,7 +2,6 @@ use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
-    in_turn: [usize; 3],
     tickets: Vec<(String, String)>,
     summaries: usize,
     answered: Result<u64, &'static str>,
@@ -35,10 +34,7 @@ async fn seen(
     mut turn: Turn,
     from: usize,
 ) -> Result<Seen, String> {
-    let mut events = Vec::new();
-    while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
-        events.push(event);
-    }
+    while nanocode_sync::StreamExt::next(&mut turn).await.is_some() {}
     let answered = match turn.await {
         Ok(result) => Ok(result
             .usage
@@ -48,12 +44,6 @@ async fn seen(
     };
     nanocode_platform::sleep(SETTLED).await;
     Ok(Seen {
-        in_turn: [
-            AgentEventKind::ModelCompactionStarted,
-            AgentEventKind::ModelCompactionCompleted,
-            AgentEventKind::ModelCompactionFailed,
-        ]
-        .map(|kind| count(&events, kind)),
         tickets: tickets(stream),
         summaries: session.wire.asked_summaries() - from,
         answered,
@@ -77,7 +67,6 @@ async fn refused_request(refusals: u64) -> Result<(), String> {
     let turn = session.prompt("mark-refused", "mark-refused").await?;
     let seen = seen(&session, &mut stream, turn, 0).await?;
     let expected = Seen {
-        in_turn: [0, 0, 0],
         tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 1,
         answered: match refusals {
@@ -112,7 +101,6 @@ async fn unfit_request() -> Result<(), String> {
     let turn = session.prompt("mark-unfit", "mark-unfit").await?;
     let seen = seen(&session, &mut stream, turn, from).await?;
     let expected = Seen {
-        in_turn: [0, 0, 0],
         tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 1,
         answered: Ok(TURN_INPUT),
@@ -138,7 +126,6 @@ async fn stopped_summary() -> Result<(), String> {
     let seen = seen(&session, &mut stream, turn, 0).await?;
     session.wire.release_summary();
     let expected = Seen {
-        in_turn: [0, 0, 0],
         tickets: vec![("overflow".to_owned(), "cancelled".to_owned())],
         summaries: 1,
         answered: Err("cancelled"),
@@ -222,7 +209,6 @@ async fn rejected_image() -> Result<(), String> {
         .map_err(failed("mark-image"))?;
     let seen = seen(&session, &mut stream, turn, 0).await?;
     let expected = Seen {
-        in_turn: [0, 0, 0],
         tickets: vec![("overflow".to_owned(), "installed".to_owned())],
         summaries: 2,
         answered: Ok(TURN_INPUT),

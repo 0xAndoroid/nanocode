@@ -720,10 +720,10 @@ fn check_pi_and_codex_run_events() -> Result<(), String> {
             "status": "completed", "model": "gpt-6.2-astra", "reasoning_mode": "standard",
             "effort": "high", "transport": "websocket", "orchestration": "codex",
             "duration_ms": 42, "duration_ns": 12_000_000, "model_calls": 2, "steers": 0,
-            "compactions": 0, "tool_calls": 1, "connection_attempts": 1,
+            "tool_calls": 1, "connection_attempts": 1,
             "websocket_reconnects": 0, "response_attempts": 2, "response_retries": 0,
             "connection_duration_ns": 1, "retry_backoff_duration_ns": 0,
-            "model_duration_ns": 10, "compaction_duration_ns": 0, "warmup_duration_ns": 0,
+            "model_duration_ns": 10, "warmup_duration_ns": 0,
             "tool_work_duration_ns": 1, "tool_wall_duration_ns": 1,
             "usage": {
                 "input_tokens": 50, "cached_input_tokens": 10, "cache_write_input_tokens": 0,
