@@ -51,6 +51,7 @@ pub struct AntigravityHarness {
     sender: Option<Arc<dyn Sender>>,
     direct_tools_for: Option<Direct>,
     direct_subagents: bool,
+    headless: bool,
     context_window: Option<u64>,
     host_reinvokes_root: bool,
     steer_preempts_model: bool,
@@ -151,6 +152,12 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn direct_subagents(mut self, enabled: bool) -> Self {
         self.direct_subagents = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
         self
     }
 
@@ -668,6 +675,7 @@ impl AntigravityHarness {
                 skills: &skills,
                 messaging: session_context.settings.shell_commands
                     == nanocode_home::ShellCommands::Background,
+                slash_commands: !self.headless,
             });
             let local_paths = hand.is_none() && (durable.is_none() || settings.tools.is_none());
             let before_instructions =

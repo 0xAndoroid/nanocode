@@ -1157,6 +1157,7 @@ impl EmbedHost {
                     })
                 })
                 .direct_subagents(config.subagents == Subagents::AllModels)
+                .headless(config.headless)
                 .context_window_tokens(config.context_window);
             builder = builder.google(google);
         }
@@ -1767,5 +1768,136 @@ mod tests {
             bad_shape.is_err(),
             "non-object provider_routing must be rejected"
         );
+    }
+
+    #[test]
+    fn antigravity_slash_commands_follow_embed_host_headless_mode() -> Result<()> {
+        use nanocode_http::layer::{BoxFuture, Error as HttpError, Request, Response, Sender};
+        use nanocode_sync::Atom;
+
+        #[derive(Default)]
+        struct CaptureSender(Atom<Vec<String>>);
+
+        impl Sender for CaptureSender {
+            fn send(
+                &self,
+                request: Request,
+            ) -> BoxFuture<'_, std::result::Result<Response, HttpError>> {
+                Box::pin(async move {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body.collect().await?)
+                            .map_err(|error| HttpError::new(error.to_string()))?;
+                    let system = body["systemInstruction"]["parts"][0]["text"]
+                        .as_str()
+                        .ok_or_else(|| HttpError::new("missing systemInstruction text"))?
+                        .to_owned();
+                    self.0.update(|seen| seen.push(system.clone()));
+                    let payload = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "candidates": [{
+                                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                                "finishReason": "STOP"
+                            }]
+                        })
+                    );
+                    let mut headers = nanocode_http::types::HeaderMap::new();
+                    headers.insert(
+                        nanocode_http::types::header::CONTENT_TYPE,
+                        nanocode_http::types::HeaderValue::from_static("text/event-stream"),
+                    );
+                    Ok(Response::new(
+                        nanocode_http::types::StatusCode::OK,
+                        headers,
+                        Box::pin(nanocode_sync::stream::once(async move {
+                            Ok(payload.into_bytes())
+                        })),
+                    ))
+                })
+            }
+        }
+
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            for headless in [false, true] {
+                let sender = Arc::new(CaptureSender::default());
+                let workspace = std::env::temp_dir();
+                let mut clients = EmbedClients::new();
+                clients.antigravity = Some(
+                    AntigravityHarness::new()
+                        .endpoint(nanocode::antigravity::Endpoint {
+                            base_url: "http://model.test".to_owned(),
+                            auth: nanocode::antigravity::Auth::ApiKey("test".to_owned()),
+                            user_agent: "test".to_owned(),
+                            route: nanocode::antigravity::Route::GeminiApi,
+                            notice: None,
+                        })
+                        .sender(Arc::clone(&sender) as Arc<dyn Sender>),
+                );
+                let config = EmbedHostConfig {
+                    workspace: workspace.clone(),
+                    session_context: Arc::new(nanocode_home::SessionContext::new(
+                        workspace.clone(),
+                        Default::default(),
+                        Vec::new(),
+                        nanocode_home::SessionShell::Disabled,
+                        None,
+                    )),
+                    store: None,
+                    gates: None,
+                    subagents: Subagents::Off,
+                    replace: false,
+                    tool_providers: Vec::new(),
+                    runners: Vec::new(),
+                    runner_servers: Vec::new(),
+                    gateway: None,
+                    google: GoogleOptions::default(),
+                    google_override: None,
+                    auth_mode: AuthMode::ApiKey,
+                    system_prompt: None,
+                    clients,
+                    headless,
+                    cyber_access_program: None,
+                    cache_ttl: None,
+                    context_window: None,
+                    max_output_tokens: None,
+                    compact_instructions: false,
+                    codex_direct: false,
+                    direct_tools: Vec::new(),
+                    codesign: true,
+                    skip_finish_check: true,
+                    image_elision: nanocode::claude::ImageElision::Off,
+                    no_reasoning_replay: false,
+                    tool_output_token_limit: None,
+                    lean_tool_arguments: false,
+                    working_state: None,
+                    hedge: nanocode::hedge::HedgePolicy::DEFAULT,
+                };
+                let model = AntigravityHarness::selection(DEFAULT_MODEL);
+                let host = EmbedHost::build_with_hooks(
+                    config,
+                    &model,
+                    Thinking::Low,
+                    EmbedHooks::default(),
+                )
+                .await?;
+                let (agent, events) = host.runtime.spawn().build().await?;
+                drop(events);
+                agent.prompt("hi").await?.result().await?;
+                agent.shutdown().await?;
+                let system = sender
+                    .0
+                    .read(|seen| seen.last().cloned())
+                    .ok_or("no model request recorded")?;
+                assert_eq!(
+                    system.contains("<slash_commands>"),
+                    !headless,
+                    "headless={headless} slash_commands mismatch"
+                );
+            }
+            Ok(())
+        })
     }
 }

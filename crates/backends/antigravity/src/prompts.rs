@@ -3,6 +3,7 @@ use std::path::Path;
 pub const SYSTEM: &str = include_str!("../prompts/system.md");
 pub const SKILLS: &str = include_str!("../prompts/skills.md");
 pub const MESSAGING: &str = include_str!("../prompts/messaging.md");
+pub const SLASH_COMMANDS: &str = include_str!("../prompts/slash_commands.md");
 pub const SEARCH: &str = include_str!("../prompts/search_web.md");
 const LOGS: &str = "<appDataDir>/brain/<conversation-id>/.system_generated/logs";
 pub const COMPACTION: &str = include_str!("../prompts/compaction.md");
@@ -12,6 +13,7 @@ pub struct Environment<'a> {
     pub workspace: &'a Path,
     pub skills: &'a [(String, String, String)],
     pub messaging: bool,
+    pub slash_commands: bool,
 }
 
 #[derive(Clone)]
@@ -58,7 +60,12 @@ pub fn system(environment: &Environment<'_>) -> String {
         true => MESSAGING,
         false => "",
     };
+    let slash_commands = match environment.slash_commands {
+        true => SLASH_COMMANDS,
+        false => "",
+    };
     SYSTEM
+        .replace("{{slash_commands}}", slash_commands)
         .replace("{{messaging}}", messaging)
         .replace("{{skills}}", &skills)
         .replace("{{os}}", environment.os)
@@ -191,4 +198,35 @@ pub fn context_summary(generated: &str, requests: &[String], summary: &str, logs
         LOGS
     ));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slash_commands_section_follows_host_capability() {
+        let with_slash = system(&Environment {
+            os: "linux",
+            workspace: Path::new("/tmp/ws"),
+            skills: &[],
+            messaging: false,
+            slash_commands: true,
+        });
+        assert!(with_slash.contains(&format!(
+            "</communication_style>\n{SLASH_COMMANDS}<subagents>"
+        )));
+
+        let without_slash = system(&Environment {
+            os: "linux",
+            workspace: Path::new("/tmp/ws"),
+            skills: &[],
+            messaging: false,
+            slash_commands: false,
+        });
+        assert!(!without_slash.contains("<slash_commands>"));
+        assert!(!without_slash.contains("</slash_commands>"));
+        assert!(without_slash.contains("</communication_style>\n<subagents>"));
+        assert_eq!(with_slash.replace(SLASH_COMMANDS, ""), without_slash);
+    }
 }
