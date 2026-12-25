@@ -4,7 +4,7 @@ pub(crate) mod wire;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use nanocode::{ClaudeClient, PromptRequest};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
@@ -114,6 +114,7 @@ fn sessions(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
 
 const GEMINI: &str = "gemini-4-neon";
 const PROBE: &str = "direct_probe";
+const BUILDER: &str = "builder_probe";
 const COMPUTER: &str = "mcp__cua_repl__js";
 const CAP: usize = 200_000;
 
@@ -170,7 +171,19 @@ fn build(
             )
             .map_err(|error| error.to_string())?
             .with_transport(script.clone());
-            builder.claude(nanocode::ClaudeHarness::new(client))
+            builder.claude(nanocode::ClaudeHarness::new(client).configure(|claude| {
+                Ok(claude.tool(
+                    nanocode::claude::ToolDefinition {
+                        name: BUILDER.into(),
+                        description: "Probe a tool registered on the builder".into(),
+                        input_schema: json!({"type": "object", "properties": {}}).into(),
+                        strict: None,
+                        defer_loading: false,
+                        cache_control: None,
+                    },
+                    |_| async { Err(format!("unexpected {BUILDER} call")) },
+                ))
+            }))
         }
         Harness::Codex | Harness::NativeSearch => {
             let client = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
@@ -363,7 +376,7 @@ fn check_roundtrip(harness: Harness, bodies: &[Arc<str>]) -> Result<u64, String>
         if harness == Harness::Claude
             && MOVED
                 .iter()
-                .chain(&["python"])
+                .chain(&["python", BUILDER])
                 .any(|name| !names(&tools).contains(name))
         {
             return Err(format!("missing native tools: {:?}", names(&tools)));
