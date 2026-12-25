@@ -921,6 +921,8 @@ fn check_resume_drops_one_hour_cache(
     Ok(())
 }
 
+const OVERFLOW: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}\n\n";
+
 // pi_compaction_usage_raw (CompactionUsageRaw)
 fn check_compaction_usage(
     seed: u64,
@@ -949,6 +951,7 @@ fn check_compaction_usage(
                 "r2",
                 json!({"input_tokens": 60_000, "output_tokens": 1}),
             ),
+            OVERFLOW.to_owned(),
             anthropic_sse(CLAUDE_MODEL, "summary of t1"),
             anthropic_sse(CLAUDE_MODEL, "summary of t2"),
             anthropic_sse(CLAUDE_MODEL, "r3"),
@@ -978,10 +981,6 @@ fn check_compaction_usage(
             .build()
             .await
             .map_err(|e| format!("pi compaction usage spawn: {e}"))?;
-        agent
-            .set_auto_compact_token_limit(Some(50_000))
-            .await
-            .map_err(|e| e.to_string())?;
         for (prompt, id) in [(p1, "pi-cu-t1"), (p2, "pi-cu-t2")] {
             agent
                 .prompt(PromptRequest::new(prompt).request_id(id))
@@ -1021,7 +1020,7 @@ fn check_compaction_usage(
     Ok(())
 }
 
-fn check_manual_compaction_rejected_usage(
+fn check_compaction_rejected_usage(
     seed: u64,
     stats: &mut PromptCacheStats,
     digest: &mut u64,
@@ -1047,6 +1046,7 @@ fn check_manual_compaction_rejected_usage(
                 "r2",
                 json!({"input_tokens": 60_000, "output_tokens": 1}),
             ),
+            OVERFLOW.to_owned(),
             anthropic_sse_usage_stop(
                 CLAUDE_MODEL,
                 "truncated summary",
@@ -1093,15 +1093,18 @@ fn check_manual_compaction_rejected_usage(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let mut sub = agent.subscribe();
-        let result = agent.compact_with_result(None).await;
+        let mut turn = agent
+            .prompt(PromptRequest::new("tr3").request_id("pi-cr-t3"))
+            .await
+            .map_err(|e| e.to_string())?;
         let mut events = Vec::new();
-        while let Some(event) = sub.try_recv() {
+        while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
             events.push(event);
         }
+        let result = turn.await;
         agent.shutdown().await.map_err(|e| e.to_string())?;
         if result.is_ok() {
-            return Err("a Pi manual compaction truncated by max_tokens was applied".to_owned());
+            return Err("a Pi compaction truncated by max_tokens was applied".to_owned());
         }
         Ok((sender.captured(), events))
     })?;
@@ -2198,7 +2201,7 @@ pub fn run(
     check_google_alias_strips_thought_signature(seed, stats, digest)?;
     check_resume_drops_one_hour_cache(seed, stats, digest)?;
     check_compaction_usage(seed, stats, digest)?;
-    check_manual_compaction_rejected_usage(seed, stats, digest)?;
+    check_compaction_rejected_usage(seed, stats, digest)?;
     check_subagent_promotes_one_hour_cache(seed, stats, digest)?;
     check_openai_retention_missing(seed, stats, digest)?;
     check_openai_assistant_id_shifts(seed, stats, digest)?;

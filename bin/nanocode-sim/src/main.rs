@@ -71,6 +71,7 @@ mod network;
 mod partitions;
 mod pgpool;
 mod pi_parity;
+mod picompaction;
 mod pitools;
 mod piunlisted;
 mod plog;
@@ -181,6 +182,7 @@ use crate::{
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
     pi_parity::{PiParityMutation, PiParityStats},
+    picompaction::{PiCompactionMutation, PiCompactionStats},
     pitools::{PiHarnessToolsMutation, PiHarnessToolsStats},
     piunlisted::{PiUnlistedToolsMutation, PiUnlistedToolsStats},
     plog::{PlogMutation, PlogStats},
@@ -305,6 +307,7 @@ struct Args {
     prepared_compaction: PreparedCompactionMutation,
     reopen_model: ReopenModelMutation,
     fork_boundary: ForkBoundaryMutation,
+    pi_compaction: PiCompactionMutation,
     pi_harness_tools: PiHarnessToolsMutation,
     prompt_pin: PromptPinMutation,
     pi_unlisted_tools: PiUnlistedToolsMutation,
@@ -558,6 +561,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut prepared_compaction = PreparedCompactionMutation::NONE;
     let mut reopen_model = ReopenModelMutation::None;
     let mut fork_boundary = ForkBoundaryMutation::None;
+    let mut pi_compaction = PiCompactionMutation::None;
     let mut pi_harness_tools = PiHarnessToolsMutation::None;
     let mut prompt_pin = PromptPinMutation::None;
     let mut pi_unlisted_tools = PiUnlistedToolsMutation::None;
@@ -760,6 +764,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
         (Scenario::ReopenModel, Some(name)) => reopen_model = ReopenModelMutation::parse(name)?,
         (Scenario::ForkBoundary, Some(name)) => fork_boundary = ForkBoundaryMutation::parse(name)?,
+        (Scenario::PiCompaction, Some(name)) => {
+            pi_compaction = PiCompactionMutation::parse(name)?;
+        }
         (Scenario::PiHarnessTools, Some(name)) => {
             pi_harness_tools = PiHarnessToolsMutation::parse(name)?;
         }
@@ -887,6 +894,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         compaction_trigger,
         reopen_model,
         fork_boundary,
+        pi_compaction,
         pi_harness_tools,
         prompt_pin,
         pi_unlisted_tools,
@@ -1080,6 +1088,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::ForkBoundary {
         return forkboundary::replay(seed, args.fork_boundary);
+    }
+    if args.scenario == Scenario::PiCompaction {
+        return picompaction::replay(seed, args.pi_compaction);
     }
     if args.scenario == Scenario::PiHarnessTools {
         return pitools::replay(seed, args.pi_harness_tools);
@@ -1502,6 +1513,7 @@ fn mutations() -> ExitCode {
     add("prepared_compaction", PreparedCompactionMutation::names());
     add("reopen_model", ReopenModelMutation::names());
     add("fork_boundary", ForkBoundaryMutation::names());
+    add("pi_compaction", PiCompactionMutation::names());
     add("pi_harness_tools", PiHarnessToolsMutation::names());
     add("prompt_pin", PromptPinMutation::names());
     add("pi_unlisted_tools", PiUnlistedToolsMutation::names());
@@ -1612,6 +1624,7 @@ struct Totals {
     prepared_compaction_totals: PreparedCompactionStats,
     reopen_model_totals: ReopenModelStats,
     fork_boundary_totals: ForkBoundaryStats,
+    pi_compaction_totals: PiCompactionStats,
     pi_harness_tools_totals: PiHarnessToolsStats,
     prompt_pin_totals: PromptPinStats,
     pi_unlisted_tools_totals: PiUnlistedToolsStats,
@@ -1705,6 +1718,7 @@ impl Totals {
             .add(&other.prepared_compaction_totals);
         self.reopen_model_totals.add(&other.reopen_model_totals);
         self.fork_boundary_totals.add(&other.fork_boundary_totals);
+        self.pi_compaction_totals.add(&other.pi_compaction_totals);
         self.pi_harness_tools_totals
             .add(&other.pi_harness_tools_totals);
         self.prompt_pin_totals.add(&other.prompt_pin_totals);
@@ -2144,6 +2158,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.fork_boundary_totals,
         ),
+        Scenario::PiCompaction => picompaction::judge(
+            seed,
+            args.pi_compaction,
+            args.twice,
+            args.options.verbose,
+            &mut totals.pi_compaction_totals,
+        ),
         Scenario::PiHarnessTools => pitools::judge(
             seed,
             args.pi_harness_tools,
@@ -2520,6 +2541,8 @@ fn main() -> ExitCode {
             && args.reopen_model != ReopenModelMutation::None)
         || (args.scenario == Scenario::ForkBoundary
             && args.fork_boundary != ForkBoundaryMutation::None)
+        || (args.scenario == Scenario::PiCompaction
+            && args.pi_compaction != PiCompactionMutation::None)
         || (args.scenario == Scenario::PiHarnessTools
             && args.pi_harness_tools != PiHarnessToolsMutation::None)
         || (args.scenario == Scenario::PromptPin && args.prompt_pin != PromptPinMutation::None)
@@ -2654,6 +2677,7 @@ fn main() -> ExitCode {
         prepared_compaction_totals,
         reopen_model_totals,
         fork_boundary_totals,
+        pi_compaction_totals,
         pi_harness_tools_totals,
         prompt_pin_totals,
         pi_unlisted_tools_totals,
@@ -3210,6 +3234,16 @@ fn main() -> ExitCode {
             args.twice,
             args.fork_boundary,
             &fork_boundary_totals,
+        );
+    }
+    if args.scenario == Scenario::PiCompaction {
+        return picompaction::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.pi_compaction,
+            &pi_compaction_totals,
         );
     }
     if args.scenario == Scenario::PiHarnessTools {

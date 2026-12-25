@@ -24,7 +24,7 @@ pub mod facts {
         FoldError, Folded, ForkPolicy, Input, InputKind, Intent, IntentTarget, MOVED, Marker,
         ModelOut, Opening, Outcome, OwnedFact, PENDING_AFTER, PackRead, PackSource, Packed,
         PromptTurn, Replay, Resolved, RewindError, Rewinding, SectionSource, Seen, Snapshot, Split,
-        Start, StoredFact, TurnStatus, VALUE_INLINE_BYTES, Value, Values, commit_fact,
+        Start, StoredFact, TailTurn, TurnStatus, VALUE_INLINE_BYTES, Value, Values, commit_fact,
         commit_fact_with, fold_facts, referenced,
     };
 }

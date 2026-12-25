@@ -106,7 +106,11 @@ The frozen gate log families are `gatelog 1`, `gatelog_log 1`, and `gatelog_shar
   `pi.v1` checkpoints rather than upgrading them. Their stored bytes remain untouched.
 
   Compaction can retire the first marker. Its Pi summary carries the tool-log format,
-  and the fold checks that format before reopening or forking.
+  and the fold checks that format before reopening or forking. The compaction decision may
+  hold `tail_turns` (each turn whose prompt is in the kept messages, with its request ID, start
+  and end) and `installed` (the ticket's ID and usage). The summary may hold `tail_stop`,
+  `empty_answer`, `ended_after_tools` and `awaiting_outcome`, the state of a turn that has
+  answered but is not closed. All are optional, and a build that does not know them ignores them.
 
   `pi_unlisted_tools` checks tools from a factory and a provider, dropped tool listings,
   and crash recovery. It rejects old bare results and old logs without the format marker.

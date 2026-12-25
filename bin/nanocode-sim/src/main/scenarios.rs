@@ -98,6 +98,7 @@ scenarios! {
     "prepared_compaction" => PreparedCompaction,
     "reopen_model" => ReopenModel,
     "fork_boundary" => ForkBoundary,
+    "pi_compaction" => PiCompaction,
     "pi_harness_tools" => PiHarnessTools,
     "prompt_pin" => PromptPin,
     "pi_unlisted_tools" => PiUnlistedTools,

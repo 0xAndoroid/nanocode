@@ -854,15 +854,25 @@ impl Harness<'_> {
             .result()
             .await
             .map_err(|error| format!("turn {index} result: {error}"))?;
-        let open = agent
+        if let Some(ticket) = agent
             .open_compaction()
-            .map_err(|error| format!("compaction of turn {index}: {error}"))?;
-        if let Some(ticket) = open {
+            .map_err(|error| format!("compaction of turn {index}: {error}"))?
+        {
             ticket.receipt().await;
+        }
+        let installed = agent
+            .last_compaction()
+            .map_err(|error| format!("compaction of turn {index}: {error}"))?
+            .is_some();
+        if compaction == Compaction::InTurn && installed {
+            agent
+                .set_auto_compact_token_limit(None)
+                .await
+                .map_err(|error| format!("trigger after turn {index}: {error}"))?;
             agent
                 .prompt(
                     PromptRequest::new(format!("after {index}"))
-                        .request_id(format!("after-{index}")),
+                        .request_id(format!("pin-{index}-after")),
                 )
                 .await
                 .map_err(|error| format!("turn after {index}: {error}"))?

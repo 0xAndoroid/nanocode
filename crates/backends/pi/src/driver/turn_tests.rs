@@ -2,6 +2,7 @@ use super::*;
 use crate::{PiExtract, PiHarness};
 use nanocode_agent::{GateTurns, PromptRequest, TurnControl, TurnLog, TurnState};
 use nanocode_agent_core::backend::{BackendRuntime, CrossHarnessOnly, DurableTurns};
+use nanocode_durability::facts::commit_fact;
 use nanocode_executor::Builder;
 use nanocode_gatelog::{Codec, MemoryGates, Session, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFactLog, Policy, Tools, Window};
@@ -347,16 +348,9 @@ fn history() -> Vec<PiMessage> {
 }
 
 #[test]
-fn cancel_drops_pending_and_late_automatic_summaries() {
+fn cancel_drops_pending_and_late_foreground_summaries() {
     run(async {
-        for (overflow, late, split) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, true, true),
-            (true, true, true),
-        ] {
+        for (late, split) in [(false, false), (true, false), (true, true)] {
             let started = Arc::new(Signal::new());
             let sender = started.clone();
             let control = Arc::new(Slot::<TurnControl>::default());
@@ -367,7 +361,6 @@ fn cancel_drops_pending_and_late_automatic_summaries() {
                     if input.last().unwrap()["content"][0]["text"] != "next" {
                         return Some(answer("ready"));
                     }
-                    assert!(overflow);
                     return Some(
                         "data: {\"type\":\"error\",\"message\":\"context_length_exceeded\"}\n\n"
                             .into(),
@@ -380,9 +373,7 @@ fn cancel_drops_pending_and_late_automatic_summaries() {
                     answer("too late")
                 })
             });
-            if overflow {
-                cfg.auto_compact_window = None;
-            }
+            cfg.auto_compact_window = None;
             let store = Arc::new(MemoryGates::new());
             let log = gates(store.clone());
             let (agent, _) = open(cfg, log.clone()).await;
@@ -520,6 +511,7 @@ fn compaction_keeps_calls_paired_across_a_developer_edit() {
             }
             Some(tool_calls(&["first", "second"]))
         });
+        cfg.context_window = Some(3 * DEFAULT_KEEP_RECENT_TOKENS);
         cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()], session_context());
         let agent = BackendRuntime::new("session").0.bind(Driver::new(cfg));
         let turn = agent.prompt(large()).await.unwrap();
@@ -632,7 +624,9 @@ fn anthropic_keeps_edits_after_all_serial_results_live_and_on_replay() {
             });
             cfg.model = PiHarness::selection("claude-opus-5-5");
             cfg.anthropic = Some(AnthropicEndpoint::default());
-            if !compact {
+            if compact {
+                cfg.context_window = Some(3 * DEFAULT_KEEP_RECENT_TOKENS);
+            } else {
                 cfg.auto_compact_window = None;
             }
             cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()], session_context());

@@ -919,7 +919,15 @@ where
         facts: Vec<OwnedFact<F::Decision>>,
         finish: Option<String>,
     ) -> Result<Self, StoreError> {
+        self.commit_batch_with(log, move |_| (facts, finish)).await
+    }
+
+    pub async fn commit_batch_with<B>(self, log: &dyn FactLog, build: B) -> Result<Self, StoreError>
+    where
+        B: FnOnce(&F) -> (Vec<OwnedFact<F::Decision>>, Option<String>) + Send + 'static,
+    {
         let (folded, _) = append(log, self, move |mut folded, sink| {
+            let (facts, finish) = build(folded.state());
             for fact in facts {
                 folded = folded.commit(sink, &fact)?.0;
             }

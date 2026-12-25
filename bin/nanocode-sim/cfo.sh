@@ -1000,6 +1000,35 @@ default_table='
 1 canary_fork_boundary_pi_tool_only_end_unrecorded canary:8 --scenario fork_boundary --mutation pi_tool_only_end_unrecorded
 1 canary_fork_boundary_facts_failed_turn_forkable canary:8 --scenario fork_boundary --mutation facts_failed_turn_forkable
 1 canary_fork_boundary_claude_compactable_seed_live canary:8 --scenario fork_boundary --mutation claude_compactable_seed_live
+2 pi_compaction pass --scenario pi_compaction
+1 pi_compaction_twice pass --scenario pi_compaction --twice
+1 canary_pi_compaction_stale_installed canary:8 --scenario pi_compaction --mutation stale_installed
+1 canary_pi_compaction_threshold_reattempted canary:8 --scenario pi_compaction --mutation threshold_reattempted
+1 canary_pi_compaction_ticket_usage_dropped canary:8 --scenario pi_compaction --mutation ticket_usage_dropped
+1 canary_pi_compaction_turn_waits_for_summary canary:8 --scenario pi_compaction --mutation turn_waits_for_summary
+1 canary_pi_compaction_tail_turns_unread canary:8 --scenario pi_compaction --mutation tail_turns_unread
+1 canary_pi_compaction_cut_built_before_append canary:8 --scenario pi_compaction --mutation cut_built_before_append
+1 canary_pi_compaction_install_drops_item canary:8 --scenario pi_compaction --mutation install_drops_item
+1 canary_pi_compaction_install_repeats_item canary:8 --scenario pi_compaction --mutation install_repeats_item
+1 canary_pi_compaction_install_forgets_turn_end canary:8 --scenario pi_compaction --mutation install_forgets_turn_end
+1 canary_pi_compaction_install_id_unstored canary:8 --scenario pi_compaction --mutation install_id_unstored
+1 canary_pi_compaction_tail_rewind_keeps_turn canary:8 --scenario pi_compaction --mutation tail_rewind_keeps_turn
+1 canary_pi_compaction_growth_installed canary:8 --scenario pi_compaction --mutation growth_installed
+1 canary_pi_compaction_summary_takes_turn_call canary:8 --scenario pi_compaction --mutation summary_takes_turn_call
+1 canary_pi_compaction_summary_takes_turn_round canary:8 --scenario pi_compaction --mutation summary_takes_turn_round
+1 canary_pi_compaction_summary_logged canary:8 --scenario pi_compaction --mutation summary_logged
+1 canary_pi_compaction_attempt_ungated canary:8 --scenario pi_compaction --mutation attempt_ungated
+1 canary_pi_compaction_prompt_refused_at_install canary:8 --scenario pi_compaction --mutation prompt_refused_at_install
+1 canary_pi_compaction_rendered_instructions_dropped canary:8 --scenario pi_compaction --mutation rendered_instructions_dropped
+1 canary_pi_compaction_rendered_instructions_not_live canary:8 --scenario pi_compaction --mutation rendered_instructions_not_live
+1 canary_pi_compaction_idle_refold_error_dropped canary:8 --scenario pi_compaction --mutation idle_refold_error_dropped
+1 canary_pi_compaction_unresolved_install_keeps_driver canary:8 --scenario pi_compaction --mutation unresolved_install_keeps_driver
+1 canary_pi_compaction_shutdown_leaves_ticket canary:8 --scenario pi_compaction --mutation shutdown_leaves_ticket
+1 canary_pi_compaction_lost_append_returned canary:8 --scenario pi_compaction --mutation lost_append_returned
+1 canary_pi_compaction_note_closes_open_turn canary:8 --scenario pi_compaction --mutation note_closes_open_turn
+1 canary_pi_compaction_dropped_session_compacts canary:8 --scenario pi_compaction --mutation dropped_session_compacts
+1 canary_pi_compaction_admitted_turn_unmarked canary:8 --scenario pi_compaction --mutation admitted_turn_unmarked
+1 canary_pi_compaction_transient_refusal_escapes canary:8 --scenario pi_compaction --mutation transient_refusal_escapes
 1 pi_harness_tools pass --scenario pi_harness_tools
 1 canary_pi_harness_tools_harness_tools_unlisted canary:8 --scenario pi_harness_tools --mutation harness_tools_unlisted
 1 prompt_pin pass --scenario prompt_pin

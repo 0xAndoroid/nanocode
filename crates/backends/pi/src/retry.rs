@@ -11,6 +11,7 @@ use nanocode_http::layer::{Body, Request, Sender, retry};
 use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 const MAX_RETRIES: u32 = 6;
@@ -40,6 +41,7 @@ pub(crate) struct Call<'a> {
     text: String,
     matching: Vec<usize>,
     pub(crate) withheld_input: WithheldToolInput,
+    unreported: Option<&'a AtomicU32>,
 }
 
 impl Drop for Call<'_> {
@@ -74,6 +76,18 @@ impl<'a> Call<'a> {
             text: String::new(),
             matching: Vec::new(),
             withheld_input: WithheldToolInput::since(request_started),
+            unreported: None,
+        }
+    }
+
+    pub(crate) const fn counting(mut self, unreported: &'a AtomicU32) -> Self {
+        self.unreported = Some(unreported);
+        self
+    }
+
+    fn reported(&self) {
+        if let Some(unreported) = self.unreported {
+            unreported.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -131,6 +145,9 @@ impl<'a> Call<'a> {
                 detail: "Pi call completed before start",
             });
         };
+        if !response.usage.is_zero() {
+            self.reported();
+        }
         let duration = nanocode_platform::elapsed(started);
         let mut payload = json!({
             "call_index": self.index,
@@ -277,6 +294,16 @@ impl<'a> Call<'a> {
         request: Request,
     ) -> Result<Option<Body>> {
         self.ensure_started();
+        if !crate::sim::mutated(crate::sim::Mutation::AttemptUngated)
+            && !self.events.before_attempt().await
+        {
+            return Err(NanocodeError::InvalidAttemptState {
+                detail: "host did not admit the attempt",
+            });
+        }
+        if let Some(unreported) = self.unreported {
+            unreported.fetch_add(1, Ordering::AcqRel);
+        }
         let Ok(response) = sender.send(request).await else {
             self.retry("transport", Problem::new(Cause::Transport))
                 .await?;
@@ -286,6 +313,7 @@ impl<'a> Call<'a> {
         if status < 400 {
             return Ok(Some(response.body));
         }
+        self.reported();
         let mut bytes = Vec::new();
         let mut body = response.body;
         while let Some(Ok(chunk)) = body.next().await {

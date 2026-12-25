@@ -3,8 +3,9 @@ use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_mes
 use crate::fold::ContextSteps;
 use crate::fold::{
     ENDED_AFTER_TOOLS, ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT,
-    PI_TOOL_LOG_FORMAT, PiCompacted, PiDecision, PiFold, PiPinnedTemplate, TurnEnd,
-    before_trailing_users, output_limit, successful_stop,
+    PI_TOOL_LOG_FORMAT, PiCompacted, PiDecision, PiFold, PiPinnedTemplate, Settling, TurnEnd,
+    before_trailing_users, compacted_boundary, compacted_messages, compacted_steps, output_limit,
+    successful_stop,
 };
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
@@ -26,8 +27,14 @@ use nanocode_agent_core::{
     SpawnOptions, SteerPriority, Thinking, TurnResult,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionResult, CompactionStatus, ContextBudget, LifecycleBackend, StagedToolDescription,
-        SteerReceiptStatus,
+        CompactionContent, CompactionResult, CompactionStatus, ContextBudget, LifecycleBackend,
+        StagedToolDescription, SteerReceiptStatus,
+    },
+    compaction::{
+        AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
+        CompactionOwner, CompactionPath, CompactionRun, CompactionTail, CompactionTrigger,
+        Compactor, ContextLoad, Install, InstalledCompaction, Preparation, PreparedCompaction,
+        SummaryUsage, Ticket, TurnMark, compact_with_result,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
@@ -35,10 +42,11 @@ use nanocode_agent_core::{
 use nanocode_durability::{
     DurableOwner, EncodedPayload, StoreError, agent_error,
     facts::{
-        BlockRef, Decision, EffectResult, Fact, FactLog, Folded, ForkPolicy, Intent, IntentTarget,
-        ModelOut, OwnedFact, commit_fact, commit_fact_with, fold_facts,
+        BlockRef, Decision, EffectResult, Fact, FactLog, FoldError, Folded, ForkPolicy, Intent,
+        IntentTarget, ModelOut, OwnedFact, commit_fact_with, fold_facts,
     },
 };
+use nanocode_gatelog::Hash;
 use nanocode_http::layer::Sender;
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{Atom, Signal, Slot, join_in_order, watch};
@@ -99,27 +107,6 @@ pub struct CompactionPlan {
     pub history_start: usize,
     pub turn_start_idx: Option<usize>,
     pub previous_summary: Option<String>,
-}
-
-impl CompactionPlan {
-    fn replacement(&self, messages: &[PiMessage], summary: &str) -> Vec<PiMessage> {
-        let mut replacement = Vec::with_capacity(messages.len() - self.split_idx + 1);
-        replacement.push(PiMessage::user_text(format!(
-            "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{summary}\n</summary>"
-        )));
-        replacement.extend_from_slice(&messages[self.split_idx..]);
-        replacement
-    }
-
-    fn kept(&self, ends: &[TurnEnd]) -> Vec<TurnEnd> {
-        ends.iter()
-            .filter(|end| end.at > self.split_idx)
-            .map(|end| TurnEnd {
-                at: end.at - self.split_idx + 1,
-                completion: end.completion.clone(),
-            })
-            .collect()
-    }
 }
 
 pub fn extract_previous_summary(message: &PiMessage) -> Option<String> {
@@ -530,6 +517,53 @@ struct ModelRequest<'a> {
     thinking: Thinking,
     session_id_override: Option<&'a str>,
     cache_retention: CacheRetention,
+    summary: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Occupant {
+    Idle,
+    Turn,
+    Install { waiting: bool },
+}
+
+impl Occupant {
+    const fn turn(self) -> bool {
+        matches!(self, Self::Turn | Self::Install { waiting: true })
+    }
+}
+
+struct Installing<'a>(&'a watch::Sender<Occupant>);
+
+impl Drop for Installing<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|occupant| {
+            *occupant = match occupant {
+                Occupant::Install { waiting: true } | Occupant::Turn => Occupant::Turn,
+                Occupant::Install { waiting: false } | Occupant::Idle => Occupant::Idle,
+            };
+        });
+    }
+}
+
+pub struct Live<'a> {
+    turn: Option<&'a str>,
+    folded: Arc<Option<Folded<PiFold>>>,
+    messages: &'a mut Vec<PiMessage>,
+}
+
+impl Live<'_> {
+    fn history(&self) -> &[PiMessage] {
+        match self.folded.as_ref() {
+            Some(folded) => &folded.state().messages,
+            None => self.messages,
+        }
+    }
+}
+
+pub struct Snapshot {
+    messages: Vec<PiMessage>,
+    plan: CompactionPlan,
 }
 
 #[derive(Clone)]
@@ -551,7 +585,9 @@ struct ActiveTurn {
 pub struct Inner {
     config: DriverConfig,
     life: AtomicU8,
-    busy: AtomicBool,
+    occupant: watch::Sender<Occupant>,
+    compactor: Compactor<Self>,
+    instructions: Atom<Option<String>>,
     thinking: Atom<Thinking>,
     trigger: Atom<Option<u64>>,
     messages: Atom<Vec<PiMessage>>,
@@ -577,6 +613,7 @@ pub struct Inner {
 #[derive(Clone)]
 pub struct Driver {
     pub(crate) inner: Arc<Inner>,
+    _compactions: Arc<CompactionOwner<Inner>>,
 }
 
 impl Driver {
@@ -586,6 +623,13 @@ impl Driver {
         let messages = config.initial_messages.clone();
         let initial_round = u64::try_from(messages.len()).unwrap_or(0);
         let folded = config.initial_fold.take();
+        let compactor = Compactor::new(config.session_id.clone(), config.events.clone());
+        compactor.restored(
+            folded
+                .as_ref()
+                .and_then(|folded: &Folded<PiFold>| folded.state().installed.clone()),
+        );
+        let instructions = config.append_system_prompt.clone();
         let completed = config.initial_completed.take();
         let initial_template = config.initial_template.take();
         let initial_date = initial_template
@@ -599,32 +643,36 @@ impl Driver {
         let deadline = config
             .deadline
             .map(nanocode_tool_host::deadline::Reminders::new);
+        let inner = Arc::new(Inner {
+            steps: Atom::new(config.initial_steps),
+            config,
+            life: AtomicU8::new(OPEN),
+            occupant: watch::Sender::new(Occupant::Idle),
+            compactor,
+            instructions: Atom::new(instructions),
+            thinking: Atom::new(thinking),
+            trigger: Atom::new(None),
+            messages: Atom::new(messages),
+            local_completed: Atom::new(completed),
+            folded: Atom::new(folded),
+            active: Atom::new(None),
+            withdrawn_steers: Atom::new(std::collections::HashSet::new()),
+            steered: watch::Sender::new(0),
+            turn_counter: AtomicU64::new(0),
+            model_calls: AtomicU32::new(0),
+            last_input_tokens: AtomicU64::new(initial_input_tokens),
+            last_est_tokens: AtomicU64::new(initial_est_tokens),
+            last_request_unix_ms: AtomicU64::new(initial_last_request_ms),
+            cache_retention,
+            pinned_template: Atom::new(initial_template),
+            last_announced_date: Atom::new(initial_date),
+            template_drift_checked: AtomicBool::new(drift_checked),
+            google_round_seq: AtomicU64::new(initial_round),
+            deadline,
+        });
         Self {
-            inner: Arc::new(Inner {
-                steps: Atom::new(config.initial_steps),
-                config,
-                life: AtomicU8::new(OPEN),
-                busy: AtomicBool::new(false),
-                thinking: Atom::new(thinking),
-                trigger: Atom::new(None),
-                messages: Atom::new(messages),
-                local_completed: Atom::new(completed),
-                folded: Atom::new(folded),
-                active: Atom::new(None),
-                withdrawn_steers: Atom::new(std::collections::HashSet::new()),
-                steered: watch::Sender::new(0),
-                turn_counter: AtomicU64::new(0),
-                model_calls: AtomicU32::new(0),
-                last_input_tokens: AtomicU64::new(initial_input_tokens),
-                last_est_tokens: AtomicU64::new(initial_est_tokens),
-                last_request_unix_ms: AtomicU64::new(initial_last_request_ms),
-                cache_retention,
-                pinned_template: Atom::new(initial_template),
-                last_announced_date: Atom::new(initial_date),
-                template_drift_checked: AtomicBool::new(drift_checked),
-                google_round_seq: AtomicU64::new(initial_round),
-                deadline,
-            }),
+            _compactions: Arc::new(CompactionOwner::new(&inner)),
+            inner,
         }
     }
 }
@@ -709,14 +757,6 @@ fn tool_supports_parallel(
         | ToolRoute::ClaudeEdit
         | ToolRoute::CodexExecCommand => false,
     }
-}
-
-fn compacted_steps(completed: &Option<ForkBoundary>, previous: ContextSteps) -> ContextSteps {
-    let mut steps = ContextSteps::default();
-    if matches!(completed, Some(ForkBoundary::BeforeCompaction(_))) {
-        steps.completed_context_step = previous.completed_context_step;
-    }
-    steps
 }
 
 fn tool_call_batches(
@@ -1201,6 +1241,68 @@ fn compaction_completed_payload(
     payload
 }
 
+const HISTORY_CHANGED: &str = "the Pi history before the compaction changed";
+
+fn history_revision(messages: &[PiMessage], items: usize) -> Option<Hash> {
+    let prefix = serde_json::to_vec(messages.get(..items)?).expect("Pi messages serialize");
+    Some(nanocode_gatelog::hash(&prefix))
+}
+
+fn request_boundary(messages: &[PiMessage]) -> usize {
+    let mut answered = std::collections::HashSet::new();
+    for (index, message) in messages[..before_trailing_users(messages)]
+        .iter()
+        .enumerate()
+        .rev()
+    {
+        match message {
+            PiMessage::ToolResult { tool_call_id, .. } => {
+                answered.insert(tool_call_id.as_str());
+            }
+            PiMessage::Assistant { content, .. } => {
+                let open = content.iter().any(|block| {
+                    matches!(block, PiContent::ToolCall { id, .. } if !answered.contains(id.as_str()))
+                });
+                return if open { index } else { messages.len() };
+            }
+            PiMessage::User { .. } => break,
+        }
+    }
+    messages.len()
+}
+
+fn pi_fold_error(error: FoldError) -> NanocodeError {
+    agent_error(StoreError::from(error).into())
+}
+
+fn compaction_facts(
+    turn: &str,
+    template: Option<PiPinnedTemplate>,
+    compacting: PiDecision,
+    compacted: &PiCompacted,
+) -> std::result::Result<Vec<OwnedFact<PiDecision>>, FoldError> {
+    let response = serde_json::value::to_raw_value(compacted)
+        .map_err(|error| FoldError::Encode(error.to_string()))?;
+    let mut facts = Vec::new();
+    if let Some(template) = template {
+        facts.push(Fact::Decision(Decision::Backend(PiDecision::Template(
+            template,
+        ))));
+    }
+    facts.push(Fact::Decision(Decision::Backend(compacting)));
+    facts.push(Fact::ModelOut(ModelOut {
+        turn: turn.to_owned(),
+        response,
+        content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
+    }));
+    Ok(facts)
+}
+
 fn emit_event(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
     if let Ok(encoded) = EventPayload::encode(&payload) {
         let _ = events.publish_next(kind, encoded);
@@ -1316,7 +1418,7 @@ impl Inner {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
-        if self.busy.load(Ordering::Acquire) {
+        if self.occupant.borrow().turn() {
             return Err(NanocodeError::ForkBeforeCompletedTurn);
         }
         let mut payload = self.checkpoint_payload().await?;
@@ -1394,9 +1496,17 @@ impl Inner {
                 },
                 boundary_ends: None,
                 messages,
+                settling: Settling::default(),
+            };
+            let compacting = PiDecision::Compacting {
+                active_turn: None,
+                tail_turns: Vec::new(),
+                installed: None,
             };
             let current = self.folded.update(Option::take).unwrap_or_default();
-            let facts = self.compaction_facts(current.state(), "", None, None, &seed)?;
+            let template = (!current.state().has_template())
+                .then(|| (*self.pinned_template.get()).clone().unwrap_or_default());
+            let facts = compaction_facts("", template, compacting, &seed).map_err(pi_fold_error)?;
             let updated = current
                 .commit_batch(log.as_ref(), facts, None)
                 .await
@@ -1420,8 +1530,12 @@ impl Inner {
     }
 
     fn system_prompt(&self, specs: &[PiToolSpec]) -> String {
+        self.prompted(specs, (*self.instructions.get()).clone())
+    }
+
+    fn prompted(&self, specs: &[PiToolSpec], instructions: Option<String>) -> String {
         if self.config.session_context.settings.exact_instructions {
-            return self.config.append_system_prompt.clone().unwrap_or_default();
+            return instructions.unwrap_or_default();
         }
         let selected_tools = specs.iter().map(|spec| spec.name.clone()).collect();
         let extra_tools = specs
@@ -1449,7 +1563,7 @@ impl Inner {
             cwd: self.config.workspace.to_string_lossy().into_owned(),
             selected_tools,
             extra_tools,
-            append_system_prompt: self.config.append_system_prompt.clone(),
+            append_system_prompt: instructions,
             context_files: self.config.context_files.clone(),
             custom_prompt: None,
         })
@@ -1460,6 +1574,15 @@ impl Inner {
             .model_calls
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
+        self.call(index, events, thinking)
+    }
+
+    fn call<'a>(
+        &'a self,
+        index: u32,
+        events: &'a AgentEventPublisher,
+        thinking: Thinking,
+    ) -> Call<'a> {
         let model = self.model_name();
         Call::new(
             index,
@@ -1500,7 +1623,10 @@ impl Inner {
             call.fail(false);
         }
         let cache_retention = request.cache_retention;
-        if cache_retention != CacheRetention::None && self.provider_kind() != ProviderKind::Google {
+        if (cache_retention != CacheRetention::None
+            || crate::sim::mutated(crate::sim::Mutation::SummaryLogged))
+            && self.provider_kind() != ProviderKind::Google
+        {
             let now_ms = nanocode_platform::unix_millis();
             self.last_request_unix_ms.store(now_ms, Ordering::Release);
             let _ = self
@@ -1531,6 +1657,7 @@ impl Inner {
             thinking,
             session_id_override,
             cache_retention,
+            summary,
         } = request;
         let model = self.model_name();
         let max_tokens = self
@@ -1641,57 +1768,144 @@ impl Inner {
                     specs,
                 );
                 google::attach_session_id(&mut body, endpoint, &self.config.session_id);
-                let round = usize::try_from(self.google_round_seq.fetch_add(1, Ordering::AcqRel))
-                    .unwrap_or(0)
-                    .max(messages.len())
+                let shared =
+                    !summary || crate::sim::mutated(crate::sim::Mutation::SummaryTakesTurnRound);
+                let round = usize::try_from(match shared {
+                    true => self.google_round_seq.fetch_add(1, Ordering::AcqRel),
+                    false => 0,
+                })
+                .unwrap_or(0)
+                .max(messages.len())
                     + 1;
                 google::stream(sender.as_ref(), endpoint, model, &body, round, call).await
             }
         }
     }
 
-    async fn auto_compact(
+    async fn live<'a>(
+        &self,
+        messages: &'a mut Vec<PiMessage>,
+        turn: Option<&'a str>,
+    ) -> Result<Live<'a>> {
+        let held = self.folded.get();
+        let folded = match &self.config.fact_log {
+            Some(log) if held.is_none() => Arc::new(Some(
+                fold_facts::<PiFold>(log.as_ref())
+                    .await
+                    .map_err(|error| agent_error(error.into()))?,
+            )),
+            _ => held,
+        };
+        Ok(Live {
+            turn,
+            folded,
+            messages,
+        })
+    }
+
+    fn try_occupy(&self) -> Option<Installing<'_>> {
+        self.occupant
+            .send_if_modified(|occupant| {
+                let idle = *occupant == Occupant::Idle;
+                if idle {
+                    *occupant = Occupant::Install { waiting: false };
+                }
+                idle
+            })
+            .then(|| Installing(&self.occupant))
+    }
+
+    async fn occupy(&self) -> Installing<'_> {
+        let mut occupant = self.occupant.subscribe();
+        loop {
+            if let Some(installing) = self.try_occupy() {
+                return installing;
+            }
+            if occupant.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    async fn install_idle(&self) -> Result<()> {
+        if !self.compactor.is_ready() {
+            return Ok(());
+        }
+        if let Err(error) = self.refresh_history().await {
+            return match crate::sim::mutated(crate::sim::Mutation::IdleRefoldErrorDropped) {
+                true => Ok(()),
+                false => Err(error),
+            };
+        }
+        let mut messages = (*self.messages.get()).clone();
+        let mut live = self.live(&mut messages, None).await?;
+        Compactor::install_ready(self, &mut live).await.map(drop)
+    }
+
+    fn check_reduced(&self, live: &Live<'_>, split: usize, summary: &str) -> Result<()> {
+        let history = live.history();
+        let compacted = compacted_messages(summary, &history[split..]);
+        let model = self.model_name();
+        if estimate_model_messages_tokens(model, &compacted)
+            >= estimate_model_messages_tokens(model, history)
+            && !crate::sim::mutated(crate::sim::Mutation::GrowthInstalled)
+        {
+            return Err(NanocodeError::InvalidRequest(
+                "Pi summary did not reduce the context".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn compact_foreground(
         &self,
         messages: &mut Vec<PiMessage>,
         turn: &str,
         events: &AgentEventPublisher,
         cancel: &Signal,
         total_usage: &mut PiUsage,
-    ) -> Result<Option<PiPinnedTemplate>> {
+    ) -> Result<bool> {
         let mut usage = PiUsage::default();
-        let result = self
-            .compact_messages(
-                messages,
-                Some(turn),
-                events,
-                cancel.wait(),
-                None,
-                &mut usage,
-            )
+        let mut kept = false;
+        let replaced = self
+            .compactor
+            .foreground(async {
+                kept = !self
+                    .compact_now(messages, turn, events, cancel, &mut usage)
+                    .await?;
+                match kept {
+                    true => Err(NanocodeError::InvalidRequest(
+                        "the Pi compaction kept the history".into(),
+                    )),
+                    false => Ok(()),
+                }
+            })
             .await;
         total_usage.accumulate(&usage);
-        match result? {
-            Some((pinned, _)) => {
-                messages.clone_from(&self.messages.get());
-                Ok(Some(pinned))
-            }
-            None => Ok(None),
+        match replaced {
+            Ok(()) => Ok(true),
+            Err(_) if kept => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
-    async fn compact_messages(
+    async fn compact_now(
         &self,
-        messages: &[PiMessage],
-        turn: Option<&str>,
+        messages: &mut Vec<PiMessage>,
+        turn: &str,
         events: &AgentEventPublisher,
-        cancel: impl Future<Output = ()>,
-        instructions: Option<&str>,
+        cancel: &Signal,
         usage: &mut PiUsage,
-    ) -> Result<Option<(PiPinnedTemplate, CompactionResult)>> {
-        let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
-            return Ok(None);
+    ) -> Result<bool> {
+        let mut live = self.live(messages, Some(turn)).await?;
+        let Some(Captured {
+            cut,
+            snapshot,
+            active_context_tokens,
+        }) = self.capture(&live)
+        else {
+            return Ok(false);
         };
-        let before = estimate_model_messages_tokens(self.model_name(), messages);
         let index = self.model_calls.load(Ordering::Acquire);
         let started = nanocode_platform::now();
         emit_event(
@@ -1699,51 +1913,41 @@ impl Inner {
             AgentEventKind::ModelCompactionStarted,
             json!({
                 "after_model_call_index": index,
-                "active_context_tokens": calibrated_tokens(before, self.last_input_tokens.load(Ordering::Acquire), self.last_est_tokens.load(Ordering::Acquire)),
+                "active_context_tokens": active_context_tokens,
                 "auto_compact_token_limit": self.compaction_trigger(),
             }),
         );
         let (private, _) = AgentEventPublisher::channel(events.request_id().to_owned());
+        let sent = AtomicU32::new(0);
         let generated = {
-            let generation = self.summarize(messages, &plan, usage, &private, instructions);
-            match select(pin!(cancel), pin!(generation)).await {
-                Either::Right((result, cancel)) => {
-                    if nanocode_sync::FutureExt::now_or_never(cancel).is_some() {
-                        Err(NanocodeError::TurnCancelled)
-                    } else {
-                        result
-                    }
-                }
-                Either::Left(_) => Err(NanocodeError::TurnCancelled),
+            let generation = self.summarize(
+                &snapshot,
+                usage,
+                &private,
+                None,
+                || cancel.is_fired(),
+                &sent,
+            );
+            match select(pin!(cancel.wait()), pin!(generation)).await {
+                Either::Right((result, _)) if !cancel.is_fired() => result,
+                Either::Right(_) | Either::Left(_) => Err(NanocodeError::TurnCancelled),
             }
         };
         let generated = generated.and_then(|summary| {
-            let replacement = plan.replacement(messages, &summary);
-            if turn.is_some()
-                && estimate_model_messages_tokens(self.model_name(), &replacement) >= before
-            {
-                return Err(NanocodeError::InvalidRequest(
-                    "Pi summary did not reduce the context".into(),
-                ));
-            }
-            Ok((summary, replacement))
+            self.check_reduced(&live, cut.items, &summary)
+                .map(|()| summary)
         });
         let generation_failed = generated.is_err();
         let outcome = async {
-            let (summary, replacement) = generated?;
-            let (pinned, staged) = self
-                .commit_compaction(
-                    turn.unwrap_or_default(),
-                    turn.map(str::to_owned),
-                    &plan,
-                    &replacement,
-                )
+            let summary = generated?;
+            let staged = self
+                .replace(&mut live, &cut, &summary, None, None, Vec::new())
                 .await?;
-            Ok((pinned, summary, staged))
+            Ok((summary, staged))
         }
         .await;
         match outcome {
-            Ok((pinned, summary, staged)) => {
+            Ok((summary, staged)) => {
                 emit_event(
                     events,
                     AgentEventKind::ModelCompactionCompleted,
@@ -1753,13 +1957,10 @@ impl Inner {
                         CompactionStatus::Completed,
                         usage,
                         staged.as_ref(),
-                        Some(summary.clone()),
+                        Some(summary),
                     ),
                 );
-                Ok(Some((
-                    pinned,
-                    CompactionResult::plaintext(usage.to_turn_usage(None), summary, staged),
-                )))
+                Ok(true)
             }
             Err(error) => {
                 let status = CompactionStatus::failure(&error);
@@ -1781,8 +1982,8 @@ impl Inner {
                         json!({"after_model_call_index":index,"duration_ns":nanocode_platform::elapsed(started).as_nanos(), "error":error.to_string()}),
                     );
                 }
-                if turn.is_some() && generation_failed && status != CompactionStatus::Unresolved {
-                    return Ok(None);
+                if generation_failed && status != CompactionStatus::Unresolved {
+                    return Ok(false);
                 }
                 Err(CompactionStatus::settlement_error(
                     error,
@@ -1794,17 +1995,25 @@ impl Inner {
 
     async fn summarize(
         &self,
-        messages: &[PiMessage],
-        plan: &CompactionPlan,
+        snapshot: &Snapshot,
         usage: &mut PiUsage,
         private: &AgentEventPublisher,
         instructions: Option<&str>,
+        cancelled: impl Fn() -> bool,
+        unreported: &AtomicU32,
     ) -> Result<String> {
+        let Snapshot { messages, plan } = snapshot;
+        let mut calls = 0;
         let mut generate = async |mut prompt: String, label: &str| {
             if let Some(text) = instructions {
                 prompt.push_str("\n\n");
                 prompt.push_str(text);
             }
+            calls += 1;
+            let index = match crate::sim::mutated(crate::sim::Mutation::SummaryTakesTurnCall) {
+                true => self.model_calls.fetch_add(1, Ordering::AcqRel) + 1,
+                false => calls,
+            };
             let response = self
                 .call_model(
                     ModelRequest {
@@ -1814,8 +2023,11 @@ impl Inner {
                         thinking: Thinking::Low,
                         session_id_override: None,
                         cache_retention: CacheRetention::None,
+                        summary: true,
                     },
-                    &mut self.model_call(private, Thinking::Low),
+                    &mut self
+                        .call(index, private, Thinking::Low)
+                        .counting(unreported),
                     usage,
                     false,
                 )
@@ -1836,10 +2048,7 @@ impl Inner {
         };
         if let Some(start) = plan.turn_start_idx {
             let prefix = serialize_messages_for_summary(&messages[start..plan.split_idx]);
-            if self
-                .active
-                .read(|active| active.as_ref().is_some_and(|turn| turn.cancel.is_fired()))
-            {
+            if cancelled() {
                 return Err(NanocodeError::TurnCancelled);
             }
             let text = generate(
@@ -1879,34 +2088,48 @@ impl Inner {
         let Some(log) = &self.config.fact_log else {
             return Ok(None);
         };
-        let current = match self.folded.update(Option::take) {
-            Some(current) => current,
-            None => fold_facts::<PiFold>(log.as_ref())
-                .await
-                .map_err(|error| agent_error(error.into()))?,
-        };
-        let at = current.seq();
+        let mut current = self.held_fold(log.as_ref()).await?;
         let pending = Arc::new(Slot::new(Some(fact)));
-        let write = Arc::clone(&pending);
-        let first = commit_fact_with(log.as_ref(), current, move |_| Ok(write.take())).await;
-        let committed = match (first, pending.take()) {
-            (Err(error @ StoreError::NotCommitted(_)), Some(fact)) => {
-                let refolded = fold_facts::<PiFold>(log.as_ref())
-                    .await
-                    .map_err(|error| agent_error(error.into()))?;
-                if refolded.seq() == at {
-                    self.folded.set(Some(refolded));
-                    return Err(agent_error(error.into()));
+        let committed = loop {
+            let at = current.seq();
+            let write = Arc::clone(&pending);
+            let commit = commit_fact_with(log.as_ref(), current, move |_| Ok(write.take())).await;
+            match (commit, pending.take()) {
+                (Err(error @ StoreError::NotCommitted(_)), Some(fact)) => {
+                    current = self.refolded(log.as_ref(), at, error).await?;
+                    pending.put(fact);
                 }
-                commit_fact(log.as_ref(), refolded, fact)
-                    .await
-                    .map(|(folded, seq)| (folded, Some(seq)))
+                (other, _) => break other,
             }
-            (other, _) => other,
         };
         let (updated, seq) = committed.map_err(|error| agent_error(error.into()))?;
         self.folded.set(Some(updated));
         Ok(seq)
+    }
+
+    async fn held_fold(&self, log: &dyn FactLog) -> Result<Folded<PiFold>> {
+        match self.folded.update(Option::take) {
+            Some(current) => Ok(current),
+            None => fold_facts::<PiFold>(log)
+                .await
+                .map_err(|error| agent_error(error.into())),
+        }
+    }
+
+    async fn refolded(
+        &self,
+        log: &dyn FactLog,
+        at: u64,
+        lost: StoreError,
+    ) -> Result<Folded<PiFold>> {
+        let current = fold_facts::<PiFold>(log)
+            .await
+            .map_err(|error| agent_error(error.into()))?;
+        if current.seq() == at || crate::sim::mutated(crate::sim::Mutation::LostAppendReturned) {
+            self.folded.set(Some(current));
+            return Err(agent_error(lost.into()));
+        }
+        Ok(current)
     }
 
     async fn commit_input(&self, decision: PiDecision, steered: bool) -> Result<()> {
@@ -1929,65 +2152,59 @@ impl Inner {
     }
 
     async fn commit_standalone_pi_decision(&self, decision: PiDecision) -> Result<()> {
-        if self.config.fact_log.is_none() {
+        let Some(log) = &self.config.fact_log else {
             return Ok(());
-        }
-        if self.busy.load(Ordering::Acquire)
-            || self.folded.read(|fold| {
-                fold.as_ref()
-                    .is_some_and(|fold| fold.state().active_turn.is_some())
-            })
-        {
-            return self.commit_input(decision, true).await;
-        }
+        };
         let null = serde_json::value::to_raw_value(&Value::Null)
             .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
         let turn = format!("idle-{}", nanocode_platform::uuid_v7());
-        self.commit_pi_fact(Fact::Input(nanocode_durability::facts::Input {
+        let input = Fact::Input(nanocode_durability::facts::Input {
             turn: turn.clone(),
             kind: nanocode_durability::facts::InputKind::Harness,
             value: null.clone(),
-            metadata: null.clone(),
+            metadata: null,
             hand: None,
             first: None,
             session_id: None,
             item_id: None,
-        }))
-        .await?;
-        let seq = self
-            .commit_pi_fact(Fact::Decision(Decision::Backend(decision)))
-            .await?
-            .ok_or(NanocodeError::AgentStopped)?;
-        self.commit_pi_fact(Fact::Marker(nanocode_durability::facts::Marker::Status {
-            turn,
-            status: nanocode_durability::facts::TurnStatus::Finished {
-                last: seq,
-                outcome: nanocode_durability::facts::Outcome::Completed,
-                result: null,
-                cost_usd: None,
-            },
-        }))
-        .await?;
-        Ok(())
+        });
+        let decision = Fact::Decision(Decision::Backend(decision));
+        let mut current = self.held_fold(log.as_ref()).await?;
+        let updated = loop {
+            let at = current.seq();
+            let (input, decision, turn) = (input.clone(), decision.clone(), turn.clone());
+            let commit = current.commit_batch_with(log.as_ref(), move |state: &PiFold| {
+                match state.holds_open_turn()
+                    && !crate::sim::mutated(crate::sim::Mutation::NoteClosesOpenTurn)
+                {
+                    true => (vec![decision], None),
+                    false => (vec![input, decision], Some(turn)),
+                }
+            });
+            match commit.await {
+                Err(error @ StoreError::NotCommitted(_)) => {
+                    current = self.refolded(log.as_ref(), at, error).await?;
+                }
+                other => break other.map_err(|error| agent_error(error.into()))?,
+            }
+        };
+        let open = updated.state().holds_open_turn();
+        self.folded.set(Some(updated));
+        match open {
+            true => self.acknowledge_input().await,
+            false => Ok(()),
+        }
     }
 
-    async fn commit_compaction(
+    async fn replace(
         &self,
-        turn: &str,
-        active_turn: Option<String>,
-        plan: &CompactionPlan,
-        messages: &[PiMessage],
-    ) -> Result<(PiPinnedTemplate, Option<StagedToolDescription>)> {
-        let previous = self.messages.get();
-        let before = |boundary: &Option<ForkBoundary>| match boundary {
-            Some(ForkBoundary::Prefix(len)) if *len == previous.len() && active_turn.is_none() => {
-                Some(ForkBoundary::Prefix(messages.len()))
-            }
-            Some(boundary) => boundary
-                .history(&previous)
-                .map(|history| ForkBoundary::BeforeCompaction(history.to_vec())),
-            None => None,
-        };
+        live: &mut Live<'_>,
+        cut: &CompactionCut<Hash>,
+        summary: &str,
+        instructions: Option<String>,
+        installed: Option<InstalledCompaction>,
+        turns: Vec<TurnMark>,
+    ) -> Result<Option<StagedToolDescription>> {
         let today = utc_date_ymd(nanocode_platform::unix_millis());
         let candidate = self
             .config
@@ -1996,7 +2213,7 @@ impl Inner {
             .await
             .map_err(NanocodeError::InvalidRequest)?;
         let staged = candidate.staged;
-        let live = if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+        let template = if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
             None
         } else {
             let (specs, _) = pi_tool_specs(candidate.specs);
@@ -2012,7 +2229,10 @@ impl Inner {
                             .runtime
                             .current_host_binding(&self.config.session_id)
                     }),
-                system_prompt: self.system_prompt(&specs),
+                system_prompt: match &instructions {
+                    Some(rendered) => self.prompted(&specs, Some(rendered.clone())),
+                    None => self.system_prompt(&specs),
+                },
                 tools: specs,
                 provider: Some(self.provider_kind()),
                 prompt_cache_key: Some(self.config.session_id.clone()),
@@ -2022,56 +2242,54 @@ impl Inner {
                 ),
             })
         };
+        let changed = || NanocodeError::InvalidRequest(HISTORY_CHANGED.into());
         if let Some(log) = &self.config.fact_log {
-            let current = self.folded.get();
-            let current = current.as_ref().as_ref().ok_or_else(|| {
+            let current = Option::clone(&live.folded).ok_or_else(|| {
                 NanocodeError::InvalidCheckpoint("Pi compaction needs a current fold".into())
             })?;
-            let state = current.state();
-            let ends = if crate::sim::mutated(crate::sim::Mutation::CompactionCompletionDropped) {
-                Vec::new()
-            } else {
-                plan.kept(&state.ends)
-            };
-            let completed = before(&state.completed);
-            let boundary_ends = match (&completed, &state.completed) {
-                (Some(ForkBoundary::BeforeCompaction(_)), _)
-                    if crate::sim::mutated(crate::sim::Mutation::BoundaryCompletionDropped) =>
-                {
-                    Some(Vec::new())
-                }
-                (Some(ForkBoundary::BeforeCompaction(_)), Some(boundary)) => {
-                    boundary.ends(Some(state.ends.clone()), state.boundary_ends.clone())
-                }
-                _ => None,
-            };
-            let compacted = PiCompacted {
-                format: PI_TOOL_LOG_FORMAT.to_owned(),
-                steps: compacted_steps(&completed, state.steps),
-                completed,
-                output_limits: active_turn.as_ref().map(|_| state.output_limits),
-                ends: Some(ends),
-                boundary_ends,
-                messages: messages.to_vec(),
-            };
-            let facts =
-                self.compaction_facts(state, turn, active_turn, live.as_ref(), &compacted)?;
+            let turn = live.turn.unwrap_or_default().to_owned();
+            let (split, revision) = (cut.items, cut.revision);
+            let summary = summary.to_owned();
+            let template = template.clone();
+            let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
             let updated = current
-                .clone()
-                .commit_cut(log.as_ref(), facts)
+                .commit_cut_with(log.as_ref(), move |state: &PiFold| {
+                    let (compacting, compacted) = (history_revision(&state.messages, split)
+                        == Some(revision))
+                    .then(|| state.compacted(split, &summary, installed.clone(), &turns))
+                    .flatten()
+                    .ok_or_else(|| {
+                        FoldError::Sink(StoreError::NotCommitted(HISTORY_CHANGED.to_owned()))
+                    })?;
+                    let template = template
+                        .clone()
+                        .or_else(|| (!state.has_template()).then(|| pinned.clone()));
+                    compaction_facts(&turn, template, compacting, &compacted)
+                })
                 .await
                 .map_err(|error| agent_error(error.into()))?;
             self.steps.set(updated.state().steps);
+            live.messages.clone_from(&updated.state().messages);
             self.folded.set(Some(updated));
+            live.folded = self.folded.get();
         } else {
-            let completed = self.local_completed.read(before);
-            let steps = compacted_steps(&completed, *self.steps.get());
+            let tail = live.messages.get(cut.items..).ok_or_else(changed)?;
+            let messages = compacted_messages(summary, tail);
+            let completed = self.local_completed.read(|completed| {
+                compacted_boundary(
+                    completed.as_ref(),
+                    live.messages,
+                    messages.len(),
+                    live.turn.is_some(),
+                )
+            });
+            let steps = compacted_steps(completed.as_ref(), *self.steps.get());
             if let Some(durable) = &self.config.durable {
                 let mut payload = self.checkpoint_payload().await?;
                 payload.completed.clone_from(&completed);
                 payload.steps = steps;
-                payload.messages = messages.to_vec();
-                payload.template = live.clone().or(payload.template);
+                payload.messages.clone_from(&messages);
+                payload.template = template.clone().or(payload.template);
                 payload.last_input_tokens = 0;
                 payload.last_est_tokens = 0;
                 let encoded = EncodedPayload::encode(&payload.to_value()).map_err(agent_error)?;
@@ -2082,73 +2300,37 @@ impl Inner {
             }
             self.steps.set(steps);
             self.local_completed.set(completed);
+            *live.messages = messages;
         }
-        self.messages.set(messages.to_vec());
+        self.messages.set(live.messages.clone());
         self.last_input_tokens.store(0, Ordering::Release);
         self.last_est_tokens.store(0, Ordering::Release);
-        match live {
-            Some(live) => {
-                self.pinned_template.set(Some(live.clone()));
-                self.last_announced_date.set(Some(today));
-                self.template_drift_checked.store(true, Ordering::Release);
-                if let Some(staged) = &staged {
-                    self.config
-                        .runtime
-                        .commit_compaction_mcp_description(&self.config.session_id, staged);
-                }
-                if self.config.fact_log.is_some()
-                    && let Err(error) = self.persist_checkpoint().await
-                {
-                    emit_event(
-                        &self.config.events,
-                        AgentEventKind::ContextNotice,
-                        json!({"role":"system", "after_model_call_index": self.model_calls.load(Ordering::Acquire), "text":format!("Pi derivative checkpoint failed: {error}")}),
-                    );
-                }
-                Ok((live, staged))
-            }
-            None => Ok((
-                (*self.pinned_template.get()).clone().unwrap_or_default(),
-                None,
-            )),
+        let Some(template) = template else {
+            return Ok(None);
+        };
+        if instructions.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::RenderedInstructionsNotLive)
+        {
+            self.instructions.set(instructions);
         }
-    }
-
-    fn compaction_facts(
-        &self,
-        state: &PiFold,
-        turn: &str,
-        active_turn: Option<String>,
-        live: Option<&PiPinnedTemplate>,
-        compacted: &PiCompacted,
-    ) -> Result<Vec<OwnedFact<PiDecision>>> {
-        let response = serde_json::value::to_raw_value(compacted)
-            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-        let mut facts = Vec::new();
-        if let Some(live) = live {
-            facts.push(Fact::Decision(Decision::Backend(PiDecision::Template(
-                live.clone(),
-            ))));
-        } else if !state.has_template() {
-            let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
-            facts.push(Fact::Decision(Decision::Backend(PiDecision::Template(
-                pinned,
-            ))));
+        self.pinned_template.set(Some(template));
+        self.last_announced_date.set(Some(today));
+        self.template_drift_checked.store(false, Ordering::Release);
+        if let Some(staged) = &staged {
+            self.config
+                .runtime
+                .commit_compaction_mcp_description(&self.config.session_id, staged);
         }
-        facts.push(Fact::Decision(Decision::Backend(PiDecision::Compacting {
-            active_turn,
-        })));
-        facts.push(Fact::ModelOut(ModelOut {
-            turn: turn.to_owned(),
-            response,
-            content: None,
-            duration_ns: None,
-            attempt: None,
-            time_to_first_event_ns: None,
-            time_to_first_output_ns: None,
-            replayed: false,
-        }));
-        Ok(facts)
+        if self.config.fact_log.is_some()
+            && let Err(error) = self.persist_checkpoint().await
+        {
+            emit_event(
+                &self.config.events,
+                AgentEventKind::ContextNotice,
+                json!({"role":"system", "after_model_call_index": self.model_calls.load(Ordering::Acquire), "text":format!("Pi derivative checkpoint failed: {error}")}),
+            );
+        }
+        Ok(staged)
     }
 
     async fn refresh_history(&self) -> Result<()> {
@@ -2567,19 +2749,28 @@ impl Inner {
 
             let est_now = estimate_model_messages_tokens(self.model_name(), &messages);
             let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
-            if trigger.is_some_and(|trigger| est_tokens >= trigger)
-                && let Some(pinned) = self
-                    .auto_compact(
-                        &mut messages,
-                        &request_id_str,
-                        &events,
-                        &cancel,
-                        &mut total_usage,
-                    )
-                    .await?
+            let load = ContextLoad {
+                input: est_tokens,
+                window: self.window(),
+                trigger,
+            };
+            let mut live = self.live(&mut messages, Some(&request_id_str)).await?;
+            let boundary = Compactor::at_boundary(&self, &mut live, load, cancel.wait()).await?;
+            if boundary == AtBoundary::Overflow {
+                self.compact_foreground(
+                    &mut messages,
+                    &request_id_str,
+                    &events,
+                    &cancel,
+                    &mut total_usage,
+                )
+                .await?;
+            }
+            if boundary != AtBoundary::Unchanged
+                && let Some(pinned) = (*self.pinned_template.get()).clone()
             {
-                last_input_tokens = 0;
-                last_est_tokens = 0;
+                last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
+                last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
                 system_prompt = pinned.system_prompt;
                 specs = pinned.tools;
                 pinned_cache_key = pinned.prompt_cache_key;
@@ -2600,6 +2791,7 @@ impl Inner {
                         thinking,
                         session_id_override: pinned_cache_key.as_deref(),
                         cache_retention: self.cache_retention,
+                        summary: false,
                     },
                     &mut call,
                     &mut total_usage,
@@ -2628,10 +2820,11 @@ impl Inner {
                     if auto_compact
                         && ProviderFailure::get(&error).is_some_and(ProviderFailure::overflow)
                         && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
+                        && !self.compactor.never_compacts()
                     {
                         overflow_recoveries += 1;
                         if self
-                            .auto_compact(
+                            .compact_foreground(
                                 &mut messages,
                                 &request_id_str,
                                 &events,
@@ -2639,7 +2832,6 @@ impl Inner {
                                 &mut total_usage,
                             )
                             .await?
-                            .is_some()
                         {
                             last_input_tokens = 0;
                             last_est_tokens = 0;
@@ -3210,7 +3402,12 @@ impl Inner {
 
     fn abort_start(&self) {
         self.active.set(None);
-        self.busy.store(false, Ordering::Release);
+        self.occupant.send_modify(|occupant| {
+            *occupant = match occupant {
+                Occupant::Install { .. } => Occupant::Install { waiting: false },
+                Occupant::Idle | Occupant::Turn => Occupant::Idle,
+            };
+        });
     }
 
     fn start_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<(BackendTurn, bool)> {
@@ -3228,11 +3425,19 @@ impl Inner {
                 false,
             ));
         }
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let claimed = self.occupant.send_if_modified(|occupant| {
+            *occupant = match occupant {
+                Occupant::Idle => Occupant::Turn,
+                Occupant::Install { waiting: false }
+                    if !crate::sim::mutated(crate::sim::Mutation::PromptRefusedAtInstall) =>
+                {
+                    Occupant::Install { waiting: true }
+                }
+                Occupant::Turn | Occupant::Install { .. } => return false,
+            };
+            true
+        });
+        if !claimed {
             if prompt.cancel_on_admission {
                 let events = prompt.events;
                 let model = self.model_name().to_owned();
@@ -3281,9 +3486,15 @@ impl Inner {
         self.withdrawn_steers.set(std::collections::HashSet::new());
         let request_id = prompt.request_id.clone();
         let fut = async move {
+            let mut occupant = self.occupant.subscribe();
+            while *occupant.borrow_and_update() != Occupant::Turn {
+                if occupant.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
             let outcome = Arc::clone(&self).run_turn(prompt, cancel).await;
             self.active.set(None);
-            self.busy.store(false, Ordering::Release);
+            self.occupant.send_replace(Occupant::Idle);
             outcome
         };
         Ok((
@@ -3293,6 +3504,146 @@ impl Inner {
             },
             true,
         ))
+    }
+}
+
+impl PreparedCompaction for Inner {
+    type Revision = Hash;
+    type Snapshot = Snapshot;
+    type Summary = String;
+    type Live<'a> = Live<'a>;
+
+    fn compactor(&self) -> &Compactor<Self> {
+        &self.compactor
+    }
+
+    fn cut(&self, live: &Live<'_>, items: usize) -> Option<CompactionCut<Hash>> {
+        Some(CompactionCut {
+            items,
+            revision: history_revision(live.history(), items)?,
+            model: self.model_name().to_owned(),
+            account: None,
+        })
+    }
+
+    fn capture(&self, live: &Live<'_>) -> Option<Captured<Self>> {
+        let history = live.history();
+        let closed = &history[..request_boundary(history)];
+        let plan = plan_compaction_split(closed, DEFAULT_KEEP_RECENT_TOKENS)?;
+        Some(Captured {
+            cut: self.cut(live, plan.split_idx)?,
+            active_context_tokens: calibrated_tokens(
+                estimate_model_messages_tokens(self.model_name(), history),
+                self.last_input_tokens.load(Ordering::Acquire),
+                self.last_est_tokens.load(Ordering::Acquire),
+            ),
+            snapshot: Snapshot {
+                messages: closed[..plan.split_idx].to_vec(),
+                plan,
+            },
+        })
+    }
+
+    fn capture_last_boundary(self: Arc<Self>) -> BackendFuture<Result<Option<Captured<Self>>>> {
+        Box::pin(async move {
+            if self.life() != OPEN {
+                return Err(NanocodeError::AgentStopped);
+            }
+            let idle = self.try_occupy();
+            if idle.is_some() {
+                self.refresh_history().await?;
+            }
+            let mut messages = (*self.messages.get()).clone();
+            let live = self.live(&mut messages, None).await?;
+            Ok(self.capture(&live))
+        })
+    }
+
+    fn prepare(
+        self: Arc<Self>,
+        ticket: Arc<Ticket<Self>>,
+        run: CompactionRun,
+    ) -> BackendFuture<Preparation<String>> {
+        Box::pin(async move {
+            let mut usage = PiUsage::default();
+            let unreported = AtomicU32::new(0);
+            let summary = {
+                let generation = self.summarize(
+                    ticket.snapshot(),
+                    &mut usage,
+                    run.events(),
+                    run.focus.as_deref(),
+                    || run.is_cancelled(),
+                    &unreported,
+                );
+                nanocode_sync::select! {
+                    () = run.cancelled() => Err(NanocodeError::TurnCancelled),
+                    summary = generation => summary,
+                }
+            };
+            let usage = usage.to_turn_usage(None);
+            Preparation {
+                usage: match unreported.load(Ordering::Acquire) {
+                    0 => SummaryUsage::Exact(usage),
+                    _ => SummaryUsage::AtLeast(usage),
+                },
+                summary,
+            }
+        })
+    }
+
+    fn install<'a>(
+        &'a self,
+        install: Install<'a, Self>,
+        live: &'a mut Live<'_>,
+    ) -> CompactionFuture<'a, Result<CompactionInstalled>> {
+        Box::pin(async move {
+            let Install {
+                installed,
+                trigger,
+                cut,
+                summary,
+                instructions,
+                turns,
+                ..
+            } = install;
+            let instructions = instructions.filter(|_| {
+                !crate::sim::mutated(crate::sim::Mutation::RenderedInstructionsDropped)
+            });
+            if trigger == CompactionTrigger::Threshold {
+                self.check_reduced(live, cut.items, &summary)?;
+            }
+            let host_binding = self
+                .replace(live, cut, &summary, instructions, Some(installed), turns)
+                .await?;
+            let model = self.model_name();
+            let tail = &live.messages[1..];
+            Ok(CompactionInstalled {
+                tail: CompactionTail {
+                    items: tail.len() as u64,
+                    tokens: estimate_model_messages_tokens(model, tail),
+                },
+                input_tokens: estimate_model_messages_tokens(model, live.messages),
+                content: CompactionContent::Summary(Some(summary)),
+                host_binding,
+                refusal_fallback: None,
+            })
+        })
+    }
+
+    fn install_when_idle(self: Arc<Self>) -> BackendFuture<Result<()>> {
+        Box::pin(async move {
+            self.compactor.rendered().await;
+            let _idle = self.occupy().await;
+            let installed = self.install_idle().await;
+            if let Err(error) = &installed
+                && CompactionStatus::failure(error) == CompactionStatus::Unresolved
+                && !crate::sim::mutated(crate::sim::Mutation::UnresolvedInstallKeepsDriver)
+            {
+                self.life.store(STOPPED, Ordering::Release);
+            }
+            installed
+        })
     }
 }
 
@@ -3568,8 +3919,8 @@ impl LifecycleBackend for Driver {
         })
     }
 
-    fn compactions(&self) -> Result<nanocode_agent_core::compaction::CompactionPath> {
-        Ok(nanocode_agent_core::compaction::CompactionPath::Blocking)
+    fn compactions(&self) -> Result<CompactionPath> {
+        Ok(CompactionPath::prepared(&self.inner))
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
@@ -3581,36 +3932,10 @@ impl LifecycleBackend for Driver {
         &self,
         instructions: Option<&str>,
     ) -> BackendFuture<Result<Option<CompactionResult>>> {
-        let inner = Arc::clone(&self.inner);
-        let instructions = instructions.map(str::to_owned);
-        Box::pin(async move {
-            let (mut finished, outcome) = nanocode_sync::oneshot::channel();
-            if inner.busy.swap(true, Ordering::AcqRel) {
-                return Err(NanocodeError::InvalidRequest(
-                    "another Pi turn is already running".into(),
-                ));
-            }
-            nanocode_platform::spawn(async move {
-                let result = async {
-                    inner.refresh_history().await?;
-                    inner
-                        .compact_messages(
-                            &inner.messages.get(),
-                            None,
-                            &inner.config.events,
-                            finished.closed(),
-                            instructions.as_deref(),
-                            &mut PiUsage::default(),
-                        )
-                        .await
-                        .map(|result| result.map(|(_, receipt)| receipt))
-                }
-                .await;
-                inner.busy.store(false, Ordering::Release);
-                let _ = finished.send(result);
-            });
-            outcome.await.unwrap_or(Err(NanocodeError::AgentStopped))
-        })
+        Box::pin(compact_with_result(
+            Arc::clone(&self.inner),
+            instructions.map(str::to_owned),
+        ))
     }
 
     fn side_question(&self, _question: String) -> BackendFuture<Result<SideAnswer>> {
@@ -3677,8 +4002,16 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             inner.life.store(CLOSING, Ordering::Release);
+            let ticket = if crate::sim::mutated(crate::sim::Mutation::ShutdownLeavesTicket) {
+                None
+            } else {
+                inner.compactor.close()
+            };
             if let Some(active) = (*inner.active.get()).as_ref() {
                 active.cancel.fire();
+            }
+            if let Some(ticket) = ticket {
+                ticket.receipt().await;
             }
             let _ = inner.persist_checkpoint().await;
             inner.life.store(STOPPED, Ordering::Release);

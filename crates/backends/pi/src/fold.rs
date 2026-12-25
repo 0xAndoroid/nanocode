@@ -3,8 +3,9 @@ use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, ProviderKind,
 };
 use nanocode_agent_core::Thinking;
+use nanocode_agent_core::compaction::{InstalledCompaction, TurnMark};
 use nanocode_durability::facts::{
-    Decision, DurableFold, Fact, FoldError, Marker, Outcome, Seen, TurnStatus,
+    Decision, DurableFold, Fact, FoldError, Marker, Outcome, Seen, TailTurn, TurnStatus,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,10 @@ pub enum PiDecision {
     Compacting {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_turn: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tail_turns: Vec<TailTurn>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        installed: Option<InstalledCompaction>,
     },
     TurnFinished {
         request_id: String,
@@ -210,6 +215,20 @@ pub struct PiCompacted {
     pub(crate) ends: Option<Vec<TurnEnd>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) boundary_ends: Option<Vec<TurnEnd>>,
+    #[serde(flatten)]
+    pub(crate) settling: Settling,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct Settling {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tail_stop: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    empty_answer: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ended_after_tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    awaiting_outcome: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -252,6 +271,10 @@ pub struct PiFold {
     pub(crate) output_limits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awaiting_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turns: Vec<TailTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installed: Option<InstalledCompaction>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub answered_calls: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -300,6 +323,42 @@ pub(crate) fn output_limit(stop: &str) -> bool {
     matches!(stop, "maxtokens" | "max_tokens" | "incomplete" | "length")
 }
 
+pub(crate) fn compacted_messages(summary: &str, tail: &[PiMessage]) -> Vec<PiMessage> {
+    let mut messages = Vec::with_capacity(tail.len() + 1);
+    messages.push(PiMessage::user_text(format!(
+        "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{summary}\n</summary>"
+    )));
+    messages.extend_from_slice(tail);
+    messages
+}
+
+pub(crate) fn compacted_boundary(
+    completed: Option<&ForkBoundary>,
+    previous: &[PiMessage],
+    compacted: usize,
+    running: bool,
+) -> Option<ForkBoundary> {
+    match completed? {
+        ForkBoundary::Prefix(len) if *len == previous.len() && !running => {
+            Some(ForkBoundary::Prefix(compacted))
+        }
+        boundary => boundary
+            .history(previous)
+            .map(|history| ForkBoundary::BeforeCompaction(history.to_vec())),
+    }
+}
+
+pub(crate) fn compacted_steps(
+    completed: Option<&ForkBoundary>,
+    previous: ContextSteps,
+) -> ContextSteps {
+    let mut steps = ContextSteps::default();
+    if matches!(completed, Some(ForkBoundary::BeforeCompaction(_))) {
+        steps.completed_context_step = previous.completed_context_step;
+    }
+    steps
+}
+
 pub(crate) fn before_trailing_users(messages: &[PiMessage]) -> usize {
     messages
         .iter()
@@ -323,6 +382,7 @@ impl PiFold {
         let nanocode_durability::facts::Rewinding {
             current,
             boundary,
+            tail,
             turn,
             ..
         } = rewinding;
@@ -338,6 +398,12 @@ impl PiFold {
                 "the Pi session holds an open turn or compaction".into(),
             ));
         }
+        let kept = tail
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::TailRewindKeepsTurn))
+            .unwrap_or(boundary.messages.len());
+        let messages = boundary.messages.get(..kept).ok_or_else(|| {
+            RewindError::Refused("the turn starts past the Pi history that holds it".into())
+        })?;
         let null = serde_json::value::to_raw_value(&Value::Null)
             .map_err(|error| RewindError::Fold(FoldError::Encode(error.to_string())))?;
         Ok(vec![
@@ -353,9 +419,118 @@ impl PiFold {
             }),
             Fact::Decision(Decision::Backend(PiDecision::Compacted {
                 context_step: boundary.steps.context_step,
-                messages: boundary.messages.clone(),
+                messages: messages.to_vec(),
             })),
         ])
+    }
+
+    pub(crate) fn holds_open_turn(&self) -> bool {
+        self.active_turn.is_some()
+            || self.awaiting_outcome.is_some()
+            || self.turns.iter().any(|turn| turn.end.is_none())
+    }
+
+    pub(crate) fn compacted(
+        &self,
+        split: usize,
+        summary: &str,
+        installed: Option<InstalledCompaction>,
+        turns: &[TurnMark],
+    ) -> Option<(PiDecision, PiCompacted)> {
+        let tail = if crate::sim::mutated(crate::sim::Mutation::InstallRepeatsItem) {
+            self.messages.get(split.checked_sub(1)?..)?
+        } else if crate::sim::mutated(crate::sim::Mutation::InstallDropsItem) {
+            self.messages.get(split + 1..)?
+        } else {
+            self.messages.get(split..)?
+        };
+        let completed = compacted_boundary(
+            self.completed.as_ref(),
+            &self.messages,
+            tail.len() + 1,
+            self.active_turn.is_some(),
+        );
+        let boundary_ends = match (&completed, &self.completed) {
+            (Some(ForkBoundary::BeforeCompaction(_)), _)
+                if crate::sim::mutated(crate::sim::Mutation::BoundaryCompletionDropped) =>
+            {
+                Some(Vec::new())
+            }
+            (Some(ForkBoundary::BeforeCompaction(_)), Some(boundary)) => {
+                boundary.ends(Some(self.ends.clone()), self.boundary_ends.clone())
+            }
+            _ => None,
+        };
+        let ends = if crate::sim::mutated(crate::sim::Mutation::CompactionCompletionDropped) {
+            Vec::new()
+        } else {
+            self.ends
+                .iter()
+                .filter(|end| end.at > split)
+                .map(|end| TurnEnd {
+                    at: end.at - split + 1,
+                    completion: end.completion.clone(),
+                })
+                .collect()
+        };
+        let moved = |at: u32| {
+            let at = usize::try_from(at).ok()?.checked_sub(split)?;
+            u32::try_from(at.checked_add(1)?).ok()
+        };
+        let waiting = turns.iter().filter(|turn| {
+            turn.start.is_none()
+                && !self
+                    .turns
+                    .iter()
+                    .any(|held| held.request_id == turn.request_id)
+        });
+        let tail_turns = self
+            .turns
+            .iter()
+            .filter_map(|turn| {
+                Some(TailTurn {
+                    request_id: turn.request_id.clone(),
+                    start: Some(moved(turn.start?)?),
+                    end: turn.end.and_then(moved),
+                    refusal: turn.refusal.clone(),
+                })
+            })
+            .chain(waiting.map(|turn| TailTurn {
+                request_id: turn.request_id.clone(),
+                start: None,
+                end: None,
+                refusal: None,
+            }))
+            .collect();
+        let settling = if crate::sim::mutated(crate::sim::Mutation::InstallForgetsTurnEnd) {
+            Settling::default()
+        } else {
+            Settling {
+                tail_stop: self.tail_stop.clone(),
+                empty_answer: self.empty_answer,
+                ended_after_tools: self.ended_after_tools,
+                awaiting_outcome: self.awaiting_outcome.clone(),
+            }
+        };
+        Some((
+            PiDecision::Compacting {
+                active_turn: self.active_turn.clone(),
+                tail_turns,
+                installed: installed
+                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::InstallIdUnstored))
+                    .or_else(|| self.installed.clone()),
+            },
+            PiCompacted {
+                format: PI_TOOL_LOG_FORMAT.to_owned(),
+                messages: compacted_messages(summary, tail),
+                steps: compacted_steps(completed.as_ref(), self.steps),
+                completed,
+                output_limits: self.active_turn.as_ref().map(|_| self.output_limits),
+                ends: Some(ends),
+                boundary_ends,
+                settling,
+            },
+        ))
     }
 
     #[must_use]
@@ -559,6 +734,31 @@ impl PiFold {
                 stop_reason: self.tail_stop.clone(),
             },
         }
+    }
+
+    fn index(seq: u64, at: usize) -> Result<u32, FoldError> {
+        u32::try_from(at).map_err(|_| FoldError::Rejected {
+            seq,
+            reason: format!("a Pi turn at message {at} is past what its mark can hold"),
+        })
+    }
+
+    fn mark(&mut self, seq: u64, request_id: &str) -> Result<(), FoldError> {
+        let start = Self::index(seq, self.messages.len())?;
+        match self
+            .turns
+            .iter_mut()
+            .find(|turn| turn.request_id == request_id)
+        {
+            Some(turn) => drop(turn.start.get_or_insert(start)),
+            None => self.turns.push(TailTurn {
+                request_id: request_id.to_owned(),
+                start: Some(start),
+                end: None,
+                refusal: None,
+            }),
+        }
+        Ok(())
     }
 
     fn finish(&mut self, outcome: Outcome, finished: bool) {
@@ -851,7 +1051,7 @@ impl PiFold {
 
 impl DurableFold for PiFold {
     const FAMILY: &'static str = FAMILY;
-    const FORMAT: u32 = 5;
+    const FORMAT: u32 = 6;
     type Decision = PiDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, Self::Decision>) -> Result<(), FoldError> {
@@ -878,6 +1078,8 @@ impl DurableFold for PiFold {
                 self.answered_calls.clear();
                 self.intended_calls.clear();
                 self.ends = TurnEnd::recorded(payload.ends, self.messages.len());
+                self.turns.clear();
+                self.installed = None;
                 self.completed = payload.completed;
                 self.steps = payload.steps;
                 self.boundary_ends = payload.boundary_ends;
@@ -910,6 +1112,7 @@ impl DurableFold for PiFold {
                     self.output_limits = 0;
                     self.answered_calls.clear();
                     self.intended_calls.clear();
+                    self.mark(seq, request_id)?;
                     self.messages.push(PiMessage::User {
                         content: prompt.clone(),
                     });
@@ -945,12 +1148,20 @@ impl DurableFold for PiFold {
                     self.tail_stop = None;
                     self.ends = TurnEnd::recorded(None, messages.len());
                     self.boundary_ends = None;
+                    self.turns.retain(|turn| {
+                        turn.start
+                            .is_some_and(|start| (start as usize) < messages.len())
+                    });
                     self.messages.clone_from(messages);
                     self.completed = Some(ForkBoundary::Prefix(messages.len()));
                     self.last_input_tokens = 0;
                     self.last_est_tokens = 0;
                 }
-                PiDecision::Compacting { active_turn } => {
+                PiDecision::Compacting {
+                    active_turn,
+                    tail_turns,
+                    installed,
+                } => {
                     if self.compacting.is_some() {
                         return Err(FoldError::Rejected {
                             seq,
@@ -958,6 +1169,8 @@ impl DurableFold for PiFold {
                         });
                     }
                     self.compacting = Some(active_turn.clone());
+                    self.turns.clone_from(tail_turns);
+                    self.installed.clone_from(installed);
                 }
                 PiDecision::TurnFinished { request_id } => {
                     self.awaiting_outcome = Some(request_id.clone());
@@ -1028,9 +1241,10 @@ impl DurableFold for PiFold {
                     self.completed = compacted.completed;
                     self.steps = compacted.steps;
                     self.active_turn = active_turn;
-                    self.empty_answer = false;
-                    self.ended_after_tools = false;
-                    self.tail_stop = None;
+                    self.empty_answer = compacted.settling.empty_answer;
+                    self.ended_after_tools = compacted.settling.ended_after_tools;
+                    self.tail_stop = compacted.settling.tail_stop;
+                    self.awaiting_outcome = compacted.settling.awaiting_outcome;
                     self.output_limits = compacted.output_limits.unwrap_or_default();
                     self.answered_calls.clear();
                     self.intended_calls.clear();
@@ -1144,6 +1358,10 @@ impl DurableFold for PiFold {
                 }
                 if finished || running {
                     self.finish(outcome, finished);
+                }
+                let end = Self::index(seq, self.messages.len())?;
+                if let Some(ended) = self.turns.iter_mut().find(|held| held.request_id == turn) {
+                    ended.end = Some(end);
                 }
             }
             Fact::Decision(Decision::Id { id }) if id == ENDED_AFTER_TOOLS => {
