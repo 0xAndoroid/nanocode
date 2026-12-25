@@ -578,14 +578,12 @@ class Embedded(unittest.TestCase):
             self.assertIn(f"tools.{adapter}(", direct["python"]["description"])
 
     def test_codex_reserved_tools_stay_in_code_mode(self):
-        commands = dict(web_search_command=["fixture-search"], web_fetch_command=["fixture-fetch"])
         for model in ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"):
-            for options in ({}, commands):
-                with self.subTest(model=model, commands=bool(options)), self.session("codex", model=model, **options):
-                    self.reply(self.request(), responses())
-                    self.terminal()
-                    self.assertEqual(self.body["model"], model)
-                    self.assert_codex_tool_exposure()
+            with self.subTest(model=model), self.session("codex", model=model):
+                self.reply(self.request(), responses())
+                self.terminal()
+                self.assertEqual(self.body["model"], model)
+                self.assert_codex_tool_exposure()
 
     def multiline_python(self):
         args = dict(code="value = 6\nprint(value * 7)", description="Compute a product")
@@ -629,32 +627,6 @@ class Embedded(unittest.TestCase):
             self.reply(self.request(), responses())
             self.terminal()
             self.assertIn(dict(type="input_image", file_id="file-example"), self.body["input"][-1]["output"])
-
-    def test_web_pass_env(self):
-        echo = [sys.executable, "-c", "import os; print('seen', os.environ['WEB_TOKEN'])"]
-        with self.session("claude", web_search_command=echo, pass_env=[("WEB_TOKEN", "synthetic-web-value")]):
-            output = self.tool_round("claude", "WebSearch", dict(query="hello"))
-            self.assertIn("seen [REDACTED]", output)
-            self.assertNotIn("synthetic-web-value", output)
-
-    def test_web_commands(self):
-        echo = [sys.executable, "-c", "import sys; print('|'.join(sys.argv[1:]))", "prefix arg"]
-        query = "literal $HOME; $(echo hello)"
-        for harness, tool, args in [
-                ("claude", "WebSearch", dict(query=query)),
-                ("claude", "WebFetch", dict(url="https://example.com/", prompt=query)),
-                ("antigravity", "search_web", dict(query=query)),
-                ("codex", "python", dict(code=f"print(tools.web__run(search_query=[dict(q={query!r})]))"))]:
-            with self.subTest(tool=tool), self.session(harness, web_search_command=echo, web_fetch_command=echo):
-                output = self.tool_round(harness, tool, args)
-                prefix = "prefix arg|" + ("https://example.com/|" if tool == "WebFetch" else "")
-                self.assertIn(prefix + query, output)
-        with self.session("claude", web_search_command=echo, web_fetch_command=[sys.executable, "-c",
-                      "import time; time.sleep(10)"], tool_timeout_max_ms=250, tool_output_max_chars=10, turns=2):
-            output = self.tool_round("claude", "WebSearch", dict(query=query))
-            self.assertEqual(self.spilled(output), "prefix arg|" + query + "\n")
-            output = self.tool_round("claude", "WebFetch", dict(url="https://example.com/", prompt=query))
-            self.assertIn("timed out", output)
 
     def spilled(self, output):
         path = re.search(r"Full output: ([^\s\]'\"\\]+)", output)

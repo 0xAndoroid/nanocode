@@ -53,26 +53,11 @@ pub fn configured_tools(
         Arc::clone(&context),
     )
     .map_err(invalid)?;
-    let mut tools = crate::tools(directory, Arc::clone(&context))?
+    let mut tools = crate::tools(directory, context)?
         .add_shared_tools(agy.registered_tools().cloned())
         .map_err(invalid)?;
     for policy in agy.code_mode_policies() {
         tools = tools.with_code_mode_policy(policy);
-    }
-    let settings = &context.settings;
-    if [&settings.web_search_command, &settings.web_fetch_command]
-        .into_iter()
-        .flatten()
-        .any(|argv| !argv.is_empty())
-    {
-        tools = tools
-            .into_builder()
-            .tool(nanocode_backend_codex_tools::web_search::command_tool(
-                directory.to_owned(),
-                context,
-            ))
-            .build()
-            .map_err(invalid)?;
     }
     Ok(tools)
 }

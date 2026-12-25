@@ -267,66 +267,23 @@ impl RuntimeBackend for ClaudeHarness {
             #[cfg(not(target_family = "wasm"))]
             let mut builder = match services.runner_routing().and_then(|pool| {
                 let executors = pool.code_mode_executors()?;
-                Some((executors.default_executor()?, executors.clone()))
+                executors.default_executor()?;
+                Some(executors.clone())
             }) {
-                Some((name, executors)) => {
-                    let advertised = executors.hand_description(&name);
-                    let bound = executors.required_executor().is_some();
-                    if bound {
-                        let described = executors.clone();
+                Some(executors) => {
+                    if executors.required_executor().is_some() {
                         builder = builder.hand_environment(move |_| {
-                            let hand = described.required_hand()?;
+                            let hand = executors.required_hand()?;
                             Some(crate::ClaudeEnvironment::of_hand(
                                 hand.workspace?,
                                 hand.environment,
                             ))
                         });
-                        let described = executors.clone();
-                        builder = builder.offered_tools(move |tool| {
-                            !matches!(tool, "WebFetch" | "WebSearch")
-                                || described
-                                    .required_hand()
-                                    .is_some_and(|hand| hand.tools.iter().any(|name| name == tool))
-                        });
-                    }
-                    let context = services.session_context();
-                    for (tool, command) in [
-                        ("WebFetch", &context.settings.web_fetch_command),
-                        ("WebSearch", &context.settings.web_search_command),
-                    ] {
-                        if !context.settings.is_tool_hidden(tool)
-                            && (!python_only
-                                || command.as_ref().is_some_and(|argv| !argv.is_empty()))
-                            && (bound
-                                || advertised
-                                    .as_ref()
-                                    .is_some_and(|hand| hand.tools.iter().any(|t| t == tool)))
-                            && let Some(definition) = crate::upstream::tool_definition(tool)
-                        {
-                            let name = name.clone();
-                            let executors = executors.clone();
-                            builder = builder.tool_with_context(
-                                definition.clone(),
-                                move |input, invocation| {
-                                    let name = executors
-                                        .required_executor()
-                                        .unwrap_or_else(|| name.clone());
-                                    let executors = executors.clone();
-                                    async move {
-                                        let context =
-                                            crate::claude_tools::tool_context(&invocation);
-                                        crate::claude_tools::prepared_tool_reply(
-                                            executors.call_on(&name, tool, input, context).await,
-                                        )
-                                        .await
-                                    }
-                                },
-                            );
-                        }
                     }
                     builder
                 }
-                None => builder.web_tools(surface != ToolSurface::CodeMode),
+                None if surface != ToolSurface::CodeMode => builder.web_tools(),
+                None => builder,
             };
             if surface != ToolSurface::CodeMode {
                 builder = builder.upstream_context();

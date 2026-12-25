@@ -11,7 +11,7 @@ pub mod sim;
 
 pub use code_mode_policy::HAND_TOOLS;
 #[cfg(not(target_family = "wasm"))]
-pub use hand::{HandFiles, command_web, hand_tools_with};
+pub use hand::{HandFiles, hand_tools_with};
 
 pub fn calling_session(
     fixed: Option<&nanocode_tool_host::SessionEnvironment>,

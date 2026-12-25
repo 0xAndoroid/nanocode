@@ -777,64 +777,6 @@ fn spawn_pipes(
     spawn_command(command, workspace, environment)
 }
 
-pub struct WebCommand<'a> {
-    pub argv: &'a [String],
-    pub input: &'a str,
-    pub question: Option<&'a str>,
-}
-
-pub async fn run_web_commands(
-    context: &crate::SessionContext,
-    workspace: &Path,
-    commands: &[WebCommand<'_>],
-) -> Result<String, String> {
-    let (environment, secrets) = sanitized_environment(context, &[], &[]);
-    let limit = context.settings.tool_output_max_chars.unwrap_or_else(|| {
-        nanocode_process_contracts::effective_token_limit(Some(
-            nanocode_process_contracts::DEFAULT_MAX_OUTPUT_TOKENS,
-        ))
-    });
-    let mut capture = super::SpillOutput::new(context, limit, &secrets);
-    let run = async {
-        for call in commands {
-            let (program, args) = call.argv.split_first().ok_or("web tool disabled")?;
-            let mut command = Command::new(program);
-            command.args(args).arg(call.input).args(call.question);
-            let mut process = spawn_command(command, workspace, &environment)
-                .map_err(|error| format!("failed to start web command: {error}"))?;
-            let ProcessOutput::Pipes {
-                stdout: Some(stdout),
-                stderr: Some(stderr),
-            } = process.output
-            else {
-                return Err("web command pipes unavailable".to_owned());
-            };
-            capture
-                .drain(stdout, stderr)
-                .await
-                .map_err(|error| error.to_string())?;
-            let code = process
-                .child
-                .wait()
-                .await
-                .map_err(|error| error.to_string())?;
-            if code != 0 {
-                return Err(format!(
-                    "web command exited with code {code}: {}",
-                    capture.take()
-                ));
-            }
-        }
-        Ok(capture.take())
-    };
-    match context.bash_timeout_ms() {
-        Some(ms) => nanocode_platform::timeout(Duration::from_millis(ms), run)
-            .await
-            .map_err(|_| format!("web command timed out after {ms} ms"))?,
-        None => run.await,
-    }
-}
-
 fn spawn_command(
     mut command: Command,
     workspace: &Path,

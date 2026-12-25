@@ -797,12 +797,11 @@ mod tests {
         ));
         let ws = root.join("ws");
         std::fs::create_dir_all(&ws).expect("ws");
-        let context = |home: &str, background: bool, search: Option<Vec<String>>| {
+        let context = |home: &str, background: bool| {
             Arc::new(nanocode_home::SessionContext::new(
                 root.join(home),
                 nanocode_home::SessionSettings {
                     disable_background_tasks_tool: Some(!background),
-                    web_search_command: search,
                     ..nanocode_home::SessionSettings::default()
                 },
                 Vec::new(),
@@ -810,8 +809,8 @@ mod tests {
                 Some(Arc::new(|_, _| Ok(()))),
             ))
         };
-        let agy_minimal = context("agy-a", false, None);
-        let agy_full = context("agy-b", true, Some(vec!["/bin/true".to_owned()]));
+        let agy_minimal = context("agy-a", false);
+        let agy_full = context("agy-b", true);
 
         let tools_min = nanocode::antigravity::host_tools(
             ws.clone(),
@@ -847,7 +846,7 @@ mod tests {
         assert!(!min_names.iter().any(|name| name == "manage_task"));
         assert!(!min_names.iter().any(|name| name == "search_web"));
         assert!(full_names.iter().any(|name| name == "manage_task"));
-        assert!(full_names.iter().any(|name| name == "search_web"));
+        assert!(!full_names.iter().any(|name| name == "search_web"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

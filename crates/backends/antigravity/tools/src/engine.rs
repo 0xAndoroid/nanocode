@@ -645,26 +645,8 @@ impl Engine {
 
     async fn search_web(&self, args: &Value) -> Result<Outcome, String> {
         let query = text(args, "query").unwrap_or_default();
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(argv) = &self.inner.context.settings.web_search_command {
-            if self.inner.web.is_none()
-                && let Some(key) = args
-                    .as_object()
-                    .and_then(|args| args.keys().find(|key| key.as_str() != "query"))
-            {
-                return Err(format!("unsupported search_web option: {key}"));
-            }
-            return nanocode_process::run_web_commands(
-                &self.inner.context,
-                &self.inner.workspace,
-                &[nanocode_process::WebCommand {
-                    argv,
-                    input: query,
-                    question: None,
-                }],
-            )
-            .await
-            .map(Outcome::Output);
+        if self.inner.context.settings.web_search_command.is_some() {
+            return Err("web tool disabled".to_owned());
         }
         let web = self
             .inner

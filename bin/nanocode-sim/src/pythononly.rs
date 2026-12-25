@@ -19,7 +19,7 @@ const MOVED: [&str; 4] = ["Bash", "Edit", "Read", "Write"];
 const SERVERS: &str = "MCP servers (each starts on its first use):\n- `stub`: stub MCP server\n";
 
 fn context(python_only: Option<bool>, native: bool) -> Arc<nanocode_home::SessionContext> {
-    let web = |verb: &str| (!native).then(|| vec!["web".to_owned(), verb.to_owned()]);
+    let web = || (!native).then(Vec::new);
     Arc::new(nanocode_home::SessionContext::new(
         PathBuf::from("/sim-home"),
         nanocode_home::SessionSettings {
@@ -31,8 +31,8 @@ fn context(python_only: Option<bool>, native: bool) -> Arc<nanocode_home::Sessio
                 Vec::new()
             },
             disable_background_tasks_tool: Some(true),
-            web_search_command: web("search"),
-            web_fetch_command: web("fetch"),
+            web_search_command: web(),
+            web_fetch_command: web(),
             python_only,
             tool_output_max_chars: Some(CAP),
             tool_timeout_max_ms: Some(120_000),
@@ -339,10 +339,7 @@ fn roundtrip(
             ));
         }
         if mode == Some(true) {
-            let (search, fetch) = backend.unwrap_or((
-                harness == Harness::NativeSearch || harness == Harness::Antigravity,
-                false,
-            ));
+            let (search, fetch) = backend.unwrap_or((harness == Harness::NativeSearch, false));
             for body in &requests[start..] {
                 check_python_catalog(harness, body, search, fetch)?;
             }
@@ -366,7 +363,7 @@ fn check_roundtrip(harness: Harness, bodies: &[Arc<str>]) -> Result<u64, String>
         if harness == Harness::Claude
             && MOVED
                 .iter()
-                .chain(&["WebFetch", "WebSearch", "python"])
+                .chain(&["python"])
                 .any(|name| !names(&tools).contains(name))
         {
             return Err(format!("missing native tools: {:?}", names(&tools)));

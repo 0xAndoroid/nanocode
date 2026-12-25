@@ -776,7 +776,6 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         workspace: builder.workspace,
         workspace_resolver: builder.workspace_resolver,
         hand_environment: builder.hand_environment,
-        offered_tools: builder.offered_tools,
         child_workspace_init: builder.child_workspace_init,
         system_resolver: builder.system_resolver,
         host_context: builder.host_context,

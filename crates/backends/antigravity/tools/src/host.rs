@@ -34,13 +34,7 @@ pub fn host_tools(
         None,
         Arc::clone(&context),
     );
-    let settings = &context.settings;
-    let search = settings
-        .web_search_command
-        .as_ref()
-        .filter(|command| !command.is_empty())
-        .map(|_| "search_web");
-    build(&engine, settings, HOST_TOOLS.into_iter().chain(search))
+    build(&engine, &context.settings, HOST_TOOLS)
 }
 
 pub fn default_tools(

@@ -4,10 +4,7 @@ pub(crate) mod wire;
 use std::time::Duration;
 
 use crate::client::auth::{OpenAiAuth, OpenAiAuthError, OpenAiAuthMode, OpenAiAuthSnapshot};
-pub use nanocode_backend_codex_tools::web_search::command_tool;
-use nanocode_backend_codex_tools::web_search::{
-    DESCRIPTION, SearchCommands, command_web, commands_schema,
-};
+use nanocode_backend_codex_tools::web_search::{DESCRIPTION, SearchCommands, commands_schema};
 use nanocode_http::header::{AUTHORIZATION, USER_AGENT};
 use nanocode_platform::{sleep, timeout};
 use nanocode_tools::ToolDefinition;
@@ -90,19 +87,18 @@ impl WebSearchHandler {
                     "web__run open, click, find and screenshot are disabled for this session",
                 );
             }
-        } else if let Some(result) = command_web(
-            &self.session_context,
-            context
-                .directory()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-            &commands,
-        )
-        .await
+        } else if (settings.web_search_command.is_some()
+            && commands
+                .search_query
+                .as_ref()
+                .is_some_and(|queries| !queries.is_empty()))
+            || (settings.web_fetch_command.is_some()
+                && commands
+                    .open
+                    .as_ref()
+                    .is_some_and(|pages| !pages.is_empty()))
         {
-            return match result {
-                Ok(text) => ToolOutput::text(text),
-                Err(error) => ToolOutput::error(error),
-            };
+            return ToolOutput::error("web tool disabled");
         }
         let input = recent_input(context.history());
         let request = SearchRequest {
