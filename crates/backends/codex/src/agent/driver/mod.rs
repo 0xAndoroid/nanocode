@@ -103,7 +103,7 @@ impl AgentDriver {
         }
         let mut turn_index = 0_u64;
         let logical_seed = self.execution.logical_turn();
-        let mut logical_turn_index = logical_seed.as_ref().map_or(0, |(turn, _)| *turn);
+        let (mut logical_turn_index, mut logical_owner) = logical_seed.unwrap_or_default();
         let mut latest_fork_checkpoint = inherited_checkpoint;
         let mut queued_turns = VecDeque::new();
         let mut pending_install: Option<(_, oneshot::Sender<Result<()>>)> = None;
@@ -816,13 +816,14 @@ impl AgentDriver {
             );
             turn_index += 1;
             let continued = recovered_operation
-                && logical_seed
-                    .as_ref()
-                    .and_then(|(_, owner)| owner.as_deref())
+                && !crate::sim::mutated(crate::sim::Mutation::RetriedTurnCounted)
+                && logical_owner
+                    .as_deref()
                     .is_some_and(|owner| execution_operation.as_deref() == Some(owner));
             if !continued {
                 logical_turn_index = logical_turn_index.saturating_add(1);
             }
+            logical_owner = execution_operation.as_deref().map(str::to_owned);
             let prompt_content = nanocode_trace::enabled!(
                 target: "nanocode",
                 nanocode_trace::Level::INFO

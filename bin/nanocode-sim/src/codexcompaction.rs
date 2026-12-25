@@ -158,6 +158,7 @@ mutations! {
     RenderedInstructionsForgotten => "rendered_instructions_forgotten", codex;
     InstallKeepsNotice => "install_keeps_notice", codex;
     RenderHoldsDriver => "render_holds_driver", codex;
+    RetriedTurnCounted => "retried_turn_counted", codex;
     UnresolvedKeepsDriver => "unresolved_keeps_driver", codex;
     FailedTurnKeepsHistory => "failed_turn_keeps_history", codex;
     InstallBehindFailedTurn => "install_behind_failed_turn", codex;
@@ -2372,6 +2373,45 @@ async fn failed_after_install(tools: bool) -> Result<(), String> {
     session.close().await
 }
 
+async fn failed_tool_turn_retried() -> Result<(), String> {
+    let session = Session::started(Open::default()).await?;
+    session.wire.hold_tool.store(true, Ordering::Release);
+    let turn = session.prompt("mark-failed TOOLS", "mark-failed").await?;
+    until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
+    session.wire.failing.store(true, Ordering::Release);
+    session.wire.hold_tool.store(false, Ordering::Release);
+    if let Ok(result) = turn.result().await {
+        return Err(format!(
+            "a turn the provider failed answered {}",
+            result.final_message()
+        ));
+    }
+    session.wire.failing.store(false, Ordering::Release);
+    session.flushed().await?;
+    let reopened = session.copied().await?;
+    let live_asked = session.wire.requests();
+    let reopened_asked = reopened.wire.requests();
+    session.ask("mark-failed TOOLS").await?;
+    reopened.ask("mark-failed TOOLS").await?;
+    if session.wire.requests() != live_asked + 1 || reopened.wire.requests() != reopened_asked + 1 {
+        return Err(format!(
+            "retrying a failed tool turn sent {} live and {} reopened requests",
+            session.wire.requests() - live_asked,
+            reopened.wire.requests() - reopened_asked,
+        ));
+    }
+    let (live, stored) = (session.wire.last_turn(), reopened.wire.last_turn());
+    same("a retried tool turn", &live, &stored)?;
+    if live.conversation().matches(RESULT).count() != 2 {
+        return Err(format!(
+            "the retried tool turn lost its tool results: {}",
+            shown(&live)
+        ));
+    }
+    reopened.close().await?;
+    session.close().await
+}
+
 async fn ready_behind_failed_turn() -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
     let ticket = session.begin_held().await?;
@@ -2480,17 +2520,18 @@ async fn overtaken_threshold() -> Result<(), String> {
         ));
     }
     session.ask("mark-x").await?;
+    session.ask("mark-y").await?;
     nanocode_platform::sleep(SETTLED).await;
     let second = settled(&mut stream);
     if second != (1, vec!["installed".to_owned()]) {
         return Err(format!(
-            "the turn sent again behind an overtaken summary settled {second:?}"
+            "the turn behind a turn sent again settled {second:?}"
         ));
     }
     let sent = session.same_when_reopened().await?;
     ordered(
         &sent,
-        &["mark-w", CONTEXT, "mark-x", SUMMARY_SECOND, NEXT],
+        &["mark-w", "mark-x", CONTEXT, "mark-y", SUMMARY_SECOND, NEXT],
         &["answer-3.", SUMMARY_FIRST],
     )?;
     session.close().await
@@ -3049,6 +3090,9 @@ const CASES: &[Case] = &[
     ("reopened in a turn", || Box::pin(reopened_in_turn(false))),
     ("reopened in a tool call", || {
         Box::pin(reopened_in_turn(true))
+    }),
+    ("a failed tool turn sent again", || {
+        Box::pin(failed_tool_turn_retried())
     }),
     ("ready behind a failed turn", || {
         Box::pin(ready_behind_failed_turn())
