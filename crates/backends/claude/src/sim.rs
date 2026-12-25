@@ -205,6 +205,7 @@ pub enum Mutation {
     StoredBodyOutlivesCut,
     QueuedPromptWritten,
     LateEndKeepsSteers,
+    RemovedSteerContinues,
     ShutdownCancelHeld,
 }
 

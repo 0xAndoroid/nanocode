@@ -1884,20 +1884,22 @@ fn finish_turn_round<'a>(
                 cursor.template.apply_cache_ttl();
             }
             if held_steered {
-                cursor.index = index + 1;
-                cursor.output_continuations = 0;
-                state
-                    .consume_steering(request, cursor, pending, false)
-                    .await?;
-                conversation.messages.clone_from(pending);
-                conversation.previous_message_id = previous_message_id.clone();
-                conversation.summary.clear();
-                conversation.advance_boundary();
-                cursor.index = index + 1;
-                state.retain_pending(cursor, pending);
-                cursor.usage = usage.clone();
-                state.defer_cursor(cursor, conversation, journal).await?;
-                return Ok(TurnEnd::Continue);
+                let boundary = index
+                    .saturating_add(1)
+                    .saturating_add(cursor.model_step_offset);
+                if let Some(steered) = state.steers_before(request, boundary, false).await? {
+                    State::read_steers(cursor, pending, steered);
+                    cursor.index = index + 1;
+                    cursor.output_continuations = 0;
+                    conversation.messages.clone_from(pending);
+                    conversation.previous_message_id = previous_message_id.clone();
+                    conversation.summary.clear();
+                    conversation.advance_boundary();
+                    state.retain_pending(cursor, pending);
+                    cursor.usage = usage.clone();
+                    state.defer_cursor(cursor, conversation, journal).await?;
+                    return Ok(TurnEnd::Continue);
+                }
             }
             if state.finish_check
                 && !caller_accepts_empty
@@ -2029,36 +2031,57 @@ fn finish_turn_round<'a>(
         if withdraws_first {
             state.ending_after_tools(request.key).await?;
         }
-        let key = request.key.clone();
-        let more_instructions = state
-            .steering()
-            .call(move |turns| {
-                turns.get_mut(&key).is_some_and(|turn| {
-                    let ends = turn.ends_after_tools() || turn.events.attempt_finished();
-                    if turn.pending.is_empty() || ends {
-                        turn.accepting = false;
-                        false
-                    } else {
-                        true
-                    }
+        let steered = if crate::sim::mutated(crate::sim::Mutation::RemovedSteerContinues) {
+            let key = request.key;
+            let more_instructions = state
+                .steering()
+                .call(move |turns| {
+                    turns.get_mut(&key).is_some_and(|turn| {
+                        let ends = turn.ends_after_tools() || turn.events.attempt_finished();
+                        if turn.pending.is_empty() || ends {
+                            turn.accepting = false;
+                            false
+                        } else {
+                            true
+                        }
+                    })
                 })
-            })
-            .await?;
-        if !more_instructions && !withdraws_first {
-            state.ending_after_tools(request.key).await?;
-        }
-        if more_instructions {
-            cursor.index = index + 1;
-
-            cursor.output_continuations = 0;
-            state
-                .consume_steering(request, cursor, pending, false)
                 .await?;
+            if !more_instructions && !withdraws_first {
+                state.ending_after_tools(request.key).await?;
+            }
+            if more_instructions {
+                cursor.index = index + 1;
+                cursor.output_continuations = 0;
+                state
+                    .consume_steering(request, cursor, pending, false)
+                    .await?;
+                conversation.messages.clone_from(pending);
+                conversation.previous_message_id = previous_message_id.clone();
+                conversation.summary.clear();
+                conversation.advance_boundary();
+                state.retain_pending(cursor, pending);
+                cursor.usage = usage.clone();
+                state.defer_cursor(cursor, conversation, journal).await?;
+                return Ok(TurnEnd::Continue);
+            }
+            None
+        } else {
+            let boundary = index
+                .saturating_add(1)
+                .saturating_add(cursor.model_step_offset);
+            state
+                .finish_turn_steering(request, boundary, withdraws_first)
+                .await?
+        };
+        if let Some(steered) = steered {
+            State::read_steers(cursor, pending, steered);
+            cursor.index = index + 1;
+            cursor.output_continuations = 0;
             conversation.messages.clone_from(pending);
             conversation.previous_message_id = previous_message_id.clone();
             conversation.summary.clear();
             conversation.advance_boundary();
-            cursor.index = index + 1;
             state.retain_pending(cursor, pending);
             cursor.usage = usage.clone();
             state.defer_cursor(cursor, conversation, journal).await?;

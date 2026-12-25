@@ -8861,6 +8861,29 @@ impl State {
         Ok(Some(steered))
     }
 
+    async fn withdraw_pending_steers(&self, turn: &mut TurnSteering) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers) {
+            return Ok(());
+        }
+        while let Some(steer) = turn.pending.pop_back() {
+            if steer.durable
+                && let (Some(policy), Some(operation)) = (&self.policy, &turn.operation)
+            {
+                policy
+                    .withdraw_steer(operation.clone(), steer.index)
+                    .await?;
+            }
+            if let Some(receipt) = steer
+                .message_id
+                .as_ref()
+                .and_then(|id| turn.receipts.get_mut(id))
+            {
+                receipt.1 = true;
+            }
+        }
+        Ok(())
+    }
+
     async fn ending_after_tools(&self, key: BackendTurnKey) -> Result<bool> {
         let state = self.shared();
         self.steering()
@@ -8873,27 +8896,41 @@ impl State {
                         return Ok(false);
                     };
                     turn.accepting = false;
-                    if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers) {
-                        return Ok(true);
-                    }
-                    while let Some(steer) = turn.pending.pop_back() {
-                        if steer.durable
-                            && let (Some(policy), Some(operation)) =
-                                (&state.policy, &turn.operation)
-                        {
-                            policy
-                                .withdraw_steer(operation.clone(), steer.index)
-                                .await?;
-                        }
-                        if let Some(receipt) = steer
-                            .message_id
-                            .as_ref()
-                            .and_then(|id| turn.receipts.get_mut(id))
-                        {
-                            receipt.1 = true;
-                        }
-                    }
+                    state.withdraw_pending_steers(turn).await?;
                     Ok(true)
+                })
+            })
+            .await?
+    }
+
+    async fn finish_turn_steering(
+        &self,
+        request: &BackendPrompt,
+        boundary: u32,
+        withdraws_first: bool,
+    ) -> Result<Option<Steered>> {
+        let state = self.shared();
+        let key = request.key;
+        let events = request.events.clone();
+        self.steering()
+            .run(move |turns| {
+                Box::pin(async move {
+                    let Some(turn) = turns.get_mut(&key) else {
+                        return Ok(None);
+                    };
+                    let ends = turn.ends_after_tools() || turn.events.attempt_finished();
+                    if !ends
+                        && let Some(steered) = state
+                            .take_steers(Some(turn), &events, boundary, false)
+                            .await?
+                    {
+                        return Ok(Some(steered));
+                    }
+                    turn.accepting = false;
+                    if ends && !withdraws_first {
+                        state.withdraw_pending_steers(turn).await?;
+                    }
+                    Ok(None)
                 })
             })
             .await?

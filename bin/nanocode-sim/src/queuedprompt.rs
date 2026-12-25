@@ -64,6 +64,7 @@ pub enum QueuedPromptMutation {
     PiForgetsUnreadSteers,
     GeminiEndsBeforeSteer,
     ClaudeLateEndKeepsSteers,
+    ClaudeRemovedSteerContinues,
 }
 
 impl QueuedPromptMutation {
@@ -78,6 +79,7 @@ impl QueuedPromptMutation {
         Self::PiForgetsUnreadSteers,
         Self::GeminiEndsBeforeSteer,
         Self::ClaudeLateEndKeepsSteers,
+        Self::ClaudeRemovedSteerContinues,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -93,6 +95,7 @@ impl QueuedPromptMutation {
             Self::PiForgetsUnreadSteers => "pi_forgets_unread_steers",
             Self::GeminiEndsBeforeSteer => "gemini_ends_before_steer",
             Self::ClaudeLateEndKeepsSteers => "claude_late_end_keeps_steers",
+            Self::ClaudeRemovedSteerContinues => "claude_removed_steer_continues",
         }
     }
 
@@ -115,6 +118,7 @@ impl QueuedPromptMutation {
         claude::mutate(match self {
             Self::ClaudeWritesQueued => claude::Mutation::QueuedPromptWritten,
             Self::ClaudeLateEndKeepsSteers => claude::Mutation::LateEndKeepsSteers,
+            Self::ClaudeRemovedSteerContinues => claude::Mutation::RemovedSteerContinues,
             _ => claude::Mutation::None,
         });
         codex::mutate(match self {
@@ -258,6 +262,20 @@ impl nanocode::FunctionHandler for Probe {
             Ok(Value::String(RESULT.to_owned()))
         })
     }
+}
+
+fn assistant_tail(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|json| {
+            json.get("messages")?
+                .as_array()?
+                .last()?
+                .get("role")?
+                .as_str()
+                .map(|role| role == "assistant")
+        })
+        .unwrap_or(false)
 }
 
 fn failed<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
@@ -793,6 +811,17 @@ async fn steers_at_end(
             ));
         }
         stats.unread += u64::from(!read);
+    }
+    if backend == Backend::Claude
+        && let Some(index) = session
+            .model
+            .sent
+            .read(|sent| sent.iter().position(|body| assistant_tail(body)))
+    {
+        return Err(format!(
+            "request {} ended with an assistant message",
+            index + 1
+        ));
     }
     session.close().await
 }
