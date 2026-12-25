@@ -1,7 +1,7 @@
 pub use nanocode_embed::config::{
-    AuthMode as AuthModeArg, CyberAccessProgram as CyberAccessProgramArg,
-    GatewayKind as GatewayArg, GoogleAuth as GoogleAuthArg, GoogleOptions as GoogleArgs,
-    Harness as HarnessArg, RemoteOptions as RemoteArgs, RunnerMode as RunnerModeArg,
+    AuthMode as AuthModeArg, GatewayKind as GatewayArg, GoogleAuth as GoogleAuthArg,
+    GoogleOptions as GoogleArgs, Harness as HarnessArg, RemoteOptions as RemoteArgs,
+    RunnerMode as RunnerModeArg,
 };
 use std::{
     ffi::OsStr,
@@ -199,11 +199,31 @@ const HARNESS_CHOICES: [Choice; 4] = [
     ),
 ];
 
-const CYBER_ACCESS_PROGRAM_CHOICES: [Choice; 3] = [
-    Choice::new("standard"),
-    Choice::new("daybreak_blue"),
-    Choice::new("daybreak_red"),
-];
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CyberAccessProgramArg {
+    Standard,
+    DaybreakBlue,
+    DaybreakRed,
+}
+
+impl CyberAccessProgramArg {
+    const ALL: [Self; 3] = [Self::Standard, Self::DaybreakBlue, Self::DaybreakRed];
+    const CHOICES: [Choice; 3] = [
+        Choice::new("standard"),
+        Choice::new("daybreak_blue"),
+        Choice::new("daybreak_red"),
+    ];
+}
+
+impl From<CyberAccessProgramArg> for nanocode::codex::CyberAccessProgram {
+    fn from(program: CyberAccessProgramArg) -> Self {
+        match program {
+            CyberAccessProgramArg::Standard => Self::Standard,
+            CyberAccessProgramArg::DaybreakBlue => Self::DaybreakBlue,
+            CyberAccessProgramArg::DaybreakRed => Self::DaybreakRed,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodexOrchestrationArg {
@@ -361,7 +381,7 @@ const SESSION: Group = Group::new(&[
         .long("hedge-window")
         .env("NANOCODE_HEDGE_WINDOW")
         .help("Recent requests per model that set the first-byte p90 and the duplicate request cap (defaults to 100)"),
-    Argument::value("cyber_access_program", "PROGRAM", Parser::Choice(&CYBER_ACCESS_PROGRAM_CHOICES))
+    Argument::value("cyber_access_program", "PROGRAM", Parser::Choice(&CyberAccessProgramArg::CHOICES))
         .long("cyber-access-program")
         .help(
             "Request an experimental Cyber access program on Codex models (OpenAI only, not with --gateway), as Codex's --cyber-access-program; omit to use server defaults",

@@ -110,32 +110,9 @@ pub async fn listen_configured(
             "hand environment contains a reserved credential or session variable",
         ));
     }
-    if config.pass_env.iter().any(|(name, _)| {
-        ["HOME", "NANOCODE_HOME", "PATH", "SHELL"]
-            .iter()
-            .any(|reserved| name.eq_ignore_ascii_case(reserved))
-    }) {
-        return Err(invalid(
-            "pass_env cannot override the Hand's home or shell environment",
-        ));
-    }
-
-    let home = config
-        .environment
-        .iter()
-        .rev()
-        .find(|(key, _)| key == "HOME")
-        .map(|(_, value)| PathBuf::from(value))
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| invalid("hand requires an absolute HOME"))?;
-    let shell = config
-        .environment
-        .iter()
-        .rev()
-        .find(|(key, _)| key == "SHELL")
-        .map(|(_, value)| PathBuf::from(value))
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| invalid("hand requires an absolute SHELL"))?;
+    let (home, shell) =
+        SessionContext::validate_tool_environment(&config.environment, &config.pass_env)
+            .map_err(invalid)?;
     let mut context = SessionContext::new(
         config.nanocode_home,
         config.settings,

@@ -44,38 +44,6 @@ impl Harness {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CyberAccessProgram {
-    Standard,
-    DaybreakBlue,
-    DaybreakRed,
-}
-
-impl CyberAccessProgram {
-    pub const ALL: [Self; 3] = [Self::Standard, Self::DaybreakBlue, Self::DaybreakRed];
-
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "standard" => Ok(Self::Standard),
-            "daybreak_blue" => Ok(Self::DaybreakBlue),
-            "daybreak_red" => Ok(Self::DaybreakRed),
-            other => Err(format!(
-                "unknown cyber_access_program {other:?}; expected standard, daybreak_blue, or daybreak_red"
-            )),
-        }
-    }
-}
-
-impl From<CyberAccessProgram> for nanocode::codex::CyberAccessProgram {
-    fn from(program: CyberAccessProgram) -> Self {
-        match program {
-            CyberAccessProgram::Standard => Self::Standard,
-            CyberAccessProgram::DaybreakBlue => Self::DaybreakBlue,
-            CyberAccessProgram::DaybreakRed => Self::DaybreakRed,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatewayKind {
     Openrouter,
     Vercel,

@@ -66,7 +66,17 @@ impl Case {
             model: self.model,
             harness: self.harness,
             auth_mode: Some(auth_mode),
-            cache_ttl: self.cache_ttl,
+            cache_ttl: self
+                .cache_ttl
+                .as_deref()
+                .map(|value| match value {
+                    "5m" => Ok(nanocode::CacheTtlOption::FiveMinutes),
+                    "30m" => Ok(nanocode::CacheTtlOption::ThirtyMinutes),
+                    "1h" => Ok(nanocode::CacheTtlOption::OneHour),
+                    "12h" => Ok(nanocode::CacheTtlOption::TwelveHours),
+                    other => Err(io::Error::other(format!("unknown cache_ttl {other:?}"))),
+                })
+                .transpose()?,
             base_url: pi.then_some(self.endpoint),
             provider: pi.then(|| "openai".into()),
             settings: self.settings,

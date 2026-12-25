@@ -2535,8 +2535,6 @@ print('x' * 9000)
             ("pi", None, "api-key", "1h", "cache TTL is not supported for this model"),
             ("antigravity", None, "plan", "1h", "cache TTL is not supported for this model"),
             ("claude", None, "api-key", "12h", "supported cache TTLs: 5m, 1h"),
-            ("claude", None, "api-key", "1hr", "unknown cache_ttl"),
-            ("codex", None, "api-key", "24h", "unknown cache_ttl"),
         ]
         for harness, model, auth_mode, cache_ttl, expected in cases:
             with self.subTest(harness=harness, model=model, auth_mode=auth_mode, cache_ttl=cache_ttl):

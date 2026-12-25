@@ -18,7 +18,7 @@ use nanocode_agent_host::GateLogs;
 use super::{CommandPolicy, SessionContext, SessionSettings};
 use crate::{
     auth_mode,
-    config::{AuthMode, CyberAccessProgram, GoogleOptions, Harness},
+    config::{AuthMode, GoogleOptions, Harness},
     host::{self, EmbedClients, EmbedHostConfig, PiEndpointConfig, Result, Subagents},
 };
 
@@ -39,8 +39,8 @@ pub struct OpenOptions {
     pub model: String,
     pub thinking: Option<String>,
     pub tier: Option<String>,
-    pub cyber_access_program: Option<String>,
-    pub cache_ttl: Option<String>,
+    pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
+    pub cache_ttl: Option<CacheTtlOption>,
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub provider_routing: Option<serde_json::Value>,
@@ -133,15 +133,7 @@ impl OpenOptions {
                     nanocode_home::shell::default_shell_path().into(),
                 ));
             }
-            self.check_environment()?;
-            let shell = self
-                .environment
-                .iter()
-                .rev()
-                .find(|(key, _)| key == "SHELL")
-                .map(|(_, value)| PathBuf::from(value))
-                .filter(|path| path.is_absolute())
-                .ok_or("local tools require an absolute SHELL")?;
+            let shell = self.check_environment()?;
             nanocode_home::SessionShell::System(shell)
         };
         let mut context = SessionContext::new(
@@ -161,20 +153,9 @@ impl OpenOptions {
         Ok(Arc::new(context))
     }
 
-    fn check_environment(&self) -> Result<()> {
-        let Some((_, home)) = self.environment.iter().rev().find(|(key, _)| key == "HOME") else {
-            return Err("local tools require an absolute HOME".into());
-        };
-        if !Path::new(home).is_absolute() {
-            return Err("local tools require an absolute HOME".into());
-        }
-        if self.pass_env.iter().any(|(key, _)| {
-            ["HOME", "NANOCODE_HOME", "PATH", "SHELL"]
-                .iter()
-                .any(|name| key.eq_ignore_ascii_case(name))
-        }) {
-            return Err("pass_env cannot override the home or shell environment".into());
-        }
+    fn check_environment(&self) -> Result<PathBuf> {
+        let (_, shell) =
+            SessionContext::validate_tool_environment(&self.environment, &self.pass_env)?;
         for (name, value) in self.environment.iter().chain(&self.pass_env) {
             if [
                 "NANOCODE_RUNNER_TOKEN",
@@ -197,7 +178,7 @@ impl OpenOptions {
                 );
             }
         }
-        Ok(())
+        Ok(shell)
     }
 
     pub(super) fn selection(&self) -> Result<ModelSelection> {
@@ -307,13 +288,12 @@ impl OpenOptions {
     ) -> Result<EmbedHostConfig> {
         let settings = &session_context.settings;
         let system_prompt = self.instructions(settings)?;
-        let requested_cache_ttl = self.cache_ttl.as_deref().map(parse_cache_ttl).transpose()?;
         let auth_mode = match self.auth_mode.as_deref() {
             Some("api-key" | "api_key") => AuthMode::ApiKey,
             Some("plan") => AuthMode::Plan,
             _ => return Err("select plan or api-key authentication".into()),
         };
-        let cache_ttl = resolve_cache_ttl(requested_cache_ttl, model, auth_mode)?;
+        let cache_ttl = resolve_cache_ttl(self.cache_ttl, model, auth_mode)?;
         let google = GoogleOptions::default();
         let (clients, google_override) = self.clients(auth_mode, model, &google)?;
         Ok(EmbedHostConfig {
@@ -337,12 +317,7 @@ impl OpenOptions {
             system_prompt,
             clients,
             headless: true,
-            cyber_access_program: self
-                .cyber_access_program
-                .as_deref()
-                .map(CyberAccessProgram::parse)
-                .transpose()?
-                .map(Into::into),
+            cyber_access_program: self.cyber_access_program,
             cache_ttl,
             pi_endpoint: None,
             context_window: self.context_window,
@@ -435,16 +410,6 @@ impl OpenOptions {
     }
 }
 
-fn parse_cache_ttl(value: &str) -> Result<CacheTtlOption> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "5m" => Ok(CacheTtlOption::FiveMinutes),
-        "30m" => Ok(CacheTtlOption::ThirtyMinutes),
-        "1h" => Ok(CacheTtlOption::OneHour),
-        "12h" => Ok(CacheTtlOption::TwelveHours),
-        other => Err(format!("unknown cache_ttl {other:?}; expected 5m, 30m, 1h, or 12h").into()),
-    }
-}
-
 const fn claude_cache_ttl(ttl: CacheTtlOption) -> Option<nanocode::claude::CacheTtl> {
     match ttl {
         CacheTtlOption::FiveMinutes => Some(nanocode::claude::CacheTtl::FiveMinutes),
@@ -502,7 +467,7 @@ mod tests {
     use nanocode_websocket::{Message, server::Request};
     use serde_json::json;
 
-    use super::{CyberAccessProgram as CyberAccessProgramConfig, Hand, OpenOptions, Result};
+    use super::{Hand, OpenOptions, Result};
     use crate::embedded::Session;
 
     const UNIX: &str = "/remote/work space";
@@ -585,7 +550,7 @@ mod tests {
         let options = OpenOptions {
             harness: "codex".into(),
             model: "gpt-6-sol".into(),
-            cyber_access_program: Some("daybreak_blue".into()),
+            cyber_access_program: Some(CyberAccessProgram::DaybreakBlue),
             ..OpenOptions::default()
         };
         let selected = options.selection()?;
@@ -595,10 +560,6 @@ mod tests {
                 .filter(|model| !model.is_custom())
                 .map(Model::as_str),
             Some("gpt-6-sol")
-        );
-        assert_eq!(
-            CyberAccessProgramConfig::parse("daybreak_blue").map(CyberAccessProgram::from),
-            Ok(CyberAccessProgram::DaybreakBlue)
         );
         Ok(())
     }

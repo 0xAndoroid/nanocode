@@ -198,6 +198,31 @@ impl SessionContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    pub fn validate_tool_environment(
+        environment: &[(OsString, OsString)],
+        pass_env: &[(OsString, OsString)],
+    ) -> Result<(PathBuf, PathBuf), &'static str> {
+        if pass_env.iter().any(|(name, _)| {
+            ["HOME", "NANOCODE_HOME", "PATH", "SHELL"]
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        }) {
+            return Err("pass_env cannot override the home or shell environment");
+        }
+        let absolute = |name: &str| {
+            environment
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| PathBuf::from(value))
+                .filter(|path| path.is_absolute())
+        };
+        let home = absolute("HOME").ok_or("tools require an absolute HOME")?;
+        let shell = absolute("SHELL").ok_or("tools require an absolute SHELL")?;
+        Ok((home, shell))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn from_process_env(
         nanocode_home: PathBuf,
