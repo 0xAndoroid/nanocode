@@ -9,10 +9,13 @@ use std::{
 };
 
 use crate::client::{
-    AgentEventKind, EventError, EventSink, Model, ResponseEvent, ResponseItem, ResponsesTransport,
-    Thinking,
+    AgentEventKind, EventError, EventSink, Model, PromptCacheTtl, ResponseEvent, ResponseItem,
+    ResponsesTransport, Thinking,
     pricing::ServiceTier,
-    responses::{Continuation, RequestProfile, ResponseHistory, ResponsesInput, WarmupResponse},
+    responses::{
+        CacheWriteTokenDetails, Continuation, RequestProfile, ResponseHistory, ResponsesInput,
+        WarmupResponse,
+    },
     session::state::RequestHistory,
     tower::transport_policy::SessionTransport,
 };
@@ -570,6 +573,32 @@ pub enum ResponsesOutput {
     Compaction(CompactionOutput),
 
     Connected,
+}
+
+impl ResponsesOutput {
+    pub(crate) fn attribute_cache_writes(&mut self, requested: Option<PromptCacheTtl>) {
+        let usage = match self {
+            Self::Warmup(response) => response.usage.as_mut(),
+            Self::Generation(output) => output.usage.as_mut(),
+            Self::Compaction(output) => output.usage.as_mut(),
+            Self::Connected => None,
+        };
+        let Some(details) = usage.and_then(|usage| usage.input_tokens_details.as_mut()) else {
+            return;
+        };
+        if crate::sim::mutated(crate::sim::Mutation::CacheWriteDetailsDropped) {
+            details.cache_write_tokens_details = None;
+        } else if details.cache_write_tokens_details.is_none() {
+            details.cache_write_tokens_details = requested.map(|ttl| match ttl {
+                PromptCacheTtl::ThirtyMinutes => {
+                    CacheWriteTokenDetails::new(details.cache_write_tokens, 0)
+                }
+                PromptCacheTtl::TwelveHours => {
+                    CacheWriteTokenDetails::new(0, details.cache_write_tokens)
+                }
+            });
+        }
+    }
 }
 
 pub struct ResponsesServiceResponse {

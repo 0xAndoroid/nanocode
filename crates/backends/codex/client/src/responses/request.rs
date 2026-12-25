@@ -196,6 +196,25 @@ impl RequestProfile {
         });
         self
     }
+
+    fn wire_model(&self, config: &ModelConfig, model: crate::client::Model) -> Cow<'static, str> {
+        self.retained_config.as_ref().map_or_else(
+            || config.wire_model_id(model),
+            |retained| {
+                crate::client::openai::prefixed_model_id(retained.model_id_prefix.as_deref(), model)
+            },
+        )
+    }
+
+    pub(crate) fn prompt_cache_ttl(
+        &self,
+        config: &ModelConfig,
+        model: crate::client::Model,
+    ) -> Option<crate::client::PromptCacheTtl> {
+        (!crate::sim::mutated(crate::sim::Mutation::PromptCacheTtlDropped))
+            .then(|| config.effective_prompt_cache_ttl(model, &self.wire_model(config, model)))
+            .flatten()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1319,24 +1338,14 @@ impl RenderTemplate {
         profile: &RequestProfile,
     ) -> Result<Self, serde_json::Error> {
         let retained = profile.retained_config.as_ref();
-        let model = retained.map_or_else(
-            || config.wire_model_id(policy.model),
-            |retained| {
-                crate::client::openai::prefixed_model_id(
-                    retained.model_id_prefix.as_deref(),
-                    policy.model,
-                )
-            },
-        );
+        let model = profile.wire_model(config, policy.model);
         let reasoning_mode =
             retained.map_or(config.reasoning_mode, |retained| retained.reasoning_mode);
         let prompt_cache_retention =
             (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
                 .then(|| config.effective_prompt_cache_retention(policy.model, &model))
                 .flatten();
-        let prompt_cache_ttl = (!crate::sim::mutated(crate::sim::Mutation::PromptCacheTtlDropped))
-            .then(|| config.effective_prompt_cache_ttl(policy.model, &model))
-            .flatten();
+        let prompt_cache_ttl = profile.prompt_cache_ttl(config, policy.model);
         Ok(Self {
             websocket: matches!(
                 policy.transport,

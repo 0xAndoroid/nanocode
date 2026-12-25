@@ -84,65 +84,9 @@ impl CacheWriteTokenDetails {
         }
     }
 
-    const fn complete(self) -> Option<(u64, u64)> {
+    pub(crate) const fn complete(self) -> Option<(u64, u64)> {
         match (self.ttl_30m_tokens, self.ttl_12h_tokens) {
             (Some(ttl_30m_tokens), Some(ttl_12h_tokens)) => Some((ttl_30m_tokens, ttl_12h_tokens)),
-            _ => None,
-        }
-    }
-
-    const fn total(self) -> Option<u64> {
-        let Some((ttl_30m_tokens, ttl_12h_tokens)) = self.complete() else {
-            return None;
-        };
-        ttl_30m_tokens.checked_add(ttl_12h_tokens)
-    }
-
-    const fn checked_add(self, other: Self) -> Option<Self> {
-        let (Some((left_30m, left_12h)), Some((right_30m, right_12h))) =
-            (self.complete(), other.complete())
-        else {
-            return None;
-        };
-        let Some(ttl_30m_tokens) = left_30m.checked_add(right_30m) else {
-            return None;
-        };
-        let Some(ttl_12h_tokens) = left_12h.checked_add(right_12h) else {
-            return None;
-        };
-        Some(Self::new(ttl_30m_tokens, ttl_12h_tokens))
-    }
-
-    #[must_use]
-    pub const fn merge_for_totals(
-        left_total: u64,
-        left: Option<Self>,
-        right_total: u64,
-        right: Option<Self>,
-    ) -> Option<Self> {
-        let left_valid = match left {
-            Some(details) if matches!(details.total(), Some(total) if total == left_total) => {
-                Some(details)
-            }
-            Some(_) => return None,
-            None => None,
-        };
-        let right_valid = match right {
-            Some(details) if matches!(details.total(), Some(total) if total == right_total) => {
-                Some(details)
-            }
-            Some(_) => return None,
-            None => None,
-        };
-        match (left_valid, right_valid) {
-            (Some(a), Some(b)) => match (a.checked_add(b), left_total.checked_add(right_total)) {
-                (Some(sum), Some(total)) if matches!(sum.total(), Some(sum_total) if sum_total == total) => {
-                    Some(sum)
-                }
-                _ => None,
-            },
-            (Some(a), None) if right_total == 0 => Some(a),
-            (None, Some(b)) if left_total == 0 => Some(b),
             _ => None,
         }
     }

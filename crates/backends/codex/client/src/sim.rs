@@ -9,6 +9,7 @@ pub enum Mutation {
     AnthropicFirstPartyRetarget,
     PromptCacheRetentionDropped,
     PromptCacheTtlDropped,
+    CacheWriteDetailsDropped,
     CheckpointMissingNoFallback,
     StoreFalseKeepsContinuation,
     UnsortedToolSchemaKeys,

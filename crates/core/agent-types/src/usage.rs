@@ -1,7 +1,6 @@
 pub use nanocode_types_core::pricing::{
     CostStatus, EstimatedUsdCost, ReportedCost, ServiceTier, UsdAmount, usd_number,
 };
-pub use nanocode_types_core::responses::CacheWriteTokenDetails;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -10,8 +9,6 @@ pub struct TurnUsage {
     input_tokens: u64,
     cached_input_tokens: u64,
     cache_write_input_tokens: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cache_write_tokens_details: Option<CacheWriteTokenDetails>,
     output_tokens: u64,
     reasoning_output_tokens: u64,
     total_tokens: u64,
@@ -105,7 +102,6 @@ impl TurnUsage {
             input_tokens: reported.input_tokens,
             cached_input_tokens: reported.cached_input_tokens,
             cache_write_input_tokens: reported.cache_write_input_tokens,
-            cache_write_tokens_details: None,
             output_tokens: reported.output_tokens,
             reasoning_output_tokens: reported.reasoning_output_tokens,
             total_tokens: reported.total_tokens,
@@ -113,20 +109,6 @@ impl TurnUsage {
             cost_status: reported.cost_status,
             hedge_input_tokens: 0,
         }
-    }
-
-    #[must_use]
-    pub const fn with_cache_write_tokens_details(
-        mut self,
-        details: Option<CacheWriteTokenDetails>,
-    ) -> Self {
-        self.cache_write_tokens_details = details;
-        self
-    }
-
-    #[must_use]
-    pub const fn cache_write_tokens_details(&self) -> Option<CacheWriteTokenDetails> {
-        self.cache_write_tokens_details
     }
 
     #[must_use]

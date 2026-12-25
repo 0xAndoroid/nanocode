@@ -193,6 +193,7 @@ const MIMO_STANDARD: TokenRates = TokenRates {
     output: 870,
 };
 const LONG_CONTEXT_THRESHOLD: u64 = 272_000;
+const CACHE_WRITE_12H_RATE_MULTIPLE: u64 = 2;
 
 #[derive(Clone, Copy)]
 struct TokenRates {
@@ -468,10 +469,25 @@ pub fn try_estimate_for_model(
         .input_tokens_details
         .as_ref()
         .map_or(0, |details| details.cache_write_tokens);
+    let cache_write_12h_tokens = match usage
+        .input_tokens_details
+        .as_ref()
+        .and_then(|details| details.cache_write_tokens_details)
+    {
+        Some(split) => {
+            let (ttl_30m_tokens, ttl_12h_tokens) = split.complete()?;
+            if ttl_30m_tokens.checked_add(ttl_12h_tokens) != Some(cache_write_input_tokens) {
+                return None;
+            }
+            ttl_12h_tokens
+        }
+        None => 0,
+    };
     Some(estimate_with_rates(
         usage.input_tokens,
         cached_input_tokens,
         cache_write_input_tokens,
+        cache_write_12h_tokens,
         usage.output_tokens,
         rates,
         service_tier,
@@ -495,6 +511,7 @@ pub const fn estimate_tokens(
         input_tokens,
         cached_input_tokens,
         cache_write_input_tokens,
+        0,
         output_tokens,
         rates,
         service_tier,
@@ -510,6 +527,7 @@ const fn estimate_with_rates(
     input_tokens: u64,
     cached_input_tokens: u64,
     cache_write_input_tokens: u64,
+    cache_write_12h_tokens: u64,
     output_tokens: u64,
     rates: TokenRates,
     service_tier: ServiceTier,
@@ -525,12 +543,25 @@ const fn estimate_with_rates(
     } else {
         remaining_input
     };
+    let cache_write_12h_tokens = if cache_write_12h_tokens < cache_write_input_tokens {
+        cache_write_12h_tokens
+    } else {
+        cache_write_input_tokens
+    };
     let ordinary_input_tokens = remaining_input.saturating_sub(cache_write_input_tokens);
 
     let input = UsdAmount::saturating_mul(ordinary_input_tokens, rates.input);
     let cached_input = UsdAmount::saturating_mul(cached_input_tokens, rates.cached_input);
-    let cache_write_input =
-        UsdAmount::saturating_mul(cache_write_input_tokens, rates.cache_write_input);
+    let cache_write_input = UsdAmount::saturating_mul(
+        cache_write_input_tokens - cache_write_12h_tokens,
+        rates.cache_write_input,
+    )
+    .saturating_add(UsdAmount::saturating_mul(
+        cache_write_12h_tokens,
+        rates
+            .cache_write_input
+            .saturating_mul(CACHE_WRITE_12H_RATE_MULTIPLE),
+    ));
     let output = UsdAmount::saturating_mul(output_tokens, rates.output);
     EstimatedUsdCost::new(input, cached_input, cache_write_input, output, service_tier)
 }

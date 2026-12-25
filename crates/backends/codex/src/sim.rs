@@ -67,7 +67,6 @@ pub enum Mutation {
     PythonOnlyShortOutput,
     PythonOnlyNativeSearch,
     LegacyPythonOnlyStaleTools,
-    CacheWriteDetailsDropped,
     InterruptedResultDropped,
     SpliceKeepsRound,
     StoppedTurnInterrupted,

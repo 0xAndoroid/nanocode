@@ -368,6 +368,11 @@ impl ResponsesService {
                 output.timing.queue_ns = Some(queue_ns);
                 output.timing.attempt_started_ns = attempt_started_ns;
             }
+            response.output.attribute_cache_writes(
+                request
+                    .profile
+                    .prompt_cache_ttl(&self.config, request.model()),
+            );
             response
         });
         guard.complete();
