@@ -52,6 +52,57 @@ fn has_extension(path: &Path, candidates: &[&str]) -> bool {
         .any(|candidate| extension.eq_ignore_ascii_case(candidate))
 }
 
+enum UnsupportedMedia {
+    Image,
+    Audio,
+    Video,
+}
+
+fn ftyp_media_kind(bytes: &[u8]) -> Option<UnsupportedMedia> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    match &bytes[8..12] {
+        b"avif" | b"avis" | b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1"
+        | b"msf1" => Some(UnsupportedMedia::Image),
+        b"M4A " | b"M4B " => Some(UnsupportedMedia::Audio),
+        _ => Some(UnsupportedMedia::Video),
+    }
+}
+
+fn unsupported_media_kind(path: &Path, bytes: &[u8]) -> Option<UnsupportedMedia> {
+    if let Some(kind) = ftyp_media_kind(bytes) {
+        return Some(kind);
+    }
+    if bytes.starts_with(b"ID3")
+        || bytes.starts_with(b"OggS")
+        || bytes.starts_with(b"fLaC")
+        || (bytes.get(..4) == Some(b"RIFF".as_slice())
+            && bytes.get(8..12) == Some(b"WAVE".as_slice()))
+        || has_extension(
+            path,
+            &[
+                "mp3", "wav", "ogg", "flac", "aac", "m4a", "wma", "aiff", "opus",
+            ],
+        )
+    {
+        return Some(UnsupportedMedia::Audio);
+    }
+    if bytes.starts_with(b"\x1A\x45\xDF\xA3")
+        || (bytes.get(..4) == Some(b"RIFF".as_slice())
+            && bytes.get(8..12) == Some(b"AVI ".as_slice()))
+        || has_extension(
+            path,
+            &[
+                "mp4", "webm", "mov", "mkv", "avi", "m4v", "mpeg", "mpg", "wmv", "flv",
+            ],
+        )
+    {
+        return Some(UnsupportedMedia::Video);
+    }
+    None
+}
+
 fn classify_image(path: &Path, bytes: Vec<u8>) -> Result<Classified, String> {
     assert!(!bytes.is_empty());
     if !is_binary(&bytes) {
@@ -61,6 +112,18 @@ fn classify_image(path: &Path, bytes: Vec<u8>) -> Result<Classified, String> {
         if has_extension(path, &["png", "jpg", "jpeg", "gif", "webp", "bmp"]) {
             return Err(format!(
                 "file {:?} ({} bytes) cannot be read: unsupported or corrupt image",
+                path.display(),
+                bytes.len()
+            ));
+        }
+        if let Some(kind) = unsupported_media_kind(path, &bytes) {
+            let reason = match kind {
+                UnsupportedMedia::Image => "unsupported or corrupt image",
+                UnsupportedMedia::Audio => "audio files are not supported by read_file",
+                UnsupportedMedia::Video => "video files are not supported by read_file",
+            };
+            return Err(format!(
+                "file {:?} ({} bytes) cannot be read: {reason}",
                 path.display(),
                 bytes.len()
             ));

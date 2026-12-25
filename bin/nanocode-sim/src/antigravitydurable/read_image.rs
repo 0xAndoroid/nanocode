@@ -183,6 +183,22 @@ fn build_fixtures() -> Result<Fixtures, String> {
     entries.insert(PathBuf::from("/sim/oversized.png"), oversized);
     let pdf = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
     entries.insert(PathBuf::from("/sim/doc.pdf"), pdf.to_vec());
+    entries.insert(
+        PathBuf::from("/sim/clip.webm"),
+        vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x00],
+    );
+    entries.insert(
+        PathBuf::from("/sim/clip.mp4"),
+        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".to_vec(),
+    );
+    entries.insert(
+        PathBuf::from("/sim/noext_avif"),
+        b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1".to_vec(),
+    );
+    entries.insert(
+        PathBuf::from("/sim/noext_m4a"),
+        b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom".to_vec(),
+    );
     Ok(Fixtures {
         png_b64: nanocode_sys::base64::STANDARD.encode(&png),
         jpeg_b64: nanocode_sys::base64::STANDARD.encode(&jpeg),
@@ -231,6 +247,10 @@ fn direct_tool_calls() -> Vec<Value> {
         read_file_call(json!({"Path": "/sim/junk.png"})),
         read_file_call(json!({"Path": "/sim/oversized.png"})),
         read_file_call(json!({"Path": "/sim/doc.pdf"})),
+        read_file_call(json!({"Path": "/sim/clip.webm"})),
+        read_file_call(json!({"Path": "/sim/clip.mp4"})),
+        read_file_call(json!({"Path": "/sim/noext_avif"})),
+        read_file_call(json!({"Path": "/sim/noext_m4a"})),
     ]
 }
 
@@ -340,8 +360,8 @@ async fn verify_direct_checkpoint_and_resume(
 }
 
 fn verify_direct_parts(parts: &[Value], fixtures: &Fixtures) -> Result<(), String> {
-    if parts.len() != 15 {
-        return Err(format!("expected 15 tool responses, got {}", parts.len()));
+    if parts.len() != 19 {
+        return Err(format!("expected 19 tool responses, got {}", parts.len()));
     }
     verify_direct_image_parts(parts, fixtures)?;
     verify_direct_pdf_part(parts, fixtures)?;
@@ -430,6 +450,10 @@ fn verify_direct_text_and_error_parts(parts: &[Value]) -> Result<(), String> {
         (11usize, "unable to decode image"),
         (12usize, "unsupported or corrupt image"),
         (13usize, "exceeds the"),
+        (15usize, "video files are not supported by read_file"),
+        (16usize, "video files are not supported by read_file"),
+        (17usize, "unsupported or corrupt image"),
+        (18usize, "audio files are not supported by read_file"),
     ];
     for (idx, needle) in expected_errors {
         let part = parts
