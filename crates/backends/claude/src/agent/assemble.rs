@@ -38,10 +38,11 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         recipe,
         state: Atom::new(Weak::new()),
     });
-    let mut stored_context = builder
+    let unpinned = builder
         .restored
         .as_ref()
-        .and_then(|restored| restored.context.clone());
+        .and_then(|restored| restored.context.clone())
+        .and_then(super::durable::SystemContext::unpinned);
     if let Some(factory) = &builder.spawn_factory
         && let Some(directory) = factory.working_directory(&session_id)?
     {
@@ -52,9 +53,6 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         })?;
         builder.workspace_resolver = None;
         builder.system_context = None;
-        if let Some(stored) = &mut stored_context {
-            stored.unpin();
-        }
         if let Some(restored) = &mut builder.restored {
             restored.context = None;
             if builder.upstream_context && restored.has_conversation() {
@@ -492,18 +490,17 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let context = Arc::clone(&builder.claude.context);
     let settings = &context.settings;
     let live_settings = nanocode_agent_core::pinned_settings(settings);
+    let unpins = restored.context.as_ref().is_some_and(|kept| !kept.pins());
     let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
         && restored.context.as_ref().is_some_and(|kept| {
             nanocode_agent_core::settings_repin(kept.settings.as_deref(), live_settings.as_deref())
         });
     if repin
+        || unpins
         || (crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
             && (builder.hand_environment.is_some() || settings.overrides_prefix()))
     {
         restored.context = None;
-        if let Some(stored) = &mut stored_context {
-            stored.unpin();
-        }
     }
     let kept_prefix = restored
         .context
@@ -629,6 +626,10 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .filter(nanocode_sync::Budget::is_bounded);
     let uses_subscription = builder.claude.client.uses_subscription();
     let compactor = Compactor::new(session_id.as_str(), session_events);
+    let stored_context = kept_context
+        .clone()
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::CheckpointDropsPin))
+        .or(unpinned);
     let installed = match crate::sim::mutated(crate::sim::Mutation::RepinForgetsInstall) {
         true => &kept_context,
         false => &stored_context,

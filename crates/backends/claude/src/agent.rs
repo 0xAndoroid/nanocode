@@ -6708,16 +6708,20 @@ impl State {
     }
     fn kept_context(&self) -> Option<durable::SystemContext> {
         let requested = self.requested_at.load(Ordering::SeqCst);
-        let resolved = Option::clone(&self.context.get()).filter(|_| requested != 0);
-        let Some(resolved) = resolved else {
-            return self
-                .stored_context
+        let stored = || {
+            self.stored_context
                 .clone()
                 .map(|stored| durable::SystemContext {
                     compaction: self.compactor.last_installed(),
                     ..stored
-                });
+                })
         };
+        let Some(resolved) = Option::clone(&self.context.get()) else {
+            return stored();
+        };
+        if requested == 0 {
+            return stored().and_then(durable::SystemContext::unpinned);
+        }
         let context = &resolved.text;
         Some(durable::SystemContext {
             date: context.date.clone(),

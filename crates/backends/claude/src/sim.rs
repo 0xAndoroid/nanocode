@@ -191,6 +191,7 @@ pub enum Mutation {
     ImageElisionClaimsSeen,
     ManualCompactionKeepsOpen,
     RepinForgetsInstall,
+    CheckpointDropsPin,
     WithheldInputSilent,
     ForkDropsTemplate,
     LatestForkDropsTemplate,

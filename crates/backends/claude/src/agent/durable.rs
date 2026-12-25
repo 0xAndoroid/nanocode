@@ -421,9 +421,17 @@ pub(super) struct SystemContext {
 }
 
 impl SystemContext {
-    pub(super) fn unpin(&mut self) {
-        self.prefix = None;
-        self.template = None;
+    pub(super) fn unpinned(self) -> Option<Self> {
+        self.compaction.is_some().then_some(Self {
+            requested: 0,
+            template: None,
+            prefix: None,
+            ..self
+        })
+    }
+
+    pub(super) const fn pins(&self) -> bool {
+        self.requested > 0 || self.prefix.is_some() || self.template.is_some()
     }
 }
 

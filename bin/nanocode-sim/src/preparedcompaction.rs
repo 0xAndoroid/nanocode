@@ -147,6 +147,10 @@ const MUTATIONS: &[(&str, Broken)] = &[
         Broken::Claude(Claude::RepinForgetsInstall),
     ),
     (
+        "checkpoint_drops_pin",
+        Broken::Claude(Claude::CheckpointDropsPin),
+    ),
+    (
         "recovery_forgets_rapid",
         Broken::Claude(Claude::RecoveryForgetsRapid),
     ),
@@ -1978,6 +1982,45 @@ fn changed_settings(seed: u64, store: Store) -> Checked<u64> {
     })
 }
 
+fn pinned_between_requests(seed: u64, store: Store) -> Checked<u64> {
+    run(seed, format!("pinned between requests {store:?}"), |run| {
+        let wire = Wire::new(false);
+        let medium = run.medium(store, false);
+        run.act("turn", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            session.close().await
+        })?;
+        let pinned = parsed(&wire.last(false)?)?;
+        run.act("note", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            session
+                .agent
+                .append_developer_message("a note without a request")
+                .await
+                .map_err(|error| format!("note: {error}"))?;
+            session.close().await
+        })?;
+        run.act("another tool", async {
+            let options = Options {
+                audit: true,
+                ..sonnet()
+            };
+            let session = open(&wire, &medium, options, false).await?;
+            session.turn("p1", "").await?;
+            session.close().await
+        })?;
+        let sent = parsed(&wire.last(false)?)?;
+        require(sent["tools"] == pinned["tools"], || {
+            format!(
+                "a checkpoint without a request changed the pinned tools to {}",
+                sent["tools"]
+            )
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
 fn another_login(seed: u64, first: Login, second: Login) -> Checked<u64> {
     run(seed, format!("{first:?} then {second:?}"), |run| {
         let wire = Wire::new(seed.is_multiple_of(2));
@@ -2156,7 +2199,7 @@ fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 43] = [
+    let cases: [(&str, Checked<u64>); 45] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2257,6 +2300,14 @@ fn run_checks(
             changed_settings(seed, Store::Gates),
         ),
         ("changed settings sql", changed_settings(seed, Store::Sql)),
+        (
+            "pinned between requests gates",
+            pinned_between_requests(seed, Store::Gates),
+        ),
+        (
+            "pinned between requests sql",
+            pinned_between_requests(seed, Store::Sql),
+        ),
         ("oversized rounds", oversized_rounds(seed)),
         ("resumed turn", resumed_turn(seed)),
         ("resent turn", resent_turn(seed)),
