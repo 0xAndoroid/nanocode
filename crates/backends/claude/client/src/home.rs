@@ -23,7 +23,7 @@ use crate::{
         ClaudeSubscriptionConfig, ClaudeSubscriptionError, ClaudeSubscriptionHost,
         ClaudeSubscriptionHostError, ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse,
         ClaudeSubscriptionLock, ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue,
-        WeakClaudeSubscription, now,
+        ResolveError, WeakClaudeSubscription, now,
     },
 };
 
@@ -344,11 +344,12 @@ struct OpenedOn {
 impl ClaudeAuthProvider for OpenedOn {
     fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
         Box::pin(async move {
+            let expected = self.opened.read(Clone::clone);
             let (headers, identity) = self
                 .subscription
-                .resolve_headers()
+                .resolve_headers(expected.as_ref())
                 .await
-                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?;
+                .map_err(ResolveError::into_unavailable)?;
             self.opened.modify(|opened| match opened {
                 Some(opened) if *opened != identity => {
                     Err(ClaudeAuthUnavailable::account_changed())
@@ -367,7 +368,13 @@ impl ClaudeAuthProvider for OpenedOn {
         &'a self,
         rejected: &'a HeaderMap,
     ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
-        self.subscription.recover_unauthorized(rejected)
+        Box::pin(async move {
+            let expected = self.opened.read(Clone::clone);
+            self.subscription
+                .reject(rejected, expected.as_ref())
+                .await
+                .map_err(ResolveError::into_unavailable)
+        })
     }
 }
 

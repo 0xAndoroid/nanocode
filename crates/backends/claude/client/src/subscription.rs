@@ -48,6 +48,27 @@ impl std::error::Error for ClaudeSubscriptionError {}
 
 type Result<T> = std::result::Result<T, ClaudeSubscriptionError>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolveError {
+    Subscription(ClaudeSubscriptionError),
+    AccountChanged,
+}
+
+impl From<ClaudeSubscriptionError> for ResolveError {
+    fn from(error: ClaudeSubscriptionError) -> Self {
+        Self::Subscription(error)
+    }
+}
+
+impl ResolveError {
+    pub(crate) fn into_unavailable(self) -> ClaudeAuthUnavailable {
+        match self {
+            Self::Subscription(error) => ClaudeAuthUnavailable::new(error.to_string()),
+            Self::AccountChanged => ClaudeAuthUnavailable::account_changed(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ClaudeSubscriptionHostError;
 
@@ -253,14 +274,17 @@ pub enum ClaudeSubscriptionStatus {
 pub struct ClaudeSubscription {
     inner: Arc<Inner>,
 }
-type Renewal = Shared<oneshot::Receiver<Result<()>>>;
+struct Renewal {
+    prior: Option<ClaudeIdentity>,
+    result: Shared<oneshot::Receiver<Result<()>>>,
+}
 
 struct Inner {
     host: Arc<dyn ClaudeSubscriptionHost>,
     key: String,
     config: ClaudeSubscriptionConfig,
     binding: String,
-    resolving: SingleFlight<Result<(HeaderMap, ClaudeIdentity)>>,
+    resolving: SingleFlight<std::result::Result<(HeaderMap, ClaudeIdentity), ResolveError>>,
     refreshing: Atom<Weak<Renewal>>,
 }
 redacted_debug!(ClaudeSubscription);
@@ -348,6 +372,26 @@ enum State {
         identity: ClaudeIdentity,
     },
 }
+
+impl State {
+    fn mismatches_expected(&self, expected: &ClaudeIdentity) -> bool {
+        match self {
+            Self::Ready { identity, .. }
+            | Self::Exchanging {
+                restore: Some(Restore { identity, .. }),
+            }
+            | Self::Validating {
+                prior: Some(identity),
+                ..
+            } => identity != expected,
+            Self::Validating { token, prior: None } => token.mismatches_expected(expected),
+            Self::SignedOut
+            | Self::AccountOnHold
+            | Self::Pending { .. }
+            | Self::Exchanging { restore: None } => false,
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClaudeIdentity {
     pub account: String,
@@ -367,6 +411,23 @@ struct Token {
     refresh_expires_at: Option<u64>,
     expected_account: Option<String>,
     expected_organization: Option<String>,
+}
+
+impl Token {
+    fn mismatches_expected(&self, expected: &ClaudeIdentity) -> bool {
+        self.expected_account
+            .as_deref()
+            .is_some_and(|account| account != expected.account)
+            || self
+                .expected_organization
+                .as_deref()
+                .is_some_and(|organization| organization != expected.organization)
+    }
+
+    fn proves_expected(&self, expected: &ClaudeIdentity) -> bool {
+        self.expected_account.as_deref() == Some(expected.account.as_str())
+            && self.expected_organization.as_deref() == Some(expected.organization.as_str())
+    }
 }
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -539,8 +600,12 @@ impl ClaudeSubscription {
         let (revision, state) = self.load().await?;
         match state {
             State::Validating { token, prior } => {
-                self.resume_validation(revision, token, prior, &mut TokenResolution::Client)
-                    .await?;
+                self.resume_validation(revision, token, prior, &mut TokenResolution::Client, None)
+                    .await
+                    .map_err(|error| match error {
+                        ResolveError::Subscription(error) => error,
+                        ResolveError::AccountChanged => ClaudeSubscriptionError::Conflict,
+                    })?;
             }
             State::Pending {
                 verifier,
@@ -903,12 +968,15 @@ impl ClaudeSubscription {
         token: Token,
         prior: Option<ClaudeIdentity>,
         resolution: &mut TokenResolution,
-    ) -> Result<()> {
+        expected: Option<&ClaudeIdentity>,
+    ) -> std::result::Result<(), ResolveError> {
         if token.expires_at.saturating_sub(now()) <= self.inner.config.refresh_margin_millis {
             *resolution = TokenResolution::Refresh;
-            self.refresh_token(revision, token, prior).await
+            self.refresh_token(revision, token, prior, expected).await
         } else {
-            self.validate_profile(revision, token, prior).await
+            self.validate_profile(revision, token, prior)
+                .await
+                .map_err(ResolveError::from)
         }
     }
 
@@ -917,18 +985,30 @@ impl ClaudeSubscription {
         revision: u64,
         token: Token,
         prior: Option<ClaudeIdentity>,
-    ) -> Result<()> {
+        expected: Option<&ClaudeIdentity>,
+    ) -> std::result::Result<(), ResolveError> {
         let (send, receive) = oneshot::channel();
         let result = receive.shared();
-        let renewal = Arc::new(result.clone());
-        if let Err(active) = self.inner.refreshing.modify(|pending| {
+        let renewal = Arc::new(Renewal {
+            prior: prior.clone(),
+            result: result.clone(),
+        });
+        if let Err((active_prior, active_result)) = self.inner.refreshing.modify(|pending| {
             if let Some(active) = pending.upgrade() {
-                return Err((*active).clone());
+                return Err((active.prior.clone(), active.result.clone()));
             }
             *pending = Arc::downgrade(&renewal);
             Ok(())
         }) {
-            return active.await.map_err(|_| ClaudeSubscriptionError::Host)?;
+            if let (Some(expected), Some(active_prior)) = (expected, active_prior.as_ref())
+                && active_prior != expected
+            {
+                return Err(ResolveError::AccountChanged);
+            }
+            return active_result
+                .await
+                .map_err(|_| ClaudeSubscriptionError::Host)?
+                .map_err(ResolveError::from);
         }
         let subscription = self.clone();
         let refresh = async move {
@@ -945,7 +1025,10 @@ impl ClaudeSubscription {
         }
         #[cfg(target_family = "wasm")]
         nanocode_platform::spawn(refresh);
-        result.await.map_err(|_| ClaudeSubscriptionError::Host)?
+        result
+            .await
+            .map_err(|_| ClaudeSubscriptionError::Host)?
+            .map_err(ResolveError::from)
     }
 
     async fn renew(
@@ -1026,32 +1109,51 @@ impl ClaudeSubscription {
         })
     }
 
-    async fn load_for_use(&self) -> Result<(u64, State)> {
+    async fn load_for_use(
+        &self,
+        expected: Option<&ClaudeIdentity>,
+    ) -> std::result::Result<(u64, State), ResolveError> {
         let refreshing = &self.inner.refreshing;
         for _ in 0..RETRIES {
             let before = refreshing.read(Weak::clone);
-            let active = before.upgrade().as_deref().cloned();
-            if let Some(active) = active {
+            let active = before
+                .upgrade()
+                .map(|active| (active.prior.clone(), active.result.clone()));
+            if let Some((prior, active)) = active {
+                if let (Some(expected), Some(prior)) = (expected, prior.as_ref())
+                    && prior != expected
+                {
+                    return Err(ResolveError::AccountChanged);
+                }
                 match active.await.map_err(|_| ClaudeSubscriptionError::Host)? {
                     Ok(()) | Err(ClaudeSubscriptionError::Conflict) => {}
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
             let loaded = self.load().await;
             if refreshing.read(|after| before.ptr_eq(after)) {
-                return loaded;
+                return loaded.map_err(ResolveError::from);
             }
         }
-        Err(ClaudeSubscriptionError::Conflict)
+        Err(ClaudeSubscriptionError::Conflict.into())
     }
 
-    pub(crate) async fn resolve_headers(&self) -> Result<(HeaderMap, ClaudeIdentity)> {
+    pub(crate) async fn resolve_headers(
+        &self,
+        expected: Option<&ClaudeIdentity>,
+    ) -> std::result::Result<(HeaderMap, ClaudeIdentity), ResolveError> {
+        if let Some(expected) = expected {
+            let (access, identity) = self
+                .resolve_token(&mut TokenResolution::Client, Some(expected))
+                .await?;
+            return Ok((token_headers(&access)?, identity));
+        }
         let subscription = self.clone();
         self.inner
             .resolving
             .run(|| async move {
                 let (access, identity) = subscription
-                    .resolve_token(&mut TokenResolution::Client)
+                    .resolve_token(&mut TokenResolution::Client, None)
                     .await?;
                 Ok((token_headers(&access)?, identity))
             })
@@ -1061,9 +1163,13 @@ impl ClaudeSubscription {
     async fn resolve_token(
         &self,
         resolution: &mut TokenResolution,
-    ) -> Result<(String, ClaudeIdentity)> {
+        expected: Option<&ClaudeIdentity>,
+    ) -> std::result::Result<(String, ClaudeIdentity), ResolveError> {
         for _ in 0..RETRIES {
-            let (revision, state) = self.load_for_use().await?;
+            let (revision, state) = self.load_for_use(expected).await?;
+            if expected.is_some_and(|expected| state.mismatches_expected(expected)) {
+                return Err(ResolveError::AccountChanged);
+            }
             let abandoned = match state {
                 State::Exchanging { .. } | State::Validating { .. } => {
                     match self.settle(revision).await? {
@@ -1086,8 +1192,11 @@ impl ClaudeSubscription {
                     if remaining > 0 && fresh {
                         return Ok((token.access, identity));
                     }
-                    match self.refresh_token(revision, token, Some(identity)).await {
-                        Err(ClaudeSubscriptionError::Conflict) => continue,
+                    match self
+                        .refresh_token(revision, token, Some(identity), expected)
+                        .await
+                    {
+                        Err(ResolveError::Subscription(ClaudeSubscriptionError::Conflict)) => {}
                         result => {
                             *resolution = TokenResolution::Refresh;
                             result?;
@@ -1095,11 +1204,17 @@ impl ClaudeSubscription {
                     }
                 }
                 State::Validating { token, prior } => {
+                    if let Some(expected) = expected
+                        && prior.is_none()
+                        && !token.proves_expected(expected)
+                    {
+                        return Err(ClaudeSubscriptionError::LoginRequired.into());
+                    }
                     match self
-                        .resume_validation(revision, token, prior, resolution)
+                        .resume_validation(revision, token, prior, resolution, expected)
                         .await
                     {
-                        Err(ClaudeSubscriptionError::Conflict) => {}
+                        Err(ResolveError::Subscription(ClaudeSubscriptionError::Conflict)) => {}
                         result => result?,
                     }
                 }
@@ -1108,19 +1223,28 @@ impl ClaudeSubscription {
                 } if abandoned => match self.save(revision, State::Ready { token, identity }).await
                 {
                     Ok(_) | Err(ClaudeSubscriptionError::Conflict) => {}
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 },
-                State::Exchanging { .. } => return Err(ClaudeSubscriptionError::ExchangeUncertain),
-                State::AccountOnHold => return Err(ClaudeSubscriptionError::AccountOnHold),
-                _ => return Err(ClaudeSubscriptionError::LoginRequired),
+                State::Exchanging { .. } => {
+                    return Err(ClaudeSubscriptionError::ExchangeUncertain.into());
+                }
+                State::AccountOnHold => return Err(ClaudeSubscriptionError::AccountOnHold.into()),
+                _ => return Err(ClaudeSubscriptionError::LoginRequired.into()),
             }
         }
-        Err(ClaudeSubscriptionError::Conflict)
+        Err(ClaudeSubscriptionError::Conflict.into())
     }
 
-    async fn reject(&self, rejected: &HeaderMap) -> Result<bool> {
+    pub(crate) async fn reject(
+        &self,
+        rejected: &HeaderMap,
+        expected: Option<&ClaudeIdentity>,
+    ) -> std::result::Result<bool, ResolveError> {
         for _ in 0..RETRIES {
             let (revision, state) = self.load().await?;
+            if expected.is_some_and(|expected| state.mismatches_expected(expected)) {
+                return Err(ResolveError::AccountChanged);
+            }
             let State::Ready {
                 mut token,
                 identity,
@@ -1140,10 +1264,10 @@ impl ClaudeSubscription {
             match self.save(revision, replacement).await {
                 Ok(_) => return Ok(true),
                 Err(ClaudeSubscriptionError::Conflict) => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
-        Err(ClaudeSubscriptionError::Conflict)
+        Err(ClaudeSubscriptionError::Conflict.into())
     }
 }
 
@@ -1216,10 +1340,10 @@ impl ClaudeAuthProvider for ClaudeSubscription {
         &self,
     ) -> ClaudeAuthFuture<'_, std::result::Result<HeaderMap, ClaudeAuthUnavailable>> {
         Box::pin(async move {
-            self.resolve_headers()
+            self.resolve_headers(None)
                 .await
                 .map(|(headers, _)| headers)
-                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))
+                .map_err(ResolveError::into_unavailable)
         })
     }
     fn recover_unauthorized<'a>(
@@ -1227,9 +1351,9 @@ impl ClaudeAuthProvider for ClaudeSubscription {
         rejected: &'a HeaderMap,
     ) -> ClaudeAuthFuture<'a, std::result::Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async move {
-            self.reject(rejected)
+            self.reject(rejected, None)
                 .await
-                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))
+                .map_err(ResolveError::into_unavailable)
         })
     }
 }

@@ -2,8 +2,8 @@ use super::{
     ClaudeIdentity, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
     ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
     ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionLock,
-    ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, Restore, State, Token, TokenResolution,
-    is_authenticated_payload, now,
+    ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, ResolveError, Restore, State, Token,
+    TokenResolution, is_authenticated_payload, now,
 };
 use crate::{
     ClaudeAuthFuture, ClaudeAuthProvider,
@@ -180,7 +180,7 @@ fn readiness_loads_that_cross_a_renewal_use_the_renewed_token() {
             let (subscription, host, reply) = expired_subscription(None).await;
             let access = || async {
                 let (access, _) = subscription
-                    .resolve_token(&mut TokenResolution::Client)
+                    .resolve_token(&mut TokenResolution::Client, None)
                     .await
                     .unwrap();
                 access
@@ -437,6 +437,205 @@ fn a_named_client_holds_the_account_and_organization_it_opened_on() {
             assert!(refused.is_account_changed(), "{refused}");
             assert_eq!(bearer(&held("account")).await.unwrap(), "Bearer back");
             std::fs::remove_dir_all(&home).unwrap();
+        });
+}
+
+#[test]
+fn a_named_client_rejects_another_account_before_refreshing_or_mutating_its_slot() {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let home = scratch_home();
+            let stored = HomeHost::at(&home)
+                .subscription("claude/acct".into())
+                .unwrap();
+            let identity_a = identity();
+            let identity_b = ClaudeIdentity {
+                account: "other".into(),
+                organization: "org".into(),
+            };
+            let mut expired_b = token("other-expired", 0);
+            expired_b.refresh_expires_at = Some(0);
+            let rev_a = stored
+                .save(
+                    0,
+                    State::Ready {
+                        token: token("first", now() + 3_600_000),
+                        identity: identity_a.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let session = HomeOnly::at(&home, Some("acct")).unwrap();
+            let first_headers = session.headers().await.unwrap();
+            assert_eq!(first_headers[AUTHORIZATION], "Bearer first");
+
+            let rev_b = stored
+                .save(
+                    rev_a,
+                    State::Ready {
+                        token: expired_b.clone(),
+                        identity: identity_b.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            let refused = session.headers().await.unwrap_err();
+            assert!(refused.is_account_changed(), "{refused}");
+            let (revision, state) = stored.load().await.unwrap();
+            assert_eq!(revision, rev_b);
+            assert!(matches!(
+                state,
+                State::Ready { ref identity, .. } if *identity == identity_b
+            ));
+
+            let held = HomeOnly::held(&home, "acct", identity_a.clone()).unwrap();
+            let refused = held.headers().await.unwrap_err();
+            assert!(refused.is_account_changed(), "{refused}");
+            assert_eq!(stored.load().await.unwrap().0, rev_b);
+
+            let rev_val = stored
+                .save(
+                    rev_b,
+                    State::Validating {
+                        token: expired_b,
+                        prior: Some(identity_b.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            let refused = session.headers().await.unwrap_err();
+            assert!(refused.is_account_changed(), "{refused}");
+            assert_eq!(stored.load().await.unwrap().0, rev_val);
+
+            let rev_exch = stored
+                .save(
+                    rev_val,
+                    State::Exchanging {
+                        restore: Some(Restore {
+                            token: token("other-fresh", now() + 3_600_000),
+                            identity: identity_b.clone(),
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            let refused = session.headers().await.unwrap_err();
+            assert!(refused.is_account_changed(), "{refused}");
+            assert_eq!(stored.load().await.unwrap().0, rev_exch);
+
+            let rev_rec = stored
+                .save(
+                    rev_exch,
+                    State::Ready {
+                        token: token("first", now() + 3_600_000),
+                        identity: identity_b.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            let refused = session
+                .recover_unauthorized(&first_headers)
+                .await
+                .unwrap_err();
+            assert!(refused.is_account_changed(), "{refused}");
+            let (revision, state) = stored.load().await.unwrap();
+            assert_eq!(revision, rev_rec);
+            assert!(matches!(
+                state,
+                State::Ready { ref token, ref identity }
+                    if *identity == identity_b && token.expires_at > 0
+            ));
+
+            std::fs::remove_dir_all(&home).unwrap();
+        });
+}
+
+#[test]
+fn identity_checked_resolution_sends_no_refresh_and_does_not_poison_shared_subscription() {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (subscription, host, reply) = expired_subscription(None).await;
+            let identity_a = ClaudeIdentity {
+                account: "other".into(),
+                organization: "org".into(),
+            };
+            let identity_b = identity();
+            let rev_ready = host.stored.read(|stored| stored.revision);
+
+            assert_eq!(
+                subscription.resolve_headers(Some(&identity_a)).await,
+                Err(ResolveError::AccountChanged)
+            );
+            assert!(!host.requested.is_fired());
+            assert_eq!(host.stored.read(|stored| stored.revision), rev_ready);
+
+            let rev_val = subscription
+                .save(
+                    rev_ready,
+                    State::Validating {
+                        token: token("other-validating", now() + 3_600_000),
+                        prior: Some(identity_b.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                subscription.resolve_headers(Some(&identity_a)).await,
+                Err(ResolveError::AccountChanged)
+            );
+            assert!(!host.requested.is_fired());
+            assert_eq!(host.stored.read(|stored| stored.revision), rev_val);
+
+            let rev_unvalidated = subscription
+                .save(
+                    rev_val,
+                    State::Validating {
+                        token: token("unvalidated", 0),
+                        prior: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                subscription.resolve_headers(Some(&identity_a)).await,
+                Err(ResolveError::Subscription(
+                    ClaudeSubscriptionError::LoginRequired
+                ))
+            );
+            assert!(!host.requested.is_fired());
+            assert_eq!(host.stored.read(|stored| stored.revision), rev_unvalidated);
+
+            subscription
+                .save(
+                    rev_unvalidated,
+                    State::Ready {
+                        token: token("expired", 0),
+                        identity: identity_b.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let mut renewing_b = Box::pin(subscription.resolve_headers(Some(&identity_b)));
+            nanocode_sync::select! {
+                _ = renewing_b.as_mut() => panic!("renewal has not returned yet"),
+                () = host.requested.wait() => (),
+            }
+            assert_eq!(
+                subscription
+                    .resolve_headers(Some(&identity_a))
+                    .now_or_never(),
+                Some(Err(ResolveError::AccountChanged))
+            );
+            reply.send(()).unwrap();
+            let (headers, resolved) = renewing_b.await.unwrap();
+            assert_eq!(headers[AUTHORIZATION], "Bearer renewed");
+            assert_eq!(resolved, identity_b);
         });
 }
 
