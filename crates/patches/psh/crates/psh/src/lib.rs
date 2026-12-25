@@ -288,68 +288,23 @@ fn warm(args: Vec<Vec<u8>>) -> ExitCode {
     }
 }
 
-#[cfg(unix)]
-const WARM_PPID_VAR: &str = "PSH_WARM_PPID";
-
-#[cfg(unix)]
-fn take_warm_ppid(env: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Option<u32> {
-    let index = env
-        .iter()
-        .position(|(k, _)| k == WARM_PPID_VAR.as_bytes())?;
-    let value = env.remove(index).1;
-    std::str::from_utf8(&value).ok()?.parse().ok()
-}
-
-#[cfg(unix)]
-fn read_warm_request(expected_ppid: Option<u32>) -> std::io::Result<Option<Vec<u8>>> {
-    use nanocode_sys::unix;
-    use std::io;
-    use std::os::fd::AsFd;
-
-    let pid = expected_ppid.unwrap_or_else(unix::parent_pid);
-    if pid == 0 || unix::parent_pid() != pid {
-        return Ok(None);
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let watch = unix::signal::pidfd_open(pid)?;
-    #[cfg(target_vendor = "apple")]
-    let watch = unix::signal::proc_exit_fd(pid)?;
-    if unix::parent_pid() != pid {
-        return Ok(None);
-    }
-    {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(b"\0")?;
-        stdout.flush()?;
-    }
-    let stdin = io::stdin();
-    let mut bytes = Vec::new();
-    let mut buf = [0_u8; 4096];
-    loop {
-        if !unix::readable_before_exit(stdin.as_fd(), watch.as_fd())? {
-            return Ok(None);
-        }
-        match unix::read(&stdin, &mut buf) {
-            Ok(0) => return Ok((!bytes.is_empty()).then_some(bytes)),
-            Ok(n) => bytes.extend_from_slice(&buf[..n]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 /// The warm shell, all of it on the engine thread: the command passes through no other
 /// thread on its way in or out (two more thread switches were most of what a busy
 /// machine added to a short command), and the process ends from here.
 #[cfg(unix)]
 fn warm_shell(mut args: Vec<Vec<u8>>) -> ExitCode {
     let mut cfg = shell_config();
-    let expected_ppid = take_warm_ppid(&mut cfg.env);
-    let bytes = match read_warm_request(expected_ppid) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(_) => return ExitCode::from(2),
+    let mut bytes = Vec::new();
+    let ready = {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(b"\0").and_then(|()| stdout.flush())
     };
+    if ready.is_err() || std::io::stdin().lock().read_to_end(&mut bytes).is_err() {
+        return ExitCode::from(2);
+    }
+    if bytes.is_empty() {
+        return ExitCode::SUCCESS;
+    }
     let mut rest = bytes.as_slice();
     let source = loop {
         let Some(end) = rest.iter().position(|&b| b == 0) else {

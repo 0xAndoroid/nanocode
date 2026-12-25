@@ -185,7 +185,7 @@ pub const fn signal_count() -> usize {
     SIGNALS
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     let pid =
         libc::pid_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -198,40 +198,6 @@ pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set_close_on_exec(&fd, true)?;
     Ok(fd)
-}
-
-#[cfg(target_vendor = "apple")]
-pub fn proc_exit_fd(pid: u32) -> io::Result<OwnedFd> {
-    let pid =
-        libc::uintptr_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
-    set_close_on_exec(&kq, true)?;
-    let change = libc::kevent {
-        ident: pid,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    let registered = unsafe {
-        libc::kevent(
-            super::raw(&kq),
-            &raw const change,
-            1,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
-    };
-    if registered < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(kq)
 }
 
 pub fn peer_pid(socket: impl std::os::fd::AsFd) -> io::Result<u32> {

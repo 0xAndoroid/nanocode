@@ -459,30 +459,3 @@ pub fn receive_descriptor(socket: impl AsFd) -> io::Result<Option<OwnedFd>> {
     }
     Ok(found)
 }
-
-pub fn on_exit(handler: extern "C" fn()) -> io::Result<()> {
-    if unsafe { libc::atexit(handler) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::other("atexit failed"))
-    }
-}
-
-pub fn parent_pid() -> u32 {
-    unsafe { libc::getppid() as u32 }
-}
-
-pub fn readable_before_exit(input: BorrowedFd<'_>, parent: BorrowedFd<'_>) -> io::Result<bool> {
-    let mut descriptors = [input, parent].map(|fd| libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    loop {
-        match checked(unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) }) {
-            Ok(_) => return Ok(descriptors[0].revents != 0),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}

@@ -369,15 +369,6 @@ impl HostFile for UnixFile {
         self.kept.store(true, Ordering::Relaxed);
     }
 
-    #[cfg(target_vendor = "apple")]
-    fn fd_metadata(&self, read: bool) -> io::Result<psh_engine::host::Metadata> {
-        if read && nanocode_sys::unix::status_flags(&self.file)? & libc::O_ACCMODE == libc::O_WRONLY
-        {
-            return Err(io::Error::from_raw_os_error(libc::EACCES));
-        }
-        self.file.metadata().map(|m| super::metadata(&m))
-    }
-
     fn identity(&self) -> Option<(u64, u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         let m = self.file.metadata().ok()?;

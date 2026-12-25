@@ -265,7 +265,6 @@ pub struct SyncFile {
 
 enum FileInner {
     Os(std::fs::File),
-    Descriptor(Arc<Pipe>, u32),
     Host(Rc<dyn HostFile>),
     /// A file a replay read to its end.
     Held(io::Cursor<Held>),
@@ -277,7 +276,6 @@ impl Read for SyncFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.inner {
             FileInner::Os(f) => f.read(buf),
-            FileInner::Descriptor(pipe, fd) => pipe.read(*fd, buf),
             FileInner::Host(f) => match poll_once(|cx| f.poll_read(cx, buf)) {
                 Some(r) => r,
                 None => Err(would_block()),
@@ -285,19 +283,6 @@ impl Read for SyncFile {
             FileInner::Held(f) => f.read(buf),
             FileInner::Stream(f) => f.read(buf),
         }
-    }
-}
-
-fn fifo_metadata(size: u64) -> Metadata {
-    Metadata {
-        kind: crate::host::FileKind::Fifo,
-        size,
-        mode: 0o600,
-        mtime_ns: 0,
-        dev: 0,
-        ino: 0,
-        uid: 0,
-        gid: 0,
     }
 }
 
@@ -382,20 +367,10 @@ impl SyncCtx {
         out
     }
 
-    fn descriptor(&self, p: &[u8]) -> Option<(&Arc<Pipe>, u32)> {
-        match &self.io {
-            Io::Thread { pipe, .. } if cfg!(target_vendor = "apple") => {
-                Some((pipe, crate::exec::dev_fd(p)?))
-            }
-            _ => None,
-        }
-    }
-
     /// The OS path of a shell path when the utility runs on the process's own file
     /// system (the thread backend): what `std::fs` and the `ignore` walker take.
     pub fn native_path(&self, p: &[u8]) -> Option<io::Result<PathBuf>> {
         match &self.io {
-            Io::Thread { .. } if self.descriptor(p).is_some() => None,
             Io::Thread { native, .. } => Some(native(&self.path(p))),
             Io::Inline { .. } => None,
         }
@@ -432,12 +407,6 @@ impl SyncCtx {
                 inner: FileInner::Stream(io::Cursor::new(stream.clone())),
             });
         }
-        if let Some((pipe, fd)) = self.descriptor(p) {
-            pipe.inspect(fd, true)?;
-            return Ok(SyncFile {
-                inner: FileInner::Descriptor(pipe.clone(), fd),
-            });
-        }
         let abs = self.path(p);
         match &self.io {
             Io::Thread { native, .. } => Ok(SyncFile {
@@ -471,10 +440,16 @@ impl SyncCtx {
     /// `stat` (`follow`) or `lstat`.
     pub fn stat(&self, p: &[u8], follow: bool) -> io::Result<Metadata> {
         if let Some(stream) = self.stream(p) {
-            return Ok(fifo_metadata(stream.0.len() as u64));
-        }
-        if let Some((pipe, fd)) = self.descriptor(p) {
-            return pipe.inspect(fd, false);
+            return Ok(Metadata {
+                kind: crate::host::FileKind::Fifo,
+                size: stream.0.len() as u64,
+                mode: 0o600,
+                mtime_ns: 0,
+                dev: 0,
+                ino: 0,
+                uid: 0,
+                gid: 0,
+            });
         }
         let abs = self.path(p);
         match &self.io {
@@ -553,7 +528,7 @@ impl SyncCtx {
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let _ = self.flush();
         match &mut self.io {
-            Io::Thread { pipe, .. } => pipe.read(0, buf),
+            Io::Thread { pipe, .. } => pipe.read(buf),
             Io::Inline { stdin, .. } => stdin.read(buf),
         }
     }
@@ -717,25 +692,6 @@ struct Pipe {
     cancelled: AtomicBool,
 }
 
-#[derive(Clone, Copy)]
-enum Request {
-    Read { fd: u32, len: usize },
-    Inspect { fd: u32, read: bool },
-}
-
-enum Answer {
-    Bytes(Vec<u8>),
-    Metadata(Metadata),
-}
-
-#[derive(Default)]
-enum Exchange {
-    #[default]
-    Idle,
-    Pending(Request),
-    Ready(io::Result<Answer>),
-}
-
 #[derive(Default)]
 struct PipeState {
     /// Output for fd 1 and 2, in order.
@@ -743,7 +699,10 @@ struct PipeState {
     queued: usize,
     /// A failed write to fd 1 or 2: later writes to it fail the same way.
     write_error: [Option<io::ErrorKind>; 3],
-    exchange: Exchange,
+    /// The thread wants up to this many bytes of stdin.
+    read_want: Option<usize>,
+    /// The engine's answer: bytes (empty: end of file) or an error.
+    read_answer: Option<io::Result<Vec<u8>>>,
     /// The thread ended (its status), or panicked (`None` with `ended`).
     status: Option<i32>,
     ended: bool,
@@ -787,40 +746,25 @@ impl Pipe {
         Ok(())
     }
 
-    fn request(&self, request: Request) -> io::Result<Answer> {
-        let mut st = lock(&self.state);
-        st.exchange = Exchange::Pending(request);
-        Pipe::wake(&mut st);
-        let mut st = self
-            .cv
-            .wait_while(st, |st| {
-                !self.cancelled() && !matches!(st.exchange, Exchange::Ready(_))
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        if self.cancelled() {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        match std::mem::take(&mut st.exchange) {
-            Exchange::Ready(answer) => answer,
-            _ => Err(io::ErrorKind::InvalidData.into()),
-        }
-    }
-
-    fn read(&self, fd: u32, buf: &mut [u8]) -> io::Result<usize> {
+    /// Thread side: one read of stdin through the engine.
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let Answer::Bytes(data) = self.request(Request::Read { fd, len: buf.len() })? else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        buf[..data.len()].copy_from_slice(&data);
-        Ok(data.len())
-    }
-
-    fn inspect(&self, fd: u32, read: bool) -> io::Result<Metadata> {
-        match self.request(Request::Inspect { fd, read })? {
-            Answer::Metadata(m) => Ok(m),
-            Answer::Bytes(_) => Err(io::ErrorKind::InvalidData.into()),
+        let mut st = lock(&self.state);
+        st.read_answer = None;
+        st.read_want = Some(buf.len());
+        Pipe::wake(&mut st);
+        loop {
+            if self.cancelled() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if let Some(ans) = st.read_answer.take() {
+                let data = ans?;
+                buf[..data.len()].copy_from_slice(&data);
+                return Ok(data.len());
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -847,7 +791,7 @@ impl Drop for CancelOnDrop {
 
 enum Event {
     Out(u32, Vec<u8>),
-    Request(Request),
+    Read(usize),
     Done(Option<i32>),
 }
 
@@ -1009,27 +953,6 @@ impl UtilCtx<'_> {
         }
     }
 
-    async fn answer(&self, request: Request, buf: &mut Vec<u8>) -> io::Result<Answer> {
-        match request {
-            Request::Read { fd, len } => {
-                let file = self.fd(fd).ok_or_else(crate::fd::bad_fd)?;
-                buf.resize(len.min(BUFFER), 0);
-                let n = file.read(buf).await?;
-                Ok(Answer::Bytes(buf[..n].to_vec()))
-            }
-            Request::Inspect { fd, read } => {
-                let file = self.fd(fd).ok_or_else(crate::fd::bad_fd)?;
-                match &*file {
-                    crate::fd::FdObj::File(f) => f.fd_metadata(read).map(Answer::Metadata),
-                    crate::fd::FdObj::PipeWrite(_) if read => {
-                        Err(io::ErrorKind::PermissionDenied.into())
-                    }
-                    _ => Ok(Answer::Metadata(fifo_metadata(0))),
-                }
-            }
-        }
-    }
-
     async fn run_thread(&mut self, sync: SyncCtx, native: NativePathFn, body: Body) -> i32 {
         let pipe = Arc::new(Pipe {
             state: Mutex::new(PipeState::default()),
@@ -1087,9 +1010,8 @@ impl UtilCtx<'_> {
                     pipe.cv.notify_all();
                     return Poll::Ready(Event::Out(fd, data));
                 }
-                if let Exchange::Pending(request) = st.exchange {
-                    st.exchange = Exchange::Idle;
-                    return Poll::Ready(Event::Request(request));
+                if let Some(n) = st.read_want.take() {
+                    return Poll::Ready(Event::Read(n));
                 }
                 if st.ended {
                     return Poll::Ready(Event::Done(st.status));
@@ -1119,10 +1041,14 @@ impl UtilCtx<'_> {
                         pipe.cv.notify_all();
                     }
                 }
-                Event::Request(request) => {
-                    let answer = self.answer(request, &mut buf).await;
+                Event::Read(n) => {
+                    buf.resize(n.min(BUFFER), 0);
+                    let r = match self.fd(0) {
+                        Some(file) => file.read(&mut buf).await.map(|k| buf[..k].to_vec()),
+                        None => Err(crate::fd::bad_fd()),
+                    };
                     let mut st = lock(&pipe.state);
-                    st.exchange = Exchange::Ready(answer);
+                    st.read_answer = Some(r);
                     pipe.cv.notify_all();
                 }
                 Event::Done(status) => {
