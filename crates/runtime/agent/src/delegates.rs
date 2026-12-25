@@ -1,6 +1,8 @@
 use std::sync::{Arc, Weak};
 
-use nanocode_agent_core::backend::{AgentFactory, ChildJournal};
+use nanocode_agent_core::backend::AgentFactory;
+#[cfg(not(nanocode_gates_only))]
+use nanocode_agent_core::backend::ChildJournal;
 use nanocode_subagents::{Registry, SubagentActivity, SubagentControl};
 use nanocode_tool_host::embedded::HostFuture;
 
@@ -21,8 +23,10 @@ pub(crate) trait Delegates: Send + Sync + 'static {
     fn control(&self) -> &SubagentControl;
     fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, bool>;
     fn persist<'a>(&'a self, root: &'a str) -> HostFuture<'a, std::io::Result<()>>;
+    #[cfg(not(nanocode_gates_only))]
     fn release_journal(&self, root: &str, journal: &ChildJournal);
     fn remote(&self, host: Arc<dyn ChildHost>) -> (Arc<RemoteChildren>, Arc<dyn AgentFactory>);
+    #[cfg(not(nanocode_gates_only))]
     fn reserve_journal(&self, root: &str, journal: ChildJournal) -> bool;
     fn shutdown(&self) -> HostFuture<'_, ()>;
     fn tools(&self) -> Arc<dyn DelegationTools>;
@@ -98,6 +102,7 @@ impl Delegates for Live {
         Box::pin(self.control.persist(root))
     }
 
+    #[cfg(not(nanocode_gates_only))]
     fn release_journal(&self, root: &str, journal: &ChildJournal) {
         self.registry.release_journal(root, journal);
     }
@@ -108,6 +113,7 @@ impl Delegates for Live {
         (remote, factory)
     }
 
+    #[cfg(not(nanocode_gates_only))]
     fn reserve_journal(&self, root: &str, journal: ChildJournal) -> bool {
         self.registry.reserve_journal(root, journal)
     }

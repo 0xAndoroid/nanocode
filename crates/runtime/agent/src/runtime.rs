@@ -1849,7 +1849,7 @@ impl AgentRuntime {
             .filter(|transcript| !transcript.is_empty());
         #[cfg(not(nanocode_gates_only))]
         let _preload = CheckpointPreload(durable_state.clone());
-        #[cfg(feature = "full")]
+        #[cfg(all(feature = "full", not(nanocode_gates_only)))]
         let _journal = match &self.inner.subagents {
             Some(delegates) => {
                 JournalReservation::new(delegates, &durable_state).map_err(catalog_error)?
@@ -2154,7 +2154,7 @@ struct Prepared<'a> {
     thinking: Option<nanocode_agent_core::Thinking>,
 }
 
-#[cfg(feature = "full")]
+#[cfg(all(feature = "full", not(nanocode_gates_only)))]
 struct JournalReservation {
     delegates: Arc<dyn crate::delegates::Delegates>,
     root: String,
@@ -2162,7 +2162,7 @@ struct JournalReservation {
     _seed: crate::durability::JournalSeed,
 }
 
-#[cfg(feature = "full")]
+#[cfg(all(feature = "full", not(nanocode_gates_only)))]
 impl JournalReservation {
     fn new(
         delegates: &Arc<dyn crate::delegates::Delegates>,
@@ -2188,7 +2188,7 @@ impl JournalReservation {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(all(feature = "full", not(nanocode_gates_only)))]
 impl Drop for JournalReservation {
     fn drop(&mut self) {
         self.delegates.release_journal(&self.root, &self.journal);

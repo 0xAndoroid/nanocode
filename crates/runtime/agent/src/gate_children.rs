@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nanocode_durability::{StoreError, StoreFuture};
+use crate::durability::{StoreError, StoreFuture};
 use nanocode_gatelog::Block;
 use nanocode_gates::{Decided, Extract, GateFacts, used};
 use nanocode_subagents::facts::{Calls, Host, Probe, Use};
@@ -64,7 +64,7 @@ impl Probe for Tips {
 #[must_use]
 pub fn gate_children(facts: &Arc<GateFacts>) -> Host {
     Host {
-        logs: Arc::clone(facts) as Arc<dyn nanocode_durability::facts::FactLogs>,
+        logs: Arc::clone(facts) as Arc<dyn crate::durability::facts::FactLogs>,
         calls: Arc::new(Extracted(facts.extract())),
         probe: Some(Arc::new(Tips(Arc::clone(facts)))),
     }
