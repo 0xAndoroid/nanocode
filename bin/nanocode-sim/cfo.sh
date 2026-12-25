@@ -1100,6 +1100,8 @@ default_table='
 1 canary_pi_compaction_shutdown_leaves_ticket canary:8 --scenario pi_compaction --mutation shutdown_leaves_ticket
 1 canary_pi_compaction_lost_append_returned canary:8 --scenario pi_compaction --mutation lost_append_returned
 1 canary_pi_compaction_note_closes_open_turn canary:8 --scenario pi_compaction --mutation note_closes_open_turn
+1 canary_pi_compaction_unstarted_prompt_unheld canary:8 --scenario pi_compaction --mutation unstarted_prompt_unheld
+1 canary_pi_compaction_refused_append_retried canary:8 --scenario pi_compaction --mutation refused_append_retried
 1 canary_pi_compaction_dropped_session_compacts canary:8 --scenario pi_compaction --mutation dropped_session_compacts
 1 canary_pi_compaction_admitted_turn_unmarked canary:8 --scenario pi_compaction --mutation admitted_turn_unmarked
 1 canary_pi_compaction_transient_refusal_escapes canary:8 --scenario pi_compaction --mutation transient_refusal_escapes

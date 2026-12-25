@@ -10,7 +10,7 @@ use std::{
 };
 
 use nanocode::{
-    Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, Tools, Turn,
+    Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools, Turn,
     compaction::{
         CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket,
         RenderInstructions, Stale, SummaryUsage,
@@ -57,6 +57,8 @@ const OUTPUT: u64 = 7;
 const TRIGGER: u64 = 60_000;
 const POLL: Duration = Duration::from_millis(5);
 const SETTLED: Duration = Duration::from_secs(1);
+const START_POLLS: usize = 24;
+const REFUSALS: u64 = 4;
 
 macro_rules! mutations {
     ($($variant:ident => $name:literal, $owner:ident;)*) => {
@@ -132,6 +134,8 @@ mutations! {
     ShutdownLeavesTicket => "shutdown_leaves_ticket", pi;
     LostAppendReturned => "lost_append_returned", pi;
     NoteClosesOpenTurn => "note_closes_open_turn", pi;
+    UnstartedPromptUnheld => "unstarted_prompt_unheld", pi;
+    RefusedAppendRetried => "refused_append_retried", pi;
     DroppedSessionCompacts => "dropped_session_compacts", agent;
     AdmittedTurnUnmarked => "admitted_turn_unmarked", agent;
     TransientRefusalEscapes => "transient_refusal_escapes", agent;
@@ -462,6 +466,7 @@ struct Store {
     gates: Arc<MemoryGates>,
     down: AtomicBool,
     lost: Slot<bool>,
+    refusals: AtomicU64,
 }
 
 fn down() -> StoreError {
@@ -503,6 +508,17 @@ impl GateStore for Store {
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
             self.up().map_err(GateError::Backend)?;
+            let refused = self
+                .refusals
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if refused {
+                return Err(GateError::Backend(StoreError::NotCommitted(
+                    "the simulated store refused the gate".to_owned(),
+                )));
+            }
             match self.lost.take() {
                 Some(applied) => {
                     self.down.store(true, Ordering::Release);
@@ -1207,6 +1223,93 @@ async fn both<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B
         Either::Left((left, right)) => (left, right.await),
         Either::Right((right, left)) => (left.await, right),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Written {
+    Note,
+    Thinking,
+}
+
+impl Written {
+    async fn by(self, session: &Session) -> Result<(), String> {
+        match self {
+            Self::Note => session
+                .agent
+                .append_developer_message("mark-note")
+                .await
+                .map(drop),
+            Self::Thinking => session.agent.set_thinking(Thinking::High).await,
+        }
+        .map_err(failed("write"))
+    }
+}
+
+async fn before_turn_starts(written: Written) -> Result<(), String> {
+    for polls in 0..START_POLLS {
+        let session = Session::fresh(Wire::new(false), None).await?;
+        session.ask("mark-old").await?;
+        session.wire.hold_turn.store(true, Ordering::Release);
+        let write = async {
+            for _ in 0..polls {
+                nanocode_executor::yield_now().await;
+            }
+            written.by(&session).await
+        };
+        let (turn, write) = both(session.prompt("mark-new", "mark-new"), write).await;
+        let turn = turn?;
+        write?;
+        until(|| session.wire.turn_held.load(Ordering::Acquire)).await;
+        session.flushed().await?;
+        let crashed = session.copied().await?;
+        let interrupted = crashed.agent.interrupted_requests();
+        if interrupted != ["mark-new"] {
+            return Err(format!(
+                "a {written:?} {polls} polls after a prompt leaves {interrupted:?} to resume"
+            ));
+        }
+        crashed.close().await?;
+        session.wire.hold_turn.store(false, Ordering::Release);
+        turn.result().await.map_err(failed("turn"))?;
+        session.ask("mark-later").await?;
+        let (dropped, conversation) = session.rewound("mark-later").await?;
+        let (whole, _) = session.rewound("mark-new").await?;
+        if dropped != ["mark-later"] || whole != ["mark-new", "mark-later"] {
+            return Err(format!(
+                "after a {written:?} {polls} polls after a prompt rewinds dropped {dropped:?} and {whole:?}"
+            ));
+        }
+        if written == Written::Note {
+            ordered(&conversation, &["mark-note"], &["mark-later"])?;
+        }
+        session.same_when_reopened(false).await?;
+        session.close().await?;
+    }
+    Ok(())
+}
+
+async fn refused_append() -> Result<(), String> {
+    let store = Arc::new(Store::default());
+    let session = Session::on_store(&store).await?;
+    session.ask("mark-old").await?;
+    session.flushed().await?;
+    store.refusals.store(REFUSALS, Ordering::Release);
+    let note = Written::Note.by(&session).await;
+    let left = store.refusals.swap(0, Ordering::AcqRel);
+    if note.is_ok() || left != REFUSALS - 1 {
+        return Err(format!(
+            "a message the store refused was tried {} times and ended {note:?}",
+            REFUSALS - left
+        ));
+    }
+    session.ask("mark-after").await?;
+    ordered(
+        &session.wire.conversation(&session.wire.last_turn()),
+        &["mark-old", "mark-after"],
+        &["mark-note"],
+    )?;
+    session.same_when_reopened(true).await?;
+    session.close().await
 }
 
 async fn stale_history() -> Result<(), String> {
@@ -1920,6 +2023,13 @@ const CASES: &[Case] = &[
     ("ready at a turn's end with a note", || {
         Box::pin(ready_at_turn_end(true))
     }),
+    ("a note before a turn starts", || {
+        Box::pin(before_turn_starts(Written::Note))
+    }),
+    ("an effort before a turn starts", || {
+        Box::pin(before_turn_starts(Written::Thinking))
+    }),
+    ("an append the store refuses", || Box::pin(refused_append())),
     ("stale history", || Box::pin(stale_history())),
     ("provider refusal", || Box::pin(failure(Failure::Refused))),
     ("second call refused", || {

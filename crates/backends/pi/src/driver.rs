@@ -2170,10 +2170,15 @@ impl Inner {
         });
         let decision = Fact::Decision(Decision::Backend(decision));
         let mut current = self.held_fold(log.as_ref()).await?;
-        let updated = loop {
+        let pending = Arc::new(Slot::new(Some((input, decision))));
+        let committed = loop {
             let at = current.seq();
-            let (input, decision, turn) = (input.clone(), decision.clone(), turn.clone());
+            let (write, turn) = (Arc::clone(&pending), turn.clone());
             let commit = current.commit_batch_with(log.as_ref(), move |state: &PiFold| {
+                let (input, decision) = write.take().expect("an append writes its facts once");
+                if crate::sim::mutated(crate::sim::Mutation::RefusedAppendRetried) {
+                    write.put((input.clone(), decision.clone()));
+                }
                 match state.holds_open_turn()
                     && !crate::sim::mutated(crate::sim::Mutation::NoteClosesOpenTurn)
                 {
@@ -2181,13 +2186,15 @@ impl Inner {
                     false => (vec![input, decision], Some(turn)),
                 }
             });
-            match commit.await {
-                Err(error @ StoreError::NotCommitted(_)) => {
+            match (commit.await, pending.take()) {
+                (Err(error @ StoreError::NotCommitted(_)), Some(facts)) => {
                     current = self.refolded(log.as_ref(), at, error).await?;
+                    pending.put(facts);
                 }
-                other => break other.map_err(|error| agent_error(error.into()))?,
+                (other, _) => break other,
             }
         };
+        let updated = committed.map_err(|error| agent_error(error.into()))?;
         let open = updated.state().holds_open_turn();
         self.folded.set(Some(updated));
         match open {

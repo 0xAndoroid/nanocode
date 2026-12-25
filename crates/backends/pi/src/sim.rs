@@ -78,6 +78,8 @@ pub enum Mutation {
     ShutdownLeavesTicket,
     LostAppendReturned,
     NoteClosesOpenTurn,
+    UnstartedPromptUnheld,
+    RefusedAppendRetried,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

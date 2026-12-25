@@ -5,7 +5,7 @@ use crate::types::{
 use nanocode_agent_core::Thinking;
 use nanocode_agent_core::compaction::{InstalledCompaction, TurnMark};
 use nanocode_durability::facts::{
-    Decision, DurableFold, Fact, FoldError, Marker, Outcome, Seen, TailTurn, TurnStatus,
+    Decision, DurableFold, Fact, FoldError, InputKind, Marker, Outcome, Seen, TailTurn, TurnStatus,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +424,17 @@ impl PiFold {
         ])
     }
 
+    fn admit(&mut self, request_id: &str) {
+        if !self.turns.iter().any(|turn| turn.request_id == request_id) {
+            self.turns.push(TailTurn {
+                request_id: request_id.to_owned(),
+                start: None,
+                end: None,
+                refusal: None,
+            });
+        }
+    }
+
     pub(crate) fn holds_open_turn(&self) -> bool {
         self.active_turn.is_some()
             || self.awaiting_outcome.is_some()
@@ -488,9 +499,13 @@ impl PiFold {
             .turns
             .iter()
             .filter_map(|turn| {
+                let start = match (turn.start, turn.end) {
+                    (None, None) => None,
+                    (start, _) => Some(moved(start?)?),
+                };
                 Some(TailTurn {
                     request_id: turn.request_id.clone(),
-                    start: Some(moved(turn.start?)?),
+                    start,
                     end: turn.end.and_then(moved),
                     refusal: turn.refusal.clone(),
                 })
@@ -1377,6 +1392,12 @@ impl DurableFold for PiFold {
             {
                 self.last_input_tokens = 0;
                 self.last_est_tokens = 0;
+            }
+            Fact::Input(input)
+                if input.kind == InputKind::Prompt
+                    && !crate::sim::mutated(crate::sim::Mutation::UnstartedPromptUnheld) =>
+            {
+                self.admit(&input.turn);
             }
             Fact::Input(_) | Fact::Decision(_) | Fact::Marker(_) => {}
         }
