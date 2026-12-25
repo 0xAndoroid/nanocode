@@ -1081,6 +1081,7 @@ default_table='
 1 canary_codex_compaction_tail_keeps_reasoning canary:8 --scenario codex_compaction --mutation tail_keeps_reasoning
 1 canary_codex_compaction_tail_drops_item canary:8 --scenario codex_compaction --mutation tail_drops_item
 1 canary_codex_compaction_tail_repeats_item canary:8 --scenario codex_compaction --mutation tail_repeats_item
+1 canary_codex_compaction_split_history_sync canary:8 --scenario codex_compaction --mutation split_history_sync
 1 canary_prepared_compaction_told_outlives_history canary:8 --scenario prepared_compaction --mutation told_outlives_history
 1 canary_prepared_compaction_standing_notice_withdrawn canary:8 --scenario prepared_compaction --mutation standing_notice_withdrawn
 1 canary_prepared_compaction_stored_notices_unread canary:8 --scenario prepared_compaction --mutation stored_notices_unread

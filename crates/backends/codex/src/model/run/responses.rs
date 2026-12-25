@@ -190,6 +190,7 @@ impl ModelRun {
                     prefix: factory.profile().shared_prefix(),
                     prefix_settings: prefix_settings.map(Arc::from),
                     sent: sent.full().clone(),
+                    client_authored: conversation.managed.client_authored().clone(),
                     turn: execution_steps
                         .as_ref()
                         .map(|steps| steps.operation_id().to_owned())

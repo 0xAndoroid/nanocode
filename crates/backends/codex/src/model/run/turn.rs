@@ -828,8 +828,10 @@ impl ModelRun {
         match recording {
             Some((facts, turn)) => {
                 let history = conversation.shared_history();
+                let client_authored = conversation.managed.client_authored().clone();
                 let recorded =
-                    super::facts::fact_interrupted(facts, turn, history, stopped).await?;
+                    super::facts::fact_interrupted(facts, turn, history, client_authored, stopped)
+                        .await?;
                 conversation.managed.append_rendered(recorded);
             }
             None => {

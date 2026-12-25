@@ -1458,7 +1458,8 @@ impl CodexFold {
                     role: crate::client::MessageRole::Developer,
                     ..
                 }
-            ) {
+            ) && !crate::sim::mutated(crate::sim::Mutation::NoticeReadAsHost)
+            {
                 self.client_authored.insert(id.to_string());
             }
         }

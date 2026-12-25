@@ -1,8 +1,7 @@
 use super::*;
 use crate::durability::{CodexDecision, CodexFacts, CodexFold, Settings};
 use nanocode_durability::facts::{
-    Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, ModelOut,
-    OwnedFact,
+    Decision, EffectResult, Fact, Input, InputKind, Intent, IntentTarget, ModelOut, OwnedFact,
 };
 use nanocode_tool_host::context_steps::ContextStepHeader;
 use nanocode_tool_host::contract::ToolOutputWire;
@@ -65,8 +64,16 @@ pub(super) fn index(at: usize) -> Result<u32> {
     })
 }
 
-fn synced_history(fold: &CodexFold, sent: &[&ResponseItem]) -> Result<Option<CodexDecision>> {
+fn synced_history(
+    fold: &CodexFold,
+    sent: &[&ResponseItem],
+    client_authored: &std::collections::BTreeSet<String>,
+) -> Result<Vec<CodexDecision>> {
     let history = fold.history();
+    let is_client = |item: &ResponseItem| {
+        item.id()
+            .is_some_and(|id| !id.is_empty() && client_authored.contains(id.as_str()))
+    };
     let from = history
         .iter()
         .zip(sent)
@@ -80,18 +87,52 @@ fn synced_history(fold: &CodexFold, sent: &[&ResponseItem]) -> Result<Option<Cod
         .count();
     let to = history.len();
     let owned = |items: &[&ResponseItem]| items.iter().map(|item| (*item).clone()).collect();
+    let push_runs = |items: &[&ResponseItem], out: &mut Vec<CodexDecision>| {
+        let mut at = 0;
+        while at < items.len() {
+            let client = is_client(items[at]);
+            let end = at
+                + items[at..]
+                    .iter()
+                    .take_while(|item| is_client(item) == client)
+                    .count();
+            let chunk = owned(&items[at..end]);
+            out.push(if client {
+                CodexDecision::ClientItems(chunk)
+            } else {
+                CodexDecision::Items(chunk)
+            });
+            at = end;
+        }
+    };
     if from == to && fold.ready() {
-        return Ok((sent.len() > from).then(|| CodexDecision::Items(owned(&sent[from..]))));
+        let mut decisions = Vec::new();
+        push_runs(&sent[from..], &mut decisions);
+        return Ok(decisions);
     }
-    Ok(Some(CodexDecision::Splice {
+    let inserted = &sent[from..sent.len() - kept];
+    if !inserted.iter().any(|item| is_client(item)) {
+        return Ok(vec![CodexDecision::Splice {
+            from: index(from)?,
+            to: index(to - kept)?,
+            items: owned(inserted),
+        }]);
+    }
+    let leading = sent[from..]
+        .iter()
+        .take_while(|item| !is_client(item))
+        .count();
+    let mut decisions = vec![CodexDecision::Splice {
         from: index(from)?,
-        to: index(to - kept)?,
-        items: owned(&sent[from..sent.len() - kept]),
-    }))
+        to: index(to)?,
+        items: owned(&sent[from..from + leading]),
+    }];
+    push_runs(&sent[from + leading..], &mut decisions);
+    Ok(decisions)
 }
 
 struct Synced {
-    history: Result<Option<CodexDecision>>,
+    history: Result<Vec<CodexDecision>>,
     template: bool,
     prefix: bool,
     held: bool,
@@ -110,6 +151,7 @@ pub(super) struct FactRequest {
     pub(super) prefix: Arc<[ResponseItem]>,
     pub(super) prefix_settings: Option<Arc<str>>,
     pub(super) sent: ResponseHistory,
+    pub(super) client_authored: std::collections::BTreeSet<String>,
     pub(super) render: Option<(RenderTemplate, u64)>,
     pub(super) context: Option<(String, ResponseItem)>,
     pub(super) settings: Option<Settings>,
@@ -126,6 +168,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         prefix,
         prefix_settings,
         sent,
+        client_authored,
         render,
         context,
         settings,
@@ -137,54 +180,63 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
         .transpose()?;
     let checked_binding = host_binding.clone();
-    let (synced, template, prefix, prefix_settings, sent, render, context, reasoning, continued) =
-        facts
-            .read(move |fold| {
-                let items = sent.iter().collect::<Vec<_>>();
-                let synced = Synced {
-                    history: synced_history(fold, &items),
-                    template: fold.template() != Some((&template, tool_output_tokens)),
-                    prefix: !same_all(fold.prefix(), &prefix),
-                    held: !fold.prefix().is_empty(),
-                    pinned: fold.prefix_settings() != prefix_settings.as_deref()
-                        || fold.host_binding() != checked_binding.as_ref(),
-                    render: render
-                        .as_ref()
-                        .map_or((false, false), |(_, encoded, turn)| {
-                            let held = fold.rendered_template();
-                            (
-                                held.is_none_or(|(held, _)| {
-                                    serde_json::to_string(held).ok().as_deref()
-                                        != Some(encoded.get())
-                                }),
-                                held.is_none_or(|(_, held)| held != *turn),
-                            )
-                        }),
-                    context: context.as_ref().is_some_and(|(workspace, item)| {
-                        fold.context()
-                            .is_none_or(|(held, context)| held != workspace || !same(context, item))
+    let (
+        synced,
+        template,
+        prefix,
+        prefix_settings,
+        sent,
+        client_authored,
+        render,
+        context,
+        reasoning,
+        continued,
+    ) = facts
+        .read(move |fold| {
+            let items = sent.iter().collect::<Vec<_>>();
+            let synced = Synced {
+                history: synced_history(fold, &items, &client_authored),
+                template: fold.template() != Some((&template, tool_output_tokens)),
+                prefix: !same_all(fold.prefix(), &prefix),
+                held: !fold.prefix().is_empty(),
+                pinned: fold.prefix_settings() != prefix_settings.as_deref()
+                    || fold.host_binding() != checked_binding.as_ref(),
+                render: render
+                    .as_ref()
+                    .map_or((false, false), |(_, encoded, turn)| {
+                        let held = fold.rendered_template();
+                        (
+                            held.is_none_or(|(held, _)| {
+                                serde_json::to_string(held).ok().as_deref() != Some(encoded.get())
+                            }),
+                            held.is_none_or(|(_, held)| held != *turn),
+                        )
                     }),
-                    settings: settings.is_some() && fold.settings() != settings,
-                    reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
-                    continued: continued.as_ref().is_some_and(|continued| {
-                        fold.continued()
-                            != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
-                    }),
-                };
-                drop(items);
-                (
-                    synced,
-                    template,
-                    prefix,
-                    prefix_settings,
-                    sent,
-                    render,
-                    context,
-                    reasoning,
-                    continued,
-                )
-            })
-            .await?;
+                context: context.as_ref().is_some_and(|(workspace, item)| {
+                    fold.context()
+                        .is_none_or(|(held, context)| held != workspace || !same(context, item))
+                }),
+                settings: settings.is_some() && fold.settings() != settings,
+                reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
+                continued: continued.as_ref().is_some_and(|continued| {
+                    fold.continued() != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
+                }),
+            };
+            drop(items);
+            (
+                synced,
+                template,
+                prefix,
+                prefix_settings,
+                sent,
+                client_authored,
+                render,
+                context,
+                reasoning,
+                continued,
+            )
+        })
+        .await?;
     let pinned_template = |settings: Option<&str>| -> Result<CodexDecision> {
         Ok(CodexDecision::Template {
             host_binding: host_binding.clone(),
@@ -271,27 +323,36 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
             .commit(decided(facts, &turn, CodexDecision::Continued(continued))?)
             .await?;
     }
-    let Some(stale) = synced.history? else {
+    let stale = synced.history?;
+    if stale.is_empty() {
         return Ok(());
-    };
+    }
     if crate::sim::mutated(crate::sim::Mutation::HistoryDiffedStale) {
-        return facts.commit(decided(facts, &turn, stale)?).await.map(drop);
+        for decision in stale {
+            facts.commit(decided(facts, &turn, decision)?).await?;
+        }
+        return Ok(());
+    }
+    if crate::sim::mutated(crate::sim::Mutation::SplitHistorySync) {
+        for (index, decision) in stale.into_iter().enumerate() {
+            if index > 0 {
+                nanocode_platform::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            facts.commit(decided(facts, &turn, decision)?).await?;
+        }
+        return Ok(());
     }
     drop(stale);
     let only = facts.keeps_only_facts();
     facts
-        .commit_with(move |fold| {
+        .commit_batch_with(move |fold| {
             let sent = sent.iter().collect::<Vec<_>>();
-            synced_history(fold, &sent)
-                .and_then(|decision| {
-                    decision
-                        .map(|decision| decided_by(only, &turn, decision))
-                        .transpose()
-                })
-                .map_err(|error| FoldError::Encode(error.to_string()))
+            synced_history(fold, &sent, &client_authored)?
+                .into_iter()
+                .map(|decision| decided_by(only, &turn, decision))
+                .collect()
         })
         .await
-        .map(drop)
 }
 
 pub(super) async fn fact_compaction(
@@ -666,13 +727,14 @@ pub(super) async fn fact_interrupted(
     facts: &CodexFacts,
     turn: &str,
     history: ResponseHistory,
+    client_authored: std::collections::BTreeSet<String>,
     stopped: Vec<StoppedCall>,
 ) -> Result<Vec<ResponseItem>> {
     let kept = history.len();
     let only = facts.keeps_only_facts();
     let turn = turn.to_owned();
     facts
-        .commit_with(move |fold| {
+        .commit_batch_with(move |fold| {
             let mut marker = turn_aborted();
             assign_missing_response_item_id(&mut marker);
             let outputs = stopped
@@ -681,13 +743,10 @@ pub(super) async fn fact_interrupted(
                 .chain([marker])
                 .collect::<Vec<_>>();
             let sent = history.iter().chain(&outputs).collect::<Vec<_>>();
-            synced_history(fold, &sent)
-                .and_then(|decision| {
-                    decision
-                        .map(|decision| decided_by(only, &turn, decision))
-                        .transpose()
-                })
-                .map_err(|error| FoldError::Encode(error.to_string()))
+            synced_history(fold, &sent, &client_authored)?
+                .into_iter()
+                .map(|decision| decided_by(only, &turn, decision))
+                .collect()
         })
         .await?;
     facts

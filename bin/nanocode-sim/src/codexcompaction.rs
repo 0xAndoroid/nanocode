@@ -178,6 +178,7 @@ mutations! {
     TailKeepsReasoning => "tail_keeps_reasoning", client;
     TailDropsItem => "tail_drops_item", client;
     TailRepeatsItem => "tail_repeats_item", client;
+    SplitHistorySync => "split_history_sync", codex;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2479,6 +2480,38 @@ async fn failed_turn_folds(tools: bool, compacts: bool) -> Result<(), String> {
     session.close().await
 }
 
+async fn noted_across_crashes() -> Result<(), String> {
+    let session = Session::started(Open::default()).await?;
+    within(
+        "note before prompt",
+        session.agent.append_developer_message("mark-note"),
+    )
+    .await?
+    .map_err(failed("note"))?;
+    session.wire.hold_turn.store(true, Ordering::Release);
+    let turn = session.prompt("mark-prompt", "mark-prompt").await?;
+    let ack = async {
+        while !session.wire.turn_held.load(Ordering::Acquire) {
+            let _ = session.agent.acknowledge().await;
+            nanocode_platform::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let ((), ()) = nanocode_sync::future::join(session.turn_held(), ack).await;
+    session.flushed().await?;
+    for gates in session.gates.crashes() {
+        let crashed = session.reopened(gates, session.unchanged()).await?;
+        if crashed.agent.interrupted_requests() == ["mark-prompt".to_owned()] {
+            crashed.ask("mark-prompt").await?;
+            ordered(&crashed.wire.last_turn(), &["mark-prompt"], &[])?;
+        }
+        crashed.close().await?;
+    }
+    session.release_turn();
+    turn.result().await.map_err(failed("noted turn"))?;
+    session.same_when_reopened().await?;
+    session.close().await
+}
+
 async fn turn_behind_failed(compacts: bool) -> Result<(), String> {
     let mut session = Session::started(Open::default()).await?;
     let mut ticket = None;
@@ -2571,6 +2604,7 @@ async fn noted_behind_failure() -> Result<(), String> {
         &session.wire.last_turn(),
         &reopened.wire.last_turn(),
     )?;
+    session.same_when_reopened().await?;
     reopened.close().await?;
     session.close().await
 }
@@ -3514,6 +3548,9 @@ const CASES: &[Case] = &[
     }),
     ("note behind a failed turn", || {
         Box::pin(noted_behind_failure())
+    }),
+    ("note behind a prompt across crashes", || {
+        Box::pin(noted_across_crashes())
     }),
     ("steers and a summary across a failed turn", || {
         Box::pin(kept_across_failure(false))

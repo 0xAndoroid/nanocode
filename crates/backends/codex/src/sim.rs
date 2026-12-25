@@ -100,6 +100,7 @@ pub enum Mutation {
     NoticeReadAsHost,
     QueuedPromptWritten,
     CancelQueuedNeedsAttempt,
+    SplitHistorySync,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -116,20 +116,28 @@ impl Owner {
         Ok(seq)
     }
 
-    async fn commit_with(
+    async fn commit_batch_with(
         &mut self,
-        decide: impl FnOnce(
-            &CodexFold,
-        ) -> std::result::Result<Option<OwnedFact<CodexDecision>>, FoldError>
-        + Send
-        + 'static,
-    ) -> Result<Option<u64>> {
+        decide: impl FnOnce(&CodexFold) -> Result<Vec<OwnedFact<CodexDecision>>> + Send + 'static,
+    ) -> Result<()> {
         let folded = self.taken().await?;
-        let (folded, seq) = commit_fact_with(&*self.log, folded, decide)
+        let error = Arc::new(Slot::new(None));
+        let failed = Arc::clone(&error);
+        let folded = folded
+            .commit_batch_with(&*self.log, move |fold| match decide(fold) {
+                Ok(facts) => (facts, None),
+                Err(err) => {
+                    failed.put(err);
+                    (Vec::new(), None)
+                }
+            })
             .await
             .map_err(store_error)?;
         self.folded = Some(folded);
-        Ok(seq)
+        match error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -309,15 +317,11 @@ impl CodexFacts {
         .await?
     }
 
-    pub(crate) async fn commit_with(
+    pub(crate) async fn commit_batch_with(
         &self,
-        decide: impl FnOnce(
-            &CodexFold,
-        ) -> std::result::Result<Option<OwnedFact<CodexDecision>>, FoldError>
-        + Send
-        + 'static,
-    ) -> Result<Option<u64>> {
-        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+        decide: impl FnOnce(&CodexFold) -> Result<Vec<OwnedFact<CodexDecision>>> + Send + 'static,
+    ) -> Result<()> {
+        self.run(move |owner| Box::pin(owner.commit_batch_with(decide)))
             .await?
     }
 
