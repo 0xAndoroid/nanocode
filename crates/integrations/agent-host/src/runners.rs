@@ -276,11 +276,11 @@ impl RunnerAgents {
                     .await
                     .unwrap_or(Err(crate::NanocodeError::AgentStopped))
                     .map(|_| ());
-                let failed = outcome.is_err();
+                let stopped = matches!(outcome, Err(crate::NanocodeError::AgentStopped));
                 if let Some(completed) = notice.completed {
                     let _ = completed.send(outcome);
                 }
-                if failed {
+                if stopped {
                     break;
                 }
             }
