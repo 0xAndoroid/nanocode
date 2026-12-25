@@ -73,6 +73,9 @@ static CLOCK_BUSY: AtomicBool = AtomicBool::new(false);
 
 struct ClockGuard(&'static PausedClock);
 
+#[derive(Clone, Copy)]
+struct ClockHandle(&'static PausedClock);
+
 impl ClockGuard {
     fn acquire() -> Self {
         while CLOCK_BUSY
@@ -93,12 +96,14 @@ impl ClockGuard {
         let _ = nanocode_platform::install(clock);
         Self(clock)
     }
+}
 
-    fn now_secs(&self) -> u64 {
+impl ClockHandle {
+    fn now_secs(self) -> u64 {
         self.0.now_ns.load(Ordering::Acquire) / 1_000_000_000
     }
 
-    fn advance(&self, duration: Duration) {
+    fn advance(self, duration: Duration) {
         let delta = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         let next = self
             .0
@@ -147,15 +152,17 @@ impl IoFence {
 
 fn run_paused<F, Fut>(test: F)
 where
-    F: FnOnce(ClockGuard) -> Fut,
+    F: FnOnce(ClockHandle) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let clock = ClockGuard::acquire();
+    let guard = ClockGuard::acquire();
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("build current_thread runtime");
-    runtime.block_on(test(clock));
+    runtime.block_on(test(ClockHandle(guard.0)));
+    drop(runtime);
+    drop(guard);
 }
 
 fn ws_client_and_attempt(
@@ -364,7 +371,7 @@ fn completed_message_events(text: &str) -> Vec<String> {
 }
 
 async fn run_ws_slow_deltas(
-    clock: ClockGuard,
+    clock: ClockHandle,
     initial: &'static [&'static str],
     wait_event: Option<AgentEventKind>,
     deltas: &'static [&'static str],
