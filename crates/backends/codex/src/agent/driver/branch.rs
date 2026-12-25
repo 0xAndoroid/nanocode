@@ -251,9 +251,6 @@ impl BranchSpawner {
             initial = self.at_fork_boundary(store, latest_from, initial).await?;
         }
         self.transient = true;
-        if crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey) {
-            initial = initial.rekeyed(Arc::from(session_id.to_string()));
-        }
         let origin = self.lineage.origin;
         let service = (self.service_factory)(Arc::clone(&self.config));
         spawn_agent_driver(

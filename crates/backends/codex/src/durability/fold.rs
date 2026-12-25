@@ -1270,40 +1270,6 @@ impl CodexFold {
         self.reasoning.as_ref()
     }
 
-    pub(crate) fn compaction(
-        &self,
-        logical_turn: u64,
-        owner: &str,
-        settings: Option<Settings>,
-        pre_turn: bool,
-    ) -> Compacting {
-        Compacting {
-            baseline: None,
-            settings: settings.or(self.settings),
-            reasoning: self.reasoning.clone(),
-            template: self.template.clone(),
-            prefix: self.prefix.clone(),
-            client_authored: self.client_authored.clone(),
-            context: self.context.clone(),
-            render: self.render.as_ref().map(|rendered| Rendered {
-                template: rendered.template.clone(),
-                logical_turn: if crate::sim::mutated(crate::sim::Mutation::CompactionTurnUncounted)
-                {
-                    rendered.logical_turn
-                } else {
-                    logical_turn
-                },
-                sent: None,
-                owner: Some(owner.to_owned()),
-            }),
-            placed_steers: self.steers.keys().cloned().collect(),
-            pre_turn: Some(pre_turn),
-            installed: None,
-            earlier: self.last_compaction.clone(),
-            tail_turns: Vec::new(),
-        }
-    }
-
     pub(crate) fn staged_cut(
         &self,
         candidate: CutTemplate,

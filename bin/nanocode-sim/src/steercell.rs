@@ -54,7 +54,6 @@ enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Claude,
-    Codex,
     CodexGated,
     CodexFacts,
     Gemini,
@@ -65,7 +64,7 @@ impl Backend {
     const fn provider(self) -> mocks::Backend {
         match self {
             Self::Claude => mocks::Backend::Claude,
-            Self::Codex | Self::CodexGated | Self::CodexFacts => mocks::Backend::Codex,
+            Self::CodexGated | Self::CodexFacts => mocks::Backend::Codex,
             Self::Gemini => mocks::Backend::Gemini,
             Self::Pi => mocks::Backend::Pi,
         }
@@ -315,12 +314,10 @@ async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocod
             mocks::Backend::Codex,
             &Arc::new(MemoryGates::new()),
         )),
-        Backend::Claude | Backend::Codex | Backend::CodexGated | Backend::Gemini | Backend::Pi => {
-            Durability::Store(
-                nanocode::session_store(kv.store())
-                    .map_err(|error| format!("session store: {error}"))?,
-            )
-        }
+        Backend::Claude | Backend::CodexGated | Backend::Gemini | Backend::Pi => Durability::Store(
+            nanocode::session_store(kv.store())
+                .map_err(|error| format!("session store: {error}"))?,
+        ),
     };
     let mut config = RuntimeConfig::new(
         durability,
@@ -463,9 +460,7 @@ fn case(
     });
     let kv = SimSql::open(seed, clock);
     let label = format!("steer_cell {phase:?} {backend:?} {priority:?}");
-    nanocode_backend_codex::sim::release_model_cut(backend == Backend::Codex);
     let ended = epoch(seed, clock, &label, turn(backend, priority, &wire, &kv));
-    nanocode_backend_codex::sim::release_model_cut(false);
     let result = match ended {
         (Ended::Finished, Some(Ok(result))) => result,
         (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
@@ -485,7 +480,6 @@ pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     for phase in [Phase::Cell, Phase::Output, Phase::Silent] {
         for backend in [
             Backend::Claude,
-            Backend::Codex,
             Backend::CodexGated,
             Backend::CodexFacts,
             Backend::Gemini,

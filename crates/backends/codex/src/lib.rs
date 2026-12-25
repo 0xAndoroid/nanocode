@@ -10,7 +10,6 @@ extern crate self as nanocode_runtime;
 
 mod agent;
 mod error;
-pub mod formats;
 mod harness;
 mod reasoning;
 

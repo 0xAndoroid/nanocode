@@ -221,10 +221,6 @@ impl ModelCheckpoint {
         self.provider_session_id = provider_session_id;
     }
 
-    pub(crate) fn rekey(&mut self, prompt_cache_key: Arc<str>) {
-        self.prompt_cache_key = prompt_cache_key;
-    }
-
     pub(crate) const fn continue_revision(&mut self, revision: u64) {
         self.conversation.managed.continue_revision(revision);
     }

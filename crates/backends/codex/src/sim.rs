@@ -62,11 +62,9 @@ pub enum Mutation {
     CutUnsettled,
     CutUngated,
     TransientForkPersists,
-    TransientForkChangesCacheKey,
     SettingsChangeKeepsPin,
     PythonOnlyShortOutput,
     PythonOnlyNativeSearch,
-    LegacyPythonOnlyStaleTools,
     InterruptedResultDropped,
     SpliceKeepsRound,
     StoppedTurnInterrupted,
@@ -109,46 +107,6 @@ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 pub use crate::model::run::responses::prefix_key_for_sim;
 pub use crate::model::{BudgetPhase, persistent_budget_update};
 
-#[doc(hidden)]
-pub fn compaction_decision_for_sim(
-    fold: &crate::durability::CodexFold,
-    logical_turn: u64,
-    owner: &str,
-    pre_turn: bool,
-) -> crate::durability::CodexDecision {
-    crate::durability::CodexDecision::Compacting(Box::new(fold.compaction(
-        logical_turn,
-        owner,
-        None,
-        pre_turn,
-    )))
-}
-
-#[doc(hidden)]
-pub fn compaction_state_for_sim(
-    fold: &crate::durability::CodexFold,
-    check_steers: &[&str],
-) -> (Option<String>, bool, Vec<String>, Vec<String>, usize) {
-    let open = fold.open_turn().map(ToOwned::to_owned);
-    let unprepared = fold.unprepared().is_some();
-    let pending = fold
-        .pending_steers()
-        .into_iter()
-        .map(|(id, _, _)| id)
-        .collect();
-    let placed = check_steers
-        .iter()
-        .filter(|id| {
-            matches!(
-                fold.steer(id),
-                Some(crate::durability::SteerReceipt::Placed(_))
-            )
-        })
-        .map(|id| (*id).to_owned())
-        .collect();
-    (open, unprepared, pending, placed, fold.history().len())
-}
-
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
 }
@@ -166,16 +124,4 @@ pub fn release_input_files(released: bool) {
 
 pub fn input_files_released() -> bool {
     INPUT_FILES_RELEASED.load(Ordering::Relaxed)
-}
-
-std::thread_local! {
-    static MODEL_CUT_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub fn release_model_cut(released: bool) {
-    MODEL_CUT_RELEASED.set(released);
-}
-
-pub(crate) fn model_cut_released() -> bool {
-    MODEL_CUT_RELEASED.get()
 }

@@ -73,7 +73,6 @@ pub enum PromptCacheMutation {
     CodexContinuationRestoredAfterImageRewrite,
     CodexTailSpliceDiscontinues,
     CodexLegacyRestoreSplicesLiveTools,
-    CodexLegacyPythonOnlyStaleTools,
     CodexChatCompactionRewritesSystem,
     CodexChatDropsPromptCacheKey,
     CodexAnthropicSingleMessageBreakpoint,
@@ -179,7 +178,6 @@ impl PromptCacheMutation {
         Self::CodexContinuationRestoredAfterImageRewrite,
         Self::CodexTailSpliceDiscontinues,
         Self::CodexLegacyRestoreSplicesLiveTools,
-        Self::CodexLegacyPythonOnlyStaleTools,
         Self::CodexChatCompactionRewritesSystem,
         Self::CodexChatDropsPromptCacheKey,
         Self::CodexAnthropicSingleMessageBreakpoint,
@@ -315,7 +313,6 @@ impl PromptCacheMutation {
             }
             Self::CodexTailSpliceDiscontinues => "codex_tail_splice_discontinues",
             Self::CodexLegacyRestoreSplicesLiveTools => "codex_legacy_restore_splices_live_tools",
-            Self::CodexLegacyPythonOnlyStaleTools => "codex_legacy_python_only_stale_tools",
             Self::CodexChatCompactionRewritesSystem => "codex_chat_compaction_rewrites_system",
             Self::CodexChatDropsPromptCacheKey => "codex_chat_drops_prompt_cache_key",
             Self::CodexAnthropicSingleMessageBreakpoint => {
@@ -654,11 +651,6 @@ impl PromptCacheMutation {
             Self::CodexLegacyRestoreSplicesLiveTools => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::LegacyRestoreSplicesLiveTools,
-                );
-            }
-            Self::CodexLegacyPythonOnlyStaleTools => {
-                nanocode_backend_codex::sim::mutate(
-                    nanocode_backend_codex::sim::Mutation::LegacyPythonOnlyStaleTools,
                 );
             }
             Self::CodexChatCompactionRewritesSystem => {

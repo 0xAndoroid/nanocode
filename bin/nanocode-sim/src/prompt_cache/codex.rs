@@ -1828,11 +1828,6 @@ fn check_legacy_restore_splices_live_tools(
 ) -> Result<(), String> {
     legacy_restore(seed, digest, stats, LegacyChange::Preserve)?;
     legacy_restore(seed, digest, stats, LegacyChange::FetchRecovery)?;
-    for enabled in [true, false] {
-        legacy_restore(seed, digest, stats, LegacyChange::PythonOnly(enabled))?;
-        legacy_restore(seed, digest, stats, LegacyChange::NativeSearch(enabled))?;
-        legacy_restore(seed, digest, stats, LegacyChange::Standalone(enabled))?;
-    }
     Ok(())
 }
 
@@ -1840,9 +1835,6 @@ fn check_legacy_restore_splices_live_tools(
 enum LegacyChange {
     Preserve,
     FetchRecovery,
-    PythonOnly(bool),
-    NativeSearch(bool),
-    Standalone(bool),
 }
 
 fn legacy_restore(
@@ -1851,20 +1843,10 @@ fn legacy_restore(
     stats: &mut PromptCacheStats,
     change: LegacyChange,
 ) -> Result<(), String> {
-    let context = move |resuming: bool| {
-        let only = match change {
-            LegacyChange::Preserve => None,
-            LegacyChange::PythonOnly(enabled) => Some(enabled == resuming),
-            LegacyChange::NativeSearch(_)
-            | LegacyChange::Standalone(_)
-            | LegacyChange::FetchRecovery => Some(true),
-        };
-        let mut context = super::runtime::python_context(only);
-        if let LegacyChange::NativeSearch(enabled) | LegacyChange::Standalone(enabled) = change {
-            let settings = &mut Arc::get_mut(&mut context).expect("fresh context").settings;
-            settings.web_search_command = (enabled != resuming).then(Vec::new);
-            settings.web_fetch_command = Some(Vec::new());
-        } else if matches!(change, LegacyChange::FetchRecovery) {
+    let switching = matches!(change, LegacyChange::FetchRecovery);
+    let context = move || {
+        let mut context = super::runtime::python_context(switching.then_some(true));
+        if switching {
             Arc::get_mut(&mut context)
                 .expect("fresh context")
                 .settings
@@ -1872,14 +1854,11 @@ fn legacy_restore(
         }
         context
     };
-    let saved_context = context(false);
-    let resumed_context = context(true);
-    let switching = !matches!(change, LegacyChange::Preserve);
+    let saved_context = context();
+    let resumed_context = context();
     let saved_model = match change {
-        LegacyChange::NativeSearch(_) | LegacyChange::FetchRecovery => {
-            Model::Custom(nanocode::CustomModel::new("sim-custom"))
-        }
-        _ => Model::Sol62,
+        LegacyChange::Preserve => Model::Sol62,
+        LegacyChange::FetchRecovery => Model::Custom(nanocode::CustomModel::new("sim-custom")),
     };
     let mut rng = Rng::derive(seed, "codex-check-8");
     let clock = Clock::new();
@@ -2010,7 +1989,7 @@ fn legacy_restore(
                 .host_transport(ArcSimWire(Arc::clone(&wire2)))
                 .build()
                 .map_err(|e| e.to_string())?;
-            let (agent, _events) = CodexBuilder::new(gateway, context(true))
+            let (agent, _events) = CodexBuilder::new(gateway, context())
                 .workspace(sim_workspace())
                 .tools(legacy_tools(&v2_desc, true))
                 .resume(checkpoint)
@@ -2054,48 +2033,6 @@ fn legacy_restore(
                 "gateway inherited native web tools or continuation after Custom -> Sol62 recovery"
                     .into(),
             );
-        }
-    } else if let LegacyChange::NativeSearch(enabled) | LegacyChange::Standalone(enabled) = change {
-        for (request, search) in [(req1, !enabled), (req2, enabled)] {
-            let tools = crate::pythononly::definitions(&request.body)?;
-            let standalone = matches!(change, LegacyChange::Standalone(_));
-            if tools.iter().any(|tool| {
-                tool["description"]
-                    .as_str()
-                    .is_some_and(|desc| desc.contains("tools.web__run("))
-            }) != (standalone && search)
-            {
-                return Err(format!(
-                    "wrong nested web__run after resume: standalone={standalone} search={search}"
-                ));
-            }
-            let expected: &[&str] = if search && !standalone {
-                &["python", "web_search"]
-            } else {
-                &["python"]
-            };
-            if crate::pythononly::names(&tools) != expected {
-                return Err(format!(
-                    "native search resume expected {expected:?}, got {:?}",
-                    crate::pythononly::names(&tools)
-                ));
-            }
-        }
-    } else if let LegacyChange::PythonOnly(only) = change {
-        for (request, expected_only) in [(req1, !only), (req2, only)] {
-            let tools = crate::pythononly::definitions(&request.body)?;
-            let mut names = crate::pythononly::names(&tools);
-            names.sort_unstable();
-            let expected: &[&str] = if expected_only {
-                &["python"]
-            } else {
-                &["python", "sim_nested_op"]
-            };
-            if tools.len() != expected.len() || names != expected {
-                return Err(format!(
-                    "codex_legacy_python_only_stale_tools: switching to {only}, expected {expected:?}, got {names:?}"
-                ));
-            }
         }
     } else if !req2.body.contains(&v1_marker) || req2.body.contains(&v2_marker) {
         return Err(format!(

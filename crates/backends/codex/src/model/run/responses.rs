@@ -270,7 +270,6 @@ impl ModelRun {
             steps
                 .facts()
                 .is_some_and(crate::durability::CodexFacts::keeps_only_facts)
-                || crate::formats::model_cut_written()
                 || crate::sim::mutated(crate::sim::Mutation::CutUngated)
         });
         let replayed = recovered.is_some();

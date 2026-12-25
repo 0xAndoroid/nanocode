@@ -34,7 +34,6 @@ pub enum ForkTransientMutation {
     ClaudePersists,
     ClaudeChangesCacheKey,
     CodexPersists,
-    CodexChangesCacheKey,
     GeminiPersists,
     GeminiChangesCacheKey,
     GeminiOwnIdentity,
@@ -48,7 +47,6 @@ impl ForkTransientMutation {
         Self::ClaudePersists,
         Self::ClaudeChangesCacheKey,
         Self::CodexPersists,
-        Self::CodexChangesCacheKey,
         Self::GeminiPersists,
         Self::GeminiChangesCacheKey,
         Self::GeminiOwnIdentity,
@@ -63,7 +61,6 @@ impl ForkTransientMutation {
             Self::ClaudePersists => "claude_transient_fork_persists",
             Self::ClaudeChangesCacheKey => "claude_transient_fork_changes_cache_key",
             Self::CodexPersists => "codex_transient_fork_persists",
-            Self::CodexChangesCacheKey => "codex_transient_fork_changes_cache_key",
             Self::GeminiPersists => "gemini_transient_fork_persists",
             Self::GeminiChangesCacheKey => "gemini_transient_fork_changes_cache_key",
             Self::GeminiOwnIdentity => "gemini_transient_fork_own_identity",
@@ -95,9 +92,6 @@ impl ForkTransientMutation {
         });
         nanocode_backend_codex::sim::mutate(match self {
             Self::CodexPersists => nanocode_backend_codex::sim::Mutation::TransientForkPersists,
-            Self::CodexChangesCacheKey => {
-                nanocode_backend_codex::sim::Mutation::TransientForkChangesCacheKey
-            }
             _ => nanocode_backend_codex::sim::Mutation::None,
         });
         nanocode_backend_antigravity::sim::mutate(match self {

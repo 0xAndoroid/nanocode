@@ -1,5 +1,4 @@
 use super::*;
-use crate::builtin_tools::{CodexWebMode, codex_web_mode};
 use crate::client::responses::DEFAULT_FUNCTION_NAMESPACE;
 use crate::model::telemetry::UsageCost;
 
@@ -10,8 +9,6 @@ struct CurrentExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_settings: Option<Arc<str>>,
     phase: ExecutionPhase,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    standalone_native: bool,
     #[serde(default)]
     instruction_revision: Option<u64>,
     workspace: String,
@@ -65,20 +62,16 @@ const fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
-fn prefix_tools(prefix: &[ResponseItem]) -> impl Iterator<Item = &ToolDefinition> {
-    prefix.iter().flat_map(|item| match item {
-        ResponseItem::AdditionalTools { tools, .. } => tools.as_slice(),
-        _ => &[],
-    })
-}
-
 fn prefix_has_code_mode_tools(prefix: &[ResponseItem]) -> bool {
-    prefix_tools(prefix).any(|tool| {
-        matches!(
-            tool,
-            ToolDefinition::Custom { name, .. } | ToolDefinition::Function { name, .. }
-                if matches!(name.as_ref(), "python" | "exec")
-        )
+    prefix.iter().any(|item| match item {
+        ResponseItem::AdditionalTools { tools, .. } => tools.iter().any(|tool| {
+            matches!(
+                tool,
+                ToolDefinition::Custom { name, .. } | ToolDefinition::Function { name, .. }
+                    if matches!(name.as_ref(), "python" | "exec")
+            )
+        }),
+        _ => false,
     })
 }
 
@@ -249,34 +242,14 @@ impl ModelRun {
         let mut history_changed = false;
         let context = self.context_source.session_context();
         let settings = &context.settings;
-        let mode_changed = !crate::sim::mutated(crate::sim::Mutation::LegacyPythonOnlyStaleTools)
-            && settings.python_only.is_some_and(|only| {
-                let is_search =
-                    |tool: &ToolDefinition| matches!(tool, ToolDefinition::WebSearch { .. });
-                let saved_only = prefix_tools(&prefix)
-                    .filter(|tool| !is_search(tool))
-                    .map(ToolDefinition::name)
-                    .eq(["python"]);
-                let mode = codex_web_mode(
-                    session.tools.web_search_enabled(),
-                    &self.config,
-                    restored_model,
-                    settings,
-                );
-                let search_changed = prefix_tools(&prefix).any(is_search)
-                    != (mode == CodexWebMode::NativeResponsesSearch);
-                let standalone_changed =
-                    saved.standalone_native != (mode == CodexWebMode::StandaloneNative);
-                only != saved_only || (only && (search_changed || standalone_changed))
-            });
-        let (history, mut prefix) = if session.tools.is_code_only() || mode_changed {
+        let (history, mut prefix) = if session.tools.is_code_only() {
             let mut history = history;
-            history_changed = session.tools.is_code_only() && clear_code_only_schemas(&mut history);
+            history_changed = clear_code_only_schemas(&mut history);
 
             let mut prefix = prefix;
-            let preserve_saved_tools = !mode_changed
-                && !crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools)
-                && prefix_has_code_mode_tools(&prefix);
+            let preserve_saved_tools =
+                !crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools)
+                    && prefix_has_code_mode_tools(&prefix);
             if !preserve_saved_tools {
                 let tools_at = prefix
                     .iter()
@@ -522,12 +495,6 @@ impl ModelRun {
             host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             phase,
-            standalone_native: codex_web_mode(
-                session.tools.web_search_enabled(),
-                &self.config,
-                self.model,
-                &self.context_source.session_context().settings,
-            ) == CodexWebMode::StandaloneNative,
             instruction_revision: self.instruction_revision,
             workspace: session.workspace.clone(),
             canonical_context: (*session.conversation.canonical_context).clone(),

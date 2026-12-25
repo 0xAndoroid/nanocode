@@ -1196,7 +1196,6 @@ default_table='
 1 canary_fork_transient_claude_transient_fork_persists canary:8 --scenario fork_transient --mutation claude_transient_fork_persists
 1 canary_fork_transient_claude_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation claude_transient_fork_changes_cache_key
 1 canary_fork_transient_codex_transient_fork_persists canary:8 --scenario fork_transient --mutation codex_transient_fork_persists
-1 canary_fork_transient_codex_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation codex_transient_fork_changes_cache_key
 1 canary_fork_transient_gemini_transient_fork_persists canary:8 --scenario fork_transient --mutation gemini_transient_fork_persists
 1 canary_fork_transient_gemini_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation gemini_transient_fork_changes_cache_key
 1 canary_fork_transient_gemini_transient_fork_own_identity canary:8 --scenario fork_transient --mutation gemini_transient_fork_own_identity
@@ -1377,7 +1376,6 @@ default_table='
 1 canary_prompt_cache_codex_continuation_restored_after_image_rewrite canary:8 --scenario prompt_cache --mutation codex_continuation_restored_after_image_rewrite
 1 canary_prompt_cache_codex_tail_splice_discontinues canary:8 --scenario prompt_cache --mutation codex_tail_splice_discontinues
 1 canary_prompt_cache_codex_legacy_restore_splices_live_tools canary:8 --scenario prompt_cache --mutation codex_legacy_restore_splices_live_tools
-1 canary_prompt_cache_codex_legacy_python_only_stale_tools canary:8 --scenario prompt_cache --mutation codex_legacy_python_only_stale_tools
 1 canary_prompt_cache_codex_chat_compaction_rewrites_system canary:8 --scenario prompt_cache --mutation codex_chat_compaction_rewrites_system
 1 canary_prompt_cache_codex_chat_drops_prompt_cache_key canary:8 --scenario prompt_cache --mutation codex_chat_drops_prompt_cache_key
 1 canary_prompt_cache_codex_anthropic_single_message_breakpoint canary:8 --scenario prompt_cache --mutation codex_anthropic_single_message_breakpoint
