@@ -267,10 +267,7 @@ impl ModelRun {
                 nanocode_trace::warn!(%error, "Codex derivative fact write failed");
                 Ok(())
             }
-            cut => {
-                self.wrote_cut |= authoritative && cut.is_ok();
-                cut
-            }
+            cut => cut,
         }
     }
 

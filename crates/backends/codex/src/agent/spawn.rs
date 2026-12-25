@@ -257,21 +257,13 @@ pub(super) fn spawn_agent_driver(
     let events = EventSink::from_publisher(runtime.events());
     shutdown.set_execution_policy_owned(execution.identifies_prompts());
     let initial_model = initial_resume
-        .map(|initial| match initial {
-            InitialResume::Exact(checkpoint) => prepare_resumed_checkpoint(
-                *checkpoint,
+        .map(|initial| {
+            initial.prepared(
                 &spawner.config,
                 &tools,
                 &session_id_text,
                 spawner.context_source.clone(),
-            ),
-            InitialResume::History(resume) => prepare_history_checkpoint(
-                *resume,
-                &spawner.config,
-                &tools,
-                &session_id_text,
-                spawner.context_source.clone(),
-            ),
+            )
         })
         .transpose()?;
     let transport_stats = Arc::new(TransportStats::default());

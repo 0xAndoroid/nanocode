@@ -1062,9 +1062,11 @@ default_table='
 1 canary_codex_compaction_notice_read_as_host canary:8 --scenario codex_compaction --mutation notice_read_as_host
 1 canary_codex_compaction_render_holds_driver canary:8 --scenario codex_compaction --mutation render_holds_driver
 1 canary_codex_compaction_retried_turn_counted canary:8 --scenario codex_compaction --mutation retried_turn_counted
+1 canary_codex_compaction_refused_turn_counted canary:8 --scenario codex_compaction --mutation refused_turn_counted
 1 canary_codex_compaction_routed_prompt_unordered canary:8 --scenario codex_compaction --mutation routed_prompt_unordered
 1 canary_codex_compaction_unresolved_keeps_driver canary:8 --scenario codex_compaction --mutation unresolved_keeps_driver
 1 canary_codex_compaction_failed_turn_keeps_history canary:8 --scenario codex_compaction --mutation failed_turn_keeps_history
+1 canary_codex_compaction_refolded_history_revised canary:8 --scenario codex_compaction --mutation refolded_history_revised
 1 canary_codex_compaction_install_behind_failed_turn canary:8 --scenario codex_compaction --mutation install_behind_failed_turn
 1 canary_codex_compaction_capture_behind_failed_turn canary:8 --scenario codex_compaction --mutation capture_behind_failed_turn
 1 canary_codex_compaction_blocked_install_counts canary:8 --scenario codex_compaction --mutation blocked_install_counts

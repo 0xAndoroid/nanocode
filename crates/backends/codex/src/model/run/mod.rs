@@ -96,7 +96,6 @@ enum Interrupt {
 
 pub(crate) struct ModelRun {
     pub(crate) transient: bool,
-    pub(crate) wrote_cut: bool,
     pub(crate) compactions: Arc<crate::agent::compactions::Compactions>,
     interrupt: Arc<nanocode_sync::Atom<Interrupt>>,
     events: EventSink,
@@ -224,6 +223,10 @@ impl ModelCheckpoint {
 
     pub(crate) fn rekey(&mut self, prompt_cache_key: Arc<str>) {
         self.prompt_cache_key = prompt_cache_key;
+    }
+
+    pub(crate) const fn continue_revision(&mut self, revision: u64) {
+        self.conversation.managed.continue_revision(revision);
     }
 
     pub(crate) fn workspace(&self) -> &str {
@@ -450,7 +453,6 @@ impl ModelRun {
             finish_check: false,
             root: false,
             transient: false,
-            wrote_cut: false,
             compactions,
             interrupt: Arc::default(),
             images: ImageHistory::default(),
@@ -549,7 +551,6 @@ impl ModelRun {
             finish_check: false,
             root: false,
             transient: false,
-            wrote_cut: false,
             compactions,
             interrupt: Arc::default(),
             images: ImageHistory::default(),
@@ -598,6 +599,11 @@ impl ModelRun {
 
     pub(crate) fn set_host_context(&mut self, host_context: Option<Arc<str>>) {
         self.host_context = host_context;
+    }
+
+    pub(crate) fn history_revision(&self) -> Option<u64> {
+        let session = self.session.as_ref()?;
+        Some(session.conversation.managed.history_revision())
     }
 
     pub(crate) fn set_events(&mut self, events: EventSink) {
@@ -797,70 +803,6 @@ impl ModelRun {
         );
         let factory = self.attempt_factory(&tools)?;
         Ok((tools, factory))
-    }
-
-    fn restore_facts_snapshot(
-        &mut self,
-        snapshot: crate::session::SessionSnapshot,
-    ) -> Result<ModelSessionState> {
-        let resume = snapshot.into_resume()?;
-        let prepared = match resume.checkpoint {
-            Some(checkpoint) => prepare_resumed_checkpoint(
-                checkpoint,
-                &self.config,
-                &self.tools,
-                self.events.request_id(),
-                self.context_source.clone(),
-            )?,
-            None => prepare_history_checkpoint(
-                HistoryCheckpoint {
-                    workspace: resume.workspace,
-                    provider_session_id: resume.lineage_id,
-                    canonical_context: resume.canonical_context,
-                    history: resume.history,
-                    client_authored: resume.client_authored,
-                    prompt_cache_key: resume.prompt_cache_key,
-                    context_baseline: resume.context_baseline,
-                    reasoning: resume.reasoning,
-                    context_step: resume.context_step,
-                },
-                &self.config,
-                &self.tools,
-                self.events.request_id(),
-                self.context_source.clone(),
-            )?,
-        };
-        let PreparedCheckpoint {
-            checkpoint,
-            runtime,
-            context_source: _,
-            selected_agents_md,
-        } = prepared;
-        self.active_tools = Some(runtime.control());
-        let factory = ResponsesAttemptFactory::new(
-            RequestProfile::new(
-                checkpoint.provider_session_id.to_string(),
-                checkpoint.prompt_cache_key.to_string(),
-                Arc::clone(&checkpoint.request_prefix),
-            )
-            .with_thread_id(self.events.request_id()),
-            self.events.clone(),
-            Arc::clone(&self.transport_stats),
-        )
-        .with_transport_fallback(&self.transport_fallback);
-        let mut context = ContextState::new(selected_agents_md, checkpoint.context_baseline);
-        context.restore_host_instructions(&checkpoint.conversation.managed, &self.config);
-        Ok(ModelSessionState {
-            workspace: checkpoint.workspace,
-            tools: Arc::new(runtime),
-            host_binding: checkpoint.host_binding,
-            factory,
-            prefix_settings: checkpoint.prefix_settings,
-            conversation: checkpoint.conversation,
-            context,
-            preserve_inherited_delta: checkpoint.preserve_inherited_delta,
-            sent_prefix: checkpoint.sent_prefix,
-        })
     }
 
     fn empty_session(&mut self, requested_workspace: Option<&str>) -> Result<ModelSessionState> {

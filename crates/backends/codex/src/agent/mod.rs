@@ -92,6 +92,23 @@ impl InitialResume {
         )
     }
 
+    fn prepared(
+        self,
+        config: &ModelConfig,
+        tools: &Tools,
+        session_id: &str,
+        context_source: ContextSource,
+    ) -> Result<PreparedCheckpoint> {
+        match self {
+            Self::Exact(checkpoint) => {
+                prepare_resumed_checkpoint(*checkpoint, config, tools, session_id, context_source)
+            }
+            Self::History(resume) => {
+                prepare_history_checkpoint(*resume, config, tools, session_id, context_source)
+            }
+        }
+    }
+
     fn rekeyed(self, prompt_cache_key: Arc<str>) -> Self {
         match self {
             Self::Exact(mut checkpoint) => {

@@ -827,15 +827,6 @@ impl AgentDriver {
                     .or_else(|| execution_operation.as_deref().map(Arc::from)),
             );
             turn_index += 1;
-            let continued = recovered_operation
-                && !crate::sim::mutated(crate::sim::Mutation::RetriedTurnCounted)
-                && logical_owner
-                    .as_deref()
-                    .is_some_and(|owner| execution_operation.as_deref() == Some(owner));
-            if !continued {
-                logical_turn_index = logical_turn_index.saturating_add(1);
-            }
-            logical_owner = execution_operation.as_deref().map(str::to_owned);
             let prompt_content = nanocode_trace::enabled!(
                 target: "nanocode",
                 nanocode_trace::Level::INFO
@@ -897,6 +888,9 @@ impl AgentDriver {
             let retained_steers = match begun {
                 Ok(steers) => steers,
                 Err(error) => {
+                    if crate::sim::mutated(crate::sim::Mutation::RefusedTurnCounted) {
+                        logical_owner.clone_from(&execution_operation);
+                    }
                     if let Some(operation_id) = &execution_operation {
                         self.execution.release_claim(operation_id).await;
                     }
@@ -935,6 +929,15 @@ impl AgentDriver {
                     continue;
                 }
             };
+            let continued = recovered_operation
+                && !crate::sim::mutated(crate::sim::Mutation::RetriedTurnCounted)
+                && logical_owner
+                    .as_deref()
+                    .is_some_and(|owner| execution_operation.as_deref() == Some(owner));
+            if !continued {
+                logical_turn_index = logical_turn_index.saturating_add(1);
+            }
+            logical_owner = execution_operation.as_deref().map(str::to_owned);
             let execution_base_checkpoint = execution_operation
                 .as_ref()
                 .map(|_| latest_fork_checkpoint.clone());
@@ -1748,21 +1751,56 @@ impl AgentDriver {
             {
                 shutdown_failures.push(error.to_string());
             }
-            let mut undone_cut = false;
+            let mut reopen_after_turn =
+                requires_reopen_after_turn(provider_requires_stop, &outcome);
             if outcome.is_err()
                 && !terminal_failure_committed
-                && let Some(base_checkpoint) = execution_base_checkpoint
+                && let (Some(base_checkpoint), Some(operation)) =
+                    (execution_base_checkpoint, &execution_operation)
             {
-                undone_cut = model.wrote_cut
-                    && !crate::sim::mutated(crate::sim::Mutation::FailedTurnKeepsHistory);
-                latest_fork_checkpoint = base_checkpoint.clone();
-                *model = model_from_checkpoint(
+                let refolded = match intake.is_open() && !reopen_after_turn {
+                    true => {
+                        refolded(
+                            &self.execution,
+                            operation,
+                            &self.spawner,
+                            &self.tools,
+                            &session_id,
+                            model.history_revision(),
+                        )
+                        .await
+                    }
+                    false => Ok(None),
+                };
+                let prepared = refolded.unwrap_or_else(|error| {
+                    nanocode_trace::error!(%error, "a failed Codex turn did not fold");
+                    reopen_after_turn = true;
+                    None
+                });
+                latest_fork_checkpoint = match &prepared {
+                    Some(prepared) => Some(Arc::new(CommittedSession::new(
+                        Arc::clone(&self.spawner.lineage_id),
+                        thread_model,
+                        default_thinking,
+                        default_service_tier,
+                        self.spawner.config.reasoning_mode,
+                        prepared.checkpoint.clone(),
+                    ))),
+                    None => base_checkpoint,
+                };
+                *model = model_from_prepared(
                     &self.events,
                     &self.transport_stats,
                     &self.tools,
                     &self.spawner,
                     &prompt_cache,
-                    base_checkpoint.as_deref(),
+                    prepared.or_else(|| {
+                        prepared_base(
+                            latest_fork_checkpoint.as_deref(),
+                            &self.spawner,
+                            &self.tools,
+                        )
+                    }),
                     &self.compactions,
                 );
             }
@@ -1781,8 +1819,6 @@ impl AgentDriver {
                 "otel.status_code",
                 if outcome.is_ok() { "OK" } else { "ERROR" },
             );
-            let reopen_after_turn =
-                undone_cut || requires_reopen_after_turn(provider_requires_stop, &outcome);
             if intake.is_open() && reopen_after_turn {
                 begin_shutdown(
                     &mut self.commands,
@@ -2045,6 +2081,47 @@ async fn commit_developer_message(
     Ok(Some(checkpoint))
 }
 
+async fn refolded(
+    execution: &Execution,
+    operation: &str,
+    spawner: &BranchSpawner,
+    tools: &Tools,
+    session_id: &str,
+    revision: Option<u64>,
+) -> Result<Option<PreparedCheckpoint>> {
+    let snapshot = execution.refold(operation).await?;
+    let Some(snapshot) =
+        snapshot.filter(|_| !crate::sim::mutated(crate::sim::Mutation::FailedTurnKeepsHistory))
+    else {
+        return Ok(None);
+    };
+    let mut prepared = InitialResume::from_resume(snapshot.into_resume()?).prepared(
+        &spawner.config,
+        tools,
+        session_id,
+        spawner.context_source.clone(),
+    )?;
+    if let Some(revision) =
+        revision.filter(|_| !crate::sim::mutated(crate::sim::Mutation::RefoldedHistoryRevised))
+    {
+        prepared.checkpoint.continue_revision(revision);
+    }
+    Ok(Some(prepared))
+}
+
+fn prepared_base(
+    checkpoint: Option<&CommittedSession>,
+    spawner: &BranchSpawner,
+    tools: &Tools,
+) -> Option<PreparedCheckpoint> {
+    Some(prepare_checkpoint(
+        checkpoint?.model().clone(),
+        &spawner.config,
+        tools,
+        spawner.context_source.clone(),
+    ))
+}
+
 fn model_from_checkpoint(
     events: &EventSink,
     transport_stats: &Arc<TransportStats>,
@@ -2054,14 +2131,28 @@ fn model_from_checkpoint(
     checkpoint: Option<&CommittedSession>,
     compactions: &Arc<Compactions>,
 ) -> ModelRun {
+    model_from_prepared(
+        events,
+        transport_stats,
+        tools,
+        spawner,
+        prompt_cache,
+        prepared_base(checkpoint, spawner, tools),
+        compactions,
+    )
+}
+
+fn model_from_prepared(
+    events: &EventSink,
+    transport_stats: &Arc<TransportStats>,
+    tools: &Tools,
+    spawner: &BranchSpawner,
+    prompt_cache: &ModelPromptCache,
+    prepared: Option<PreparedCheckpoint>,
+    compactions: &Arc<Compactions>,
+) -> ModelRun {
     let client = (spawner.service_factory)(Arc::clone(&spawner.config));
-    let mut model = if let Some(checkpoint) = checkpoint {
-        let prepared = prepare_checkpoint(
-            checkpoint.model().clone(),
-            &spawner.config,
-            tools,
-            spawner.context_source.clone(),
-        );
+    let mut model = if let Some(prepared) = prepared {
         ModelRun::from_checkpoint(
             events.clone(),
             Arc::clone(&spawner.config),

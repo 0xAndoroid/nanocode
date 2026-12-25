@@ -170,7 +170,6 @@ impl ModelRun {
         execution_steps: Option<ExecutionSteps>,
     ) -> Result<ModelTurnEnd> {
         self.execution_steps = execution_steps;
-        self.wrote_cut = false;
         self.instruction_revision = task.instruction_revision();
         self.thinking = thinking;
         self.service_tier = service_tier;

@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use nanocode_agent_core::backend::ChildJournal;
 use nanocode_agent_core::compaction::InstalledCompaction;
@@ -29,12 +35,6 @@ use super::{
     fold::{OpenRound, RoundStep},
     raw, steers,
 };
-
-#[derive(serde::Deserialize, serde::Serialize)]
-pub(crate) struct FactsContinuation {
-    pub(crate) snapshot: SessionSnapshot,
-    pub(crate) model_calls: u32,
-}
 
 struct Resumed {
     snapshot: SessionSnapshot,
@@ -324,7 +324,7 @@ async fn opened(
         logical_turn,
         last_compaction,
         round: SwapOption::from_pointee(steps),
-        in_process: nanocode_sync::Slot::new(None),
+        model_calls: AtomicU32::new(0),
         pending: nanocode_sync::Slot::new(Some(steers)),
         explicit_prompt_cache_key,
         pinned_settings,
@@ -411,7 +411,7 @@ struct FactsExecution {
     logical_turn: (u64, Option<String>),
     last_compaction: Option<InstalledCompaction>,
     round: SwapOption<BTreeMap<String, RoundStep>>,
-    in_process: nanocode_sync::Slot<(String, FactsContinuation)>,
+    model_calls: AtomicU32,
     journal: DurableExecution,
     pending: nanocode_sync::Slot<Vec<(String, String, u32)>>,
     explicit_prompt_cache_key: Option<String>,
@@ -493,21 +493,16 @@ impl FactsExecution {
         Ok(completed)
     }
 
-    async fn stage_retry(&self, operation_id: &str) -> AgentResult<bool> {
-        if crate::sim::mutated(crate::sim::Mutation::FactsResumeExecutes) {
-            return Ok(false);
-        }
+    async fn refolded(&self, operation_id: &str) -> AgentResult<Option<SessionSnapshot>> {
         let state_id = self.state_id.clone();
         let Some(resumed) = self
             .facts
             .read(move |fold| resumed(fold, &state_id))
             .await??
+            .filter(|resumed| resumed.open.as_deref() == Some(operation_id))
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        if resumed.open.as_deref() != Some(operation_id) {
-            return Ok(false);
-        }
         let completed = self.completed_model_calls(operation_id).await?;
         let model_calls = match resumed.round {
             Some(round) => {
@@ -521,15 +516,21 @@ impl FactsExecution {
                 completed
             }
         };
+        self.model_calls.store(model_calls, Ordering::Release);
         self.open.store(Some(Arc::new(operation_id.to_owned())));
-        drop(self.in_process.put((
-            operation_id.to_owned(),
-            FactsContinuation {
-                snapshot: resumed.snapshot,
-                model_calls,
-            },
-        )));
-        Ok(true)
+        Ok(Some(resumed.snapshot))
+    }
+
+    async fn admission(
+        &self,
+        operation_id: &str,
+        input_json: String,
+    ) -> AgentResult<ExecutionAdmission> {
+        self.admitted(operation_id.to_owned(), input_json).await?;
+        Ok(match self.resumes(operation_id) {
+            true => ExecutionAdmission::Resume,
+            false => ExecutionAdmission::Execute,
+        })
     }
 
     async fn pend(&self, operation_id: &str) -> AgentResult<()> {
@@ -637,16 +638,7 @@ impl ExecutionPolicy for FactsExecution {
         operation_id: String,
         input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<ExecutionAdmission>> {
-        Box::pin(async move {
-            let admission = self.admitted(operation_id.clone(), input_json).await?;
-            if self.resumes(&operation_id) {
-                return Ok(ExecutionAdmission::Resume);
-            }
-            if matches!(admission, Admission::Pending) && self.stage_retry(&operation_id).await? {
-                return Ok(ExecutionAdmission::Resume);
-            }
-            Ok(ExecutionAdmission::Execute)
-        })
+        Box::pin(async move { self.admission(&operation_id, input_json).await })
     }
 
     fn admit_automatic<'a>(
@@ -655,25 +647,20 @@ impl ExecutionPolicy for FactsExecution {
         input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<(String, ExecutionAdmission)>> {
         Box::pin(async move {
-            self.admitted(candidate_operation_id.clone(), input_json)
-                .await?;
-            Ok((candidate_operation_id, ExecutionAdmission::Execute))
+            let admission = self.admission(&candidate_operation_id, input_json).await?;
+            Ok((candidate_operation_id, admission))
         })
     }
 
+    fn refold<'a>(
+        &'a self,
+        operation_id: String,
+    ) -> ExecutionFuture<'a, AgentResult<Option<SessionSnapshot>>> {
+        Box::pin(async move { self.refolded(&operation_id).await })
+    }
+
     fn release<'a>(&'a self, operation_id: String) -> ExecutionFuture<'a, ()> {
-        Box::pin(async move {
-            match self.in_process.take() {
-                Some((id, _)) if id == operation_id => {
-                    self.open.store(None);
-                    self.round.store(None);
-                    let _ = self.facts.take_replay();
-                }
-                Some(other) => drop(self.in_process.put(other)),
-                None => {}
-            }
-            self.journal.release(operation_id).await;
-        })
+        self.journal.release(operation_id)
     }
 
     fn cancel<'a>(
@@ -830,18 +817,8 @@ impl ExecutionPolicy for FactsExecution {
                 return Ok(None);
             }
             self.open.store(None);
-            let state_json = match self.in_process.take() {
-                Some((id, continuation)) if id == operation_id => {
-                    serde_json::to_string(&continuation).map_err(NanocodeError::ExecutionPayload)?
-                }
-                Some(other) => {
-                    drop(self.in_process.put(other));
-                    String::new()
-                }
-                None => String::new(),
-            };
             Ok(Some(ExecutionContinuation {
-                state_json,
+                state_json: self.model_calls.swap(0, Ordering::AcqRel).to_string(),
                 history: Vec::new(),
                 prefix: Vec::new(),
             }))

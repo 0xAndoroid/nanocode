@@ -175,6 +175,14 @@ pub trait ExecutionPolicy: Send + Sync {
         input_json: String,
     ) -> ExecutionFuture<'a, Result<(String, ExecutionAdmission)>>;
 
+    #[doc(hidden)]
+    fn refold<'a>(
+        &'a self,
+        _operation_id: String,
+    ) -> ExecutionFuture<'a, Result<Option<SessionSnapshot>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn release<'a>(&'a self, operation_id: String) -> ExecutionFuture<'a, ()>;
 
     fn cancel<'a>(
@@ -664,6 +672,13 @@ impl Execution {
         Ok((operation_id, map_admission(admission)))
     }
 
+    pub(crate) async fn refold(&self, operation_id: &str) -> Result<Option<SessionSnapshot>> {
+        match &self.policy {
+            Some(policy) => policy.refold(operation_id.to_owned()).await,
+            None => Ok(None),
+        }
+    }
+
     pub(crate) async fn release_claim(&self, operation_id: &str) {
         if let Some(policy) = &self.policy {
             policy.release(operation_id.to_owned()).await;
@@ -963,19 +978,11 @@ impl ExecutionSteps {
         self.policy.facts()
     }
 
-    pub(crate) async fn facts_continuation(
-        &self,
-    ) -> Result<Option<Option<crate::durability::FactsContinuation>>> {
+    pub(crate) async fn facts_continuation(&self) -> Result<Option<u32>> {
         self.policy
             .continuation(self.operation_id.clone())
             .await?
-            .map(|saved| {
-                if saved.state_json.is_empty() {
-                    Ok(None)
-                } else {
-                    decode(&saved.state_json).map(Some)
-                }
-            })
+            .map(|saved| decode(&saved.state_json))
             .transpose()
     }
 

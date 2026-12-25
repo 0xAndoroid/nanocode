@@ -159,9 +159,11 @@ mutations! {
     NoticeReadAsHost => "notice_read_as_host", codex;
     RenderHoldsDriver => "render_holds_driver", codex;
     RetriedTurnCounted => "retried_turn_counted", codex;
+    RefusedTurnCounted => "refused_turn_counted", codex;
     RoutedPromptUnordered => "routed_prompt_unordered", codex;
     UnresolvedKeepsDriver => "unresolved_keeps_driver", codex;
     FailedTurnKeepsHistory => "failed_turn_keeps_history", codex;
+    RefoldedHistoryRevised => "refolded_history_revised", codex;
     InstallBehindFailedTurn => "install_behind_failed_turn", codex;
     CaptureBehindFailedTurn => "capture_behind_failed_turn", codex;
     BlockedInstallCounts => "blocked_install_counts", codex;
@@ -2379,11 +2381,22 @@ async fn unanswered_install(during_turn: bool) -> Result<(), String> {
     reopened.close().await
 }
 
-async fn failed_after_install(tools: bool) -> Result<(), String> {
+async fn failed_turn_folds(tools: bool, compacts: bool) -> Result<(), String> {
     let mut session = Session::started(Open::default()).await?;
-    let held = Render::held(RENDERED);
-    let ticket = session.begin(Some(&held)).await?;
-    held.asked().await;
+    session
+        .agent
+        .set_auto_compact_token_limit(Some(TRIGGER))
+        .await
+        .map_err(failed("trigger"))?;
+    let mut ticket = None;
+    if compacts {
+        let held = Render::held(RENDERED);
+        ticket = Some((session.begin(Some(&held)).await?, held));
+        if let Some((_, held)) = &ticket {
+            held.asked().await;
+        }
+        session.open.instructions = RENDERED;
+    }
     session.wire.hold_tool.store(tools, Ordering::Release);
     session.wire.failing.store(!tools, Ordering::Release);
     let text = if tools {
@@ -2392,8 +2405,10 @@ async fn failed_after_install(tools: bool) -> Result<(), String> {
         "mark-failed"
     };
     let turn = session.prompt(text, "mark-failed").await?;
-    nanocode_platform::sleep(SETTLED).await;
-    held.answer();
+    if let Some((_, held)) = &ticket {
+        nanocode_platform::sleep(SETTLED).await;
+        held.answer();
+    }
     if tools {
         until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
         session.wire.failing.store(true, Ordering::Release);
@@ -2405,33 +2420,88 @@ async fn failed_after_install(tools: bool) -> Result<(), String> {
             result.final_message()
         ));
     }
-    installed(&*ticket.receipt().await)?;
+    if let Some((ticket, _)) = &ticket {
+        installed(&*ticket.receipt().await)?;
+    }
     session.wire.failing.store(false, Ordering::Release);
     session.flushed().await?;
-    session.open.instructions = RENDERED;
+    let refused = session.wire.last_turn();
     let reopened = session.copied().await?;
+    session
+        .agent
+        .set_thinking(Thinking::High)
+        .await
+        .map_err(failed("effort after a failed turn"))?;
+    let budget = session
+        .agent
+        .context_budget()
+        .await
+        .map_err(failed("budget after a failed turn"))?;
+    if budget.trigger != Some(TRIGGER) {
+        return Err(format!("a failed turn left the budget {budget:?}"));
+    }
+    let mut held = Vec::new();
+    for session in [&session, &reopened] {
+        let context = session.agent.context().await.map_err(failed("context"))?;
+        held.push(serde_json::to_string(context.history()).map_err(failed("encode the context"))?);
+    }
+    if held[0] != held[1] {
+        return Err(format!(
+            "after a failed turn the session holds {}, reopened {}",
+            held[0], held[1]
+        ));
+    }
+    if let Ok(answer) = session.ask("mark-other").await {
+        return Err(format!("a prompt behind a failed turn answered {answer}"));
+    }
+    let asked = session.wire.requests();
     session.ask(text).await?;
     reopened.ask(text).await?;
-    for sent in [session.wire.last_turn(), reopened.wire.last_turn()] {
-        ordered(
-            &sent,
-            &["mark-old", "mark-cut", SUMMARY_FIRST, "mark-failed"],
-            &["answer-"],
-        )?;
-        if sent.conversation().matches(RESULT).count() != if tools { 2 } else { 0 } {
-            return Err(format!(
-                "the turn sent again lost a result: {}",
-                shown(&sent)
-            ));
-        }
+    let sent = session.wire.last_turn();
+    if session.wire.requests() != asked + 1 {
+        return Err(format!(
+            "a turn sent again asked {} times",
+            session.wire.requests() - asked
+        ));
     }
+    same("a turn sent again", &refused, &sent)?;
+    same(
+        "a turn sent again and reopened",
+        &sent,
+        &reopened.wire.last_turn(),
+    )?;
+    let kept: &[&str] = match compacts {
+        true => &["mark-old", "mark-cut", SUMMARY_FIRST, "mark-failed"],
+        false => &["mark-old", "mark-cut", "mark-failed"],
+    };
+    ordered(&sent, kept, if compacts { &["answer-"] } else { &[] })?;
+    instructed("a turn sent again", &sent, session.open.instructions)?;
+    if sent.conversation().matches(RESULT).count() != if tools { 2 } else { 0 } {
+        return Err(format!(
+            "the turn sent again lost a result: {}",
+            shown(&sent)
+        ));
+    }
+    session.ask("mark-other").await?;
+    instructed(
+        "the turn behind a turn sent again",
+        &session.wire.last_turn(),
+        session.open.instructions,
+    )?;
+    session.same_when_reopened().await?;
     reopened.close().await?;
     session.close().await
 }
 
-async fn turn_behind_failed_install() -> Result<(), String> {
-    let session = Session::started(Open::default()).await?;
-    let ticket = session.begin_held().await?;
+async fn turn_behind_failed(compacts: bool) -> Result<(), String> {
+    let mut session = Session::started(Open::default()).await?;
+    let mut ticket = None;
+    if compacts {
+        let asked = session.wire.asked_summaries();
+        session.wire.hold_summary(asked);
+        ticket = Some(session.begin(Some(&Render::now(RENDERED))).await?);
+        session.open.instructions = RENDERED;
+    }
     session.wire.hold_tool.store(true, Ordering::Release);
     let turn = session.prompt("mark-failed TOOLS", "mark-failed").await?;
     until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
@@ -2444,16 +2514,163 @@ async fn turn_behind_failed_install() -> Result<(), String> {
             result.final_message()
         ));
     }
-    installed(&*ticket.receipt().await)?;
+    if let Some(ticket) = ticket {
+        installed(&*ticket.receipt().await)?;
+    }
     session.wire.failing.store(false, Ordering::Release);
     session.flushed().await?;
     let reopened = session.copied().await?;
-    session.ask(NEXT).await?;
-    reopened.ask(NEXT).await?;
+    if let Ok(answer) = session.ask(NEXT).await {
+        return Err(format!("a prompt behind a failed turn answered {answer}"));
+    }
+    for session in [&session, &reopened] {
+        let asked = session.wire.requests();
+        session
+            .runtime
+            .prepare_serial_turn_with_status(&session.agent, NEXT)
+            .await
+            .map_err(failed("prepare the next turn"))?;
+        session.ask(NEXT).await?;
+        if session.wire.requests() != asked + 1 {
+            return Err("the turn behind a failed one ran it again".to_owned());
+        }
+    }
     let (live, stored) = (session.wire.last_turn(), reopened.wire.last_turn());
     same("the turn behind a failed one", &live, &stored)?;
-    ordered(&live, &[SUMMARY_FIRST, "mark-failed", NEXT], &["answer-1."])?;
+    instructed(
+        "the turn behind a failed one",
+        &live,
+        session.open.instructions,
+    )?;
+    match compacts {
+        true => ordered(&live, &[SUMMARY_FIRST, "mark-failed", NEXT], &["answer-1."])?,
+        false => ordered(&live, &["mark-cut", "mark-failed", NEXT], &[])?,
+    }
     reopened.close().await?;
+    session.close().await
+}
+
+async fn noted_behind_failure() -> Result<(), String> {
+    let session = Session::started(Open::default()).await?;
+    session.wire.hold_tool.store(true, Ordering::Release);
+    let turn = session.prompt("mark-failed TOOLS", "mark-failed").await?;
+    until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
+    session.wire.failing.store(true, Ordering::Release);
+    session.wire.hold_tool.store(false, Ordering::Release);
+    if let Ok(result) = turn.result().await {
+        return Err(format!(
+            "a turn the provider failed answered {}",
+            result.final_message()
+        ));
+    }
+    session.wire.failing.store(false, Ordering::Release);
+    session.flushed().await?;
+    let reopened = session.copied().await?;
+    for session in [&session, &reopened] {
+        within(
+            "a note behind a failed turn",
+            session.agent.append_developer_message("mark-note"),
+        )
+        .await?
+        .map_err(failed("note"))?;
+        session.ask("mark-failed TOOLS").await?;
+        ordered(
+            &session.wire.last_turn(),
+            &["mark-failed", "mark-note"],
+            &[],
+        )?;
+    }
+    same(
+        "a turn sent again behind a note",
+        &session.wire.last_turn(),
+        &reopened.wire.last_turn(),
+    )?;
+    reopened.close().await?;
+    session.close().await
+}
+
+async fn kept_across_failure(compacts: bool) -> Result<(), String> {
+    let session = Session::started(Open::default()).await?;
+    let first = match compacts {
+        true => {
+            let ticket = session.begin_held().await?;
+            session.release_summary().await;
+            Some(ticket)
+        }
+        false => None,
+    };
+    session.wire.hold_tool.store(true, Ordering::Release);
+    let turn = session.prompt("mark-failed TOOLS", "mark-failed").await?;
+    until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
+    if let Some(first) = first {
+        installed(&*first.receipt().await)?;
+    }
+    turn.steer("mark-plain")
+        .await
+        .map_err(failed("plain steer"))?;
+    turn.steer_with_id("steer-1".to_owned(), "mark-named")
+        .await
+        .map_err(failed("named steer"))?;
+    let ticket = session.begin_held().await?;
+    session.wire.failing.store(true, Ordering::Release);
+    session.wire.hold_tool.store(false, Ordering::Release);
+    if let Ok(result) = turn.result().await {
+        return Err(format!(
+            "a turn the provider failed answered {}",
+            result.final_message()
+        ));
+    }
+    session.wire.failing.store(false, Ordering::Release);
+    session.ask("mark-failed TOOLS").await?;
+    let sent = session.wire.last_turn();
+    ordered(&sent, &["mark-failed", "mark-plain", "mark-named"], &[])?;
+    session.release_summary().await;
+    installed(&*within("a summary behind a failed turn", ticket.receipt()).await?)?;
+    session.same_when_reopened().await?;
+    session.close().await
+}
+
+async fn queued_behind_failed(compacts: bool) -> Result<(), String> {
+    let session = Session::started(Open::default()).await?;
+    let ticket = match compacts {
+        true => Some(session.begin_held().await?),
+        false => None,
+    };
+    session.wire.hold_tool.store(true, Ordering::Release);
+    let turn = session.prompt("mark-failed TOOLS", "mark-failed").await?;
+    until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
+    let queued = session.prompt("mark-queued", "mark-queued").await?;
+    if compacts {
+        session.release_summary().await;
+    }
+    session.wire.failing.store(true, Ordering::Release);
+    session.wire.hold_tool.store(false, Ordering::Release);
+    for turn in [turn, queued] {
+        if let Ok(result) = turn.result().await {
+            return Err(format!(
+                "a turn the provider failed answered {}",
+                result.final_message()
+            ));
+        }
+    }
+    session.wire.failing.store(false, Ordering::Release);
+    if let Some(ticket) = ticket {
+        installed(&*ticket.receipt().await)?;
+    }
+    session.flushed().await?;
+    let refused = session.wire.last_turn();
+    let reopened = session.copied().await?;
+    for text in ["mark-failed TOOLS", "mark-queued"] {
+        session.ask(text).await?;
+        reopened.ask(text).await?;
+        let sent = session.wire.last_turn();
+        if text != "mark-queued" {
+            same("a turn sent again", &refused, &sent)?;
+        }
+        same(text, &sent, &reopened.wire.last_turn())?;
+    }
+    reopened.close().await?;
+    session.same_when_reopened().await?;
     session.close().await
 }
 
@@ -3200,15 +3417,38 @@ const CASES: &[Case] = &[
     ("unanswered install in a turn", || {
         Box::pin(unanswered_install(true))
     }),
+    ("failed turn", || Box::pin(failed_turn_folds(false, false))),
+    ("failed tool turn", || {
+        Box::pin(failed_turn_folds(true, false))
+    }),
     ("failed turn behind an install", || {
-        Box::pin(failed_after_install(false))
+        Box::pin(failed_turn_folds(false, true))
     }),
     ("failed tool turn behind an install", || {
-        Box::pin(failed_after_install(true))
+        Box::pin(failed_turn_folds(true, true))
+    }),
+    ("another turn behind a failed one", || {
+        Box::pin(turn_behind_failed(false))
     }),
     ("another turn behind a failed one with an install", || {
-        Box::pin(turn_behind_failed_install())
+        Box::pin(turn_behind_failed(true))
     }),
+    ("queued behind a failed turn", || {
+        Box::pin(queued_behind_failed(false))
+    }),
+    ("queued behind a failed turn with an install", || {
+        Box::pin(queued_behind_failed(true))
+    }),
+    ("note behind a failed turn", || {
+        Box::pin(noted_behind_failure())
+    }),
+    ("steers and a summary across a failed turn", || {
+        Box::pin(kept_across_failure(false))
+    }),
+    (
+        "steers and a summary across a failed turn with an install",
+        || Box::pin(kept_across_failure(true)),
+    ),
     ("threshold behind a failed turn", || {
         Box::pin(overtaken_threshold())
     }),

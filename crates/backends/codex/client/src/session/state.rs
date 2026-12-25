@@ -630,6 +630,13 @@ impl ManagedSessionState {
     pub const fn history_revision(&self) -> u64 {
         self.history_revision
     }
+
+    #[doc(hidden)]
+    pub const fn continue_revision(&mut self, revision: u64) {
+        if self.history_revision == 0 {
+            self.history_revision = revision;
+        }
+    }
 }
 
 #[doc(hidden)]
