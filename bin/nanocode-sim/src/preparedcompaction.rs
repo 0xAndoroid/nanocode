@@ -17,7 +17,9 @@ use nanocode::{
     compaction::{CompactionReceipt, CompactionTicket},
 };
 use nanocode_agent::gate_log_sim::Mutation as TurnLog;
-use nanocode_agent_core::{CompactionRefusal, backend::sim::Mutation as Engine};
+use nanocode_agent_core::{
+    CompactionRefusal, ExecutionPolicyDisposition, backend::sim::Mutation as Engine,
+};
 use nanocode_durability_core::{FactLog, Folded, RewindError, sim::Mutation as Facts};
 use nanocode_platform::sleep;
 use nanocode_types_core::events::AgentEventKind;
@@ -2081,6 +2083,18 @@ fn unresolved(seed: u64) -> Checked<u64> {
             require(stopped(&session).await, || {
                 "the session runs on after an unresolved install".to_owned()
             })?;
+            let begun = session.agent.begin_compaction(None).await;
+            require(
+                begun.as_ref().is_err_and(|error| {
+                    error.execution_policy_disposition() == Some(ExecutionPolicyDisposition::Reopen)
+                }),
+                || {
+                    format!(
+                        "after an unresolved install a host compaction is refused with {:?}",
+                        begun.err()
+                    )
+                },
+            )?;
             gates.lost.store(false, Ordering::Release);
             session.turn("p1", "").await?;
             session.close().await

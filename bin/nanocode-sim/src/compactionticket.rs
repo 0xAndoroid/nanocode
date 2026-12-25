@@ -180,6 +180,8 @@ struct Mock {
     latency: Atom<Option<Duration>>,
     provider_fails: Atom<bool>,
     commit_unresolved: Atom<bool>,
+    stopped: Atom<bool>,
+    capture_takes: Atom<Option<Duration>>,
     idle_refused: Atom<Option<fn() -> NanocodeError>>,
     paid: AtomicU64,
     installed: Atom<Vec<Arc<Installed>>>,
@@ -226,6 +228,8 @@ impl Mock {
             latency: Atom::new(None),
             provider_fails: Atom::new(false),
             commit_unresolved: Atom::new(false),
+            stopped: Atom::new(false),
+            capture_takes: Atom::new(None),
             idle_refused: Atom::new(None),
             paid: AtomicU64::new(0),
             installed: Atom::new(Vec::new()),
@@ -326,6 +330,12 @@ impl PreparedCompaction for Mock {
 
     fn capture_last_boundary(self: Arc<Self>) -> BackendFuture<Result<Option<Captured<Self>>>> {
         Box::pin(async move {
+            if let Some(takes) = *self.capture_takes.get() {
+                sleep(takes).await;
+            }
+            if *self.stopped.get() {
+                return Err(NanocodeError::AgentStopped);
+            }
             Ok(self
                 .resting
                 .read(|resting| resting.as_ref().and_then(|items| self.captured(items))))
@@ -411,6 +421,9 @@ impl PreparedCompaction for Mock {
                     .await
                     .map(drop),
             };
+            if installed.as_ref().is_err_and(reopens) {
+                self.stopped.set(true);
+            }
             self.rest(items);
             installed
         })
@@ -1038,12 +1051,23 @@ async fn unresolved_install() -> Checked {
         mock.answer.fire();
         if overflow {
             let mut items = mock.lend().await;
-            let lost = Round::default()
-                .overflow(&mock, &mut Live(&mut items), std::future::pending())
-                .await;
+            mock.capture_takes.set(Some(WAIT));
+            let lose = async {
+                let lost = Round::default()
+                    .overflow(&mock, &mut Live(&mut items), std::future::pending())
+                    .await;
+                mock.stopped.set(true);
+                lost
+            };
+            let (beside, lost) = nanocode_sync::join!(mock.refused(), lose);
+            mock.capture_takes.set(None);
             mock.rest(items);
             expect(lost.is_err(), || {
                 "a lost overflow commit was reported as done".to_owned()
+            })?;
+            let beside = beside?;
+            expect(reopens(&beside), || {
+                format!("a host that asked beside a lost commit was refused with {beside}")
             })?;
         } else {
             settled(&mock.begin().await?, "unresolved", true).await?;

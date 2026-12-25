@@ -647,19 +647,22 @@ impl<B: PreparedCompaction> Clone for Standing<B> {
 }
 
 impl<B: PreparedCompaction> Standing<B> {
-    fn claim(&mut self, phase: Phase<B>) -> Result<()> {
+    fn vacant(&self) -> Result<()> {
         if let Some(closed) = &self.closed {
             return Err(closed.refusal());
         }
         match &self.phase {
-            Phase::Idle => {
-                self.phase = phase;
-                Ok(())
-            }
+            Phase::Idle => Ok(()),
             Phase::Preparing(_) | Phase::Ready(..) | Phase::Installing(_) => Err(
                 NanocodeError::CompactionRefused(CompactionRefusal::TicketOpen),
             ),
         }
+    }
+
+    fn claim(&mut self, phase: Phase<B>) -> Result<()> {
+        self.vacant()?;
+        self.phase = phase;
+        Ok(())
     }
 }
 
@@ -1485,7 +1488,12 @@ async fn begin_host<B: PreparedCompaction>(
     backend: &Arc<B>,
     focus: Option<String>,
 ) -> Result<Option<CompactionTicket>> {
-    let Some(captured) = Arc::clone(backend).capture_last_boundary().await? else {
+    let vacant = || backend.compactor().standing.read(Standing::vacant);
+    vacant()?;
+    let captured = Arc::clone(backend).capture_last_boundary().await;
+    // A turn's install can end unresolved during the capture, and the stopped driver hides that.
+    vacant()?;
+    let Some(captured) = captured? else {
         return Ok(None);
     };
     Compactor::begin(backend, CompactionTrigger::Host, captured, focus).map(Some)
