@@ -1206,6 +1206,7 @@ impl AgentDriver {
                                 cancel_on_admission,
                                 parent,
                                 events,
+                                begun,
                                 turn_result,
                                 route_result,
                             }) => {
@@ -1247,15 +1248,15 @@ impl AgentDriver {
                                 };
                                 if matches!(outcome, Err(NanocodeError::TurnNotSteerable)) {
                                     let mut reopen = false;
-                                    let routed = Box::pin(accept_idle_route(
+                                    let routed = execution.beside(Box::pin(accept_idle_route(
                                         &self.execution,
                                         &self.checkpoints,
                                         latest_fork_checkpoint.as_ref(),
                                         &self.spawner.config,
                                         default_thinking,
-                                        Command::RoutePrompt { key: route_key, prompt, request_id, cancel_on_admission, parent, events, turn_result, route_result },
+                                        Command::RoutePrompt { key: route_key, prompt, request_id, cancel_on_admission, parent, events, begun, turn_result, route_result },
                                         &mut reopen,
-                                    ))
+                                    )))
                                     .await;
                                     if let Some(Command::Prompt { key, prompt, execution_operation, cancel_on_admission, parent, events, result, .. }) = routed {
                                         queued_turns.push_back(queued_prompt(
@@ -2349,6 +2350,28 @@ async fn accept_execution_command(
     }
 }
 
+async fn begin_routed(
+    begun: Option<nanocode_agent_core::backend::TurnBegun>,
+    execution: &Execution,
+    events: &EventSink,
+    prompt: &Prompt,
+    operation: Option<&str>,
+) -> Result<()> {
+    if let Some(begun) = begun {
+        if crate::sim::mutated(crate::sim::Mutation::RoutedPromptUnordered) {
+            nanocode_platform::spawn(async move {
+                nanocode_platform::sleep(std::time::Duration::from_millis(1)).await;
+                drop(begun().await);
+            });
+        } else {
+            begun().await?;
+        }
+    }
+    execution
+        .accepted_input(events, prompt, "prompt", operation)
+        .await
+}
+
 async fn accept_idle_route(
     execution: &Execution,
     checkpoints: &Arc<CheckpointSource>,
@@ -2365,6 +2388,7 @@ async fn accept_idle_route(
         cancel_on_admission,
         parent,
         events,
+        begun,
         turn_result,
         route_result,
     } = command
@@ -2388,10 +2412,7 @@ async fn accept_idle_route(
         }
     }
     if !execution.identifies_prompts() && request_id.is_none() {
-        if let Err(error) = execution
-            .accepted_input(&events, &prompt, "prompt", None)
-            .await
-        {
+        if let Err(error) = begin_routed(begun, execution, &events, &prompt, None).await {
             drop(route_result.send(Err(error)));
             return None;
         }
@@ -2421,9 +2442,8 @@ async fn accept_idle_route(
         .await;
     match admission {
         Ok((operation_id, AdmittedExecution::Execute)) => {
-            if let Err(error) = execution
-                .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
-                .await
+            if let Err(error) =
+                begin_routed(begun, execution, &events, &prompt, Some(&operation_id)).await
             {
                 execution.release_claim(&operation_id).await;
                 drop(route_result.send(Err(error)));
@@ -2452,9 +2472,8 @@ async fn accept_idle_route(
             })
         }
         Ok((operation_id, AdmittedExecution::Resume)) => {
-            if let Err(error) = execution
-                .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
-                .await
+            if let Err(error) =
+                begin_routed(begun, execution, &events, &prompt, Some(&operation_id)).await
             {
                 execution.release_claim(&operation_id).await;
                 drop(route_result.send(Err(error)));
@@ -2479,6 +2498,12 @@ async fn accept_idle_route(
             })
         }
         Ok((operation_id, AdmittedExecution::Completed { output, snapshot })) => {
+            if let Some(begun) = begun
+                && let Err(error) = begun().await
+            {
+                drop(route_result.send(Err(error)));
+                return None;
+            }
             if route_result
                 .send(Ok(PromptRouteKind::Started {
                     request_id: Some(operation_id.clone()),

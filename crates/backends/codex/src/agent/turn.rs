@@ -48,6 +48,7 @@ pub(super) enum Command {
         cancel_on_admission: bool,
         parent: Option<nanocode_trace::Span>,
         events: EventSink,
+        begun: Option<nanocode_agent_core::backend::TurnBegun>,
         turn_result: oneshot::Sender<Result<TurnResult>>,
         route_result: oneshot::Sender<Result<PromptRouteKind>>,
     },

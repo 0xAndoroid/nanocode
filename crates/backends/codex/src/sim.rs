@@ -86,6 +86,7 @@ pub enum Mutation {
     RenderHoldsDriver,
     RetriedTurnCounted,
     AdmissionHoldsTurn,
+    RoutedPromptUnordered,
     UnresolvedKeepsDriver,
     FailedTurnKeepsHistory,
     InstallBehindFailedTurn,

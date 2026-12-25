@@ -207,7 +207,6 @@ impl LifecycleBackend for LocalLifecycle {
             {
                 return Ok(BackendPromptRoute::Steered);
             }
-            let begun = request.begun.clone();
             let parent = nanocode_trace::Span::current();
             let parent = (!parent.is_disabled()).then_some(parent);
             let (turn_result, turn_receiver) = oneshot::channel();
@@ -220,6 +219,7 @@ impl LifecycleBackend for LocalLifecycle {
                     cancel_on_admission: request.cancel_on_admission,
                     parent,
                     events: EventSink::from_publisher(request.events),
+                    begun: request.begun,
                     turn_result,
                     route_result,
                 })
@@ -230,9 +230,6 @@ impl LifecycleBackend for LocalLifecycle {
             }
             match route_receiver.await {
                 Ok(Ok(PromptRouteKind::Started { request_id })) => {
-                    if let Some(begun) = begun {
-                        begun().await?;
-                    }
                     Ok(BackendPromptRoute::Started(BackendTurn {
                         request_id,
                         result: Box::pin(async move {

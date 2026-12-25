@@ -11,7 +11,7 @@ use std::{
 };
 
 use nanocode::{
-    Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools, Turn,
+    Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, PromptRoute, Thinking, Tools, Turn,
     codex::Model,
     compaction::{
         CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket,
@@ -69,6 +69,7 @@ const ROUNDS: u64 = 12;
 const DEADLINE: &str = "The task deadline is ";
 const PACE: Duration = Duration::from_millis(2);
 const STAGING: Duration = Duration::from_millis(3);
+const STAGED_POLLS: usize = 24;
 const POLL: Duration = Duration::from_millis(5);
 const SETTLED: Duration = Duration::from_secs(1);
 const FAILING: &str = "server_error";
@@ -160,6 +161,7 @@ mutations! {
     RenderHoldsDriver => "render_holds_driver", codex;
     RetriedTurnCounted => "retried_turn_counted", codex;
     AdmissionHoldsTurn => "admission_holds_turn", codex;
+    RoutedPromptUnordered => "routed_prompt_unordered", codex;
     UnresolvedKeepsDriver => "unresolved_keeps_driver", codex;
     FailedTurnKeepsHistory => "failed_turn_keeps_history", codex;
     InstallBehindFailedTurn => "install_behind_failed_turn", codex;
@@ -423,7 +425,9 @@ impl nanocode::FunctionHandler for Probe {
     }
 }
 
-struct Catalog;
+struct Catalog {
+    staged_polls: usize,
+}
 
 impl nanocode_tool_host::runtime::DynamicToolProvider for Catalog {
     fn stage_compaction_description(
@@ -432,6 +436,9 @@ impl nanocode_tool_host::runtime::DynamicToolProvider for Catalog {
     ) -> Option<nanocode::HostFuture<'_, Result<StagedToolDescription, String>>> {
         Some(Box::pin(async {
             nanocode_platform::sleep(STAGING).await;
+            for _ in 0..self.staged_polls {
+                nanocode_executor::yield_now().await;
+            }
             Ok(StagedToolDescription {
                 lines: String::new(),
                 binding: None,
@@ -617,6 +624,7 @@ struct Open {
     window: Option<u64>,
     store: bool,
     durable_execution: bool,
+    staged_polls: usize,
 }
 
 impl Default for Open {
@@ -631,6 +639,7 @@ impl Default for Open {
             window: None,
             store: false,
             durable_execution: false,
+            staged_polls: 0,
         }
     }
 }
@@ -662,7 +671,9 @@ impl Session {
         };
         let mut tools = Tools::builder()
             .without_defaults()
-            .shared_provider(Arc::new(Catalog))
+            .shared_provider(Arc::new(Catalog {
+                staged_polls: open.staged_polls,
+            }))
             .tool(tool(TOOL));
         if open.audit {
             tools = tools.tool(tool(AUDIT));
@@ -799,6 +810,21 @@ impl Session {
         let turn = self
             .prompt(text, text.split(' ').next().unwrap_or_default())
             .await?;
+        self.turn_held().await;
+        Ok(turn)
+    }
+
+    async fn route_held(&self, text: &str) -> Result<Turn, String> {
+        self.wire.hold_turn.store(true, Ordering::Release);
+        let id = text.split(' ').next().unwrap_or_default();
+        let routed = self
+            .agent
+            .route_prompt_request(PromptRequest::new(text).request_id(id))
+            .await
+            .map_err(failed(id))?;
+        let PromptRoute::Started(turn) = routed else {
+            return Err(format!("{id} steered an idle session"));
+        };
         self.turn_held().await;
         Ok(turn)
     }
@@ -2077,16 +2103,31 @@ async fn prompt_during_install() -> Result<(), String> {
 
 async fn prompt_at_install() -> Result<(), String> {
     let every = (2 * POLL + STAGING + PACE).as_millis() as u64;
-    for ahead in 0..=every {
-        prompt_beside_install(Duration::from_millis(ahead))
+    for routed in [false, true] {
+        for ahead in 0..=every {
+            prompt_beside_install(Duration::from_millis(ahead), 0, routed)
+                .await
+                .map_err(|error| format!("{ahead} ms, routed {routed}: {error}"))?;
+        }
+    }
+    for polls in 1..STAGED_POLLS {
+        prompt_beside_install(POLL + STAGING, polls, true)
             .await
-            .map_err(|error| format!("{ahead} ms: {error}"))?;
+            .map_err(|error| format!("{polls} polls before the install: {error}"))?;
     }
     Ok(())
 }
 
-async fn prompt_beside_install(ahead: Duration) -> Result<(), String> {
-    let session = Session::started(Open::default()).await?;
+async fn prompt_beside_install(
+    ahead: Duration,
+    staged_polls: usize,
+    routed: bool,
+) -> Result<(), String> {
+    let session = Session::started(Open {
+        staged_polls,
+        ..Open::default()
+    })
+    .await?;
     let (held, render) = HeldRender::new();
     session.wire.hold_summary(0);
     let ticket = session.begin(Some(render)).await?;
@@ -2096,7 +2137,10 @@ async fn prompt_beside_install(ahead: Duration) -> Result<(), String> {
     let (turn, ()) = both(
         async {
             nanocode_platform::sleep(ahead).await;
-            session.hold_turn("mark-during").await
+            match routed {
+                true => session.route_held("mark-during").await,
+                false => session.hold_turn("mark-during").await,
+            }
         },
         async {
             nanocode_platform::sleep(POLL).await;
