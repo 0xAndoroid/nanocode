@@ -2415,6 +2415,34 @@ async fn failed_after_install(tools: bool) -> Result<(), String> {
     session.close().await
 }
 
+async fn turn_behind_failed_install() -> Result<(), String> {
+    let session = Session::started(Open::default()).await?;
+    let ticket = session.begin_held().await?;
+    session.wire.hold_tool.store(true, Ordering::Release);
+    let turn = session.prompt("mark-failed TOOLS", "mark-failed").await?;
+    until(|| session.wire.tool_held.load(Ordering::Acquire)).await;
+    session.release_summary().await;
+    session.wire.failing.store(true, Ordering::Release);
+    session.wire.hold_tool.store(false, Ordering::Release);
+    if let Ok(result) = turn.result().await {
+        return Err(format!(
+            "a turn the provider failed answered {}",
+            result.final_message()
+        ));
+    }
+    installed(&*ticket.receipt().await)?;
+    session.wire.failing.store(false, Ordering::Release);
+    session.flushed().await?;
+    let reopened = session.copied().await?;
+    session.ask(NEXT).await?;
+    reopened.ask(NEXT).await?;
+    let (live, stored) = (session.wire.last_turn(), reopened.wire.last_turn());
+    same("the turn behind a failed one", &live, &stored)?;
+    ordered(&live, &[SUMMARY_FIRST, "mark-failed", NEXT], &["answer-1."])?;
+    reopened.close().await?;
+    session.close().await
+}
+
 async fn failed_tool_turn_retried() -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
     session.wire.hold_tool.store(true, Ordering::Release);
@@ -3154,6 +3182,9 @@ const CASES: &[Case] = &[
     }),
     ("failed tool turn behind an install", || {
         Box::pin(failed_after_install(true))
+    }),
+    ("another turn behind a failed one with an install", || {
+        Box::pin(turn_behind_failed_install())
     }),
     ("threshold behind a failed turn", || {
         Box::pin(overtaken_threshold())
