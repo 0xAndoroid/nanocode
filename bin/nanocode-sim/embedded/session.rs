@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use nanocode::agent::events::AgentEventKind;
 use nanocode_cli::embedded::{
     Hand, OpenOptions, PolicyCommand, PythonLease, PythonWorker, Session, SessionSettings,
 };
@@ -46,6 +47,7 @@ struct Case {
     context_window: Option<u64>,
     instructions: Option<String>,
     interrupt: Interrupt,
+    settle_after: Option<usize>,
 }
 
 impl Case {
@@ -214,10 +216,12 @@ async fn run_session(mut case: Case, endpoint: Option<String>) -> io::Result<()>
     let retire = case.retire;
     let fork = case.fork;
     let compact = case.compact;
+    let settle_after = case.settle_after;
     let action = std::mem::replace(&mut case.interrupt, Interrupt::Cancel);
     let mut session = Session::open(case.options(endpoint)?)
         .await
         .map_err(io::Error::other)?;
+    let mut session_events = session.agent().subscribe();
     writeln!(io::stdout(), "{}", session.id())?;
     for (index, (id, prompt)) in prompts.into_iter().enumerate() {
         if index != 0 {
@@ -267,6 +271,15 @@ async fn run_session(mut case: Case, endpoint: Option<String>) -> io::Result<()>
         })
         .await
         .map_err(io::Error::other)??;
+        if settle_after == Some(index) {
+            session.settle().await.map_err(io::Error::other)?;
+            while let Some(event) = session_events.recv().await {
+                if event.kind == AgentEventKind::CompactionSettled {
+                    writeln!(io::stdout(), "{}", serde_json::to_string(&event.payload)?)?;
+                    break;
+                }
+            }
+        }
     }
     if compact {
         let details = session

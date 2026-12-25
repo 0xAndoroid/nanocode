@@ -131,7 +131,7 @@ class Embedded(unittest.TestCase):
                 resume=None, retire=True, tier=None, thinking=None, auth_mode=None, cache_ttl=None,
                 pass_env=(), hand=None, home=None, cwd=None, mcp=None, fork=False, compact=False,
                 compaction_trigger=None, context_window=None, instructions=None, interrupt="cancel",
-                followups=None, retry=False, **settings):
+                followups=None, retry=False, settle_after=None, **settings):
         home = home or self.home
         home.mkdir(exist_ok=True)
         self.harness = harness
@@ -152,7 +152,8 @@ class Embedded(unittest.TestCase):
                       worker=shutil.which(os.environ.get("NANOCODE_PYREPL_BIN", "pyrepl")), settings=settings, resume=resume, tier=tier,
                       thinking=thinking, auth_mode=auth_mode, cache_ttl=cache_ttl, prompts=prompts, retire=retire, pass_env=pass_env,
                       hand=hand, mcp=mcp, fork=fork, compact=compact, compaction_trigger=compaction_trigger,
-                      context_window=context_window, instructions=instructions, interrupt=interrupt)
+                      context_window=context_window, instructions=instructions, interrupt=interrupt,
+                      settle_after=settle_after)
         case = self.home / "case.json"
         case.write_text(json.dumps(config))
         with self.proxy_env(hand) as env, tempfile.TemporaryFile() as stderr, subprocess.Popen(
@@ -229,8 +230,8 @@ class Embedded(unittest.TestCase):
         self.proc.kill()
         self.assertEqual(self.proc.wait(timeout=10), self.expected_exit)
 
-    def request(self):
-        if self.next_turn and self.turns_left:
+    def request(self, *, turn=True):
+        if turn and self.next_turn and self.turns_left:
             self.proc.stdin.write(b"x")
             self.assertEqual(self.line(), b"started")
             self.next_turn = False
@@ -1821,9 +1822,21 @@ print('x' * 9000)
         with contextlib.closing(sqlite3.connect((home or self.home) / "gates.sqlite")) as db:
             return db.execute("SELECT * FROM mws_gate ORDER BY id").fetchall()
 
-    def auto_compaction(self):
-        self.event_payload("model.compaction.started")
-        return self.event_payload("model.compaction.completed")
+    def turn_and_summary(self, marker):
+        requests = []
+        for _ in range(2):
+            conn = self.request()
+            requests.append((marker in str(self.body), conn, self.body))
+        requests.sort(key=lambda request: request[0])
+        self.assertEqual([summary for summary, _, _ in requests], [False, True])
+        return [(conn, body) for _, conn, body in requests]
+
+    def settled(self, status="installed"):
+        compact = json.loads(self.line())
+        self.assertEqual(compact["status"], status, compact)
+        self.assertEqual(compact["trigger"], "threshold")
+        self.assertEqual("content" in compact, status == "installed")
+        return compact
 
     def test_session_settings(self):
         workspace = self.home / "workspace"
@@ -1921,66 +1934,85 @@ print('x' * 9000)
 
     def test_pi_auto_compaction(self):
         for case in ("completed", "incomplete", "empty", "expanded", "cancelled"):
-            with self.subTest(case=case), self.session(compaction_trigger=17000, prompt="ORIGINAL-HISTORY" + "history" * 2000, followups=["more", "continue"]):
+            with self.subTest(case=case), self.session(compaction_trigger=17000, prompt="ORIGINAL-HISTORY" + "history" * 2000,
+                                                       followups=["earlier", "more", "continue"], settle_after=2):
                 for _ in range(2):
                     self.reply(self.request(), responses(usage=dict(input_tokens=20000, output_tokens=2)))
                     self.terminal()
                     self.event_payload("model.call.completed")
-                request = self.request()
+                (turn, body), (request, _) = self.turn_and_summary("context summarization assistant")
+                self.assertIn("ORIGINAL-HISTORY", str(body["input"]))
                 if case == "cancelled":
                     self.interrupt()
                     self.assertEqual(self.terminal("run.failed")["status"], "cancelled")
-                    self.event_payload("model.compaction.started")
-                    failed = self.event_payload("model.compaction.failed")
-                    self.assertIn("cancelled", failed["error"])
-                    self.assertNotIn("model.compaction.completed", [e["type"] for e in self.events])
-                    continue
+                else:
+                    self.reply(turn, sse(dict(type="response.output_text.delta", delta="answer")) +
+                               responses(text="answer", usage=dict(input_tokens=12, output_tokens=3)))
+                    self.assertEqual(self.terminal()["usage"]["total_tokens"], 15)
+                    self.assertEqual(self.event_payload("assistant.delta")["text"], "answer")
+                    self.event_payload("model.call.completed")
                 summary = {"empty": "", "expanded": "EXPANDED" * 2400}.get(case, "prior summary")
                 status = "incomplete" if case == "incomplete" else "completed"
                 self.reply(request, sse(
                     dict(type="response.output_text.delta", delta=summary),
                     dict(type="response.completed", response=dict(id="r", status=status,
                          usage=dict(input_tokens=17, output_tokens=9)))))
-                self.reply(self.request(), sse(dict(type="response.output_text.delta", delta="answer")) +
-                           responses(text="answer", usage=dict(input_tokens=12, output_tokens=3)))
-                usage = self.terminal()["usage"]
-                compact = self.auto_compaction()
-                self.assertEqual("ORIGINAL-HISTORY" in str(self.body["input"]), case != "completed")
-                self.assertEqual(compact["status"], "completed" if case == "completed" else "failed")
-                if case == "completed":
-                    self.assertIn(summary, compact["summary"])
-                else:
-                    self.assertNotIn("summary", compact)
-                self.assertEqual(compact["usage"]["input_tokens"], 17)
-                self.assertEqual(compact["usage"]["output_tokens"], 9)
-                self.assertEqual(usage["total_tokens"], 41)
-                self.assertEqual(self.event_payload("assistant.delta")["text"], "answer")
-                self.event_payload("model.call.completed")
+                installed = case in ("completed", "cancelled")
+                compact = self.settled("installed" if installed else "failed")
+                self.assertEqual(compact["usage"]["exact"]["input_tokens"], 17)
+                self.assertEqual(compact["usage"]["exact"]["output_tokens"], 9)
+                self.reply(self.request(), responses())
+                history = self.pi_history()
+                self.assertEqual("ORIGINAL-HISTORY" in str(history), not installed)
+                if installed:
+                    self.assertIn(summary, compact["content"]["summary"])
+                    self.assertIn(summary, history[0][1])
+                self.assertIn(("user", "more"), history)
+                self.assertEqual(("assistant", "answer") in history, case != "cancelled")
+                self.assertEqual(history[-1], ("user", "continue"))
+                self.terminal()
 
     def test_claude_auto_compaction(self):
-        with self.session("claude", compaction_trigger=17000, followups=["continue"]):
+        with self.session("claude", compaction_trigger=17000, followups=["second prompt", "third prompt"], settle_after=1):
             self.reply(self.request(), message("prior", input_tokens=20000))
             self.terminal()
-            self.reply(self.request(), message("no server compaction"))
-            self.reply(self.request(), message("prior summary"))
-            self.reply(self.request(), message("done"))
+            (turn, _), (request, _) = self.turn_and_summary("{'type': 'summarize'}")
+            self.reply(turn, message("answer beside the summary"))
             self.terminal()
-            compact = self.auto_compaction()
-            self.assertEqual(compact["summary"], "prior summary")
-            self.assertEqual(compact["usage"]["input_tokens"], 20)
-            self.assertEqual(compact["usage"]["output_tokens"], 4)
+            self.reply(request, message("no server compaction"))
+            self.reply(self.request(turn=False), message("prior summary"))
+            compact = self.settled()
+            self.assertEqual(compact["content"]["summary"], "prior summary")
+            self.assertEqual(compact["usage"]["exact"]["input_tokens"], 20)
+            self.assertEqual(compact["usage"]["exact"]["output_tokens"], 4)
+            self.reply(self.request(), message("done"))
+            for text in ("prior summary", "second prompt", "answer beside the summary", "third prompt"):
+                self.assertIn(text, str(self.body["messages"]))
+            self.terminal()
 
     def test_antigravity_compaction_settings(self):
         for setting in ("compaction_trigger", "context_window"):
-            with self.subTest(setting=setting), self.session("antigravity", followups=["continue"], **{setting: 50000}):
+            with self.subTest(setting=setting), self.session("antigravity", followups=["second prompt", "third prompt"], settle_after=1,
+                                                             **{setting: 50000}):
                 self.reply(self.request(), gemini(dict(text="prior"), promptTokenCount=50001))
                 self.terminal()
-                self.reply(self.request(), gemini(dict(text="prior summary")))
-                self.assertIn("continuation summary", str(self.body["contents"]))
+                if setting == "compaction_trigger":
+                    (turn, body), (request, _) = self.turn_and_summary("continuation summary")
+                    self.assertIn("prior", str(body["contents"]))
+                    self.reply(turn, gemini(dict(text="second answer")))
+                    self.terminal()
+                    self.reply(request, gemini(dict(text="prior summary")))
+                else:
+                    self.reply(self.request(), gemini(dict(text="prior summary")))
+                    self.assertIn("continuation summary", str(self.body["contents"]))
+                    self.reply(self.request(), gemini(dict(text="second answer")))
+                    self.assertIn("prior summary", str(self.body["contents"]))
+                    self.terminal()
+                self.assertEqual(self.settled()["content"]["summary"], "prior summary")
                 self.reply(self.request(), gemini(dict(text="done")))
-                self.assertIn("prior summary", str(self.body["contents"]))
+                for text in ("prior summary", "second prompt", "second answer", "third prompt"):
+                    self.assertIn(text, str(self.body["contents"]))
                 self.terminal()
-                self.assertEqual(self.auto_compaction()["summary"], "prior summary")
 
     def test_pi_fork(self):
         with self.session(prompt="remember fork source", fork=True) as session:
@@ -2419,15 +2451,19 @@ print('x' * 9000)
     def test_codex_compaction_content(self):
         for auto in (True, False):
             for encrypted in (True, False):
-                with self.subTest(auto=auto, encrypted=encrypted), self.session("codex", compact=not auto):
+                with self.subTest(auto=auto, encrypted=encrypted), self.session(
+                        "codex", compact=not auto, turns=2 if auto else 1, settle_after=0 if auto else None):
                     if auto:
                         self.reply(self.request(), responses(tool="update_plan",
                                    plan=[dict(step="work", status="in_progress")],
-                                   usage=dict(input_tokens=500000, output_tokens=1, total_tokens=500001)))
+                                   usage=dict(input_tokens=460000, output_tokens=1, total_tokens=460001)))
+                        (turn, _), (conn, self.body) = self.turn_and_summary("compaction_trigger")
+                        self.reply(turn, responses(text="answer beside the summary"))
+                        self.terminal()
                     else:
                         self.reply(self.request(), responses())
                         self.terminal()
-                    conn = self.request()
+                        conn = self.request()
                     self.assertEqual(self.body["input"][-1]["type"], "compaction_trigger")
                     self.assert_codex_tool_exposure()
                     if encrypted:
@@ -2437,16 +2473,19 @@ print('x' * 9000)
                                          id="resp_1", status="completed", output=[item])))
                     else:
                         self.reply(conn, '{"error":{"message":"not supported"}}', 400)
-                        conn = self.request()
+                        conn = self.request(turn=False)
                         parts = ["local ", "summary"] if auto else ["(no summary available)"]
                         item = dict(type="message", role="assistant",
                                     content=[dict(type="output_text", text=t) for t in parts])
                         answer = sse(dict(type="response.completed", response=dict(id="r", output=[item])))
                     self.reply(conn, answer)
                     if auto:
+                        compact = self.settled()["content"]
                         self.reply(self.request(), responses())
+                        for text in ("opaque-fixture" if encrypted else "local summary",
+                                     "answer beside the summary", "follow up 1"):
+                            self.assertIn(text, str(self.body["input"]))
                         self.terminal()
-                        compact = self.auto_compaction()
                     else:
                         _, compact = json.loads(self.line())["Ok"]
                     if encrypted:
