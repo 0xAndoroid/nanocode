@@ -3731,10 +3731,10 @@ impl LifecycleBackend for Driver {
     fn set_thinking(&self, thinking: Thinking) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            inner.thinking.set(thinking);
             inner
                 .commit_standalone_pi_decision(PiDecision::Settings { thinking })
                 .await?;
+            inner.thinking.set(thinking);
             let _ = inner.persist_checkpoint().await;
             Ok(())
         })

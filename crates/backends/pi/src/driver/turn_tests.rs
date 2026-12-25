@@ -1753,3 +1753,25 @@ fn cancel_between_steers_finishes_the_turn() {
         );
     });
 }
+
+#[test]
+fn a_refused_effort_leaves_the_logged_effort_live() {
+    run(async {
+        let store = Arc::new(StagedGates::default());
+        let mut cfg = config(|body| {
+            let effort = body["reasoning"]["effort"].as_str().unwrap();
+            Some(answer(effort))
+        });
+        cfg.auto_compact_window = None;
+        let log = gates(store.clone());
+        let (agent, _) = open(cfg, log.clone()).await;
+        agent.set_thinking(Thinking::Medium).await.unwrap();
+
+        store.refuse.put(());
+        assert!(agent.set_thinking(Thinking::High).await.is_err());
+        let folded = fold_facts::<PiFold>(&*log).await.unwrap();
+        assert_eq!(folded.state().thinking, Some(Thinking::Medium));
+        let turn = agent.prompt("question").await.unwrap();
+        assert_eq!(turn.await.unwrap().final_message, "medium");
+    });
+}
