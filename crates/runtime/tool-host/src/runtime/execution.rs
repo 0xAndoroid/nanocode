@@ -2751,6 +2751,249 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             );
         });
     }
+
+    fn write_wrapper_worker(path: &std::path::Path, target: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("worker parent dir");
+        }
+        let escaped = target.to_string_lossy().replace('\'', "'\\''");
+        std::fs::write(path, format!("#!/bin/sh\nexec '{escaped}' \"$@\"\n"))
+            .expect("write wrapper worker");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod wrapper worker");
+    }
+
+    #[test]
+    fn pyrepl_spawn_errors_distinguish_missing_cwd_interpreter_and_worker_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = temp_dir("spawn-diag");
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let session_id = format!("pyrepl-spawn-diag-{}", nanocode_platform::uuid_v4());
+        let tools = Tools::builder().without_defaults().build().expect("tools");
+
+        let context = test_pyrepl_context(&home, allow());
+        run_async(async {
+            let runtime =
+                ToolRuntime::new_with_tools(&workspace, Vec::new(), &tools, Arc::clone(&context));
+
+            let first = runtime
+                .execute_code_owned(
+                    "x = 41",
+                    OwnedToolContext::new("test", &session_id, "call-1", Arc::default(), 4096),
+                )
+                .await
+                .expect("call 1");
+            assert!(first.success, "{}", text_of(&first.output));
+
+            std::fs::remove_dir_all(&workspace).expect("remove workspace");
+
+            for (call_id, input) in [
+                ("call-2", json!({"code": "print(x)"}).to_string()),
+                (
+                    "call-3",
+                    json!({"code": "print(1)", "restart": true}).to_string(),
+                ),
+            ] {
+                let failed = runtime
+                    .execute_code_owned(
+                        &input,
+                        OwnedToolContext::new("test", &session_id, call_id, Arc::default(), 4096),
+                    )
+                    .await
+                    .expect("missing cwd outcome");
+                assert!(!failed.success);
+                let text = text_of(&failed.output);
+                assert!(
+                    text.contains("missing cwd")
+                        && text.contains(workspace.to_string_lossy().as_ref())
+                        && text.contains("worker="),
+                    "expected missing cwd diagnostic, got: {text}"
+                );
+            }
+
+            std::fs::create_dir_all(&workspace).expect("recreate workspace");
+            let recovered = runtime
+                .execute_code_owned(
+                    "print(x + 1)",
+                    OwnedToolContext::new("test", &session_id, "call-4", Arc::default(), 4096),
+                )
+                .await
+                .expect("recovered call");
+            assert!(recovered.success, "{}", text_of(&recovered.output));
+            assert_eq!(text_of(&recovered.output).trim(), "42");
+        });
+
+        let bad_interp = home.join("bad-interp-worker.sh");
+        let missing_interp = "/nonexistent-pyrepl-interpreter/sh";
+        std::fs::write(&bad_interp, format!("#!{missing_interp}\nexit 0\n"))
+            .expect("write bad interp worker");
+        std::fs::set_permissions(&bad_interp, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod bad interp worker");
+        let mut interp_context = test_pyrepl_context(&home, allow());
+        Arc::get_mut(&mut interp_context)
+            .unwrap()
+            .pyrepl
+            .as_mut()
+            .unwrap()
+            .worker
+            .executable = bad_interp;
+        run_async(async {
+            let runtime = ToolRuntime::new_with_tools(
+                &workspace,
+                Vec::new(),
+                &tools,
+                Arc::clone(&interp_context),
+            );
+            let failed = runtime
+                .execute_code_owned(
+                    "print(1)",
+                    OwnedToolContext::new("test", &session_id, "call-interp", Arc::default(), 4096),
+                )
+                .await
+                .expect("missing interp outcome");
+            assert!(!failed.success);
+            let text = text_of(&failed.output);
+            assert!(
+                text.contains("missing interpreter")
+                    && text.contains(missing_interp)
+                    && text.contains("cwd="),
+                "expected missing interpreter diagnostic, got: {text}"
+            );
+        });
+
+        let missing_worker = home.join("missing-worker.py");
+        let mut worker_context = test_pyrepl_context(&home, allow());
+        Arc::get_mut(&mut worker_context)
+            .unwrap()
+            .pyrepl
+            .as_mut()
+            .unwrap()
+            .worker
+            .executable = missing_worker.clone();
+        run_async(async {
+            let runtime = ToolRuntime::new_with_tools(
+                &workspace,
+                Vec::new(),
+                &tools,
+                Arc::clone(&worker_context),
+            );
+            let failed = runtime
+                .execute_code_owned(
+                    "print(1)",
+                    OwnedToolContext::new("test", &session_id, "call-worker", Arc::default(), 4096),
+                )
+                .await
+                .expect("missing worker outcome");
+            assert!(!failed.success);
+            let text = text_of(&failed.output);
+            assert!(
+                text.contains("worker path")
+                    && text.contains(missing_worker.to_string_lossy().as_ref())
+                    && !text.contains("missing cwd")
+                    && !text.contains("missing interpreter"),
+                "expected missing worker path diagnostic, got: {text}"
+            );
+        });
+    }
+
+    #[test]
+    fn pyrepl_recovers_after_missing_worker_script_is_restored_across_calls_and_restart() {
+        let home = temp_dir("worker-recover");
+        let session_id = format!("pyrepl-worker-recover-{}", nanocode_platform::uuid_v4());
+        let mut context = test_pyrepl_context(&home, allow());
+        let real_pyrepl = context
+            .pyrepl
+            .as_ref()
+            .expect("pyrepl binary")
+            .worker
+            .executable
+            .clone();
+        let worker_dir = home.join("worker-cache");
+        let worker_path = worker_dir.join("pyrepl-cached.sh");
+        write_wrapper_worker(&worker_path, &real_pyrepl);
+
+        Arc::get_mut(&mut context)
+            .unwrap()
+            .pyrepl
+            .as_mut()
+            .unwrap()
+            .worker
+            .executable = worker_path.clone();
+
+        run_async(async {
+            let tools = Tools::builder().without_defaults().build().expect("tools");
+            let runtime =
+                ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
+
+            let first = runtime
+                .execute_code_owned(
+                    "x = 41",
+                    OwnedToolContext::new("test", &session_id, "call-1", Arc::default(), 4096),
+                )
+                .await
+                .expect("call 1");
+            assert!(first.success, "{}", text_of(&first.output));
+
+            std::fs::remove_dir_all(&worker_dir).expect("remove worker cache dir");
+
+            for (call_id, input) in [
+                ("call-2", json!({"code": "print(x)"}).to_string()),
+                (
+                    "call-3",
+                    json!({"code": "print(1)", "restart": true}).to_string(),
+                ),
+            ] {
+                let failed = runtime
+                    .execute_code_owned(
+                        &input,
+                        OwnedToolContext::new("test", &session_id, call_id, Arc::default(), 4096),
+                    )
+                    .await
+                    .expect("missing worker outcome");
+                assert!(!failed.success);
+                let text = text_of(&failed.output);
+                assert!(
+                    text.contains("worker path")
+                        && text.contains(worker_path.to_string_lossy().as_ref()),
+                    "expected missing worker path diagnostic, got: {text}"
+                );
+            }
+
+            write_wrapper_worker(&worker_path, &real_pyrepl);
+
+            let after_restore = runtime
+                .execute_code_owned(
+                    "print(x + 1)",
+                    OwnedToolContext::new("test", &session_id, "call-4", Arc::default(), 4096),
+                )
+                .await
+                .expect("call 4");
+            assert!(
+                after_restore.success,
+                "recovery call failed: {}",
+                text_of(&after_restore.output)
+            );
+            assert_eq!(text_of(&after_restore.output).trim(), "42");
+
+            let restarted = runtime
+                .execute_code_owned(
+                    &json!({"code": "'x' in globals()", "restart": true}).to_string(),
+                    OwnedToolContext::new("test", &session_id, "call-5", Arc::default(), 4096),
+                )
+                .await
+                .expect("call 5");
+            assert!(
+                restarted.success,
+                "restart after recovery failed: {}",
+                text_of(&restarted.output)
+            );
+            assert!(text_of(&restarted.output).contains("False"));
+        });
+    }
 }
 
 #[cfg(test)]

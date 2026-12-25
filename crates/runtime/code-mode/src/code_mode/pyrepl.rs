@@ -301,17 +301,7 @@ mod native {
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(error) => {
-                    return CodeModeExecution {
-                        cell: None,
-                        output: ToolOutputBody::Text(format!(
-                            "failed to spawn pyrepl ({}): {error}",
-                            worker.executable.display()
-                        )),
-                        success: false,
-                        nested_calls: Vec::new(),
-                        notifications: Vec::new(),
-                        truncated: false,
-                    };
+                    return failed(format_spawn_error(&worker.executable, &cwd, &error));
                 }
             };
 
@@ -771,16 +761,21 @@ mod native {
         cwd: &Path,
         extra_env: &[(OsString, OsString)],
         restart: bool,
-    ) -> io::Result<SimpleOutput> {
+    ) -> Result<SimpleOutput, String> {
         let env = build_pyrepl_env(session_context, host, lease_path, extra_env, None);
         let mut cmd = build_pyrepl_command(worker, cwd, &env, restart, Some(30.0));
-        let mut child: Child = cmd.spawn()?;
+        let mut child: Child = cmd
+            .spawn()
+            .map_err(|error| format_spawn_error(&worker.executable, cwd, &error))?;
         let mut guard = child.id().map(|pid| host.process_group(pid));
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(BOOTSTRAP_PY.as_bytes()).await;
             let _ = stdin.shutdown().await;
         }
-        let output = child.wait_with_output().await?;
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|error| error.to_string())?;
         if let Some(guard) = &mut guard {
             guard.disarm();
         }
@@ -890,6 +885,219 @@ mod native {
         }
     }
 
+    enum PathState {
+        Ok,
+        Missing,
+        DanglingSymlink(Option<PathBuf>),
+        NotExpectedKind,
+        Inaccessible(io::Error),
+    }
+
+    impl PathState {
+        const fn is_missing(&self) -> bool {
+            matches!(self, Self::Missing | Self::DanglingSymlink(_))
+        }
+
+        fn label(&self, expected_kind: &str) -> String {
+            match self {
+                Self::Ok => "ok".to_owned(),
+                Self::Missing => "missing".to_owned(),
+                Self::DanglingSymlink(Some(target)) => {
+                    format!("missing: dangling symlink -> '{}'", format_path(target))
+                }
+                Self::DanglingSymlink(None) => "missing: dangling symlink".to_owned(),
+                Self::NotExpectedKind => format!("not a {expected_kind}"),
+                Self::Inaccessible(error) => format!("error: {error}"),
+            }
+        }
+    }
+
+    fn format_path(path: &Path) -> String {
+        match path.to_str() {
+            Some(text) if !text.chars().any(char::is_control) => text.to_owned(),
+            _ => format!("{:?}", path.as_os_str()),
+        }
+    }
+
+    fn classify_path(path: &Path, expect_dir: bool) -> PathState {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                let matches = if expect_dir {
+                    meta.is_dir()
+                } else {
+                    meta.is_file()
+                };
+                if matches {
+                    PathState::Ok
+                } else {
+                    PathState::NotExpectedKind
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    PathState::DanglingSymlink(fs::read_link(path).ok())
+                } else {
+                    PathState::Missing
+                }
+            }
+            Err(error) => PathState::Inaccessible(error),
+        }
+    }
+
+    #[cfg(unix)]
+    fn parse_shebang_interpreter(bytes: &[u8]) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let rest = bytes.strip_prefix(b"#!")?;
+        let line_end = rest
+            .iter()
+            .position(|byte| matches!(byte, b'\n' | b'\0'))
+            .unwrap_or(rest.len());
+        let line = &rest[..line_end];
+        let start = line.iter().position(|byte| !matches!(byte, b' ' | b'\t'))?;
+        let tail = &line[start..];
+        let end = tail
+            .iter()
+            .position(|byte| matches!(byte, b' ' | b'\t'))
+            .unwrap_or(tail.len());
+        Some(PathBuf::from(OsStr::from_bytes(&tail[..end])))
+    }
+
+    #[cfg(unix)]
+    fn read_shebang_interpreter(worker: &Path) -> Option<PathBuf> {
+        use std::io::{BufRead as _, Read as _};
+
+        let file = fs::File::open(worker).ok()?;
+        let mut reader = std::io::BufReader::new(file.take(4096));
+        let mut line = Vec::new();
+        reader.read_until(b'\n', &mut line).ok()?;
+        parse_shebang_interpreter(&line)
+    }
+
+    #[cfg(not(unix))]
+    const fn read_shebang_interpreter(_worker: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    fn format_spawn_error(worker: &Path, cwd: &Path, error: &io::Error) -> String {
+        let worker_state = classify_path(worker, false);
+        let cwd_state = classify_path(cwd, true);
+
+        let (interpreter_path, interpreter_state) = if matches!(worker_state, PathState::Ok) {
+            match read_shebang_interpreter(worker) {
+                Some(interp) => {
+                    let state = if interp.is_relative() && matches!(cwd_state, PathState::Ok) {
+                        classify_path(&cwd.join(&interp), false)
+                    } else {
+                        classify_path(&interp, false)
+                    };
+                    (Some(interp), Some(state))
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let mut causes = Vec::new();
+        if worker_state.is_missing() {
+            causes.push(format!("missing worker path '{}'", format_path(worker)));
+        } else if matches!(worker_state, PathState::NotExpectedKind) {
+            causes.push(format!(
+                "worker path '{}' is not a file",
+                format_path(worker)
+            ));
+        }
+        if let (Some(interp), Some(state)) = (&interpreter_path, &interpreter_state) {
+            if state.is_missing() {
+                causes.push(format!("missing interpreter '{}'", format_path(interp)));
+            } else if matches!(state, PathState::NotExpectedKind) {
+                causes.push(format!(
+                    "interpreter '{}' is not a file",
+                    format_path(interp)
+                ));
+            }
+        }
+        if cwd_state.is_missing() {
+            causes.push(format!("missing cwd '{}'", format_path(cwd)));
+        } else if matches!(cwd_state, PathState::NotExpectedKind) {
+            causes.push(format!("cwd '{}' is not a directory", format_path(cwd)));
+        }
+        let missing_loader = causes.is_empty()
+            && error.kind() == io::ErrorKind::NotFound
+            && matches!(worker_state, PathState::Ok)
+            && matches!(cwd_state, PathState::Ok)
+            && interpreter_state
+                .as_ref()
+                .is_none_or(|state| matches!(state, PathState::Ok));
+        if missing_loader {
+            causes.push("missing interpreter".to_owned());
+        }
+
+        let interp_detail = match (&interpreter_path, &interpreter_state) {
+            (Some(interp), Some(state)) => {
+                format!("'{}' [{}]", format_path(interp), state.label("file"))
+            }
+            _ if missing_loader => "loader/not-found [missing]".to_owned(),
+            _ if !matches!(worker_state, PathState::Ok) => "unknown".to_owned(),
+            _ => "direct".to_owned(),
+        };
+
+        let details = format!(
+            "worker='{}' [{}], interpreter={interp_detail}, cwd='{}' [{}]",
+            format_path(worker),
+            worker_state.label("file"),
+            format_path(cwd),
+            cwd_state.label("directory"),
+        );
+
+        if causes.is_empty() {
+            format!("failed to spawn pyrepl ({details}): {error}")
+        } else {
+            format!(
+                "failed to spawn pyrepl: {} ({details}): {error}",
+                causes.join(" and ")
+            )
+        }
+    }
+
+    fn check_worker_path(path: &Path) -> Result<(), String> {
+        match classify_path(path, false) {
+            PathState::Ok => Ok(()),
+            PathState::Missing => Err(format!(
+                "pyrepl worker path '{}' does not exist",
+                format_path(path)
+            )),
+            PathState::DanglingSymlink(Some(target)) => Err(format!(
+                "pyrepl worker path '{}' is a dangling symlink to '{}'",
+                format_path(path),
+                format_path(&target)
+            )),
+            PathState::DanglingSymlink(None) => Err(format!(
+                "pyrepl worker path '{}' is a dangling symlink",
+                format_path(path)
+            )),
+            PathState::NotExpectedKind => Err(format!(
+                "pyrepl worker path '{}' is not a file",
+                format_path(path)
+            )),
+            PathState::Inaccessible(error) => Err(format!(
+                "pyrepl worker path '{}' is inaccessible: {error}",
+                format_path(path)
+            )),
+        }
+    }
+
+    fn absolutize_path(path: PathBuf) -> PathBuf {
+        if path.is_absolute() {
+            return path;
+        }
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path,
+        }
+    }
+
     pub fn discover_pyrepl_bin(environment: &[(OsString, OsString)]) -> Result<PathBuf, String> {
         let var = |name: &str| {
             environment
@@ -901,7 +1109,7 @@ mod native {
         if let Some(explicit) = var("NANOCODE_PYREPL_BIN").and_then(|v| v.into_string().ok()) {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
-                let path = PathBuf::from(trimmed);
+                let path = absolutize_path(PathBuf::from(trimmed));
                 if path.is_file() {
                     return Ok(path);
                 }
@@ -918,7 +1126,7 @@ mod native {
         if let Some(path_var) = var("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 for name in candidates {
-                    let candidate = dir.join(name);
+                    let candidate = absolutize_path(dir.join(name));
                     if candidate.is_file() {
                         return Ok(candidate);
                     }
@@ -933,9 +1141,11 @@ mod native {
     ) -> Result<(&nanocode_home::PythonWorker, &dyn nanocode_home::PythonHost), String> {
         let python = session_context.pyrepl.as_ref().map_err(Clone::clone)?;
         let worker = &python.worker;
-        (worker.executable.is_absolute() && worker.executable.is_file())
-            .then(|| (worker, python.host.as_ref()))
-            .ok_or_else(|| "session requires an absolute pyrepl executable path".to_owned())
+        if !worker.executable.is_absolute() {
+            return Err("session requires an absolute pyrepl executable path".to_owned());
+        }
+        check_worker_path(&worker.executable)?;
+        Ok((worker, python.host.as_ref()))
     }
 
     fn inherited_lease(session_context: &nanocode_home::SessionContext) -> Option<PathBuf> {
@@ -1112,6 +1322,236 @@ mod native {
                 normalize_windows_verbatim_path(PathBuf::from(r"\\?\UNC\server\share\a.lease")),
                 PathBuf::from(r"\\?\UNC\server\share\a.lease")
             );
+        }
+
+        struct TestDir(PathBuf);
+
+        impl TestDir {
+            fn new(tag: &str) -> Self {
+                let dir = std::env::temp_dir().join(format!(
+                    "nanocode-pyrepl-unit-{tag}-{}",
+                    nanocode_platform::uuid_v4()
+                ));
+                fs::create_dir_all(&dir).expect("create test dir");
+                Self(dir)
+            }
+        }
+
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn shebang_interpreter_parses_standard_arguments_and_crlf() {
+            assert_eq!(
+                parse_shebang_interpreter(b"#!/bin/sh\nexit 0\n"),
+                Some(PathBuf::from("/bin/sh"))
+            );
+            assert_eq!(
+                parse_shebang_interpreter(b"#!  \t/usr/bin/env -S uv run\n"),
+                Some(PathBuf::from("/usr/bin/env"))
+            );
+            assert_eq!(
+                parse_shebang_interpreter(b"#!/bin/sh\r\nexit 0\r\n"),
+                Some(PathBuf::from("/bin/sh\r"))
+            );
+            assert_eq!(parse_shebang_interpreter(b"\x7fELF"), None);
+            assert_eq!(parse_shebang_interpreter(b"#!\n"), None);
+        }
+
+        #[test]
+        fn spawn_error_diagnostics_distinguish_cwd_interpreter_and_worker() {
+            let root = TestDir::new("diag");
+            let cwd = root.0.join("cwd");
+            fs::create_dir_all(&cwd).expect("cwd");
+            let missing_cwd = root.0.join("missing-cwd");
+            let not_a_dir = root.0.join("file-cwd");
+            fs::write(&not_a_dir, b"x").expect("not_a_dir");
+
+            let worker = root.0.join("worker.sh");
+            #[cfg(unix)]
+            fs::write(&worker, b"#!/bin/sh\nexit 0\n").expect("worker");
+            #[cfg(not(unix))]
+            fs::write(&worker, b"print(1)\n").expect("worker");
+            let missing_worker = root.0.join("missing-worker.sh");
+            let dir_worker = root.0.join("dir-worker");
+            fs::create_dir_all(&dir_worker).expect("dir_worker");
+            let enoent = io::Error::from(io::ErrorKind::NotFound);
+
+            let cwd_msg = format_spawn_error(&worker, &missing_cwd, &enoent);
+            assert!(
+                cwd_msg.contains("missing cwd")
+                    && cwd_msg.contains(&format_path(&missing_cwd))
+                    && !cwd_msg.contains("missing worker path")
+                    && !cwd_msg.contains("missing interpreter"),
+                "{cwd_msg}"
+            );
+
+            let worker_msg = format_spawn_error(&missing_worker, &cwd, &enoent);
+            assert!(
+                worker_msg.contains("missing worker path")
+                    && worker_msg.contains(&format_path(&missing_worker))
+                    && !worker_msg.contains("missing cwd"),
+                "{worker_msg}"
+            );
+
+            let dir_worker_msg = format_spawn_error(&dir_worker, &cwd, &enoent);
+            assert!(
+                dir_worker_msg.contains("is not a file")
+                    && dir_worker_msg.contains(&format_path(&dir_worker)),
+                "{dir_worker_msg}"
+            );
+
+            let not_dir_msg = format_spawn_error(&worker, &not_a_dir, &enoent);
+            assert!(
+                not_dir_msg.contains("is not a directory")
+                    && not_dir_msg.contains(&format_path(&not_a_dir)),
+                "{not_dir_msg}"
+            );
+
+            let raw_worker = root.0.join("binary-worker");
+            fs::write(&raw_worker, b"\x7fELF").expect("raw_worker");
+            let loader_msg = format_spawn_error(&raw_worker, &cwd, &enoent);
+            assert!(
+                loader_msg.contains("missing interpreter")
+                    && loader_msg.contains("loader/not-found [missing]"),
+                "{loader_msg}"
+            );
+
+            #[cfg(unix)]
+            {
+                let missing_interp_worker = root.0.join("missing-interp-worker.sh");
+                fs::write(
+                    &missing_interp_worker,
+                    b"#!/nonexistent-pyrepl-interpreter/sh\nexit 0\n",
+                )
+                .expect("missing_interp_worker");
+                let interp_msg = format_spawn_error(&missing_interp_worker, &cwd, &enoent);
+                assert!(
+                    interp_msg.contains("missing interpreter")
+                        && interp_msg.contains("/nonexistent-pyrepl-interpreter/sh")
+                        && !interp_msg.contains("missing worker path")
+                        && !interp_msg.contains("missing cwd"),
+                    "{interp_msg}"
+                );
+
+                let crlf_worker = root.0.join("crlf-worker.sh");
+                fs::write(&crlf_worker, b"#!/bin/sh\r\nexit 0\r\n").expect("crlf_worker");
+                let crlf_msg = format_spawn_error(&crlf_worker, &cwd, &enoent);
+                assert!(
+                    crlf_msg.contains("missing interpreter") && crlf_msg.contains("\\r"),
+                    "{crlf_msg}"
+                );
+
+                let dangling = root.0.join("dangling-worker.sh");
+                std::os::unix::fs::symlink(root.0.join("gone"), &dangling).expect("symlink");
+                let dangling_msg = format_spawn_error(&dangling, &cwd, &enoent);
+                assert!(
+                    dangling_msg.contains("missing worker path")
+                        && dangling_msg.contains("dangling symlink"),
+                    "{dangling_msg}"
+                );
+            }
+        }
+
+        #[test]
+        fn resolve_python_distinguishes_missing_worker_path_and_recovers() {
+            let root = TestDir::new("resolve");
+            let worker_path = root.0.join("cached-worker.py");
+            let make_context = |worker: Option<nanocode_home::PythonWorker>| {
+                let mut context = nanocode_home::SessionContext::new(
+                    root.0.clone(),
+                    nanocode_home::SessionSettings::default(),
+                    Vec::new(),
+                    nanocode_home::SessionShell::Disabled,
+                    None,
+                );
+                if let Some(worker) = worker {
+                    context.pyrepl = Ok(nanocode_home::Python {
+                        worker,
+                        host: Arc::new(nanocode_process::NativePythonHost),
+                    });
+                }
+                context
+            };
+
+            let none_err = resolve_python(&make_context(None))
+                .err()
+                .expect("unconfigured pyrepl");
+            assert_eq!(
+                none_err,
+                "session requires an absolute pyrepl executable path"
+            );
+
+            let rel_err = resolve_python(&make_context(Some(nanocode_home::PythonWorker {
+                executable: PathBuf::from("relative/pyrepl"),
+                arguments: Vec::new(),
+                lease: nanocode_home::PythonLease::Session,
+            })))
+            .err()
+            .expect("relative executable");
+            assert_eq!(
+                rel_err,
+                "session requires an absolute pyrepl executable path"
+            );
+
+            let dir_path = root.0.join("dir-worker");
+            fs::create_dir_all(&dir_path).expect("dir_path");
+            let dir_err = resolve_python(&make_context(Some(nanocode_home::PythonWorker {
+                executable: dir_path.clone(),
+                arguments: Vec::new(),
+                lease: nanocode_home::PythonLease::Session,
+            })))
+            .err()
+            .expect("dir executable");
+            assert!(
+                dir_err.contains("worker path")
+                    && dir_err.contains(&format_path(&dir_path))
+                    && dir_err.contains("is not a file"),
+                "{dir_err}"
+            );
+
+            #[cfg(unix)]
+            {
+                let dangling = root.0.join("dangling-worker.py");
+                std::os::unix::fs::symlink(root.0.join("gone"), &dangling).expect("symlink");
+                let dangling_err =
+                    resolve_python(&make_context(Some(nanocode_home::PythonWorker {
+                        executable: dangling.clone(),
+                        arguments: Vec::new(),
+                        lease: nanocode_home::PythonLease::Session,
+                    })))
+                    .err()
+                    .expect("dangling symlink");
+                assert!(
+                    dangling_err.contains("worker path")
+                        && dangling_err.contains(&format_path(&dangling))
+                        && dangling_err.contains("dangling symlink"),
+                    "{dangling_err}"
+                );
+            }
+
+            let context = make_context(Some(nanocode_home::PythonWorker {
+                executable: worker_path.clone(),
+                arguments: Vec::new(),
+                lease: nanocode_home::PythonLease::Session,
+            }));
+            let missing_err = resolve_python(&context).err().expect("missing worker");
+            assert!(
+                missing_err.contains("worker path")
+                    && missing_err.contains(&format_path(&worker_path))
+                    && missing_err.contains("does not exist"),
+                "{missing_err}"
+            );
+
+            fs::write(&worker_path, b"#!/bin/sh\n").expect("create worker");
+            let (resolved, _) = resolve_python(&context).expect("recovered worker");
+            assert_eq!(resolved.executable, worker_path);
+
+            assert!(absolutize_path(PathBuf::from("relative-pyrepl")).is_absolute());
         }
     }
 }
