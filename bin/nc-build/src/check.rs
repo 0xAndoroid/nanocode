@@ -29,10 +29,10 @@ mod scenarios;
 
 const USAGE: &str = "usage: nc-build check [--full] [--base REF] [-j N] [--seeds N] [--no-sim] [--plan]
   changed scope: the crates the diff since REF (merge-base with the upstream, or HEAD~1 when nothing differs) and untracked files touch,
-  with their dependents (cargo check --locked: --lib --bins --examples native, --lib wasm32), the simulator's --tidy and --machines walks, and the pass jobs and canaries of
-  bin/nanocode-sim/cfo.sh's table for every scenario that reaches them; --full: the whole workspace, every scenario and canary, and
-  cargo test --lib --bins of the crates in FULL_TESTS, and the session and login checks of the release nanocode
-  (bin/nanocode-sim/embedded, with pyrepl on PATH)
+  with their dependents (cargo check --locked: --lib --bins --examples native, --lib wasm32), the simulator's --tidy and --machines walks, the pass jobs and canaries of
+  bin/nanocode-sim/cfo.sh's table for every scenario that reaches them, and, when they include nanocode-cli or the diff touches bin/nanocode-sim/embedded,
+  the session and login checks there (with pyrepl on PATH); --full: the whole workspace, every scenario and canary, those checks on the release nanocode, and
+  cargo test --lib --bins of the crates in FULL_TESTS
   -j N: parallel jobs (default: CARGO_BUILD_JOBS, else the cores this process may run on); --seeds N: seeds per pass job (default 8, 64 with --full; a pass:M job runs at least M, a pass:M:U job in units of U seeds, a pass:M:U:S job's units get at least S seconds)
   a canary passes once a seed catches it, trying seeds 0, then 1..8, then the rest of its budget in units of 16 seeds (U seeds, 1..8 too, for a canary:N:F:U job, and at least S seconds for canary:N:F:U:S);
   a unit is hung, and fails, when it gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120, at least S for a pass:M:U:S or canary:N:F:U:S job) past its last measured time,
@@ -85,11 +85,13 @@ const FULL_TESTS: [&str; 8] = [
     "rustls",
     "serde_core",
 ];
-/// The scripts of bin/nanocode-sim/embedded that --full runs, each with the nanocode-cli example it drives.
+/// The scripts of bin/nanocode-sim/embedded, each with the nanocode-cli example it drives.
 const EMBEDDED: [(&str, &str); 2] = [
     ("sessions", "embedded-scenario"),
     ("renewal", "renewal-scenario"),
 ];
+const EMBEDDED_PACKAGE: &str = "nanocode-cli";
+const EMBEDDED_DIR: &str = "bin/nanocode-sim/embedded/";
 const UNIT_TIMEOUT_SECS: u64 = 120;
 /// How often a running unit's scheduler accounting is read. A reading costs about 40 µs of CPU
 /// for each thread of the unit (measured: 79 µs for one thread, 431 µs for 11, 2.3 ms for 64),
@@ -111,6 +113,12 @@ struct Options {
     sim: bool,
     plan: bool,
     steps: Steps,
+}
+
+impl Options {
+    const fn profile(&self) -> &'static str {
+        if self.full { "release" } else { "fast" }
+    }
 }
 
 enum Steps {
@@ -298,14 +306,16 @@ impl Ui {
         });
     }
 
-    fn embedded(&mut self, target: &Path, jobs: usize) {
-        let mut build = cargo(jobs);
+    fn embedded(&mut self, target: &Path, options: &Options) {
+        let profile = options.profile();
+        let mut build = cargo(options.jobs);
         build.env("CARGO_TARGET_DIR", target).args([
             "build",
             "--locked",
-            "--release",
+            "--profile",
+            profile,
             "-p",
-            "nanocode-cli",
+            EMBEDDED_PACKAGE,
             "--bins",
         ]);
         build.args(
@@ -314,18 +324,21 @@ impl Ui {
                 .flat_map(|(_, example)| ["--example", example]),
         );
         let built = logged("embedded-build", &self.logs, build);
-        self.step(&built, "release nanocode and its embedded scenarios");
+        self.step(
+            &built,
+            &format!("{profile} nanocode and its embedded scenarios"),
+        );
         if built.exit != 0 {
             return;
         }
-        let release = target.join("release");
+        let built = target.join(profile);
         for (check, example) in EMBEDDED {
-            let script = format!("bin/nanocode-sim/embedded/{check}.py");
+            let script = format!("{EMBEDDED_DIR}{check}.py");
             let mut command = Command::new("python3");
             command
                 .args(["-B", &script])
-                .arg(release.join("nanocode"))
-                .arg(release.join("examples").join(example));
+                .arg(built.join("nanocode"))
+                .arg(built.join("examples").join(example));
             let step = logged(&format!("embedded-{check}"), &self.logs, command);
             self.step(&step, &script);
         }
@@ -518,6 +531,7 @@ struct Planned {
     scenarios: Vec<String>,
     /// The change reaches nanocode-sim, so its memory gate runs even when no scenario does.
     simulator: bool,
+    embedded: bool,
 }
 
 fn scope_of(full: bool, changed: &[String], graph: &Graph) -> Result<Planned, String> {
@@ -535,6 +549,7 @@ fn scope_of(full: bool, changed: &[String], graph: &Graph) -> Result<Planned, St
         Scope::Everything => Ok(Planned {
             selection: Selection::Workspace,
             simulator: true,
+            embedded: true,
             scenarios: names.collect(),
         }),
         Scope::Crates(reached) => {
@@ -545,6 +560,8 @@ fn scope_of(full: bool, changed: &[String], graph: &Graph) -> Result<Planned, St
             };
             Ok(Planned {
                 simulator: reached.contains(SIM.package),
+                embedded: reached.contains(EMBEDDED_PACKAGE)
+                    || changed.iter().any(|path| path.starts_with(EMBEDDED_DIR)),
                 selection: Selection::Crates {
                     libraries: gate::libraries(graph, &reached),
                     reached,
@@ -733,7 +750,7 @@ enum SimBuild {
 
 fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> SimBuild {
     let sim_target = target.join("check-sim");
-    let profile = if options.full { "release" } else { "fast" };
+    let profile = options.profile();
     let mut build = cargo(options.jobs);
     build.env("CARGO_TARGET_DIR", &sim_target).args([
         "build",
@@ -1158,6 +1175,12 @@ pub fn main(args: &[String]) -> u8 {
             }
         }
         ui.text_order(&root);
+        if planned.embedded {
+            ui.embedded(target, options);
+        } else {
+            let why = "the change reaches neither nanocode-cli nor its embedded checks";
+            ui.line(Status::Skip, "embedded", 0.0, why);
+        }
         if options.full {
             let mut test = cargo(options.jobs);
             test.env("CARGO_TARGET_DIR", target)
@@ -1169,7 +1192,6 @@ pub fn main(args: &[String]) -> u8 {
                 &step,
                 &format!("cargo test --lib --bins: {}", FULL_TESTS.join(" ")),
             );
-            ui.embedded(target, options.jobs);
             ui.downstreams(&root, target, options.jobs);
         }
         let checked = Instant::now();
@@ -1196,7 +1218,7 @@ pub fn main(args: &[String]) -> u8 {
                 done.saturating_duration_since(checked).as_secs_f64(),
                 &format!(
                     "{} nanocode-sim (time left after the checks)",
-                    if options.full { "release" } else { "fast" }
+                    options.profile()
                 ),
             );
             ui.step(&tidy, "nanocode-sim --tidy");

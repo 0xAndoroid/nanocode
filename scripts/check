@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # scripts/check: the checks below, one green/red line each with its time, then GREEN or RED.
 #   scripts/check          changed scope: the crates the diff touches plus their dependents
-#                          (cargo check: --lib --bins --examples native, --lib wasm32), and the simulator scenarios that
-#                          reach those crates: their pass jobs and every canary they list
-#   scripts/check --full   release gate: the whole workspace, every scenario and canary, and the unit tests
-#                          (cargo test --lib --bins) of the crates whose tests pass (FULL_TESTS in bin/nc-build/src/check.rs),
-#                          and the session and login checks of the release nanocode (bin/nanocode-sim/embedded, with pyrepl on PATH)
+#                          (cargo check: --lib --bins --examples native, --lib wasm32), the simulator scenarios that
+#                          reach those crates (their pass jobs and every canary they list), and, when nanocode-cli is one
+#                          of them or the diff touches bin/nanocode-sim/embedded, the session and login checks there (with
+#                          pyrepl on PATH)
+#   scripts/check --full   release gate: the whole workspace, every scenario and canary, the session and login checks of the
+#                          release nanocode, and the unit tests (cargo test --lib --bins) of FULL_TESTS (bin/nc-build/src/check.rs)
 # Options: --base REF (diff base; default: merge-base with the upstream, or HEAD~1 when nothing
 #   differs), -j N (parallel jobs; default: CARGO_BUILD_JOBS, else the cores it may run on),
 #   --seeds N (seeds per pass job; default 8, 64 with --full; a pass:M job in cfo.sh runs at least M,
@@ -26,7 +27,7 @@
 set -uo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
-case " $* " in *" -h "* | *" --help "*) sed -n '2,25p' "$0"; exit 0 ;; esac
+case " $* " in *" -h "* | *" --help "*) sed -n '2,26p' "$0"; exit 0 ;; esac
 bash -n bin/nanocode-sim/cfo.sh || exit 1
 export SHIPPY_REMOTE_BUILD=0 CARGO_TERM_COLOR=never
 # python-capi's wasm32 libc++ needs clang 22 (as scripts/pin-rebuild.sh sets); an explicit NANOCODE_CC wins, else the clang-22 on PATH.
