@@ -5,7 +5,6 @@ use nanocode_sync::{Slot, Swap, SwapOption};
 use nanocode_tool_host::context_steps::ContextStepHeader;
 use nanocode_tool_host::deadline::{Cap, Deadline};
 use nanocode_tool_host::embedded::NestedToolRoute;
-use nanocode_types::events::AgentOutput;
 use nanocode_types::preview::{self, EventBody, EventOutput};
 
 #[derive(Clone)]
@@ -56,7 +55,6 @@ pub(super) struct CompletedToolCall {
     pub(super) work_duration_ns: u64,
     pub(super) output: ToolOutputBody,
     event_text: Option<String>,
-    agent_outputs: Vec<AgentOutput>,
     pub(super) structured_result: Value,
     pub(super) metadata: Option<Box<RawValue>>,
     pub(super) response_items: Vec<ResponseItem>,
@@ -112,7 +110,6 @@ impl TryFrom<CompletedToolCallRecord> for CompletedToolCall {
             .unwrap_or_else(|| output.structured_result());
         Ok(Self {
             event_text: None,
-            agent_outputs: Vec::new(),
             cell: record.cell,
             call_id: record.call_id,
             tool: record.tool,
@@ -921,7 +918,7 @@ impl ModelRun {
                                 (None, _) => {}
                             }
                         }
-                        Self::emit_completed_tool_result(&events, &mut completed)?;
+                        Self::emit_completed_tool_result(&events, &completed)?;
                         drop(active.completion.put(completed));
                         Ok(active)
                     }
@@ -1086,7 +1083,7 @@ impl ModelRun {
 
     pub(super) fn emit_completed_tool_result(
         events: &EventSink,
-        completed: &mut CompletedToolCall,
+        completed: &CompletedToolCall,
     ) -> Result<()> {
         let mut output = EventOutput::for_tool(
             &completed.tool,
@@ -1097,7 +1094,8 @@ impl ModelRun {
         if let Some(text) = &completed.event_text {
             output.result = EventBody::Text(text);
         }
-        events.emit_tool_result(
+        events.emit(
+            AgentEventKind::ToolResult,
             ToolResultEvent {
                 call_id: &completed.call_id,
                 tool: &completed.tool,
@@ -1112,7 +1110,6 @@ impl ModelRun {
                 cell: completed.cell.as_ref(),
                 truncated: completed.truncated,
             },
-            std::mem::take(&mut completed.agent_outputs),
         )?;
         Ok(())
     }
@@ -1178,7 +1175,6 @@ impl ModelRun {
         };
         CompletedToolCall {
             event_text: None,
-            agent_outputs: Vec::new(),
             cell: None,
             call_id: active.call_id.clone(),
             tool: active.name.clone(),
@@ -1199,7 +1195,6 @@ impl ModelRun {
         record_tool_span_terminal(&active.span, "failed", "ERROR", 0, &output);
         CompletedToolCall {
             event_text: None,
-            agent_outputs: Vec::new(),
             cell: None,
             call_id: active.call_id.clone(),
             tool: active.name.clone(),
@@ -1229,7 +1224,6 @@ impl ModelRun {
         };
         CompletedToolCall {
             event_text: None,
-            agent_outputs: Vec::new(),
             cell: None,
             call_id: call_id.to_owned(),
             tool: name.to_owned(),
@@ -1310,7 +1304,6 @@ impl ModelRun {
             }
             return Ok(CompletedToolCall {
                 event_text: None,
-                agent_outputs: Vec::new(),
                 cell: None,
                 call_id: call.call_id,
                 tool: qualified_name,
@@ -1390,7 +1383,6 @@ impl ModelRun {
             tool_span.record("duration_ns", duration_ns);
             return Ok(CompletedToolCall {
                 event_text: execution.event_text,
-                agent_outputs: AgentOutput::reported(&qualified_name, &structured_result).collect(),
                 cell: None,
                 call_id: call.call_id.clone(),
                 tool: qualified_name,
@@ -1457,7 +1449,6 @@ impl ModelRun {
             };
             return Ok(CompletedToolCall {
                 event_text: None,
-                agent_outputs: Vec::new(),
                 cell: None,
                 call_id: call.call_id.clone(),
                 tool: qualified_name,
@@ -1560,7 +1551,6 @@ impl ModelRun {
             }
         };
         execution.prepare_nested_images().await;
-        let agent_outputs = execution.agent_outputs();
         let calls = execution
             .nested_calls
             .into_iter()
@@ -1611,7 +1601,6 @@ impl ModelRun {
         );
         Ok(CompletedToolCall {
             event_text: None,
-            agent_outputs,
             cell: execution.cell,
             call_id: call.call_id,
             tool: qualified_name,

@@ -5,7 +5,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 
 struct Counted(usize);
 
@@ -27,35 +27,8 @@ impl std::io::Write for Counted {
 #[derive(Clone)]
 pub struct EventPayload(Arc<Repr>);
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct AgentOutput {
-    pub agent_id: u64,
-    pub completion_revision: u64,
-}
-
-impl AgentOutput {
-    pub fn reported(tool: &str, report: &Value) -> impl Iterator<Item = Self> {
-        report
-            .get("agents")
-            .and_then(Value::as_array)
-            .filter(|_| matches!(tool, "wait_agent" | "list_agents"))
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let status = row.get("status")?;
-                if status.get("state")?.as_str()? != "completed" || status.get("output").is_none() {
-                    return None;
-                }
-                Some(Self {
-                    agent_id: row.get("agent_id")?.as_u64()?,
-                    completion_revision: row.get("completion_revision")?.as_u64()?,
-                })
-            })
-    }
-}
-
 enum Repr {
-    Raw(Box<RawValue>, Box<[AgentOutput]>),
+    Raw(Box<RawValue>),
     Spliced(Spliced),
 }
 
@@ -100,7 +73,7 @@ impl EventPayload {
     #[must_use]
     pub fn raw(&self) -> &RawValue {
         match &*self.0 {
-            Repr::Raw(raw, _) => raw,
+            Repr::Raw(raw) => raw,
             Repr::Spliced(spliced) => spliced.joined(),
         }
     }
@@ -109,7 +82,7 @@ impl EventPayload {
     #[must_use]
     pub fn len(&self) -> usize {
         match &*self.0 {
-            Repr::Raw(raw, _) => raw.get().len(),
+            Repr::Raw(raw) => raw.get().len(),
             Repr::Spliced(spliced) => spliced.len(),
         }
     }
@@ -121,19 +94,6 @@ impl EventPayload {
 
     pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
         exact_raw_value(value).map(Self::from)
-    }
-
-    #[must_use]
-    pub fn with_agent_outputs(raw: Box<RawValue>, outputs: Vec<AgentOutput>) -> Self {
-        Self(Arc::new(Repr::Raw(raw, outputs.into_boxed_slice())))
-    }
-
-    #[must_use]
-    pub fn agent_outputs(&self) -> &[AgentOutput] {
-        match &*self.0 {
-            Repr::Raw(_, outputs) => outputs,
-            Repr::Spliced(_) => &[],
-        }
     }
 
     /// The JSON head, then the bytes of range within shared, then tail, sharing shared rather
@@ -196,7 +156,7 @@ pub fn exact_raw_value<T: Serialize + ?Sized>(
 
 impl From<Box<RawValue>> for EventPayload {
     fn from(raw: Box<RawValue>) -> Self {
-        Self::with_agent_outputs(raw, Vec::new())
+        Self(Arc::new(Repr::Raw(raw)))
     }
 }
 
@@ -229,7 +189,7 @@ impl AsRef<RawValue> for EventPayload {
 impl fmt::Debug for EventPayload {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &*self.0 {
-            Repr::Raw(raw, _) => fmt::Debug::fmt(&**raw, formatter),
+            Repr::Raw(raw) => fmt::Debug::fmt(&**raw, formatter),
             Repr::Spliced(spliced) => {
                 let [head, shared, tail] = spliced.pieces();
                 formatter
@@ -244,7 +204,7 @@ impl fmt::Debug for EventPayload {
 impl fmt::Display for EventPayload {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &*self.0 {
-            Repr::Raw(raw, _) => fmt::Display::fmt(&**raw, formatter),
+            Repr::Raw(raw) => fmt::Display::fmt(&**raw, formatter),
             Repr::Spliced(spliced) => spliced
                 .pieces()
                 .into_iter()
@@ -256,7 +216,7 @@ impl fmt::Display for EventPayload {
 impl Serialize for EventPayload {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &*self.0 {
-            Repr::Raw(raw, _) => raw.serialize(serializer),
+            Repr::Raw(raw) => raw.serialize(serializer),
             Repr::Spliced(spliced) => match spliced.joined.get() {
                 Some(joined) => joined.serialize(serializer),
                 None => RawValue::from_string(spliced.join())

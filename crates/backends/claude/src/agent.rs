@@ -16,7 +16,7 @@ use nanocode_agent_core::{
         StagedToolDescription, TurnBoundary,
     },
     compaction::{CompactionOwner, Compactor, InstalledCompaction, LiveInstructions, TailTurn},
-    events::{AgentEventKind, AgentEventPublisher, AgentOutput, EventPayload, TextDeltaRef},
+    events::{AgentEventKind, AgentEventPublisher, TextDeltaRef},
     hedge::HedgeOutcome,
     input::Prompt,
 };
@@ -564,17 +564,8 @@ impl ClaudeNestedToolUpdate {
 type RoutedUpdate = (ClaudeNestedToolUpdate, NestedToolRoute);
 
 #[derive(Clone)]
-pub struct ClaudeToolProgress(
-    nanocode_sync::mpsc::UnboundedSender<RoutedUpdate>,
-    Option<Arc<Slot<Vec<AgentOutput>>>>,
-);
+pub struct ClaudeToolProgress(nanocode_sync::mpsc::UnboundedSender<RoutedUpdate>);
 impl ClaudeToolProgress {
-    pub(crate) fn settled(&self, execution: &nanocode_tool_host::embedded::CodeModeExecution) {
-        if let Some(slot) = &self.1 {
-            drop(slot.put(execution.agent_outputs()));
-        }
-    }
-
     pub fn update(&self, update: ClaudeNestedToolUpdate) {
         self.update_routed(update, NestedToolRoute::Direct);
     }
@@ -8145,7 +8136,7 @@ impl State {
         let progress = progress.clone();
         Box::pin(async move {
             for cleanup in &cleanups {
-                cleanup(ClaudeToolProgress(progress.clone(), None)).await;
+                cleanup(ClaudeToolProgress(progress.clone())).await;
             }
         })
     }
@@ -8161,7 +8152,7 @@ impl State {
                 completed: HashSet::new(),
                 unknown: Vec::new(),
             };
-            let settled = cleanup(ClaudeToolProgress(sender, None));
+            let settled = cleanup(ClaudeToolProgress(sender));
             let mut settled = std::pin::pin!(settled);
             loop {
                 nanocode_sync::select! {

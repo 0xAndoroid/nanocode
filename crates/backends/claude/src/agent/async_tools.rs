@@ -424,7 +424,7 @@ pub(super) async fn hold(
     let (call, _) = oldest(jobs)?;
     let (sender, mut updates) = nanocode_sync::mpsc::unbounded_channel();
     let mut invocation = state.invocation(&call, events, cursor);
-    invocation.progress = Some(ClaudeToolProgress(sender, None));
+    invocation.progress = Some(ClaudeToolProgress(sender));
     let mut live = LiveNestedCalls {
         state,
         events,

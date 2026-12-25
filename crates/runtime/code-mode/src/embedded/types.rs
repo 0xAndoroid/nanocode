@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nanocode_tool_contracts::{CellGate, SharedHistory, ToolContext, ToolOutputBody, ToolSettings};
-use nanocode_types_core::{events::AgentOutput, responses::ResponseItem};
+use nanocode_types_core::responses::ResponseItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -220,18 +220,6 @@ impl CodeModeExecution {
                 }
             }
         }
-    }
-
-    #[must_use]
-    pub fn agent_outputs(&self) -> Vec<AgentOutput> {
-        if !self.success || self.truncated || self.cell.as_ref().is_some_and(|cell| cell.running) {
-            return Vec::new();
-        }
-        self.nested_calls
-            .iter()
-            .filter(|call| call.success && !call.settled_after_script)
-            .flat_map(|call| AgentOutput::reported(&call.name, &call.structured_result))
-            .collect()
     }
 
     pub(crate) fn failed(wall_time: f64, message: &str, nested_calls: Vec<NestedToolCall>) -> Self {

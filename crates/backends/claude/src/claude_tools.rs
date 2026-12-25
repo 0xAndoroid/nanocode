@@ -800,9 +800,6 @@ impl Call {
             }
         }
         .map_err(|error| error.to_string())?;
-        if let Some(progress) = &invocation.progress {
-            progress.settled(&execution);
-        }
         Ok(code_reply(execution, &invocation.call_id).await)
     }
 

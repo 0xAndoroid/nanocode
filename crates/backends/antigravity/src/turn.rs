@@ -7,7 +7,7 @@ use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
     Result, SideAnswer, TurnResult, TurnUsage,
     compaction::{Round, SummaryUsage},
-    events::{AgentEventKind, AgentEventPublisher, AgentOutput, OpenToolCalls, WithheldToolInput},
+    events::{AgentEventKind, AgentEventPublisher, OpenToolCalls, WithheldToolInput},
     input::{Prompt, PromptMessageRole},
 };
 use nanocode_backend_antigravity_client::{
@@ -425,7 +425,6 @@ pub(crate) fn visible(parts: &[Part]) -> String {
 }
 
 struct Ran {
-    agent_outputs: Vec<AgentOutput>,
     key: &'static str,
     body: String,
     parts: Vec<Part>,
@@ -1202,7 +1201,6 @@ impl Inner {
                     format!("Encountered error in tool validation: tool {name:?} not found")
                 }),
                 parts: Vec::new(),
-                agent_outputs: Vec::new(),
                 full: None,
                 wrapped: None,
                 truncated: false,
@@ -1218,7 +1216,6 @@ impl Inner {
                     key: "output",
                     body: output.text,
                     parts: output.parts,
-                    agent_outputs: output.agent_outputs,
                     full: output.full,
                     wrapped: None,
                     truncated: output.truncated,
@@ -1229,7 +1226,6 @@ impl Inner {
                     key: "error",
                     body: output.text,
                     parts: output.parts,
-                    agent_outputs: output.agent_outputs,
                     full: output.full,
                     wrapped: None,
                     truncated: false,
@@ -1250,7 +1246,6 @@ impl Inner {
             key,
             body: rendered,
             parts: output.parts,
-            agent_outputs: output.agent_outputs,
             full: output.full,
             wrapped: Some((output.text, wrap)),
             truncated: output.truncated || cut_by_wrap,
@@ -1286,7 +1281,6 @@ impl Inner {
                 key,
                 body,
                 parts: output.parts,
-                agent_outputs: output.agent_outputs,
                 full: output.full,
                 wrapped: None,
                 truncated: output.truncated || truncated,
@@ -1296,7 +1290,6 @@ impl Inner {
             key: "error",
             body: MOVED.to_owned(),
             parts: Vec::new(),
-            agent_outputs: Vec::new(),
             full: None,
             wrapped: None,
             truncated: false,
@@ -1983,7 +1976,6 @@ impl Inner {
                         key,
                         body,
                         parts: settled.parts,
-                        agent_outputs: Vec::new(),
                         full: None,
                         wrapped: None,
                         truncated,
@@ -1993,7 +1985,6 @@ impl Inner {
                     key: settled.key,
                     body: settled.body,
                     parts: settled.parts,
-                    agent_outputs: Vec::new(),
                     full: None,
                     wrapped: None,
                     truncated: false,
@@ -2082,15 +2073,7 @@ impl Inner {
                 object.insert("truncated".to_owned(), Value::Bool(true));
             }
             pending.complete(&call_id);
-            if ran.truncated {
-                ran.agent_outputs.clear();
-            }
-            crate::driver::emit_with_outputs(
-                events,
-                AgentEventKind::ToolResult,
-                event,
-                ran.agent_outputs,
-            );
+            emit(events, AgentEventKind::ToolResult, event);
             state
                 .progress
                 .responses

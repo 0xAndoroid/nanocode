@@ -61,7 +61,6 @@ pub(super) fn call_tool<'a>(
             unknown: Vec::new(),
         };
         let mut stopped = false;
-        let mut agent_outputs = Vec::new();
         if recovered.is_none() {
             state
                 .fact_intent(cursor.operation.as_deref(), id, cell)
@@ -78,8 +77,7 @@ pub(super) fn call_tool<'a>(
             let (sender, mut updates) = nanocode_sync::mpsc::unbounded_channel();
             let stopper = sender.clone();
             let mut invocation = invocation;
-            let settled = Arc::default();
-            invocation.progress = Some(ClaudeToolProgress(sender, Some(Arc::clone(&settled))));
+            invocation.progress = Some(ClaudeToolProgress(sender));
             let mut call = handler(input, invocation);
             let outcome = loop {
                 nanocode_sync::select! {
@@ -105,10 +103,7 @@ pub(super) fn call_tool<'a>(
                 live.publish(update);
             }
             match outcome {
-                Some(outcome) => {
-                    agent_outputs = settled.take().unwrap_or_default();
-                    outcome
-                }
+                Some(outcome) => outcome,
                 None => {
                     drop(call);
                     stopped = true;
@@ -266,51 +261,41 @@ pub(super) fn call_tool<'a>(
             .and_then(|code| code.get("truncated"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if let Some(report) = &structured_result {
-            agent_outputs.extend(AgentOutput::reported(name, report));
-        }
-        let result = event::ToolResult::new(
-            event::Call {
-                call_id: id,
-                tool: name,
-                status: if stopped {
-                    "cancelled"
-                } else if is_error {
-                    "failed"
-                } else {
-                    "completed"
+        state.emit(
+            events,
+            AgentEventKind::ToolResult,
+            event::ToolResult::new(
+                event::Call {
+                    call_id: id,
+                    tool: name,
+                    status: if stopped {
+                        "cancelled"
+                    } else if is_error {
+                        "failed"
+                    } else {
+                        "completed"
+                    },
+                    duration_ns: nanocode_platform::elapsed(began)
+                        .as_nanos()
+                        .min(u128::from(u64::MAX)) as u64,
                 },
-                duration_ns: nanocode_platform::elapsed(began)
-                    .as_nanos()
-                    .min(u128::from(u64::MAX)) as u64,
-            },
-            &content,
-            code_truncated,
-            structured_result.as_ref(),
-            metadata.as_ref(),
+                &content,
+                code_truncated,
+                structured_result.as_ref(),
+                metadata.as_ref(),
+            ),
         );
-        let payload = nanocode_agent_core::events::exact_raw_value(&event::InTurn {
-            payload: result,
-            turn_id: events.turn_id().unwrap_or(events.request_id()),
-        });
         let code_tokens = state
             .tool_result_tokens
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
-        let (content, cut) = match tool_result_limit(
+        let content = match tool_result_limit(
             name,
             code_tokens,
             state.session_context.settings.tool_output_max_chars,
         ) {
-            None => (content, None),
-            Some(limit) => bound_tool_result(content, limit),
+            None => content,
+            Some(limit) => bound_tool_result(content, limit).0,
         };
-        if let Ok(raw) = payload {
-            if cut.is_some() {
-                agent_outputs.clear();
-            }
-            let payload = EventPayload::with_agent_outputs(raw, agent_outputs);
-            let _ = events.publish_next(AgentEventKind::ToolResult, payload);
-        }
         let content = match super::async_tools::result(
             state,
             (events, cursor),
