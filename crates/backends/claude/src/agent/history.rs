@@ -3837,9 +3837,15 @@ fn synthetic_user(message: &Message, include_recovery: bool) -> bool {
         })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Rounds {
+    pub(super) index: u32,
+    pub(super) steers: u32,
+}
+
 fn oldest_recovery_round(
     history: &[HistoryMessage],
-    cursor: &super::Cursor,
+    cursor: Rounds,
 ) -> Option<std::ops::Range<usize>> {
     let mut replies = history
         .iter()
@@ -3898,7 +3904,7 @@ fn oldest_recovery_round(
     None
 }
 
-pub(super) fn trim_recovery_summary(messages: &mut History, cursor: &super::Cursor) -> bool {
+pub(super) fn trim_recovery_summary(messages: &mut History, cursor: Rounds) -> bool {
     let Some((_instructions, history)) = messages.split_last() else {
         return false;
     };

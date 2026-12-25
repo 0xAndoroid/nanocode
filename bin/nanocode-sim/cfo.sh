@@ -1017,6 +1017,10 @@ default_table='
 1 canary_prepared_compaction_repin_forgets_install canary:8 --scenario prepared_compaction --mutation repin_forgets_install
 1 canary_prepared_compaction_checkpoint_drops_pin canary:8 --scenario prepared_compaction --mutation checkpoint_drops_pin
 1 canary_prepared_compaction_recovery_forgets_rapid canary:8 --scenario prepared_compaction --mutation recovery_forgets_rapid
+1 canary_prepared_compaction_overflow_cuts_reply canary:8 --scenario prepared_compaction --mutation overflow_cuts_reply
+1 canary_prepared_compaction_overflow_forgets_prompt canary:8 --scenario prepared_compaction --mutation overflow_forgets_prompt
+1 canary_prepared_compaction_exhausted_counts_as_answer canary:8 --scenario prepared_compaction --mutation exhausted_counts_as_answer
+1 canary_prepared_compaction_empty_tail_summarized_again canary:8 --scenario prepared_compaction --mutation empty_tail_summarized_again
 1 canary_prepared_compaction_resumed_turn_marked canary:8 --scenario prepared_compaction --mutation resumed_turn_marked
 1 canary_prepared_compaction_resent_turn_marked canary:8 --scenario prepared_compaction --mutation resent_turn_marked
 1 canary_prepared_compaction_summary_prompt_moves_notice canary:8 --scenario prepared_compaction --mutation summary_prompt_moves_notice
@@ -1234,7 +1238,6 @@ default_table='
 1 canary_wire_parity_claude_skip_recovery_trim canary:8 --scenario wire_parity --mutation claude_skip_recovery_trim
 1 canary_wire_parity_claude_split_recovery_at_user canary:8 --scenario wire_parity --mutation claude_split_recovery_at_user
 1 canary_wire_parity_claude_forget_http_refusal canary:8 --scenario wire_parity --mutation claude_forget_http_refusal
-1 canary_wire_parity_claude_reuse_recovery_scope canary:8 --scenario wire_parity --mutation claude_reuse_recovery_scope
 1 canary_wire_parity_claude_decode_cold_checkpoint canary:8 --scenario wire_parity --mutation claude_decode_cold_checkpoint
 1 canary_wire_parity_claude_compact_unread_tool_image canary:8 --scenario wire_parity --mutation claude_compact_unread_tool_image
 1 canary_wire_parity_compaction_forgets_state canary:8 --scenario wire_parity --mutation compaction_forgets_state
@@ -1342,8 +1345,6 @@ default_table='
 1 canary_prompt_cache_claude_openai_fork_changes_cache_key canary:8 --scenario prompt_cache --mutation claude_openai_fork_changes_cache_key
 1 canary_prompt_cache_claude_compaction_drops_effort_updates canary:8 --scenario prompt_cache --mutation claude_compaction_drops_effort_updates
 1 canary_prompt_cache_claude_compaction_rewrites_cached_media canary:8 --scenario prompt_cache --mutation claude_compaction_rewrites_cached_media
-1 canary_prompt_cache_claude_compaction_usage_raw canary:8 --scenario prompt_cache --mutation claude_compaction_usage_raw
-1 canary_prompt_cache_claude_compaction_rejected_usage_dropped canary:8 --scenario prompt_cache --mutation claude_compaction_rejected_usage_dropped
 1 canary_prompt_cache_claude_tool_schema_keys_uncanonicalized canary:8 --scenario prompt_cache --mutation claude_tool_schema_keys_uncanonicalized
 1 canary_prompt_cache_claude_blob_image_size_uses_url_len canary:8 --scenario prompt_cache --mutation claude_blob_image_size_uses_url_len
 1 canary_prompt_cache_claude_evict_unseen_images canary:8 --scenario prompt_cache --mutation claude_evict_unseen_images

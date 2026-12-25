@@ -26,9 +26,9 @@ use nanocode_types_core::events::AgentEventKind;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use stage::{
-    Answer, BATCHES, Checked, FALLBACK_MODEL, HOLD, HUGE, Login, Medium, Options, PacedGates,
-    REFUSE, RELEASE, REST, SEARCH, SESSION, SIZE, SPENT, Session, Store, TOO_LONG, TOOLS, UNSIGNED,
-    Wire, facts, marks, open,
+    Answer, BATCHES, Checked, EXHAUST, FALLBACK_MODEL, HOLD, HUGE, Login, Medium, Options,
+    PacedGates, REFUSE, RELEASE, REST, SEARCH, SESSION, SIZE, SPENT, Session, Store, TOO_LONG,
+    TOOLS, UNSIGNED, Wire, facts, marks, open,
 };
 
 use crate::{
@@ -208,6 +208,22 @@ const MUTATIONS: &[(&str, Broken)] = &[
     (
         "summary_prompt_moves_notice",
         Broken::Claude(Claude::SummaryPromptMovesNotice),
+    ),
+    (
+        "overflow_cuts_reply",
+        Broken::Claude(Claude::OverflowCutsReply),
+    ),
+    (
+        "overflow_forgets_prompt",
+        Broken::Claude(Claude::OverflowForgetsPrompt),
+    ),
+    (
+        "exhausted_counts_as_answer",
+        Broken::Claude(Claude::ExhaustedCountsAsAnswer),
+    ),
+    (
+        "empty_tail_summarized_again",
+        Broken::Engine(Engine::EmptyTailSummarizedAgain),
     ),
 ];
 
@@ -2510,7 +2526,7 @@ fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 59] = [
+    let cases: [(&str, Checked<u64>); 61] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2663,6 +2679,14 @@ fn run_checks(
         (
             "overflow: a refused request",
             overflow::refused_request(seed),
+        ),
+        (
+            "overflow: a response that exhausted the window",
+            overflow::exhausted_response(seed),
+        ),
+        (
+            "overflow: a response that exhausted the window again",
+            overflow::exhausted_again(seed),
         ),
         (
             "overflow: a request that does not fit",

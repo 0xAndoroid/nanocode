@@ -12,8 +12,8 @@ use nanocode_agent_core::{
     SteerReceiptStatus, Thinking, TurnResult, TurnUsage, UsdAmount,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
-        BackendTurn, BackendTurnKey, BuilderBackend, CompactionStatus, ContextBudget,
-        LifecycleBackend, StagedToolDescription, TurnBoundary,
+        BackendTurn, BackendTurnKey, BuilderBackend, ContextBudget, LifecycleBackend,
+        StagedToolDescription, TurnBoundary,
     },
     compaction::{CompactionOwner, Compactor, InstalledCompaction, LiveInstructions, TailTurn},
     events::{AgentEventKind, AgentEventPublisher, AgentOutput, EventPayload, TextDeltaRef},
@@ -5676,14 +5676,18 @@ impl State {
         }
     }
 }
-enum Settling<'a> {
-    Recovery(&'a Usage),
-    Prepared {
-        ticket: InstalledCompaction,
-        turns: Vec<TailTurn>,
-        idle: bool,
-        trigger: &'static str,
-    },
+struct Settling {
+    ticket: InstalledCompaction,
+    turns: Vec<TailTurn>,
+    idle: bool,
+    trigger: &'static str,
+    closes: Closes,
+}
+
+enum Closes {
+    Nothing,
+    Request,
+    Response,
 }
 
 #[derive(Default)]
@@ -5806,78 +5810,6 @@ impl WireScope<'_> {
         match self {
             Self::Main(_) => Self::Main(None),
             Self::Side(_) => self,
-        }
-    }
-}
-
-struct CompactionUsage {
-    after_model_call_index: u32,
-    started: Instant,
-    prior: Usage,
-    current: Usage,
-}
-
-impl CompactionUsage {
-    fn new(after_model_call_index: u32) -> Self {
-        Self {
-            after_model_call_index,
-            started: nanocode_platform::now(),
-            prior: Usage::default(),
-            current: Usage::default(),
-        }
-    }
-
-    fn total(&self) -> Usage {
-        let mut total = self.prior.clone();
-        if self.current != Usage::default() {
-            add_usage(&mut total, &self.current);
-        }
-        total
-    }
-
-    fn start(
-        &self,
-        state: &State,
-        events: &AgentEventPublisher,
-        context: &Conversation,
-        cursor: &Cursor,
-    ) {
-        state.emit(
-            events,
-            AgentEventKind::ModelCompactionStarted,
-            json!({
-                "after_model_call_index": self.after_model_call_index,
-                "active_context_tokens": context.active_context_tokens,
-                "auto_compact_token_limit": cursor.threshold,
-            }),
-        );
-    }
-
-    fn retry(
-        &mut self,
-        state: &State,
-        cancel: &Cancellation,
-        context: &Conversation,
-        cursor: &Cursor,
-    ) {
-        if let Some(events) = &cancel.attempts
-            && State::has_usage(&self.current)
-        {
-            state.emit(
-                events,
-                AgentEventKind::ModelCompactionCompleted,
-                State::compacted_payload(
-                    self.after_model_call_index,
-                    telemetry::elapsed_ns(self.started),
-                    CompactionStatus::Failed,
-                    &self.current,
-                    None,
-                    None,
-                ),
-            );
-            add_usage(&mut self.prior, &std::mem::take(&mut self.current));
-            self.started = nanocode_platform::now();
-            self.start(state, events, context, cursor);
         }
     }
 }
@@ -7227,144 +7159,6 @@ impl State {
         (supported && self.fast_mode.load(Ordering::SeqCst)).then_some(crate::Speed::Fast)
     }
 
-    const fn has_usage(usage: &Usage) -> bool {
-        usage.input_tokens > 0
-            || usage.cache_read_input_tokens > 0
-            || usage.cache_creation_input_tokens > 0
-            || usage.output_tokens > 0
-            || usage.reasoning_output_tokens > 0
-    }
-
-    fn compacted_payload(
-        after_model_call_index: u32,
-        duration_ns: u64,
-        status: CompactionStatus,
-        usage: &Usage,
-        summary: Option<&str>,
-        staged: Option<&StagedToolDescription>,
-    ) -> Value {
-        let mut payload = json!({
-            "after_model_call_index": after_model_call_index,
-            "attempt": 1,
-            "connection_generation": 0,
-            "status": status,
-            "duration_ns": duration_ns,
-            "time_to_first_event_ns": 0,
-            "time_to_first_output_ns": null,
-            "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
-                json!(usage)
-            } else {
-                json!(event::ModelCallUsage::from(usage))
-            },
-        });
-        if let Some(staged) = staged {
-            payload["host_binding"] = json!(staged);
-        }
-        if let Some(summary) = summary {
-            payload["summary"] = Value::String(summary.to_owned());
-        }
-        payload
-    }
-
-    fn compaction_finished(
-        after_model_call_index: u32,
-        started: Instant,
-        usage: &Usage,
-        result: &Result<(String, Option<StagedToolDescription>)>,
-    ) -> (AgentEventKind, Value) {
-        let duration_ns =
-            u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
-        match result {
-            Ok((summary, staged)) => (
-                AgentEventKind::ModelCompactionCompleted,
-                Self::compacted_payload(
-                    after_model_call_index,
-                    duration_ns,
-                    CompactionStatus::Completed,
-                    usage,
-                    Some(summary),
-                    staged.as_ref(),
-                ),
-            ),
-            Err(error)
-                if CompactionStatus::failure(error) == CompactionStatus::Unresolved
-                    || Self::has_usage(usage)
-                        && !crate::sim::mutated(
-                            crate::sim::Mutation::CompactionRejectedUsageDropped,
-                        ) =>
-            {
-                (
-                    AgentEventKind::ModelCompactionCompleted,
-                    Self::compacted_payload(
-                        after_model_call_index,
-                        duration_ns,
-                        CompactionStatus::failure(error),
-                        usage,
-                        None,
-                        None,
-                    ),
-                )
-            }
-            Err(error) => (
-                AgentEventKind::ModelCompactionFailed,
-                json!({
-                    "after_model_call_index": after_model_call_index,
-                    "duration_ns": duration_ns,
-                    "error": error.to_string(),
-                }),
-            ),
-        }
-    }
-
-    #[inline(never)]
-    fn compact_in_turn<'a>(
-        &'a self,
-        events: &'a AgentEventPublisher,
-        after_model_call_index: u32,
-        compaction: (&'a mut Conversation, &'a Cancellation),
-        cursor: &'a mut Cursor,
-        step: &'a str,
-        spent: &'a mut Usage,
-    ) -> AgentFuture<'a, Result<()>> {
-        Box::pin(self.compact_in_turn_inner(
-            events,
-            after_model_call_index,
-            compaction,
-            cursor,
-            step,
-            spent,
-        ))
-    }
-
-    async fn compact_in_turn_inner(
-        &self,
-        events: &AgentEventPublisher,
-        after_model_call_index: u32,
-        compaction: (&mut Conversation, &Cancellation),
-        cursor: &mut Cursor,
-        step: &str,
-        spent: &mut Usage,
-    ) -> Result<()> {
-        let (conversation, cancel) = compaction;
-        let mut usage = CompactionUsage::new(after_model_call_index);
-        usage.start(self, events, conversation, cursor);
-        let result =
-            Box::pin(self.compact_locked(conversation, cancel, cursor, step, &mut usage)).await;
-        let (kind, payload) = Self::compaction_finished(
-            after_model_call_index,
-            usage.started,
-            &usage.current,
-            &result,
-        );
-        self.emit(events, kind, payload);
-        let total = usage.total();
-        if result.is_ok() || events.attempt_finished() && total != Usage::default() {
-            add_usage(spent, &total);
-        }
-        result
-            .map(drop)
-            .map_err(|e| CompactionStatus::settlement_error(e, turn_usage(&total)))
-    }
     fn emit_run_started(&self, request: &BackendPrompt) -> (&'static str, String) {
         let (reasoning_mode, effort) = self.run_labels();
         self.emit(
@@ -8547,69 +8341,40 @@ impl State {
             output_reserve,
         )
     }
-    async fn compact_locked(
-        &self,
-        context: &mut Conversation,
-        cancel: &Cancellation,
-        cursor: &mut Cursor,
-        step: &str,
-        usage: &mut CompactionUsage,
-    ) -> Result<(String, Option<StagedToolDescription>)> {
-        let span = telemetry::compaction_span(&telemetry::CompactionLabels {
-            session_id: &self.session_id,
-            model: &cursor.template.model,
-            trigger: "context_recovery",
-            step,
-            active_context_tokens: context.active_context_tokens,
-            threshold: cursor.threshold,
-        });
-        let started = nanocode_platform::now();
-        let result = async {
-            let generated =
-                turn::summarize_locked(self, context, cancel, cursor, step, usage).await?;
-            let spent = usage.total();
-            let settling = Settling::Recovery(&spent);
-            Box::pin(self.settle_compaction(context, cursor, generated, settling, step)).await
-        }
-        .instrument(span.clone())
-        .await;
-        if result.is_ok() {
-            telemetry::record_compaction(&span, &usage.total(), context.active_context_tokens);
-            if let Some(id) = &context.previous_message_id {
-                span.record("model.response.id", id.as_str());
-            }
-        }
-        telemetry::finish_compaction(&span, telemetry::elapsed_ns(started), result.as_ref().err());
-        result
-    }
     async fn settle_compaction(
         &self,
         context: &mut Conversation,
         cursor: &mut Cursor,
         (mut next, summary, response): (Conversation, String, crate::MessageResponse),
-        settling: Settling<'_>,
+        settling: Settling,
         step: &str,
     ) -> Result<(String, Option<StagedToolDescription>)> {
         let mut candidate = cursor.clone();
         if let Some(own) = self.unlatched_model(context, &next) {
             self.retarget_template_model(&mut candidate.template, &own);
         }
-        let (idle, trigger, ticket, spent) = match settling {
-            Settling::Recovery(spent) => (false, "auto", None, Some(spent)),
-            Settling::Prepared {
-                ticket,
-                turns,
-                idle,
-                trigger,
-            } => (idle, trigger, Some((ticket, turns)), None),
-        };
+        let Settling {
+            ticket,
+            turns,
+            idle,
+            trigger,
+            closes,
+        } = settling;
         let (text, staged) = self.stage_prefix(&mut candidate).await?;
-        if spent.is_some() && candidate.size_retry.is_none() {
-            candidate.index += 1;
-            next.messages.push(Message::text(
-                Role::User,
-                "Continue the current task from the interrupted response. The context window was exhausted. Do not repeat completed tool actions.",
-            ).into());
+        match closes {
+            Closes::Nothing => {}
+            Closes::Request => {
+                candidate.context_recovery_attempted = true;
+                candidate.size_retry = Some(durable::SizeRetry::Compacted);
+            }
+            Closes::Response => {
+                candidate.context_recovery_attempted = true;
+                candidate.index += 1;
+                next.messages.push(Message::text(
+                    Role::User,
+                    "Continue the current task from the interrupted response. The context window was exhausted. Do not repeat completed tool actions.",
+                ).into());
+            }
         }
         let packed = next.packed_messages();
         next.active_context_tokens = turn::packed_tokens_with(
@@ -8621,16 +8386,13 @@ impl State {
         );
         self.retain_pending(&mut candidate, &packed);
         drop(packed);
-        if let Some(spent) = spent {
-            add_usage(&mut candidate.usage, spent);
-        }
         let prefix = Arc::new(crate::durability::Prefix {
             system: candidate.template.system.clone(),
             tools: candidate.template.tools.clone(),
             host_binding: candidate.host_binding.clone(),
         });
         if self.facts().is_some_and(|f| f.facts_only()) {
-            self.fact_compacted(&candidate, &response, &next, idle, ticket)
+            self.fact_compacted(&candidate, &response, &next, idle, (ticket, turns))
                 .await?;
             if idle {
                 if let (Some(policy), Some(id)) = (&self.policy, &candidate.operation)
@@ -8655,19 +8417,14 @@ impl State {
                 template: None,
                 prefix: Some(Arc::clone(&prefix)),
                 settings: self.live_settings.clone(),
-                compaction: ticket
-                    .as_ref()
-                    .map(|(installed, _)| installed.clone())
-                    .or_else(|| {
-                        self.compactor.last_installed().filter(|_| {
-                            !crate::sim::mutated(crate::sim::Mutation::RecoveryForgetsInstall)
-                        })
-                    }),
+                compaction: (matches!(closes, Closes::Nothing)
+                    || !crate::sim::mutated(crate::sim::Mutation::RecoveryForgetsInstall))
+                .then(|| ticket.clone()),
             };
             Box::pin(self.commit_compaction_cursor(&mut next, &mut candidate, idle, persisted))
                 .await?;
             if let Err(error) = self
-                .fact_compacted(&candidate, &response, &next, idle, ticket)
+                .fact_compacted(&candidate, &response, &next, idle, (ticket, turns))
                 .await
             {
                 next.recovery_notices.push(error.to_string());

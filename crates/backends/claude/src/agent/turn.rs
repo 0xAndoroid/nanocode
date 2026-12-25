@@ -382,17 +382,9 @@ pub(super) fn packed_tokens_with(
         .div_ceil(4)
 }
 
-pub(super) enum SummaryScope<'a> {
-    Foreground {
-        cursor: &'a Cursor,
-        conversation: &'a Conversation,
-        step: &'a str,
-    },
-    Prepared(&'a SideRender),
-}
-
 pub(super) struct SummaryRequest<'a> {
-    pub(super) scope: SummaryScope<'a>,
+    pub(super) side: &'a SideRender,
+    pub(super) trim: Option<history::Rounds>,
     pub(super) cancel: &'a Cancellation,
     pub(super) template: MessagesRequest,
     pub(super) wire_profile: Option<&'a crate::FrozenWireProfile>,
@@ -407,17 +399,15 @@ pub(super) struct Summarized {
     pub(super) summary: String,
     pub(super) continued: String,
     pub(super) stripped_thinking: bool,
-    pub(super) notices: Vec<String>,
 }
 
 pub(super) fn summarize_text<'a>(
     state: &'a State,
     mut request: SummaryRequest<'a>,
     messages: &'a mut history::History,
-    usage: &'a mut CompactionUsage,
+    usage: &'a mut Usage,
 ) -> AgentFuture<'a, Result<Summarized>> {
     Box::pin(async move {
-        let mut notices = Vec::new();
         let mut request_only_tail = 1usize;
         if request.low_effort && request.template.effort_updates {
             messages.push(Message::effort(crate::Effort::Low).into());
@@ -444,46 +434,6 @@ pub(super) fn summarize_text<'a>(
         let mut dropped_rounds = 0_u64;
         for force_text in [false, true] {
             let outcome = loop {
-                let forced;
-                let (scope, effect, container, previous_message_id) = match &request.scope {
-                    SummaryScope::Foreground {
-                        cursor,
-                        conversation,
-                        step,
-                    } => {
-                        let step = if force_text {
-                            forced = format!("{step}-text");
-                            forced.as_str()
-                        } else {
-                            step
-                        };
-                        usage.retry(state, request.cancel, conversation, cursor);
-                        let effect = cursor.effect(state, step).map(|effect| {
-                            let effect = if dropped_rounds == 0
-                                || crate::sim::mutated(crate::sim::Mutation::ReuseRecoveryScope)
-                            {
-                                effect
-                            } else {
-                                effect.scoped(&format!("drop-{dropped_rounds}"))
-                            };
-                            match (stripped_thinking, stripped_binding) {
-                                (true, true) => {
-                                    effect.scoped("unsigned-thinking-no-thinking-binding")
-                                }
-                                (true, false) => effect.scoped("unsigned-thinking"),
-                                (false, true) => effect.scoped("no-thinking-binding"),
-                                (false, false) => effect,
-                            }
-                        });
-                        (
-                            WireScope::Main(None),
-                            effect,
-                            conversation.container.as_deref(),
-                            conversation.previous_message_id.as_deref(),
-                        )
-                    }
-                    SummaryScope::Prepared(side) => (WireScope::Side(side), None, None, None),
-                };
                 let stored_len = messages.len().saturating_sub(request_only_tail);
                 let outcome = state
                     .response(
@@ -493,19 +443,19 @@ pub(super) fn summarize_text<'a>(
                         None,
                         0,
                         ResponseContext {
-                            paid: Some(&mut usage.current),
+                            paid: Some(&mut *usage),
                             origin: request.origin.clone(),
                             compaction: Some(request.boundary),
                             force_text,
-                            container,
-                            previous_message_id,
+                            container: None,
+                            previous_message_id: None,
                             template: Some(&request.template),
                             wire_profile: request.wire_profile,
-                            effect,
+                            effect: None,
                             journal: None,
                             threaded: false,
                             preempt: None,
-                            scope,
+                            scope: WireScope::Side(request.side),
                             stored: Some(&messages[..stored_len]),
                         },
                     )
@@ -523,11 +473,11 @@ pub(super) fn summarize_text<'a>(
                         stripped_binding = true;
                     }
                     Err(failure)
-                        if let SummaryScope::Foreground { cursor, .. } = &request.scope
+                        if let Some(rounds) = request.trim
                             && failure.recovery.is_none()
                             && request_too_large(&failure.error)
                             && !crate::sim::mutated(crate::sim::Mutation::SkipRecoveryTrim)
-                            && history::trim_recovery_summary(messages, cursor) =>
+                            && history::trim_recovery_summary(messages, rounds) =>
                     {
                         dropped_rounds += 1;
                         nanocode_trace::warn!(
@@ -540,9 +490,6 @@ pub(super) fn summarize_text<'a>(
                     outcome => break outcome.map_err(|failure| failure.error)?,
                 }
             };
-            if let Some(upgrade) = outcome.upgrade {
-                notices.push(upgrade.notice);
-            }
             let calls_tools = outcome
                 .message
                 .content
@@ -583,184 +530,7 @@ pub(super) fn summarize_text<'a>(
             summary,
             continued,
             stripped_thinking,
-            notices,
         })
-    })
-}
-
-pub(super) fn summarize_locked<'a>(
-    state: &'a State,
-    context: &'a Conversation,
-    cancel: &'a Cancellation,
-    cursor: &'a Cursor,
-    step: &'a str,
-    usage: &'a mut CompactionUsage,
-) -> AgentFuture<'a, Result<(Conversation, String, crate::MessageResponse)>> {
-    Box::pin(async move {
-        state.load_all(&[&context.messages]).await?;
-        let mut messages = context.packed_messages();
-        if messages.is_empty() {
-            return Err(unsupported("Claude cannot compact empty history"));
-        }
-        let operation = cursor.operation.as_deref().unwrap_or_default();
-        if let Some(facts) = state.facts()
-            && facts.read(|fold| fold.template().is_none()).await?
-        {
-            state
-                .sync_facts(
-                    operation,
-                    (&cursor.template, cursor.wire_profile.as_ref()),
-                    (
-                        context.container.as_deref(),
-                        context.previous_message_id.as_deref(),
-                    ),
-                    &messages,
-                    context,
-                )
-                .await?;
-            state.pin_facts().await?;
-        }
-        if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
-            state.render_round(operation, &messages).await?;
-        }
-        let outcome = state
-            .lifecycle(
-                cursor,
-                cancel,
-                &format!("{step}-pre"),
-                crate::ClaudeLifecycleEvent::PreCompact {
-                    trigger: "auto".into(),
-                    custom_instructions: String::new(),
-                },
-            )
-            .await?;
-        precompact_admits(&outcome)?;
-
-        let split_round = context.pending_continuation || images::unread_tool_image(&messages);
-        let mut retained = if split_round {
-            let start = unfinished_server_turn_start(&messages)
-                .or_else(|| current_server_turn_start(&messages))
-                .or_else(|| {
-                    messages
-                        .iter()
-                        .rposition(|message| message.role() == Role::Assistant)
-                })
-                .unwrap_or(messages.len());
-            messages.vec_mut().split_off(start)
-        } else {
-            Vec::new()
-        };
-        let retained_count = retained.len();
-        let mut template = cursor.template.clone();
-        template.effort_updates = false;
-        match recovery_thinking(&template.model) {
-            RecoveryThinking::Disabled => {
-                template.thinking = Some(json!({"type":"disabled"}));
-                template.output_config = None;
-            }
-            RecoveryThinking::AdaptiveLow => {
-                template.thinking = Some(json!({
-                    "type":"adaptive",
-                    "block_binding":{"prefix_mismatch_behavior":"drop_block"},
-                }));
-                template.output_config = Some(crate::OutputConfig {
-                    effort: Some(crate::Effort::Low),
-                    format: None,
-                });
-            }
-            RecoveryThinking::BetweenTools => {
-                template.thinking = Some(json!({"type":"between_tools"}));
-                template.output_config = Some(crate::OutputConfig {
-                    effort: Some(crate::Effort::Low),
-                    format: None,
-                });
-            }
-        }
-        let plain = state.summary_refused.load(Ordering::SeqCst);
-        if plain {
-            plain_summaries(&mut messages);
-            plain_summaries(&mut retained);
-        }
-        history::media_placeholders(&mut messages);
-        let Summarized {
-            response,
-            summary,
-            mut continued,
-            stripped_thinking,
-            notices,
-        } = summarize_text(
-            state,
-            SummaryRequest {
-                scope: SummaryScope::Foreground {
-                    cursor,
-                    conversation: context,
-                    step,
-                },
-                cancel,
-                template,
-                wire_profile: cursor.wire_profile.as_ref(),
-                origin: cursor.host_context(state),
-                boundary: if split_round {
-                    CompactionBoundary::BeforeInstructions
-                } else {
-                    CompactionBoundary::BeforeReply
-                },
-                low_effort: false,
-                focus: None,
-            },
-            &mut messages,
-            usage,
-        )
-        .await?;
-        if stripped_thinking {
-            let mut held = history::History::from(retained);
-            history::strip_thinking(&mut held);
-            retained = held.into_vec();
-        }
-        continued.push('\n');
-        continued.push_str(COMPACT_RESUME);
-        if !retained.is_empty() {
-            continued.push_str("\n\n");
-            continued.push_str(COMPACT_KEPT);
-        }
-
-        drop(messages);
-        let mut next = context.clone();
-        state.unlatch(&mut next, &retained);
-        State::hook_context(&mut next, &outcome);
-        next.recovery_notices
-            .drain(..context.recovery_notices.len());
-        next.recovery_notices.extend(notices);
-        let mut replaced = std::mem::replace(&mut next.messages, retained.into());
-        if state.archives_compacted() {
-            if plain {
-                plain_summaries(&mut replaced);
-            }
-            if stripped_thinking {
-                history::strip_thinking(&mut replaced);
-            }
-            let dropped = replaced.len().saturating_sub(retained_count);
-            next.compacted.extend(
-                replaced
-                    .into_iter()
-                    .take(dropped)
-                    .filter(|message| !summary_message(message)),
-            );
-        } else {
-            next.admitted_tool_ids = next.admitted_tool_ids.listed(&next.messages);
-        }
-        next.previous_message_id = Some(response.id.clone());
-        next.summary = continued;
-        next.context_step = 0;
-        next.rapid_compactions = match next.rounds_since_compaction < 3 {
-            true if !crate::sim::mutated(crate::sim::Mutation::RecoveryForgetsRapid) => {
-                next.rapid_compactions.saturating_add(1)
-            }
-            _ => 1,
-        };
-        next.rounds_since_compaction = 0;
-        next.auto_compaction_suppressed = true;
-        Ok((next, summary, response))
     })
 }
 

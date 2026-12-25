@@ -299,7 +299,6 @@ pub(super) fn compaction_span(labels: &CompactionLabels<'_>) -> Span {
         compaction.step = labels.step,
         active_context_tokens = labels.active_context_tokens,
         auto_compact_token_limit = labels.threshold,
-        compacted_context_tokens = Empty,
         model.response.id = Empty,
         status = Empty,
         duration_ns = Empty,
@@ -311,12 +310,11 @@ pub(super) fn compaction_span(labels: &CompactionLabels<'_>) -> Span {
     )
 }
 
-pub(super) fn record_compaction(span: &Span, usage: &crate::Usage, compacted_context_tokens: u64) {
+pub(super) fn record_compaction(span: &Span, usage: &crate::Usage) {
     let input_tokens = usage
         .input_tokens
         .saturating_add(usage.cache_read_input_tokens)
         .saturating_add(usage.cache_creation_input_tokens);
-    span.record("compacted_context_tokens", compacted_context_tokens);
     span.record("input_tokens", input_tokens);
     span.record("cached_input_tokens", usage.cache_read_input_tokens);
     span.record(

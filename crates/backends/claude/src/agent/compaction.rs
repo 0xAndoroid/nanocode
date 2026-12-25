@@ -5,7 +5,7 @@ use nanocode_agent_core::{
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled, CompactionRun,
         CompactionTail, CompactionTrigger, ContextLoad, Install, Preparation, PreparedCompaction,
-        SummaryUsage, Ticket,
+        Round, SummaryUsage, Ticket,
     },
 };
 
@@ -70,6 +70,7 @@ pub(super) struct Live<'a> {
     pub(super) cursor: &'a mut Cursor,
     pub(super) journal: &'a mut Journal,
     pub(super) place: Place<'a>,
+    pub(super) exhausted: bool,
 }
 
 pub(super) enum Place<'a> {
@@ -97,6 +98,7 @@ pub(super) struct Summarized {
     wire_profile: Option<crate::FrozenWireProfile>,
     boundary: CompactionBoundary,
     active_context_tokens: u64,
+    rounds: Option<history::Rounds>,
 }
 
 impl Summarized {
@@ -161,7 +163,29 @@ impl State {
         if self.compactor.is_ready() || load.trigger.is_some_and(|trigger| load.input >= trigger) {
             self.refresh_account().await;
         }
-        Compactor::at_boundary(&self.shared(), live, load, cancel.cancelled()).await
+        let mut round = Round::resumed(live.cursor.context_recovery_attempted);
+        let reached = round
+            .at_boundary(&self.shared(), live, load, cancel.cancelled())
+            .await;
+        live.cursor.context_recovery_attempted = round.summarized();
+        reached
+    }
+
+    pub(super) async fn overflow(
+        &self,
+        live: &mut Live<'_>,
+        cancel: &Cancellation,
+    ) -> Result<bool> {
+        self.refresh_account().await;
+        let mut round = Round::resumed(live.cursor.context_recovery_attempted);
+        let installed = round
+            .overflow(&self.shared(), live, cancel.cancelled())
+            .await;
+        live.cursor.context_recovery_attempted = round.summarized();
+        match installed {
+            Ok(false) if cancel.is_cancelled() => Err(NanocodeError::TurnCancelled),
+            installed => installed,
+        }
     }
 
     pub(super) fn recovers_context(&self) -> bool {
@@ -256,6 +280,7 @@ impl State {
                 wire_profile: wire_profile.cloned(),
                 boundary,
                 active_context_tokens,
+                rounds: None,
             },
             active_context_tokens,
         })
@@ -290,11 +315,33 @@ impl State {
         run: &CompactionRun,
         cancel: &Cancellation,
         side: &SideRender,
-        usage: &mut CompactionUsage,
+        usage: &mut Usage,
     ) -> Result<Summary> {
         let hooks = self.precompact(cut, run, cancel).await?;
         let threshold = run.trigger() == CompactionTrigger::Threshold;
+        let overflow = run.trigger() == CompactionTrigger::Overflow;
         let mut template = cut.template.clone();
+        if overflow {
+            template.effort_updates = false;
+            let (thinking, effort) = match recovery_thinking(&template.model) {
+                RecoveryThinking::Disabled => (json!({"type":"disabled"}), None),
+                RecoveryThinking::AdaptiveLow => (
+                    json!({
+                        "type":"adaptive",
+                        "block_binding":{"prefix_mismatch_behavior":"drop_block"},
+                    }),
+                    Some(crate::Effort::Low),
+                ),
+                RecoveryThinking::BetweenTools => {
+                    (json!({"type":"between_tools"}), Some(crate::Effort::Low))
+                }
+            };
+            template.thinking = Some(thinking);
+            template.output_config = effort.map(|effort| crate::OutputConfig {
+                effort: Some(effort),
+                format: None,
+            });
+        }
         if threshold {
             if crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates) {
                 template.effort_updates = false;
@@ -314,7 +361,8 @@ impl State {
             .and_then(|model| model.as_claude())
             .is_some();
         let mut request = turn::SummaryRequest {
-            scope: turn::SummaryScope::Prepared(side),
+            side,
+            trim: cut.rounds.filter(|_| overflow),
             cancel,
             template,
             wire_profile: cut.wire_profile.as_ref(),
@@ -327,11 +375,12 @@ impl State {
             focus: run.focus.as_deref(),
         };
         if claude
+            && !overflow
             && request.focus.is_none()
             && !self.summary_refused.load(Ordering::SeqCst)
             && !self.holds_back_formats()
             && let Some((response, block)) = self
-                .summarized_by_server(&request, side, &messages, &mut usage.current)
+                .summarized_by_server(&request, side, &messages, usage)
                 .await?
         {
             let text = match &block {
@@ -352,7 +401,7 @@ impl State {
         if crate::sim::mutated(crate::sim::Mutation::CompactionDropsFallbackContext) {
             request.template.context_management = None;
         }
-        if crate::sim::mutated(crate::sim::Mutation::CompactionRewritesCachedMedia) {
+        if overflow || crate::sim::mutated(crate::sim::Mutation::CompactionRewritesCachedMedia) {
             history::media_placeholders(&mut messages);
         }
         if matches!(request.boundary, CompactionBoundary::End) {
@@ -445,7 +494,15 @@ impl State {
         let (summarized, after) = messages.split_at(install.cut.items);
         let plain = self.summary_refused.load(Ordering::SeqCst);
         let strips = stripped_thinking || matches!(form, SummaryForm::Text(_));
+        let closes = match (install.trigger, live.exhausted) {
+            (CompactionTrigger::Overflow, true) => Closes::Response,
+            (CompactionTrigger::Overflow, false) => Closes::Request,
+            (CompactionTrigger::Threshold | CompactionTrigger::Host, _) => Closes::Nothing,
+        };
         let mut next = live.conversation.clone();
+        if matches!(closes, Closes::Request) {
+            next.pending_continuation = false;
+        }
         self.unlatch(&mut next, after);
         let mut template = live.cursor.template.clone();
         if let Some(own) = self.unlatched_model(live.conversation, &next) {
@@ -540,23 +597,29 @@ impl State {
         next.previous_message_id = Some(response.id.clone());
         next.context_step = 0;
         next.rapid_compactions = match install.trigger {
+            CompactionTrigger::Host => 0,
+            CompactionTrigger::Overflow
+                if crate::sim::mutated(crate::sim::Mutation::RecoveryForgetsRapid) =>
+            {
+                1
+            }
             CompactionTrigger::Threshold | CompactionTrigger::Overflow
                 if next.rounds_since_compaction < 3 =>
             {
                 next.rapid_compactions.saturating_add(1)
             }
             CompactionTrigger::Threshold | CompactionTrigger::Overflow => 1,
-            CompactionTrigger::Host => 0,
         };
         next.rounds_since_compaction = 0;
         next.auto_compaction_suppressed = true;
 
         let step = format!("compact-{}", install.installed.id);
-        let settling = Settling::Prepared {
+        let settling = Settling {
             ticket: install.installed,
             turns,
             idle: matches!(live.place, Place::Rest),
             trigger: trigger_name(install.trigger),
+            closes,
         };
         let (summary, host_binding) = Box::pin(self.settle_compaction(
             live.conversation,
@@ -685,6 +748,7 @@ impl State {
             cursor: &mut cursor,
             journal: &mut journal,
             place: Place::Rest,
+            exhausted: false,
         };
         Compactor::install_ready(self, &mut live)
             .await
@@ -737,6 +801,37 @@ impl PreparedCompaction for State {
             boundary,
             live.conversation.active_context_tokens,
         )
+    }
+
+    fn capture_overflow(&self, live: &Live<'_>) -> Option<Captured<Self>> {
+        let messages = live.messages();
+        let split = (live.exhausted || images::unread_tool_image(messages))
+            && !crate::sim::mutated(crate::sim::Mutation::OverflowCutsReply);
+        let (end, boundary) = match split {
+            true => (
+                unfinished_server_turn_start(messages)
+                    .or_else(|| current_server_turn_start(messages))
+                    .or_else(|| {
+                        messages
+                            .iter()
+                            .rposition(|message| message.role() == Role::Assistant)
+                    })
+                    .unwrap_or(messages.len()),
+                CompactionBoundary::BeforeInstructions,
+            ),
+            false => (messages.len(), CompactionBoundary::BeforeReply),
+        };
+        let mut captured = self.captured(
+            &messages[..end],
+            (&live.cursor.template, live.cursor.wire_profile.as_ref()),
+            boundary,
+            live.conversation.active_context_tokens,
+        )?;
+        captured.snapshot.rounds = Some(history::Rounds {
+            index: live.cursor.index,
+            steers: live.cursor.steers,
+        });
+        Some(captured)
     }
 
     fn capture_last_boundary(self: Arc<Self>) -> BackendFuture<Result<Option<Captured<Self>>>> {
@@ -793,7 +888,7 @@ impl PreparedCompaction for State {
                 cut_off: Atom::default(),
                 ticket: Some(Arc::clone(&ticket)),
             };
-            let mut usage = CompactionUsage::new(0);
+            let mut usage = Usage::default();
             let span = telemetry::compaction_span(&telemetry::CompactionLabels {
                 session_id: &self.session_id,
                 model: &cut.template.model,
@@ -822,12 +917,13 @@ impl PreparedCompaction for State {
                     }
                 }
             };
+            let mut total = usage;
+            telemetry::record_compaction(&span, &total);
             telemetry::finish_compaction(
                 &span,
                 telemetry::elapsed_ns(started),
                 summary.as_ref().err(),
             );
-            let mut total = usage.total();
             let usage = match side.cut_off.update(Option::take) {
                 Some(cut_off) => {
                     add_usage(&mut total, &cut_off);

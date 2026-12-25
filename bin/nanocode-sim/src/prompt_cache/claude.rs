@@ -2323,7 +2323,6 @@ fn has_cache_marker(value: &Value) -> bool {
     }
 }
 
-// claude_compaction_usage_raw (CompactionUsageRaw)
 fn check_compaction_usage(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -2401,7 +2400,7 @@ fn check_compaction_usage(
         }
     })?;
     super::check_compaction_usage(
-        "claude_compaction_usage_raw",
+        "claude_compaction_usage",
         &events,
         &super::CompactionTokens {
             input: 18_600,
@@ -2487,7 +2486,7 @@ fn check_manual_compaction_rejected_usage(
         }
     })?;
     super::check_rejected_compaction_usage(
-        "claude_compaction_rejected_usage_dropped",
+        "claude_compaction_rejected_usage",
         &events,
         &super::CompactionTokens {
             input: 18_600,
@@ -2576,11 +2575,11 @@ fn check_recovery_usage(
     };
     match rejected {
         true => super::check_rejected_compaction_usage(
-            "claude_compaction_rejected_usage_dropped",
+            "claude_compaction_rejected_usage",
             &events,
             &spent,
         )?,
-        false => super::check_compaction_usage("claude_compaction_usage_raw", &events, &spent)?,
+        false => super::check_compaction_usage("claude_compaction_usage", &events, &spent)?,
     }
     record_wires(digest, &wires);
     stats.claude_checks += 1;
@@ -3228,7 +3227,7 @@ fn check_prompt_overflow(seed: u64) -> Result<(), String> {
                 prompt_too_long(),
                 api_error(400, "invalid_request_error", second),
             ],
-            Err(second),
+            Err(PROMPT_TOO_LONG),
         ),
         (
             vec![
@@ -3412,22 +3411,36 @@ fn check_replayed_overflow(
         status: 200,
         body: sse_text("summary", MODEL_SONNET, "saved context", 120, 16),
     };
-    let resumed = MockTransport::scripted(&clock, vec![summary, media_text(1)]);
+    let replies = match trim {
+        true => vec![reject(), summary, media_text(1)],
+        false => vec![summary, media_text(1)],
+    };
+    let resumed = MockTransport::scripted(&clock, replies);
     run_sync(seed, "resume_in_summary", &clock, async {
         let agent = recovery_agent(&sql, Arc::clone(&resumed), &session).await?;
         run_prompt(&agent, prompt()).await
     })
     .map_err(|err| format!("resume in summary (trim={trim}): {err}"))?;
     let wires = resumed.captured();
-    let [summary, retry] = wires.as_slice() else {
-        return Err(format!("resume in summary: {} requests", wires.len()));
+    let (whole, summary, retry) = match wires.as_slice() {
+        [whole, summary, retry] if trim => (Some(whole), summary, retry),
+        [summary, retry] if !trim => (None, summary, retry),
+        _ => {
+            return Err(format!(
+                "resume in summary (trim={trim}): {} requests",
+                wires.len()
+            ));
+        }
     };
-    if !summary.body.contains("CRITICAL: Respond with TEXT ONLY")
+    if whole.is_some_and(|whole| !whole.body.contains("earlier exchange"))
+        || !summary.body.contains("CRITICAL: Respond with TEXT ONLY")
         || !summary.body.contains("continue work")
         || summary.body.contains("earlier exchange")
         || !retry.body.contains("saved context")
     {
-        return Err("resumed the wrong request after an overflow".into());
+        return Err(format!(
+            "resumed the wrong request after an overflow (trim={trim})"
+        ));
     }
     Ok(())
 }
@@ -3722,13 +3735,10 @@ fn check_media_recovery(seed: u64, png: &str, pdf: &str, digest: &mut u64) -> Re
     });
     let tokens = run_sync(seed, "tool_media", &clock, async {
         let agent = media_agent(seed, &transport, media_blocks(png, pdf), 200_000)?;
-        let mut turn = agent
-            .prompt(PromptRequest::new("inspect"))
-            .await
-            .map_err(|err| err.to_string())?;
-        (&mut turn).await.map_err(|err| err.to_string())?;
-        while let Some(event) = turn.try_next() {
-            if event.kind == AgentEventKind::ModelCompactionStarted {
+        let mut events = agent.subscribe();
+        run_prompt(&agent, PromptRequest::new("inspect")).await?;
+        while let Some(event) = events.try_recv() {
+            if event.kind == AgentEventKind::CompactionStarted {
                 return parse_wire(event.payload.get(), "media compaction")?["active_context_tokens"]
                     .as_u64().ok_or_else(|| "missing media compaction token count".into());
             }

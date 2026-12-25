@@ -96,7 +96,6 @@ pub enum WireParityMutation {
     SkipRecoveryTrim,
     SplitRecoveryAtUser,
     ForgetHttpRefusal,
-    ReuseRecoveryScope,
     DecodeColdCheckpoint,
     PrependRecoveryNotice,
     StripSystemBeforeToolsMarker,
@@ -164,7 +163,6 @@ impl WireParityMutation {
         Self::SkipRecoveryTrim,
         Self::SplitRecoveryAtUser,
         Self::ForgetHttpRefusal,
-        Self::ReuseRecoveryScope,
         Self::DecodeColdCheckpoint,
         Self::PrependRecoveryNotice,
         Self::StripSystemBeforeToolsMarker,
@@ -233,7 +231,6 @@ impl WireParityMutation {
             "claude_skip_recovery_trim" => Some(Self::SkipRecoveryTrim),
             "claude_split_recovery_at_user" => Some(Self::SplitRecoveryAtUser),
             "claude_forget_http_refusal" => Some(Self::ForgetHttpRefusal),
-            "claude_reuse_recovery_scope" => Some(Self::ReuseRecoveryScope),
             "claude_decode_cold_checkpoint" => Some(Self::DecodeColdCheckpoint),
             "prepend_recovery_notice" => Some(Self::PrependRecoveryNotice),
             "strip_system_before_tools_marker" => Some(Self::StripSystemBeforeToolsMarker),
@@ -308,7 +305,6 @@ impl WireParityMutation {
             Self::SkipRecoveryTrim => "claude_skip_recovery_trim",
             Self::SplitRecoveryAtUser => "claude_split_recovery_at_user",
             Self::ForgetHttpRefusal => "claude_forget_http_refusal",
-            Self::ReuseRecoveryScope => "claude_reuse_recovery_scope",
             Self::DecodeColdCheckpoint => "claude_decode_cold_checkpoint",
             Self::PrependRecoveryNotice => "prepend_recovery_notice",
             Self::StripSystemBeforeToolsMarker => "strip_system_before_tools_marker",
@@ -1026,7 +1022,6 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
                     claude_sim::Mutation::SplitRecoveryAtUser
                 }
                 WireParityMutation::ForgetHttpRefusal => claude_sim::Mutation::ForgetHttpRefusal,
-                WireParityMutation::ReuseRecoveryScope => claude_sim::Mutation::ReuseRecoveryScope,
                 WireParityMutation::DecodeColdCheckpoint => {
                     claude_sim::Mutation::DecodeColdCheckpoint
                 }

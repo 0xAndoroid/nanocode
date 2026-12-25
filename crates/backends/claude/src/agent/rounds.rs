@@ -241,6 +241,7 @@ pub(super) fn run_rounds<'a>(
                                 pending: &mut pending,
                                 sent,
                             },
+                            exhausted: false,
                         },
                         0,
                         cancel,
@@ -248,22 +249,6 @@ pub(super) fn run_rounds<'a>(
                     .await?;
                 if conversation.fallback_latch != latch {
                     emit_fallback(state, &request.events, &conversation.fallback_latch, None);
-                }
-                if boundary == AtBoundary::Overflow {
-                    recover_context(
-                        state,
-                        request,
-                        index,
-                        &"the next request does not fit the context window",
-                        cancel,
-                        &mut cursor,
-                        conversation,
-                        &mut pending,
-                        &mut previous_message_id,
-                        journal,
-                        usage,
-                    )
-                    .await?;
                 }
                 if boundary != AtBoundary::Unchanged {
                     pending.extend(state.tool_changes(&pending)?);
@@ -435,11 +420,10 @@ pub(super) fn run_rounds<'a>(
                             && state.recovers_context()
                             && request_too_large(&failure.error) =>
                     {
-                        recover_context(
+                        let recovered = recover_context(
                             state,
                             request,
                             index,
-                            &failure.error,
                             cancel,
                             &mut cursor,
                             conversation,
@@ -449,6 +433,9 @@ pub(super) fn run_rounds<'a>(
                             usage,
                         )
                         .await?;
+                        if !recovered {
+                            break Err(failure);
+                        }
                     }
                     Err(failure)
                         if cursor.context_recovery_attempted
@@ -475,7 +462,9 @@ pub(super) fn run_rounds<'a>(
             cursor.size_retry = None;
             let response = match response {
                 Ok(response) => {
-                    cursor.context_recovery_attempted = false;
+                    cursor.context_recovery_attempted &= response.message.stop_reason
+                        == Some(StopReason::ModelContextWindowExceeded)
+                        && !crate::sim::mutated(crate::sim::Mutation::ExhaustedCountsAsAnswer);
                     response
                 }
                 Err(failure)
@@ -1406,45 +1395,19 @@ fn prepare_turn_prompt<'a>(
             .filter_map(|block| images::prompt_tokens(&cursor.template.model, block))
             .fold(0u64, u64::saturating_add);
         if !conversation.messages.is_empty() {
-            let boundary = state
+            state
                 .at_boundary(
                     &mut Live {
                         conversation,
                         cursor,
                         journal,
                         place: Place::TurnStart,
+                        exhausted: false,
                     },
                     incoming_tokens,
                     cancel,
                 )
                 .await?;
-            if boundary == AtBoundary::Overflow {
-                state.stage_cursor(cursor, conversation, journal).await?;
-                let mut held = conversation.messages.clone();
-                let compacted = recover_context(
-                    state,
-                    request,
-                    0,
-                    &"the next request does not fit the context window",
-                    cancel,
-                    cursor,
-                    conversation,
-                    &mut held,
-                    &mut None,
-                    journal,
-                    usage,
-                )
-                .await;
-                if request.events.attempt_finished()
-                    && let Err(error) = compacted
-                {
-                    conversation
-                        .messages
-                        .extend(prompt.into_iter().map(HistoryMessage::from));
-                    return Err(error);
-                }
-                compacted?;
-            }
         }
         let mut notices = state.context_notices(conversation);
         notices.extend(state.developer_notices.update(|queued| {
@@ -1698,22 +1661,20 @@ fn handle_non_tool_stop<'a>(
             if cursor.context_recovery_attempted {
                 return Err(provider_error("context window exhausted after recovery"));
             }
-            cursor.context_recovery_attempted = true;
             cursor.usage = usage.clone();
-            state.flush_journal(journal).await?;
-            state
-                .compactor
-                .foreground(state.compact_in_turn(
-                    &request.events,
-                    index,
-                    (conversation, cancel),
-                    cursor,
-                    &format!("context-recovery-{index}"),
-                    usage,
-                ))
-                .await?;
-
-            *pending = conversation.packed_messages();
+            let mut live = Live {
+                conversation,
+                cursor,
+                journal,
+                place: Place::Round {
+                    pending,
+                    sent: None,
+                },
+                exhausted: true,
+            };
+            if !state.overflow(&mut live, cancel).await? {
+                return Err(provider_error("context window exhausted"));
+            }
             *previous_message_id = conversation.previous_message_id.clone();
             return Ok(NonToolStop::Continue);
         }
@@ -2234,50 +2195,47 @@ fn recover_context<'a>(
     state: &'a State,
     request: &'a BackendPrompt,
     index: u32,
-    cause: &'a (dyn std::fmt::Display + Sync),
     cancel: &'a Cancellation,
     cursor: &'a mut Cursor,
     conversation: &'a mut Conversation,
     pending: &'a mut history::History,
     previous_message_id: &'a mut Option<String>,
     journal: &'a mut Journal,
-    usage: &'a mut Usage,
-) -> AgentFuture<'a, Result<()>> {
+    usage: &'a Usage,
+) -> AgentFuture<'a, Result<bool>> {
     Box::pin(async move {
         nanocode_trace::warn!(
             target: "nanocode_claude",
             session_id = %state.session_id,
             model_call_index = index.saturating_add(1),
-            %cause,
             "the request is larger than Claude accepts; compacting earlier context before sending it"
         );
-        cursor.context_recovery_attempted = true;
-        cursor.size_retry = Some(durable::SizeRetry::Compacted);
-        conversation.messages.clone_from(pending);
-        conversation.pending_continuation = false;
-        state.flush_journal(journal).await?;
+        if !crate::sim::mutated(crate::sim::Mutation::OverflowForgetsPrompt) {
+            conversation.messages.clone_from(pending);
+        }
         let latch = conversation.fallback_latch.clone();
-        state
-            .compactor
-            .foreground(state.compact_in_turn(
-                &request.events,
-                index,
-                (conversation, cancel),
-                cursor,
-                &format!("size-recovery-{index}"),
-                usage,
-            ))
-            .await?;
+        let mut live = Live {
+            conversation,
+            cursor,
+            journal,
+            place: Place::Round {
+                pending,
+                sent: None,
+            },
+            exhausted: false,
+        };
+        if !state.overflow(&mut live, cancel).await? {
+            return Ok(false);
+        }
         if conversation.fallback_latch != latch {
             emit_fallback(state, &request.events, &conversation.fallback_latch, None);
         }
         state.load_all(&[&conversation.messages]).await?;
-        *pending = conversation.packed_messages();
         *previous_message_id = conversation.previous_message_id.clone();
         state.retain_pending(cursor, pending);
         cursor.usage = usage.clone();
         state.defer_cursor(cursor, conversation, journal).await?;
-        Ok(())
+        Ok(true)
     })
 }
 

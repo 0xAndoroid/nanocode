@@ -49,8 +49,6 @@ pub enum PromptCacheMutation {
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeEvictUnseenImages,
     ClaudeSubscriptionDropsDefaultOneHourCache,
-    ClaudeCompactionUsageRaw,
-    ClaudeCompactionRejectedUsageDropped,
     ClaudeImageElisionMidTurnSteerMovesBoundary,
     ClaudeImageElisionIncludesRequestOnly,
     ClaudeImageElisionBlocksNoticeTurnStart,
@@ -156,8 +154,6 @@ impl PromptCacheMutation {
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeEvictUnseenImages,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
-        Self::ClaudeCompactionUsageRaw,
-        Self::ClaudeCompactionRejectedUsageDropped,
         Self::ClaudeImageElisionMidTurnSteerMovesBoundary,
         Self::ClaudeImageElisionIncludesRequestOnly,
         Self::ClaudeImageElisionBlocksNoticeTurnStart,
@@ -274,10 +270,6 @@ impl PromptCacheMutation {
             Self::ClaudeEvictUnseenImages => "claude_evict_unseen_images",
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
                 "claude_subscription_drops_default_one_hour_cache"
-            }
-            Self::ClaudeCompactionUsageRaw => "claude_compaction_usage_raw",
-            Self::ClaudeCompactionRejectedUsageDropped => {
-                "claude_compaction_rejected_usage_dropped"
             }
             Self::ClaudeImageElisionMidTurnSteerMovesBoundary => {
                 "claude_image_elision_mid_turn_steer_moves_boundary"
@@ -539,14 +531,6 @@ impl PromptCacheMutation {
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::SubscriptionDropsDefaultOneHourCache,
-                );
-            }
-            Self::ClaudeCompactionUsageRaw => {
-                nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::CompactionUsageRaw);
-            }
-            Self::ClaudeCompactionRejectedUsageDropped => {
-                nanocode::claude::sim::mutate(
-                    nanocode::claude::sim::Mutation::CompactionRejectedUsageDropped,
                 );
             }
             Self::ClaudeImageElisionMidTurnSteerMovesBoundary => {

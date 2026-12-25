@@ -53,6 +53,7 @@ pub(super) const REFUSE: &str = "REFUSE";
 pub(super) const UNSIGNED: &str = "UNSIGNED";
 pub(super) const RELEASE: &str = "RELEASE";
 pub(super) const HUGE: &str = "HUGE";
+pub(super) const EXHAUST: &str = "EXHAUST";
 pub(super) const TOO_LONG: &str = "prompt is too long: 250000 tokens > 200000 maximum";
 pub(super) const TOOLS: &str = "TOOLS:";
 pub(super) const BATCHES: &str = "BATCHES:";
@@ -141,6 +142,7 @@ pub(super) struct Wire {
     pub(super) down: AtomicBool,
     pub(super) paid: AtomicU64,
     pub(super) oversized_batches: AtomicU64,
+    pub(super) exhausts: AtomicU64,
     unsigned: AtomicBool,
     server: bool,
 }
@@ -156,6 +158,7 @@ impl Wire {
             down: AtomicBool::new(false),
             paid: AtomicU64::new(0),
             oversized_batches: AtomicU64::new(0),
+            exhausts: AtomicU64::new(0),
             unsigned: AtomicBool::new(false),
             server,
         })
@@ -400,6 +403,17 @@ impl Wire {
         }
         if asked(HUGE) {
             return invalid(TOO_LONG);
+        }
+        let exhausts = self
+            .exhausts
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if exhausts || asked(EXHAUST) {
+            let cut = json!({"type": "text", "text": "@@cut@@"});
+            let stop = "model_context_window_exceeded";
+            return streamed(message(model, &last, TURN_TOKENS, &[cut], stop), false);
         }
         if asked(REFUSE) && model != FALLBACK_MODEL {
             return streamed(message(model, &last, TURN_TOKENS, &[], "refusal"), false);

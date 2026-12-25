@@ -943,7 +943,7 @@ impl State {
         response: &crate::MessageResponse,
         context: &Conversation,
         manual: bool,
-        ticket: Option<(InstalledCompaction, Vec<TailTurn>)>,
+        (ticket, tail_turns): (InstalledCompaction, Vec<TailTurn>),
     ) -> Result<()> {
         let Some(facts) = self.facts() else {
             return Ok(());
@@ -968,8 +968,7 @@ impl State {
         let tasks = self.standing_tasks()?;
         let messages = self.typed_messages(&replacement).await?;
         let container = container.map(str::to_owned);
-        let (ticket, tail_turns) = ticket.unzip();
-        let (ticket, tail_turns) = (ticket.map(Box::new), tail_turns.unwrap_or_default());
+        let ticket = Some(Box::new(ticket));
         let operation = turn.to_owned();
         let decision = move |fold: &ClaudeFold| {
             let mut lasting = fold.lasting(rapid, course.clone(), tasks.clone());
