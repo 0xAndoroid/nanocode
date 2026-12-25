@@ -768,6 +768,7 @@ default_table='
 1 canary_write_set_sqlite_live_error_masked canary:16 --scenario write_set --subject sqlite --mutation gates_live_error_masked
 1 canary_write_set_sqlite_claim_unchecked canary:16 --scenario write_set --subject sqlite --mutation gates_claim_unchecked
 1 canary_write_set_sqlite_stale_claimed canary:16 --scenario write_set --subject sqlite --mutation gates_stale_claimed
+1 canary_write_set_sqlite_unanswered_flush_refused canary:16 --scenario write_set --subject sqlite --mutation gates_unanswered_flush_refused
 1 canary_write_set_sqlite_sole_live_tip canary:16 --scenario write_set --subject sqlite --mutation sole_live_tip
 1 canary_write_set_sqlite_template_mark_ignored canary:16 --scenario write_set --subject sqlite --mutation template_mark_ignored
 2 write_set_sqlite_delta_gates pass --scenario write_set --subject sqlite --delta-gates

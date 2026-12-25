@@ -35,9 +35,10 @@ pub enum Mutation {
     SpillUnprobed,
     TemplateDictUnshipped,
     RowsKept,
+    UnansweredFlushRefused,
 }
 
-pub const ALL: [Mutation; 17] = [
+pub const ALL: [Mutation; 18] = [
     Mutation::DuplicateCommitted,
     Mutation::UncertainRetried,
     Mutation::LiveErrorMasked,
@@ -55,6 +56,7 @@ pub const ALL: [Mutation; 17] = [
     Mutation::SpillUnprobed,
     Mutation::TemplateDictUnshipped,
     Mutation::RowsKept,
+    Mutation::UnansweredFlushRefused,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -93,9 +95,10 @@ pub const COVERAGE: &[&str] = &[
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LiveErrorMasked | Self::ClaimUnchecked | Self::StaleClaimed => {
-                self.gates_mutation().name()
-            }
+            Self::LiveErrorMasked
+            | Self::ClaimUnchecked
+            | Self::StaleClaimed
+            | Self::UnansweredFlushRefused => self.gates_mutation().name(),
             Self::RootWrittenEveryGate => "sqlite_root_written_every_gate",
             Self::DeltaWindowAsPrevious => "delta_window_as_previous",
             _ => self.crate_mutation().name(),
@@ -117,7 +120,7 @@ impl Mutation {
             | Self::SpillUnprobed
             | Self::TemplateDictUnshipped => Invariant::D1,
             Self::ClaimUnchecked | Self::StaleClaimed => Invariant::D4,
-            Self::UncertainRetried => Invariant::D3,
+            Self::UncertainRetried | Self::UnansweredFlushRefused => Invariant::D3,
             Self::RootWrittenEveryGate | Self::RowsKept => Invariant::D6,
         }
     }
@@ -139,6 +142,7 @@ impl Mutation {
             Self::LiveErrorMasked
             | Self::ClaimUnchecked
             | Self::StaleClaimed
+            | Self::UnansweredFlushRefused
             | Self::DeltaWindowAsPrevious
             | Self::RootWrittenEveryGate => gatelog::sim::Mutation::None,
         }
@@ -149,6 +153,7 @@ impl Mutation {
             Self::LiveErrorMasked => nanocode_gates::sim::Mutation::LiveErrorMasked,
             Self::ClaimUnchecked => nanocode_gates::sim::Mutation::ClaimUnchecked,
             Self::StaleClaimed => nanocode_gates::sim::Mutation::StaleClaimed,
+            Self::UnansweredFlushRefused => nanocode_gates::sim::Mutation::UnansweredFlushRefused,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }
