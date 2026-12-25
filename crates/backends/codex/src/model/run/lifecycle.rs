@@ -261,7 +261,9 @@ impl ModelRun {
                 }
             }
         }
-        let cut = self.cut_facts(next, installed, tail_turns).await;
+        let cut = self
+            .cut_facts(next, installed, tail_turns, idle.is_some())
+            .await;
         match cut {
             Err(error) if !authoritative => {
                 nanocode_trace::warn!(%error, "Codex derivative fact write failed");
@@ -379,6 +381,7 @@ impl ModelRun {
         session: &ModelSessionState,
         installed: Option<InstalledCompaction>,
         tail_turns: Vec<TailTurn>,
+        idle: bool,
     ) -> Result<()> {
         if self
             .execution_steps
@@ -425,6 +428,7 @@ impl ModelRun {
                 tool_output_tokens: self.fact_tool_tokens(),
                 installed,
                 tail_turns,
+                idle,
             },
         )
         .await

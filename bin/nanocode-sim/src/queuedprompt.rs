@@ -24,13 +24,14 @@ use nanocode_http::{
     types::StatusCode,
 };
 use nanocode_sync::Atom;
+use nanocode_types_core::{Prompt, UserInput};
 use serde_json::{Value, json};
 
 use crate::{
     cold_resume_wire::MeteredGates,
     executor::{Clock, Ended, Executor, Task},
     rng::{FNV_OFFSET, Rng, fnv},
-    steercarry::{event_stream, json_headers},
+    steercarry::{HELD_IMAGE, event_stream, json_headers},
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000900e0e01";
@@ -40,6 +41,7 @@ const PI_MODEL: &str = "claude-opus-5-5";
 const GEMINI_MODEL: &str = "gemini-4-neon";
 const TOOL: &str = "probe";
 const TOOLS: &str = "PROBE-THE-LEDGER";
+const COMPACTS: &str = "\"type\":\"compaction_trigger\"";
 const RESULT: &str = "ledger-result-mark";
 const FIRST: &str = "mark-first";
 const QUEUED: &str = "mark-queued";
@@ -213,10 +215,11 @@ impl Wire {
                 .to_string(),
             );
         }
-        (StatusCode::OK, self.answer(number, probed))
+        let compacts = body.contains(COMPACTS);
+        (StatusCode::OK, self.answer(number, probed, compacts))
     }
 
-    fn answer(&self, number: usize, probed: bool) -> String {
+    fn answer(&self, number: usize, probed: bool, compacts: bool) -> String {
         let text = format!("answer-{number}.");
         let call = format!("call_{number}");
         match self.0 {
@@ -254,6 +257,10 @@ impl Wire {
             Backend::Codex => {
                 let id = format!("resp_{number}");
                 let item = match probed {
+                    _ if compacts => json!({
+                        "type": "compaction", "id": format!("cmp_{number}"),
+                        "encrypted_content": text,
+                    }),
                     true => json!({
                         "type": "function_call", "id": format!("fc_{number}"), "call_id": call,
                         "name": TOOL, "arguments": "{}",
@@ -932,6 +939,84 @@ async fn queued_behind_failure(
     session.close().await
 }
 
+async fn installed_beside_image(backend: Backend) -> Result<(), String> {
+    let ask = async |session: &Session| {
+        let prompt = Prompt::content([
+            UserInput::Text {
+                text: format!("{QUEUED} ."),
+            },
+            UserInput::Image {
+                image_url: HELD_IMAGE.to_owned(),
+                detail: None,
+            },
+        ]);
+        session
+            .agent
+            .prompt(PromptRequest::new(prompt).request_id(QUEUED))
+            .await
+            .map_err(failed("prompt with an image"))
+    };
+    let session = Session::started(backend).await?;
+    session.ask(&format!("{FIRST} .")).await?;
+    session.model.hold_model.store(true, Ordering::Release);
+    let turn = ask(&session).await?;
+    session
+        .agent
+        .acknowledge()
+        .await
+        .map_err(failed("acknowledge"))?;
+    until(|| session.model.model_held.load(Ordering::Acquire)).await;
+    let mut unread = 0;
+    for gates in session.gates.crashes() {
+        let crashed = Session::open(backend, gates, false).await?;
+        if crashed.agent.interrupted_requests() == [QUEUED] {
+            unread += 1;
+            let ticket = crashed
+                .agent
+                .begin_compaction(None)
+                .await
+                .map_err(failed("begin"))?
+                .ok_or("begin found nothing to compact")?;
+            let receipt = ticket.receipt().await;
+            if receipt.installed().is_none() {
+                return Err(format!("the ticket ended {}", receipt.status()));
+            }
+            crashed.flushed().await?;
+            let reopened = Session::open(backend, crashed.gates.copied(), false).await?;
+            for session in [&crashed, &reopened] {
+                ask(session)
+                    .await?
+                    .result()
+                    .await
+                    .map_err(failed("answer to an image"))?;
+                let sent = session
+                    .model
+                    .sent
+                    .read(|sent| sent.last().cloned())
+                    .unwrap_or_default();
+                let data = HELD_IMAGE.rsplit(',').next().unwrap_or_default();
+                let counts = (
+                    sent.matches(&format!("{QUEUED} ")).count(),
+                    sent.matches(data).count(),
+                );
+                if counts != (1, 1) {
+                    return Err(format!(
+                        "beside an install the prompt and its image are sent {counts:?} times"
+                    ));
+                }
+            }
+            reopened.close().await?;
+        }
+        crashed.close().await?;
+    }
+    if unread == 0 {
+        return Err("no crash left the prompt unanswered".to_owned());
+    }
+    session.model.hold_model.store(false, Ordering::Release);
+    turn.result().await.map_err(failed("answer to an image"))?;
+    session.close().await
+}
+
 type Case = (
     &'static str,
     for<'a> fn(
@@ -961,6 +1046,9 @@ const CASES: &[Case] = &[
     }),
     ("steer left unread", |backend, _| {
         Box::pin(steer_left_unread(backend))
+    }),
+    ("install beside an unread image", |backend, _| {
+        Box::pin(installed_beside_image(backend))
     }),
 ];
 

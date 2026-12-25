@@ -160,6 +160,7 @@ mutations! {
     RenderHoldsDriver => "render_holds_driver", codex;
     RetriedTurnCounted => "retried_turn_counted", codex;
     RefusedTurnCounted => "refused_turn_counted", codex;
+    InstallDropsPrompt => "install_drops_prompt", codex;
     RoutedPromptUnordered => "routed_prompt_unordered", codex;
     UnresolvedKeepsDriver => "unresolved_keeps_driver", codex;
     FailedTurnKeepsHistory => "failed_turn_keeps_history", codex;
@@ -2674,6 +2675,87 @@ async fn queued_behind_failed(compacts: bool) -> Result<(), String> {
     session.close().await
 }
 
+async fn install_beside_unread_image(during_turn: bool) -> Result<(), String> {
+    use nanocode_types_core::{Prompt, UserInput};
+    let ask = async |session: &Session| {
+        let prompt = Prompt::content([
+            UserInput::Text {
+                text: "mark-image".to_owned(),
+            },
+            UserInput::Image {
+                image_url: crate::steercarry::HELD_IMAGE.to_owned(),
+                detail: None,
+            },
+        ]);
+        session
+            .agent
+            .prompt(PromptRequest::new(prompt).request_id("mark-image"))
+            .await
+            .map_err(failed("prompt with an image"))
+    };
+    let mut session = Session::started(Open::default()).await?;
+    let mut ticket = None;
+    if during_turn {
+        let held = Render::held(RENDERED);
+        ticket = Some((session.begin(Some(&held)).await?, held));
+        if let Some((_, held)) = &ticket {
+            held.asked().await;
+        }
+        session.open.instructions = RENDERED;
+    }
+    session.wire.hold_turn.store(true, Ordering::Release);
+    let turn = ask(&session).await?;
+    session
+        .agent
+        .acknowledge()
+        .await
+        .map_err(failed("acknowledge"))?;
+    if let Some((ticket, held)) = &ticket {
+        nanocode_platform::sleep(SETTLED).await;
+        held.answer();
+        installed(&*ticket.receipt().await)?;
+    }
+    session.turn_held().await;
+    let last = session.last_installed()?;
+    let mut unread = 0;
+    for gates in session.gates.crashes() {
+        let crashed = session.reopened(gates, session.unchanged()).await?;
+        if crashed.agent.interrupted_requests() == ["mark-image"]
+            && crashed.last_installed()? == last
+        {
+            unread += 1;
+            if !during_turn {
+                let ticket = crashed.begin(None).await?;
+                installed(&*ticket.receipt().await)?;
+            }
+            crashed.flushed().await?;
+            let reopened = crashed.copied().await?;
+            for session in [&crashed, &reopened] {
+                ask(session)
+                    .await?
+                    .result()
+                    .await
+                    .map_err(failed("answer to an image"))?;
+                ordered(&session.wire.last_turn(), &["mark-image"], &[])?;
+            }
+            same(
+                "a prompt beside an install",
+                &crashed.wire.last_turn(),
+                &reopened.wire.last_turn(),
+            )?;
+            reopened.close().await?;
+            crashed.same_when_reopened().await?;
+        }
+        crashed.close().await?;
+    }
+    if unread == 0 {
+        return Err("no crash left the prompt unanswered".to_owned());
+    }
+    session.release_turn();
+    turn.result().await.map_err(failed("answer to an image"))?;
+    session.close().await
+}
+
 async fn failed_tool_turn_retried() -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
     session.wire.hold_tool.store(true, Ordering::Release);
@@ -3438,6 +3520,12 @@ const CASES: &[Case] = &[
     }),
     ("queued behind a failed turn with an install", || {
         Box::pin(queued_behind_failed(true))
+    }),
+    ("install beside an unread image", || {
+        Box::pin(install_beside_unread_image(false))
+    }),
+    ("install beside an unread image in its turn", || {
+        Box::pin(install_beside_unread_image(true))
     }),
     ("note behind a failed turn", || {
         Box::pin(noted_behind_failure())

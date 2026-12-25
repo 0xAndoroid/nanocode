@@ -90,6 +90,7 @@ pub(crate) struct CutTemplate {
     pub(crate) tool_output_tokens: usize,
     pub(crate) installed: Option<InstalledCompaction>,
     pub(crate) tail_turns: Vec<TailTurn>,
+    pub(crate) idle: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1317,6 +1318,7 @@ impl CodexFold {
             tool_output_tokens,
             installed,
             tail_turns,
+            idle,
         } = candidate;
         let logical_turn = if crate::sim::mutated(crate::sim::Mutation::CompactionTurnUncounted) {
             self.render
@@ -1348,7 +1350,10 @@ impl CodexFold {
                 owner: Some(owner),
             }),
             placed_steers: self.steers.keys().cloned().collect(),
-            pre_turn: Some(false),
+            pre_turn: Some(
+                idle && matches!(self.phase, Phase::Prompting { .. })
+                    && !crate::sim::mutated(crate::sim::Mutation::InstallDropsPrompt),
+            ),
             earlier: self.last_compaction.clone().filter(|_| installed.is_none()),
             installed,
             tail_turns,
