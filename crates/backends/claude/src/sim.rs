@@ -204,6 +204,7 @@ pub enum Mutation {
     SummaryRepins,
     StoredBodyOutlivesCut,
     QueuedPromptWritten,
+    LateEndKeepsSteers,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

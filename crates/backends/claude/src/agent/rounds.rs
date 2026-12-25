@@ -2025,13 +2025,17 @@ fn finish_turn_round<'a>(
             control.ttl = state.cache_ttl();
             cursor.template.apply_cache_ttl();
         }
-        state.ending_after_tools(request.key).await?;
+        let withdraws_first = crate::sim::mutated(crate::sim::Mutation::LateEndKeepsSteers);
+        if withdraws_first {
+            state.ending_after_tools(request.key).await?;
+        }
         let key = request.key.clone();
         let more_instructions = state
             .steering()
             .call(move |turns| {
                 turns.get_mut(&key).is_some_and(|turn| {
-                    if turn.pending.is_empty() || turn.ends_after_tools() {
+                    let ends = turn.ends_after_tools() || turn.events.attempt_finished();
+                    if turn.pending.is_empty() || ends {
                         turn.accepting = false;
                         false
                     } else {
@@ -2040,6 +2044,9 @@ fn finish_turn_round<'a>(
                 })
             })
             .await?;
+        if !more_instructions && !withdraws_first {
+            state.ending_after_tools(request.key).await?;
+        }
         if more_instructions {
             cursor.index = index + 1;
 

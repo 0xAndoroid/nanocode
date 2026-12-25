@@ -63,6 +63,7 @@ pub enum QueuedPromptMutation {
     CodexCancelQueuedNeedsAttempt,
     PiForgetsUnreadSteers,
     GeminiEndsBeforeSteer,
+    ClaudeLateEndKeepsSteers,
 }
 
 impl QueuedPromptMutation {
@@ -76,6 +77,7 @@ impl QueuedPromptMutation {
         Self::CodexCancelQueuedNeedsAttempt,
         Self::PiForgetsUnreadSteers,
         Self::GeminiEndsBeforeSteer,
+        Self::ClaudeLateEndKeepsSteers,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -90,6 +92,7 @@ impl QueuedPromptMutation {
             Self::CodexCancelQueuedNeedsAttempt => "codex_cancel_queued_needs_attempt",
             Self::PiForgetsUnreadSteers => "pi_forgets_unread_steers",
             Self::GeminiEndsBeforeSteer => "gemini_ends_before_steer",
+            Self::ClaudeLateEndKeepsSteers => "claude_late_end_keeps_steers",
         }
     }
 
@@ -111,6 +114,7 @@ impl QueuedPromptMutation {
         });
         claude::mutate(match self {
             Self::ClaudeWritesQueued => claude::Mutation::QueuedPromptWritten,
+            Self::ClaudeLateEndKeepsSteers => claude::Mutation::LateEndKeepsSteers,
             _ => claude::Mutation::None,
         });
         codex::mutate(match self {
@@ -710,11 +714,18 @@ async fn steer_left_unread(backend: Backend) -> Result<(), String> {
     session.close().await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnEnd {
+    Answered,
+    AfterTools,
+    Cancelled(u64),
+}
+
 async fn steers_at_end(
     backend: Backend,
     ahead: u64,
     polls: usize,
-    cancel: Option<u64>,
+    end: TurnEnd,
     stats: &mut QueuedPromptStats,
 ) -> Result<(), String> {
     let session = Session::started(backend).await?;
@@ -734,13 +745,20 @@ async fn steers_at_end(
             Err(NanocodeError::TurnNotSteerable) => false,
             Err(error) => return Err(format!("{text}: {error}")),
         });
+        if end == TurnEnd::AfterTools {
+            control
+                .end_after_tools()
+                .await
+                .map_err(failed("end after tools"))?;
+        }
     }
-    if let Some(after) = cancel {
+    if let TurnEnd::Cancelled(after) = end {
         nanocode_platform::sleep(Duration::from_millis(after)).await;
         drop(control.cancel().await);
     }
     let answered = first.result().await;
-    if cancel.is_none() {
+    let cancelled = matches!(end, TurnEnd::Cancelled(_));
+    if !cancelled {
         answered.map_err(failed(FIRST))?;
     }
     session.agent.flush().await.map_err(failed("flush"))?;
@@ -763,7 +781,7 @@ async fn steers_at_end(
             .read(|sent| sent.iter().any(|sent| sent.contains(text)));
         let honest = match receipt {
             _ if !accepted => !read,
-            SteerReceiptStatus::Accepted => read || cancel.is_some(),
+            SteerReceiptStatus::Accepted => read || cancelled,
             SteerReceiptStatus::Unknown => read,
             SteerReceiptStatus::Absent
             | SteerReceiptStatus::Different
@@ -781,22 +799,24 @@ async fn steers_at_end(
 
 async fn steered_at_end(
     backend: Backend,
-    cancelled: bool,
+    end: TurnEnd,
     stats: &mut QueuedPromptStats,
 ) -> Result<(), String> {
-    let end = (2 * POLL + PACE).as_millis() as u64;
-    for ahead in 0..=end {
-        let ends: Vec<(usize, Option<u64>)> = match cancelled {
-            true => (0..=end - ahead).map(|after| (0, Some(after))).collect(),
-            false => (0..POLLS).step_by(2).map(|polls| (polls, None)).collect(),
+    let last = (2 * POLL + PACE).as_millis() as u64;
+    for ahead in 0..=last {
+        let ends: Vec<(usize, TurnEnd)> = match end {
+            TurnEnd::Cancelled(first) => (first..=last - ahead)
+                .map(|after| (0, TurnEnd::Cancelled(after)))
+                .collect(),
+            TurnEnd::Answered | TurnEnd::AfterTools => {
+                (0..POLLS).step_by(2).map(|polls| (polls, end)).collect()
+            }
         };
-        for (polls, cancel) in ends {
-            steers_at_end(backend, ahead, polls, cancel, stats)
+        for (polls, end) in ends {
+            steers_at_end(backend, ahead, polls, end, stats)
                 .await
                 .map_err(|error| {
-                    format!(
-                        "{ahead} ms and {polls} polls after the tool, cancelled after {cancel:?} ms: {error}"
-                    )
+                    format!("{ahead} ms and {polls} polls after the tool, {end:?}: {error}")
                 })?;
         }
     }
@@ -973,10 +993,13 @@ const CASES: &[Case] = &[
         Box::pin(steer_left_unread(backend))
     }),
     ("steers at a turn's end", |backend, stats| {
-        Box::pin(steered_at_end(backend, false, stats))
+        Box::pin(steered_at_end(backend, TurnEnd::Answered, stats))
+    }),
+    ("steers at an end after tools", |backend, stats| {
+        Box::pin(steered_at_end(backend, TurnEnd::AfterTools, stats))
     }),
     ("steers beside a cancel", |backend, stats| {
-        Box::pin(steered_at_end(backend, true, stats))
+        Box::pin(steered_at_end(backend, TurnEnd::Cancelled(0), stats))
     }),
     ("install beside an unread image", |backend, _| {
         Box::pin(installed_beside_image(backend))

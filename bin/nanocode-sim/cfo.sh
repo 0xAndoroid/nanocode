@@ -1098,6 +1098,7 @@ default_table='
 1 canary_queued_prompt_codex_cancel_queued_needs_attempt canary:8 --scenario queued_prompt --mutation codex_cancel_queued_needs_attempt
 1 canary_queued_prompt_pi_forgets_unread_steers canary:8 --scenario queued_prompt --mutation pi_forgets_unread_steers
 1 canary_queued_prompt_gemini_ends_before_steer canary:8 --scenario queued_prompt --mutation gemini_ends_before_steer
+1 canary_queued_prompt_claude_late_end_keeps_steers canary:8 --scenario queued_prompt --mutation claude_late_end_keeps_steers
 1 reopen_model pass --scenario reopen_model
 1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
 1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch
