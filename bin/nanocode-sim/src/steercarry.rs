@@ -649,7 +649,7 @@ impl CarryMutation {
                 nanocode_backend_pi::sim::Mutation::EndAfterToolsIgnored
             }
             Self::PiEndAfterToolsKeepsSteers => {
-                nanocode_backend_pi::sim::Mutation::EndAfterToolsKeepsSteers
+                nanocode_backend_pi::sim::Mutation::UnreadSteersForgotten
             }
             Self::PiNowWaits => nanocode_backend_pi::sim::Mutation::NowWaits,
             Self::PiSteerDeadlineIgnored => {

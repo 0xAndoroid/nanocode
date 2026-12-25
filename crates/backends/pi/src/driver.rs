@@ -2511,17 +2511,16 @@ impl Inner {
                     )
                 };
 
-            let pending_steers = self
-                .active
-                .update(|active| active.as_mut().map(|turn| std::mem::take(&mut turn.steers)))
-                .unwrap_or_default();
-            if !pending_steers.is_empty() {
+            if self.has_pending_steers() {
                 self.config.runtime.control().settle_preempt();
             }
-            for mut steer in pending_steers {
+            while self.has_pending_steers() {
                 if cancel.is_fired() {
                     return Err(NanocodeError::TurnCancelled);
                 }
+                let Some(mut steer) = self.next_steer() else {
+                    break;
+                };
                 let content = prompt_to_contents(&mut steer.prompt).await;
                 self.commit_input(
                     PiDecision::UserMessage {
@@ -3114,19 +3113,26 @@ impl Inner {
         if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored) {
             return false;
         }
-        let Some(unread) = self.active.update(|active| {
-            let turn = active.as_mut().filter(|turn| turn.ending)?;
-            if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers) {
-                return Some(Vec::new());
-            }
-            Some(std::mem::take(&mut turn.steers))
-        }) else {
-            return false;
+        self.active
+            .read(|active| active.as_ref().is_some_and(|turn| turn.ending))
+    }
+
+    fn next_steer(&self) -> Option<PendingSteer> {
+        self.active.update(|active| {
+            let steers = &mut active.as_mut()?.steers;
+            (!steers.is_empty()).then(|| steers.remove(0))
+        })
+    }
+
+    fn end_turn(&self) {
+        let Some(ended) = self.active.update(Option::take) else {
+            return;
         };
-        self.withdrawn_steers.update(|withdrawn| {
-            withdrawn.extend(unread.iter().filter_map(|steer| steer.id.clone()));
-        });
-        true
+        if !crate::sim::mutated(crate::sim::Mutation::UnreadSteersForgotten) {
+            self.withdrawn_steers.update(|withdrawn| {
+                withdrawn.extend(ended.steers.iter().filter_map(|steer| steer.id.clone()));
+            });
+        }
     }
 
     fn enqueue(&self, key: Option<u64>, steer: PendingSteer) -> Result<()> {
@@ -3316,7 +3322,7 @@ impl Inner {
                 }
             }
             let outcome = Arc::clone(&self).run_turn(prompt, cancel).await;
-            self.active.set(None);
+            self.end_turn();
             self.occupant.send_replace(Occupant::Idle);
             outcome
         };

@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use nanocode::{Agent, Nanocode, PromptRequest, PromptRoute, Tools, Turn};
+use nanocode::{
+    Agent, Nanocode, NanocodeError, PromptRequest, PromptRoute, SteerReceiptStatus, Tools, Turn,
+};
 use nanocode_durability_core::{Fact, FactLog, Input, InputKind, Marker, ModelOut, TurnStatus};
 use nanocode_gatelog::MemoryGates;
 use nanocode_gates::{GateFacts, SharedGates};
@@ -41,10 +43,12 @@ const FIRST: &str = "mark-first";
 const QUEUED: &str = "mark-queued";
 const THIRD: &str = "mark-third";
 const NEXT: &str = "mark-next";
+const STEERS: [&str; 2] = ["steer-one", "steer-two"];
 const PACE: Duration = Duration::from_millis(2);
 const POLL: Duration = Duration::from_millis(5);
 const SETTLED: Duration = Duration::from_secs(1);
 const LIMIT: Duration = Duration::from_hours(1);
+const POLLS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QueuedPromptMutation {
@@ -57,6 +61,8 @@ pub enum QueuedPromptMutation {
     CodexWritesQueued,
     GeminiWritesQueued,
     CodexCancelQueuedNeedsAttempt,
+    PiForgetsUnreadSteers,
+    GeminiEndsBeforeSteer,
 }
 
 impl QueuedPromptMutation {
@@ -68,6 +74,8 @@ impl QueuedPromptMutation {
         Self::CodexWritesQueued,
         Self::GeminiWritesQueued,
         Self::CodexCancelQueuedNeedsAttempt,
+        Self::PiForgetsUnreadSteers,
+        Self::GeminiEndsBeforeSteer,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -80,6 +88,8 @@ impl QueuedPromptMutation {
             Self::CodexWritesQueued => "codex_writes_queued",
             Self::GeminiWritesQueued => "gemini_writes_queued",
             Self::CodexCancelQueuedNeedsAttempt => "codex_cancel_queued_needs_attempt",
+            Self::PiForgetsUnreadSteers => "pi_forgets_unread_steers",
+            Self::GeminiEndsBeforeSteer => "gemini_ends_before_steer",
         }
     }
 
@@ -89,6 +99,7 @@ impl QueuedPromptMutation {
         use nanocode_agent_core::backend::sim as agent;
         use nanocode_backend_antigravity::sim as gemini;
         use nanocode_backend_codex::sim as codex;
+        use nanocode_backend_pi::sim as pi;
         agent::mutate(match self {
             Self::OpenedBeforeEnded => agent::Mutation::OpenedBeforeEnded,
             Self::ResumedBeforeClose => agent::Mutation::ResumedBeforeClose,
@@ -109,7 +120,12 @@ impl QueuedPromptMutation {
         });
         gemini::mutate(match self {
             Self::GeminiWritesQueued => gemini::Mutation::QueuedPromptWritten,
+            Self::GeminiEndsBeforeSteer => gemini::Mutation::EndLeavesSteerUnsettled,
             _ => gemini::Mutation::None,
+        });
+        pi::mutate(match self {
+            Self::PiForgetsUnreadSteers => pi::Mutation::UnreadSteersForgotten,
+            _ => pi::Mutation::None,
         });
     }
 }
@@ -121,6 +137,7 @@ pub struct QueuedPromptStats {
     pub steered: u64,
     pub refused: u64,
     pub crashes: u64,
+    pub unread: u64,
 }
 
 impl QueuedPromptStats {
@@ -130,6 +147,7 @@ impl QueuedPromptStats {
         self.steered += other.steered;
         self.refused += other.refused;
         self.crashes += other.crashes;
+        self.unread += other.unread;
     }
 }
 
@@ -692,6 +710,99 @@ async fn steer_left_unread(backend: Backend) -> Result<(), String> {
     session.close().await
 }
 
+async fn steers_at_end(
+    backend: Backend,
+    ahead: u64,
+    polls: usize,
+    cancel: Option<u64>,
+    stats: &mut QueuedPromptStats,
+) -> Result<(), String> {
+    let session = Session::started(backend).await?;
+    session.model.hold_tool.store(true, Ordering::Release);
+    let first = session.prompt(&format!("{FIRST} {TOOLS}")).await?;
+    until(|| session.model.tool_held.load(Ordering::Acquire)).await;
+    session.model.hold_tool.store(false, Ordering::Release);
+    nanocode_platform::sleep(Duration::from_millis(ahead)).await;
+    for _ in 0..polls {
+        nanocode_executor::yield_now().await;
+    }
+    let control = first.control();
+    let mut accepted = Vec::new();
+    for text in STEERS {
+        accepted.push(match control.steer_with_id(text.to_owned(), text).await {
+            Ok(()) => true,
+            Err(NanocodeError::TurnNotSteerable) => false,
+            Err(error) => return Err(format!("{text}: {error}")),
+        });
+    }
+    if let Some(after) = cancel {
+        nanocode_platform::sleep(Duration::from_millis(after)).await;
+        drop(control.cancel().await);
+    }
+    let answered = first.result().await;
+    if cancel.is_none() {
+        answered.map_err(failed(FIRST))?;
+    }
+    session.agent.flush().await.map_err(failed("flush"))?;
+    let mut receipts = Vec::new();
+    for text in STEERS {
+        receipts.push(
+            session
+                .agent
+                .steer_receipt(text.to_owned(), text)
+                .await
+                .map_err(failed(text))?,
+        );
+    }
+    session.settled_for(NEXT).await?;
+    session.ask(NEXT).await?;
+    for ((text, accepted), receipt) in STEERS.into_iter().zip(accepted).zip(receipts) {
+        let read = session
+            .model
+            .sent
+            .read(|sent| sent.iter().any(|sent| sent.contains(text)));
+        let honest = match receipt {
+            _ if !accepted => !read,
+            SteerReceiptStatus::Accepted => read || cancel.is_some(),
+            SteerReceiptStatus::Unknown => read,
+            SteerReceiptStatus::Absent
+            | SteerReceiptStatus::Different
+            | SteerReceiptStatus::Withdrawn => !read,
+        };
+        if !honest {
+            return Err(format!(
+                "{text} was accepted: {accepted}, read: {read}, and its receipt was {receipt:?}"
+            ));
+        }
+        stats.unread += u64::from(!read);
+    }
+    session.close().await
+}
+
+async fn steered_at_end(
+    backend: Backend,
+    cancelled: bool,
+    stats: &mut QueuedPromptStats,
+) -> Result<(), String> {
+    let end = (2 * POLL + PACE).as_millis() as u64;
+    for ahead in 0..=end {
+        let ends: Vec<(usize, Option<u64>)> = match cancelled {
+            true => (0..=end - ahead).map(|after| (0, Some(after))).collect(),
+            false => (0..POLLS).step_by(2).map(|polls| (polls, None)).collect(),
+        };
+        for (polls, cancel) in ends {
+            steers_at_end(backend, ahead, polls, cancel, stats)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "{ahead} ms and {polls} polls after the tool, cancelled after {cancel:?} ms: {error}"
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 async fn queued_behind_failure(
     backend: Backend,
     forgotten: bool,
@@ -860,6 +971,12 @@ const CASES: &[Case] = &[
     }),
     ("steer left unread", |backend, _| {
         Box::pin(steer_left_unread(backend))
+    }),
+    ("steers at a turn's end", |backend, stats| {
+        Box::pin(steered_at_end(backend, false, stats))
+    }),
+    ("steers beside a cancel", |backend, stats| {
+        Box::pin(steered_at_end(backend, true, stats))
     }),
     ("install beside an unread image", |backend, _| {
         Box::pin(installed_beside_image(backend))

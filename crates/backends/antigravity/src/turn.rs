@@ -1429,12 +1429,9 @@ impl Inner {
                 result => result?,
             }
             recovering = false;
-            turn.accepting.store(false, Ordering::SeqCst);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if turn.steers.get().is_empty() {
+            if self.end_when_read(turn).await? {
                 break;
             }
-            turn.accepting.store(true, Ordering::SeqCst);
         }
         self.finish_execution(&mut state);
         self.save(&state);

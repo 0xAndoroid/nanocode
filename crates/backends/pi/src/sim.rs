@@ -27,7 +27,7 @@ pub enum Mutation {
     GemmaFileEstimated,
     FileEstimatedByLength,
     EndAfterToolsIgnored,
-    EndAfterToolsKeepsSteers,
+    UnreadSteersForgotten,
     TurnUsageExclusive,
     NowWaits,
     SteerDeadlineIgnored,

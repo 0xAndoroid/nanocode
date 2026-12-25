@@ -871,9 +871,7 @@ impl Inner {
         if self.steer_jobs.send(job).is_err() {
             return Err(stopped());
         }
-        receiver
-            .await
-            .unwrap_or(Err(NanocodeError::TurnNotSteerable))
+        receiver.await.unwrap_or_else(|_| Err(stopped()))
     }
 
     async fn steer_now(
@@ -1380,12 +1378,11 @@ impl Inner {
                 && !turn.steers.get().is_empty())
     }
 
-    pub(crate) async fn close_after_tools(
+    async fn between_steers<T: Send + 'static>(
         &self,
-        state: &mut State,
         turn: &Turn,
-        batched: bool,
-    ) -> Result<()> {
+        look: impl FnOnce(&Turn) -> T + Send + 'static,
+    ) -> Result<T> {
         let active = self
             .turns
             .get()
@@ -1395,11 +1392,36 @@ impl Inner {
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let job: crate::driver::Job = Box::new(move || {
             Box::pin(async move {
-                drop(sender.send(active.steers.set(Vec::new())));
+                drop(sender.send(look(&active)));
             })
         });
         self.steer_jobs.send(job).map_err(|_| stopped())?;
-        let pending = receiver.await.map_err(|_| stopped())?;
+        receiver.await.map_err(|_| stopped())
+    }
+
+    pub(crate) async fn end_when_read(&self, turn: &Turn) -> Result<bool> {
+        let end = |turn: &Turn| {
+            let read = turn.steers.get().is_empty();
+            if read {
+                turn.accepting.store(false, Ordering::SeqCst);
+            }
+            read
+        };
+        match crate::sim::mutated(crate::sim::Mutation::EndLeavesSteerUnsettled) {
+            true => Ok(end(turn)),
+            false => self.between_steers(turn, end).await,
+        }
+    }
+
+    pub(crate) async fn close_after_tools(
+        &self,
+        state: &mut State,
+        turn: &Turn,
+        batched: bool,
+    ) -> Result<()> {
+        let pending = self
+            .between_steers(turn, |turn| turn.steers.set(Vec::new()))
+            .await?;
         if let Some(owner) = &self.config.durable {
             let mut indices: Vec<_> = pending.iter().filter_map(|steer| steer.index).collect();
             indices.sort_unstable();
