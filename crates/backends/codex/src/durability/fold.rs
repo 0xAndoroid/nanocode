@@ -116,8 +116,6 @@ pub struct Compacting {
     pre_turn: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     installed: Option<InstalledCompaction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    earlier: Option<InstalledCompaction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tail_turns: Vec<TailTurn>,
 }
@@ -1320,7 +1318,6 @@ impl CodexFold {
                 idle && matches!(self.phase, Phase::Prompting { .. })
                     && !crate::sim::mutated(crate::sim::Mutation::InstallDropsPrompt),
             ),
-            earlier: self.last_compaction.clone().filter(|_| installed.is_none()),
             installed,
             tail_turns,
         })
@@ -1352,7 +1349,6 @@ impl CodexFold {
             placed_steers,
             pre_turn,
             installed,
-            earlier,
             tail_turns: _,
         } = compacting;
         if pre_turn != Some(true) {
@@ -1370,7 +1366,7 @@ impl CodexFold {
         {
             reasoning.compacted();
         }
-        if let Some(installed) = installed.or(earlier) {
+        if let Some(installed) = installed {
             self.last_compaction = Some(installed);
         }
         self.template = template;

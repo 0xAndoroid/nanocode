@@ -383,12 +383,10 @@ impl Session {
                 "a transient session shares its source's MCP servers".into(),
             ));
         }
-        match self.host.config.clients.mcp() {
-            Some(dispatch) => dispatch
-                .stop(None)
-                .map_err(|error| Error::Host(error.into())),
-            None => Ok(Vec::new()),
-        }
+        Ok(match self.host.config.clients.mcp() {
+            Some(dispatch) => dispatch.stop(),
+            None => Vec::new(),
+        })
     }
 
     pub async fn close(

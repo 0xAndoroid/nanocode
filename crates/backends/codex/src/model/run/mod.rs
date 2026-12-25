@@ -129,7 +129,6 @@ pub(crate) struct ModelRun {
     force_compaction: bool,
     pending_developer_messages: Vec<ResponseItem>,
     execution_steps: Option<ExecutionSteps>,
-    before_compaction: Option<Arc<dyn crate::execution::BeforeCompaction>>,
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
     finish_check: bool,
@@ -440,7 +439,6 @@ impl ModelRun {
             force_compaction: false,
             pending_developer_messages: Vec::new(),
             execution_steps: None,
-            before_compaction: None,
             before_tool_call: None,
             deadline: None,
             finish_check: false,
@@ -537,7 +535,6 @@ impl ModelRun {
             force_compaction: false,
             pending_developer_messages: Vec::new(),
             execution_steps: None,
-            before_compaction: None,
             before_tool_call: None,
             deadline: None,
             finish_check: false,
@@ -562,13 +559,6 @@ impl ModelRun {
         self.finish_check = root && deadline.is_some();
         self.root = root;
         self.deadline = deadline.map(nanocode_tool_host::deadline::Reminders::new);
-    }
-
-    pub(crate) fn set_before_compaction(
-        &mut self,
-        hook: Option<Arc<dyn crate::execution::BeforeCompaction>>,
-    ) {
-        self.before_compaction = hook;
     }
 
     pub(crate) fn set_images(&mut self, images: ImageHistory) {

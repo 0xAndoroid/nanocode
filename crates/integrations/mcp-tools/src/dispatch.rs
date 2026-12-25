@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    McpBuildError, McpCallEffect, McpCallError, McpControlError, NamedServer,
+    McpBuildError, McpCallEffect, McpCallError, NamedServer,
     catalog::{DEFAULT_SEARCH_LIMIT, SearchIndex, ToolEntry},
     client::{self, Client, ToolListing},
     config::{McpSecrets, McpServer, McpToolExposure, McpTransport, StdioEnvironment},
@@ -482,26 +482,20 @@ impl McpDispatch {
         }
     }
 
-    pub fn stop(&self, server: Option<&str>) -> Result<Vec<String>, McpControlError> {
-        let stopped = self.shared.state.modify(|state| {
-            if let Some(name) = server
-                && !state.servers.contains_key(name)
-                && !state.routes.withheld.contains_key(name)
-            {
-                return Err(McpControlError::UnknownServer(name.to_owned()));
-            }
+    pub fn stop(&self) -> Vec<String> {
+        let stopped = self.shared.state.update(|state| {
             let mut stopped = Vec::new();
             for (name, current) in &mut state.servers {
-                if server.is_none_or(|wanted| wanted == name) && current.running() {
+                if current.running() {
                     stopped.push((name.clone(), std::mem::take(current)));
                 }
             }
-            Ok(stopped)
-        })?;
+            stopped
+        });
         for (_, current) in &stopped {
             current.stop();
         }
-        Ok(stopped.into_iter().map(|(name, _)| name).collect())
+        stopped.into_iter().map(|(name, _)| name).collect()
     }
 
     #[must_use]
@@ -1387,8 +1381,8 @@ mod tests {
 
     use super::{McpDispatch, ToolListing};
     use crate::{
-        BearerConnection, BearerError, BearerSource, Mcp, McpBuildError, McpControlError,
-        McpSecrets, McpServer, McpToolExposure,
+        BearerConnection, BearerError, BearerSource, Mcp, McpBuildError, McpSecrets, McpServer,
+        McpToolExposure,
     };
     use nanocode_tool_provider::DynamicToolProvider;
 
@@ -2119,10 +2113,6 @@ server.serve_forever()
                 "MCP server `alpha` has no tool `mcp__alpha__missing`"
             );
         });
-        assert!(matches!(
-            dispatch.stop(Some("delta")),
-            Err(McpControlError::UnknownServer(name)) if name == "delta"
-        ));
     }
 
     #[test]
@@ -2139,9 +2129,9 @@ server.serve_forever()
                     .await
                     .success
             );
-            assert_eq!(dispatch.stop(None).expect("stop all"), ["alpha"]);
+            assert_eq!(dispatch.stop(), ["alpha"]);
             assert!(dispatch.running().is_empty());
-            assert!(dispatch.stop(Some("alpha")).expect("stop again").is_empty());
+            assert!(dispatch.stop().is_empty());
             let again = call(&dispatch, "mcp__alpha__echo", json!({"text": "two"})).await;
             assert_eq!(text(&again), "two");
             assert_eq!(scratch.starts("alpha"), 2);
@@ -2463,7 +2453,7 @@ server.serve_forever()
                     held(&scratch, "alpha").await;
                     dispatch.replace(Mcp::builder().build_dispatch().unwrap());
                     assert_eq!(dispatch.running(), ["alpha"]);
-                    assert_eq!(dispatch.stop(None).unwrap(), ["alpha"]);
+                    assert_eq!(dispatch.stop(), ["alpha"]);
                 });
             assert!(!stopped.success);
             assert!(dispatch.running().is_empty());

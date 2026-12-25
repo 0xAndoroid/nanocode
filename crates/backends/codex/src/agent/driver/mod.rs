@@ -92,7 +92,6 @@ impl AgentDriver {
                 Arc::clone(&self.compactions),
             )
         });
-        model.set_before_compaction(self.spawner.before_compaction.clone());
         model.set_before_tool_call(self.spawner.before_tool_call.clone());
         model.set_deadline(
             self.spawner.deadline,
@@ -2178,7 +2177,6 @@ fn model_from_prepared(
             Arc::clone(compactions),
         )
     };
-    model.set_before_compaction(spawner.before_compaction.clone());
     model.set_before_tool_call(spawner.before_tool_call.clone());
     model.set_deadline(
         spawner.deadline,
