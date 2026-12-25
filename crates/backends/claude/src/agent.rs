@@ -4681,6 +4681,7 @@ struct State {
     environment: Option<crate::ClaudeEnvironment>,
     fixed_date: bool,
     kept_context: Option<durable::SystemContext>,
+    stored_context: Option<durable::SystemContext>,
     live_settings: Option<String>,
     folded_system: Option<Arc<Value>>,
     kept_prefix: Atom<Option<Arc<crate::durability::Prefix>>>,
@@ -6707,13 +6708,17 @@ impl State {
     }
     fn kept_context(&self) -> Option<durable::SystemContext> {
         let requested = self.requested_at.load(Ordering::SeqCst);
-        let Some(resolved) = Option::clone(&self.context.get()) else {
-            return self.kept_context.clone();
+        let resolved = Option::clone(&self.context.get()).filter(|_| requested != 0);
+        let Some(resolved) = resolved else {
+            return self
+                .stored_context
+                .clone()
+                .map(|stored| durable::SystemContext {
+                    compaction: self.compactor.last_installed(),
+                    ..stored
+                });
         };
         let context = &resolved.text;
-        if requested == 0 {
-            return None;
-        }
         Some(durable::SystemContext {
             date: context.date.clone(),
             instructions: context.key.clone(),

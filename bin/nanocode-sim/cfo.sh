@@ -1013,6 +1013,7 @@ default_table='
 1 canary_prepared_compaction_admitted_turn_unmarked canary:8 --scenario prepared_compaction --mutation admitted_turn_unmarked
 1 canary_prepared_compaction_cut_splits_server_call canary:8 --scenario prepared_compaction --mutation cut_splits_server_call
 1 canary_prepared_compaction_summary_keeps_login canary:8 --scenario prepared_compaction --mutation summary_keeps_login
+1 canary_prepared_compaction_repin_forgets_install canary:8 --scenario prepared_compaction --mutation repin_forgets_install
 1 canary_prepared_compaction_recovery_forgets_rapid canary:8 --scenario prepared_compaction --mutation recovery_forgets_rapid
 1 canary_prepared_compaction_resumed_turn_marked canary:8 --scenario prepared_compaction --mutation resumed_turn_marked
 1 canary_prepared_compaction_resent_turn_marked canary:8 --scenario prepared_compaction --mutation resent_turn_marked

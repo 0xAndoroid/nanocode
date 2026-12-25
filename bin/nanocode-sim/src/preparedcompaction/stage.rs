@@ -654,6 +654,7 @@ pub(super) struct Options {
     pub(super) login: Login,
     pub(super) searches: bool,
     pub(super) window: Option<u64>,
+    pub(super) user_settings: Option<bool>,
 }
 
 pub(super) struct Session {
@@ -690,6 +691,7 @@ pub(super) async fn open(
         std::env::temp_dir(),
         nanocode_home::SessionSettings {
             load_project_instructions: Some(false),
+            load_user_settings: options.user_settings,
             ..nanocode_home::SessionSettings::default()
         },
         Vec::new(),

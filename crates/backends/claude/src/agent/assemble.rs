@@ -38,6 +38,10 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         recipe,
         state: Atom::new(Weak::new()),
     });
+    let mut stored_context = builder
+        .restored
+        .as_ref()
+        .and_then(|restored| restored.context.clone());
     if let Some(factory) = &builder.spawn_factory
         && let Some(directory) = factory.working_directory(&session_id)?
     {
@@ -48,6 +52,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         })?;
         builder.workspace_resolver = None;
         builder.system_context = None;
+        if let Some(stored) = &mut stored_context {
+            stored.unpin();
+        }
         if let Some(restored) = &mut builder.restored {
             restored.context = None;
             if builder.upstream_context && restored.has_conversation() {
@@ -494,6 +501,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             && (builder.hand_environment.is_some() || settings.overrides_prefix()))
     {
         restored.context = None;
+        if let Some(stored) = &mut stored_context {
+            stored.unpin();
+        }
     }
     let kept_prefix = restored
         .context
@@ -619,8 +629,12 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .filter(nanocode_sync::Budget::is_bounded);
     let uses_subscription = builder.claude.client.uses_subscription();
     let compactor = Compactor::new(session_id.as_str(), session_events);
+    let installed = match crate::sim::mutated(crate::sim::Mutation::RepinForgetsInstall) {
+        true => &kept_context,
+        false => &stored_context,
+    };
     compactor.restored(
-        kept_context
+        installed
             .as_ref()
             .and_then(|context| context.compaction.clone()),
     );
@@ -865,6 +879,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         environment: builder.environment,
         fixed_date,
         kept_context,
+        stored_context,
         live_settings,
         folded_system: builder.folded_system,
         kept_prefix: Atom::new(kept_prefix),

@@ -420,6 +420,13 @@ pub(super) struct SystemContext {
     pub(super) compaction: Option<nanocode_agent_core::compaction::InstalledCompaction>,
 }
 
+impl SystemContext {
+    pub(super) fn unpin(&mut self) {
+        self.prefix = None;
+        self.template = None;
+    }
+}
+
 pub(super) fn instructions_key(instructions: Option<&str>) -> Option<String> {
     instructions.map(|text| EncodedPayload::from_json(text.into()).key().to_owned())
 }

@@ -143,6 +143,10 @@ const MUTATIONS: &[(&str, Broken)] = &[
         Broken::Claude(Claude::SummaryKeepsLogin),
     ),
     (
+        "repin_forgets_install",
+        Broken::Claude(Claude::RepinForgetsInstall),
+    ),
+    (
         "recovery_forgets_rapid",
         Broken::Claude(Claude::RecoveryForgetsRapid),
     ),
@@ -838,6 +842,7 @@ fn script(seed: u64, name: &str, after: &[Shape], flight: bool) -> Checked<u64> 
             login: Login::Key,
             searches: false,
             window: None,
+            user_settings: None,
         },
         server: rng.pick(2) == 0,
         store: [Store::Gates, Store::Sql][rng.pick(2)],
@@ -1031,6 +1036,7 @@ fn cached(seed: u64, name: &str, reopen: Option<Reopen>, running: bool) -> Check
         login: Login::Key,
         searches: false,
         window: None,
+        user_settings: None,
     };
     let server = rng.pick(2) == 0;
     let store = match (reopen, rng.pick(2)) {
@@ -1138,6 +1144,7 @@ const fn sonnet() -> Options {
         login: Login::Key,
         searches: false,
         window: None,
+        user_settings: None,
     }
 }
 
@@ -1921,6 +1928,56 @@ fn server_call(seed: u64) -> Checked<u64> {
     })
 }
 
+fn changed_settings(seed: u64, store: Store) -> Checked<u64> {
+    run(seed, format!("changed settings {store:?}"), |run| {
+        let wire = Wire::new(false);
+        let medium = run.medium(store, false);
+        let last = |session: &Session| {
+            session
+                .agent
+                .last_compaction()
+                .map(|last| last.map(|last| last.id.to_string()))
+                .map_err(|error| format!("last compaction: {error}"))
+        };
+        let changed = Options {
+            user_settings: Some(false),
+            ..sonnet()
+        };
+        let installed = run.act("install", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            receipt(&session.compact().await?, "installed").await?;
+            session.turn("p1", "").await?;
+            let installed = last(&session)?;
+            session.close().await?;
+            Ok(installed)
+        })?;
+        for step in [
+            "reopen",
+            "reopen before a request",
+            "reopen after a request",
+        ] {
+            run.act(step, async {
+                let session = open(&wire, &medium, changed, false).await?;
+                let found = last(&session)?;
+                require(installed.is_some() && found == installed, || {
+                    format!("the session reports {found:?}, not the install {installed:?}")
+                })?;
+                match step {
+                    "reopen" => session
+                        .agent
+                        .set_thinking(Thinking::Medium)
+                        .await
+                        .map_err(|error| format!("thinking: {error}"))?,
+                    _ => drop(session.turn(step, "").await?),
+                }
+                session.close().await
+            })?;
+        }
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
 fn another_login(seed: u64, first: Login, second: Login) -> Checked<u64> {
     run(seed, format!("{first:?} then {second:?}"), |run| {
         let wire = Wire::new(seed.is_multiple_of(2));
@@ -2099,7 +2156,7 @@ fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 41] = [
+    let cases: [(&str, Checked<u64>); 43] = [
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
@@ -2195,6 +2252,11 @@ fn run_checks(
             "reopened on another plan account",
             another_login(seed, Login::Plan("account-a"), Login::Plan("account-b")),
         ),
+        (
+            "changed settings gates",
+            changed_settings(seed, Store::Gates),
+        ),
+        ("changed settings sql", changed_settings(seed, Store::Sql)),
         ("oversized rounds", oversized_rounds(seed)),
         ("resumed turn", resumed_turn(seed)),
         ("resent turn", resent_turn(seed)),
