@@ -118,10 +118,24 @@ impl ServerState {
                 .any(|connection| connection.open())
     }
 
-    fn stop(&self) {
+    fn drained(&self) -> Self {
+        let mut draining = self.draining.clone();
+        draining.extend(self.connection().map(Arc::downgrade));
+        draining.retain(|weak| weak.strong_count() != 0);
+        Self {
+            phase: Phase::Stopped,
+            draining,
+        }
+    }
+
+    fn cancel_listing(&self) {
         if let Phase::Listing(listing) = &self.phase {
             listing.stopped.fire();
         }
+    }
+
+    fn stop(&self) {
+        self.cancel_listing();
         if let Some(connection) = self.connection() {
             connection.client.session().close();
         }
@@ -173,6 +187,12 @@ impl Connection {
     }
 }
 
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.client.session().close();
+    }
+}
+
 struct Running {
     connection: Arc<Connection>,
     revision: u32,
@@ -182,6 +202,12 @@ struct Running {
 impl Running {
     fn fresh(&self) -> bool {
         self.connection.client.session().tools_revision() == self.revision
+    }
+
+    fn permitted(&self, config: &McpServer) -> impl Iterator<Item = &Arc<ToolEntry>> {
+        self.entries
+            .values()
+            .filter(|entry| config.includes_tool(&entry.remote_name))
     }
 }
 
@@ -384,8 +410,8 @@ impl McpDispatch {
         }
         let replacement = next.shared.state.get();
         let routes = Arc::new(replacement.routes.fresh());
-        let old = self.shared.state.update(|state| {
-            state.routes = Arc::clone(&routes);
+        let replaced = self.shared.state.update(|state| {
+            let previous = std::mem::replace(&mut state.routes, Arc::clone(&routes));
             state.observer.clone_from(&replacement.observer);
             if replacement.compaction_description.is_some() {
                 state
@@ -395,17 +421,28 @@ impl McpDispatch {
             if replacement.on_commit.is_some() {
                 state.on_commit.clone_from(&replacement.on_commit);
             }
-            std::mem::replace(
-                &mut state.servers,
-                routes
-                    .servers
-                    .iter()
-                    .map(|s| (s.name.clone(), ServerState::default()))
-                    .collect(),
-            )
+            let mut old = std::mem::take(&mut state.servers);
+            for server in routes.servers.iter() {
+                let current = match old.remove(&server.name) {
+                    Some(current) if previous.keeps(server) => current,
+                    Some(current) => {
+                        let drained = current.drained();
+                        old.insert(server.name.clone(), current);
+                        drained
+                    }
+                    None => ServerState::default(),
+                };
+                state.servers.insert(server.name.clone(), current);
+            }
+            for (name, current) in &old {
+                if !state.servers.contains_key(name) && current.running() {
+                    state.servers.insert(name.clone(), current.drained());
+                }
+            }
+            old
         });
-        for server in old.values() {
-            server.stop();
+        for server in replaced.values() {
+            server.cancel_listing();
         }
     }
 
@@ -556,6 +593,12 @@ impl State {
                 .is_some_and(|current| Arc::ptr_eq(current, connection))
     }
 
+    fn permits(&self, name: &str, tool: &str) -> bool {
+        self.routes
+            .server(name)
+            .is_ok_and(|server| server.config.includes_tool(tool))
+    }
+
     fn new(routes: Routes) -> Self {
         let servers = routes
             .servers
@@ -587,6 +630,15 @@ impl Routes {
             start_wait: self.start_wait,
             oauth_metadata: Arc::default(),
         }
+    }
+
+    fn keeps(&self, next: &NamedServer) -> bool {
+        next.config.identity.is_some()
+            && self.servers.iter().any(|server| {
+                server.name == next.name
+                    && server.model_namespace == next.model_namespace
+                    && server.config.identity == next.config.identity
+            })
     }
 
     fn server(&self, name: &str) -> Result<&NamedServer, String> {
@@ -701,17 +753,17 @@ impl Dispatch {
                     .servers
                     .get_mut(&name)?
                     .finish(&listing, Some(&running))?;
-                Some(state.observer.clone())
+                Some((state.observer.clone(), Arc::clone(&state.routes)))
             });
-            let Some(observer) = committed else {
+            let Some((observer, routes)) = committed else {
                 return false;
             };
             if let Some(observer) = observer
+                && let Ok(server) = routes.server(&name)
                 && running.fresh()
             {
                 let tools = running
-                    .entries
-                    .values()
+                    .permitted(&server.config)
                     .map(|entry| describe(entry))
                     .collect::<Vec<_>>();
                 if state.read(|state| state.owns(&name, &running.connection)) && running.fresh() {
@@ -807,7 +859,7 @@ impl Dispatch {
             }
             return Err("MCP executable changed while listing tools; retry the request".to_owned());
         }
-        let entries = ToolEntry::new_many(
+        let entries = ToolEntry::unfiltered(
             name,
             &server.model_namespace,
             connected.tools,
@@ -971,11 +1023,10 @@ impl Dispatch {
                 ));
             }
             let admit = || {
-                if self
-                    .shared
-                    .state
-                    .read(|state| state.owns(&server.name, &running.connection))
-                    && running.fresh()
+                if self.shared.state.read(|state| {
+                    state.owns(&server.name, &running.connection)
+                        && state.permits(&server.name, &entry.remote_name)
+                }) && running.fresh()
                     && !budget.remaining().is_zero()
                 {
                     Ok(())
@@ -1048,7 +1099,10 @@ impl Dispatch {
             Ok(running) => running,
             Err(error) => return error.output(server),
         };
-        let Some(entry) = running.entries.get(tool) else {
+        let Some(entry) = running
+            .permitted(&server.config)
+            .find(|entry| entry.canonical_name == tool)
+        else {
             return ToolOutput::error(format!("MCP server `{}` has no tool `{tool}`", server.name));
         };
         let described = describe(entry);
@@ -1065,8 +1119,7 @@ impl Dispatch {
             Err(error) => return error.output(server),
         };
         let listed = running
-            .entries
-            .values()
+            .permitted(&server.config)
             .map(|entry| {
                 json!({
                     "name": entry.canonical_name,
@@ -1107,7 +1160,7 @@ impl Dispatch {
         for (server, result) in servers.into_iter().zip(catalogs) {
             let name = &server.name;
             match result {
-                Ok(running) => entries.extend(running.entries.values().cloned()),
+                Ok(running) => entries.extend(running.permitted(&server.config).cloned()),
                 Err(DiscoveryError::Starting) => starting.push(name),
                 Err(DiscoveryError::Failed(error)) => {
                     failed.insert(name, error);
@@ -1279,7 +1332,7 @@ mod tests {
     const SECRET: &str = "fixture-secret-7f3a91";
 
     const STDIO_SERVER: &str = r#"
-import json, os, sys
+import json, os, sys, time
 marker = os.environ["MARKER"]
 def note(line):
     with open(marker, "a") as file:
@@ -1290,6 +1343,8 @@ TOOLS = [
     {"name": "echo", "description": "Echo the given text back",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
     {"name": "environment", "description": "Report environment variable names",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "hold", "description": "Answer once released",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "crash", "description": "Exit without answering",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -1312,6 +1367,8 @@ for line in sys.stdin:
                   "serverInfo": {"name": "fixture", "version": "1"}}
     elif method == "tools/list":
         note("list")
+        while os.path.exists(marker + ".block"):
+            time.sleep(0.01)
         if os.path.exists(marker + ".catalog"):
             with open(marker + ".catalog") as file:
                 pages = json.load(file)
@@ -1340,6 +1397,10 @@ for line in sys.stdin:
             sys.stdout.write("x" * (8 * 1024 * 1024 + 2) + "\n")
             sys.stdout.flush()
             continue
+        elif name == "hold":
+            while not os.path.exists(marker + ".release"):
+                time.sleep(0.01)
+            result = text("held")
         elif name == "announce":
             announce()
             result = text("announced")
@@ -2154,20 +2215,140 @@ server.serve_forever()
             assert!(stale.try_recv().is_err());
             assert_eq!(scratch.starts("old"), 0);
             assert_eq!(scratch.calls("new", "echo"), 1);
-            let phases = installed.shared.state.get();
-            let Some(super::Phase::Ready(kept)) =
-                phases.servers.get("alpha").map(|state| &state.phase)
-            else {
-                panic!("missing connection");
+            let client = match &installed.shared.state.get().servers["alpha"].phase {
+                super::Phase::Ready(kept) => Arc::clone(&kept.connection.client),
+                _ => panic!("missing connection"),
             };
             dispatch.replace(Mcp::builder().build_dispatch().unwrap());
-            assert!(kept.connection.client.session().is_closed());
+            assert!(client.session().is_closed());
             assert!(installed.running().is_empty());
             assert!(
                 !call(&installed, "mcp__alpha__echo", json!({}))
                     .await
                     .success
             );
+        });
+    }
+
+    async fn held(scratch: &Scratch, name: &str) {
+        while scratch.calls(name, "hold") == 0 {
+            nanocode_executor::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn replacement_keeps_equal_identities_and_lets_running_calls_finish() {
+        let scratch = Scratch::new("drain");
+        let build = |alpha: &str, denied: &'static str| {
+            Mcp::builder()
+                .server("alpha", scratch.server(alpha).identity(alpha))
+                .server(
+                    "beta",
+                    scratch
+                        .server("beta")
+                        .identity("beta")
+                        .tool_filter(Arc::new(move |tool| tool != denied)),
+                )
+                .secrets(Arc::new(Secrets))
+                .build_dispatch()
+                .unwrap()
+        };
+        let dispatch = build("old", "environment");
+        runtime().block_on(async {
+            assert!(
+                call(&dispatch, "mcp__beta__echo", json!({"text": "first"}))
+                    .await
+                    .success
+            );
+            let (finished, ()) =
+                nanocode_sync::join!(call(&dispatch, "mcp__alpha__hold", json!({})), async {
+                    held(&scratch, "old").await;
+                    dispatch.replace(build("new", "echo"));
+                    let next = call(&dispatch, "mcp__alpha__echo", json!({"text": "new"})).await;
+                    assert_eq!(text(&next), "new");
+                    assert_eq!(scratch.calls("new", "echo"), 1);
+                    let granted = call(&dispatch, "mcp__beta__environment", json!({})).await;
+                    assert!(granted.success, "{}", text(&granted));
+                    let denied = call(&dispatch, "mcp__beta__echo", json!({"text": "no"})).await;
+                    assert!(text(&denied).contains("has no tool"), "{}", text(&denied));
+                    fs::write(scratch.0.join("old.release"), "").unwrap();
+                });
+            assert_eq!(text(&finished), "held");
+            assert_eq!(scratch.starts("beta"), 1);
+            assert_eq!(scratch.calls("beta", "echo"), 1);
+            let state = dispatch.shared.state.get();
+            assert!(
+                state.servers["alpha"]
+                    .draining
+                    .iter()
+                    .all(|weak| weak.strong_count() == 0)
+            );
+        });
+    }
+
+    #[test]
+    fn a_listing_begun_before_a_replacement_answers_under_the_new_filter() {
+        let scratch = Scratch::new("listing-filter");
+        let block = scratch.0.join("alpha.block");
+        fs::write(&block, "").unwrap();
+        let build = |denied: &'static str| {
+            let server = scratch
+                .server("alpha")
+                .identity("alpha")
+                .tool_filter(Arc::new(move |tool| tool != denied));
+            Mcp::builder()
+                .server("alpha", server)
+                .secrets(Arc::new(Secrets))
+                .build_dispatch()
+                .unwrap()
+        };
+        let (send, mut observed) = mpsc::unbounded_channel();
+        let dispatch = build("environment");
+        runtime().block_on(async {
+            let (revoked, (granted, listed)) = nanocode_sync::join!(
+                call(&dispatch, "mcp__alpha__echo", json!({"text": "unsent"})),
+                async {
+                    while scratch.lists("alpha") == 0 {
+                        nanocode_executor::sleep(Duration::from_millis(5)).await;
+                    }
+                    dispatch.replace(build("echo").with_catalog_observer(Arc::new(Catalog(send))));
+                    nanocode_sync::join!(
+                        call(&dispatch, "mcp__alpha__environment", json!({})),
+                        async {
+                            fs::remove_file(&block).unwrap();
+                            run(&dispatch, json!({"op": "list", "server": "alpha"})).await
+                        }
+                    )
+                }
+            );
+            assert!(!revoked.success);
+            assert!(text(&revoked).contains("not sent"), "{}", text(&revoked));
+            assert_eq!(scratch.calls("alpha", "echo"), 0);
+            assert!(granted.success, "{}", text(&granted));
+            let listed = listed.structured_result().to_string();
+            assert!(listed.contains("mcp__alpha__environment"), "{listed}");
+            assert!(!listed.contains("mcp__alpha__echo"), "{listed}");
+            assert_eq!(scratch.starts("alpha"), 1);
+            let (_, tools) = observed.try_recv().unwrap();
+            assert!(tools.iter().all(|tool| tool["tool"] != "echo"));
+            assert!(tools.iter().any(|tool| tool["tool"] == "environment"));
+        });
+    }
+
+    #[test]
+    fn stop_reaches_a_call_still_running_on_a_removed_server() {
+        let scratch = Scratch::new("drain-stop");
+        let dispatch = alpha(&scratch);
+        runtime().block_on(async {
+            let (stopped, ()) =
+                nanocode_sync::join!(call(&dispatch, "mcp__alpha__hold", json!({})), async {
+                    held(&scratch, "alpha").await;
+                    dispatch.replace(Mcp::builder().build_dispatch().unwrap());
+                    assert_eq!(dispatch.running(), ["alpha"]);
+                    assert_eq!(dispatch.stop(None).unwrap(), ["alpha"]);
+                });
+            assert!(!stopped.success);
+            assert!(dispatch.running().is_empty());
         });
     }
 
@@ -2410,7 +2591,8 @@ server.serve_forever()
                     "mcp__alpha__crash",
                     "mcp__alpha__echo",
                     "mcp__alpha__environment",
-                    "mcp__alpha__flood"
+                    "mcp__alpha__flood",
+                    "mcp__alpha__hold"
                 ])
             );
         });

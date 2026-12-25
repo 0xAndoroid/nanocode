@@ -534,6 +534,18 @@ impl ToolEntry {
         client: Client,
         config: &McpServer,
     ) -> Vec<Self> {
+        let mut entries = Self::unfiltered(server_name, namespace, tools, client, config);
+        entries.retain(|entry| config.includes_tool(&entry.remote_name));
+        entries
+    }
+
+    pub(crate) fn unfiltered(
+        server_name: &str,
+        namespace: &str,
+        tools: Vec<McpTool>,
+        client: Client,
+        config: &McpServer,
+    ) -> Vec<Self> {
         let mut tools_by_name = BTreeMap::new();
         for tool in tools {
             tools_by_name.entry(tool.name.clone()).or_insert(tool);
@@ -541,7 +553,6 @@ impl ToolEntry {
         let mut names = normalized_tool_names(namespace, tools_by_name.keys().map(String::as_str));
         tools_by_name
             .into_iter()
-            .filter(|(remote_name, _)| config.includes_tool(remote_name))
             .filter_map(|(remote_name, tool)| {
                 let model_name = names.remove(&remote_name)?;
                 Some(Self::new(

@@ -63,6 +63,7 @@ pub struct McpServer {
     pub(crate) notifications: Option<Arc<dyn McpNotificationObserver>>,
     pub(crate) secrets: Vec<(SecretUse, String)>,
     pub(crate) environment: StdioEnvironment,
+    pub(crate) identity: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -195,6 +196,7 @@ impl McpServer {
             notifications: None,
             secrets: Vec::new(),
             environment: StdioEnvironment::Inherited,
+            identity: None,
         }
     }
 
@@ -221,6 +223,12 @@ impl McpServer {
             source: None,
             headers: BTreeMap::new(),
         })
+    }
+
+    #[must_use]
+    pub fn identity(mut self, identity: impl Into<String>) -> Self {
+        self.identity = Some(identity.into());
+        self
     }
 
     #[must_use]
