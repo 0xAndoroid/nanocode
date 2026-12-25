@@ -378,6 +378,7 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
             .find(|candidate| candidate.is_file())
             .map(|executable| nanocode_home::PythonWorker {
                 executable,
+                arguments: Vec::new(),
                 lease: nanocode_home::PythonLease::Session,
             });
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());

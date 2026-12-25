@@ -1420,9 +1420,7 @@ fn tail_refusal(seed: u64) -> Checked<u64> {
         })?;
         let found = found.ok_or("the installed tail lost its refusal")?;
         require(
-            found.turn == "p1"
-                && found.trigger == Trigger::Prompt
-                && found.category.as_deref() == Some("cyber"),
+            found.turn == "p1" && found.trigger == Trigger::Prompt,
             || format!("the installed tail holds {found:?}"),
         )?;
         let dropped = run.act("rewind", async {

@@ -231,7 +231,7 @@ mod native {
             if session_context.commands.is_none() {
                 return failed("command refused: session has no command policy".to_owned());
             }
-            let (pyrepl_bin, host) = match resolve_python(&session_context) {
+            let (worker, host) = match resolve_python(&session_context) {
                 Ok(python) => python,
                 Err(error) => return failed(error),
             };
@@ -283,23 +283,13 @@ mod native {
                 &extra_env,
                 Some(listener.env_vars()),
             );
-            let mut cmd = match build_pyrepl_command(
-                &pyrepl_bin,
+            let mut cmd = build_pyrepl_command(
+                worker,
                 &cwd,
                 &env,
                 false,
                 input.timeout.or(cap.map(|_| 0.0)),
-            )
-            .await
-            {
-                Ok(cmd) => cmd,
-                Err(error) => {
-                    return failed(format!(
-                        "failed to spawn pyrepl ({}): {error}",
-                        pyrepl_bin.display()
-                    ));
-                }
-            };
+            );
             cmd.arg("--report-directory");
             if let Some(gate) = &context.cell_gate
                 && let Err(error) = gate.gate().await
@@ -315,7 +305,7 @@ mod native {
                         cell: None,
                         output: ToolOutputBody::Text(format!(
                             "failed to spawn pyrepl ({}): {error}",
-                            pyrepl_bin.display()
+                            worker.executable.display()
                         )),
                         success: false,
                         nested_calls: Vec::new(),
@@ -359,7 +349,7 @@ mod native {
                 let bootstrap = bootstrap_pyrepl(
                     &session_context,
                     host,
-                    &pyrepl_bin,
+                    worker,
                     &lease_path,
                     &cwd,
                     &extra_env,
@@ -776,14 +766,14 @@ mod native {
     async fn bootstrap_pyrepl(
         session_context: &nanocode_home::SessionContext,
         host: &dyn nanocode_home::PythonHost,
-        pyrepl_bin: &Path,
+        worker: &nanocode_home::PythonWorker,
         lease_path: &Path,
         cwd: &Path,
         extra_env: &[(OsString, OsString)],
         restart: bool,
     ) -> io::Result<SimpleOutput> {
         let env = build_pyrepl_env(session_context, host, lease_path, extra_env, None);
-        let mut cmd = build_pyrepl_command(pyrepl_bin, cwd, &env, restart, Some(30.0)).await?;
+        let mut cmd = build_pyrepl_command(worker, cwd, &env, restart, Some(30.0));
         let mut child: Child = cmd.spawn()?;
         let mut guard = child.id().map(|pid| host.process_group(pid));
         if let Some(mut stdin) = child.stdin.take() {
@@ -847,184 +837,19 @@ mod native {
     }
 
     #[cfg(windows)]
-    fn find_in_env_path(env: &[(OsString, OsString)], names: &[&str]) -> Option<PathBuf> {
-        let path_var = env
-            .iter()
-            .find(|(key, _)| env_key_eq(key, OsStr::new("PATH")))
-            .map(|(_, value)| value)?;
-        for dir in std::env::split_paths(path_var) {
-            for name in names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
-    }
-
-    // pyrepl workers pin CPython 3.13 or 3.14, and the lease key needs the `FILE_ID_INFO` file
-    // IDs CPython's `os.lstat` reports from 3.12 on, so an unversioned `python.exe` is never used.
-    #[cfg(any(windows, test))]
-    const PYREPL_PYTHONS: [&str; 3] = ["3.14", "3.13", "3.12"];
-    #[cfg(windows)]
-    const PYREPL_PYTHON_FLOOR: &str = ">=3.12";
-    #[cfg(windows)]
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    #[cfg(any(windows, test))]
-    fn script_requires_python(script: &str) -> Option<&str> {
-        let mut lines = script.lines().skip_while(|line| *line != "# /// script");
-        lines.next()?;
-        lines
-            .take_while(|line| *line != "# ///")
-            .filter_map(|line| line.strip_prefix('#'))
-            .take_while(|line| !line.trim_start().starts_with('['))
-            .find_map(|line| {
-                let (key, value) = line.split_once('=')?;
-                if key.trim() != "requires-python" {
-                    return None;
-                }
-                let value = value.trim_start();
-                let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-                value[1..].split_once(quote).map(|(spec, _)| spec)
-            })
-    }
-
-    #[cfg(any(windows, test))]
-    fn requires_python_allows(requires: &str, version: &str) -> bool {
-        fn release(text: &str) -> Option<Vec<u64>> {
-            text.split('.').map(|part| part.parse().ok()).collect()
-        }
-        fn padded(release: &[u64], len: usize) -> Vec<u64> {
-            (0..len)
-                .map(|index| release.get(index).copied().unwrap_or(0))
-                .collect()
-        }
-        let Some(version) = release(version) else {
-            return false;
-        };
-        requires
-            .split(',')
-            .map(str::trim)
-            .filter(|clause| !clause.is_empty())
-            .all(|clause| {
-                let Some(at) = clause.find(|c: char| c.is_ascii_digit()) else {
-                    return false;
-                };
-                let (op, spec) = (clause[..at].trim(), clause[at..].trim());
-                let (spec, wildcard) = spec
-                    .strip_suffix(".*")
-                    .map_or((spec, false), |spec| (spec, true));
-                let Some(spec) = release(spec) else {
-                    return false;
-                };
-                let len = spec.len().max(version.len());
-                let order = padded(&version, len).cmp(&padded(&spec, len));
-                let prefix = |count: usize| padded(&version, count) == spec[..count];
-                match (op, wildcard) {
-                    ("==", true) => prefix(spec.len()),
-                    ("!=", true) => !prefix(spec.len()),
-                    ("==", false) => order.is_eq(),
-                    ("!=", false) => order.is_ne(),
-                    (">=", false) => order.is_ge(),
-                    ("<=", false) => order.is_le(),
-                    (">", false) => order.is_gt(),
-                    ("<", false) => order.is_lt(),
-                    ("~=", false) if spec.len() > 1 => order.is_ge() && prefix(spec.len() - 1),
-                    _ => false,
-                }
-            })
-    }
-
-    #[cfg(windows)]
-    async fn py_launcher_has(py: &Path, selector: &str, env: &[(OsString, OsString)]) -> bool {
-        use std::os::windows::process::CommandExt as _;
-        let mut probe = Command::new(py);
-        probe
-            .arg(selector)
-            .arg("--version")
-            .kill_on_drop(true)
-            .env_clear()
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        probe.as_std_mut().creation_flags(CREATE_NO_WINDOW);
-        probe.status().await.is_ok_and(|status| status.success())
-    }
-
-    #[cfg(windows)]
-    async fn base_pyrepl_command(
-        pyrepl_bin: &Path,
-        env: &[(OsString, OsString)],
-    ) -> io::Result<Command> {
-        if !pyrepl_bin
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
-        {
-            return Ok(Command::new(pyrepl_bin));
-        }
-        let script = fs::read_to_string(pyrepl_bin)?;
-        let requires = script_requires_python(&script);
-        if let Some(uv) = find_in_env_path(env, &["uv.exe", "uv.cmd", "uv.bat"]) {
-            let python = requires.map_or_else(
-                || PYREPL_PYTHON_FLOOR.to_owned(),
-                |spec| format!("{spec},{PYREPL_PYTHON_FLOOR}"),
-            );
-            let mut cmd = Command::new(uv);
-            cmd.args(["run", "--no-config", "--script", "--python", &python])
-                .arg(pyrepl_bin);
-            return Ok(cmd);
-        }
-        let allowed: Vec<&str> = PYREPL_PYTHONS
-            .into_iter()
-            .filter(|version| requires.is_none_or(|spec| requires_python_allows(spec, version)))
-            .collect();
-        for version in &allowed {
-            if let Some(python) = find_in_env_path(env, &[format!("python{version}.exe").as_str()])
-            {
-                let mut cmd = Command::new(python);
-                cmd.arg(pyrepl_bin);
-                return Ok(cmd);
-            }
-        }
-        if let Some(py) = find_in_env_path(env, &["py.exe"]) {
-            for version in &allowed {
-                let selector = format!("-{version}");
-                if py_launcher_has(&py, &selector, env).await {
-                    let mut cmd = Command::new(py);
-                    cmd.arg(selector).arg(pyrepl_bin);
-                    return Ok(cmd);
-                }
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{} needs uv, or CPython {} within its requires-python ({}) as python3.N.exe \
-                 or through py.exe, on PATH",
-                pyrepl_bin.display(),
-                PYREPL_PYTHONS.join(", "),
-                requires.unwrap_or("unset"),
-            ),
-        ))
-    }
-
-    async fn build_pyrepl_command(
-        pyrepl_bin: &Path,
+    fn build_pyrepl_command(
+        worker: &nanocode_home::PythonWorker,
         cwd: &Path,
         env: &[(OsString, OsString)],
         restart: bool,
         timeout: Option<f64>,
-    ) -> io::Result<Command> {
-        #[cfg(unix)]
-        let mut cmd = Command::new(pyrepl_bin);
-        #[cfg(windows)]
-        let mut cmd = base_pyrepl_command(pyrepl_bin, env).await?;
-        cmd.kill_on_drop(true);
+    ) -> Command {
+        let mut cmd = Command::new(&worker.executable);
+        cmd.args(&worker.arguments).kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
         #[cfg(windows)]
@@ -1045,7 +870,7 @@ mod native {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        Ok(cmd)
+        cmd
     }
 
     fn format_output(stdout: &[u8], stderr: &[u8]) -> String {
@@ -1089,13 +914,7 @@ mod native {
         #[cfg(unix)]
         let candidates: &[&str] = &["pyrepl"];
         #[cfg(windows)]
-        let candidates: &[&str] = &[
-            "pyrepl.exe",
-            "pyrepl.cmd",
-            "pyrepl.bat",
-            "pyrepl.py",
-            "pyrepl",
-        ];
+        let candidates: &[&str] = &["pyrepl.exe", "pyrepl.cmd", "pyrepl.bat", "pyrepl"];
         if let Some(path_var) = var("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 for name in candidates {
@@ -1112,16 +931,16 @@ mod native {
     pub fn resolve_pyrepl_bin(
         session_context: &nanocode_home::SessionContext,
     ) -> Result<PathBuf, String> {
-        resolve_python(session_context).map(|(executable, _)| executable)
+        resolve_python(session_context).map(|(worker, _)| worker.executable.clone())
     }
 
     fn resolve_python(
         session_context: &nanocode_home::SessionContext,
-    ) -> Result<(PathBuf, &dyn nanocode_home::PythonHost), String> {
+    ) -> Result<(&nanocode_home::PythonWorker, &dyn nanocode_home::PythonHost), String> {
         let python = session_context.pyrepl.as_ref().map_err(Clone::clone)?;
         let worker = &python.worker;
         (worker.executable.is_absolute() && worker.executable.is_file())
-            .then(|| (worker.executable.clone(), python.host.as_ref()))
+            .then(|| (worker, python.host.as_ref()))
             .ok_or_else(|| "session requires an absolute pyrepl executable path".to_owned())
     }
 
@@ -1144,6 +963,13 @@ mod native {
         }
         let path = session_lease(session_context, session_id)?;
         ensure_lease_file(&path)?;
+        #[cfg(windows)]
+        nanocode_platform::windows::restrict_private_file(&path).map_err(|error| {
+            format!(
+                "failed to restrict pyrepl lease file {} to the current user: {error}",
+                path.display()
+            )
+        })?;
         Ok(path)
     }
 
@@ -1215,7 +1041,12 @@ mod native {
         }
         #[cfg(windows)]
         {
-            let _ = nanocode_platform::windows::restrict_private_dir(&dir);
+            nanocode_platform::windows::restrict_private_dir(&dir).map_err(|error| {
+                format!(
+                    "failed to restrict pyrepl lease dir {} to the current user: {error}",
+                    dir.display()
+                )
+            })?;
         }
         let abs_dir = canonical_path(&dir);
         let safe_id: String = session_id
@@ -1266,10 +1097,6 @@ mod native {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
-        #[cfg(windows)]
-        {
-            let _ = nanocode_platform::windows::restrict_private_file(path);
-        }
         Ok(())
     }
 
@@ -1280,36 +1107,6 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn pyrepl_python_choice_follows_pep723_requires_python() {
-            let block =
-                |body: &str| format!("#!/usr/bin/env python3\r\n# /// script\r\n{body}# ///\r\n");
-            assert_eq!(
-                script_requires_python(&block("# requires-python = \"==3.14.*\" # pin\r\n")),
-                Some("==3.14.*")
-            );
-            assert_eq!(
-                script_requires_python(&block("# [tool.uv]\r\n# requires-python = '>=3.8'\r\n")),
-                None
-            );
-            assert_eq!(
-                script_requires_python("# requires-python = \">=3.8\"\n"),
-                None
-            );
-            let allowed = |requires: &str| {
-                PYREPL_PYTHONS
-                    .into_iter()
-                    .filter(|version| requires_python_allows(requires, version))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(allowed("==3.14.*"), ["3.14"]);
-            assert_eq!(allowed(">=3.12"), ["3.14", "3.13", "3.12"]);
-            assert_eq!(allowed(">=3.13, <3.14"), ["3.13"]);
-            assert_eq!(allowed("~=3.13"), ["3.14", "3.13"]);
-            assert_eq!(allowed("!=3.13.*"), ["3.14", "3.12"]);
-            assert!(allowed(">=3.14.0rc1").is_empty());
-        }
 
         #[test]
         fn windows_verbatim_path_normalization_follows_platform_rules() {

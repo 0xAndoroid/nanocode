@@ -130,7 +130,7 @@ async fn interleave(
         let first = db.incremental_vacuum(256).await?;
         let second = db.incremental_vacuum(256).await?;
         execute(db, "UPDATE progress SET done = 1").await?;
-        if pruned.templates_deleted != ROWS || first.pages_freed != 1 || second.pages_freed != 1 {
+        if !pruned.deleted || first.pages_freed != 1 || second.pages_freed != 1 {
             return Err(error(format!(
                 "bad bounded turns {pruned:?} {first:?} {second:?}"
             )));
@@ -283,21 +283,28 @@ pub(super) async fn check(dir: &Path, unbounded: bool) -> Result<(), StoreError>
         CREATE TRIGGER interrupt BEFORE DELETE ON mws_template
         WHEN (SELECT count(*) FROM mws_template) = 4 BEGIN SELECT RAISE(ABORT, 'stop'); END;").map_err(error)?;
     let interrupted = store.prune_session(&session).await;
-    let roots: i64 = inspect
-        .query_row("SELECT count(*) FROM mws_root", [], |row| row.get(0))
-        .map_err(error)?;
+    let rows = || {
+        inspect
+            .query_row(
+                "SELECT (SELECT count(*) FROM mws_root), (SELECT count(*) FROM mws_template)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(error)
+    };
+    let left = rows()?;
     inspect
         .execute_batch("DROP TRIGGER interrupt")
         .map_err(error)?;
     let resumed = store.prune_session(&session).await?;
     if interrupted.is_ok()
-        || roots != 1
-        || resumed.templates_deleted != 4
+        || left != (1, 4)
         || !resumed.deleted
+        || rows()? != (0, 0)
         || store.prune_session(&session).await?.deleted
     {
         return Err(error(format!(
-            "prune did not resume with the root last: {interrupted:?}, {roots}, {resumed:?}"
+            "prune did not resume with the root last: {interrupted:?}, {left:?}, {resumed:?}"
         )));
     }
     let impatient = Sqlite::waiting(&path, Synchronous::Full, Duration::ZERO)?;

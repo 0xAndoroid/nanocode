@@ -19,7 +19,7 @@ pub struct HandConfig {
     pub settings: SessionSettings,
     pub environment: Vec<(OsString, OsString)>,
     pub pass_env: Vec<(OsString, OsString)>,
-    pub pyrepl: nanocode_home::PythonWorker,
+    pub pyrepl: Result<nanocode_home::PythonWorker, String>,
     pub policy: CommandPolicy,
 }
 
@@ -89,7 +89,10 @@ pub async fn listen_configured(
     }
     if !config.directory.is_absolute()
         || !config.nanocode_home.is_absolute()
-        || !config.pyrepl.absolute_paths()
+        || config
+            .pyrepl
+            .as_ref()
+            .is_ok_and(|worker| !worker.absolute_paths())
     {
         return Err(invalid("configured hand paths must be absolute"));
     }
@@ -141,8 +144,8 @@ pub async fn listen_configured(
         Some(config.policy),
     );
     context.pass_env = config.pass_env;
-    context.pyrepl = Ok(nanocode_home::Python {
-        worker: config.pyrepl,
+    context.pyrepl = config.pyrepl.map(|worker| nanocode_home::Python {
+        worker,
         host: Arc::new(nanocode_process::NativePythonHost),
     });
     let context = Arc::new(context);

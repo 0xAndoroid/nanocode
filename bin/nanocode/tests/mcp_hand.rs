@@ -460,6 +460,7 @@ fn local_cells_call_mcp_servers_through_the_dispatcher() {
             .find(|candidate| candidate.is_file())
             .map(|executable| nanocode_home::PythonWorker {
                 executable,
+                arguments: Vec::new(),
                 lease: nanocode_home::PythonLease::Session,
             }),
         policy: Some(Arc::new(|_, _| Ok(()))),

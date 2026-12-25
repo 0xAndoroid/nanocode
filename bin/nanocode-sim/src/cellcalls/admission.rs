@@ -240,6 +240,7 @@ fn context(
         worker: PythonWorker {
             executable: std::env::current_exe()
                 .map_err(|error| format!("admission: executable: {error}"))?,
+            arguments: Vec::new(),
             lease: PythonLease::Inherited(lease.path().to_owned()),
         },
         host: Arc::new(nanocode_process::NativePythonHost),

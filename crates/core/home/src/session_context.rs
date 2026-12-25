@@ -33,12 +33,16 @@ pub enum PythonLease {
 /// Embedded sessions and configured Hands supply an absolute client executable
 /// and its lease. The standalone CLI finds the client via `NANOCODE_PYREPL_BIN` or `PATH`.
 ///
+/// `arguments` precede the client's own, so an interpreter can run a client that the
+/// platform cannot execute.
+///
 /// Only the client receives `PYREPL_LEASE`. It maps the file identity to a worker
 /// directory and manages cleanup. With `--report-directory` it writes the absolute
 /// directory as a newline-terminated JSON string on stdout before reading the cell on stdin.
 #[cfg(not(target_family = "wasm"))]
 pub struct PythonWorker {
     pub executable: PathBuf,
+    pub arguments: Vec<OsString>,
     pub lease: PythonLease,
 }
 

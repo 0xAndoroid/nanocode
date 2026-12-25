@@ -2857,12 +2857,10 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 SqlParam::Int(SPAN),
             ],
         };
-        let spills_deleted = if has_spill {
-            self.prune_rows(slot(PRUNE_SPILL)).await?
-        } else {
-            0
-        };
-        let gates_deleted = self.prune_rows(slot(PRUNE_GATES)).await?;
+        if has_spill {
+            self.prune_rows(slot(PRUNE_SPILL)).await?;
+        }
+        self.prune_rows(slot(PRUNE_GATES)).await?;
         for digest in [&cells_k, &fork_cut_k] {
             templates_deleted += self
                 .prune_batch(SqlQuery {
@@ -2900,9 +2898,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 
         Ok(PruneOutcome {
             deleted: root_deleted || templates_deleted > 0,
-            gates_deleted,
-            spills_deleted,
-            templates_deleted,
         })
     }
 }

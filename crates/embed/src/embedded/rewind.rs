@@ -22,7 +22,6 @@ pub enum Rewind {
 pub struct Rewound {
     pub dropped: Vec<String>,
     pub refusal: Option<Refusal>,
-    pub was_latched: bool,
     pub latched: bool,
 }
 
@@ -72,12 +71,11 @@ pub async fn rewind(options: &OpenOptions, rewind: Rewind) -> Result<Rewound, Er
         return Err(RewindError::UnknownTurn(before).into());
     }
     log.claim().await.map_err(host::Error::from)?;
-    let (dropped, was_latched, latched) = dropped(&*log, &family, &before).await?;
+    let (dropped, latched) = dropped(&*log, &family, &before).await?;
     log.ack().await.map_err(host::Error::from)?;
     Ok(Rewound {
         dropped,
         refusal: refused,
-        was_latched,
         latched,
     })
 }
@@ -86,27 +84,23 @@ async fn dropped(
     log: &dyn FactLog,
     family: &HarnessFamily,
     before: &str,
-) -> Result<(Vec<String>, bool, bool), RewindError> {
+) -> Result<(Vec<String>, bool), RewindError> {
     if *family == HarnessFamily::Claude {
-        let mut was_latched = false;
-        let (folded, dropped) = Folded::<ClaudeFold>::rewind(log, before, |rewinding| {
-            was_latched = rewinding.current.latched();
-            ClaudeFold::rewound(rewinding)
-        })
-        .await?;
-        Ok((dropped, was_latched, folded.state().latched()))
+        let (folded, dropped) =
+            Folded::<ClaudeFold>::rewind(log, before, ClaudeFold::rewound).await?;
+        Ok((dropped, folded.state().latched()))
     } else if *family == HarnessFamily::Codex {
         Folded::<CodexFold>::rewind(log, before, CodexFold::rewound)
             .await
-            .map(|(_, dropped)| (dropped, false, false))
+            .map(|(_, dropped)| (dropped, false))
     } else if family.as_str() == nanocode::antigravity::FAMILY {
         Folded::<AntigravityFold>::rewind(log, before, AntigravityFold::rewound)
             .await
-            .map(|(_, dropped)| (dropped, false, false))
+            .map(|(_, dropped)| (dropped, false))
     } else if family.as_str() == nanocode::pi::FAMILY {
         Folded::<PiFold>::rewind(log, before, PiFold::rewound)
             .await
-            .map(|(_, dropped)| (dropped, false, false))
+            .map(|(_, dropped)| (dropped, false))
     } else {
         Err(RewindError::Refused(format!(
             "sessions on {family} keep no gate log to rewind"
@@ -289,7 +283,7 @@ mod tests {
                 .await
                 .expect("rewind pi session");
             assert_eq!(rewound.dropped, ["turn-b", "turn-c"]);
-            assert_eq!((rewound.was_latched, rewound.latched), (false, false));
+            assert!(!rewound.latched);
             assert!(rewound.refusal.is_none());
 
             for (turn_id, prompt) in [("turn-d", "delta question"), ("turn-e", "echo question")] {

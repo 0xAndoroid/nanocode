@@ -731,6 +731,22 @@ pub mod Win32 {
     pub mod Security {
         #[derive(Clone, Copy, Default)]
         #[repr(C)]
+        pub struct ACCESS_ALLOWED_ACE {
+            pub Header: ACE_HEADER,
+            pub Mask: u32,
+            pub SidStart: u32,
+        }
+        pub type ACE_FLAGS = u32;
+        #[derive(Clone, Copy, Default)]
+        #[repr(C)]
+        pub struct ACE_HEADER {
+            pub AceType: u8,
+            pub AceFlags: u8,
+            pub AceSize: u16,
+        }
+        pub type ACE_REVISION = u32;
+        #[derive(Clone, Copy, Default)]
+        #[repr(C)]
         pub struct ACL {
             pub AclRevision: u8,
             pub Sbz1: u8,
@@ -790,7 +806,10 @@ pub mod Win32 {
         pub struct TOKEN_USER {
             pub User: SID_AND_ATTRIBUTES,
         }
+        pub const ACL_REVISION: ACE_REVISION = 2u32;
+        pub const CONTAINER_INHERIT_ACE: ACE_FLAGS = 2u32;
         pub const DACL_SECURITY_INFORMATION: OBJECT_SECURITY_INFORMATION = 4u32;
+        pub const OBJECT_INHERIT_ACE: ACE_FLAGS = 1u32;
         pub const PROTECTED_DACL_SECURITY_INFORMATION: OBJECT_SECURITY_INFORMATION = 2147483648u32;
         pub const SE_CREATE_SYMBOLIC_LINK_NAME: crate::windows_sys::core::PCWSTR = {
             const INPUT: &[u8] = "SeCreateSymbolicLinkPrivilege".as_bytes();
@@ -824,6 +843,13 @@ pub mod Win32 {
         pub const TokenUser: TOKEN_INFORMATION_CLASS = 1i32;
         #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
         unsafe extern "system" {
+            pub fn AddAccessAllowedAceEx(
+                pacl: *mut ACL,
+                dwacerevision: ACE_REVISION,
+                aceflags: ACE_FLAGS,
+                accessmask: u32,
+                psid: PSID,
+            ) -> crate::windows_sys::core::BOOL;
             pub fn AdjustTokenPrivileges(
                 tokenhandle: super::Foundation::HANDLE,
                 disableallprivileges: crate::windows_sys::core::BOOL,
@@ -832,18 +858,17 @@ pub mod Win32 {
                 previousstate: *mut TOKEN_PRIVILEGES,
                 returnlength: *mut u32,
             ) -> crate::windows_sys::core::BOOL;
-            pub fn GetSecurityDescriptorDacl(
-                psecuritydescriptor: PSECURITY_DESCRIPTOR,
-                lpbdaclpresent: *mut crate::windows_sys::core::BOOL,
-                pdacl: *mut *mut ACL,
-                lpbdacldefaulted: *mut crate::windows_sys::core::BOOL,
-            ) -> crate::windows_sys::core::BOOL;
             pub fn GetTokenInformation(
                 tokenhandle: super::Foundation::HANDLE,
                 tokeninformationclass: TOKEN_INFORMATION_CLASS,
                 tokeninformation: *mut core::ffi::c_void,
                 tokeninformationlength: u32,
                 returnlength: *mut u32,
+            ) -> crate::windows_sys::core::BOOL;
+            pub fn InitializeAcl(
+                pacl: *mut ACL,
+                nacllength: u32,
+                dwaclrevision: ACE_REVISION,
             ) -> crate::windows_sys::core::BOOL;
             pub fn LookupPrivilegeValueW(
                 lpsystemname: crate::windows_sys::core::PCWSTR,
@@ -857,10 +882,6 @@ pub mod Win32 {
             pub const SE_FILE_OBJECT: SE_OBJECT_TYPE = 1i32;
             #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
-                pub fn ConvertSidToStringSidW(
-                    sid: super::PSID,
-                    stringsid: *mut crate::windows_sys::core::PWSTR,
-                ) -> crate::windows_sys::core::BOOL;
                 pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     stringsecuritydescriptor: crate::windows_sys::core::PCWSTR,
                     stringsdrevision: u32,
@@ -1700,6 +1721,7 @@ pub mod Win32 {
             pub const COPY_FILE_REQUEST_SECURITY_PRIVILEGES: COPYFILE_FLAGS = 8192u32;
             pub const COPY_FILE_RESTARTABLE: COPYFILE_FLAGS = 2u32;
             pub const COPY_FILE_RESUME_FROM_PAUSE: COPYFILE_FLAGS = 16384u32;
+            pub const FILE_ALL_ACCESS: FILE_ACCESS_RIGHTS = 2032127u32;
             pub const FILE_ATTRIBUTE_ARCHIVE: FILE_FLAGS_AND_ATTRIBUTES = 32u32;
             pub const FILE_ATTRIBUTE_COMPRESSED: FILE_FLAGS_AND_ATTRIBUTES = 2048u32;
             pub const FILE_ATTRIBUTE_DEVICE: FILE_FLAGS_AND_ATTRIBUTES = 64u32;
@@ -2901,6 +2923,7 @@ pub mod Win32 {
             pub const IO_REPARSE_TAG_SYMLINK: u32 = 2684354572u32;
             pub const LOCALE_NAME_MAX_LENGTH: u32 = 85u32;
             pub const MAXIMUM_WAIT_OBJECTS: u32 = 64u32;
+            pub const SECURITY_MAX_SID_SIZE: u32 = 68u32;
         }
         pub mod Threading {
             #[derive(Clone, Copy, Default)]

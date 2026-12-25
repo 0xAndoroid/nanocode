@@ -1062,7 +1062,10 @@ pub(crate) async fn stream(
             body: RequestBody::from(payload.clone()),
         };
 
-        let Some(body_stream) = call.send(sender, request).await? else {
+        let Some(body_stream) = call
+            .send(sender, request, endpoint.api_key.as_deref())
+            .await?
+        else {
             continue;
         };
         let mut state = StreamAccumulator::default();

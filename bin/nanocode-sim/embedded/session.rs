@@ -113,6 +113,7 @@ impl Case {
         } else {
             options.pyrepl = Some(PythonWorker {
                 executable: self.worker,
+                arguments: Vec::new(),
                 lease: PythonLease::Session,
             });
             options.environment = [
@@ -162,10 +163,11 @@ async fn exercise(mut case: Case) -> io::Result<()> {
         settings,
         environment: env::vars_os().collect(),
         pass_env: Vec::new(),
-        pyrepl: PythonWorker {
+        pyrepl: Ok(PythonWorker {
             executable: case.worker.clone(),
+            arguments: Vec::new(),
             lease: PythonLease::Session,
-        },
+        }),
         policy: Arc::new(|_, _| Ok(())),
     };
     let (hand, _) = listen_configured(

@@ -1,28 +1,27 @@
 use crate::windows_sys::Win32::{
     Foundation::{
-        DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FALSE, FILETIME, GetLastError, HANDLE, HLOCAL,
-        LocalFree, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+        ERROR_SUCCESS, FALSE, FILETIME, HANDLE, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     Security::{
-        ACL,
-        Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
-        },
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        ACCESS_ALLOWED_ACE, ACE_FLAGS, ACL, ACL_REVISION, AddAccessAllowedAceEx,
+        Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW},
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetTokenInformation, InitializeAcl,
+        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
         TokenUser,
     },
-    Storage::FileSystem::SYNCHRONIZE,
-    System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess,
-        OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
-        WaitForSingleObject,
+    Storage::FileSystem::{FILE_ALL_ACCESS, SYNCHRONIZE},
+    System::{
+        SystemServices::SECURITY_MAX_SID_SIZE,
+        Threading::{
+            GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess,
+            OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            TerminateProcess, WaitForSingleObject,
+        },
     },
 };
 use std::{
-    ffi::c_void,
     io, mem,
     os::windows::{
         ffi::OsStrExt as _,
@@ -32,17 +31,6 @@ use std::{
     ptr,
     time::Duration,
 };
-
-struct LocalAlloc<T>(*mut T);
-
-impl<T> Drop for LocalAlloc<T> {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by a Win32 API that documents `LocalFree` ownership.
-            unsafe { LocalFree(self.0.cast::<c_void>() as HLOCAL) };
-        }
-    }
-}
 
 fn encode_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -56,7 +44,16 @@ fn encode_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn current_user_sid_string() -> io::Result<String> {
+// The kernel structures below need at most 8-byte alignment, which `u64` words provide.
+const TOKEN_USER_WORDS: usize =
+    (mem::size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(8);
+const USER_ACL_WORDS: usize =
+    (mem::size_of::<ACL>() + mem::size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize)
+        .div_ceil(8);
+
+/// Replaces the path's access list with one entry: full access for the current user.
+fn restrict_private_path(path: &Path, inheritance: ACE_FLAGS) -> io::Result<()> {
+    let path = encode_wide_null(path)?;
     let mut raw_token: HANDLE = ptr::null_mut();
     // SAFETY: `GetCurrentProcess()` returns the valid current-process pseudo-handle and `raw_token` is writable.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) } == FALSE {
@@ -65,145 +62,60 @@ fn current_user_sid_string() -> io::Result<String> {
     // SAFETY: `OpenProcessToken` succeeded and transferred ownership of `raw_token`.
     let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
 
-    let mut needed: u32 = 0;
-    // SAFETY: Querying required buffer length with a null buffer and zero length is documented for `GetTokenInformation`.
-    let probe = unsafe {
+    let mut user = [0_u64; TOKEN_USER_WORDS];
+    let mut written = 0;
+    // SAFETY: `user` is writable for the length passed and aligned for `TOKEN_USER`.
+    let read = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
             TokenUser,
-            ptr::null_mut(),
-            0,
-            &raw mut needed,
-        )
-    };
-    if probe != FALSE || needed == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
-    let probe_err = unsafe { GetLastError() };
-    if probe_err != ERROR_INSUFFICIENT_BUFFER {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(probe_err).expect("Win32 error fits i32"),
-        ));
-    }
-
-    let needed_usize = usize::try_from(needed).expect("token buffer length fits usize");
-    if needed_usize < mem::size_of::<TOKEN_USER>() {
-        return Err(io::Error::other(
-            "Windows TokenUser buffer unexpectedly short",
-        ));
-    }
-    let words = needed_usize.div_ceil(mem::size_of::<u64>());
-    let mut buffer = vec![0_u64; words];
-    let mut written: u32 = 0;
-    // SAFETY: `buffer` is 8-byte aligned and at least `needed` bytes long.
-    let ok = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            buffer.as_mut_ptr().cast::<c_void>(),
-            needed,
+            user.as_mut_ptr().cast(),
+            mem::size_of_val(&user) as u32,
             &raw mut written,
         )
     };
-    if ok == FALSE {
+    if read == FALSE {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `GetTokenInformation(TokenUser)` initialized a `TOKEN_USER` at the start of `buffer`.
-    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    if sid.is_null() {
-        return Err(io::Error::other("Windows TokenUser returned null SID"));
-    }
+    // SAFETY: `GetTokenInformation(TokenUser)` initialized a `TOKEN_USER` at the start of `user`.
+    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
 
-    let mut raw_sid: *mut u16 = ptr::null_mut();
-    // SAFETY: `sid` points into `buffer` which remains alive; `ConvertSidToStringSidW` allocates `raw_sid` via LocalAlloc.
-    if unsafe { ConvertSidToStringSidW(sid, &raw mut raw_sid) } == FALSE {
-        return Err(io::Error::last_os_error());
-    }
-    let sid_guard = LocalAlloc(raw_sid);
-    if sid_guard.0.is_null() {
-        return Err(io::Error::other("ConvertSidToStringSidW returned null"));
-    }
-    let mut len = 0usize;
-    // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
-    while unsafe { *sid_guard.0.add(len) } != 0 {
-        len += 1;
-    }
-    // SAFETY: `sid_guard.0` points to `len` initialized UTF-16 code units before the NUL terminator.
-    let units = unsafe { std::slice::from_raw_parts(sid_guard.0, len) };
-    String::from_utf16(units).map_err(io::Error::other)
-}
-
-fn restrict_private_path(path: &Path, is_dir: bool) -> io::Result<()> {
-    let path_wide = encode_wide_null(path)?;
-    let sid = current_user_sid_string()?;
-    let sddl = if is_dir {
-        format!("D:P(A;OICI;FA;;;{sid})")
-    } else {
-        format!("D:P(A;;FA;;;{sid})")
+    let mut acl = [0_u64; USER_ACL_WORDS];
+    let size = mem::size_of_val(&acl) as u32;
+    let acl = acl.as_mut_ptr().cast::<ACL>();
+    // SAFETY: `acl` is writable for `size` bytes, and `sid` points into `user`, which is still alive.
+    let built = unsafe {
+        InitializeAcl(acl, size, ACL_REVISION) != FALSE
+            && AddAccessAllowedAceEx(acl, ACL_REVISION, inheritance, FILE_ALL_ACCESS, sid) != FALSE
     };
-    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
-
-    let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `sddl_wide` is NUL-terminated UTF-16; the returned descriptor is freed via `LocalFree`.
-    let parsed = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl_wide.as_ptr(),
-            SDDL_REVISION_1,
-            &raw mut raw_sd,
-            ptr::null_mut(),
-        )
-    };
-    if parsed == FALSE {
+    if !built {
         return Err(io::Error::last_os_error());
     }
-    let sd = LocalAlloc(raw_sd);
 
-    let mut dacl_present = FALSE;
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut dacl_defaulted = FALSE;
-    // SAFETY: `sd.0` is a valid security descriptor owned by `sd`.
-    let got_dacl = unsafe {
-        GetSecurityDescriptorDacl(
-            sd.0,
-            &raw mut dacl_present,
-            &raw mut dacl,
-            &raw mut dacl_defaulted,
-        )
-    };
-    if got_dacl == FALSE {
-        return Err(io::Error::last_os_error());
-    }
-    if dacl_present == FALSE || dacl.is_null() {
-        return Err(io::Error::other("private SDDL did not produce a DACL"));
-    }
-
-    // SAFETY: `path_wide` is NUL-terminated UTF-16 and `dacl` remains valid while `sd` is alive.
+    // SAFETY: `path` is NUL-terminated UTF-16 and `acl` holds an initialized access list.
     let status = unsafe {
         SetNamedSecurityInfoW(
-            path_wide.as_ptr(),
+            path.as_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
-            dacl,
+            acl,
             ptr::null(),
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(status).expect("Win32 error fits i32"),
-        ));
+        return Err(io::Error::from_raw_os_error(status.cast_signed()));
     }
     Ok(())
 }
 
 pub fn restrict_private_file(path: &Path) -> io::Result<()> {
-    restrict_private_path(path, false)
+    restrict_private_path(path, 0)
 }
 
 pub fn restrict_private_dir(path: &Path) -> io::Result<()> {
-    restrict_private_path(path, true)
+    restrict_private_path(path, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
 }
 
 const fn filetime_to_u64(ft: FILETIME) -> u64 {

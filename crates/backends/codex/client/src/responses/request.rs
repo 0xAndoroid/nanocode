@@ -216,10 +216,8 @@ struct HistoryTotals {
     reasoning_tokens: u64,
     images: usize,
     first_image: Option<usize>,
-    audio: usize,
-    first_audio: Option<usize>,
-    files: usize,
-    first_file: Option<usize>,
+    audio: (usize, Option<usize>),
+    files: (usize, Option<usize>),
 }
 
 impl HistoryTotals {
@@ -241,15 +239,12 @@ impl HistoryTotals {
                 self.images += images;
                 self.first_image.get_or_insert(offset + index);
             }
-            let audio = audio_count(item);
-            if audio > 0 {
-                self.audio += audio;
-                self.first_audio.get_or_insert(offset + index);
-            }
-            let files = file_count(item);
-            if files > 0 {
-                self.files += files;
-                self.first_file.get_or_insert(offset + index);
+            for (media, (total, first)) in [(AUDIO, &mut self.audio), (FILES, &mut self.files)] {
+                let count = media.count(item);
+                if count > 0 {
+                    *total += count;
+                    first.get_or_insert(offset + index);
+                }
             }
         }
         self
@@ -428,14 +423,12 @@ impl ResponseHistory {
 
     #[must_use]
     pub fn audio_before(&self, end: usize) -> (usize, Option<usize>) {
-        let totals = self.totals_before(end);
-        (totals.audio, totals.first_audio)
+        self.totals_before(end).audio
     }
 
     #[must_use]
     pub fn files_before(&self, end: usize) -> (usize, Option<usize>) {
-        let totals = self.totals_before(end);
-        (totals.files, totals.first_file)
+        self.totals_before(end).files
     }
 
     pub(crate) fn reasoning_tokens_before(&self, end: usize) -> u64 {
@@ -717,7 +710,7 @@ impl<'a> ResponsesInput<'a> {
             .iter()
             .chain(self.second)
             .chain(self.tail)
-            .any(|item| file_count(item) > 0)
+            .any(|item| FILES.count(item) > 0)
             || self.history.is_some_and(|history| {
                 let (files, _) = history.files_before(history.len());
                 files > 0
@@ -1005,45 +998,41 @@ fn image_count(item: &ResponseItem) -> usize {
     }
 }
 
-fn audio_count(item: &ResponseItem) -> usize {
-    match item {
-        ResponseItem::Message { content, .. } => content
-            .iter()
-            .filter(|part| matches!(part, ContentItem::InputAudio { .. }))
-            .count(),
-        ResponseItem::FunctionCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        }
-        | ResponseItem::CustomToolCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        } => content
-            .iter()
-            .filter(|part| matches!(part, FunctionOutputContent::InputAudio { .. }))
-            .count(),
-        _ => 0,
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct Media {
+    pub(crate) message: fn(&ContentItem) -> bool,
+    pub(crate) output: fn(&FunctionOutputContent) -> bool,
+    pub(crate) rejected: &'static str,
 }
 
-fn file_count(item: &ResponseItem) -> usize {
-    match item {
-        ResponseItem::Message { content, .. } => content
-            .iter()
-            .filter(|part| matches!(part, ContentItem::InputFile { .. }))
-            .count(),
-        ResponseItem::FunctionCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
+pub(crate) const AUDIO: Media = Media {
+    message: |part| matches!(part, ContentItem::InputAudio { .. }),
+    output: |part| matches!(part, FunctionOutputContent::InputAudio { .. }),
+    rejected: "[audio omitted after the provider rejected its data]",
+};
+
+pub(crate) const FILES: Media = Media {
+    message: |part| matches!(part, ContentItem::InputFile { .. }),
+    output: |part| matches!(part, FunctionOutputContent::InputFile { .. }),
+    rejected: "[document omitted after the provider rejected its data]",
+};
+
+impl Media {
+    pub(crate) fn count(self, item: &ResponseItem) -> usize {
+        match item {
+            ResponseItem::Message { content, .. } => {
+                content.iter().filter(|part| (self.message)(part)).count()
+            }
+            ResponseItem::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => content.iter().filter(|part| (self.output)(part)).count(),
+            _ => 0,
         }
-        | ResponseItem::CustomToolCallOutput {
-            output: FunctionOutputBody::Content(content),
-            ..
-        } => content
-            .iter()
-            .filter(|part| matches!(part, FunctionOutputContent::InputFile { .. }))
-            .count(),
-        _ => 0,
     }
 }
 

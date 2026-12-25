@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use crate::client::{
     ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, ResponseItem,
-    ResponseItemId, Usage, responses::ResponseHistory,
+    ResponseItemId, Usage,
+    responses::{AUDIO, FILES, Media, ResponseHistory},
 };
 
 use super::compaction;
@@ -345,80 +346,15 @@ impl ContextManager {
     }
 
     pub fn replace_rejected_audio(&mut self) -> usize {
-        let has_audio = self.items.iter().any(|item| match item {
-            ResponseItem::Message { content, .. } => content
-                .iter()
-                .any(|part| matches!(part, ContentItem::InputAudio { .. })),
-            ResponseItem::FunctionCallOutput {
-                output: FunctionOutputBody::Content(content),
-                ..
-            }
-            | ResponseItem::CustomToolCallOutput {
-                output: FunctionOutputBody::Content(content),
-                ..
-            } => content
-                .iter()
-                .any(|part| matches!(part, FunctionOutputContent::InputAudio { .. })),
-            _ => false,
-        });
-        if !has_audio {
-            return 0;
-        }
-        let mut replaced = 0;
-        let mut items = self.flattened_items();
-        for item in &mut items {
-            match item {
-                ResponseItem::Message { content, .. } => {
-                    for content in content {
-                        if matches!(content, ContentItem::InputAudio { .. }) {
-                            *content = ContentItem::input_text(
-                                "[audio omitted after the provider rejected its data]",
-                            );
-                            replaced += 1;
-                        }
-                    }
-                }
-                ResponseItem::FunctionCallOutput { output, .. }
-                | ResponseItem::CustomToolCallOutput { output, .. } => {
-                    let FunctionOutputBody::Content(content) = output else {
-                        continue;
-                    };
-                    for content in content {
-                        if matches!(content, FunctionOutputContent::InputAudio { .. }) {
-                            *content = FunctionOutputContent::InputText {
-                                text: "[audio omitted after the provider rejected its data]".into(),
-                            };
-                            replaced += 1;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if replaced > 0 {
-            self.replace_and_recompute(items, &[]);
-        }
-        replaced
+        self.replace_rejected(AUDIO)
     }
 
     pub fn replace_rejected_files(&mut self) -> usize {
-        let has_files = self.items.iter().any(|item| match item {
-            ResponseItem::Message { content, .. } => content
-                .iter()
-                .any(|part| matches!(part, ContentItem::InputFile { .. })),
-            ResponseItem::FunctionCallOutput {
-                output: FunctionOutputBody::Content(content),
-                ..
-            }
-            | ResponseItem::CustomToolCallOutput {
-                output: FunctionOutputBody::Content(content),
-                ..
-            } => content
-                .iter()
-                .any(|part| matches!(part, FunctionOutputContent::InputFile { .. })),
-            _ => false,
-        });
-        if !has_files {
+        self.replace_rejected(FILES)
+    }
+
+    fn replace_rejected(&mut self, media: Media) -> usize {
+        if !self.items.iter().any(|item| media.count(item) > 0) {
             return 0;
         }
         let mut replaced = 0;
@@ -426,36 +362,30 @@ impl ContextManager {
         for item in &mut items {
             match item {
                 ResponseItem::Message { content, .. } => {
-                    for content in content {
-                        if matches!(content, ContentItem::InputFile { .. }) {
-                            *content = ContentItem::input_text(
-                                "[document omitted after the provider rejected its data]",
-                            );
-                            replaced += 1;
-                        }
+                    for part in content.iter_mut().filter(|part| (media.message)(part)) {
+                        *part = ContentItem::input_text(media.rejected);
+                        replaced += 1;
                     }
                 }
-                ResponseItem::FunctionCallOutput { output, .. }
-                | ResponseItem::CustomToolCallOutput { output, .. } => {
-                    let FunctionOutputBody::Content(content) = output else {
-                        continue;
-                    };
-                    for content in content {
-                        if matches!(content, FunctionOutputContent::InputFile { .. }) {
-                            *content = FunctionOutputContent::InputText {
-                                text: "[document omitted after the provider rejected its data]"
-                                    .into(),
-                            };
-                            replaced += 1;
-                        }
+                ResponseItem::FunctionCallOutput {
+                    output: FunctionOutputBody::Content(content),
+                    ..
+                }
+                | ResponseItem::CustomToolCallOutput {
+                    output: FunctionOutputBody::Content(content),
+                    ..
+                } => {
+                    for part in content.iter_mut().filter(|part| (media.output)(part)) {
+                        *part = FunctionOutputContent::InputText {
+                            text: media.rejected.into(),
+                        };
+                        replaced += 1;
                     }
                 }
                 _ => {}
             }
         }
-        if replaced > 0 {
-            self.replace_and_recompute(items, &[]);
-        }
+        self.replace_and_recompute(items, &[]);
         replaced
     }
 

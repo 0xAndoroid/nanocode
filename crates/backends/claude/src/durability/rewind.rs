@@ -14,7 +14,6 @@ use nanocode_durability_core::TailTurn;
 pub struct Refusal {
     pub turn: String,
     pub trigger: Trigger,
-    pub category: Option<String>,
     pub latched: bool,
 }
 
@@ -218,7 +217,6 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
                     let refusal = Refusal {
                         turn: tail.request_id.clone(),
                         trigger: refused.trigger,
-                        category: refused.category,
                         latched: false,
                     };
                     if episode.is_none() && refused.fallback {
@@ -243,12 +241,6 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
             let refused = Refusal {
                 turn,
                 trigger,
-                category: stopped
-                    .stop_details
-                    .as_ref()
-                    .and_then(|details| details.get("category"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
                 latched: false,
             };
             if episode.is_none()

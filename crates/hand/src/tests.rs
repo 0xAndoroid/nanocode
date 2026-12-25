@@ -91,10 +91,11 @@ Use demo skill.
         settings: SessionSettings::default(),
         environment: env_vars,
         pass_env: Vec::new(),
-        pyrepl: PythonWorker {
+        pyrepl: Ok(PythonWorker {
             executable: pyrepl_bin,
+            arguments: Vec::new(),
             lease: PythonLease::Session,
-        },
+        }),
         policy,
     };
 

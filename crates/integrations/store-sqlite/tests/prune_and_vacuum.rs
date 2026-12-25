@@ -215,9 +215,7 @@ fn prune_session_without_spill_preserves_other_sessions_and_shared_templates_and
 
         let outcome = store.prune_session(&target).await.expect("prune target");
         assert!(outcome.deleted);
-        assert_eq!(outcome.gates_deleted, 2);
-        assert_eq!(outcome.spills_deleted, 0);
-        assert_eq!(outcome.templates_deleted, 6);
+        assert_eq!(count_rows(&db_path, "SELECT count(*) FROM mws_gate"), 1);
 
         assert!(store.tip(&target).await.expect("tip target").is_none());
         assert!(
@@ -284,10 +282,8 @@ fn prune_session_without_spill_preserves_other_sessions_and_shared_templates_and
             .await
             .expect("prune missing");
         assert!(!missing.deleted);
-        assert_eq!(missing.gates_deleted, 0);
-        assert_eq!(missing.spills_deleted, 0);
-        assert_eq!(missing.templates_deleted, 0);
 
+        let templates = count_rows(&db_path, "SELECT count(*) FROM mws_template");
         let orphan = Session::new("orphan-templates-only");
         store
             .put_record(&orphan, b"{\"id\":\"orphan\"}")
@@ -306,9 +302,10 @@ fn prune_session_without_spill_preserves_other_sessions_and_shared_templates_and
         .expect("seed orphan fork");
         let orphan_out = store.prune_session(&orphan).await.expect("prune orphan");
         assert!(orphan_out.deleted);
-        assert_eq!(orphan_out.gates_deleted, 0);
-        assert_eq!(orphan_out.spills_deleted, 0);
-        assert_eq!(orphan_out.templates_deleted, 2);
+        assert_eq!(
+            count_rows(&db_path, "SELECT count(*) FROM mws_template"),
+            templates
+        );
 
         let reused = Session::new("session-reused");
         let reused_head = store.claim(&reused).await.expect("claim reused");
@@ -421,8 +418,7 @@ fn prune_session_with_spill_removes_target_spills_after_reopen() {
 
         let outcome = store.prune_session(&target).await.expect("prune target");
         assert!(outcome.deleted);
-        assert_eq!(outcome.gates_deleted, 1);
-        assert_eq!(outcome.spills_deleted, 2);
+        assert_eq!(count_rows(&db_path, "SELECT count(*) FROM mws_gate"), 1);
         assert_eq!(count_rows(&db_path, "SELECT count(*) FROM mws_spill"), 1);
         assert_eq!(
             store
@@ -466,8 +462,6 @@ fn fork_write_uses_shared_fork_cut_key_cleaned_by_prune() {
         let store = SqlGates::sole(Arc::clone(&db)).await.expect("sole");
         let outcome = store.prune_session(&child).await.expect("prune child");
         assert!(outcome.deleted);
-        assert_eq!(outcome.gates_deleted, 1);
-        assert_eq!(outcome.templates_deleted, 1);
         db.close().await.expect("close db");
 
         assert!(
@@ -523,7 +517,7 @@ fn incremental_vacuum_shrinks_fresh_db_and_rejects_active_txn() {
 
         let pruned = store.prune_session(&big).await.expect("prune big");
         assert!(pruned.deleted);
-        assert_eq!(pruned.gates_deleted, 24);
+        assert_eq!(count_rows(&db_path, "SELECT count(*) FROM mws_gate"), 1);
 
         db.run(
             SqlAccess::Autocommit,

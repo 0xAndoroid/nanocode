@@ -17,6 +17,7 @@ use std::time::Duration;
 const MAX_RETRIES: u32 = 6;
 const RETRY_BASE_MS: u64 = 500;
 const RETRY_CAP_MS: u64 = 30_000;
+const MAX_DIAGNOSTIC_CHARS: usize = 500;
 
 #[derive(Default)]
 struct TextBlock {
@@ -42,6 +43,8 @@ pub(crate) struct Call<'a> {
     matching: Vec<usize>,
     pub(crate) withheld_input: WithheldToolInput,
     unreported: Option<&'a AtomicU32>,
+    api_key: Option<String>,
+    diagnostic: Option<String>,
 }
 
 impl Drop for Call<'_> {
@@ -77,6 +80,8 @@ impl<'a> Call<'a> {
             matching: Vec::new(),
             withheld_input: WithheldToolInput::since(request_started),
             unreported: None,
+            api_key: None,
+            diagnostic: None,
         }
     }
 
@@ -122,11 +127,15 @@ impl<'a> Call<'a> {
         let Some(started) = self.started.take() else {
             return;
         };
+        let error = match self.diagnostic.take() {
+            Some(message) => format!("Pi model call failed: {message}"),
+            None => "Pi model call failed".to_owned(),
+        };
         let mut payload = json!({
             "call_index": self.index,
             "model": self.model,
             "duration_ns": nanocode_platform::elapsed(started).as_nanos(),
-            "error": "Pi model call failed",
+            "error": error,
         });
         if preempted {
             payload["preempted"] = Value::Bool(true);
@@ -281,7 +290,14 @@ impl<'a> Call<'a> {
         }))
     }
 
-    fn failure(&self, problem: Problem) -> NanocodeError {
+    fn failure(&mut self, mut problem: Problem) -> NanocodeError {
+        self.diagnostic = problem.message.take().map(|message| {
+            let message = match self.api_key.as_deref().filter(|key| !key.is_empty()) {
+                Some(key) => message.replace(key, "[REDACTED]"),
+                None => message,
+            };
+            message.chars().take(MAX_DIAGNOSTIC_CHARS).collect()
+        });
         problem.failure(
             self.attempt(),
             nanocode_platform::elapsed(self.request_started),
@@ -292,7 +308,9 @@ impl<'a> Call<'a> {
         &mut self,
         sender: &dyn Sender,
         request: Request,
+        api_key: Option<&str>,
     ) -> Result<Option<Body>> {
+        self.api_key = api_key.map(str::to_owned);
         self.ensure_started();
         if !crate::sim::mutated(crate::sim::Mutation::AttemptUngated)
             && !self.events.before_attempt().await
@@ -462,4 +480,59 @@ pub(crate) fn assert_withheld_input(events: &mut nanocode_agent_core::AgentEvent
     assert_eq!(input["tool"], "probe");
     assert_eq!(input["text"], "");
     assert!(events.try_recv().is_none(), "one signal per interval");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocode_http::header::HeaderMap;
+    use nanocode_http::layer::{BoxFuture, Error, RequestBody, Response};
+    use nanocode_http::{Method, StatusCode};
+
+    struct Rejecting(String);
+
+    impl Sender for Rejecting {
+        fn send(&self, _: Request) -> BoxFuture<'_, std::result::Result<Response, Error>> {
+            let body = self.0.clone().into_bytes();
+            Box::pin(async move {
+                Ok(Response::new(
+                    StatusCode::BAD_REQUEST,
+                    HeaderMap::default(),
+                    Box::pin(nanocode_sync::stream::iter([Ok(body)])),
+                ))
+            })
+        }
+    }
+
+    #[test]
+    fn failed_call_event_keeps_the_capped_provider_message_without_the_key() {
+        let (publisher, mut events) = AgentEventPublisher::channel("test");
+        let rejected = format!("bad tool schema for sk-secret {}", "x".repeat(1_000));
+        let request = Request {
+            method: Method::POST,
+            url: "https://provider.test".to_owned(),
+            headers: HeaderMap::default(),
+            body: RequestBody::from(Vec::new()),
+        };
+        let mut call = Call::new(0, &publisher, "test", "disabled", "none");
+        let sent = nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(call.send(&Rejecting(rejected), request, Some("sk-secret")));
+        let Err(error) = sent else {
+            panic!("the provider rejected the request");
+        };
+        assert!(!error.to_string().contains("bad tool schema"));
+        drop(call);
+        let failed = std::iter::from_fn(|| events.try_recv())
+            .find(|event| event.kind == AgentEventKind::ModelCallFailed)
+            .expect("a failed call event");
+        let payload: Value = failed.decode_payload().unwrap();
+        let message = payload["error"]
+            .as_str()
+            .and_then(|error| error.strip_prefix("Pi model call failed: "))
+            .expect("the provider message");
+        assert!(message.starts_with("bad tool schema for [REDACTED] x"));
+        assert_eq!(message.chars().count(), MAX_DIAGNOSTIC_CHARS);
+    }
 }

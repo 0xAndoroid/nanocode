@@ -316,6 +316,7 @@ pub(super) fn build_session_context(
             nanocode_home::Python {
                 worker: nanocode_home::PythonWorker {
                     executable,
+                    arguments: Vec::new(),
                     lease: nanocode_home::PythonLease::Session,
                 },
                 host: std::sync::Arc::new(nanocode_process::NativePythonHost),

@@ -343,9 +343,6 @@ fn unkept() -> StoreError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PruneOutcome {
     pub deleted: bool,
-    pub gates_deleted: u64,
-    pub spills_deleted: u64,
-    pub templates_deleted: u64,
 }
 
 type SessionRecord = (String, Vec<u8>);

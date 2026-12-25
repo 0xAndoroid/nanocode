@@ -147,10 +147,11 @@ impl Cause {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Problem {
     cause: Cause,
     status: Option<u16>,
+    pub(super) message: Option<String>,
     pub(super) retry_after: Option<Duration>,
     pub(super) retry_refused: bool,
 }
@@ -160,6 +161,7 @@ impl Problem {
         Self {
             cause,
             status: None,
+            message: None,
             retry_after: None,
             retry_refused: false,
         }
@@ -174,6 +176,7 @@ impl Problem {
             )
         });
         Self {
+            message: Some(body.trim().to_owned()).filter(|body| !body.is_empty()),
             retry_after,
             ..Self::classify(Some(status), code, body)
         }
@@ -206,6 +209,8 @@ impl Problem {
     pub(crate) fn frame(value: &Value) -> Self {
         let response = &value["response"];
         let fields = [&response["error"], &value["error"], response, value];
+        let error = fields[..2].iter().find(|field| !field.is_null());
+        let diagnostic = Some(error.map_or(value, |error| *error).to_string());
         let status = [
             "status",
             "status_code",
@@ -222,6 +227,7 @@ impl Problem {
         }) {
             return Self {
                 status,
+                message: diagnostic,
                 ..Self::new(Cause::Overflow)
             };
         }
@@ -230,6 +236,7 @@ impl Problem {
             .find_map(|field| field["message"].as_str().or_else(|| field.as_str()))
             .unwrap_or_default();
         Self {
+            message: diagnostic,
             retry_after: fields.into_iter().find_map(retry_after),
             ..Self::classify(status, Self::code(&fields, status), message)
         }
@@ -256,7 +263,7 @@ impl Problem {
         }
     }
 
-    pub(super) const fn transient(self) -> bool {
+    pub(super) const fn transient(&self) -> bool {
         !self.retry_refused && self.cause.transient()
     }
 
