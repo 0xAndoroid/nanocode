@@ -370,10 +370,17 @@ fn spawn_facts_child(
     store: nanocode_durability::SharedStore,
     session_id: SessionId,
     workspace: Option<Arc<str>>,
+    parent_instructions: Option<Arc<str>>,
     result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
 ) {
     let task = async move {
-        drop(result.send(child.spawn_facts(store, session_id, workspace).await));
+        drop(
+            result.send(
+                child
+                    .spawn_facts(store, session_id, workspace, parent_instructions)
+                    .await,
+            ),
+        );
     };
     if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
         nanocode_trace::warn!(target: "nanocode", %error, "facts-only child could not start");
@@ -428,6 +435,7 @@ fn spawn_facts_children(
     children: Vec<(BranchSpawner, SessionId)>,
     store: nanocode_durability::SharedStore,
     workspace: Option<Arc<str>>,
+    parent_instructions: Option<Arc<str>>,
     observer: Option<Arc<SpawnObserver>>,
     result: oneshot::Sender<Result<Vec<(Agent, AgentEvents)>>>,
 ) {
@@ -435,7 +443,12 @@ fn spawn_facts_children(
         let mut spawned = Vec::with_capacity(children.len());
         for (child, session_id) in children {
             match child
-                .spawn_facts(store.clone(), session_id, workspace.clone())
+                .spawn_facts(
+                    store.clone(),
+                    session_id,
+                    workspace.clone(),
+                    parent_instructions.clone(),
+                )
                 .await
             {
                 Ok(agent) => spawned.push(agent),
@@ -708,9 +721,22 @@ pub(super) fn handle_idle_command(
                         child.as_deref(),
                     )
                 });
+                let parent_instructions = crate::agent::compactions::configured(
+                    &spawner.config,
+                    spawner.instructions.text(),
+                )
+                .system_prompt
+                .clone();
                 match child {
                     Ok((child, child_session_id)) => {
-                        spawn_facts_child(child, store, child_session_id, workspace, result);
+                        spawn_facts_child(
+                            child,
+                            store,
+                            child_session_id,
+                            workspace,
+                            parent_instructions,
+                            result,
+                        );
                     }
                     Err(error) => drop(result.send(Err(error))),
                 }
@@ -768,9 +794,22 @@ pub(super) fn handle_idle_command(
                         )
                     })
                     .collect::<Result<Vec<_>>>();
+                let parent_instructions = crate::agent::compactions::configured(
+                    &spawner.config,
+                    spawner.instructions.text(),
+                )
+                .system_prompt
+                .clone();
                 match children {
                     Ok(children) => {
-                        spawn_facts_children(children, store, workspace, observer, result);
+                        spawn_facts_children(
+                            children,
+                            store,
+                            workspace,
+                            parent_instructions,
+                            observer,
+                            result,
+                        );
                     }
                     Err(error) => drop(result.send(Err(error))),
                 }

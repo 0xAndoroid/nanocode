@@ -375,6 +375,7 @@ impl BranchSpawner {
         store: nanocode_durability::SharedStore,
         session_id: SessionId,
         workspace: Option<Arc<str>>,
+        parent_instructions: Option<Arc<str>>,
     ) -> Result<(Agent, AgentEvents)> {
         let record = self.facts_record(&session_id, workspace.as_deref());
         let explicit_prompt_cache_key = (self.prompt_cache_key_mode
@@ -405,17 +406,6 @@ impl BranchSpawner {
         };
         let mut config = (*self.config).clone();
         let model = snapshot.model()?;
-        if model != config.model && !crate::sim::mutated(crate::sim::Mutation::FactsModelUnrestored)
-        {
-            config.retarget(model);
-            if let Some((_, instructions)) = config
-                .model_system_prompts
-                .iter()
-                .find(|(configured, _)| *configured == model)
-            {
-                config.system_prompt = Some(Arc::clone(instructions));
-            }
-        }
         if let Some(thinking) = snapshot.thinking() {
             config.thinking = thinking;
         }
@@ -440,14 +430,32 @@ impl BranchSpawner {
         {
             config.prompt_cache_ttl = Some(ttl);
         }
+        self.restored_snapshot = Some(snapshot.clone());
+        let resume = snapshot.into_resume()?;
+        let is_fork = matches!(
+            opened.origin,
+            Some(crate::Origin::Fork | crate::Origin::SideConversation)
+        );
+        if model != config.model && !crate::sim::mutated(crate::sim::Mutation::FactsModelUnrestored)
+        {
+            config.retarget(model);
+        }
+        config.system_prompt = if is_fork {
+            parent_instructions
+        } else {
+            config
+                .model_system_prompts
+                .iter()
+                .find(|(configured, _)| *configured == config.model)
+                .map(|(_, instructions)| Arc::clone(instructions))
+                .or(parent_instructions)
+        };
         validate_model_thinking(config.model, config.thinking)?;
         validate_model_reasoning_mode(config.model, config.reasoning_mode)?;
         if !crate::sim::mutated(crate::sim::Mutation::FactsTextUnrestored) {
             self.instructions = LiveInstructions::new(config.system_prompt.clone());
         }
         self.config = Arc::new(config);
-        self.restored_snapshot = Some(snapshot.clone());
-        let resume = snapshot.into_resume()?;
         let resolved = self
             .context_source
             .resolve_workspace(Some(&resume.workspace))?;

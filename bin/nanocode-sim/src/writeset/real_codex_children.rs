@@ -437,10 +437,8 @@ async fn deferred_parent(
         .workspace(std::env::temp_dir())
         .durability(sessions)
         .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true));
-    if shared.arm != Arm::Fork {
-        for (model, rules) in MODEL_RULES {
-            runtime = runtime.model_instructions(nanocode::ModelSelection::Codex(model), rules);
-        }
+    for (model, rules) in MODEL_RULES {
+        runtime = runtime.model_instructions(nanocode::ModelSelection::Codex(model), rules);
     }
     let runtime = runtime
         .build()
@@ -490,10 +488,8 @@ async fn child(
             let kept = Arc::clone(&host);
             let tooled = Arc::clone(&shared);
             let mut parent = nanocode_backend_codex::CodexBuilder::new(openai, crate::context());
-            if shared.arm != Arm::Fork {
-                for (model, rules) in MODEL_RULES {
-                    parent = parent.model_instructions(model, rules);
-                }
+            for (model, rules) in MODEL_RULES {
+                parent = parent.model_instructions(model, rules);
             }
             let parent = parent
                 .tools_factory(move |handle| {

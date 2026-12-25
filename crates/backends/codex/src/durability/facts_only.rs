@@ -252,6 +252,7 @@ pub(crate) struct FactsOpened {
     pub(crate) settings: Option<super::Settings>,
     pub(crate) prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
     pub(crate) prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
+    pub(crate) origin: Option<crate::Origin>,
 }
 
 async fn opened(
@@ -337,6 +338,7 @@ async fn opened(
         settings,
         prompt_cache_retention,
         prompt_cache_ttl,
+        origin: None,
     })
 }
 
@@ -347,22 +349,36 @@ pub(crate) async fn open_child(
     explicit_prompt_cache_key: Option<String>,
     settings: &nanocode_home::SessionSettings,
 ) -> AgentResult<(FactsOpened, ChildJournal)> {
+    let stored_origin = {
+        let mut probe = store.clone();
+        probe
+            .read_summary(&child)
+            .await
+            .map_err(agent_store_error)?
+            .and_then(|summary| {
+                serde_json::from_str::<nanocode_durability::SessionRecord>(&summary.value).ok()
+            })
+            .map(|record| record.lineage.origin)
+    };
+    let record = match stored_origin {
+        Some(_) => None,
+        None => record,
+    };
     let state = DurableSession::open_shared_described(store, child, None, record)
         .await
         .map_err(agent_error)?;
     let log = state
         .facts()
         .ok_or_else(|| invalid("spawned a child on a store that keeps no facts"))?;
-    Ok((
-        opened(
-            &state,
-            log,
-            explicit_prompt_cache_key,
-            nanocode_agent_core::pinned_settings(settings),
-        )
-        .await?,
-        state.child_journal(),
-    ))
+    let mut opened = opened(
+        &state,
+        log,
+        explicit_prompt_cache_key,
+        nanocode_agent_core::pinned_settings(settings),
+    )
+    .await?;
+    opened.origin = stored_origin;
+    Ok((opened, state.child_journal()))
 }
 
 pub(super) async fn keep_only_facts<F>(
