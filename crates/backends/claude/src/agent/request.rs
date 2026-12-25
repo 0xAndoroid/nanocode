@@ -453,8 +453,9 @@ pub(super) fn request_response<'a>(
                 Some(sent.sent.wire_stamp()),
             )
             .await?;
-        if main {
-            state.sync_wire_lineage(&sent);
+        match context.scope {
+            WireScope::Main(_) => state.sync_wire_lineage(&sent),
+            WireScope::Side(side) => side.share_wire(),
         }
         if events.is_some() {
             telemetry::record_prompt(

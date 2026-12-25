@@ -309,6 +309,7 @@ impl State {
             cache: self.wire_cache.fresh_empty(),
             elided_memo: Default::default(),
             cut_off: Default::default(),
+            ticket: None,
         };
         let response = self
             .response(

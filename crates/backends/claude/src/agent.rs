@@ -5776,6 +5776,18 @@ struct SideRender {
     cache: crate::WireCache,
     elided_memo: Atom<HashMap<u64, HistoryMessage>>,
     cut_off: Atom<Option<Usage>>,
+    ticket: Option<Arc<nanocode_agent_core::compaction::Ticket<State>>>,
+}
+
+impl SideRender {
+    fn share_wire(&self) {
+        if crate::sim::mutated(crate::sim::Mutation::SummaryWireApart) {
+            return;
+        }
+        if let Some(ticket) = &self.ticket {
+            ticket.snapshot().share_wire();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

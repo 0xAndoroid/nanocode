@@ -741,6 +741,7 @@ default_table='
 1 canary_memory_committed_keys_owned canary:1:1 --scenario memory --mutation committed_keys_owned
 1 canary_memory_shared_prefix_cache_key canary:1:1 --scenario memory --mutation shared_prefix_cache_key
 1 canary_memory_wire_typed_kept canary:1:1 --scenario memory --mutation wire_typed_kept
+1 canary_memory_summary_wire_apart canary:1:1 --scenario memory --mutation summary_wire_apart
 4 write_set pass --scenario write_set
 1 write_set_twice pass --scenario write_set --twice
 1 write_set_do pass --scenario write_set --store do

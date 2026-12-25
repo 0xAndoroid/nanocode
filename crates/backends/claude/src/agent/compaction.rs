@@ -92,10 +92,19 @@ impl Live<'_> {
 
 pub(super) struct Summarized {
     messages: Vec<HistoryMessage>,
+    live: Vec<HistoryMessage>,
     template: MessagesRequest,
     wire_profile: Option<crate::FrozenWireProfile>,
     boundary: CompactionBoundary,
     active_context_tokens: u64,
+}
+
+impl Summarized {
+    pub(super) fn share_wire(&self) {
+        for (live, read) in self.live.iter().zip(&self.messages) {
+            live.adopt_rendered(read);
+        }
+    }
 }
 
 enum SummaryForm {
@@ -242,6 +251,7 @@ impl State {
             cut,
             snapshot: Summarized {
                 messages: messages.iter().map(HistoryMessage::snapshot).collect(),
+                live: messages.to_vec(),
                 template: template.clone(),
                 wire_profile: wire_profile.cloned(),
                 boundary,
@@ -780,6 +790,7 @@ impl PreparedCompaction for State {
                 cache: self.wire_cache.fresh_empty(),
                 elided_memo: Atom::default(),
                 cut_off: Atom::default(),
+                ticket: Some(Arc::clone(&ticket)),
             };
             let mut usage = CompactionUsage::new(0);
             let span = telemetry::compaction_span(&telemetry::CompactionLabels {

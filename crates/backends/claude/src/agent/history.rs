@@ -2468,6 +2468,14 @@ impl HistoryMessage {
         Self(Arc::new(entry), self.1)
     }
 
+    pub(super) fn adopt_rendered(&self, read: &Self) {
+        if let Some(Content::Wire(slice)) = read.0.content().as_deref()
+            && !matches!(self.0.content().as_deref(), Some(Content::Wire(_)))
+        {
+            self.adopt_wire(slice.clone());
+        }
+    }
+
     pub(super) fn subscription_message(
         &self,
         client: &crate::ClaudeClient,

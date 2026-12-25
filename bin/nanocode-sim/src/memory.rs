@@ -757,11 +757,12 @@ pub enum MemoryMutation {
     AdmittedRunsUnjoined,
     GatesInputCopied,
     WireTypedKept,
+    SummaryWireApart,
     SharedPrefixCacheKey,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -773,6 +774,7 @@ impl MemoryMutation {
         Self::AdmittedRunsUnjoined,
         Self::GatesInputCopied,
         Self::WireTypedKept,
+        Self::SummaryWireApart,
         Self::SharedPrefixCacheKey,
     ];
 
@@ -795,6 +797,7 @@ impl MemoryMutation {
             Self::AdmittedRunsUnjoined => "admitted_runs_unjoined",
             Self::GatesInputCopied => "gates_input_copied",
             Self::WireTypedKept => "wire_typed_kept",
+            Self::SummaryWireApart => "summary_wire_apart",
             Self::SharedPrefixCacheKey => "shared_prefix_cache_key",
         }
     }
@@ -818,7 +821,7 @@ impl MemoryMutation {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
             }
             Self::ContentsCopied => peaked && entry.combo.starts_with("gemini/"),
-            Self::ResumableReadsHistory => {
+            Self::ResumableReadsHistory | Self::SummaryWireApart => {
                 entry.combo == "claude/memo" && entry.case.compact.is_some() && entry.gated()
             }
             Self::GatesInputCopied => {
@@ -853,9 +856,10 @@ impl MemoryMutation {
             Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
             Self::FirstTurnRehydrates => &["REOPEN", "FLAT", "BUDGET"],
-            Self::BufferRequestBody | Self::AdmittedRunsUnjoined | Self::GatesInputCopied => {
-                &["PEAK"]
-            }
+            Self::BufferRequestBody
+            | Self::AdmittedRunsUnjoined
+            | Self::GatesInputCopied
+            | Self::SummaryWireApart => &["PEAK"],
             Self::CommittedKeysOwned => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::SharedPrefixCacheKey => &["CACHE_KEY"],
@@ -875,6 +879,7 @@ impl MemoryMutation {
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
             Self::WireTypedKept => ClaudeMutation::WireTypedKept,
+            Self::SummaryWireApart => ClaudeMutation::SummaryWireApart,
             Self::SharedPrefixCacheKey => ClaudeMutation::None,
         }
     }
