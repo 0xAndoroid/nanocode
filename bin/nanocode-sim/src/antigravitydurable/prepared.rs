@@ -1769,8 +1769,17 @@ async fn stored_template(world: &World, changed: Host, rendered: bool) -> Result
     let ticket = session.begin().await?;
     receipt_is(&*ticket.receipt().await, "installed", true)?;
     session.turn("turn-again", "ASKAGAIN").await?;
+    let last = session.agent.last_compaction().map_err(failed("last"))?;
     session.close().await?;
     let again = world.last()?;
+    let session = world.open(false, first).await?;
+    let stored = session.agent.last_compaction().map_err(failed("stored"))?;
+    if last.is_none() || stored != last {
+        return Err(format!(
+            "a reopen under other settings reports {stored:?} as its last compaction, not {last:?}"
+        ));
+    }
+    session.close().await?;
     let session = world.open(false, changed).await?;
     session.turn("turn-reopened", "ASKREOPENED").await?;
     session.close().await?;
