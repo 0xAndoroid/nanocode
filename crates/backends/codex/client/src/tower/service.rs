@@ -1322,7 +1322,6 @@ fn record_pipeline_stats(
         response.event.count = stats.event_count,
         response.bytes = stats.event_bytes,
         response.receive.wait_duration_ns = stats.receive_wait_duration_ns,
-        response.parse.duration_ns = stats.parse_duration_ns,
         response.emit.duration_ns = stats.emit_duration_ns,
         response.decode.duration_ns = stats.decode_duration_ns,
         response.socket_queue.duration_ns = stats.socket_queue_duration_ns,
