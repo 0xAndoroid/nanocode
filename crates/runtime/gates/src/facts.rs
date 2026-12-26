@@ -42,8 +42,78 @@ pub type SharedGates = Arc<dyn GateStore + Send + Sync>;
 
 pub(crate) struct PromptWrite {
     input: Input<Box<RawValue>>,
+    delivery: index::Delivery,
     reader: Frontier,
     index: Option<Arc<SessionIndex>>,
+}
+
+pub struct PromptTip<'a> {
+    session: &'a mut GateSession,
+    extract: &'a dyn Extract,
+    tools: &'a dyn Tools,
+}
+
+impl PromptTip<'_> {
+    pub fn input_since_output(&self) -> Result<bool, GatesError> {
+        if self
+            .session
+            .log
+            .buffered
+            .iter()
+            .flat_map(|batch| &batch.facts)
+            .any(|fact| matches!(fact, Fact::Input(input) if input.kind != InputKind::Harness))
+        {
+            return Ok(true);
+        }
+        let writer = self.session.writer()?;
+        let last = |entry: &Entry| match entry {
+            Entry::Output { .. } => Some(false),
+            other if crate::compact::client(other) => Some(true),
+            _ => None,
+        };
+        if let Some(input) = writer.pending().iter().rev().find_map(last) {
+            return Ok(input);
+        }
+        let live = writer.live();
+        let mut cursor = Cursor::default();
+        for index in (0..live.len()).rev() {
+            if let Some(entry) = live.get(index, &mut cursor)
+                && let Some(input) = last(&entry.entry)
+            {
+                return Ok(input);
+            }
+        }
+        Ok(false)
+    }
+
+    pub async fn fold<F: nanocode_durability_core::DurableFold>(
+        self,
+    ) -> Result<nanocode_durability_core::Folded<F>, GatesError> {
+        let writer = self.session.writer()?;
+        let entries = writer.live().len() + writer.pending().len();
+        let mut facts = self
+            .session
+            .rebuild_prefix(0, entries, self.extract, self.tools)
+            .await?;
+        for batch in &self.session.log.buffered {
+            let blobs = batch.blobs.iter().cloned().collect();
+            for fact in &batch.facts {
+                if !matches!(fact, Fact::Marker(Marker::Blob { .. })) {
+                    facts.push(GateSession::into_owned(
+                        &self.session.log.digests,
+                        fact.clone(),
+                        &blobs,
+                    )?);
+                }
+            }
+        }
+        let facts = (1..).zip(facts.into_iter().map(inlined));
+        let (folded, _) = nanocode_durability_core::Folded::open(None, facts, |digest| {
+            Err(FoldError::MissingBlob { digest: *digest })
+        })
+        .map_err(StoreError::from)?;
+        Ok(folded)
+    }
 }
 
 pub(crate) struct FactWrite {
@@ -719,7 +789,7 @@ impl GateSession {
                         keys.remove_if(&result.call_id, |_| true);
                     }
                     other => {
-                        let owned = self.into_owned(other, &blobs)?;
+                        let owned = Self::into_owned(&self.facts.blobs, other, &blobs)?;
                         self.fact(seq, owned, extract, tools, keys).await?;
                     }
                 }
@@ -751,11 +821,10 @@ impl GateSession {
     }
 
     fn into_owned(
-        &self,
+        known: &DigestLog,
         fact: StoredFact,
         blobs: &BTreeMap<Digest, Arc<RawValue>>,
     ) -> Result<OwnedFact<Box<RawValue>>, GatesError> {
-        let known = &self.facts.blobs;
         let resolve = |value: Value| match value {
             Value::Inline(json) => Ok(json),
             Value::Blob(blob) => known
@@ -1838,9 +1907,81 @@ impl GateSession {
         }
     }
 
-    pub(crate) async fn commit_prompt(
+    pub(crate) async fn write_prompt(
         &mut self,
         write: PromptWrite,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(AppendReceipt, u64), GatesError> {
+        if matches!(self.log.retained, Retained::Unread) {
+            self.reopened(extract, tools, keys).await?;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::PromptBeforeSettlement) {
+            let turn = write.input.turn.clone();
+            let receipt = self
+                .record_prompt(write, None, extract, tools, keys)
+                .await?;
+            let tip = PromptTip {
+                session: self,
+                extract,
+                tools,
+            };
+            extract.before_prompt(tip, &turn).await?;
+            return Ok(receipt);
+        }
+        let tip = PromptTip {
+            session: self,
+            extract,
+            tools,
+        };
+        let settlement = extract
+            .before_prompt(tip, &write.input.turn)
+            .await?
+            .map(|prior| Input {
+                turn: prior.turn,
+                kind: InputKind::Harness,
+                value: prior.decision,
+                metadata: RawValue::NULL.to_owned(),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            });
+        self.record_prompt(write, settlement, extract, tools, keys)
+            .await
+    }
+
+    async fn record_prompt(
+        &mut self,
+        write: PromptWrite,
+        settlement: Option<Input<Box<RawValue>>>,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(AppendReceipt, u64), GatesError> {
+        if matches!(write.delivery, index::Delivery::Durable) {
+            return self
+                .commit_prompt(write, settlement, extract, tools, keys)
+                .await;
+        }
+        let pending = FactWrite {
+            append: Box::new(move |_, sink| {
+                if let Some(input) = settlement {
+                    sink.append(inlined(Fact::Input(input)))?;
+                }
+                sink.append(inlined(Fact::Input(write.input)))
+            }),
+            index: write.index,
+        };
+        self.appended(&write.reader, None, pending, extract, tools, keys)
+            .await
+    }
+
+    async fn commit_prompt(
+        &mut self,
+        write: PromptWrite,
+        settlement: Option<Input<Box<RawValue>>>,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
@@ -1850,6 +1991,12 @@ impl GateSession {
             .index
             .map(|index| index.reserve(self.session().id()))
             .transpose()?;
+        if let Some(prior) = &settlement {
+            let framed = framed(prior, self.facts.unkeyed);
+            if self.input(framed.class, framed.id, &framed.bytes)? != Accepted::New {
+                return Err(self.invalidate());
+            }
+        }
         let input = write.input;
         let framed = framed(&input, self.facts.unkeyed);
         if self.input(framed.class, framed.id, &framed.bytes)? != Accepted::New {
@@ -1864,12 +2011,15 @@ impl GateSession {
             }
             Err(error) => return Err(error),
         }
-        if self.facts.turn.is_empty() {
+        if self.facts.turn.is_empty() || settlement.is_some() {
             self.facts.turn.clone_from(&input.turn);
         }
         let fact = inlined(Fact::Input(input));
         let touch = turn.map(|turn| (turn, first_prompt(std::slice::from_ref(&fact)).flatten()));
         self.log.read_by(&write.reader);
+        if let Some(prior) = settlement {
+            self.log.push(inlined(Fact::Input(prior)));
+        }
         self.log.push(fact);
         self.log.advance(&write.reader);
         let seq = self.log.last;
@@ -2494,6 +2644,21 @@ impl GateFactLog {
         &self,
         input: Input<Box<RawValue>>,
     ) -> Result<AppendReceipt, StoreError> {
+        self.write_prompt(input, index::Delivery::Durable).await
+    }
+
+    pub async fn defer_prompt(
+        &self,
+        input: Input<Box<RawValue>>,
+    ) -> Result<AppendReceipt, StoreError> {
+        self.write_prompt(input, index::Delivery::Deferred).await
+    }
+
+    async fn write_prompt(
+        &self,
+        input: Input<Box<RawValue>>,
+        delivery: index::Delivery,
+    ) -> Result<AppendReceipt, StoreError> {
         if input.kind != InputKind::Prompt {
             return Err(StoreError::NotCommitted(
                 "a turn must start with a prompt".into(),
@@ -2502,9 +2667,10 @@ impl GateFactLog {
         self.task_for_append(None)
             .await
             .map_err(stored)?
-            .commit_prompt(
+            .write_prompt(
                 PromptWrite {
                     input,
+                    delivery,
                     reader: Arc::clone(&self.frontier),
                     index: self.index.clone(),
                 },

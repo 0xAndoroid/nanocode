@@ -58,7 +58,7 @@ fn same_all(left: &[ResponseItem], right: &[ResponseItem]) -> bool {
             .all(|(left, right)| same(left, right))
 }
 
-pub(super) fn index(at: usize) -> Result<u32> {
+pub(crate) fn index(at: usize) -> Result<u32> {
     u32::try_from(at).map_err(|_| {
         NanocodeError::InvalidExecutionPolicy("a Codex history outgrows u32 items".into())
     })

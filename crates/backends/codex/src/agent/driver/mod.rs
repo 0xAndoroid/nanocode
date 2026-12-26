@@ -795,7 +795,7 @@ impl AgentDriver {
                     accepted.reply(Ok(execution_operation.clone()));
                 }
                 if let Some(operation_id) = &execution_operation {
-                    self.execution.release_claim(operation_id).await;
+                    self.execution.release_failed(operation_id, &error).await;
                 }
                 let outcome = self
                     .execution
@@ -892,19 +892,31 @@ impl AgentDriver {
             let retained_steers = match begun {
                 Ok(steers) => steers,
                 Err(error) => {
-                    developer_checkpoint_ready &= matches!(
-                        &error,
-                        NanocodeError::Backend { source, .. }
-                            if matches!(source.downcast_ref(), Some(StoreError::NotCommitted(_)))
-                    ) && !crate::sim::mutated(
-                        crate::sim::Mutation::RejectedStartBlocksInstall,
-                    );
                     if crate::sim::mutated(crate::sim::Mutation::RefusedTurnCounted) {
                         logical_owner.clone_from(&execution_operation);
                     }
-                    if let Some(operation_id) = &execution_operation {
-                        self.execution.release_claim(operation_id).await;
-                    }
+                    let ended = match &execution_operation {
+                        Some(operation_id) => {
+                            self.execution.release_failed(operation_id, &error).await
+                        }
+                        None => false,
+                    };
+                    let unwritten = match &error {
+                        NanocodeError::Backend { source, .. } => source.downcast_ref(),
+                        _ => None,
+                    };
+                    developer_checkpoint_ready &= match unwritten {
+                        Some(StoreError::NotCommitted(_)) => {
+                            !crate::sim::mutated(crate::sim::Mutation::RejectedStartBlocksInstall)
+                        }
+                        Some(_) => false,
+                        None => {
+                            ended
+                                && !crate::sim::mutated(
+                                    crate::sim::Mutation::RefusedStartBlocksInstall,
+                                )
+                        }
+                    };
                     model.set_events(events);
                     let outcome = self
                         .execution
@@ -1610,6 +1622,7 @@ impl AgentDriver {
             };
             let mut terminal_failure_committed = false;
             let mut provider_requires_stop = false;
+            let mut failed_unsaved = false;
             let (outcome, was_cancelled, cancellation_persisted): (
                 Result<TurnResult>,
                 bool,
@@ -1715,7 +1728,11 @@ impl AgentDriver {
                             (Err(error), false, None)
                         }
                         _ => {
-                            let retryable = attempt_retries(&error);
+                            let retryable = error.leaves_turn_open()
+                                && (error.responses_error().is_some()
+                                    || !crate::sim::mutated(
+                                        crate::sim::Mutation::RetryableFailureEnded,
+                                    ));
                             let execution_turn =
                                 execution_turn.failed(error.to_string(), retryable);
                             let committed = Box::pin(
@@ -1742,9 +1759,10 @@ impl AgentDriver {
                         _ => {
                             let persisted = self
                                 .execution
-                                .fail_without_checkpoint(execution_turn)
+                                .fail_without_checkpoint(execution_turn, &error)
                                 .instrument(turn_span.clone())
                                 .await;
+                            failed_unsaved = matches!(persisted, Ok(true));
                             (persisted.and(Err(error)), false, None)
                         }
                     }
@@ -1850,6 +1868,11 @@ impl AgentDriver {
                     }),
                     &self.compactions,
                 );
+                if failed_unsaved && let Some(checkpoint) = &latest_fork_checkpoint {
+                    self.compactions
+                        .compactor()
+                        .turn_ended(operation, checkpoint.model().history().len());
+                }
             }
             model.set_events(self.events.clone());
             turn_span.record(
@@ -1882,8 +1905,8 @@ impl AgentDriver {
                     message_result.fail(NanocodeError::AgentStopped);
                 }
             }
-            developer_checkpoint_ready =
-                !reopen_after_turn && (terminal_failure_committed || execution_operation.is_none());
+            developer_checkpoint_ready = !reopen_after_turn
+                && (terminal_failure_committed || failed_unsaved || execution_operation.is_none());
             if intake.is_open() && reopen_after_turn {
                 begin_shutdown(
                     &mut self.commands,
@@ -2368,7 +2391,7 @@ async fn accept_execution_command(
                 .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
                 .await
             {
-                execution.release_claim(&operation_id).await;
+                execution.release_failed(&operation_id, &error).await;
                 accepted.reply(Err(error));
                 return None;
             }
@@ -2399,7 +2422,7 @@ async fn accept_execution_command(
                 .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
                 .await
             {
-                execution.release_claim(&operation_id).await;
+                execution.release_failed(&operation_id, &error).await;
                 accepted.reply(Err(error));
                 return None;
             }
@@ -2573,7 +2596,7 @@ async fn accept_idle_route(
                 .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
                 .await
             {
-                execution.release_claim(&operation_id).await;
+                execution.release_failed(&operation_id, &error).await;
                 drop(route_result.send(Err(error)));
                 return None;
             }
@@ -2608,7 +2631,7 @@ async fn accept_idle_route(
                 .accepted_input(&events, &prompt, "prompt", Some(&operation_id))
                 .await
             {
-                execution.release_claim(&operation_id).await;
+                execution.release_failed(&operation_id, &error).await;
                 drop(route_result.send(Err(error)));
                 return None;
             }

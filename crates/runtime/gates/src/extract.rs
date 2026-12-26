@@ -36,7 +36,20 @@ pub struct Summarized {
     pub response: Box<RawValue>,
 }
 
+pub struct PromptSettlement {
+    pub turn: String,
+    pub decision: Box<RawValue>,
+}
+
 pub trait Extract: Send + Sync {
+    fn before_prompt<'a>(
+        &'a self,
+        _tip: crate::PromptTip<'a>,
+        _turn: &'a str,
+    ) -> crate::GateFuture<'a, Result<Option<PromptSettlement>, crate::GatesError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String>;
 
     fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String>;

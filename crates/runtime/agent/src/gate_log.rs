@@ -66,13 +66,6 @@ impl TurnFacts for GateFactBridge {
         })
     }
 
-    fn put_input(&self, fact: StoredFact) -> HostFuture<'_, Result<AppendReceipt, StoreError>> {
-        Box::pin(
-            self.0
-                .append_at_tip_receipt(Box::new(move |_, sink| sink.append(fact))),
-        )
-    }
-
     fn seen(&self, id: [u8; 16]) -> HostFuture<'_, Result<bool, StoreError>> {
         Box::pin(async move {
             self.0
@@ -207,7 +200,8 @@ struct Finished<'a> {
 }
 
 enum StartMode {
-    Deferred,
+    Sync,
+    Deferred(Arc<GateFactLog>),
     Committed(Arc<GateFactLog>),
 }
 
@@ -644,7 +638,11 @@ impl State {
         let record = &self.turns[index];
         let request_id = record.request_id.as_str();
         Ok(match (record.state, mode) {
-            (TurnState::Queued, StartMode::Deferred) => {
+            (TurnState::Queued, StartMode::Deferred(facts)) => {
+                let input = prompt_input(record, std::convert::identity)?;
+                Some(facts.defer_prompt(input).await?)
+            }
+            (TurnState::Queued, StartMode::Sync) => {
                 let input = prompt_input(record, Value::Inline)?;
                 Some(self.store.put_input(Fact::Input(input)).await?)
             }
@@ -938,7 +936,7 @@ impl GateLog {
         if self.acknowledges && !sim::mutated(sim::Mutation::PromptUnacked) {
             StartMode::Committed(Arc::clone(&self.facts))
         } else {
-            StartMode::Deferred
+            StartMode::Deferred(Arc::clone(&self.facts))
         }
     }
 
@@ -1002,7 +1000,7 @@ impl GateLog {
         let id = request_id.to_owned();
         let start = if let Some(slot) = &self.sync_state {
             let mut state = slot.take().expect("the sync state is available");
-            let result = state.started(&id, StartMode::Deferred).await;
+            let result = state.started(&id, StartMode::Sync).await;
             slot.put(state);
             result?
         } else {
@@ -2593,7 +2591,7 @@ impl TurnLog for GateLog {
     }
 
     fn start_unacked<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
-        Box::pin(self.start_turn(request_id, StartMode::Deferred))
+        Box::pin(self.start_turn(request_id, StartMode::Deferred(Arc::clone(&self.facts))))
     }
 
     fn acknowledge(&self) -> Logged<'_, ()> {

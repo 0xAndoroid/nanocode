@@ -39,17 +39,6 @@ async fn interruptible<T>(
     }
 }
 
-pub(crate) fn attempt_retries(error: &NanocodeError) -> bool {
-    error
-        .responses_error()
-        .is_some_and(|source| source.retry_advice().is_some())
-        || matches!(error, NanocodeError::TurnStopped)
-        || matches!(
-            error.execution_policy_disposition(),
-            Some(crate::ExecutionPolicyDisposition::Retry)
-        )
-}
-
 impl ModelRun {
     fn start_timing(&mut self) {
         self.started_at = Instant::now();
@@ -311,7 +300,7 @@ impl ModelRun {
                 }
             }
             ModelTurnEnd::Failed { error, stopped } => {
-                let checkpoint = self.interrupt(stopped, attempt_retries(&error)).await?;
+                let checkpoint = self.interrupt(stopped, error.leaves_turn_open()).await?;
                 ModelTurnOutcome::Failed { error, checkpoint }
             }
         })

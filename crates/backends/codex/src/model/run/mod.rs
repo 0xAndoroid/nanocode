@@ -24,7 +24,6 @@ pub(crate) use state::ContinuationPolicy;
 use state::*;
 pub(crate) use summary::{CompactionSnapshot, LiveHistory, Summary, SummaryPlace};
 use tool_calls::*;
-pub(crate) use turn::attempt_retries;
 
 use std::{any::Any, collections::VecDeque, panic::AssertUnwindSafe, sync::Arc};
 

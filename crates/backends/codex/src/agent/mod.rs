@@ -42,8 +42,8 @@ use crate::{
 use crate::{
     model::run::{
         CompletedModelTurn, HistoryCheckpoint, ModelCheckpoint, ModelRun, ModelTurnEnd,
-        ModelTurnOutcome, PreparedCheckpoint, TurnEnding, TurnSteering, attempt_retries,
-        prepare_checkpoint, prepare_history_checkpoint, prepare_resumed_checkpoint,
+        ModelTurnOutcome, PreparedCheckpoint, TurnEnding, TurnSteering, prepare_checkpoint,
+        prepare_history_checkpoint, prepare_resumed_checkpoint,
     },
     session::{CommittedSession, SessionResume},
 };

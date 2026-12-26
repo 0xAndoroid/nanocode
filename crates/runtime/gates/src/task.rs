@@ -170,7 +170,7 @@ impl GateTask {
         owned!(self, run_to_completion, |session| session.ack().await)
     }
 
-    pub(crate) async fn commit_prompt(
+    pub(crate) async fn write_prompt(
         &self,
         write: PromptWrite,
         extract: Arc<dyn Extract>,
@@ -178,7 +178,7 @@ impl GateTask {
         keys: Arc<AtomMap<String, Key>>,
     ) -> Result<AppendReceipt, GatesError> {
         published!(self, run_to_completion, |session| session
-            .commit_prompt(write, &*extract, &*tools, &keys)
+            .write_prompt(write, &*extract, &*tools, &keys)
             .await)
         .map(|(receipt, _)| receipt)
     }

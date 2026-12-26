@@ -532,22 +532,7 @@ async fn refused(
 fn failure(error: &NanocodeError) -> Option<super::backend::TurnEnding> {
     match error {
         NanocodeError::TurnCancelled => Some(super::backend::TurnEnding::Cancelled),
-        NanocodeError::AgentStopped
-        | NanocodeError::Shutdown(_)
-        | NanocodeError::TurnStopped
-        | NanocodeError::ExecutionPolicyOwnerStopped => None,
-        NanocodeError::Response(error) if error.retryable() => None,
-        error
-            if matches!(
-                error.execution_policy_disposition(),
-                Some(
-                    crate::ExecutionPolicyDisposition::Retry
-                        | crate::ExecutionPolicyDisposition::Reopen
-                )
-            ) =>
-        {
-            None
-        }
+        error if error.leaves_turn_open() => None,
         error => Some(super::backend::TurnEnding::Failed(error.to_string())),
     }
 }

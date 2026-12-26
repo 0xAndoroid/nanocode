@@ -562,6 +562,7 @@ default_table='
 1 canary_inbox_stress_codex_rejected_retried canary:8 --scenario inbox_stress --mutation codex_rejected_retried
 1 canary_inbox_stress_steer_open_unread canary:8 --scenario inbox_stress --mutation gates_steer_open_unread
 1 canary_inbox_stress_steer_unacked canary:8 --scenario inbox_stress --mutation steer_unacked
+1 canary_inbox_stress_prompt_before_settlement canary:8 --scenario inbox_stress --mutation gates_prompt_before_settlement
 4 inbox_stress_gatelog pass --scenario inbox_stress --policy gatelog
 2 inbox_stress_gatelog_twice pass --scenario inbox_stress --policy gatelog --twice
 8 board_brief pass --scenario board_brief
@@ -1106,6 +1107,12 @@ default_table='
 1 canary_queued_prompt_codex_writes_queued canary:8 --scenario queued_prompt --mutation codex_writes_queued
 1 canary_queued_prompt_gemini_writes_queued canary:8 --scenario queued_prompt --mutation gemini_writes_queued
 1 canary_queued_prompt_codex_cancel_queued_needs_attempt canary:8 --scenario queued_prompt --mutation codex_cancel_queued_needs_attempt
+1 canary_queued_prompt_codex_failure_left_pending canary:8 --scenario queued_prompt --mutation codex_failure_left_pending
+1 canary_queued_prompt_codex_ended_prompt_awaits_media canary:8 --scenario queued_prompt --mutation codex_ended_prompt_awaits_media
+1 canary_queued_prompt_codex_finished_settles_prompt canary:8 --scenario queued_prompt --mutation codex_finished_settles_prompt
+1 canary_queued_prompt_codex_install_keeps_ended_prompt canary:8 --scenario queued_prompt --mutation codex_install_keeps_ended_prompt
+1 canary_queued_prompt_codex_retryable_failure_ended canary:8 --scenario queued_prompt --mutation codex_retryable_failure_ended
+1 canary_queued_prompt_codex_refused_start_blocks_install canary:8 --scenario queued_prompt --mutation codex_refused_start_blocks_install
 1 canary_queued_prompt_pi_forgets_unread_steers canary:8 --scenario queued_prompt --mutation pi_forgets_unread_steers
 1 canary_queued_prompt_gemini_ends_before_steer canary:8 --scenario queued_prompt --mutation gemini_ends_before_steer
 1 canary_queued_prompt_claude_late_end_keeps_steers canary:8 --scenario queued_prompt --mutation claude_late_end_keeps_steers

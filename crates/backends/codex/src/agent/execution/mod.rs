@@ -414,6 +414,15 @@ pub trait ExecutionPolicy: Send + Sync {
         error: String,
     ) -> ExecutionFuture<'a, Result<()>>;
 
+    #[doc(hidden)]
+    fn fail_unsaved<'a>(
+        &'a self,
+        operation_id: String,
+        error: String,
+    ) -> ExecutionFuture<'a, Result<bool>> {
+        Box::pin(async move { self.fail_attempt(operation_id, error).await.map(|()| false) })
+    }
+
     fn fail<'a>(
         &'a self,
         operation_id: String,
@@ -682,6 +691,21 @@ impl Execution {
         }
     }
 
+    pub(crate) async fn release_failed(&self, operation_id: &str, error: &NanocodeError) -> bool {
+        let Some(policy) = &self.policy else {
+            return false;
+        };
+        if !error.leaves_turn_open()
+            && let Ok(ended) = policy
+                .fail_unsaved(operation_id.to_owned(), error.to_string())
+                .await
+        {
+            return ended;
+        }
+        policy.release(operation_id.to_owned()).await;
+        false
+    }
+
     pub(crate) async fn cancel_unstarted(&self, operation_id: &str) -> bool {
         match &self.policy {
             Some(policy) => policy.cancel(operation_id.to_owned(), None).await.is_ok(),
@@ -791,21 +815,28 @@ impl Execution {
         Ok(())
     }
 
-    pub(crate) async fn fail_without_checkpoint(&self, turn: ExecutionTurn) -> Result<()> {
+    pub(crate) async fn fail_without_checkpoint(
+        &self,
+        turn: ExecutionTurn,
+        error: &NanocodeError,
+    ) -> Result<bool> {
+        let retryable = error.leaves_turn_open();
+        let message = error.to_string();
         let ExecutionTurn {
             policy,
             operation_id,
             ..
-        } = turn.failed("agent turn failed before checkpointing", true);
+        } = turn.failed(message.clone(), retryable);
         let (Some(policy), Some(operation_id)) = (policy, operation_id) else {
-            return Ok(());
+            return Ok(false);
         };
-        policy
-            .fail_attempt(
-                operation_id,
-                "agent turn failed before checkpointing".to_owned(),
-            )
-            .await
+        if retryable {
+            return policy
+                .fail_attempt(operation_id, message)
+                .await
+                .map(|()| false);
+        }
+        policy.fail_unsaved(operation_id, message).await
     }
 
     #[cfg(not(target_family = "wasm"))]

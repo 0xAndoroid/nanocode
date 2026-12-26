@@ -17,8 +17,12 @@ mod writer;
 pub use compact::Window;
 pub use continuation::continuation_id;
 pub use effects::{GateEffects, Tools, Workspace};
-pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized, Used, used};
-pub use facts::{AppendReceipt, GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
+pub use extract::{
+    Decided, Extract, Extracted, Intended, Messages, PromptSettlement, Summarized, Used, used,
+};
+pub use facts::{
+    AppendReceipt, GateConfig, GateFactLog, GateFacts, GateStateStore, PromptTip, SharedGates,
+};
 pub use input::{framed_turn, prompt_id, unframed, unframed_slices};
 pub use open::{Recovery, UNKNOWN_OUTCOME, Unresolved};
 pub use roots::GateRoots;

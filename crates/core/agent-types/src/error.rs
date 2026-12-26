@@ -409,6 +409,22 @@ impl NanocodeError {
         }
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn leaves_turn_open(&self) -> bool {
+        match self {
+            Self::AgentStopped
+            | Self::Shutdown(_)
+            | Self::TurnStopped
+            | Self::ExecutionPolicyOwnerStopped => true,
+            Self::Response(error) => error.retryable(),
+            error => matches!(
+                error.execution_policy_disposition(),
+                Some(ExecutionPolicyDisposition::Retry | ExecutionPolicyDisposition::Reopen)
+            ),
+        }
+    }
+
     #[must_use]
     pub fn requires_image_repair(&self) -> bool {
         match self {

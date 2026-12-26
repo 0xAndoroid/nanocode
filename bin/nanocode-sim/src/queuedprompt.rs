@@ -61,6 +61,12 @@ pub enum QueuedPromptMutation {
     CodexWritesQueued,
     GeminiWritesQueued,
     CodexCancelQueuedNeedsAttempt,
+    CodexFailureLeftPending,
+    CodexEndedPromptAwaitsMedia,
+    CodexFinishedSettlesPrompt,
+    CodexInstallKeepsEndedPrompt,
+    CodexRetryableFailureEnded,
+    CodexRefusedStartBlocksInstall,
     PiForgetsUnreadSteers,
     GeminiEndsBeforeSteer,
     ClaudeLateEndKeepsSteers,
@@ -78,6 +84,12 @@ impl QueuedPromptMutation {
         Self::CodexWritesQueued,
         Self::GeminiWritesQueued,
         Self::CodexCancelQueuedNeedsAttempt,
+        Self::CodexFailureLeftPending,
+        Self::CodexEndedPromptAwaitsMedia,
+        Self::CodexFinishedSettlesPrompt,
+        Self::CodexInstallKeepsEndedPrompt,
+        Self::CodexRetryableFailureEnded,
+        Self::CodexRefusedStartBlocksInstall,
         Self::PiForgetsUnreadSteers,
         Self::GeminiEndsBeforeSteer,
         Self::ClaudeLateEndKeepsSteers,
@@ -96,6 +108,12 @@ impl QueuedPromptMutation {
             Self::CodexWritesQueued => "codex_writes_queued",
             Self::GeminiWritesQueued => "gemini_writes_queued",
             Self::CodexCancelQueuedNeedsAttempt => "codex_cancel_queued_needs_attempt",
+            Self::CodexFailureLeftPending => "codex_failure_left_pending",
+            Self::CodexEndedPromptAwaitsMedia => "codex_ended_prompt_awaits_media",
+            Self::CodexFinishedSettlesPrompt => "codex_finished_settles_prompt",
+            Self::CodexInstallKeepsEndedPrompt => "codex_install_keeps_ended_prompt",
+            Self::CodexRetryableFailureEnded => "codex_retryable_failure_ended",
+            Self::CodexRefusedStartBlocksInstall => "codex_refused_start_blocks_install",
             Self::PiForgetsUnreadSteers => "pi_forgets_unread_steers",
             Self::GeminiEndsBeforeSteer => "gemini_ends_before_steer",
             Self::ClaudeLateEndKeepsSteers => "claude_late_end_keeps_steers",
@@ -135,6 +153,12 @@ impl QueuedPromptMutation {
         codex::mutate(match self {
             Self::CodexWritesQueued => codex::Mutation::QueuedPromptWritten,
             Self::CodexCancelQueuedNeedsAttempt => codex::Mutation::CancelQueuedNeedsAttempt,
+            Self::CodexFailureLeftPending => codex::Mutation::FactsFailureLeftPending,
+            Self::CodexEndedPromptAwaitsMedia => codex::Mutation::EndedPromptAwaitsMedia,
+            Self::CodexFinishedSettlesPrompt => codex::Mutation::FinishedSettlesPrompt,
+            Self::CodexInstallKeepsEndedPrompt => codex::Mutation::InstallKeepsEndedPrompt,
+            Self::CodexRetryableFailureEnded => codex::Mutation::RetryableFailureEnded,
+            Self::CodexRefusedStartBlocksInstall => codex::Mutation::RefusedStartBlocksInstall,
             _ => codex::Mutation::None,
         });
         gemini::mutate(match self {
@@ -305,6 +329,15 @@ struct Session {
 
 impl Session {
     async fn open(backend: Backend, gates: MemoryGates, fresh: bool) -> Result<Self, String> {
+        Self::open_with_ack(backend, gates, fresh, false).await
+    }
+
+    async fn open_with_ack(
+        backend: Backend,
+        gates: MemoryGates,
+        fresh: bool,
+        acknowledge: bool,
+    ) -> Result<Self, String> {
         let model = Arc::new(Model::default());
         let wire = {
             let model = Arc::clone(&model);
@@ -334,6 +367,7 @@ impl Session {
         config.tools = Some(tools);
         config.direct_tools = Some(true);
         config.codex_store = Some(false);
+        config.acknowledge_started = acknowledge;
         config.pi_model = PI_MODEL.to_owned();
         let runtime = build_runtime(backend, wire, config)?;
         let opened = match fresh {
@@ -1000,20 +1034,352 @@ async fn queued_behind_failure(
     session.close().await
 }
 
+pub(crate) fn beside_image(text: &str) -> PromptRequest {
+    let prompt = Prompt::content([
+        UserInput::Text {
+            text: text.to_owned(),
+        },
+        UserInput::Image {
+            image_url: HELD_IMAGE.to_owned(),
+            detail: None,
+        },
+    ]);
+    PromptRequest::new(prompt).request_id(named(text))
+}
+
+async fn behind_unanswered_instructions(
+    backend: Backend,
+    images: bool,
+    stats: &mut QueuedPromptStats,
+) -> Result<(), String> {
+    let session = Session::open(backend, MemoryGates::new(), true).await?;
+    let request = |text: &str| match images {
+        true => beside_image(text),
+        false => PromptRequest::new(text).request_id(named(text)),
+    };
+    let asked = Arc::new(AtomicBool::new(false));
+    let refusing = Arc::new(AtomicBool::new(true));
+    let source = (Arc::clone(&asked), Arc::clone(&refusing));
+    session
+        .agent
+        .set_instructions_source(Arc::new(move |_| {
+            let (asked, refusing) = source.clone();
+            Box::pin(async move {
+                if !refusing.load(Ordering::Acquire) {
+                    return Ok("Read the ledger.".to_owned());
+                }
+                asked.store(true, Ordering::Release);
+                nanocode_platform::sleep(POLL).await;
+                Err(NanocodeError::InvalidRequest("no instructions".to_owned()))
+            })
+        }))
+        .map_err(failed("instructions source"))?;
+    let first = format!("{FIRST} .");
+    let turn = session
+        .agent
+        .prompt(request(&first))
+        .await
+        .map_err(failed(FIRST))?;
+    until(|| asked.load(Ordering::Acquire)).await;
+    let notes = backend != Backend::Pi;
+    let note = async {
+        if notes {
+            let appended = session.agent.append_developer_message("mark-note");
+            within("a note behind a refused turn", appended)
+                .await?
+                .map_err(failed("note"))?;
+        }
+        Ok::<_, String>(())
+    };
+    let (noted, refused) = nanocode_sync::future::join(note, turn.result()).await;
+    noted?;
+    if !matches!(refused, Err(NanocodeError::InvalidRequest(_))) {
+        return Err("a turn without instructions did not end refused".to_owned());
+    }
+    refusing.store(false, Ordering::Release);
+    session.settled_for(THIRD).await?;
+    let third = format!("{THIRD} .");
+    session
+        .agent
+        .prompt(request(&third))
+        .await
+        .map_err(failed(THIRD))?
+        .result()
+        .await
+        .map_err(failed(THIRD))?;
+    session.settled_for(NEXT).await?;
+    let noted = session
+        .model
+        .sent
+        .read(|sent| sent.last().map(|sent| sent.matches("mark-note").count()));
+    if noted != Some(usize::from(notes)) {
+        return Err(format!("the next turn sent the note {noted:?} times"));
+    }
+    session.flushed().await?;
+    session.ordered(&[FIRST, THIRD]).await?;
+    stats.crashes += session.same_when_reopened(&[THIRD]).await?;
+    session.close().await
+}
+
+fn refuses_instructions(session: &Session) -> Result<Arc<AtomicBool>, String> {
+    let refusing = Arc::new(AtomicBool::new(true));
+    let source = Arc::clone(&refusing);
+    session
+        .agent
+        .set_instructions_source(Arc::new(move |_| {
+            let refusing = source.load(Ordering::Acquire);
+            Box::pin(async move {
+                match refusing {
+                    true => Err(NanocodeError::InvalidRequest("no instructions".to_owned())),
+                    false => Ok("Read the ledger.".to_owned()),
+                }
+            })
+        }))
+        .map_err(failed("instructions source"))?;
+    Ok(refusing)
+}
+
+impl Session {
+    async fn ask_beside_image(&self, text: &str) -> Result<(), NanocodeError> {
+        let turn = self.agent.prompt(beside_image(text)).await?;
+        turn.result().await.map(drop)
+    }
+
+    async fn refused_beside_image(&self, text: &str) -> Result<(), String> {
+        match self.ask_beside_image(text).await {
+            Err(NanocodeError::InvalidRequest(_)) => Ok(()),
+            ended => Err(format!("{text} without instructions ended {ended:?}")),
+        }
+    }
+
+    fn resent(&self, mark: &str) -> usize {
+        self.model
+            .sent
+            .read(|sent| sent.last().map_or(0, |sent| sent.matches(mark).count()))
+    }
+}
+
+async fn image_behind_unsent_images(
+    backend: Backend,
+    reopens: bool,
+    stats: &mut QueuedPromptStats,
+) -> Result<(), String> {
+    if backend == Backend::Codex && reopens {
+        unsent_images(backend, reopens, true, stats).await?;
+    }
+    unsent_images(backend, reopens, false, stats).await
+}
+
+async fn unsent_images(
+    backend: Backend,
+    reopens: bool,
+    committed: bool,
+    stats: &mut QueuedPromptStats,
+) -> Result<(), String> {
+    let mut session = Session::open_with_ack(backend, MemoryGates::new(), true, committed).await?;
+    let refusing = refuses_instructions(&session)?;
+    let unsent = [FIRST, QUEUED];
+    for text in unsent {
+        session.refused_beside_image(&format!("{text} .")).await?;
+    }
+    refusing.store(false, Ordering::Release);
+    if reopens {
+        session.flushed().await?;
+        let reopened =
+            Session::open_with_ack(backend, session.gates.copied(), false, committed).await?;
+        std::mem::replace(&mut session, reopened).close().await?;
+    }
+    session.settled_for(THIRD).await?;
+    session
+        .ask_beside_image(&format!("{THIRD} ."))
+        .await
+        .map_err(failed(THIRD))?;
+    session.settled_for(NEXT).await?;
+    session.flushed().await?;
+    session.ordered(&[FIRST, QUEUED, THIRD]).await?;
+    stats.crashes += session.same_when_reopened(&[THIRD]).await?;
+    session.close().await
+}
+
+async fn after_idle_cut(committed: bool, image: bool) -> Result<(), String> {
+    let session = Session::open_with_ack(
+        Backend::Codex,
+        MemoryGates::without_snapshots(),
+        true,
+        committed,
+    )
+    .await?;
+    session.ask("mark-old .").await?;
+    session.ask("mark-cut .").await?;
+    let refusing = refuses_instructions(&session)?;
+    session.refused_beside_image(&format!("{FIRST} .")).await?;
+    refusing.store(false, Ordering::Release);
+    session.settled_for(THIRD).await?;
+    let ticket = session
+        .agent
+        .begin_compaction(None)
+        .await
+        .map_err(failed("begin after a refused image"))?
+        .ok_or("no idle compaction ticket")?;
+    let receipt = ticket.receipt().await;
+    if receipt.installed().is_none() {
+        return Err(format!("the idle compaction ended {}", receipt.status()));
+    }
+    let before = session.requests();
+    let text = format!("{THIRD} .");
+    let answer = if image {
+        session.ask_beside_image(&text).await.map_err(failed(THIRD))
+    } else {
+        session.ask(&text).await.map(drop)
+    };
+    let calls = session.requests() - before;
+    answer.map_err(|error| format!("after {calls} provider calls: {error}"))?;
+    if calls != 1 {
+        return Err(format!("{THIRD} made {calls} provider calls"));
+    }
+    session.flushed().await?;
+    let reopened =
+        Session::open_with_ack(Backend::Codex, session.gates.copied(), false, committed).await?;
+    reopened.ask(NEXT).await?;
+    let sent = reopened.resent(&format!("{THIRD} "));
+    if sent != 1 {
+        return Err(format!(
+            "after an idle cut the reopened session sent {THIRD} {sent} times"
+        ));
+    }
+    reopened.close().await?;
+    session.close().await
+}
+
+async fn older_log() -> Result<MemoryGates, String> {
+    let session = Session::open(Backend::Codex, MemoryGates::without_snapshots(), true).await?;
+    session.ask("mark-old .").await?;
+    let refusing = refuses_instructions(&session)?;
+    session.refused_beside_image(&format!("{FIRST} .")).await?;
+    refusing.store(false, Ordering::Release);
+    session.settled_for(THIRD).await?;
+    session.ask(&format!("{THIRD} .")).await?;
+    session.flushed().await?;
+    let gates = session.gates.copied();
+    session.close().await?;
+    Ok(gates)
+}
+
+async fn reads_older_log(mutation: QueuedPromptMutation) -> Result<(), String> {
+    QueuedPromptMutation::CodexEndedPromptAwaitsMedia.apply();
+    let written = older_log().await;
+    mutation.apply();
+    let session = Session::open(Backend::Codex, written?, false).await?;
+    session.ask(NEXT).await?;
+    for mark in ["mark-old ", "mark-third ", NEXT] {
+        let sent = session.resent(mark);
+        if sent != 1 {
+            return Err(format!("an older log sends {mark} {sent} times"));
+        }
+    }
+    session.close().await
+}
+
+async fn retried_after_instructions(
+    backend: Backend,
+    stats: &mut QueuedPromptStats,
+) -> Result<(), String> {
+    let session = Session::started(backend).await?;
+    let failing = Arc::new(AtomicBool::new(true));
+    let source = Arc::clone(&failing);
+    session
+        .agent
+        .set_instructions_source(Arc::new(move |_| {
+            let failing = source.load(Ordering::Acquire);
+            Box::pin(async move {
+                match failing {
+                    true => Err(NanocodeError::Response(nanocode_agent_types::BackendError(
+                        Box::new(nanocode_backend_claude_client::ClaudeError::IncompleteStream),
+                    ))),
+                    false => Ok("Read the ledger.".to_owned()),
+                }
+            })
+        }))
+        .map_err(failed("instructions source"))?;
+    let text = format!("{FIRST} .");
+    match session.prompt(&text).await?.result().await {
+        Err(error) if error.leaves_turn_open() => {}
+        Err(error) => return Err(format!("a retryable failure ended the turn: {error}")),
+        Ok(_) => return Err("a turn without instructions answered".to_owned()),
+    }
+    failing.store(false, Ordering::Release);
+    session.ask(&text).await.map_err(failed("sent again"))?;
+    session.settled_for(THIRD).await?;
+    session.ask(&format!("{THIRD} .")).await?;
+    stats.crashes += session.same_when_reopened(&[FIRST, THIRD]).await?;
+    session.close().await
+}
+
+async fn compacted_behind_refused_start(backend: Backend) -> Result<(), String> {
+    if backend == Backend::Pi {
+        return Ok(());
+    }
+    let session = Session::started(backend).await?;
+    let carrying = |text: &str, steer: &str| {
+        PromptRequest::new(text)
+            .request_id(named(text))
+            .carry_steer("steer-1", Prompt::new(steer))
+    };
+    let first = format!("{FIRST} .");
+    session
+        .agent
+        .prompt(carrying(&first, "mark-steer"))
+        .await
+        .map_err(failed(FIRST))?
+        .result()
+        .await
+        .map_err(failed(FIRST))?;
+    let queued = format!("{QUEUED} .");
+    let refused = match session.agent.prompt(carrying(&queued, "mark-other")).await {
+        Ok(turn) => turn.result().await.map(drop),
+        Err(error) => Err(error),
+    };
+    if !matches!(refused, Err(NanocodeError::InvalidRequest(_))) {
+        return Err("a carried steer with another text was not refused".to_owned());
+    }
+    session.settled_for(THIRD).await?;
+    let ticket = session
+        .agent
+        .begin_compaction(None)
+        .await
+        .map_err(failed("begin behind a refused start"))?
+        .ok_or("begin found nothing to compact")?;
+    let receipt = ticket.receipt().await;
+    if receipt.installed().is_none() {
+        return Err(format!(
+            "the ticket behind a refused start ended {}",
+            receipt.status()
+        ));
+    }
+    let third = format!("{THIRD} .");
+    session.ask(&third).await?;
+    session.settled_for(NEXT).await?;
+    session.flushed().await?;
+    let reopened = Session::open(backend, session.gates.copied(), false).await?;
+    reopened.ask(NEXT).await?;
+    let resent = reopened
+        .model
+        .sent
+        .read(|sent| sent.last().map(|sent| sent.matches(&third).count()));
+    if resent != Some(1) {
+        return Err(format!(
+            "a session reopened behind the install sends {THIRD} {resent:?} times"
+        ));
+    }
+    reopened.close().await?;
+    session.close().await
+}
+
 async fn installed_beside_image(backend: Backend) -> Result<(), String> {
     let ask = async |session: &Session| {
-        let prompt = Prompt::content([
-            UserInput::Text {
-                text: format!("{QUEUED} ."),
-            },
-            UserInput::Image {
-                image_url: HELD_IMAGE.to_owned(),
-                detail: None,
-            },
-        ]);
         session
             .agent
-            .prompt(PromptRequest::new(prompt).request_id(QUEUED))
+            .prompt(beside_image(&format!("{QUEUED} .")))
             .await
             .map_err(failed("prompt with an image"))
     };
@@ -1111,6 +1477,26 @@ const CASES: &[Case] = &[
     ("forgotten prompt behind a failed turn", |backend, stats| {
         Box::pin(queued_behind_failure(backend, true, stats))
     }),
+    ("prompt behind unanswered instructions", |backend, stats| {
+        Box::pin(behind_unanswered_instructions(backend, false, stats))
+    }),
+    ("image behind unanswered instructions", |backend, stats| {
+        Box::pin(behind_unanswered_instructions(backend, true, stats))
+    }),
+    ("image behind unsent images", |backend, stats| {
+        Box::pin(image_behind_unsent_images(backend, false, stats))
+    }),
+    (
+        "image behind unsent images of a reopened log",
+        |backend, stats| Box::pin(image_behind_unsent_images(backend, true, stats)),
+    ),
+    (
+        "prompt sent again for its instructions",
+        |backend, stats| Box::pin(retried_after_instructions(backend, stats)),
+    ),
+    ("compaction behind a refused start", |backend, _| {
+        Box::pin(compacted_behind_refused_start(backend))
+    }),
     ("steer left unread", |backend, _| {
         Box::pin(steer_left_unread(backend))
     }),
@@ -1177,6 +1563,22 @@ pub(crate) fn run_checks(
                 Err(error) => wrong.push(format!("{label}: {error}")),
             }
         }
+    }
+    for (start, committed) in [("deferred", false), ("acknowledged", true)] {
+        for (prompt, image) in [("text", false), ("image", true)] {
+            let label = format!("queued_prompt Codex {start} {prompt} after an idle cut");
+            stats.cases += 1;
+            match epoch(seed, &clock, &label, after_idle_cut(committed, image)) {
+                Ok(()) => digest = fnv(digest, format!("{label} {}", clock.now_ns()).as_bytes()),
+                Err(error) => wrong.push(format!("{label}: {error}")),
+            }
+        }
+    }
+    let label = "queued_prompt Codex log of an older writer";
+    stats.cases += 1;
+    match epoch(seed, &clock, label, reads_older_log(mutation)) {
+        Ok(()) => digest = fnv(digest, format!("{label} {}", clock.now_ns()).as_bytes()),
+        Err(error) => wrong.push(format!("{label}: {error}")),
     }
     QueuedPromptMutation::None.apply();
     match wrong.is_empty() {

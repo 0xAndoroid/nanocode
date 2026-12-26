@@ -88,6 +88,7 @@ pub enum Mutation {
     OverflowDrainsRefills,
     InstallKeepsSettling,
     InstallDropsPrompt,
+    InstallKeepsEndedPrompt,
     RoutedPromptUnordered,
     UnresolvedKeepsDriver,
     FailedTurnKeepsHistory,
@@ -104,6 +105,11 @@ pub enum Mutation {
     NoticeReadAsHost,
     QueuedPromptWritten,
     CancelQueuedNeedsAttempt,
+    FactsFailureLeftPending,
+    RetryableFailureEnded,
+    RefusedStartBlocksInstall,
+    EndedPromptAwaitsMedia,
+    FinishedSettlesPrompt,
     SplitHistorySync,
 }
 

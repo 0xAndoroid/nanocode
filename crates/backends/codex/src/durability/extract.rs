@@ -242,6 +242,17 @@ fn raw(bytes: &[u8]) -> Result<&RawValue, String> {
 }
 
 impl Extract for CodexExtract {
+    fn before_prompt<'a>(
+        &'a self,
+        tip: nanocode_gates::PromptTip<'a>,
+        turn: &'a str,
+    ) -> nanocode_gates::GateFuture<
+        'a,
+        Result<Option<nanocode_gates::PromptSettlement>, nanocode_gates::GatesError>,
+    > {
+        Box::pin(super::CodexFold::before_prompt(tip, turn))
+    }
+
     fn text(&self, block: &Block) -> Option<String> {
         let Block::Native(bytes) = block else {
             return match block {

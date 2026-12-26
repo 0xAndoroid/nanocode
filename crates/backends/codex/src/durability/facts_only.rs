@@ -958,6 +958,28 @@ impl ExecutionPolicy for FactsExecution {
         self.journal.fail_attempt(operation_id, error)
     }
 
+    fn fail_unsaved<'a>(
+        &'a self,
+        operation_id: String,
+        error: String,
+    ) -> ExecutionFuture<'a, AgentResult<bool>> {
+        Box::pin(async move {
+            if crate::sim::mutated(crate::sim::Mutation::FactsFailureLeftPending) {
+                return self.fail_attempt(operation_id, error).await.map(|()| false);
+            }
+            let owner = &self.journal.owner;
+            match owner.begin_attempt(operation_id.clone()).await {
+                Ok(()) | Err(nanocode_durability::Error::AttemptActive { .. }) => {}
+                Err(error) => return Err(agent_error(error)),
+            }
+            owner
+                .fail(operation_id, unset()?, error)
+                .await
+                .map(|()| true)
+                .map_err(agent_error)
+        })
+    }
+
     fn fail<'a>(
         &'a self,
         operation_id: String,
@@ -1417,16 +1439,6 @@ mod tests {
                     }))
                     .await
                     .unwrap();
-                let cancelled = agent
-                    .prompt(
-                        PromptRequest::new("first prompt")
-                            .request_id("req-1")
-                            .cancel_on_admission(),
-                    )
-                    .await
-                    .unwrap()
-                    .await;
-                assert!(matches!(cancelled, Err(NanocodeError::TurnCancelled)));
 
                 prompt(&agent, "second prompt", "req-2").await;
                 assert_eq!(http_calls.load(Ordering::Acquire), 2);

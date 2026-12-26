@@ -342,6 +342,12 @@ impl DurableFold for CodexFold {
                     }
                 }
                 if self.open.as_ref() == Some(&turn) {
+                    if matches!(&self.phase, Phase::Prompting { turn: awaiting, .. } if *awaiting == turn)
+                        && crate::sim::mutated(crate::sim::Mutation::FinishedSettlesPrompt)
+                    {
+                        self.phase = Phase::Ready;
+                        self.history.append(&mut self.queued);
+                    }
                     if outcome == nanocode_durability_core::Outcome::Failed
                         && matches!(self.phase, Phase::Tools { .. })
                     {
@@ -652,6 +658,43 @@ impl CodexFold {
         self.open
             .as_deref()
             .filter(|_| !matches!(self.phase, Phase::Prompting { .. }))
+    }
+
+    pub(super) async fn before_prompt(
+        tip: nanocode_gates::PromptTip<'_>,
+        turn: &str,
+    ) -> Result<Option<nanocode_gates::PromptSettlement>, nanocode_gates::GatesError> {
+        if !tip.input_since_output()?
+            || crate::sim::mutated(crate::sim::Mutation::EndedPromptAwaitsMedia)
+        {
+            return Ok(None);
+        }
+        tip.fold::<Self>().await?.state().unsent_settlement(turn)
+    }
+
+    fn unsent_settlement(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<nanocode_gates::PromptSettlement>, nanocode_gates::GatesError> {
+        let Phase::Prompting { turn, .. } = &self.phase else {
+            return Ok(None);
+        };
+        if turn == operation_id {
+            return Ok(None);
+        }
+        let invalid = nanocode_durability_core::StoreError::NotCommitted;
+        let end = crate::model::run::facts::index(self.history.len())
+            .map_err(|error| invalid(error.to_string()))?;
+        let settled = CodexDecision::Splice {
+            from: end,
+            to: end,
+            items: self.queued.clone(),
+        };
+        Ok(Some(nanocode_gates::PromptSettlement {
+            turn: turn.clone(),
+            decision: serde_json::value::to_raw_value(&settled)
+                .map_err(|error| invalid(error.to_string()))?,
+        }))
     }
 
     const fn renders(&self) -> bool {
@@ -1320,6 +1363,9 @@ impl CodexFold {
         } else {
             logical_turn
         };
+        let waiting = matches!(&self.phase, Phase::Prompting { turn, .. }
+            if self.open.as_ref() == Some(turn)
+                || crate::sim::mutated(crate::sim::Mutation::InstallKeepsEndedPrompt));
         Ok(Compacting {
             baseline: Some(snapshot.context_baseline().clone()),
             settings: settings.or(self.settings),
@@ -1344,8 +1390,7 @@ impl CodexFold {
             }),
             placed_steers: self.steers.keys().cloned().collect(),
             pre_turn: Some(
-                idle && matches!(self.phase, Phase::Prompting { .. })
-                    && !crate::sim::mutated(crate::sim::Mutation::InstallDropsPrompt),
+                idle && waiting && !crate::sim::mutated(crate::sim::Mutation::InstallDropsPrompt),
             ),
             installed,
             tail_turns,

@@ -666,6 +666,7 @@ pub struct RuntimeConfig {
     pub claude: Option<Box<dyn FnOnce(nanocode::ClaudeHarness) -> nanocode::ClaudeHarness>>,
     pub codex_model: nanocode::codex::Model,
     pub codex_store: Option<bool>,
+    pub acknowledge_started: bool,
     pub gemini_app_data: PathBuf,
     pub pi_model: String,
     pub pi_openai: bool,
@@ -686,6 +687,7 @@ impl RuntimeConfig {
             claude: None,
             codex_model: nanocode::codex::Model::Luna,
             codex_store: None,
+            acknowledge_started: false,
             gemini_app_data,
             pi_model: CLAUDE_MODEL.to_owned(),
             pi_openai: false,
@@ -721,6 +723,9 @@ where
         Durability::Gates(facts) => builder.gates(facts),
         Durability::Store(store) => builder.durability(store),
     };
+    if config.acknowledge_started {
+        builder = builder.acknowledge_started_turns();
+    }
     let direct = config.direct_tools;
     match backend {
         Backend::Claude => {

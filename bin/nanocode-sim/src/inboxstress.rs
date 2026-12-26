@@ -67,11 +67,12 @@ pub enum InboxStressMutation {
     RejectedTurnRetries,
     CodexRejectedRetried,
     SteerOpenUnread,
+    PromptBeforeSettlement,
     SteerUnacked,
 }
 
 impl InboxStressMutation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::None,
         Self::CancelSkipsSteerGuard,
         Self::EditSkipsSteerGuard,
@@ -80,6 +81,7 @@ impl InboxStressMutation {
         Self::RejectedTurnRetries,
         Self::CodexRejectedRetried,
         Self::SteerOpenUnread,
+        Self::PromptBeforeSettlement,
         Self::SteerUnacked,
     ];
 
@@ -99,6 +101,9 @@ impl InboxStressMutation {
             Self::RejectedTurnRetries => "rejected_turn_retries",
             Self::CodexRejectedRetried => "codex_rejected_retried",
             Self::SteerOpenUnread => nanocode_gates::sim::Mutation::SteerOpenUnread.name(),
+            Self::PromptBeforeSettlement => {
+                nanocode_gates::sim::Mutation::PromptBeforeSettlement.name()
+            }
             Self::SteerUnacked => "steer_unacked",
         }
     }
@@ -154,9 +159,10 @@ enum Case {
     RetryEditWhileSteering,
     FirstCallRejected,
     CodexFirstCallRejected,
+    CodexImageAfterRefusal,
 }
 
-const CASES: [Case; 16] = [
+const CASES: [Case; 17] = [
     Case::FollowUpAtPassEnd,
     Case::FollowUpAtPassEndCrash,
     Case::CancelQueuedWhileRunning,
@@ -173,6 +179,7 @@ const CASES: [Case; 16] = [
     Case::RetryEditWhileSteering,
     Case::FirstCallRejected,
     Case::CodexFirstCallRejected,
+    Case::CodexImageAfterRefusal,
 ];
 
 #[derive(Default)]
@@ -471,9 +478,17 @@ struct Process {
     session: &'static str,
 }
 
-async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Host>, case: Case) -> Result<Process, String> {
-    let pins = !matches!(case, Case::FirstCallRejected | Case::CodexFirstCallRejected);
-    let codex = case == Case::CodexFirstCallRejected;
+async fn open_gatelog(
+    gates: &Arc<MemoryGates>,
+    wire: &Arc<Wire>,
+    host: &Arc<Host>,
+    case: Case,
+) -> Result<Process, String> {
+    let codex = matches!(
+        case,
+        Case::CodexFirstCallRejected | Case::CodexImageAfterRefusal
+    );
+    let pins = !codex && case != Case::FirstCallRejected;
     let session = if codex { CODEX_SESSION } else { SESSION };
     let tools = vec!["exec".to_owned(), "wait".to_owned()];
     let extract: Arc<dyn nanocode_gates::Extract> = if codex {
@@ -569,10 +584,14 @@ async fn until(check: impl Fn() -> bool) {
 }
 
 async fn submit(process: &Process, world: &World, id: &str, prompt: &str) -> Result<(), String> {
+    let mut request = submission(id, prompt);
+    if world.case == Case::CodexImageAfterRefusal {
+        request.prompt = crate::queuedprompt::beside_image(prompt).prompt;
+    }
     let submitted = process
         .inbox
         .log()
-        .submit(&submission(id, prompt))
+        .submit(&request)
         .await
         .map_err(|error| format!("submit {id}: {error}"))?;
     if let nanocode::session_host::Submitted::Accepted { event, .. } = submitted {
@@ -737,7 +756,7 @@ async fn direct(process: &Process, world: &World) -> Result<(), String> {
     let wire = &world.wire;
     let jitter = Duration::from_millis(world.seed % 23);
     match world.case {
-        Case::FirstCallRejected | Case::CodexFirstCallRejected => {}
+        Case::FirstCallRejected | Case::CodexFirstCallRejected | Case::CodexImageAfterRefusal => {}
         Case::FollowUpAtPassEnd => {
             until(|| wire.at_gate.load(Ordering::Acquire)).await;
             wire.gate.store(false, Ordering::Release);
@@ -921,7 +940,202 @@ async fn drive(process: &Process, world: &World) -> Result<(), String> {
     ))
 }
 
+fn issue(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+const NOTE: &str = "queued-during-image";
+
+async fn buffered(log: &GateLog, value: Value) -> Result<(), String> {
+    use nanocode_durability_core::{Fact, Input, InputKind, Value::Inline};
+    let fact = Fact::Input(Input {
+        turn: R1.to_owned(),
+        kind: InputKind::Harness,
+        value: Inline(serde_json::value::to_raw_value(&value).map_err(issue)?),
+        metadata: Inline(serde_json::value::RawValue::NULL.to_owned()),
+        hand: None,
+        first: None,
+        session_id: None,
+        item_id: None,
+    });
+    log.facts()
+        .append_at_tip(Box::new(move |_, sink| sink.append(fact)))
+        .await
+        .map_err(issue)?;
+    Ok(())
+}
+
+async fn image_log(log: &GateLog, seed: u64) -> Result<(), String> {
+    use nanocode_backend_codex::durability::{CodexDecision, CodexFold};
+    use nanocode_durability_core::{Fact, FactLog, InputKind, fold_facts};
+    fold_facts::<CodexFold>(log.facts().as_ref())
+        .await
+        .map_err(issue)?;
+    let replay = log.facts().replay().await.map_err(issue)?;
+    let mut order = Vec::new();
+    let mut queued = Vec::new();
+    replay
+        .visit(|_, fact| {
+            let Fact::Input(input) = fact else { return };
+            if input.kind == InputKind::Prompt {
+                order.push(input.turn);
+            } else if input.kind == InputKind::Harness
+                && input.turn == R1
+                && let Ok(CodexDecision::Splice { items, .. }) =
+                    serde_json::from_str(input.value.get())
+            {
+                order.push("splice".to_owned());
+                queued.extend(items);
+            }
+        })
+        .map_err(issue)?;
+    let notes = serde_json::to_string(&queued)
+        .map_err(issue)?
+        .matches(NOTE)
+        .count();
+    let expected = usize::from(seed & 1 != 0);
+    if order != [R1, "splice", F1] || queued.len() != expected || notes != expected {
+        return Err(format!(
+            "image log order {order:?}, expected {expected} queued notes, got {queued:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn failed_settlement() -> Result<(), String> {
+    use nanocode_durability_core::{FactLog, StoreError};
+    let gates = Arc::new(MemoryGates::new());
+    let facts = crate::mocks::gate_facts_with(
+        crate::mocks::Backend::Codex,
+        Arc::clone(&gates) as SharedGates,
+        Arc::new(NoEffects),
+        Vec::new(),
+    )
+    .log(CODEX_SESSION);
+    let log = GateLog::open(Arc::clone(&facts), CODEX_SESSION)
+        .await
+        .map_err(issue)?
+        .acknowledging(true);
+    for id in [R1, F1] {
+        let mut request = submission(id, id);
+        request.prompt = crate::queuedprompt::beside_image(id).prompt;
+        log.submit(&request).await.map_err(issue)?;
+    }
+    log.start(R1)
+        .await
+        .map_err(issue)?
+        .ok_or("missing first start")?;
+    let count = facts.last();
+    let confirmed = log
+        .start(R1)
+        .await
+        .map_err(issue)?
+        .ok_or("missing confirmation")?;
+    if confirmed.previous != TurnState::Running || facts.last() != count {
+        return Err("confirming an open image appended another fact".to_owned());
+    }
+    log.finish(R1, TurnState::Failed, &Map::new())
+        .await
+        .map_err(issue)?
+        .ok_or("missing failed turn")?;
+    buffered(&log, json!({"invalid_decision": null})).await?;
+    let before = (facts.last(), gates.meter().appends);
+    match log.start(F1).await {
+        Err(StoreError::Backend(message)) if message.contains("Codex harness decision") => {}
+        Err(error) => return Err(format!("settlement lost the fold error: {error}")),
+        Ok(_) => return Err("a prompt started after a malformed decision".to_owned()),
+    }
+    if before != (facts.last(), gates.meter().appends)
+        || facts.acked_open(F1)
+        || log
+            .turn(F1)
+            .await
+            .map_err(issue)?
+            .is_none_or(|turn| turn.state != TurnState::Queued)
+        || facts
+            .replay()
+            .await
+            .map_err(issue)?
+            .prompt_turns()
+            .iter()
+            .any(|turn| turn.request_id == F1)
+    {
+        return Err("a failed settlement wrote or acknowledged the next image".to_owned());
+    }
+    Ok(())
+}
+
+async fn refused_image(process: &Process, world: &World) -> Result<(), String> {
+    use nanocode::session_host::Driven;
+    let first = !world.script.submitted.swap(true, Ordering::AcqRel);
+    let refusing = Arc::new(AtomicBool::new(first));
+    let source = Arc::clone(&refusing);
+    process
+        .inbox
+        .agent()
+        .set_instructions_source(Arc::new(move |_| {
+            let denied = source.load(Ordering::Acquire);
+            Box::pin(async move {
+                if denied {
+                    Err(nanocode::NanocodeError::InvalidRequest(
+                        "no instructions".to_owned(),
+                    ))
+                } else {
+                    Ok("Read the ledger.".to_owned())
+                }
+            })
+        }))
+        .map_err(issue)?;
+    let log = process.inbox.log();
+    if first {
+        submit(process, world, R1, R1).await?;
+        let outcome = process.inbox.drive(None).await.map_err(issue)?;
+        if !matches!(&outcome, Driven::Finished(turn) if turn.request_id == R1
+            && turn.state == TurnState::Failed && turn.report().map_err(issue)?.get("error")
+                .and_then(Value::as_str).is_some_and(|message| message.contains("no instructions")))
+            || *world.wire.calls.get() != 0
+        {
+            return Err(format!(
+                "first image did not fail at instructions: {outcome:?}"
+            ));
+        }
+        if world.seed & 2 == 0 || world.seed & 4 != 0 {
+            log.acknowledge().await.map_err(issue)?;
+        }
+        if world.seed & 4 != 0 {
+            return Ok(());
+        }
+    }
+    refusing.store(false, Ordering::Release);
+    if world.seed & 1 != 0 {
+        buffered(
+            log,
+            json!({"items": [{"type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": NOTE}]}]}),
+        )
+        .await?;
+    }
+    submit(process, world, F1, F1).await?;
+    let outcome = process.inbox.drive(None).await;
+    log.acknowledge().await.map_err(issue)?;
+    let calls = *world.wire.calls.get();
+    image_log(log, world.seed)
+        .await
+        .map_err(|error| format!("second image, {calls} calls: {error}"))?;
+    if !matches!(&outcome, Ok(Driven::Finished(turn)) if turn.request_id == F1 && turn.state == TurnState::Failed)
+        || calls != 1
+    {
+        return Err(format!(
+            "second image ended {outcome:?} after {calls} model calls"
+        ));
+    }
+    failed_settlement().await
+}
+
 async fn serve(process: &Process, world: &World) -> Result<(), String> {
+    if world.case == Case::CodexImageAfterRefusal {
+        return refused_image(process, world).await;
+    }
     if !world.script.submitted.swap(true, Ordering::AcqRel) {
         let prompt = "plain question one".to_owned();
         submit(process, world, R1, &prompt).await?;
@@ -1114,6 +1328,9 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         );
         match (ended, result) {
             (Ended::Finished, Some(Ok(()))) => {
+                if number == 0 && case == Case::CodexImageAfterRefusal && world.seed & 4 != 0 {
+                    continue;
+                }
                 done = true;
                 break;
             }
@@ -1146,7 +1363,8 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         return (run, calls, moved);
     }
     let ids: Vec<&str> = match case {
-        Case::FollowUpAtPassEnd
+        Case::CodexImageAfterRefusal
+        | Case::FollowUpAtPassEnd
         | Case::FollowUpAtPassEndCrash
         | Case::FollowUpThenCancel
         | Case::FollowUpThenFail
@@ -1169,6 +1387,9 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         async {
             let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case).await?;
             let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
+            if case == Case::CodexImageAfterRefusal {
+                image_log(process.inbox.log(), world.seed).await?;
+            }
             pumped(&mut pump, inspect(&process, &ids)).await
         },
     );
@@ -1244,6 +1465,14 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
     let r1 = ended(world, seen, R1);
     let r1_answer = r1.answer.clone().unwrap_or_default();
     match case {
+        Case::CodexImageAfterRefusal => {
+            let calls = *world.wire.calls.get();
+            let states = [R1, F1].map(|id| record(seen, id).map(|turn| turn.state));
+            run.check(
+                states == [Some(TurnState::Failed); 2] && calls == 1,
+                format!("the two image turns reopened as {states:?} after {calls} model calls"),
+            );
+        }
         Case::FirstCallRejected | Case::CodexFirstCallRejected => {
             let calls = *world.wire.calls.get();
             run.check(
@@ -1452,10 +1681,12 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Out
     } else {
         nanocode_backend_codex::client::sim::Mutation::None
     });
-    nanocode_gates::sim::mutate(if mutation == InboxStressMutation::SteerOpenUnread {
-        nanocode_gates::sim::Mutation::SteerOpenUnread
-    } else {
-        nanocode_gates::sim::Mutation::None
+    nanocode_gates::sim::mutate(match mutation {
+        InboxStressMutation::SteerOpenUnread => nanocode_gates::sim::Mutation::SteerOpenUnread,
+        InboxStressMutation::PromptBeforeSettlement => {
+            nanocode_gates::sim::Mutation::PromptBeforeSettlement
+        }
+        _ => nanocode_gates::sim::Mutation::None,
     });
     nanocode_agent::gate_log::sim::mutate(if mutation == InboxStressMutation::SteerUnacked {
         nanocode_agent::gate_log::sim::Mutation::SteerUnacked
