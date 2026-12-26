@@ -1658,6 +1658,7 @@ fn handle_non_tool_stop<'a>(
                 return Err(provider_error("context window exhausted after recovery"));
             }
             cursor.usage = usage.clone();
+            let latch = conversation.fallback_latch.clone();
             let mut live = Live {
                 conversation,
                 cursor,
@@ -1670,6 +1671,11 @@ fn handle_non_tool_stop<'a>(
             };
             if !state.overflow(&mut live, cancel).await? {
                 return Err(provider_error("context window exhausted"));
+            }
+            if conversation.fallback_latch != latch
+                && !crate::sim::mutated(crate::sim::Mutation::StickyFallbackEvent)
+            {
+                emit_fallback(state, &request.events, &conversation.fallback_latch, None);
             }
             *previous_message_id = conversation.previous_message_id.clone();
             return Ok(NonToolStop::Continue);

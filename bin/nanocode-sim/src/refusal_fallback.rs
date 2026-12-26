@@ -253,6 +253,8 @@ impl MockClaude {
                     answer("summary")
                 } else if current_refuses && model != FALLBACK_MODEL {
                     refusal()
+                } else if current_turn_contains(&parsed, "EXHAUST") {
+                    answer("partial").replace("end_turn", "model_context_window_exceeded")
                 } else if left > 0 {
                     self.rounds.store(left - 1, Ordering::Release);
                     tool(&format!("toolu_round_{call}"))
@@ -669,9 +671,19 @@ async fn check_compaction_returns_to_main(
         ));
     }
     third.turn("d3", &refused("d3"), Some(&latches)).await?;
+    third
+        .turn("d4", "EXHAUST", Some(&[latched(None), Main]))
+        .await?;
+    let requests = mock.log.requests();
+    let resumed = requests.last().and_then(|body| body["model"].as_str());
+    if resumed != Some(MAIN_MODEL) {
+        return Err(format!(
+            "exhausted turn resumed on {resumed:?}, expected {MAIN_MODEL}"
+        ));
+    }
     third.close().await?;
 
-    stats.compactions += 3;
+    stats.compactions += 4;
     Ok(fnv(
         FNV_OFFSET,
         &serde_json::to_vec(&[mock.asking(&benign("c4")), mock.asking(&benign("c5"))])
