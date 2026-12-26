@@ -241,10 +241,10 @@ mod native {
                 Err(error) => return failed(error),
             };
 
-            let cwd = (*self.working_directory.get())
-                .clone()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(default_working_directory);
+            let cwd = match session_directory((*self.working_directory.get()).as_deref()) {
+                Ok(directory) => directory,
+                Err(error) => return failed(error),
+            };
 
             let extra_env = Arc::clone(&self.process_environment.get());
 
@@ -283,14 +283,9 @@ mod native {
                 &extra_env,
                 Some(listener.env_vars()),
             );
-            let mut cmd = build_pyrepl_command(
-                worker,
-                &cwd,
-                &env,
-                false,
-                input.timeout.or(cap.map(|_| 0.0)),
-            );
-            cmd.arg("--report-directory");
+            let mut cmd =
+                build_pyrepl_command(worker, &env, false, input.timeout.or(cap.map(|_| 0.0)));
+            cmd.arg("--report-directory").arg("--cwd").arg(&cwd);
             if let Some(gate) = &context.cell_gate
                 && let Err(error) = gate.gate().await
             {
@@ -301,7 +296,11 @@ mod native {
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(error) => {
-                    return failed(format_spawn_error(&worker.executable, &cwd, &error));
+                    return failed(format_spawn_error(
+                        &worker.executable,
+                        &client_directory(),
+                        &error,
+                    ));
                 }
             };
 
@@ -341,7 +340,6 @@ mod native {
                     host,
                     worker,
                     &lease_path,
-                    &cwd,
                     &extra_env,
                     input.restart,
                 );
@@ -729,7 +727,20 @@ mod native {
         stderr: Vec<u8>,
     }
 
-    fn default_working_directory() -> PathBuf {
+    fn session_directory(configured: Option<&Path>) -> Result<PathBuf, String> {
+        if let Some(directory) = configured.filter(|directory| directory.is_absolute()) {
+            return Ok(directory.to_owned());
+        }
+        let host = std::env::current_dir().map_err(|error| {
+            format!("Python did not run: the session's working directory is unknown: {error}")
+        })?;
+        Ok(match configured {
+            Some(relative) => host.join(relative),
+            None => host,
+        })
+    }
+
+    fn client_directory() -> PathBuf {
         #[cfg(unix)]
         {
             PathBuf::from("/")
@@ -758,15 +769,14 @@ mod native {
         host: &dyn nanocode_home::PythonHost,
         worker: &nanocode_home::PythonWorker,
         lease_path: &Path,
-        cwd: &Path,
         extra_env: &[(OsString, OsString)],
         restart: bool,
     ) -> Result<SimpleOutput, String> {
         let env = build_pyrepl_env(session_context, host, lease_path, extra_env, None);
-        let mut cmd = build_pyrepl_command(worker, cwd, &env, restart, Some(30.0));
+        let mut cmd = build_pyrepl_command(worker, &env, restart, Some(30.0));
         let mut child: Child = cmd
             .spawn()
-            .map_err(|error| format_spawn_error(&worker.executable, cwd, &error))?;
+            .map_err(|error| format_spawn_error(&worker.executable, &client_directory(), &error))?;
         let mut guard = child.id().map(|pid| host.process_group(pid));
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(BOOTSTRAP_PY.as_bytes()).await;
@@ -838,7 +848,6 @@ mod native {
 
     fn build_pyrepl_command(
         worker: &nanocode_home::PythonWorker,
-        cwd: &Path,
         env: &[(OsString, OsString)],
         restart: bool,
         timeout: Option<f64>,
@@ -859,7 +868,7 @@ mod native {
         if let Some(secs) = timeout {
             cmd.arg("--timeout").arg(format!("{secs}"));
         }
-        cmd.current_dir(cwd)
+        cmd.current_dir(client_directory())
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())

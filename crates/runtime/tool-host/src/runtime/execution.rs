@@ -2766,7 +2766,8 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
     }
 
     #[test]
-    fn pyrepl_spawn_errors_distinguish_missing_cwd_interpreter_and_worker_path() {
+    fn pyrepl_runs_cells_after_the_workspace_is_removed_and_names_a_missing_interpreter_or_worker()
+    {
         use std::os::unix::fs::PermissionsExt as _;
 
         let home = temp_dir("spawn-diag");
@@ -2791,40 +2792,44 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
 
             std::fs::remove_dir_all(&workspace).expect("remove workspace");
 
-            for (call_id, input) in [
-                ("call-2", json!({"code": "print(x)"}).to_string()),
+            let notice = format!("pyrepl: the working directory '{}'", workspace.display());
+            for (call_id, input, printed) in [
+                ("call-2", json!({"code": "print(x)"}).to_string(), "41"),
                 (
                     "call-3",
                     json!({"code": "print(1)", "restart": true}).to_string(),
+                    "1",
                 ),
             ] {
-                let failed = runtime
+                let ran = runtime
                     .execute_code_owned(
                         &input,
                         OwnedToolContext::new("test", &session_id, call_id, Arc::default(), 4096),
                     )
                     .await
-                    .expect("missing cwd outcome");
-                assert!(!failed.success);
-                let text = text_of(&failed.output);
+                    .expect("call without a directory");
+                let text = text_of(&ran.output);
                 assert!(
-                    text.contains("missing cwd")
-                        && text.contains(workspace.to_string_lossy().as_ref())
-                        && text.contains("worker="),
-                    "expected missing cwd diagnostic, got: {text}"
+                    ran.success
+                        && text.contains(&notice)
+                        && text.lines().any(|line| line == printed),
+                    "expected {printed} and the notice, got: {text}"
                 );
             }
 
             std::fs::create_dir_all(&workspace).expect("recreate workspace");
             let recovered = runtime
                 .execute_code_owned(
-                    "print(x + 1)",
+                    "print(os.getcwd())",
                     OwnedToolContext::new("test", &session_id, "call-4", Arc::default(), 4096),
                 )
                 .await
                 .expect("recovered call");
             assert!(recovered.success, "{}", text_of(&recovered.output));
-            assert_eq!(text_of(&recovered.output).trim(), "42");
+            assert_eq!(
+                std::path::Path::new(text_of(&recovered.output).trim()),
+                workspace.canonicalize().expect("canonical workspace")
+            );
         });
 
         let bad_interp = home.join("bad-interp-worker.sh");

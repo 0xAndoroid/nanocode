@@ -219,3 +219,119 @@ except Exception as err:
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn python_cells_and_tool_calls_run_after_the_session_directory_is_removed() {
+    let tag = &nanocode_platform::uuid_v4().to_string()[..8];
+    let root = PathBuf::from("/tmp").join(format!("nc-h-{tag}"));
+    let home = root.join("h");
+    std::fs::create_dir_all(root.join("w")).expect("create workspace");
+    std::fs::create_dir_all(&home).expect("create home");
+    let workspace = root.join("w").canonicalize().expect("canonical workspace");
+    let env_vars: Vec<(OsString, OsString)> = vec![
+        ("HOME".into(), home.as_os_str().to_owned()),
+        ("SHELL".into(), shell_path().as_os_str().to_owned()),
+        (
+            "PATH".into(),
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        ),
+    ];
+    let config = HandConfig {
+        name: "missing-directory-hand".to_owned(),
+        directory: workspace.clone(),
+        nanocode_home: root.join("nh"),
+        settings: SessionSettings::default(),
+        pyrepl: Ok(PythonWorker {
+            executable: pyrepl::discover_pyrepl_bin(&env_vars).expect("pyrepl binary on host"),
+            arguments: Vec::new(),
+            lease: PythonLease::Session,
+        }),
+        environment: env_vars,
+        pass_env: Vec::new(),
+        policy: Arc::new(
+            |command: PolicyCommand, _: &std::path::Path| match command {
+                PolicyCommand::Script(script) if script.contains("refused_sentinel") => {
+                    Err("refused by the hand".to_owned())
+                }
+                _ => Ok(()),
+            },
+        ),
+    };
+    let runtime = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("executor runtime");
+
+    runtime.block_on(async {
+        let token = "missing-directory-token".to_owned();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let (hand, _) = listen_configured(addr, token.clone(), config)
+            .await
+            .expect("listen_configured");
+        let (endpoint_tx, endpoint_rx) = oneshot::channel();
+        let mut endpoint_tx = Some(endpoint_tx);
+        let server = nanocode_platform::spawn_task(hand.run(move |event| {
+            if let HandEvent::Listening { endpoint } = event
+                && let Some(tx) = endpoint_tx.take()
+            {
+                let _ = tx.send(endpoint);
+            }
+        }));
+        let endpoint = endpoint_rx.await.expect("hand listening endpoint");
+        let host = SocketTransport::connect(
+            AttachmentTarget::new(endpoint, token).expect("attachment target"),
+            SocketPolicy::runner(),
+        )
+        .await
+        .expect("connect to listening hand")
+        .into_host();
+        let session_id = format!("hs-{tag}");
+        let cell = async |call: &str, input: &str| {
+            let context = ToolContext::new("test-model", &session_id, call, &[], 10_000);
+            let cell = host.execute(input, context).await.expect("python cell");
+            let ToolOutputBody::Text(text) = cell.output else {
+                panic!("expected text output: {:?}", cell.output);
+            };
+            (cell.success, text)
+        };
+
+        let directory = workspace.to_str().expect("UTF-8 workspace");
+        let (success, text) = cell(
+            "before",
+            "kept = 41\nprint(os.getcwd(), os.environ['PWD'], sep='\\n')",
+        )
+        .await;
+        assert!(
+            success && text.lines().filter(|line| *line == directory).count() == 2,
+            "{text}"
+        );
+        std::fs::remove_dir_all(&workspace).expect("remove workspace");
+
+        let probe = "print(kept + 1, os.environ['PWD'])
+for relative in (os.getcwd, lambda: open('file')):
+    try:
+        relative()
+    except FileNotFoundError:
+        print('no working directory')
+try:
+    tools.Bash(command='refused_sentinel')
+except Exception as error:
+    print(error)
+";
+        let (success, text) = cell("after", probe).await;
+        assert!(
+            success
+                && text.contains(&format!("42 {directory}"))
+                && text.matches("no working directory").count() == 2
+                && text.contains("refused by the hand")
+                && text.contains(&format!("pyrepl: the working directory '{directory}'")),
+            "{text}"
+        );
+
+        drop(host);
+        server.abort();
+    });
+
+    let _ = std::fs::remove_dir_all(&root);
+}
