@@ -2113,7 +2113,7 @@ impl State {
         }
         #[cfg(nanocode_gates_only)]
         {
-            let _ = conversation;
+            let _ = (conversation, policy);
             let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
             let settlement = settlement_of(result, None)?;
             Ok((
@@ -4451,7 +4451,7 @@ fn turn_end_reopens_without_losing_the_durability_reason() {
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(nanocode_gates_only)))]
 mod thinking_tests {
     use super::*;
 
@@ -4569,7 +4569,7 @@ mod scan_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(nanocode_gates_only)))]
 mod compacted_tests {
     use super::*;
 
