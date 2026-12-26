@@ -1271,7 +1271,13 @@ impl BashExecutor for LocalBash {
                         .unwrap_or_else(|| {
                             format!("Command timed out after {}", timed_out_after(timeout))
                         });
-                    let (output, truncated) = output.unwrap_or_default();
+                    let (mut output, mut truncated) = output.unwrap_or_default();
+                    if let Some(limit) = self.session_context.settings.tool_output_max_chars
+                        && let Some((end, _)) = output.char_indices().nth(limit)
+                    {
+                        output.truncate(end);
+                        truncated = true;
+                    }
                     let result = BashResult {
                         stdout: if output.is_empty() {
                             message

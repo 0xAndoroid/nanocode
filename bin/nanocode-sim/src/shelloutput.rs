@@ -13,18 +13,22 @@ use crate::memory::Heap;
 const LINE: usize = 1 << 20;
 const PREVIEW: usize = 30_000;
 
-async fn check(mutation: Option<&str>) -> io::Result<Vec<&'static str>> {
-    let dir = std::env::temp_dir();
-    let context = Arc::new(nanocode_home::SessionContext::new(
-        dir.clone(),
-        nanocode_home::SessionSettings {
-            disable_background_tasks_tool: Some(true),
-            ..Default::default()
-        },
+fn shell(settings: nanocode_home::SessionSettings) -> Arc<nanocode_home::SessionContext> {
+    Arc::new(nanocode_home::SessionContext::new(
+        std::env::temp_dir(),
+        settings,
         vec![("SHELL".into(), "/bin/bash".into())],
         nanocode_home::SessionShell::System("/bin/bash".into()),
         Some(Arc::new(|_, _| Ok(()))),
-    ));
+    ))
+}
+
+async fn check(mutation: Option<&str>) -> io::Result<Vec<&'static str>> {
+    let dir = std::env::temp_dir();
+    let context = shell(nanocode_home::SessionSettings {
+        disable_background_tasks_tool: Some(true),
+        ..Default::default()
+    });
     let sessions = ShellSessions::with_environment(Arc::clone(&context), Arc::default());
     let command = ExecCommand::new(
         r"printf 'waiting\r\033[32mName: \033[0m'; read -r answer".into(),
@@ -87,7 +91,40 @@ async fn check(mutation: Option<&str>) -> io::Result<Vec<&'static str>> {
     if !foreground_bash(mutation, Arc::clone(&context)).await? {
         failures.push("background_stripped");
     }
+    if !timeout_cap(mutation).await? {
+        failures.push("timeout_cap");
+    }
     Ok(failures)
+}
+
+async fn timeout_cap(mutation: Option<&str>) -> io::Result<bool> {
+    let dir = std::env::temp_dir();
+    let session = shell(nanocode_home::SessionSettings {
+        disable_background_tasks_tool: Some(true),
+        tool_timeout_max_ms: Some(10_000),
+        tool_output_max_chars: (mutation != Some("timeout_cap")).then_some(2),
+        ..Default::default()
+    });
+    let tools = nanocode::claude::hand_tools(dir.clone(), Arc::clone(&session))
+        .map_err(io::Error::other)?;
+    let runtime =
+        nanocode_tool_host::runtime::ToolRuntime::new_with_tools(dir, Vec::new(), &tools, session);
+    let context = nanocode_tool_host::ToolContext::new("", "session", "cell/code-2", &[], PREVIEW);
+    let input = serde_json::json!({"command": "printf 'é🌎z'; exec sleep 30", "timeout": 1500});
+    let output = runtime.execute_nested_tool("Bash", input, context).await;
+    runtime.control().cancel().await;
+    let result = output.structured_result();
+    let Some(path) = result["output_file"].as_str() else {
+        return Ok(false);
+    };
+    let saved = nanocode_executor::fs::read_to_string(path).await?;
+    nanocode_executor::fs::remove_file(path).await?;
+    Ok(result["stdout"]
+        .as_str()
+        .is_some_and(|text| text.contains("timed out") && text.ends_with("\né🌎"))
+        && result["truncated"] == true
+        && result["output_bytes"] == saved.len()
+        && saved == "é🌎z")
 }
 
 async fn foreground_bash(
