@@ -163,8 +163,8 @@ fn edits(pinned: &[&str], live: &[&str]) -> Vec<Edit> {
     found
 }
 
-fn version(text: Option<&str>) -> String {
-    let digest = nanocode_digest::blake3(text.unwrap_or_default().as_bytes());
+fn version(live: &str) -> String {
+    let digest = nanocode_digest::blake3(live.as_bytes());
     let digest = digest.as_bytes()[..4]
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -180,10 +180,10 @@ fn said(notice: &str) -> &str {
 #[must_use]
 pub fn instructions_changed(
     (pinned, live): (&str, &str),
-    text: Option<&str>,
+    _text: Option<&str>,
     told: Option<&str>,
 ) -> Option<String> {
-    let version = version(text);
+    let version = version(live);
     let change = instructions_change(pinned, live);
     let mut notice = match (change, told) {
         (None, None) => return None,

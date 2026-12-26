@@ -1041,10 +1041,15 @@ const EDITS: [(&str, &str); 6] = [
 ];
 
 fn kept_notices(wrong: &mut Vec<String>) {
-    let told = |pinned: &str, live: &str, notice: Option<&str>| {
-        nanocode_agent_core::instructions_changed((pinned, live), Some(live), notice)
-    };
-    for (before, after) in EDITS {
+    let project_edit = ("host\nrule A", "host\nrule B", Some("host"));
+    for (before, after, host) in EDITS
+        .into_iter()
+        .map(|(before, after)| (before, after, None))
+        .chain([project_edit])
+    {
+        let told = |pinned: &str, live: &str, notice: Option<&str>| {
+            nanocode_agent_core::instructions_changed((pinned, live), host.or(Some(live)), notice)
+        };
         let notice = told(before, after, None);
         let undone = told(before, before, notice.as_deref());
         if notice.is_none() || !undone.as_deref().is_some_and(|text| text.contains(UNDONE)) {
