@@ -337,12 +337,7 @@ impl<'a> Call<'a> {
         while let Some(Ok(chunk)) = body.next().await {
             bytes.extend_from_slice(&chunk);
         }
-        let mut problem = Problem::http(
-            status,
-            &String::from_utf8_lossy(&bytes),
-            retry::retry_after(&response.headers),
-        );
-        problem.retry_refused = retry::should_retry(&response.headers) == Some(false);
+        let problem = Problem::http(status, &String::from_utf8_lossy(&bytes), &response.headers);
         self.retry("http", problem).await?;
         Ok(None)
     }

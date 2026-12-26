@@ -1,5 +1,5 @@
 use nanocode_agent_core::{BackendError, BackendFailure, NanocodeError};
-use nanocode_http::layer::retry;
+use nanocode_http::{header::HeaderMap, layer::retry};
 use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
@@ -153,7 +153,7 @@ pub(crate) struct Problem {
     status: Option<u16>,
     pub(super) message: Option<String>,
     pub(super) retry_after: Option<Duration>,
-    pub(super) retry_refused: bool,
+    should_retry: Option<bool>,
 }
 
 impl Problem {
@@ -163,11 +163,11 @@ impl Problem {
             status: None,
             message: None,
             retry_after: None,
-            retry_refused: false,
+            should_retry: None,
         }
     }
 
-    pub(super) fn http(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
+    pub(super) fn http(status: u16, body: &str, headers: &HeaderMap) -> Self {
         let parsed = serde_json::from_str::<Value>(body).ok();
         let code = parsed.as_ref().and_then(|value| {
             Self::code(
@@ -177,7 +177,8 @@ impl Problem {
         });
         Self {
             message: Some(body.trim().to_owned()).filter(|body| !body.is_empty()),
-            retry_after,
+            retry_after: retry::retry_after(headers),
+            should_retry: retry::should_retry(headers),
             ..Self::classify(Some(status), code, body)
         }
     }
@@ -264,7 +265,10 @@ impl Problem {
     }
 
     pub(super) const fn transient(&self) -> bool {
-        !self.retry_refused && self.cause.transient()
+        match self.should_retry {
+            Some(value) => value,
+            None => self.cause.transient(),
+        }
     }
 
     pub(super) fn failure(self, attempts: u32, elapsed: Duration) -> NanocodeError {
