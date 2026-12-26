@@ -91,6 +91,7 @@ macro_rules! mutations {
                     nanocode_durability_core::sim::Mutation::None,
                 );
                 nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
                 match self {
                     Self::None => {}
                     $(Self::$variant => mutations!(@$owner $variant),)*
@@ -107,6 +108,9 @@ macro_rules! mutations {
         nanocode_durability_core::sim::mutate(
             nanocode_durability_core::sim::Mutation::$variant,
         )
+    };
+    (@gates $variant:ident) => {
+        nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::$variant)
     };
     (@pi $variant:ident) => {
         nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::$variant)
@@ -148,6 +152,21 @@ mutations! {
     TransientRefusalEscapes => "transient_refusal_escapes", agent;
     StoppedOverflowInstalls => "stopped_overflow_installs", agent;
     TurnErrorSkipsRunFailed => "turn_error_skips_run_failed", pi;
+    TurnOverwritesLiveNotice => "turn_overwrites_live_notice", pi;
+    RollbackKeepsTurn => "rollback_keeps_turn", pi;
+    CloseOutsideWriter => "close_outside_writer", pi;
+    CalibrateWithNotice => "calibrate_with_notice", pi;
+    StaleStartupReplay => "stale_startup_replay", pi;
+    NoteDrivenByCaller => "note_driven_by_caller", pi;
+    AbandonedQueuedNote => "abandoned_queued_note", pi;
+    InstallUsesOldTail => "install_uses_old_tail", pi;
+    CheckpointImportSkipped => "checkpoint_import_skipped", pi;
+    SeedAfterMetadata => "seed_after_metadata", pi;
+    CheckpointReadsStaleFold => "checkpoint_reads_stale_fold", pi;
+    SaveSnapshotsEarly => "save_snapshots_early", pi;
+    ShutdownHoldsWriter => "shutdown_holds_writer", pi;
+    KeepInvisibleReasoning => "keep_invisible_reasoning", pi;
+    FreshCutFenced => "gates_fresh_cut_fenced", gates;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -466,6 +485,10 @@ struct Store {
     down: AtomicBool,
     lost: Slot<bool>,
     refusals: AtomicU64,
+    hold_close: Slot<Arc<turn::CloseGate>>,
+    uncertain_seed: Option<bool>,
+    capture_first: AtomicBool,
+    first: Slot<MemoryGates>,
 }
 
 fn down() -> StoreError {
@@ -482,6 +505,27 @@ impl Store {
 }
 
 impl GateStore for Store {
+    fn next_epoch(&self, current: u64) -> Option<u64> {
+        self.uncertain_seed
+            .and_then(|_| self.gates.next_epoch(current))
+    }
+
+    fn claim_and_append<'a>(
+        &'a self,
+        session: &'a GateSession,
+        expected: Head,
+        gate: &'a Encoded,
+        templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        if let Some(unreadable) = self.uncertain_seed {
+            self.down.store(unreadable, Ordering::Release);
+            return Box::pin(async { Err(GateError::Uncertain) });
+        }
+        self.gates
+            .claim_and_append(session, expected, gate, templates, uploads)
+    }
+
     fn claim<'a>(&'a self, session: &'a GateSession) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             self.up()?;
@@ -513,6 +557,12 @@ impl GateStore for Store {
                     left.checked_sub(1)
                 })
                 .is_ok();
+            if gate.header.kind == nanocode_gatelog::Kind::Reply
+                && let Some(hold) = self.hold_close.take()
+            {
+                hold.ready.fire();
+                hold.release.wait().await;
+            }
             if refused {
                 return Err(GateError::Backend(StoreError::NotCommitted(
                     "the simulated store refused the gate".to_owned(),
@@ -526,7 +576,13 @@ impl GateStore for Store {
                     }
                     Err(GateError::Backend(down()))
                 }
-                None => self.gates.append(session, head, gate).await,
+                None => {
+                    let head = self.gates.append(session, head, gate).await?;
+                    if self.capture_first.swap(false, Ordering::AcqRel) {
+                        self.first.put(self.gates.copied());
+                    }
+                    Ok(head)
+                }
             }
         })
     }
@@ -1329,10 +1385,15 @@ async fn refused_append() -> Result<(), String> {
             REFUSALS - left
         ));
     }
+    session
+        .agent
+        .append_developer_message("mark-accepted")
+        .await
+        .map_err(failed("note after rollback"))?;
     session.ask("mark-after").await?;
     ordered(
         &session.wire.conversation(&session.wire.last_turn()),
-        &["mark-old", "mark-after"],
+        &["mark-old", "mark-accepted", "mark-after"],
         &["mark-note"],
     )?;
     session.same_when_reopened().await?;

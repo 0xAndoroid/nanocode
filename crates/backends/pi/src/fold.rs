@@ -124,6 +124,14 @@ pub(crate) struct ContextSteps {
     pub(crate) completed_context_step: u8,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct RecordedResponse<R> {
+    #[serde(flatten)]
+    pub(crate) response: R,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) calibration_tokens: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PiCompacted {
     pub(crate) format: String,
@@ -339,6 +347,17 @@ impl PiFold {
                 refusal: None,
             });
         }
+    }
+
+    pub(crate) fn retains_turn(&self, before: &Self) -> bool {
+        self.active_turn == before.active_turn
+            && self.messages == before.messages
+            && self.intended_calls == before.intended_calls
+            && self.tail_stop == before.tail_stop
+            && self.output_limits == before.output_limits
+            && self.last_input_tokens == before.last_input_tokens
+            && self.last_est_tokens == before.last_est_tokens
+            && (!before.holds_open_turn() || self.holds_open_turn())
     }
 
     pub(crate) fn holds_open_turn(&self) -> bool {
@@ -825,12 +844,13 @@ impl DurableFold for PiFold {
                     self.last_est_tokens = 0;
                     return Ok(());
                 }
-                let response: PiModelResponse =
-                    serde_json::from_str(out.response.get()).map_err(|error| {
-                        FoldError::Decode {
-                            seq,
-                            reason: format!("pi model output does not decode: {error}"),
-                        }
+                let RecordedResponse {
+                    response,
+                    calibration_tokens,
+                }: RecordedResponse<PiModelResponse> = serde_json::from_str(out.response.get())
+                    .map_err(|error| FoldError::Decode {
+                        seq,
+                        reason: format!("pi model output does not decode: {error}"),
                     })?;
                 let provider = response
                     .provider
@@ -860,21 +880,13 @@ impl DurableFold for PiFold {
                 } else if !has_visible {
                     self.tail_stop = None;
                 }
-                let has_reasoning =
-                    provider.is_some_and(|p| {
-                        crate::types::has_preservable_reasoning(&response.content, p)
-                    }) || crate::types::has_preservable_reasoning(
-                        &response.content,
-                        crate::types::ProviderKind::Anthropic,
-                    ) || crate::types::has_preservable_reasoning(
-                        &response.content,
-                        crate::types::ProviderKind::OpenAi,
-                    ) || crate::types::has_preservable_reasoning(
-                        &response.content,
-                        crate::types::ProviderKind::Google,
-                    );
                 let estimated_model = response.reported_model.clone();
-                if !response.content.is_empty() && (has_visible || has_reasoning) {
+                if crate::driver::keep_assistant(
+                    &response.content,
+                    provider,
+                    has_visible,
+                    self.tail_stop.as_deref().is_some_and(output_limit),
+                ) {
                     self.messages.push(PiMessage::Assistant {
                         content: response.content,
                         model: response.reported_model,
@@ -885,12 +897,13 @@ impl DurableFold for PiFold {
                 }
                 if reported_context > 0 {
                     self.last_input_tokens = reported_context;
-                    self.last_est_tokens = match estimated_model.as_deref() {
-                        Some(model) => {
-                            crate::types::estimate_model_messages_tokens(model, &self.messages)
-                        }
-                        None => crate::types::estimate_messages_tokens(&self.messages),
-                    };
+                    self.last_est_tokens = calibration_tokens.unwrap_or_else(|| {
+                        crate::types::estimate_tokens(
+                            estimated_model.as_deref(),
+                            &self.messages,
+                            &[],
+                        )
+                    });
                 }
             }
             Fact::Intent(intent) => {

@@ -463,30 +463,29 @@ pub fn has_preservable_reasoning(content: &[PiContent], provider: ProviderKind) 
 
 #[must_use]
 pub fn estimate_messages_tokens(messages: &[PiMessage]) -> u64 {
-    estimate_tokens(None, messages)
+    estimate_tokens(None, messages, &[])
 }
 
 #[must_use]
 pub fn estimate_model_messages_tokens(model: &str, messages: &[PiMessage]) -> u64 {
-    estimate_tokens(Some(model), messages)
+    estimate_tokens(Some(model), messages, &[])
 }
 
-fn estimate_tokens(model: Option<&str>, messages: &[PiMessage]) -> u64 {
-    let mut chars = 0usize;
-    for msg in messages {
-        match msg {
-            PiMessage::User { content } | PiMessage::Assistant { content, .. } => {
-                for block in content {
-                    chars += estimate_block_chars(model, block);
-                }
-            }
-            PiMessage::ToolResult { content, .. } => {
-                for block in content {
-                    chars += estimate_block_chars(model, block);
-                }
-            }
-        }
-    }
+pub(crate) fn estimate_tokens(
+    model: Option<&str>,
+    messages: &[PiMessage],
+    retained: &[PiContent],
+) -> u64 {
+    let chars: usize = messages
+        .iter()
+        .flat_map(|msg| match msg {
+            PiMessage::User { content }
+            | PiMessage::Assistant { content, .. }
+            | PiMessage::ToolResult { content, .. } => content,
+        })
+        .chain(retained)
+        .map(|block| estimate_block_chars(model, block))
+        .sum();
     u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
 }
 

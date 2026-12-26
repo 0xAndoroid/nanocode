@@ -327,6 +327,34 @@ struct LoggedTurn {
     id: String,
     routed: bool,
     ended: Arc<Signal>,
+    gate: Option<Arc<AttemptGate>>,
+    backend_close: std::sync::OnceLock<BackendClose>,
+}
+
+#[derive(Clone, Copy)]
+enum BackendClose {
+    Terminal,
+    Interrupted,
+    Failed,
+}
+
+pub struct TurnClose(Arc<LoggedTurn>);
+
+impl TurnClose {
+    fn new(turn: &Arc<LoggedTurn>) -> Self {
+        Self(Arc::clone(turn))
+    }
+
+    pub async fn finish(self, outcome: &mut Result<TurnResult>) -> Result<()> {
+        let closed = self.0.settle(outcome).await;
+        let state = match &closed {
+            Ok(true) => BackendClose::Terminal,
+            Ok(false) => BackendClose::Interrupted,
+            Err(_) => BackendClose::Failed,
+        };
+        assert!(self.0.backend_close.set(state).is_ok());
+        closed.map(drop)
+    }
 }
 
 impl LoggedTurn {
@@ -367,7 +395,23 @@ impl LoggedTurn {
         }
     }
 
+    async fn settle(&self, outcome: &mut Result<TurnResult>) -> Result<bool> {
+        if let Some(state) = self.backend_close.get() {
+            return Ok(matches!(state, BackendClose::Terminal));
+        }
+        if let (Some(gate), Ok(result)) = (&self.gate, &mut *outcome)
+            && let Err(error) = check_attempt(gate, result)
+        {
+            *outcome = Err(error);
+        }
+        let ending = turn_ending(outcome);
+        let terminal = ending.is_some();
+        self.end(ending).await?;
+        Ok(terminal)
+    }
+
     async fn end(&self, ending: Option<super::backend::TurnEnding>) -> Result<()> {
+        super::backend::sim::ending();
         let ended = match ending {
             Some(ending) => self.turns.log.end(self.id.clone(), ending).await,
             None => Ok(()),
@@ -392,7 +436,13 @@ enum Begun {
     AlreadyFinished(Option<TurnResult>),
 }
 
-async fn begun(turns: &Turns, id: &str, prompt: &Prompt, routed: bool) -> Result<Begun> {
+async fn begun(
+    turns: &Turns,
+    id: &str,
+    prompt: &Prompt,
+    routed: bool,
+    gate: Option<Arc<AttemptGate>>,
+) -> Result<Begun> {
     let admission = turns.log.queue(id.to_owned(), prompt.clone()).await?;
     Ok(match admission {
         super::backend::TurnAdmission::Run => Begun::Run(Arc::new(LoggedTurn {
@@ -400,6 +450,8 @@ async fn begun(turns: &Turns, id: &str, prompt: &Prompt, routed: bool) -> Result
             id: id.to_owned(),
             routed,
             ended: Arc::default(),
+            gate,
+            backend_close: std::sync::OnceLock::new(),
         })),
         super::backend::TurnAdmission::Finished { report } => {
             Begun::AlreadyFinished(stored_result(id, &report)?)
@@ -447,7 +499,7 @@ async fn running(
     prompt: &Prompt,
     routed: bool,
 ) -> Result<Arc<LoggedTurn>> {
-    match begun(turns, id, prompt, routed).await? {
+    match begun(turns, id, prompt, routed, None).await? {
         Begun::Run(turn) => Ok(turn),
         Begun::AlreadyFinished(_) => {
             requests.clear_cancelled(id);
@@ -504,9 +556,27 @@ async fn ended(
     turn: Arc<LoggedTurn>,
     result: super::backend::BackendFuture<Result<TurnResult>>,
 ) -> Result<TurnResult> {
-    let result = result.await;
-    turn.end(turn_ending(&result)).await?;
+    let mut result = result.await;
+    turn.settle(&mut result).await?;
     result
+}
+
+fn check_attempt(gate: &AttemptGate, result: &mut TurnResult) -> Result<()> {
+    if !gate.acknowledged() {
+        return Err(NanocodeError::InvalidAttemptState {
+            detail: "turn has no live attempt acknowledgement",
+        });
+    }
+    if let Some(attempt) = gate.finished() {
+        let boundary = result
+            .boundary
+            .as_mut()
+            .ok_or(NanocodeError::InvalidAttemptState {
+                detail: "host finish has no resumable boundary",
+            })?;
+        boundary.finished_before = Some(attempt);
+    }
+    Ok(())
 }
 
 fn gated_result(
@@ -515,20 +585,7 @@ fn gated_result(
 ) -> super::backend::BackendFuture<Result<TurnResult>> {
     Box::pin(async move {
         let mut result = result.await?;
-        if !gate.acknowledged() {
-            return Err(NanocodeError::InvalidAttemptState {
-                detail: "turn has no live attempt acknowledgement",
-            });
-        }
-        if let Some(attempt) = gate.finished() {
-            let boundary = result
-                .boundary
-                .as_mut()
-                .ok_or(NanocodeError::InvalidAttemptState {
-                    detail: "host finish has no resumable boundary",
-                })?;
-            boundary.finished_before = Some(attempt);
-        }
+        check_attempt(&gate, &mut result)?;
         Ok(result)
     })
 }
@@ -1151,10 +1208,6 @@ impl Agent {
         resume::resume_turns(self, turns, request_id, progress, in_heal).await
     }
 
-    async fn resume_turn(&self, id: String, input: serde_json::Value, in_heal: bool) -> Result<()> {
-        resume::resume_turn(self, id, input, in_heal).await
-    }
-
     fn next_key(&self) -> BackendTurnKey {
         BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed))
     }
@@ -1482,48 +1535,50 @@ impl Agent {
             let attempt_turns =
                 self.attempt_turns(pinned.as_ref().and_then(|(_, turns)| turns.as_ref()));
             let durable = match (&attempt_turns, &request_id) {
-                (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
-                    Begun::Run(turn) => Some(turn),
-                    Begun::AlreadyFinished(stored) => {
-                        self.requests.clear_cancelled(id);
-                        if gate.is_some() {
-                            return Err(finished(id));
-                        }
-                        let rerun = super::backend::sim::mutated(
-                            super::backend::sim::Mutation::FinishedRerun,
-                        );
-                        match stored {
-                            Some(stored) if !rerun => {
-                                let turn_id = nanocode_platform::uuid_v7().to_string();
-                                let (events, event_stream) = self.events.mirrored_channel();
-                                drop(events);
-                                return Ok(Turn {
-                                    result: Self::turn_result(
-                                        &turn_id,
-                                        Box::pin(async move { Ok(stored) }),
-                                    ),
-                                    turn_id,
-                                    control: TurnControl {
-                                        key,
-                                        backend: Arc::clone(&self.backend),
-                                    },
-                                    request_id,
-                                    events: event_stream,
-                                });
+                (Some(turns), Some(id)) => {
+                    match begun(turns, id, &prompt, false, gate.clone()).await? {
+                        Begun::Run(turn) => Some(turn),
+                        Begun::AlreadyFinished(stored) => {
+                            self.requests.clear_cancelled(id);
+                            if gate.is_some() {
+                                return Err(finished(id));
                             }
-                            _ if rerun
-                                || pinned
-                                    .as_ref()
-                                    .map_or(&self.backend, |(target, _)| target)
-                                    .finished_request(id.clone())
-                                    .await? =>
-                            {
-                                None
+                            let rerun = super::backend::sim::mutated(
+                                super::backend::sim::Mutation::FinishedRerun,
+                            );
+                            match stored {
+                                Some(stored) if !rerun => {
+                                    let turn_id = nanocode_platform::uuid_v7().to_string();
+                                    let (events, event_stream) = self.events.mirrored_channel();
+                                    drop(events);
+                                    return Ok(Turn {
+                                        result: Self::turn_result(
+                                            &turn_id,
+                                            Box::pin(async move { Ok(stored) }),
+                                        ),
+                                        turn_id,
+                                        control: TurnControl {
+                                            key,
+                                            backend: Arc::clone(&self.backend),
+                                        },
+                                        request_id,
+                                        events: event_stream,
+                                    });
+                                }
+                                _ if rerun
+                                    || pinned
+                                        .as_ref()
+                                        .map_or(&self.backend, |(target, _)| target)
+                                        .finished_request(id.clone())
+                                        .await? =>
+                                {
+                                    None
+                                }
+                                _ => return Err(finished(id)),
                             }
-                            _ => return Err(finished(id)),
                         }
                     }
-                },
+                }
                 _ => None,
             };
             let cancel_now = cancel_on_admission
@@ -1552,9 +1607,12 @@ impl Agent {
                 events: events.clone(),
                 begun: begun_hook,
             };
+            let close = durable.as_ref().map(TurnClose::new);
             let submitted = match (&self.owned, &pinned) {
-                (Some(shared), Some((target, _))) => shared.submit_on(target, backend_prompt).await,
-                _ => self.backend.submit(backend_prompt).await,
+                (Some(shared), Some((target, _))) => {
+                    shared.submit_on(target, backend_prompt, close).await
+                }
+                _ => self.backend.submit_with_close(backend_prompt, close).await,
             };
             match submitted {
                 Ok(BackendTurn { request_id, result }) => {
@@ -1571,9 +1629,9 @@ impl Agent {
                         key,
                         backend: Arc::clone(&self.backend),
                     });
-                    let result = match gate {
-                        None => result,
-                        Some(gate) => gated_result(gate, result),
+                    let result = match (gate, &durable) {
+                        (Some(gate), None) => gated_result(gate, result),
+                        _ => result,
                     };
                     let result = self.finishing(durable, claimed, request, late_cancel, result);
                     let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
@@ -1811,25 +1869,26 @@ impl Agent {
                 events: events.clone(),
                 begun: begun_hook,
             };
+            let close = durable.as_ref().map(TurnClose::new);
             let routed = match (&self.owned, &pinned) {
                 (Some(shared), Some((target, _))) => {
                     if submit_directly {
                         shared
-                            .submit_on(target, backend_prompt)
+                            .submit_on(target, backend_prompt, close)
                             .await
                             .map(BackendPromptRoute::Started)
                     } else {
-                        shared.route_on(target, backend_prompt).await
+                        shared.route_on(target, backend_prompt, close).await
                     }
                 }
                 _ => {
                     if submit_directly {
                         self.backend
-                            .submit(backend_prompt)
+                            .submit_with_close(backend_prompt, close)
                             .await
                             .map(BackendPromptRoute::Started)
                     } else {
-                        self.backend.route(backend_prompt).await
+                        self.backend.route_with_close(backend_prompt, close).await
                     }
                 }
             };

@@ -1419,9 +1419,11 @@ impl GateSession {
                 Err(GateError::Backend(StoreError::NotCommitted(_))) => Resolution::Retry,
                 Err(GateError::Backend(StoreError::Fenced)) => Resolution::Fenced(before),
                 Err(GateError::Uncertain | GateError::Backend(_)) => {
+                    let creating = combined.is_some_and(|(read, _)| read == Head::default())
+                        && !crate::sim::mutated(crate::sim::Mutation::FreshCutFenced);
                     match self.store.tip(&self.session).await {
                         Ok(Some(tip)) => resolve(gate, before, tip),
-                        Ok(None) if !cut => Resolution::Retry,
+                        Ok(None) if !cut || creating => Resolution::Retry,
                         Err(error) if !cut && !matches!(error, StoreError::Fenced) => {
                             if !crate::sim::mutated(crate::sim::Mutation::SendingKept) {
                                 self.invalidate();

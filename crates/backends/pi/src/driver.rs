@@ -1,3 +1,5 @@
+mod history;
+
 use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, prompt_messages};
 use crate::fold::ContextSteps;
@@ -20,6 +22,7 @@ use crate::types::{
     default_context_window, default_max_output_tokens, estimate_messages_tokens,
     estimate_model_messages_tokens, has_preservable_reasoning,
 };
+use history::{History, LocalHistory, Replacement, Write};
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ExecutionPolicyDisposition, ForkRequest,
     HarnessFamily, Lineage, ModelSelection, Mutability, NanocodeError, Persistence, Result,
@@ -27,7 +30,7 @@ use nanocode_agent_core::{
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         CompactionContent, ContextBudget, LifecycleBackend, StagedToolDescription,
-        SteerReceiptStatus,
+        SteerReceiptStatus, TurnClose,
     },
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
@@ -558,16 +561,12 @@ impl Drop for Installing<'_> {
 
 pub struct Live<'a> {
     turn: Option<&'a str>,
-    folded: Arc<Option<Folded<PiFold>>>,
-    messages: &'a mut Vec<PiMessage>,
+    snapshot: Arc<History>,
 }
 
 impl Live<'_> {
     fn history(&self) -> &[PiMessage] {
-        match self.folded.as_ref() {
-            Some(folded) => &folded.state().messages,
-            None => self.messages,
-        }
+        self.snapshot.messages()
     }
 }
 
@@ -585,11 +584,24 @@ struct PendingSteer {
 }
 
 #[derive(Clone)]
+enum TurnProgress {
+    Running,
+    Ending,
+    RolledBack(StoreError),
+}
+
+#[derive(Clone)]
 struct ActiveTurn {
     steers: Vec<PendingSteer>,
     key: u64,
     cancel: Arc<Signal>,
-    ending: bool,
+    progress: TurnProgress,
+}
+
+struct TurnEnd {
+    request_id: String,
+    outcome: Result<TurnResult>,
+    finished: bool,
 }
 
 pub struct Inner {
@@ -599,17 +611,14 @@ pub struct Inner {
     compactor: Compactor<Self>,
     thinking: Atom<Thinking>,
     trigger: Atom<Option<u64>>,
-    messages: Atom<Vec<PiMessage>>,
-    local_completed: Atom<Option<ForkBoundary>>,
-    steps: Atom<ContextSteps>,
-    folded: Atom<Option<Folded<PiFold>>>,
+    owner: std::sync::Weak<Self>,
+    writer: std::sync::OnceLock<nanocode_sync::mpsc::UnboundedSender<Write>>,
+    history: Atom<History>,
     active: Atom<Option<ActiveTurn>>,
     withdrawn_steers: Atom<std::collections::HashSet<String>>,
     steered: watch::Sender<u64>,
     turn_counter: AtomicU64,
     model_calls: AtomicU32,
-    last_input_tokens: AtomicU64,
-    last_est_tokens: AtomicU64,
     last_request_unix_ms: AtomicU64,
     cache_retention: CacheRetention,
     pinned_template: Atom<Option<PiPinnedTemplate>>,
@@ -628,7 +637,7 @@ impl Driver {
     #[must_use]
     pub fn new(mut config: DriverConfig) -> Self {
         let thinking = config.thinking;
-        let messages = config.initial_messages.clone();
+        let messages = std::mem::take(&mut config.initial_messages);
         let initial_round = u64::try_from(messages.len()).unwrap_or(0);
         let folded = config.initial_fold.take();
         let compactor = Compactor::new(
@@ -646,31 +655,36 @@ impl Driver {
         let initial_date = initial_template
             .as_ref()
             .and_then(|template| template.date.clone());
-        let initial_input_tokens = config.initial_last_input_tokens;
-        let initial_est_tokens = config.initial_last_est_tokens;
         let initial_last_request_ms = config.initial_last_request_unix_ms;
         let cache_retention = config.cache_retention;
         let deadline = config
             .deadline
             .map(nanocode_tool_host::deadline::Reminders::new);
-        let inner = Arc::new(Inner {
-            steps: Atom::new(config.initial_steps),
+        let history = match folded {
+            Some(folded) => History::Gate(Box::new(folded)),
+            None => History::Local(LocalHistory {
+                messages,
+                completed,
+                steps: config.initial_steps,
+                last_input_tokens: config.initial_last_input_tokens,
+                last_est_tokens: config.initial_last_est_tokens,
+            }),
+        };
+        let inner = Arc::new_cyclic(|owner| Inner {
+            owner: owner.clone(),
+            writer: std::sync::OnceLock::new(),
+            history: Atom::new(history),
             config,
             life: AtomicU8::new(OPEN),
             occupant: watch::Sender::new(Occupant::Idle),
             compactor,
             thinking: Atom::new(thinking),
             trigger: Atom::new(None),
-            messages: Atom::new(messages),
-            local_completed: Atom::new(completed),
-            folded: Atom::new(folded),
             active: Atom::new(None),
             withdrawn_steers: Atom::new(std::collections::HashSet::new()),
             steered: watch::Sender::new(0),
             turn_counter: AtomicU64::new(0),
             model_calls: AtomicU32::new(0),
-            last_input_tokens: AtomicU64::new(initial_input_tokens),
-            last_est_tokens: AtomicU64::new(initial_est_tokens),
             last_request_unix_ms: AtomicU64::new(initial_last_request_ms),
             cache_retention,
             pinned_template: Atom::new(initial_template),
@@ -1279,6 +1293,28 @@ fn compaction_facts(
     Ok(facts)
 }
 
+pub(crate) fn keep_assistant(
+    content: &[PiContent],
+    provider: Option<ProviderKind>,
+    visible: bool,
+    truncated: bool,
+) -> bool {
+    let truncated = truncated || crate::sim::mutated(crate::sim::Mutation::KeepInvisibleReasoning);
+    !content.is_empty()
+        && (visible
+            || (truncated
+                && match provider {
+                    Some(provider) => has_preservable_reasoning(content, provider),
+                    None => [
+                        ProviderKind::OpenAi,
+                        ProviderKind::Anthropic,
+                        ProviderKind::Google,
+                    ]
+                    .into_iter()
+                    .any(|provider| has_preservable_reasoning(content, provider)),
+                }))
+}
+
 fn emit_event(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
     if let Ok(encoded) = EventPayload::encode(&payload) {
         let _ = events.publish_next(kind, encoded);
@@ -1356,32 +1392,8 @@ impl Inner {
     }
 
     async fn checkpoint_payload(&self) -> Result<PiCheckpointPayload> {
-        let mut payload =
-            PiCheckpointPayload::new(self.model_name().to_owned(), self.thinking(), Vec::new());
-        if let Some(log) = &self.config.fact_log {
-            let mut folded = fold_facts::<PiFold>(log.as_ref())
-                .await
-                .map_err(|error| agent_error(error.into()))?;
-            let state = folded.state_mut();
-            payload.messages = std::mem::take(&mut state.messages);
-            payload.completed = state.completed.take();
-            payload.steps = state.steps;
-            payload.template = state.template.take();
-            payload.last_request_unix_ms = state.last_request_unix_ms;
-            payload.last_input_tokens = state.last_input_tokens;
-            payload.last_est_tokens = state.last_est_tokens;
-        } else {
-            payload.messages = (*self.messages.get()).clone();
-            payload.completed = (*self.local_completed.get()).clone();
-            payload.steps = *self.steps.get();
-            payload.template = (*self.pinned_template.get()).clone();
-            payload.last_request_unix_ms = self.last_request_unix_ms.load(Ordering::Acquire);
-            payload.last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
-            payload.last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
-        }
-        payload.cache_one_hour = self.cache_retention == CacheRetention::Long;
-        payload.cache_retention = Some(self.cache_retention);
-        Ok(payload)
+        self.write(|writer| async move { writer.checkpoint_payload().await })
+            .await
     }
 
     pub(crate) async fn fork_point(&self, transient: bool) -> Result<SessionCheckpoint> {
@@ -1413,53 +1425,6 @@ impl Inner {
         Ok(self.checkpoint_with(payload))
     }
 
-    pub(crate) async fn start_format(&self) -> Result<()> {
-        if self.config.fact_log.is_some() {
-            self.commit_pi_fact(Fact::Decision(Decision::Id {
-                id: PI_TOOL_LOG_FORMAT.to_owned(),
-            }))
-            .await?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn seed_fork(&self) -> Result<()> {
-        if let Some(log) = &self.config.fact_log {
-            if let Some(template) = self.pinned_template.get().as_ref() {
-                self.commit_standalone_pi_decision(PiDecision::Template(template.clone()))
-                    .await?;
-            }
-            self.commit_standalone_pi_decision(PiDecision::Settings {
-                thinking: self.thinking(),
-            })
-            .await?;
-            let messages = (*self.messages.get()).clone();
-            let seed = PiCompacted {
-                format: PI_TOOL_LOG_FORMAT.to_owned(),
-                steps: *self.steps.get(),
-                completed: Some(ForkBoundary::Prefix(messages.len())),
-                output_limits: None,
-                messages,
-                settling: Settling::default(),
-            };
-            let compacting = PiDecision::Compacting {
-                active_turn: None,
-                tail_turns: Vec::new(),
-                installed: None,
-            };
-            let current = self.folded.update(Option::take).unwrap_or_default();
-            let template = (!current.state().has_template())
-                .then(|| (*self.pinned_template.get()).clone().unwrap_or_default());
-            let facts = compaction_facts("", template, compacting, &seed).map_err(pi_fold_error)?;
-            let updated = current
-                .commit_batch(log.as_ref(), facts, None)
-                .await
-                .map_err(|error| agent_error(error.into()))?;
-            self.folded.set(Some(updated));
-        }
-        self.persist_checkpoint().await
-    }
-
     fn checkpoint_with(&self, payload: PiCheckpointPayload) -> SessionCheckpoint {
         SessionCheckpoint::native(
             self.config.session_id.clone(),
@@ -1477,7 +1442,7 @@ impl Inner {
         self.compactor.instructions().as_deref().map(str::to_owned)
     }
 
-    async fn tell_instructions(&self, messages: &mut Vec<PiMessage>) -> Result<()> {
+    async fn tell_instructions(&self) -> Result<()> {
         if self.config.transient {
             return Ok(());
         }
@@ -1485,27 +1450,22 @@ impl Inner {
         let Some(pinned) = pinned.as_ref() else {
             return Ok(());
         };
-        let told = latest_drift_notice(messages)
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats));
+        let told = self.history.read(|history| {
+            latest_drift_notice(history.messages())
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats))
+                .map(str::to_owned)
+        });
         let Some(changed) = nanocode_agent_core::instructions_changed(
             (&pinned.system_prompt, &self.system_prompt(&pinned.tools)),
             self.compactor.instructions().as_deref(),
-            told,
+            told.as_deref(),
         ) else {
             return Ok(());
         };
         let content = vec![PiContent::Text {
             text: format!("{NOTICE_OPEN}{changed}{NOTICE_CLOSE}"),
         }];
-        messages.push(PiMessage::User {
-            content: content.clone(),
-        });
-        self.messages.set(messages.clone());
-        self.commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::UserMessage {
-            content,
-        })))
-        .await?;
-        Ok(())
+        self.record_user_message(content, false).await
     }
 
     fn system_prompt(&self, specs: &[PiToolSpec]) -> String {
@@ -1758,25 +1718,11 @@ impl Inner {
         }
     }
 
-    async fn live<'a>(
-        &self,
-        messages: &'a mut Vec<PiMessage>,
-        turn: Option<&'a str>,
-    ) -> Result<Live<'a>> {
-        let held = self.folded.get();
-        let folded = match &self.config.fact_log {
-            Some(log) if held.is_none() => Arc::new(Some(
-                fold_facts::<PiFold>(log.as_ref())
-                    .await
-                    .map_err(|error| agent_error(error.into()))?,
-            )),
-            _ => held,
-        };
-        Ok(Live {
+    fn live<'a>(&self, turn: Option<&'a str>) -> Live<'a> {
+        Live {
             turn,
-            folded,
-            messages,
-        })
+            snapshot: self.history.get(),
+        }
     }
 
     fn try_occupy(&self) -> Option<Installing<'_>> {
@@ -1794,23 +1740,9 @@ impl Inner {
     async fn occupy(&self) -> Installing<'_> {
         let mut occupant = self.occupant.subscribe();
         loop {
+            let _ = occupant.borrow_and_update();
             if let Some(installing) = self.try_occupy() {
                 return installing;
-            }
-            if occupant.changed().await.is_err() {
-                return std::future::pending().await;
-            }
-        }
-    }
-
-    async fn occupy_unless_turn(&self) -> Option<Installing<'_>> {
-        let mut occupant = self.occupant.subscribe();
-        loop {
-            if let Some(installing) = self.try_occupy() {
-                return Some(installing);
-            }
-            if *occupant.borrow() == Occupant::Turn {
-                return None;
             }
             if occupant.changed().await.is_err() {
                 return std::future::pending().await;
@@ -1828,8 +1760,7 @@ impl Inner {
                 false => Err(error),
             };
         }
-        let mut messages = (*self.messages.get()).clone();
-        let mut live = self.live(&mut messages, None).await?;
+        let mut live = self.live(None);
         Compactor::install_ready(self, &mut live).await.map(drop)
     }
 
@@ -1919,177 +1850,6 @@ impl Inner {
         Ok(summary)
     }
 
-    async fn persist_checkpoint(&self) -> Result<()> {
-        self.persist_checkpoint_with(None, None).await
-    }
-
-    async fn persist_checkpoint_with(
-        &self,
-        completed: Option<usize>,
-        appended: Option<PiMessage>,
-    ) -> Result<()> {
-        let Some(durable) = &self.config.durable else {
-            return Ok(());
-        };
-        let mut payload = self.checkpoint_payload().await?;
-        payload.messages.extend(appended);
-        if let Some(len) = completed {
-            payload.completed = Some(ForkBoundary::Prefix(len));
-            payload.steps.completed_context_step = payload.steps.context_step;
-        }
-        let encoded = EncodedPayload::encode(&payload.to_value()).map_err(agent_error)?;
-        durable
-            .commit_checkpoint(encoded)
-            .await
-            .map_err(agent_error)
-    }
-
-    async fn append_message(&self, content: Vec<PiContent>) -> Result<()> {
-        let _idle = self.occupy_unless_turn().await;
-        let message = PiMessage::User {
-            content: content.clone(),
-        };
-        let publish = || self.messages.update(|live| live.push(message.clone()));
-        if self.config.fact_log.is_none() {
-            self.persist_checkpoint_with(None, Some(message.clone()))
-                .await?;
-            publish();
-            return Ok(());
-        }
-        let joins_turn = !crate::sim::mutated(crate::sim::Mutation::ResumeDropsDeveloperMessage)
-            && self
-                .append_standalone_pi_decision(PiDecision::UserMessage { content })
-                .await?;
-        publish();
-        if joins_turn {
-            self.acknowledge_input().await?;
-        }
-        self.persist_checkpoint().await
-    }
-
-    async fn commit_pi_fact(&self, fact: OwnedFact<PiDecision>) -> Result<Option<u64>> {
-        let Some(log) = &self.config.fact_log else {
-            return Ok(None);
-        };
-        let mut current = self.held_fold(log.as_ref()).await?;
-        let pending = Arc::new(Slot::new(Some(fact)));
-        let committed = loop {
-            let at = current.seq();
-            let write = Arc::clone(&pending);
-            let commit = commit_fact_with(log.as_ref(), current, move |_| Ok(write.take())).await;
-            match (commit, pending.take()) {
-                (Err(error @ StoreError::NotCommitted(_)), Some(fact)) => {
-                    current = self.refolded(log.as_ref(), at, error).await?;
-                    pending.put(fact);
-                }
-                (other, _) => break other,
-            }
-        };
-        let (updated, seq) = committed.map_err(|error| agent_error(error.into()))?;
-        self.folded.set(Some(updated));
-        Ok(seq)
-    }
-
-    async fn held_fold(&self, log: &dyn FactLog) -> Result<Folded<PiFold>> {
-        match self.folded.update(Option::take) {
-            Some(current) => Ok(current),
-            None => fold_facts::<PiFold>(log)
-                .await
-                .map_err(|error| agent_error(error.into())),
-        }
-    }
-
-    async fn refolded(
-        &self,
-        log: &dyn FactLog,
-        at: u64,
-        lost: StoreError,
-    ) -> Result<Folded<PiFold>> {
-        let current = fold_facts::<PiFold>(log)
-            .await
-            .map_err(|error| agent_error(error.into()))?;
-        if current.seq() == at || crate::sim::mutated(crate::sim::Mutation::LostAppendReturned) {
-            self.folded.set(Some(current));
-            return Err(agent_error(lost.into()));
-        }
-        Ok(current)
-    }
-
-    async fn commit_input(&self, decision: PiDecision, steered: bool) -> Result<()> {
-        self.commit_pi_fact(Fact::Decision(Decision::Backend(decision)))
-            .await?;
-        if steered {
-            self.acknowledge_input().await?;
-        }
-        Ok(())
-    }
-
-    async fn acknowledge_input(&self) -> Result<()> {
-        if let Some(log) = &self.config.fact_log
-            && let Err(error) = log.acknowledge_input().await
-        {
-            self.refresh_history().await?;
-            return Err(agent_error(error.into()));
-        }
-        Ok(())
-    }
-
-    async fn commit_standalone_pi_decision(&self, decision: PiDecision) -> Result<()> {
-        match self.append_standalone_pi_decision(decision).await? {
-            true => self.acknowledge_input().await,
-            false => Ok(()),
-        }
-    }
-
-    async fn append_standalone_pi_decision(&self, decision: PiDecision) -> Result<bool> {
-        let Some(log) = &self.config.fact_log else {
-            return Ok(false);
-        };
-        let null = serde_json::value::to_raw_value(&Value::Null)
-            .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
-        let turn = format!("idle-{}", nanocode_platform::uuid_v7());
-        let input = Fact::Input(nanocode_durability::facts::Input {
-            turn: turn.clone(),
-            kind: nanocode_durability::facts::InputKind::Harness,
-            value: null.clone(),
-            metadata: null,
-            hand: None,
-            first: None,
-            session_id: None,
-            item_id: None,
-        });
-        let decision = Fact::Decision(Decision::Backend(decision));
-        let mut current = self.held_fold(log.as_ref()).await?;
-        let pending = Arc::new(Slot::new(Some((input, decision))));
-        let committed = loop {
-            let at = current.seq();
-            let (write, turn) = (Arc::clone(&pending), turn.clone());
-            let commit = current.commit_batch_with(log.as_ref(), move |state: &PiFold| {
-                let (input, decision) = write.take().expect("an append writes its facts once");
-                if crate::sim::mutated(crate::sim::Mutation::RefusedAppendRetried) {
-                    write.put((input.clone(), decision.clone()));
-                }
-                match state.holds_open_turn()
-                    && !crate::sim::mutated(crate::sim::Mutation::NoteClosesOpenTurn)
-                {
-                    true => (vec![decision], None),
-                    false => (vec![input, decision], Some(turn)),
-                }
-            });
-            match (commit.await, pending.take()) {
-                (Err(error @ StoreError::NotCommitted(_)), Some(facts)) => {
-                    current = self.refolded(log.as_ref(), at, error).await?;
-                    pending.put(facts);
-                }
-                (other, _) => break other,
-            }
-        };
-        let updated = committed.map_err(|error| agent_error(error.into()))?;
-        let open = updated.state().holds_open_turn();
-        self.folded.set(Some(updated));
-        Ok(open)
-    }
-
     async fn replace(
         &self,
         live: &mut Live<'_>,
@@ -2131,109 +1891,34 @@ impl Inner {
                 ),
             })
         };
-        let changed = || NanocodeError::InvalidRequest(HISTORY_CHANGED.into());
-        if let Some(log) = &self.config.fact_log {
-            let current = Option::clone(&live.folded).ok_or_else(|| {
-                NanocodeError::InvalidCheckpoint("Pi compaction needs a current fold".into())
-            })?;
-            let turn = live.turn.unwrap_or_default().to_owned();
-            let (split, revision) = (cut.items, cut.revision);
-            let summary = summary.to_owned();
-            let template = template.clone();
-            let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
-            let updated = current
-                .commit_cut_with(log.as_ref(), move |state: &PiFold| {
-                    let (compacting, compacted) = (history_revision(&state.messages, split)
-                        == Some(revision))
-                    .then(|| state.compacted(split, &summary, installed.clone()))
-                    .flatten()
-                    .ok_or_else(|| {
-                        FoldError::Sink(StoreError::NotCommitted(HISTORY_CHANGED.to_owned()))
-                    })?;
-                    let template = template
-                        .clone()
-                        .or_else(|| (!state.has_template()).then(|| pinned.clone()));
-                    compaction_facts(&turn, template, compacting, &compacted)
-                })
-                .await
-                .map_err(|error| agent_error(error.into()))?;
-            self.steps.set(updated.state().steps);
-            live.messages.clone_from(&updated.state().messages);
-            self.folded.set(Some(updated));
-            live.folded = self.folded.get();
-        } else {
-            let tail = live.messages.get(cut.items..).ok_or_else(changed)?;
-            let messages = compacted_messages(summary, tail);
-            let completed = self.local_completed.read(|completed| {
-                compacted_boundary(
-                    completed.as_ref(),
-                    live.messages,
-                    messages.len(),
-                    live.turn.is_some(),
-                )
-            });
-            let steps = compacted_steps(completed.as_ref(), *self.steps.get());
-            if let Some(durable) = &self.config.durable {
-                let mut payload = self.checkpoint_payload().await?;
-                payload.completed.clone_from(&completed);
-                payload.steps = steps;
-                payload.messages.clone_from(&messages);
-                payload.template = template.clone().or(payload.template);
-                payload.last_input_tokens = 0;
-                payload.last_est_tokens = 0;
-                let encoded = EncodedPayload::encode(&payload.to_value()).map_err(agent_error)?;
-                durable
-                    .commit_checkpoint(encoded)
-                    .await
-                    .map_err(agent_error)?;
-            }
-            self.steps.set(steps);
-            self.local_completed.set(completed);
-            *live.messages = messages;
-        }
-        self.messages.set(live.messages.clone());
-        self.last_input_tokens.store(0, Ordering::Release);
-        self.last_est_tokens.store(0, Ordering::Release);
-        let Some(template) = template else {
-            return Ok(None);
+        let stale = crate::sim::mutated(crate::sim::Mutation::InstallUsesOldTail)
+            .then(|| Arc::clone(&live.snapshot));
+        let replacement = Replacement {
+            turn: live.turn.map(str::to_owned),
+            cut: cut.clone(),
+            summary: summary.to_owned(),
+            installed,
+            template,
+            staged,
         };
-        self.pinned_template.set(Some(template));
-        self.last_announced_date.set(Some(today));
-        if let Some(staged) = &staged {
-            self.config
-                .runtime
-                .commit_compaction_mcp_description(&self.config.session_id, staged);
-        }
-        if self.config.fact_log.is_some()
-            && let Err(error) = self.persist_checkpoint().await
-        {
-            emit_event(
-                &self.config.events,
-                AgentEventKind::ContextNotice,
-                json!({"role":"system", "after_model_call_index": self.model_calls.load(Ordering::Acquire), "text":format!("Pi derivative checkpoint failed: {error}")}),
-            );
-        }
+        let (history, staged) = self
+            .write(move |writer| async move {
+                if let Some(stale) = stale
+                    && let History::Local(local) = stale.as_ref()
+                {
+                    writer.history.set(History::Local(local.clone()));
+                }
+                let staged = writer.install(replacement).await?;
+                Ok((writer.history.get(), staged))
+            })
+            .await?;
+        live.snapshot = history;
         Ok(staged)
     }
 
-    async fn refresh_history(&self) -> Result<()> {
-        let Some(log) = &self.config.fact_log else {
-            return Ok(());
-        };
-        let folded = fold_facts::<PiFold>(log.as_ref())
-            .await
-            .map_err(|error| agent_error(error.into()))?;
-        self.steps.set(folded.state().steps);
-        self.messages.set(folded.state().messages.clone());
-        self.pinned_template.set(folded.state().template.clone());
-        self.folded.set(Some(folded));
-        Ok(())
-    }
-
     async fn refold_for_turn(&self, request_id: Option<&str>) -> Result<(bool, Option<String>)> {
-        self.refresh_history().await?;
-        let held = self.folded.get();
-        let Some(folded) = held.as_ref() else {
+        let held = self.refresh_history().await?;
+        let Some(folded) = held.fold() else {
             return Ok((false, None));
         };
         let state = folded.state();
@@ -2249,7 +1934,6 @@ impl Inner {
                 },
             ));
         }
-        let mut messages = state.messages.clone();
         let intended = state.intended_calls.clone();
         drop(held);
         for call in pending {
@@ -2258,7 +1942,7 @@ impl Inner {
             } else {
                 "No durable result. Dispatch and outcome are unknown. Check effects before retrying."
             };
-            self.close_unfinished_calls(&mut messages, std::slice::from_ref(&call), true, reason)
+            self.close_unfinished_calls(std::slice::from_ref(&call), true, reason)
                 .await?;
         }
         Ok((resuming, None))
@@ -2266,7 +1950,6 @@ impl Inner {
 
     async fn close_unfinished_calls(
         &self,
-        messages: &mut Vec<PiMessage>,
         calls: &[crate::types::PiToolCall],
         durable: bool,
         reason: &str,
@@ -2275,7 +1958,7 @@ impl Inner {
             text: reason.to_owned(),
         }];
         for call in calls {
-            if durable {
+            if durable && self.config.fact_log.is_some() {
                 let output_raw = serde_json::value::to_raw_value(&json!({
                     "tool_name": call.name,
                     "content": content,
@@ -2292,18 +1975,19 @@ impl Inner {
                     structured_result: None,
                 }))
                 .await?;
+            } else if self.config.fact_log.is_none() {
+                self.insert_tool_result(
+                    PiMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: content.clone(),
+                        is_error: true,
+                    },
+                    None,
+                )
+                .await?;
             }
-            messages.insert(
-                before_trailing_users(messages),
-                PiMessage::ToolResult {
-                    tool_call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    content: content.clone(),
-                    is_error: true,
-                },
-            );
         }
-        self.messages.set(messages.clone());
         Ok(())
     }
 
@@ -2370,6 +2054,7 @@ impl Inner {
         self: Arc<Self>,
         prompt: BackendPrompt,
         cancel: Arc<Signal>,
+        close: Option<TurnClose>,
     ) -> Result<TurnResult> {
         let started = nanocode_platform::now();
         let events = prompt.events.clone();
@@ -2377,8 +2062,26 @@ impl Inner {
         let outcome = Arc::clone(&self)
             .execute_turn(prompt, cancel, events.clone(), provider)
             .await;
-        self.emit_turn_outcome(&events, provider, started, &outcome);
-        outcome
+        self.mark_ending(None);
+        self.write(move |writer| async move {
+            let mut outcome = match writer.check_turn().and(outcome) {
+                Ok(end) => writer
+                    .finish(end.request_id, end.finished, end.outcome.is_ok())
+                    .await
+                    .and(end.outcome),
+                Err(error) => Err(error),
+            };
+            if let Some(close) = close
+                && let Err(error) = writer.close(close, &mut outcome).await
+            {
+                outcome = Err(error);
+            }
+            writer.emit_turn_outcome(&events, provider, started, &outcome);
+            writer.end_turn();
+            writer.occupant.send_replace(Occupant::Idle);
+            outcome
+        })
+        .await
     }
 
     async fn execute_turn(
@@ -2387,7 +2090,7 @@ impl Inner {
         cancel: Arc<Signal>,
         events: AgentEventPublisher,
         provider: ProviderKind,
-    ) -> Result<TurnResult> {
+    ) -> Result<TurnEnd> {
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("pi-turn-{turn_num}");
         self.model_calls.store(0, Ordering::Release);
@@ -2397,6 +2100,9 @@ impl Inner {
         let (resuming_turn, resumed_completed_text) =
             self.refold_for_turn(prompt.request_id.as_deref()).await?;
 
+        let stale = crate::sim::mutated(crate::sim::Mutation::StaleStartupReplay)
+            .then(|| self.history.get().fold().cloned())
+            .flatten();
         let ready = if cancel.is_fired() || self.life() != OPEN {
             Err(NanocodeError::TurnCancelled)
         } else if resuming_turn {
@@ -2405,14 +2111,15 @@ impl Inner {
             self.compactor.ask_instructions(cancel.wait()).await
         };
         if let Err(error) = ready {
+            if let Some(stale) = stale {
+                self.history.set(History::Gate(Box::new(stale)));
+            }
             if resuming_turn && self.life() == OPEN {
-                self.commit_pi_fact(Fact::Decision(Decision::Backend(
-                    PiDecision::TurnFinished {
-                        request_id: request_id_str,
-                    },
-                )))
-                .await?;
-                self.persist_checkpoint().await?;
+                return Ok(TurnEnd {
+                    request_id: request_id_str,
+                    outcome: Err(error),
+                    finished: true,
+                });
             }
             return Err(error);
         }
@@ -2443,30 +2150,32 @@ impl Inner {
             run_started_payload(self.model_name(), provider, self.thinking()),
         );
 
-        let mut messages = (*self.messages.get()).clone();
         if let Some(prompt_content) = prompt_content {
             let mut steer_contents = Vec::with_capacity(prompt.carried_steers.len());
             for (_, steer) in &mut prompt.carried_steers {
                 steer_contents.push(prompt_to_contents(steer).await);
             }
-            messages.push(PiMessage::User {
-                content: prompt_content.clone(),
-            });
-            for content in &steer_contents {
-                messages.push(PiMessage::User {
-                    content: content.clone(),
+            if self.config.fact_log.is_some() {
+                self.commit_input(
+                    PiDecision::TurnStarted {
+                        request_id: request_id_str.clone(),
+                        prompt: prompt_content,
+                        steers: steer_contents,
+                    },
+                    !prompt.carried_steers.is_empty(),
+                )
+                .await?;
+            } else {
+                let mut initial = Vec::with_capacity(1 + steer_contents.len());
+                initial.push(PiMessage::User {
+                    content: prompt_content,
                 });
+                for content in steer_contents {
+                    initial.push(PiMessage::User { content });
+                }
+                self.local_update(move |local| local.messages.extend(initial))
+                    .await?;
             }
-            self.commit_input(
-                PiDecision::TurnStarted {
-                    request_id: request_id_str.clone(),
-                    prompt: prompt_content,
-                    steers: steer_contents,
-                },
-                !prompt.carried_steers.is_empty(),
-            )
-            .await?;
-            self.messages.set(messages.clone());
             if !prompt.carried_steers.is_empty() {
                 self.persist_checkpoint().await?;
             }
@@ -2479,13 +2188,11 @@ impl Inner {
         let auto_compact = self.config.session_context.settings.auto_compact != Some(false);
         let trigger = self.compaction_trigger();
 
-        let mut last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
-        let mut last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
         let mut empty_recovered = false;
         let mut incomplete_nudged = false;
         let mut total_usage = PiUsage::default();
-        let (mut output_limits, mut continuation) = self.folded.read(|fold| {
-            let Some(fold) = fold.as_ref().filter(|_| resuming_turn) else {
+        let (mut output_limits, mut continuation) = self.history.read(|history| {
+            let Some(fold) = history.fold().filter(|_| resuming_turn) else {
                 return (0, None);
             };
             let state = fold.state();
@@ -2500,12 +2207,6 @@ impl Inner {
 
         let outcome = 'turn: loop {
             if resuming_turn && let Some(text) = resumed_completed_text {
-                self.commit_pi_fact(Fact::Decision(Decision::Backend(
-                    PiDecision::TurnFinished {
-                        request_id: request_id_str.clone(),
-                    },
-                )))
-                .await?;
                 break Ok(TurnResult {
                     request_id: prompt.request_id.clone(),
                     turn_id: Some(turn_id.clone()),
@@ -2535,15 +2236,7 @@ impl Inner {
                 let content = vec![PiContent::Text {
                     text: OUTPUT_CONTINUATION_PROMPT.to_owned(),
                 }];
-                self.commit_input(
-                    PiDecision::UserMessage {
-                        content: content.clone(),
-                    },
-                    false,
-                )
-                .await?;
-                messages.push(PiMessage::User { content });
-                self.messages.set(messages.clone());
+                self.record_user_message(content, false).await?;
             }
             let (live_specs, tool_routes) =
                 match collect_tool_specs(&self.config.runtime, &self.config.session_id) {
@@ -2568,23 +2261,16 @@ impl Inner {
                     if crate::sim::mutated(crate::sim::Mutation::ToldBeforeInstall)
                         && !std::mem::replace(&mut told, true)
                     {
-                        self.tell_instructions(&mut messages).await?;
+                        self.tell_instructions().await?;
                     }
                     let prev_date = (*self.last_announced_date.get()).clone();
                     let date_ref = prev_date.as_deref().or(pinned.date.as_deref());
                     if date_ref.is_some_and(|date| date != today) {
-                        self.last_announced_date.set(Some(today.clone()));
                         let notice =
                             format!("{NOTICE_OPEN}Current UTC date is now {today}.{NOTICE_CLOSE}");
                         let content = vec![PiContent::Text { text: notice }];
-                        messages.push(PiMessage::User {
-                            content: content.clone(),
-                        });
-                        self.messages.set(messages.clone());
-                        self.commit_pi_fact(Fact::Decision(Decision::Backend(
-                            PiDecision::UserMessage { content },
-                        )))
-                        .await?;
+                        self.record_user_message(content, false).await?;
+                        self.last_announced_date.set(Some(today.clone()));
                     }
                     (pinned.system_prompt, pinned.tools, pinned.prompt_cache_key)
                 } else {
@@ -2601,11 +2287,16 @@ impl Inner {
                         date: Some(today.clone()),
                         settings: live_settings,
                     };
-                    self.pinned_template.set(Some(pinned.clone()));
-                    self.last_announced_date.set(Some(today));
-                    self.commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Template(
-                        pinned,
-                    ))))
+                    self.write(move |writer| async move {
+                        writer
+                            .commit(Fact::Decision(Decision::Backend(PiDecision::Template(
+                                pinned.clone(),
+                            ))))
+                            .await?;
+                        writer.pinned_template.set(Some(pinned));
+                        writer.last_announced_date.set(Some(today));
+                        Ok(())
+                    })
                     .await?;
                     (
                         live_prompt,
@@ -2625,15 +2316,7 @@ impl Inner {
                     break;
                 };
                 let content = prompt_to_contents(&mut steer.prompt).await;
-                self.commit_input(
-                    PiDecision::UserMessage {
-                        content: content.clone(),
-                    },
-                    true,
-                )
-                .await?;
-                messages.push(PiMessage::User { content });
-                self.messages.set(messages.clone());
+                self.record_user_message(content, true).await?;
                 self.persist_checkpoint().await?;
                 self.steer_accepted(
                     &events,
@@ -2658,32 +2341,21 @@ impl Inner {
                     }),
                 );
                 let content = vec![PiContent::Text { text: reminder }];
-                messages.push(PiMessage::User {
-                    content: content.clone(),
-                });
-                self.messages.set(messages.clone());
-                self.commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::UserMessage {
-                    content,
-                })))
-                .await?;
+                self.record_user_message(content, false).await?;
             }
 
-            let est_now = estimate_model_messages_tokens(self.model_name(), &messages);
-            let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
+            let mut live = self.live(Some(&request_id_str));
             let load = ContextLoad {
-                input: est_tokens,
+                input: live.snapshot.estimated_input(self.model_name()),
                 window: self.window(),
                 trigger,
             };
-            let mut live = self.live(&mut messages, Some(&request_id_str)).await?;
             let boundary = round
                 .at_boundary(&self, &mut live, load, cancel.wait())
                 .await?;
             if boundary != AtBoundary::Unchanged
                 && let Some(pinned) = (*self.pinned_template.get()).clone()
             {
-                last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
-                last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
                 system_prompt = pinned.system_prompt;
                 specs = pinned.tools;
                 pinned_cache_key = pinned.prompt_cache_key;
@@ -2693,8 +2365,10 @@ impl Inner {
                 break Err(NanocodeError::TurnCancelled);
             }
             if !std::mem::replace(&mut told, true) {
-                self.tell_instructions(&mut messages).await?;
+                self.tell_instructions().await?;
             }
+            let request_history = self.history.get();
+            self.check_turn()?;
             let thinking = self.thinking();
             let model_started = nanocode_platform::now();
             let model_result = {
@@ -2702,7 +2376,7 @@ impl Inner {
                 let model_fut = self.call_model(
                     ModelRequest {
                         system_prompt: &system_prompt,
-                        messages: &messages,
+                        messages: request_history.messages(),
                         specs: &specs,
                         thinking,
                         session_id_override: pinned_cache_key.as_deref(),
@@ -2739,10 +2413,8 @@ impl Inner {
                     if auto_compact
                         && ProviderFailure::get(&error).is_some_and(ProviderFailure::overflow)
                     {
-                        let mut live = self.live(&mut messages, Some(&request_id_str)).await?;
+                        let mut live = self.live(Some(&request_id_str));
                         if round.overflow(&self, &mut live, cancel.wait()).await? {
-                            last_input_tokens = 0;
-                            last_est_tokens = 0;
                             continue;
                         }
                         if cancel.is_fired() {
@@ -2767,44 +2439,76 @@ impl Inner {
             let mut text = response.text();
             let has_visible_content = !text.trim().is_empty() || !tool_calls.is_empty();
 
-            let model_out_seq = match serde_json::value::to_raw_value(&response) {
-                Ok(raw) => {
-                    self.commit_pi_fact(Fact::ModelOut(ModelOut {
-                        turn: request_id_str.clone(),
-                        response: raw,
-                        content: None,
-                        duration_ns: Some(model_duration_ns),
-                        attempt: None,
-                        time_to_first_event_ns: None,
-                        time_to_first_output_ns: None,
-                        replayed: false,
-                    }))
-                    .await?
-                }
-                Err(error) => break Err(NanocodeError::InvalidRequest(error.to_string())),
-            };
-
             let is_output_truncated = stop_lower.as_deref().is_some_and(output_limit);
-            let preserve_reasoning_cut =
-                is_output_truncated && has_preservable_reasoning(&response.content, provider);
-            if !response.content.is_empty() && (has_visible_content || preserve_reasoning_cut) {
-                messages.push(PiMessage::Assistant {
+            let keep = keep_assistant(
+                &response.content,
+                Some(provider),
+                has_visible_content,
+                is_output_truncated,
+            );
+            let reported_context = response.usage.context_tokens();
+            let calibration_tokens = (reported_context > 0).then(|| {
+                let history = if crate::sim::mutated(crate::sim::Mutation::CalibrateWithNotice) {
+                    self.history.get()
+                } else {
+                    Arc::clone(&request_history)
+                };
+                crate::types::estimate_tokens(
+                    Some(self.model_name()),
+                    history.messages(),
+                    if keep { &response.content } else { &[] },
+                )
+            });
+            let model_out_seq = if self.config.fact_log.is_some() {
+                let recorded = crate::fold::RecordedResponse {
+                    response: &response,
+                    calibration_tokens,
+                };
+                let raw = serde_json::value::to_raw_value(&recorded)
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+                self.commit_pi_fact(Fact::ModelOut(ModelOut {
+                    turn: request_id_str.clone(),
+                    response: raw,
+                    content: None,
+                    duration_ns: Some(model_duration_ns),
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                    replayed: false,
+                }))
+                .await?
+            } else {
+                let assistant = keep.then(|| PiMessage::Assistant {
                     content: response.content.clone(),
                     model: response.reported_model.clone(),
                     provider: Some(provider),
                 });
-                self.messages.set(messages.clone());
+                self.local_update(move |local| {
+                    local.messages.extend(assistant);
+                    if let Some(estimate) = calibration_tokens {
+                        local.last_input_tokens = reported_context;
+                        local.last_est_tokens = estimate;
+                    }
+                })
+                .await?;
+                None
+            };
+            if keep {
+                if crate::sim::mutated(crate::sim::Mutation::TurnOverwritesLiveNotice)
+                    && let Some(mut committed) = self.history.get().fold().cloned()
+                    && let Some(assistant @ PiMessage::Assistant { .. }) =
+                        committed.state().messages.last().cloned()
+                {
+                    let mut stale = request_history.messages().to_vec();
+                    stale.push(assistant);
+                    committed.state_mut().messages = stale;
+                    self.history.set(History::Gate(Box::new(committed)));
+                }
                 self.persist_checkpoint().await?;
             }
-
-            let reported_context = response.usage.context_tokens();
-            if reported_context > 0 {
-                last_input_tokens = reported_context;
-                last_est_tokens = estimate_model_messages_tokens(self.model_name(), &messages);
-                self.last_input_tokens
-                    .store(last_input_tokens, Ordering::Release);
-                self.last_est_tokens
-                    .store(last_est_tokens, Ordering::Release);
+            if let Some((published, release)) = crate::sim::take_output_hold() {
+                published.fire();
+                release.wait().await;
             }
 
             if tool_calls.is_empty() {
@@ -2835,14 +2539,7 @@ impl Inner {
                     let nudge = vec![PiContent::Text {
                         text: recovery_prompt.to_owned(),
                     }];
-                    messages.push(PiMessage::User {
-                        content: nudge.clone(),
-                    });
-                    self.messages.set(messages.clone());
-                    self.commit_pi_fact(Fact::Decision(Decision::Backend(
-                        PiDecision::UserMessage { content: nudge },
-                    )))
-                    .await?;
+                    self.record_user_message(nudge, false).await?;
                     continue;
                 } else if !ending && text.trim().is_empty() {
                     break Err(NanocodeError::InvalidRequest(EMPTY_RESPONSE.into()));
@@ -2866,7 +2563,7 @@ impl Inner {
             let mut extract_block_idx: u32 = 0;
             let mut header = nanocode_tool_host::context_steps::for_session(
                 &self.config.session_context.settings,
-                self.steps.get().context_step,
+                self.history.get().steps().context_step,
                 response.usage.total_input_tokens(),
                 self.config
                     .context_window
@@ -2913,6 +2610,7 @@ impl Inner {
                     );
                 }
 
+                self.check_turn()?;
                 let model_name = self.model_name();
                 let session_id = &self.config.session_id;
                 let root_session_id = &self.config.lineage.root_session_id;
@@ -2985,7 +2683,6 @@ impl Inner {
                 let batch_results = self.interrupt_due_steers(batch_results).await;
 
                 let mut batch_cancelled = false;
-                let batch_start = messages.len();
                 for (idx, result) in batch.clone().zip(batch_results) {
                     let call = &tool_calls[idx];
                     let (result, tool_duration_ns) = result;
@@ -2994,7 +2691,7 @@ impl Inner {
                         let cancelled_content = vec![PiContent::Text {
                             text: OpenToolCalls::INTERRUPTED.to_owned(),
                         }];
-                        if self.life() == OPEN {
+                        if self.life() == OPEN && self.config.fact_log.is_some() {
                             let output_raw = serde_json::value::to_raw_value(&json!({
                                 "tool_name": call.name,
                                 "content": cancelled_content,
@@ -3011,13 +2708,18 @@ impl Inner {
                                 structured_result: None,
                             }))
                             .await?;
+                        } else if self.config.fact_log.is_none() {
+                            self.insert_tool_result(
+                                PiMessage::ToolResult {
+                                    tool_call_id: call.id.clone(),
+                                    tool_name: call.name.clone(),
+                                    content: cancelled_content,
+                                    is_error: true,
+                                },
+                                None,
+                            )
+                            .await?;
                         }
-                        messages.push(PiMessage::ToolResult {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            content: cancelled_content,
-                            is_error: true,
-                        });
                         continue;
                     };
 
@@ -3074,41 +2776,41 @@ impl Inner {
                             structured_result: None,
                         }))
                         .await?;
-                    }
-                    if let Some(header) = header.take() {
-                        if self.config.fact_log.is_some() {
+                        if let Some(header) = header.take() {
                             self.commit_pi_fact(Fact::Decision(Decision::Backend(
                                 PiDecision::ContextPrefix {
                                     call_id: call.id.clone(),
-                                    header: header.clone(),
+                                    header,
                                 },
                             )))
                             .await?;
                         }
-                        crate::fold::prepend_context(&mut result_content, &header);
-                        self.steps.update(|steps| steps.context_step = header.step);
+                    } else {
+                        if let Some(header) = &header {
+                            crate::fold::prepend_context(&mut result_content, header);
+                        }
+                        self.insert_tool_result(
+                            PiMessage::ToolResult {
+                                tool_call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                content: result_content,
+                                is_error,
+                            },
+                            header.take().map(|header| header.step),
+                        )
+                        .await?;
                     }
-                    messages.push(PiMessage::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content: result_content,
-                        is_error,
-                    });
                 }
-                self.messages.update(|current| {
-                    let end = before_trailing_users(current);
-                    current.splice(end..end, messages[batch_start..].iter().cloned());
-                });
                 if batch_cancelled {
                     cancelled_at = Some(batch.end);
                     break;
                 }
             }
-            self.messages.read(|current| {
-                messages.extend_from_slice(&current[before_trailing_users(current)..]);
-            });
-            self.acknowledge_input().await?;
-            self.persist_checkpoint().await?;
+            self.write(|writer| async move {
+                writer.acknowledge().await?;
+                writer.persist().await
+            })
+            .await?;
 
             if cancelled_at.is_none() {
                 if round_all_errors && !round_error_sig.is_empty() {
@@ -3132,7 +2834,6 @@ impl Inner {
 
             if let Some(from_idx) = cancelled_at {
                 self.close_unfinished_calls(
-                    &mut messages,
                     &tool_calls[from_idx..],
                     self.life() == OPEN,
                     "Tool call cancelled before dispatch.",
@@ -3146,36 +2847,22 @@ impl Inner {
             || (matches!(outcome, Err(NanocodeError::TurnCancelled))
                 && cancel.is_fired()
                 && self.life() == OPEN);
-        if finished {
-            self.commit_pi_fact(Fact::Decision(Decision::Backend(
-                PiDecision::TurnFinished {
-                    request_id: request_id_str.clone(),
-                },
-            )))
-            .await?;
-        }
-        let completed = (finished
-            && (outcome.is_ok()
-                || !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable))
-            && self.config.fact_log.is_none())
-        .then_some(messages.len());
-        self.messages.set(messages);
-        self.persist_checkpoint_with(completed, None).await?;
-        if let Some(len) = completed {
-            self.steps
-                .update(|steps| steps.completed_context_step = steps.context_step);
-            self.local_completed.set(Some(ForkBoundary::Prefix(len)));
-        }
-
-        outcome
+        Ok(TurnEnd {
+            request_id: request_id_str,
+            outcome,
+            finished,
+        })
     }
 
     fn ending_after_tools(&self) -> bool {
         if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored) {
             return false;
         }
-        self.active
-            .read(|active| active.as_ref().is_some_and(|turn| turn.ending))
+        self.active.read(|active| {
+            active
+                .as_ref()
+                .is_some_and(|turn| matches!(turn.progress, TurnProgress::Ending))
+        })
     }
 
     fn next_steer(&self) -> Option<PendingSteer> {
@@ -3183,6 +2870,17 @@ impl Inner {
             let steers = &mut active.as_mut()?.steers;
             (!steers.is_empty()).then(|| steers.remove(0))
         })
+    }
+
+    fn mark_ending(&self, key: Option<u64>) {
+        self.active.update(|active| {
+            if let Some(turn) = active.as_mut()
+                && key.is_none_or(|key| turn.key == key)
+                && matches!(turn.progress, TurnProgress::Running)
+            {
+                turn.progress = TurnProgress::Ending;
+            }
+        });
     }
 
     fn end_turn(&self) {
@@ -3201,7 +2899,9 @@ impl Inner {
             let turn = active
                 .as_mut()
                 .filter(|turn| {
-                    key.is_none_or(|id| turn.key == id) && !turn.cancel.is_fired() && !turn.ending
+                    key.is_none_or(|id| turn.key == id)
+                        && !turn.cancel.is_fired()
+                        && matches!(turn.progress, TurnProgress::Running)
                 })
                 .ok_or(NanocodeError::TurnNotSteerable)?;
             turn.steers.push(steer.clone());
@@ -3283,9 +2983,15 @@ impl Inner {
         });
     }
 
-    async fn admit_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<BackendTurn> {
+    async fn admit_turn(
+        self: Arc<Self>,
+        prompt: BackendPrompt,
+        close: Option<TurnClose>,
+    ) -> Result<BackendTurn> {
         let begun = prompt.begun.clone();
-        let (turn, pending) = Arc::clone(&self).start_turn(prompt)?;
+        let close =
+            close.filter(|_| !crate::sim::mutated(crate::sim::Mutation::CloseOutsideWriter));
+        let (turn, pending) = Arc::clone(&self).start_turn(prompt, close)?;
         let mut guard = StartGuard(pending.is_some().then_some(self.as_ref()));
         if let Some(active) = pending {
             if let Some(begun) = begun {
@@ -3301,6 +3007,7 @@ impl Inner {
     fn start_turn(
         self: Arc<Self>,
         prompt: BackendPrompt,
+        close: Option<TurnClose>,
     ) -> Result<(BackendTurn, Option<ActiveTurn>)> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
@@ -3372,7 +3079,7 @@ impl Inner {
             steers: Vec::new(),
             key: prompt.key.0,
             cancel: Arc::clone(&cancel),
-            ending: false,
+            progress: TurnProgress::Running,
         };
         let request_id = prompt.request_id.clone();
         let fut = async move {
@@ -3382,10 +3089,7 @@ impl Inner {
                     return std::future::pending().await;
                 }
             }
-            let outcome = Arc::clone(&self).run_turn(prompt, cancel).await;
-            self.end_turn();
-            self.occupant.send_replace(Occupant::Idle);
-            outcome
+            self.run_turn(prompt, cancel, close).await
         };
         Ok((
             BackendTurn {
@@ -3422,11 +3126,7 @@ impl PreparedCompaction for Inner {
         let plan = plan_compaction_split(closed, DEFAULT_KEEP_RECENT_TOKENS)?;
         Some(Captured {
             cut: self.cut(live, plan.split_idx)?,
-            active_context_tokens: calibrated_tokens(
-                estimate_model_messages_tokens(self.model_name(), history),
-                self.last_input_tokens.load(Ordering::Acquire),
-                self.last_est_tokens.load(Ordering::Acquire),
-            ),
+            active_context_tokens: live.snapshot.estimated_input(self.model_name()),
             snapshot: Snapshot {
                 messages: closed[..plan.split_idx].to_vec(),
                 plan,
@@ -3443,8 +3143,7 @@ impl PreparedCompaction for Inner {
             if idle.is_some() {
                 self.refresh_history().await?;
             }
-            let mut messages = (*self.messages.get()).clone();
-            let live = self.live(&mut messages, None).await?;
+            let live = self.live(None);
             Ok(self.capture(&live))
         })
     }
@@ -3500,13 +3199,13 @@ impl PreparedCompaction for Inner {
             }
             let host_binding = self.replace(live, cut, &summary, Some(installed)).await?;
             let model = self.model_name();
-            let tail = &live.messages[1..];
+            let tail = &live.history()[1..];
             Ok(CompactionInstalled {
                 tail: CompactionTail {
                     items: tail.len() as u64,
                     tokens: estimate_model_messages_tokens(model, tail),
                 },
-                input_tokens: estimate_model_messages_tokens(model, live.messages),
+                input_tokens: estimate_model_messages_tokens(model, live.history()),
                 content: CompactionContent::Summary(Some(summary)),
                 host_binding,
                 refusal_fallback: None,
@@ -3534,7 +3233,12 @@ fn spawned(turn: BackendTurn) -> BackendTurn {
     let BackendTurn { request_id, result } = turn;
     let (finished, outcome) = nanocode_sync::oneshot::channel();
     nanocode_platform::spawn(async move {
-        let _ = finished.send(result.await);
+        let result = result.await;
+        if let Some((ready, release)) = crate::sim::take_delivery_hold() {
+            ready.fire();
+            release.wait().await;
+        }
+        let _ = finished.send(result);
     });
     BackendTurn {
         request_id,
@@ -3569,11 +3273,27 @@ impl LifecycleBackend for Driver {
     }
 
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.admit_turn(prompt).await })
+        self.submit_with_close(prompt, None)
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
+        self.route_with_close(prompt, None)
+    }
+
+    fn submit_with_close(
+        &self,
+        prompt: BackendPrompt,
+        close: Option<TurnClose>,
+    ) -> BackendFuture<Result<BackendTurn>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.admit_turn(prompt, close).await })
+    }
+
+    fn route_with_close(
+        &self,
+        prompt: BackendPrompt,
+        close: Option<TurnClose>,
+    ) -> BackendFuture<Result<BackendPromptRoute>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             if inner.life() != OPEN {
@@ -3594,7 +3314,7 @@ impl LifecycleBackend for Driver {
                 return Ok(BackendPromptRoute::Steered);
             }
             inner
-                .admit_turn(prompt)
+                .admit_turn(prompt, close)
                 .await
                 .map(BackendPromptRoute::Started)
         })
@@ -3698,11 +3418,7 @@ impl LifecycleBackend for Driver {
     fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            inner.active.update(|active| {
-                if let Some(turn) = active.as_mut().filter(|turn| turn.key == key.0) {
-                    turn.ending = true;
-                }
-            });
+            inner.mark_ending(Some(key.0));
             Ok(())
         })
     }
@@ -3747,11 +3463,13 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             inner
-                .commit_standalone_pi_decision(PiDecision::Settings { thinking })
-                .await?;
-            inner.thinking.set(thinking);
-            let _ = inner.persist_checkpoint().await;
-            Ok(())
+                .write(move |writer| async move {
+                    writer.standalone(PiDecision::Settings { thinking }).await?;
+                    writer.thinking.set(thinking);
+                    let _ = writer.persist().await;
+                    Ok(())
+                })
+                .await
         })
     }
 
@@ -3776,11 +3494,7 @@ impl LifecycleBackend for Driver {
             Ok(ContextBudget {
                 window: inner.window(),
                 trigger: inner.compaction_trigger(),
-                estimated_input: calibrated_tokens(
-                    estimate_model_messages_tokens(inner.model_name(), &inner.messages.get()),
-                    inner.last_input_tokens.load(Ordering::Acquire),
-                    inner.last_est_tokens.load(Ordering::Acquire),
-                ),
+                estimated_input: inner.history.get().estimated_input(inner.model_name()),
             })
         })
     }
@@ -3798,14 +3512,14 @@ impl LifecycleBackend for Driver {
     }
 
     fn transcript(&self) -> BackendFuture<Result<Vec<PromptMessage>>> {
-        let msgs = (*self.inner.messages.get()).clone();
-        Box::pin(async move { Ok(prompt_messages(&msgs)) })
+        let snapshot = self.inner.history.get();
+        Box::pin(async move { Ok(prompt_messages(snapshot.messages())) })
     }
 
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            inner.append_message(vec![PiContent::Text { text }]).await?;
+            inner.append_message(text, None).await?;
             Ok(AgentSessionContext::from_backend(
                 inner.config.workspace.to_string_lossy().into_owned(),
                 Vec::new(),
@@ -3818,30 +3532,8 @@ impl LifecycleBackend for Driver {
         text: String,
         prefix: Option<String>,
     ) -> BackendFuture<Result<bool>> {
-        let known = prefix.is_some_and(|prefix| {
-            self.inner.messages.read(|messages| {
-                messages
-                    .iter()
-                    .rev()
-                    .find_map(|message| match message {
-                        PiMessage::User { content } => {
-                            content.iter().rev().find_map(|part| match part {
-                                PiContent::Text { text } if text.starts_with(&prefix) => {
-                                    Some(text.as_str())
-                                }
-                                _ => None,
-                            })
-                        }
-                        _ => None,
-                    })
-                    .is_some_and(|latest| latest.ends_with(&text))
-            })
-        });
-        if known {
-            return Box::pin(async { Ok(false) });
-        }
-        let appended = self.append_developer_message(text);
-        Box::pin(async move { appended.await.map(|_| true) })
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.append_message(text, prefix).await })
     }
 
     fn context(&self) -> BackendFuture<Result<AgentSessionContext>> {
@@ -3882,7 +3574,16 @@ impl LifecycleBackend for Driver {
                 active.cancel.fire();
             }
             if let Some(ticket) = ticket {
-                ticket.receipt().await;
+                if crate::sim::mutated(crate::sim::Mutation::ShutdownHoldsWriter) {
+                    inner
+                        .write(move |_| async move {
+                            ticket.receipt().await;
+                            Ok(())
+                        })
+                        .await?;
+                } else {
+                    ticket.receipt().await;
+                }
             }
             let _ = inner.persist_checkpoint().await;
             inner.life.store(STOPPED, Ordering::Release);

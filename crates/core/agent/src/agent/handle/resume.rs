@@ -12,13 +12,24 @@ pub(super) struct AdmitError {
     pub(super) failed: Option<Arc<dyn LifecycleBackend>>,
 }
 
+enum ResumeError {
+    Turn(NanocodeError),
+    Close(NanocodeError),
+}
+
+impl From<NanocodeError> for ResumeError {
+    fn from(error: NanocodeError) -> Self {
+        Self::Turn(error)
+    }
+}
+
 #[inline(never)]
-pub(super) fn resume_turn<'a>(
+fn resume_turn<'a>(
     this: &'a Agent,
     id: String,
     input: serde_json::Value,
     in_heal: bool,
-) -> HandleFuture<'a, Result<()>> {
+) -> HandleFuture<'a, std::result::Result<(), ResumeError>> {
     Box::pin(async move {
         let prompt = this.backend.decode_durable_prompt(input)?;
         let claim = this.claim_request(&id).await;
@@ -30,7 +41,7 @@ pub(super) fn resume_turn<'a>(
         if let (Some(shared), Some((target, _))) = (&this.owned, &pinned)
             && ((!in_heal && shared.is_healing()) || !Arc::ptr_eq(&shared.backend(), target))
         {
-            return Err(NanocodeError::AgentStopped);
+            return Err(NanocodeError::AgentStopped.into());
         }
         let attempt_turns =
             this.attempt_turns(pinned.as_ref().and_then(|(_, turns)| turns.as_ref()));
@@ -42,7 +53,7 @@ pub(super) fn resume_turn<'a>(
             {
                 None
             }
-            Some(turns) => match super::begun(turns, &id, &prompt, false).await? {
+            Some(turns) => match super::begun(turns, &id, &prompt, false, None).await? {
                 super::Begun::Run(turn) => Some(turn),
                 super::Begun::AlreadyFinished(_) => return Ok(()),
             },
@@ -51,7 +62,7 @@ pub(super) fn resume_turn<'a>(
         if let (Some(shared), Some((target, _))) = (&this.owned, &pinned)
             && ((!in_heal && shared.is_healing()) || !Arc::ptr_eq(&shared.backend(), target))
         {
-            return Err(NanocodeError::AgentStopped);
+            return Err(NanocodeError::AgentStopped.into());
         }
         let (events, _turn_events) = this.events.mirrored_channel();
         let events = events.with_turn_id(id.clone());
@@ -65,14 +76,19 @@ pub(super) fn resume_turn<'a>(
             events,
             begun,
         };
+        let close = durable.as_ref().map(TurnClose::new);
         let submitted = match (&this.owned, &pinned) {
-            (Some(shared), Some((target, _))) => shared.submit_on(target, backend_prompt).await,
-            _ => this.backend.submit(backend_prompt).await,
+            (Some(shared), Some((target, _))) => {
+                shared.submit_on(target, backend_prompt, close).await
+            }
+            _ => this.backend.submit_with_close(backend_prompt, close).await,
         };
         let turn = match submitted {
             Ok(turn) => turn,
             Err(error) => {
-                return Err(super::refused(durable.as_deref(), &this.requests, error).await);
+                return Err(super::refused(durable.as_deref(), &this.requests, error)
+                    .await
+                    .into());
             }
         };
         if let Some(logged) = &durable
@@ -80,22 +96,23 @@ pub(super) fn resume_turn<'a>(
                 super::super::backend::sim::Mutation::ResumedBeforeClose,
             )
         {
-            let logged = Arc::clone(logged);
+            let closing = Arc::clone(logged);
             return super::tracked(
                 Some(claim),
                 None,
                 Box::pin(async move {
-                    let result = turn.result.await;
-                    let ending = super::turn_ending(&result);
-                    let unfinished = ending.is_none();
-                    logged.end(ending).await?;
-                    match unfinished {
-                        true => result.map(drop),
-                        false => Ok(()),
+                    let mut result = turn.result.await;
+                    match closing.settle(&mut result).await? {
+                        true => Ok(()),
+                        false => result.map(drop),
                     }
                 }),
             )
-            .await;
+            .await
+            .map_err(|error| match logged.backend_close.get() {
+                Some(BackendClose::Failed) => ResumeError::Close(error),
+                _ => ResumeError::Turn(error),
+            });
         }
         drop(this.finishing(durable, None, Some(claim), None, turn.result));
         Ok(())
@@ -162,12 +179,12 @@ pub(super) fn resume_turns<'a>(
                 None => (turns, Vec::new()),
             };
         for (index, (id, input)) in resumed.iter().enumerate() {
-            match this.resume_turn(id.clone(), input.clone(), in_heal).await {
+            match resume_turn(this, id.clone(), input.clone(), in_heal).await {
                 Ok(()) => {}
-                Err(error)
+                Err(ResumeError::Turn(error))
                     if error.execution_policy_disposition()
                         == Some(crate::ExecutionPolicyDisposition::Retry) => {}
-                Err(error) => {
+                Err(ResumeError::Turn(error) | ResumeError::Close(error)) => {
                     let mut remaining = resumed[index..].to_vec();
                     remaining.append(&mut kept);
                     return (Err(error), remaining);

@@ -1,3 +1,4 @@
+pub use super::handle::TurnClose;
 use super::*;
 
 const SIDE_QUESTION_REMINDER: &str = "<system-reminder>This is a side question from the user. You must answer this question directly in a single response.
@@ -520,6 +521,24 @@ pub mod sim {
         ReopenDetachesShutdown,
     }
 
+    std::thread_local! {
+        static ENDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub fn count_ends() {
+        ENDS.set(Some(0));
+    }
+
+    pub fn take_ends() -> Option<usize> {
+        ENDS.take()
+    }
+
+    pub(crate) fn ending() {
+        if let Some(count) = ENDS.get() {
+            ENDS.set(Some(count + 1));
+        }
+    }
+
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 
     pub fn mutate(mutation: Mutation) {
@@ -608,6 +627,22 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>>;
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>>;
+
+    fn submit_with_close(
+        &self,
+        prompt: BackendPrompt,
+        _close: Option<TurnClose>,
+    ) -> BackendFuture<Result<BackendTurn>> {
+        self.submit(prompt)
+    }
+
+    fn route_with_close(
+        &self,
+        prompt: BackendPrompt,
+        _close: Option<TurnClose>,
+    ) -> BackendFuture<Result<BackendPromptRoute>> {
+        self.route(prompt)
+    }
 
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>>;
 

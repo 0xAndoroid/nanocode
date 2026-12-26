@@ -435,7 +435,7 @@ fn automatic_and_manual_summaries_are_not_answers() {
                 assert_eq!(turn.await.unwrap().final_message, "public");
             }
             assert_eq!(
-                extract_previous_summary(&driver.inner.messages.get()[0]).as_deref(),
+                extract_previous_summary(&driver.inner.history.get().messages()[0]).as_deref(),
                 Some("private")
             );
             let mut deltas = std::iter::from_fn(|| events.try_recv())
@@ -1648,7 +1648,10 @@ fn a_notice_during_an_idle_install_stays_in_the_live_history() {
 
         let folded = fold_facts::<PiFold>(&*log).await.unwrap();
         assert_eq!(notices(&folded.state().messages), 1);
-        assert_eq!(*driver.inner.messages.get(), folded.state().messages);
+        assert_eq!(
+            driver.inner.history.get().messages(),
+            folded.state().messages
+        );
         assert!(!notice().await.unwrap());
     });
 }
@@ -1666,11 +1669,14 @@ fn a_refused_notice_is_not_live_and_a_retry_writes_it() {
         store.refuse.put(());
         let notice = || driver.append_developer_notice(NOTICE.into(), Some("Runner".into()));
         assert!(notice().await.is_err());
-        assert_eq!(notices(&driver.inner.messages.get()), 0);
+        assert_eq!(notices(driver.inner.history.get().messages()), 0);
         assert!(notice().await.unwrap());
         let folded = fold_facts::<PiFold>(&*log).await.unwrap();
         assert_eq!(notices(&folded.state().messages), 1);
-        assert_eq!(*driver.inner.messages.get(), folded.state().messages);
+        assert_eq!(
+            driver.inner.history.get().messages(),
+            folded.state().messages
+        );
     });
 }
 

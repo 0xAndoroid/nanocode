@@ -72,6 +72,50 @@ pub enum Mutation {
     TurnUnchecked,
     ToldBeforeInstall,
     TurnErrorSkipsRunFailed,
+    TurnOverwritesLiveNotice,
+    RollbackKeepsTurn,
+    CloseOutsideWriter,
+    CalibrateWithNotice,
+    StaleStartupReplay,
+    NoteDrivenByCaller,
+    AbandonedQueuedNote,
+    InstallUsesOldTail,
+    CheckpointImportSkipped,
+    SeedAfterMetadata,
+    CheckpointReadsStaleFold,
+    SaveSnapshotsEarly,
+    ShutdownHoldsWriter,
+    KeepInvisibleReasoning,
+}
+
+type OutputHold = (
+    std::sync::Arc<nanocode_sync::Signal>,
+    std::sync::Arc<nanocode_sync::Signal>,
+);
+
+std::thread_local! {
+    static NEXT_OUTPUT: std::cell::Cell<Option<OutputHold>> = const { std::cell::Cell::new(None) };
+    static NEXT_DELIVERY: std::cell::Cell<Option<OutputHold>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn hold_next_delivery() -> OutputHold {
+    let hold = OutputHold::default();
+    NEXT_DELIVERY.set(Some(hold.clone()));
+    hold
+}
+
+pub(crate) fn take_delivery_hold() -> Option<OutputHold> {
+    NEXT_DELIVERY.take()
+}
+
+pub fn hold_next_output() -> OutputHold {
+    let hold = OutputHold::default();
+    NEXT_OUTPUT.set(Some(hold.clone()));
+    hold
+}
+
+pub(crate) fn take_output_hold() -> Option<OutputHold> {
+    NEXT_OUTPUT.take()
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

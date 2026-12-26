@@ -1,7 +1,7 @@
 use super::backend::{
     BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
     ContinuationAhead, DurableTurns, LifecycleBackend, Prefetched, SteerReceiptStatus,
-    TurnAdmission, TurnEnding, TurnMarks,
+    TurnAdmission, TurnClose, TurnEnding, TurnMarks,
     sim::{Mutation, mutated},
 };
 use super::compaction::Compactions;
@@ -197,10 +197,11 @@ impl Shared {
         self: &Arc<Self>,
         target: &Arc<dyn LifecycleBackend>,
         prompt: BackendPrompt,
+        close: Option<TurnClose>,
     ) -> BackendFuture<Result<BackendTurn>> {
         let shared = Arc::clone(self);
         let target = Arc::clone(target);
-        let submitted = target.submit(prompt);
+        let submitted = target.submit_with_close(prompt, close);
         Box::pin(async move {
             shared
                 .observe_on(&target, submitted.await)
@@ -212,10 +213,11 @@ impl Shared {
         self: &Arc<Self>,
         target: &Arc<dyn LifecycleBackend>,
         prompt: BackendPrompt,
+        close: Option<TurnClose>,
     ) -> BackendFuture<Result<BackendPromptRoute>> {
         let shared = Arc::clone(self);
         let target = Arc::clone(target);
-        let routed = target.route(prompt);
+        let routed = target.route_with_close(prompt, close);
         Box::pin(async move {
             shared
                 .observe_on(&target, routed.await)
@@ -420,11 +422,11 @@ impl LifecycleBackend for Owned {
 
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let target = self.0.backend();
-        self.0.submit_on(&target, prompt)
+        self.0.submit_on(&target, prompt, None)
     }
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
         let target = self.0.backend();
-        self.0.route_on(&target, prompt)
+        self.0.route_on(&target, prompt, None)
     }
     fn is_stopped(&self) -> bool {
         self.0.life.get() != Life::Live || self.0.backend().is_stopped()

@@ -70,10 +70,11 @@ pub enum Mutation {
     TakenLogReopened,
     SendingKept,
     UnansweredFlushRefused,
+    FreshCutFenced,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 64] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -137,6 +138,7 @@ impl Mutation {
         Self::TakenLogReopened,
         Self::SendingKept,
         Self::UnansweredFlushRefused,
+        Self::FreshCutFenced,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -204,6 +206,7 @@ impl Mutation {
             Self::TakenLogReopened => "gates_taken_log_reopened",
             Self::SendingKept => "gates_sending_kept",
             Self::UnansweredFlushRefused => "gates_unanswered_flush_refused",
+            Self::FreshCutFenced => "gates_fresh_cut_fenced",
         }
     }
 }

@@ -1158,6 +1158,21 @@ default_table='
 1 canary_pi_compaction_transient_refusal_escapes canary:8 --scenario pi_compaction --mutation transient_refusal_escapes
 1 canary_pi_compaction_stopped_overflow_installs canary:16 --scenario pi_compaction --mutation stopped_overflow_installs
 1 canary_pi_compaction_turn_error_skips_run_failed canary:8 --scenario pi_compaction --mutation turn_error_skips_run_failed
+1 canary_pi_compaction_turn_overwrites_live_notice canary:8 --scenario pi_compaction --mutation turn_overwrites_live_notice
+1 canary_pi_compaction_rollback_keeps_turn canary:8 --scenario pi_compaction --mutation rollback_keeps_turn
+1 canary_pi_compaction_close_outside_writer canary:8 --scenario pi_compaction --mutation close_outside_writer
+1 canary_pi_compaction_calibrate_with_notice canary:8 --scenario pi_compaction --mutation calibrate_with_notice
+1 canary_pi_compaction_stale_startup_replay canary:8 --scenario pi_compaction --mutation stale_startup_replay
+1 canary_pi_compaction_note_driven_by_caller canary:8 --scenario pi_compaction --mutation note_driven_by_caller
+1 canary_pi_compaction_abandoned_queued_note canary:8 --scenario pi_compaction --mutation abandoned_queued_note
+1 canary_pi_compaction_install_uses_old_tail canary:8 --scenario pi_compaction --mutation install_uses_old_tail
+1 canary_pi_compaction_checkpoint_import_skipped canary:8 --scenario pi_compaction --mutation checkpoint_import_skipped
+1 canary_pi_compaction_seed_after_metadata canary:8 --scenario pi_compaction --mutation seed_after_metadata
+1 canary_pi_compaction_checkpoint_reads_stale_fold canary:8 --scenario pi_compaction --mutation checkpoint_reads_stale_fold
+1 canary_pi_compaction_save_snapshots_early canary:8 --scenario pi_compaction --mutation save_snapshots_early
+1 canary_pi_compaction_shutdown_holds_writer canary:8 --scenario pi_compaction --mutation shutdown_holds_writer
+1 canary_pi_compaction_keep_invisible_reasoning canary:8 --scenario pi_compaction --mutation keep_invisible_reasoning
+1 canary_pi_compaction_gates_fresh_cut_fenced canary:8 --scenario pi_compaction --mutation gates_fresh_cut_fenced
 1 pi_harness_tools pass --scenario pi_harness_tools
 1 canary_pi_harness_tools_harness_tools_unlisted canary:8 --scenario pi_harness_tools --mutation harness_tools_unlisted
 1 prompt_pin pass --scenario prompt_pin

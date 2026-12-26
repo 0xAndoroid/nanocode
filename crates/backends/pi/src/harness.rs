@@ -750,7 +750,7 @@ impl RuntimeBackend for PiHarness {
             let (restored_cache_retention, initial_last_request_unix_ms) =
                 if crate::sim::mutated(crate::sim::Mutation::ResumeDropsOneHourCache) {
                     (None, 0)
-                } else if let Some(folded) = initial_fold.as_ref() {
+                } else if let Some(folded) = initial_fold.as_ref().filter(|fold| fold.seq() != 0) {
                     (
                         folded.state().resolved_cache_retention(),
                         folded.state().last_request_unix_ms,
@@ -777,7 +777,7 @@ impl RuntimeBackend for PiHarness {
                     .unwrap_or(CacheRetention::Short)
             };
             let (initial_last_input_tokens, initial_last_est_tokens) =
-                if let Some(folded) = initial_fold.as_ref() {
+                if let Some(folded) = initial_fold.as_ref().filter(|fold| fold.seq() != 0) {
                     (
                         folded.state().last_input_tokens,
                         folded.state().last_est_tokens,
@@ -794,8 +794,9 @@ impl RuntimeBackend for PiHarness {
                 .or_else(|| checkpoint_payload.as_ref().map(|payload| payload.steps))
                 .unwrap_or_default();
             let initial_completed = checkpoint_payload
+                .as_ref()
                 .filter(|_| fact_log.is_none())
-                .and_then(|payload| payload.completed);
+                .and_then(|payload| payload.completed.clone());
             let empty_fact_log =
                 fact_log.is_some() && initial_fold.as_ref().is_some_and(|fold| fold.seq() == 0);
             let driver = Driver::new(DriverConfig {
@@ -840,14 +841,14 @@ impl RuntimeBackend for PiHarness {
             });
 
             if empty_fact_log {
-                driver.inner.start_format().await?;
+                driver.inner.start_history(checkpoint_payload).await?;
             }
             factory
                 .owner
                 .set(Arc::downgrade(&driver.inner))
                 .map_err(|_| NanocodeError::AgentStopped)?;
-            if forking {
-                driver.inner.seed_fork().await?;
+            if forking && !empty_fact_log {
+                driver.inner.persist_checkpoint().await?;
             }
             let agent = backend_runtime.bind(driver);
             Ok((agent, events))
