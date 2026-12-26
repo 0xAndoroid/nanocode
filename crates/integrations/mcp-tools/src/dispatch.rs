@@ -98,12 +98,16 @@ struct Listing {
 }
 
 impl ServerState {
-    fn connection(&self) -> Option<&Arc<Connection>> {
+    fn catalog(&self) -> Option<&Arc<Running>> {
         match &self.phase {
             Phase::Stopped => None,
-            Phase::Listing(listing) => listing.previous.as_ref().map(|kept| &kept.connection),
-            Phase::Ready(kept) => Some(&kept.connection),
+            Phase::Listing(listing) => listing.previous.as_ref(),
+            Phase::Ready(kept) => Some(kept),
         }
+    }
+
+    fn connection(&self) -> Option<&Arc<Connection>> {
+        self.catalog().map(|kept| &kept.connection)
     }
 
     fn running(&self) -> bool {
@@ -456,28 +460,8 @@ impl McpDispatch {
         }
         if let Some(observer) = &replacement.observer {
             for (name, catalog) in kept {
-                let observer = Arc::clone(observer);
-                let routes = Arc::clone(&routes);
-                self.shared.catalogs.send(move |state| {
-                    let Some(running) = catalog.upgrade() else {
-                        return;
-                    };
-                    if let Ok(server) = routes.server(&name)
-                        && running.fresh()
-                    {
-                        let tools = running
-                            .permitted(&server.config)
-                            .map(|entry| describe(entry))
-                            .collect::<Vec<_>>();
-                        if state.read(|state| {
-                            Arc::ptr_eq(&state.routes, &routes)
-                                && state.owns(&name, &running.connection)
-                        }) && running.fresh()
-                        {
-                            observer.observed(&name, &tools);
-                        }
-                    }
-                });
+                self.shared
+                    .reemit(name, catalog, Arc::clone(&routes), Arc::clone(observer));
             }
         }
     }
@@ -607,6 +591,44 @@ fn dispatch_definition(lines: String) -> ToolDefinition {
             "required": ["op"]
         }),
     )
+}
+
+impl Live {
+    fn reemit(
+        &self,
+        name: String,
+        catalog: Weak<Running>,
+        routes: Arc<Routes>,
+        observer: Arc<dyn McpCatalogObserver>,
+    ) {
+        self.catalogs.send(move |state| {
+            let Some(running) = catalog.upgrade() else {
+                return;
+            };
+            let Ok(server) = routes.server(&name) else {
+                return;
+            };
+            if !running.fresh() || !running.connection.available() {
+                return;
+            }
+            let tools = running
+                .permitted(&server.config)
+                .map(|entry| describe(entry))
+                .collect::<Vec<_>>();
+            if state.read(|state| {
+                Arc::ptr_eq(&state.routes, &routes)
+                    && state
+                        .servers
+                        .get(&name)
+                        .and_then(ServerState::catalog)
+                        .is_some_and(|current| Arc::ptr_eq(current, &running))
+            }) && running.connection.available()
+                && running.fresh()
+            {
+                observer.observed(&name, &tools);
+            }
+        });
+    }
 }
 
 impl State {
@@ -766,11 +788,19 @@ impl Dispatch {
         result: &Result<Arc<Running>, String>,
     ) -> bool {
         let Ok(running) = result else {
-            return self
-                .shared
-                .state
-                .try_update(|state| state.servers.get_mut(&name)?.finish(active, None))
-                .is_some();
+            let Some((observer, routes)) = self.shared.state.try_update(|state| {
+                state.servers.get_mut(&name)?.finish(active, None)?;
+                Some((state.observer.clone(), Arc::clone(&state.routes)))
+            }) else {
+                return false;
+            };
+            if !Arc::ptr_eq(&self.routes, &routes)
+                && let (Some(observer), Some(previous)) = (observer, &active.previous)
+            {
+                self.shared
+                    .reemit(name, Arc::downgrade(previous), routes, observer);
+            }
+            return true;
         };
         let listing = Arc::downgrade(active);
         let catalog = Arc::downgrade(running);
