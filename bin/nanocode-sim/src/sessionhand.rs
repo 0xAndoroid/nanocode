@@ -228,16 +228,17 @@ async fn control(stage: &Stage, session: &mut Session, machine: &Machine) -> Che
     Ok(())
 }
 
-async fn refuses(stage: &Stage, session: &mut Session, machine: &Machine) -> Checked {
+async fn fork_refuses(stage: &Stage, session: &mut Session, machine: &Machine) -> Checked {
     let marker = machine.marker();
+    let disabled = nanocode_tool_host::runtime::ToolRuntime::EXECUTION_DISABLED;
     for call in stage.calls(&marker) {
-        let (name, before) = (call.0, stage.refusals());
+        let (name, before) = (call.0, stage.last().matches(disabled).count());
         stage.next(Move::Call(call));
         stage.turn(session, "refused").await?;
         untouched(&marker, name)?;
-        require(stage.refusals() == before + 1, || {
+        require(stage.last().matches(disabled).count() == before + 1, || {
             format!(
-                "`{name}` was not refused without a hand: {}",
+                "the transient fork did not refuse `{name}`: {}",
                 stage.answer()
             )
         })?;
@@ -247,7 +248,7 @@ async fn refuses(stage: &Stage, session: &mut Session, machine: &Machine) -> Che
 
 fn untouched(marker: &std::path::Path, name: &str) -> Checked {
     require(!marker.exists(), || {
-        format!("`{name}` ran without a connected hand")
+        format!("`{name}` ran despite the execution restriction")
     })
 }
 
@@ -300,7 +301,7 @@ async fn no_tool_on_the_brain(harness: Harness, shape: Shape) -> Checked {
     detach(&mut session).await?;
     start_refused(&stage, &mut session).await?;
     let mut fork = fork(&mut session).await?;
-    refuses(&stage, &mut fork, &machine).await?;
+    fork_refuses(&stage, &mut fork, &machine).await?;
     for call in stage.calls(&machine.marker()) {
         late(&fork, fork.id(), ONE, call.clone(), &machine).await?;
         late(&session, session.id(), ONE, call, &machine).await?;
@@ -350,7 +351,7 @@ async fn no_tool_after_a_loss(harness: Harness, shape: Shape) -> Checked {
     stage.close(session).await
 }
 
-async fn fork_stays_on_its_connection(harness: Harness) -> Checked {
+async fn forks_cannot_reach_either_hand(harness: Harness) -> Checked {
     let stage = Stage::new(harness, Shape::Direct)?;
     let machine = Machine::new("machine")?;
     let hand = machine.serve(ONE).await?;
@@ -358,7 +359,18 @@ async fn fork_stays_on_its_connection(harness: Harness) -> Checked {
     stage.turn(&mut session, "first").await?;
     let with_hand = fork(&mut session).await?;
     refused(session.detach_hand().await, HandRefusal::ForkOpen)?;
-    let mut forks = vec![with_hand.id().to_owned()];
+    let executors = nanocode_embed::sim::executors(&session);
+    let inherit = |fork: &Session| {
+        let child = format!("{}-child", fork.id());
+        executors.inherit_pin(&child, fork.id());
+        child
+    };
+    let first_child = inherit(&with_hand);
+    for id in [with_hand.id(), &first_child] {
+        for call in stage.calls(&machine.marker()) {
+            late(&session, id, ONE, call, &machine).await?;
+        }
+    }
     stage.close(with_hand).await?;
     detach(&mut session).await?;
     let without = fork(&mut session).await?;
@@ -367,22 +379,18 @@ async fn fork_stays_on_its_connection(harness: Harness) -> Checked {
         session.attach_hand(second.link()).await,
         HandRefusal::ForkOpen,
     )?;
-    forks.push(without.id().to_owned());
+    let second_child = inherit(&without);
     stage.close(without).await?;
     attach(&mut session, &second).await?;
     refused(
         session.attach_hand(second.link()).await,
         HandRefusal::Connected,
     )?;
-    let executors = nanocode_embed::sim::executors(&session);
-    for fork in forks {
-        let child = format!("{fork}-child");
-        executors.inherit_pin(&child, &fork);
-        for id in [&fork, &child] {
-            for call in stage.calls(&machine.marker()) {
-                late(&session, id, TWO, call, &machine).await?;
-            }
+    for child in [first_child, second_child] {
+        for call in stage.calls(&machine.marker()) {
+            late(&session, &child, TWO, call, &machine).await?;
         }
+        executors.forget(&child);
     }
     control(&stage, &mut session, &machine).await?;
     stage.close(session).await
@@ -2141,8 +2149,8 @@ async fn check() -> Vec<String> {
                 no_tool_after_a_loss(harness, Shape::Direct).await,
             ),
             (
-                "a fork stays on its connection",
-                fork_stays_on_its_connection(harness).await,
+                "forks cannot reach either hand",
+                forks_cannot_reach_either_hand(harness).await,
             ),
             (
                 "installed after a lost hand",

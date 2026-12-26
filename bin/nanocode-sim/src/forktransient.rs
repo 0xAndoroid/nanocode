@@ -302,7 +302,35 @@ struct Ran {
     wrong: Vec<String>,
 }
 
-async fn run(backend: Backend, fork: bool) -> Result<Ran, String> {
+#[derive(Clone, Copy, Debug)]
+enum Fork {
+    Latest,
+    BeforePinnedSettings,
+}
+
+impl Fork {
+    async fn request(self, agent: &nanocode::Agent) -> Result<ForkRequest, String> {
+        let request = match self {
+            Self::Latest => ForkRequest::latest(),
+            Self::BeforePinnedSettings => {
+                let checkpoint = agent
+                    .checkpoint()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let mut old =
+                    serde_json::to_value(checkpoint).map_err(|error| error.to_string())?;
+                old["payload"]["pinned_template"]
+                    .as_object_mut()
+                    .and_then(|pin| pin.remove("settings"))
+                    .ok_or("the Gemini checkpoint had no pinned settings")?;
+                ForkRequest::at(serde_json::from_value(old).map_err(|error| error.to_string())?)
+            }
+        };
+        Ok(request.transient())
+    }
+}
+
+async fn run(backend: Backend, fork: Option<Fork>) -> Result<Ran, String> {
     let wire = Arc::new(Wire::default());
     let gates = Arc::new(MemoryGates::new());
     let facts = facts(backend, &gates);
@@ -324,10 +352,10 @@ async fn run(backend: Backend, fork: bool) -> Result<Ran, String> {
         .flush()
         .await
         .map_err(|error| format!("flush: {error}"))?;
-    if fork {
+    if let Some(fork) = fork {
         let before = Stored::take(&gates).await?;
         let (child, child_events) = agent
-            .fork(ForkRequest::latest().transient())
+            .fork(fork.request(&agent).await?)
             .await
             .map_err(|error| format!("transient fork: {error}"))?;
         drop(child_events);
@@ -464,9 +492,9 @@ fn next_request(backend: Backend, body: &str) -> Result<String, String> {
     Ok(body)
 }
 
-async fn compare(backend: Backend) -> Result<(Vec<String>, usize), String> {
-    let control = run(backend, false).await?;
-    let forked = run(backend, true).await?;
+async fn compare(backend: Backend, fork: Fork) -> Result<(Vec<String>, usize), String> {
+    let control = run(backend, None).await?;
+    let forked = run(backend, Some(fork)).await?;
     let mut wrong = forked.wrong;
     let [first, side, second] = forked.bodies.as_slice() else {
         return Err(format!("forked run sent {} requests", forked.bodies.len()));
@@ -526,9 +554,9 @@ async fn compare(backend: Backend) -> Result<(Vec<String>, usize), String> {
     Ok((wrong, control.bodies.len() + forked.bodies.len()))
 }
 
-fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<usize, String> {
-    let label = format!("fork_transient {backend:?}");
-    match epoch(seed, clock, &label, compare(backend)) {
+fn case(seed: u64, clock: &Arc<Clock>, backend: Backend, fork: Fork) -> Result<usize, String> {
+    let label = format!("fork_transient {backend:?} {fork:?}");
+    match epoch(seed, clock, &label, compare(backend, fork)) {
         (Ended::Finished, Some(Ok((wrong, requests)))) if wrong.is_empty() => Ok(requests),
         (Ended::Finished, Some(Ok((wrong, _)))) => Err(format!("{label}: {}", wrong.join("; "))),
         (Ended::Finished, Some(Err(error))) => Err(format!("{label}: {error}")),
@@ -546,14 +574,15 @@ pub(crate) fn run_checks(
     let mut stats = ForkTransientStats::default();
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    for backend in [
-        Backend::Claude,
-        Backend::Codex,
-        Backend::Gemini,
-        Backend::Pi,
+    for (backend, fork) in [
+        (Backend::Claude, Fork::Latest),
+        (Backend::Codex, Fork::Latest),
+        (Backend::Gemini, Fork::Latest),
+        (Backend::Gemini, Fork::BeforePinnedSettings),
+        (Backend::Pi, Fork::Latest),
     ] {
         stats.cases += 1;
-        match case(seed, &clock, backend) {
+        match case(seed, &clock, backend, fork) {
             Ok(requests) => {
                 stats.forks += 1;
                 stats.requests += requests as u64;

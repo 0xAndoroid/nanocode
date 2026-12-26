@@ -920,24 +920,26 @@ async fn edited_open(harness: &Harness<'_>, ran: &mut Ran) -> Result<(), String>
         .reopen()
         .await
         .map_err(|error| format!("reopen after a told edit: {error}"))?;
-    let (child, events) = open
-        .agent
-        .fork(ForkRequest::latest().transient())
-        .await
-        .map_err(|error| format!("fork after a reopen in place: {error}"))?;
-    drop(events);
-    let sent = open.ask(&child, 12).await?;
-    expect(
-        "a fork after a reopen in place",
-        &sent,
-        &first,
-        FIFTH_MARK,
-        [5, 4, 1],
-    );
-    child
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown the second fork: {error}"))?;
+    for (what, request) in [
+        (
+            "a transient fork after reopen",
+            ForkRequest::latest().transient(),
+        ),
+        ("an ordinary fork after reopen", ForkRequest::latest()),
+    ] {
+        let (child, events) = open
+            .agent
+            .fork(request)
+            .await
+            .map_err(|error| format!("{what}: {error}"))?;
+        drop(events);
+        let sent = open.ask(&child, 12).await?;
+        expect(what, &sent, &first, FIFTH_MARK, [5, 4, 1]);
+        child
+            .shutdown()
+            .await
+            .map_err(|error| format!("shutdown {what}: {error}"))?;
+    }
     let calls = harness.wire.calls();
     open.host.fail(true);
     if open.ask(&open.agent, 14).await.is_ok() {
