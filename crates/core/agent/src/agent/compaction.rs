@@ -688,6 +688,11 @@ pub enum AtBoundary {
     Installed,
 }
 
+pub enum OverflowPhase {
+    Pending,
+    Installable(CompactionId),
+}
+
 pub struct Compactor<B: PreparedCompaction> {
     session_id: String,
     events: AgentEventPublisher,
@@ -815,6 +820,25 @@ impl<B: PreparedCompaction> Compactor<B> {
 
     pub fn is_ready(&self) -> bool {
         self.ready().is_some()
+    }
+
+    pub fn overflow_phase(&self) -> Option<OverflowPhase> {
+        self.standing.read(|standing| {
+            let state = match &standing.phase {
+                Phase::Preparing(ticket) | Phase::Ready(ticket, _) => &ticket.state,
+                Phase::Idle | Phase::Installing(_) => return None,
+            };
+            if standing.closed.is_some() || state.trigger != CompactionTrigger::Overflow {
+                return None;
+            }
+            if matches!(standing.phase, Phase::Ready(..)) && state.installable() {
+                Some(OverflowPhase::Installable(state.id.clone()))
+            } else if state.stopped() {
+                None
+            } else {
+                Some(OverflowPhase::Pending)
+            }
+        })
     }
 
     pub fn never_compacts(&self) -> bool {

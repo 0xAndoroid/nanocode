@@ -12,7 +12,6 @@ use std::{
 
 use nanocode::{
     Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, PromptRoute, Thinking, Tools, Turn,
-    TurnControl,
     codex::Model,
     compaction::{
         CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket, Stale,
@@ -29,10 +28,10 @@ use nanocode_backend_codex::client::auth::{
     OpenAiAuth, OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthMode, OpenAiAuthSnapshot,
     OpenAiAuthSource,
 };
-use nanocode_durability_core::{FactLog, Folded};
+use nanocode_durability_core::{FactLog, Folded, StoreError};
 use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
-use nanocode_sync::{Atom, Slot};
+use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
@@ -159,6 +158,10 @@ mutations! {
     RenderHoldsDriver => "render_holds_driver", codex;
     RetriedTurnCounted => "retried_turn_counted", codex;
     RefusedTurnCounted => "refused_turn_counted", codex;
+    RejectedStartBlocksInstall => "rejected_start_blocks_install", codex;
+    OverflowPassesCancel => "overflow_passes_cancel", codex;
+    OverflowDrainsRefills => "overflow_drains_refills", codex;
+    InstallKeepsSettling => "install_keeps_settling", codex;
     InstallDropsPrompt => "install_drops_prompt", codex;
     RoutedPromptUnordered => "routed_prompt_unordered", codex;
     UnresolvedKeepsDriver => "unresolved_keeps_driver", codex;
@@ -243,7 +246,6 @@ struct Wire {
     summaries: Atom<Vec<Sent>>,
     summary: Atom<SummaryReply>,
     held_summary: AtomicU64,
-    stop: Slot<TurnControl>,
     input: AtomicU64,
     overflows: AtomicU64,
     batches: AtomicU64,
@@ -310,9 +312,6 @@ impl Wire {
             summaries.len() as u64 - 1
         });
         until(|| self.held_summary.load(Ordering::Acquire) != index).await;
-        if let Some(turn) = self.stop.take() {
-            crate::mocks::stop(turn);
-        }
         let text = format!("{SUMMARY}-{index}");
         let compacted = |content: &str| json!({"type": "compaction", "id": format!("cmp_{index}"), "encrypted_content": content});
         let item = match *self.summary.get() {
@@ -622,6 +621,7 @@ struct Open {
     window: Option<u64>,
     store: bool,
     durable_execution: bool,
+    acknowledge_started: bool,
     staged_polls: usize,
 }
 
@@ -637,6 +637,7 @@ impl Default for Open {
             window: None,
             store: false,
             durable_execution: false,
+            acknowledge_started: false,
             staged_polls: 0,
         }
     }
@@ -703,6 +704,11 @@ impl Session {
                 nanocode_durability::MemoryStore::new().map_err(failed("durable store"))?,
             ),
             false => builder.gates(Arc::clone(&facts)),
+        };
+        let builder = if open.acknowledge_started {
+            builder.acknowledge_started_turns()
+        } else {
+            builder
         };
         let runtime = builder
             .runner_management(false)
@@ -2843,6 +2849,27 @@ async fn queued_beside_install() -> Result<(), String> {
     Ok(())
 }
 
+async fn ready_after_rejected_start() -> Result<(), String> {
+    let session = Session::started(Open {
+        acknowledge_started: true,
+        ..Open::default()
+    })
+    .await?;
+    let ticket = session.begin_held().await?;
+    session.gates.refuse_next_append();
+    let rejected = session.prompt("mark-rejected", "mark-rejected").await?;
+    if !matches!(
+        rejected.result().await,
+        Err(NanocodeError::Backend { source, .. })
+            if matches!(source.downcast_ref(), Some(StoreError::NotCommitted(_)))
+    ) {
+        return Err("the prompt write was not refused".to_owned());
+    }
+    session.wire.release_summary();
+    installed(&*ticket.receipt().await)?;
+    session.close().await
+}
+
 async fn ready_behind_failed_turn() -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
     let ticket = session.begin_held().await?;
@@ -3571,6 +3598,9 @@ const CASES: &[Case] = &[
     }),
     ("queued beside an install in a turn", || {
         Box::pin(queued_beside_install())
+    }),
+    ("ready after a rejected start", || {
+        Box::pin(ready_after_rejected_start())
     }),
     ("ready behind a failed turn", || {
         Box::pin(ready_behind_failed_turn())

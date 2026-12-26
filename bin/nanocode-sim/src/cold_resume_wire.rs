@@ -200,6 +200,8 @@ pub(crate) struct MeteredGates {
     pace: std::time::Duration,
     crashes: Atom<Vec<Arc<MemoryGates>>>,
     unanswered: AtomicBool,
+    refuse_next: AtomicBool,
+    on_cut: nanocode_sync::Slot<Box<dyn FnOnce() + Send>>,
     compacted: nanocode_sync::Slot<MemoryGates>,
     open_live_calls: AtomicU64,
     snapshot_hits: AtomicU64,
@@ -224,6 +226,8 @@ impl MeteredGates {
             pace,
             crashes: Atom::default(),
             unanswered: AtomicBool::new(false),
+            refuse_next: AtomicBool::new(false),
+            on_cut: nanocode_sync::Slot::default(),
             compacted: nanocode_sync::Slot::default(),
             open_live_calls: AtomicU64::new(0),
             snapshot_hits: AtomicU64::new(0),
@@ -241,6 +245,14 @@ impl MeteredGates {
 
     pub(crate) fn copied(&self) -> MemoryGates {
         self.inner.copied()
+    }
+
+    pub(crate) fn on_cut(&self, run: impl FnOnce() + Send + 'static) {
+        assert!(self.on_cut.put(Box::new(run)).is_none());
+    }
+
+    pub(crate) fn refuse_next_append(&self) {
+        self.refuse_next.store(true, Ordering::Release);
     }
 
     pub(crate) fn stop_answering(&self) {
@@ -360,8 +372,18 @@ impl GateStore for MeteredGates {
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
+            if gate.header.kind == nanocode_gatelog::Kind::Compaction
+                && let Some(run) = self.on_cut.take()
+            {
+                run();
+            }
             if !self.pace.is_zero() {
                 nanocode_platform::sleep(self.pace).await;
+            }
+            if self.refuse_next.swap(false, Ordering::AcqRel) {
+                return Err(GateError::Backend(StoreError::NotCommitted(
+                    "the simulated store refused the gate".to_owned(),
+                )));
             }
             let next = self.inner.append(session, head, gate).await?;
             if !self.pace.is_zero() {

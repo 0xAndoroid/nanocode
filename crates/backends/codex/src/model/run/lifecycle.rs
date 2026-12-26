@@ -139,7 +139,7 @@ impl ModelRun {
                     .await?,
             ),
         }
-        self.release_interrupt()
+        self.check_interrupt()
     }
 
     pub(super) async fn compact_refused(
@@ -157,7 +157,7 @@ impl ModelRun {
             refused: Some(index),
         };
         let installed = round.overflow(&compactions, &mut live, stopped).await?;
-        self.release_interrupt()?;
+        self.check_interrupt()?;
         Ok(installed)
     }
 
@@ -169,11 +169,10 @@ impl ModelRun {
         })
     }
 
-    fn release_interrupt(&self) -> Result<()> {
+    fn check_interrupt(&self) -> Result<()> {
         if *self.interrupt.get() == Interrupt::Latched {
             return Err(NanocodeError::TurnCancelled);
         }
-        self.interrupt.set(Interrupt::Enabled);
         Ok(())
     }
 
@@ -286,7 +285,6 @@ impl ModelRun {
             turns,
             ..
         } = install;
-        self.interrupt.set(Interrupt::Settling);
         if let Some(idle) = idle {
             self.execution_steps = idle.execution.steps(installed.id.as_str());
             session.factory = session.factory.for_logical_turn(idle.logical_turn);

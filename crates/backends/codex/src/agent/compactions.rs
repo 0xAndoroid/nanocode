@@ -5,8 +5,9 @@ use crate::model::run::{CompactionSnapshot, LiveHistory, Summary};
 use nanocode_agent_core::{
     backend::BackendFuture,
     compaction::{
-        Captured, CompactionCut, CompactionFuture, CompactionInstalled, CompactionRun, Compactor,
-        Install, Preparation, PreparedCompaction, SummaryUsage, Ticket,
+        Captured, CompactionCut, CompactionFuture, CompactionInstalled, CompactionRun,
+        CompactionTrigger, Compactor, Install, Preparation, PreparedCompaction, SummaryUsage,
+        Ticket,
     },
 };
 
@@ -184,6 +185,10 @@ impl PreparedCompaction for Compactions {
             let Some(ticket) = self.compactor.open() else {
                 return Ok(());
             };
+            if ticket.trigger() == CompactionTrigger::Overflow {
+                ticket.receipt().await;
+                return Ok(());
+            }
             let (result, installed) = oneshot::channel();
             let ticket = ticket.id().clone();
             self.commands

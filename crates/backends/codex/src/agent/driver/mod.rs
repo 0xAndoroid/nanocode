@@ -18,8 +18,11 @@ use control::{
 use nanocode_agent_core::{
     CompactionRefusal,
     backend::TurnBegun,
-    compaction::{Captured, PreparedCompaction as _},
+    compaction::{Captured, OverflowPhase, PreparedCompaction as _},
 };
+use nanocode_durability::StoreError;
+use nanocode_sync::future::Either;
+use std::task::Poll;
 use telemetry::{ReasoningSettings, agent_turn_span, emit_replayed_terminal};
 
 pub(super) struct AgentDriver {
@@ -817,7 +820,6 @@ impl AgentDriver {
                 ));
                 continue;
             }
-            developer_checkpoint_ready = false;
             model.set_host_context(
                 self.spawner
                     .host_context
@@ -887,6 +889,13 @@ impl AgentDriver {
             let retained_steers = match begun {
                 Ok(steers) => steers,
                 Err(error) => {
+                    developer_checkpoint_ready &= matches!(
+                        &error,
+                        NanocodeError::Backend { source, .. }
+                            if matches!(source.downcast_ref(), Some(StoreError::NotCommitted(_)))
+                    ) && !crate::sim::mutated(
+                        crate::sim::Mutation::RejectedStartBlocksInstall,
+                    );
                     if crate::sim::mutated(crate::sim::Mutation::RefusedTurnCounted) {
                         logical_owner.clone_from(&execution_operation);
                     }
@@ -1004,10 +1013,44 @@ impl AgentDriver {
                     )
                     .instrument(turn_span.clone()),
             );
+            let mut before_install = None;
             let completed = loop {
                 if !intake.is_open() {
                     break (&mut execution).await;
                 }
+                let gated = input_events.gated();
+                let wait_for_command = gated && !self.commands.is_empty();
+                let next = std::future::poll_fn(|cx| {
+                    if !gated
+                        && !self.commands.is_empty()
+                        && !crate::sim::mutated(crate::sim::Mutation::OverflowPassesCancel)
+                        && let Some(phase) = self.compactions.compactor().overflow_phase()
+                    {
+                        let OverflowPhase::Installable(id) = phase else {
+                            before_install = None;
+                            return self.commands.poll_recv(cx).map(Either::Right);
+                        };
+                        if before_install
+                            .as_ref()
+                            .is_none_or(|(ticket, _)| *ticket != id)
+                            || crate::sim::mutated(crate::sim::Mutation::OverflowDrainsRefills)
+                        {
+                            before_install = Some((id, self.commands.len()));
+                        }
+                        if let Some((_, remaining)) = &mut before_install
+                            && *remaining > 0
+                        {
+                            let command = std::task::ready!(self.commands.poll_recv(cx));
+                            *remaining -= 1;
+                            return Poll::Ready(Either::Right(command));
+                        }
+                    }
+                    before_install = None;
+                    if !wait_for_command && let Poll::Ready(outcome) = execution.as_mut().poll(cx) {
+                        return Poll::Ready(Either::Left(outcome));
+                    }
+                    self.commands.poll_recv(cx).map(Either::Right)
+                });
                 nanocode_sync::select! {
                     changed = fork_snapshot_rx.changed(), if fork_snapshots_open => {
                         if changed.is_err() {
@@ -1026,8 +1069,11 @@ impl AgentDriver {
                             )));
                         }
                     }
-                    outcome = &mut execution, if !input_events.gated() || self.commands.is_empty() => break outcome,
-                    command = self.commands.recv() => {
+                    event = next => {
+                        let command = match event {
+                            Either::Left(outcome) => break outcome,
+                            Either::Right(command) => command,
+                        };
                         let mut reopen = false;
                         let command = match command {
                             Some(command) => match Box::pin(accept_execution_command(

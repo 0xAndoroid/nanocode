@@ -165,9 +165,17 @@ impl LiveHistory<'_> {
         &mut self,
         install: Install<'_, Compactions>,
     ) -> Result<CompactionInstalled> {
-        self.run
+        self.run.interrupt.set(Interrupt::Settling);
+        let result = self
+            .run
             .install_prepared(self.session, install, self.idle, self.refused)
-            .await
+            .await;
+        if *self.run.interrupt.get() == Interrupt::Settling
+            && !crate::sim::mutated(crate::sim::Mutation::InstallKeepsSettling)
+        {
+            self.run.interrupt.set(Interrupt::Enabled);
+        }
+        result
     }
 }
 
@@ -190,7 +198,6 @@ impl ModelRun {
             },
         )
         .await;
-        self.interrupt.set(Interrupt::Enabled);
         let checkpoint = installed
             .as_ref()
             .is_ok_and(Option::is_some)
