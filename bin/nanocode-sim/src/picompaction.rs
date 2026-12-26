@@ -1,4 +1,5 @@
 mod overflow;
+mod turn;
 
 use std::{
     future::Future,
@@ -146,6 +147,7 @@ mutations! {
     AdmittedTurnUnmarked => "admitted_turn_unmarked", agent;
     TransientRefusalEscapes => "transient_refusal_escapes", agent;
     StoppedOverflowInstalls => "stopped_overflow_installs", agent;
+    TurnErrorSkipsRunFailed => "turn_error_skips_run_failed", pi;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2220,7 +2222,7 @@ pub(crate) fn run_checks(
     let mut stats = PiCompactionStats::default();
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    for (name, case) in CASES.iter().chain(overflow::CASES) {
+    for (name, case) in CASES.iter().chain(overflow::CASES).chain(turn::CASES) {
         let label = format!("pi_compaction {name}");
         stats.cases += 1;
         match epoch(seed, &clock, &label, case()) {

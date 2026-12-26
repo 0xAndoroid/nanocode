@@ -2307,18 +2307,91 @@ impl Inner {
         Ok(())
     }
 
+    fn emit_turn_outcome(
+        &self,
+        events: &AgentEventPublisher,
+        provider: ProviderKind,
+        started: nanocode_platform::Instant,
+        outcome: &Result<TurnResult>,
+    ) {
+        let elapsed_ns =
+            u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
+        match outcome {
+            Ok(result) => {
+                emit_event(
+                    events,
+                    AgentEventKind::RunCompleted,
+                    json!({
+                        "status": "completed",
+                        "model": self.model_name(),
+                        "transport": provider.transport_label(),
+                        "orchestration": FAMILY,
+                        "duration_ns": elapsed_ns,
+                        "final_message": result.final_message,
+                        "usage": result.usage,
+                    }),
+                );
+            }
+            Err(error) => {
+                if crate::sim::mutated(crate::sim::Mutation::TurnErrorSkipsRunFailed)
+                    && !matches!(
+                        error,
+                        NanocodeError::TurnCancelled | NanocodeError::TurnStopped
+                    )
+                    && ProviderFailure::get(error).is_none()
+                {
+                    return;
+                }
+                emit_event(
+                    events,
+                    AgentEventKind::RunError,
+                    json!({ "message": error.to_string() }),
+                );
+                let mut payload = json!({
+                    "reason_code": error.failure_reason(),
+                    "status": match error {
+                        NanocodeError::TurnCancelled | NanocodeError::TurnStopped => "cancelled",
+                        _ => "failed",
+                    },
+                    "model": self.model_name(),
+                    "transport": provider.transport_label(),
+                    "orchestration": FAMILY,
+                    "duration_ns": elapsed_ns,
+                });
+                if let Some(failure) = ProviderFailure::get(error) {
+                    payload["error"] = Value::String(failure.to_string());
+                }
+                emit_event(events, AgentEventKind::RunFailed, payload);
+            }
+        }
+    }
+
     async fn run_turn(
+        self: Arc<Self>,
+        prompt: BackendPrompt,
+        cancel: Arc<Signal>,
+    ) -> Result<TurnResult> {
+        let started = nanocode_platform::now();
+        let events = prompt.events.clone();
+        let provider = self.provider_kind();
+        let outcome = Arc::clone(&self)
+            .execute_turn(prompt, cancel, events.clone(), provider)
+            .await;
+        self.emit_turn_outcome(&events, provider, started, &outcome);
+        outcome
+    }
+
+    async fn execute_turn(
         self: Arc<Self>,
         mut prompt: BackendPrompt,
         cancel: Arc<Signal>,
+        events: AgentEventPublisher,
+        provider: ProviderKind,
     ) -> Result<TurnResult> {
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("pi-turn-{turn_num}");
         self.model_calls.store(0, Ordering::Release);
         self.config.runtime.control().settle_preempt();
-        let started = nanocode_platform::now();
-        let events = prompt.events.clone();
-        let provider = self.provider_kind();
 
         let request_id_str = prompt.request_id.clone().unwrap_or_default();
         let (resuming_turn, resumed_completed_text) =
@@ -2341,28 +2414,6 @@ impl Inner {
                 .await?;
                 self.persist_checkpoint().await?;
             }
-            let elapsed_ns =
-                u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
-            emit_event(
-                &events,
-                AgentEventKind::RunError,
-                json!({ "message": error.to_string() }),
-            );
-            emit_event(
-                &events,
-                AgentEventKind::RunFailed,
-                json!({
-                    "status": match error {
-                        NanocodeError::TurnCancelled => "cancelled",
-                        _ => "failed",
-                    },
-                    "reason_code": error.failure_reason(),
-                    "model": self.model_name(),
-                    "transport": provider.transport_label(),
-                    "orchestration": FAMILY,
-                    "duration_ns": elapsed_ns,
-                }),
-            );
             return Err(error);
         }
 
@@ -2495,7 +2546,10 @@ impl Inner {
                 self.messages.set(messages.clone());
             }
             let (live_specs, tool_routes) =
-                collect_tool_specs(&self.config.runtime, &self.config.session_id)?;
+                match collect_tool_specs(&self.config.runtime, &self.config.session_id) {
+                    Ok(specs) => specs,
+                    Err(error) => break Err(error),
+                };
             let today = utc_date_ymd(nanocode_platform::unix_millis());
             let settings = &self.config.session_context.settings;
             let refresh = crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
@@ -3111,48 +3165,6 @@ impl Inner {
             self.steps
                 .update(|steps| steps.completed_context_step = steps.context_step);
             self.local_completed.set(Some(ForkBoundary::Prefix(len)));
-        }
-
-        let elapsed_ns =
-            u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
-        match &outcome {
-            Ok(result) => {
-                emit_event(
-                    &events,
-                    AgentEventKind::RunCompleted,
-                    json!({
-                        "status": "completed",
-                        "model": self.model_name(),
-                        "transport": provider.transport_label(),
-                        "orchestration": FAMILY,
-                        "duration_ns": elapsed_ns,
-                        "final_message": result.final_message,
-                        "usage": result.usage,
-                    }),
-                );
-            }
-            Err(error) => {
-                emit_event(
-                    &events,
-                    AgentEventKind::RunError,
-                    json!({ "message": error.to_string() }),
-                );
-                let mut payload = json!({
-                    "reason_code": error.failure_reason(),
-                    "status": match error {
-                        NanocodeError::TurnCancelled | NanocodeError::TurnStopped => "cancelled",
-                        _ => "failed",
-                    },
-                    "model": self.model_name(),
-                    "transport": provider.transport_label(),
-                    "orchestration": FAMILY,
-                    "duration_ns": elapsed_ns,
-                });
-                if let Some(failure) = ProviderFailure::get(error) {
-                    payload["error"] = Value::String(failure.to_string());
-                }
-                emit_event(&events, AgentEventKind::RunFailed, payload);
-            }
         }
 
         outcome

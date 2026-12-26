@@ -1157,6 +1157,7 @@ default_table='
 1 canary_pi_compaction_admitted_turn_unmarked canary:8 --scenario pi_compaction --mutation admitted_turn_unmarked
 1 canary_pi_compaction_transient_refusal_escapes canary:8 --scenario pi_compaction --mutation transient_refusal_escapes
 1 canary_pi_compaction_stopped_overflow_installs canary:16 --scenario pi_compaction --mutation stopped_overflow_installs
+1 canary_pi_compaction_turn_error_skips_run_failed canary:8 --scenario pi_compaction --mutation turn_error_skips_run_failed
 1 pi_harness_tools pass --scenario pi_harness_tools
 1 canary_pi_harness_tools_harness_tools_unlisted canary:8 --scenario pi_harness_tools --mutation harness_tools_unlisted
 1 prompt_pin pass --scenario prompt_pin
