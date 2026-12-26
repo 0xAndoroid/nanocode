@@ -263,22 +263,30 @@ impl OAuthCallback {
 }
 
 pub fn load_chatgpt_auth(auth_file: impl Into<PathBuf>) -> Result<OpenAiAuth, ChatGptAuthError> {
-    let auth_file = auth_file.into();
+    load_chatgpt_auth_with_id(auth_file.into()).map(|(auth, _)| auth)
+}
+
+pub(super) fn load_chatgpt_auth_with_id(
+    auth_file: PathBuf,
+) -> Result<(OpenAiAuth, Option<Arc<str>>), ChatGptAuthError> {
     let document = read_document(&auth_file)?;
     if let Some(access_token) = personal_access_token_from_document(&document, &auth_file)? {
-        return chatgpt_access_token(access_token);
+        return Ok((chatgpt_access_token(access_token)?, None));
     }
     let credentials = StoredCredentials::from_document(&document, &auth_file)?;
+    let state = ManagedState::new(credentials, document, 0);
+    let account_id = state.snapshot.account_id.clone();
     let manager = ManagedAuthInner {
         auth_file,
         issuer: Arc::from(AUTH_ISSUER),
         client: auth_client()?,
-        state: Swap::from_pointee(ManagedState::new(credentials, document, 0)),
+        state: Swap::from_pointee(state),
         refreshing: SingleFlight::default(),
     };
-    Ok(OpenAiAuth::managed_chatgpt(Arc::new(ManagedChatGptAuth {
+    let auth = OpenAiAuth::managed_chatgpt(Arc::new(ManagedChatGptAuth {
         inner: Arc::new(manager),
-    })))
+    }));
+    Ok((auth, account_id))
 }
 
 pub fn chatgpt_access_token(

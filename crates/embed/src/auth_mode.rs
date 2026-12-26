@@ -12,8 +12,8 @@ use nanocode::{
     codex::{
         OpenAiAuth, OpenAiAuthError,
         auth::{
-            chatgpt_account_file, chatgpt_auth_file, chatgpt_stored_account_id,
-            load_chatgpt_home_account_from,
+            chatgpt_account_file, chatgpt_auth_file, load_chatgpt_home_account_from,
+            load_chatgpt_home_account_held_from,
         },
     },
 };
@@ -384,11 +384,7 @@ pub fn apply_held(
             },
             SlotIdentity::Codex { account_id },
         ) => {
-            let auth = load_chatgpt_home_account_from(home, Some(&name))?;
-            let stored = chatgpt_stored_account_id(chatgpt_account_file(home, &name)?)?;
-            if stored.as_ref() != Some(account_id) {
-                return Err(OpenAiAuthError::AccountChanged.into());
-            }
+            let auth = load_chatgpt_home_account_held_from(home, &name, account_id)?;
             clients = clients.openai(move || OpenAi::builder(auth.clone()));
             Ok((clients, None))
         }

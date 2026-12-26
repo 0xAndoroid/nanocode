@@ -398,9 +398,30 @@ pub fn load_chatgpt_home_account_from(
     let Some(name) = account else {
         return load_chatgpt_home_from(home);
     };
+    load_named_chatgpt_account(home, name).map(|(auth, _)| auth)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn load_chatgpt_home_account_held_from(
+    home: &std::path::Path,
+    name: &str,
+    expected_id: &str,
+) -> Result<OpenAiAuth, OpenAiAuthError> {
+    let (auth, account_id) = load_named_chatgpt_account(home, name)?;
+    if account_id.as_deref() != Some(expected_id) {
+        return Err(OpenAiAuthError::AccountChanged);
+    }
+    Ok(auth)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn load_named_chatgpt_account(
+    home: &std::path::Path,
+    name: &str,
+) -> Result<(OpenAiAuth, Option<Arc<str>>), OpenAiAuthError> {
     let path = chatgpt_account_file(home, name)
         .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
-    load_chatgpt_auth(&path).map_err(|error| {
+    chatgpt::load_chatgpt_auth_with_id(path).map_err(|error| {
         OpenAiAuthError::LoginRequired(Arc::from(format!(
             "ChatGPT account '{name}' is not signed in ({error}); run `nc login codex --account {name}`"
         )))
