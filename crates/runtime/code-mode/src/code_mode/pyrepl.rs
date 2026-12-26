@@ -11,7 +11,7 @@ mod worker;
 mod native {
     use super::bridge::{
         BOOTSTRAP_PY, BridgeCallContext, BridgeCatalog, BridgeListener, BridgeOutput,
-        CallAttachments, MAX_UNFINISHED_IMAGES, Policy, attach, serve_bridge,
+        CallAttachments, MAX_UNFINISHED_IMAGES, Phase, Policy, attach, serve_bridge,
     };
     use super::worker::{Deadline, Worker};
     use crate::code_mode::failed;
@@ -456,10 +456,19 @@ mod native {
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
             let mut nested = BridgeOutput::default();
+            let mut phase = Phase::Running;
 
+            let exit = async {
+                let status = child.wait().await;
+                if let Some(guard) = &mut client {
+                    guard.disarm();
+                }
+                worker.active = !matches!(&status, Ok(status) if status.code() != Some(124));
+                status
+            };
             let serve = serve_bridge(
                 || listener.accept(),
-                child.wait(),
+                exit,
                 BridgeCallContext {
                     token: listener.auth_token(),
                     catalog: &catalog,
@@ -472,6 +481,7 @@ mod native {
                 policy,
                 observer,
                 &mut nested,
+                &mut phase,
             );
             let mut cancelled = false;
             let result = nanocode_sync::select! {
@@ -490,14 +500,9 @@ mod native {
                 let (path, _) = host.redact(&session_context, &extra_env, path.as_bytes(), &[]);
                 String::from_utf8_lossy(&path).into_owned()
             };
-            let exit_status = match result {
-                Ok(Some(status)) => {
-                    if let Some(guard) = &mut client {
-                        guard.disarm();
-                    }
-                    status
-                }
-                Ok(None) | Err(_) => {
+            let exit_status = match phase {
+                Phase::Draining(status) => status,
+                Phase::Running => {
                     drop(client);
                     let stop = self.stop_worker(&directory, &mut worker, deadline).await;
                     if cancelled && self.preempted.load(Ordering::Acquire) {
@@ -537,6 +542,18 @@ mod native {
                     return unfinished(execution, nested.attachments, redact);
                 }
             };
+            let cut = match &result {
+                Ok(Some(())) => None,
+                Ok(None) if cancelled => Some("was cancelled".to_owned()),
+                Ok(None) => Some(format!(
+                    "was stopped ({})",
+                    policy
+                        .stopped
+                        .as_deref()
+                        .unwrap_or("Python execution cancelled")
+                )),
+                Err(_) => Some("timed out".to_owned()),
+            };
             let timed_out = exit_status
                 .as_ref()
                 .is_ok_and(|status| status.code() == Some(124));
@@ -566,7 +583,7 @@ mod native {
 
             let exit_code = match exit_status {
                 Ok(status) => {
-                    if written {
+                    if written && cut.is_none() {
                         policy.exit_code = status.code();
                     }
                     status.code().unwrap_or(1)
@@ -584,14 +601,14 @@ mod native {
                 }
             };
 
-            let success = exit_code == 0;
+            let success = exit_code == 0 && cut.is_none();
             if success && !truncated && policy.unresolved == 0 {
                 for receipt in nested.receipts {
                     receipt.carried_by_in_turn(&context.call_id, context.turn_id.as_deref());
                 }
             }
             if text.is_empty() {
-                if success {
+                if exit_code == 0 {
                     text = if input.restart {
                         "Python session restarted.".to_owned()
                     } else {
@@ -606,6 +623,42 @@ mod native {
 
             if timed_out {
                 text = timeout_message(&session_context, text, client_timeout);
+            }
+            if let Some(cut) = cut {
+                if cancelled && self.preempted.load(Ordering::Acquire) {
+                    let execution = interrupted(
+                        nanocode_platform::elapsed(started).as_secs_f64(),
+                        Some((text, None)),
+                        nested.calls,
+                    );
+                    return unfinished(execution, nested.attachments, redact);
+                }
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!("This Python call {cut} after its code had ended."));
+                if nested.running > 0 {
+                    text.push_str(&format!(
+                        " Tool calls still running: {}. Their outcome is unknown. Check effects; do not automatically repeat.",
+                        nested.running
+                    ));
+                }
+                if result.is_err() {
+                    text = timeout_message(
+                        &session_context,
+                        text,
+                        cap.filter(|_| interrupt == cap_interrupt),
+                    );
+                }
+                let execution = CodeModeExecution {
+                    cell: None,
+                    output: ToolOutputBody::Text(text),
+                    success,
+                    nested_calls: nested.calls,
+                    notifications: Vec::new(),
+                    truncated,
+                };
+                return unfinished(execution, nested.attachments, redact);
             }
             let output = attach(text, nested.attachments, usize::MAX, redact);
 
@@ -1561,6 +1614,115 @@ mod native {
             assert_eq!(resolved.executable, worker_path);
 
             assert!(absolutize_path(PathBuf::from("relative-pyrepl")).is_absolute());
+        }
+
+        struct AfterCode(PathBuf);
+
+        impl CodeModeToolset for AfterCode {
+            fn nested_tool_metadata(&self) -> Vec<serde_json::Value> {
+                vec![serde_json::json!({"name": "hold", "input_schema": {"type": "object"}})]
+            }
+
+            fn execute_nested<'a>(
+                &'a self,
+                _name: &'a str,
+                input: serde_json::Value,
+                _context: crate::ToolContext<'a>,
+            ) -> crate::contract::ToolCallFuture<'a, crate::ToolOutput> {
+                Box::pin(async move {
+                    fs::write(self.0.join("held"), b"").expect("mark the call as running");
+                    while input["forever"] == true || !self.0.join("ended").exists() {
+                        nanocode_platform::sleep(Duration::from_millis(1)).await;
+                    }
+                    crate::ToolOutput::text("held")
+                })
+            }
+        }
+
+        const HOLD: &str = "
+import threading, time
+from concurrent.futures import ThreadPoolExecutor
+ended = os.path.abspath('ended')
+def after_code():
+    while 'NANOCODE_TOOL_BRIDGE_SOCK' in os.environ: time.sleep(0.001)
+    try: return tools.hold()
+    finally: open(ended, 'w').close()
+pool = ThreadPoolExecutor(2)
+held = pool.submit(tools.hold, forever=FOREVER)
+while not os.path.exists('held'): time.sleep(0.001)
+late = pool.submit(after_code)
+print('printed')
+";
+
+        #[test]
+        fn worker_threads_learn_what_became_of_calls_their_cell_left_running() {
+            let tag = &nanocode_platform::uuid_v4().to_string()[..8];
+            let root = TestDir(PathBuf::from("/tmp").join(format!("nc-r-{tag}")));
+            fs::create_dir_all(&root.0).expect("create test dir");
+            let environment: Vec<_> = std::env::vars_os().collect();
+            let mut context = nanocode_home::SessionContext::new(
+                root.0.clone(),
+                nanocode_home::SessionSettings::default(),
+                environment.clone(),
+                nanocode_home::SessionShell::Disabled,
+                Some(Arc::new(|_, _| Ok(()))),
+            );
+            context.pyrepl = Ok(nanocode_home::Python {
+                worker: nanocode_home::PythonWorker {
+                    executable: discover_pyrepl_bin(&environment).expect("pyrepl binary on host"),
+                    arguments: Vec::new(),
+                    lease: nanocode_home::PythonLease::Session,
+                },
+                host: Arc::new(nanocode_process::NativePythonHost),
+            });
+            let engine = PyReplEngine::new(Arc::new(context));
+            engine.set_working_directory(root.0.clone());
+            let cell = async |input: serde_json::Value| {
+                engine
+                    .execute(
+                        &input.to_string(),
+                        Arc::new(AfterCode(root.0.clone())),
+                        OwnedToolContext::new("m", "cells", "call", Arc::default(), 4096),
+                        &mut crate::code_mode::IgnoreCodeModeUpdates,
+                    )
+                    .await
+            };
+            let text = |execution: &CodeModeExecution| match &execution.output {
+                ToolOutputBody::Text(text) => text.clone(),
+                other => panic!("expected text, got {other:?}"),
+            };
+            let collect = serde_json::json!({"code": "
+print(held.exception().structured_result if FOREVER else held.result())
+print(late.exception().structured_result)
+"});
+            nanocode_executor::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("executor")
+                .block_on(async {
+                    let left =
+                        cell(serde_json::json!({"code": format!("FOREVER = False{HOLD}")})).await;
+                    assert!(left.success, "{left:?}");
+                    assert_eq!(text(&left), "printed\n");
+                    assert_eq!(
+                        text(&cell(collect.clone()).await),
+                        "held\n{'outcome': 'not_dispatched'}\n"
+                    );
+                    let code =
+                        format!("os.remove('held'); os.remove('ended'); FOREVER = True{HOLD}");
+                    let cut = cell(serde_json::json!({"code": code, "timeout": 2})).await;
+                    assert!(!cut.success, "{cut:?}");
+                    let output = text(&cut);
+                    assert!(
+                        output.starts_with("printed\n") && output.contains("still running: 1"),
+                        "{output}"
+                    );
+                    assert_eq!(
+                        text(&cell(collect).await),
+                        "{'outcome': 'unknown'}\n{'outcome': 'not_dispatched'}\n"
+                    );
+                });
         }
     }
 }

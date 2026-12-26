@@ -110,6 +110,12 @@ const ALLOWED: &[Allowed] = &[
         why: "nanocode-sync's own FuturesUnordered, which keeps futures-util's order: futures polled in the order they were woken; simulated crates still use InOrder",
     },
     Allowed {
+        path: "crates/runtime/code-mode/src/code_mode/pyrepl.rs",
+        call: "nanocode_executor::Builder",
+        uses: 1,
+        why: "a native unit test runs cells against the real pyrepl worker on a multi_thread runtime; unit tests install no host",
+    },
+    Allowed {
         path: "crates/runtime/code-mode/src/code_mode/pyrepl/bridge.rs",
         call: "nanocode_executor::Builder",
         uses: 1,

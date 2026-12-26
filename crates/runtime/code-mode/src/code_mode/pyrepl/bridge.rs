@@ -13,7 +13,7 @@ use nanocode_sync::{InOrder, StreamExt as _};
 use nanocode_tool_contracts::ToolReceipt;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     io,
     sync::Arc,
@@ -22,6 +22,7 @@ use std::{
 
 const MAX_TOOL_DESCRIPTION_BYTES: usize = 512;
 const TOOL_OBSERVATION_TAG: &str = "__nanocode_tool_observation__";
+const DISPATCHED: &[u8] = b"{\"dispatched\":true}\n";
 const BRIDGE_TOKEN_BYTES: usize = 32;
 const BRIDGE_TOKEN_LINE_LEN: usize = 2 * BRIDGE_TOKEN_BYTES + 1;
 
@@ -397,6 +398,14 @@ class ToolCallError(RuntimeError):
         self.output = output
         self.structured_result = structured_result
 
+def _not_dispatched(label):
+    return ToolCallError(
+        label,
+        f"tools.{label} did not run: its python call ended first. To run calls in parallel, collect "
+        "every future (future.result()) in the same python call that submits it.",
+        structured_result={"outcome": "not_dispatched"},
+    )
+
 class _ImageURL(str):
     def __repr__(self):
         size = (len(self) - self.index(",") - 1) * 3 // 4 - self.count("=", -2)
@@ -417,10 +426,11 @@ def _wrap_image_urls(reply):
 class _NanocodeTools:
     def _rpc(self, payload):
         import json as _json, os as _os, socket as _socket
+        label = payload.get("tool") or payload["op"]
+        data = (_json.dumps({**payload, "ack": True}, separators=(",", ":")) + "\n").encode("utf-8")
         sock_path = _os.environ.get("NANOCODE_TOOL_BRIDGE_SOCK")
         if not sock_path:
-            raise RuntimeError("nanocode tool bridge is unavailable outside a python tool call")
-        data = (_json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+            raise _not_dispatched(label)
         if sock_path.startswith("tcp://"):
             token = _os.environ.get("NANOCODE_TOOL_BRIDGE_TOKEN")
             if not token or len(token) != 64 or any(ch not in "0123456789abcdef" for ch in token):
@@ -430,22 +440,29 @@ class _NanocodeTools:
             family, address = _socket.AF_INET, (host, int(port))
         else:
             family, address = _socket.AF_UNIX, sock_path
+        received, cause = bytearray(), None
         with _socket.socket(family, _socket.SOCK_STREAM) as conn:
-            if family == _socket.AF_INET:
-                conn.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
-            conn.connect(address)
-            conn.sendall(data)
-            # Do not SHUT_WR: the bridge reads newline-delimited frames and closes right after replying,
-            # which makes macOS shutdown() raise ENOTCONN even when the reply is already buffered.
-            chunks = []
-            while True:
-                chunk = conn.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        if not chunks:
-            raise RuntimeError("nanocode tool bridge closed without a response")
-        data = b"".join(chunks)
+            try:
+                if family == _socket.AF_INET:
+                    conn.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+                conn.connect(address)
+                conn.sendall(data)
+                # Do not SHUT_WR: the bridge reads newline-delimited frames and closes right after replying,
+                # which makes macOS shutdown() raise ENOTCONN even when the reply is already buffered.
+                while chunk := conn.recv(65536):
+                    received += chunk
+            except OSError as error:
+                cause = error
+        data = bytes(received).removeprefix(b'{"dispatched":true}\n')
+        if not received:
+            raise _not_dispatched(label) from cause
+        if not data.endswith(b"\n"):
+            raise ToolCallError(
+                label,
+                f"tools.{label} may have run: its python call ended before the result arrived. "
+                "Check effects; do not automatically repeat.",
+                structured_result={"outcome": "unknown"},
+            ) from cause
         reply = _json.loads(data)
         if b"data:image/" in data.lower():
             _wrap_image_urls(reply)
@@ -813,6 +830,12 @@ pub(super) struct BridgeOutput {
     pub(super) calls: Vec<NestedToolCall>,
     pub(super) attachments: BTreeMap<u64, CallAttachments>,
     pub(super) receipts: Vec<Arc<dyn ToolReceipt>>,
+    pub(super) running: usize,
+}
+
+pub(super) enum Phase<T> {
+    Running,
+    Draining(T),
 }
 
 pub(super) fn attach(
@@ -905,30 +928,24 @@ pub(super) async fn serve_bridge<S, A, T>(
     policy: &mut Policy,
     observer: &mut dyn CodeModeObserver,
     output: &mut BridgeOutput,
-) -> Option<T>
+    phase: &mut Phase<T>,
+) -> Option<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     A: Future<Output = io::Result<S>>,
 {
     let token: Option<Arc<str>> = call_ctx.token.map(Arc::from);
     let mut exit = std::pin::pin!(exit);
-    let tracked = call_ctx
-        .session_context
-        .foreground(&call_ctx.context.session_id)
-        .is_some();
-    let mut finished = None;
-    let mut requests = InOrder::new();
+    let mut reading = InOrder::new();
+    let mut parsed = VecDeque::new();
     let mut in_flight: InOrder<nanocode_sync::future::BoxFuture<'static, InFlightOutcome<S>>> =
         InOrder::new();
     loop {
-        if finished.is_some() && in_flight.is_empty() {
-            break finished;
+        let draining = matches!(phase, Phase::Draining(_));
+        if draining && parsed.is_empty() && in_flight.is_empty() {
+            break Some(());
         }
-        let remaining = if finished.is_none() {
-            policy.remaining()
-        } else {
-            None
-        };
+        let remaining = if draining { None } else { policy.remaining() };
         if remaining == Some(Duration::ZERO) {
             policy.stopped = Some(std::borrow::Cow::Borrowed(
                 "nested calls kept failing without progress",
@@ -937,24 +954,29 @@ where
         if policy.stopped.is_some() {
             break None;
         }
-        let ready = finished.is_none()
-            && policy
-                .concurrent
-                .is_none_or(|max| max == 0 || in_flight.len() < max);
+        if policy
+            .concurrent
+            .is_none_or(|max| max == 0 || in_flight.len() < max)
+            && let Some((stream, request)) = parsed.pop_front()
+        {
+            if let Some(call) =
+                dispatch_bridge_request(stream, request, &call_ctx, policy, observer).await
+            {
+                in_flight.push(call);
+                output.running = in_flight.len();
+            }
+            continue;
+        }
+        // Polled in order: the exit is taken only once the backlog is empty and no read is complete.
         nanocode_sync::select! {
             _ = async {
                 if let Some(delay) = remaining {
                     nanocode_platform::sleep(delay).await;
                 }
             }, if remaining.is_some() => {},
-            value = &mut exit, if finished.is_none() => {
-                if !tracked || in_flight.is_empty() { break Some(value); }
-                policy.late = true;
-                finished = Some(value);
-            },
-            accepted = accept(), if ready => {
+            accepted = accept(), if !draining => {
                 match accepted {
-                    Ok(stream) => requests.push(read_bridge_request(stream, token.clone())),
+                    Ok(stream) => reading.push(read_bridge_request(stream, token.clone())),
                     #[cfg(unix)]
                     Err(error) => {
                         policy.stopped = Some(std::borrow::Cow::Owned(format!(
@@ -966,20 +988,20 @@ where
                     Err(_) => {}
                 }
             }
-            Some(request) = requests.next(), if ready && !requests.is_empty() => {
-                if let Some((stream, request)) = request
-                    && let Some(call) =
-                        dispatch_bridge_request(stream, request, &call_ctx, policy, observer).await
-                {
-                    in_flight.push(call);
-                }
+            Some(request) = reading.next(), if !reading.is_empty() => {
+                parsed.extend(request);
             }
+            value = &mut exit, if !draining => {
+                policy.late |= !parsed.is_empty() || !in_flight.is_empty();
+                *phase = Phase::Draining(value);
+            },
             Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
+                output.running = in_flight.len();
                 policy.completed(outcome.success);
                 let mut direct = None;
                 let settled = match outcome.completion {
                     Completion::Direct(mut call) => {
-                        if outcome.admission.is_some() { call.settled_after_script = finished.is_some(); }
+                        call.settled_after_script = draining;
                         observer.update(CodeModeUpdate::NestedCallCompleted(&call));
                         output.calls.push(call);
                         direct = outcome.admission.zip(output.calls.last());
@@ -1001,17 +1023,13 @@ where
                 if !outcome.attachments.items.is_empty() {
                     output.attachments.insert(outcome.order, outcome.attachments);
                 }
-                let delivered = if finished.is_some() {
-                    false
-                } else {
-                    let mut stream = outcome.stream;
-                    let written = stream.write_all(&outcome.response_line).await.is_ok();
-                    if written {
-                        output.receipts.extend(outcome.receipts);
-                    }
-                    stream.shutdown().await.is_ok() && written
-                };
-                if settled && (delivered || finished.is_some()) {
+                let mut stream = outcome.stream;
+                let written = stream.write_all(&outcome.response_line).await.is_ok();
+                if written && !draining {
+                    output.receipts.extend(outcome.receipts);
+                }
+                let delivered = stream.shutdown().await.is_ok() && written && !draining;
+                if settled && (delivered || draining) {
                     policy.unresolved -= 1;
                 }
                 if let Some((work, call)) = direct {
@@ -1072,6 +1090,10 @@ where
     let tools = Arc::clone(call_ctx.tools);
     let context = Arc::clone(call_ctx.context);
     let parent_started = call_ctx.parent_started;
+    let ack = request
+        .as_object_mut()
+        .and_then(|fields| fields.remove("ack"))
+        .is_some_and(|ack| ack == true);
 
     if request.get("op").and_then(Value::as_str) == Some("exec_check") {
         let command = request
@@ -1187,13 +1209,20 @@ where
         let _ = stream.shutdown().await;
         return None;
     }
+    if ack && stream.write_all(DISPATCHED).await.is_err() {
+        return None;
+    }
     let call_id = policy.start(&context.call_id, route);
     let order = policy.started();
     let admission = match call_ctx.session_context.foreground(&context.session_id) {
         Some(owner) => match owner.nested(&context.call_id, &call_id, context.turn_id.as_deref()) {
             Ok(work) => Some(work),
             Err(issue) => {
-                policy.stopped = Some(std::borrow::Cow::Owned(issue.to_string()));
+                let issue = issue.to_string();
+                let reply = json!({"ok":false,"error":issue});
+                let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+                let _ = stream.shutdown().await;
+                policy.stopped = Some(std::borrow::Cow::Owned(issue));
                 return None;
             }
         },
@@ -1376,8 +1405,13 @@ mod tests {
     use std::{
         cell::Cell,
         net::SocketAddr,
+        pin::Pin,
         process::{Output, Stdio},
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
+        task::{Context, Poll},
     };
 
     const PARALLEL_READS: usize = 4;
@@ -1415,6 +1449,7 @@ mod tests {
     struct MockToolset {
         calls: AtomicUsize,
         reads_done: AtomicUsize,
+        exited: Arc<AtomicBool>,
         mcp: bool,
         search: bool,
     }
@@ -1454,6 +1489,11 @@ mod tests {
             assert!(context.deferred_output());
             let earlier = self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
+                if name == "hold" {
+                    while !self.exited.load(Ordering::SeqCst) || input["forever"] == true {
+                        nanocode_platform::sleep(Duration::from_millis(1)).await;
+                    }
+                }
                 if name == "Read" {
                     let path = input["file_path"].as_str().expect("a path");
                     if path != "alone.png" {
@@ -1577,6 +1617,7 @@ mod tests {
                 tools: Arc::new(MockToolset {
                     calls: AtomicUsize::new(0),
                     reads_done: AtomicUsize::new(0),
+                    exited: Arc::default(),
                     mcp,
                     search,
                 }),
@@ -1607,6 +1648,7 @@ mod tests {
             let tools: Arc<dyn CodeModeToolset> = self.tools.clone();
             let catalog = BridgeCatalog::from_toolset(tools.as_ref());
             let accepted = &self.accepted;
+            let mut phase = Phase::Running;
             let session_context = nanocode_home::SessionContext::new(
                 std::env::temp_dir(),
                 nanocode_home::SessionSettings {
@@ -1639,9 +1681,24 @@ mod tests {
                 &mut self.policy,
                 &mut self.observer,
                 &mut self.output,
+                &mut phase,
             )
             .await
-            .expect("the bridge serves until its exit future resolves")
+            .expect("the bridge serves until its exit future resolves");
+            match phase {
+                Phase::Draining(value) => value,
+                Phase::Running => panic!("the bridge settled before its exit future resolved"),
+            }
+        }
+
+        fn exit_after(&self, calls: usize) -> impl Future<Output = ()> + use<> {
+            let tools = Arc::clone(&self.tools);
+            async move {
+                while tools.calls.load(Ordering::SeqCst) < calls {
+                    nanocode_platform::sleep(Duration::from_millis(1)).await;
+                }
+                tools.exited.store(true, Ordering::SeqCst);
+            }
         }
 
         async fn run_python(&mut self, script: &str) -> Value {
@@ -2165,6 +2222,145 @@ print(json.dumps({"deterministic": deterministic, "count": len(parallel), "first
                 })
             );
             assert_eq!(bridge.calls(), 32);
+        });
+    }
+
+    const HOLD_IN_THREADS: &str = "
+import json
+from concurrent.futures import ThreadPoolExecutor
+def hold(n):
+    try:
+        return tools.hold(text=n, forever=FOREVER)
+    except ToolCallError as error:
+        return error.structured_result['outcome']
+with ThreadPoolExecutor(2) as pool:
+    print(json.dumps(sorted(pool.map(hold, 'ab'))))
+";
+
+    #[test]
+    fn calls_running_when_the_code_ends_still_reply() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::new();
+            let exit = bridge.exit_after(2);
+            let script = format!("FOREVER = False{HOLD_IN_THREADS}");
+            let client = python(&script, listener.env_vars());
+            let serve = bridge.serve(|| listener.accept(), listener.auth_token(), exit);
+            let ((), replies) = nanocode_sync::join!(serve, client);
+            assert_eq!(replies, json!(["hold:a", "hold:b"]));
+            assert!(
+                bridge
+                    .output
+                    .calls
+                    .iter()
+                    .all(|call| call.settled_after_script)
+            );
+        });
+    }
+
+    struct Sent {
+        request: Vec<u8>,
+        client: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl AsyncRead for Sent {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buf: &mut nanocode_io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            buf.put_slice(&std::mem::take(&mut self.request));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Sent {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(match self.client.send(buf.to_vec()) {
+                Ok(()) => Ok(buf.len()),
+                Err(_) => Err(io::ErrorKind::BrokenPipe.into()),
+            })
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn requests_waiting_when_the_code_ends_run_unless_their_client_is_gone() {
+        runtime().block_on(async {
+            let mut bridge = Bridge::serving(true, false);
+            bridge.policy.concurrent = Some(1);
+            let mut clients = Vec::new();
+            let mut backlog = VecDeque::new();
+            for tool in ["hold", "hold", "mcp__alpha__echo"] {
+                let request = json!({"op": "call", "tool": tool, "arguments": {}, "ack": true});
+                let (client, replies) = mpsc::channel();
+                backlog.push_back(Sent {
+                    request: format!("{request}\n").into_bytes(),
+                    client,
+                });
+                clients.push(replies);
+            }
+            drop(clients.pop());
+            let exit = bridge.exit_after(1);
+            let accept = || {
+                let next = backlog.pop_front();
+                async move {
+                    match next {
+                        Some(stream) => Ok(stream),
+                        None => std::future::pending().await,
+                    }
+                }
+            };
+            bridge.serve(accept, None, exit).await;
+            for replies in clients {
+                let received = replies.into_iter().collect::<Vec<_>>().concat();
+                let received = String::from_utf8(received).expect("UTF-8 frames");
+                let (ack, reply) = received.split_once('\n').expect("two frames");
+                assert_eq!(ack, r#"{"dispatched":true}"#);
+                assert!(reply.contains(r#""output":"hold:""#), "{reply}");
+            }
+            assert_eq!(bridge.calls(), 2);
+            assert_eq!(bridge.observer.started, ["hold", "hold"]);
+            assert_eq!(bridge.policy.unresolved, 0);
+        });
+    }
+
+    #[test]
+    fn a_cut_drain_tells_started_calls_from_calls_that_never_ran() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::new();
+            bridge.policy.concurrent = Some(1);
+            let exit = bridge.exit_after(1);
+            let exited = Arc::clone(&bridge.tools.exited);
+            let script = format!("FOREVER = True{HOLD_IN_THREADS}");
+            let client = python(&script, listener.env_vars());
+            let cut = async {
+                let serve = bridge.serve(|| listener.accept(), listener.auth_token(), exit);
+                nanocode_sync::select! {
+                    () = serve => panic!("the drain ended while a call was running"),
+                    () = async {
+                        while !exited.load(Ordering::SeqCst) {
+                            nanocode_platform::sleep(Duration::from_millis(1)).await;
+                        }
+                    } => {}
+                }
+                drop(listener);
+            };
+            let ((), outcomes) = nanocode_sync::join!(cut, client);
+            assert_eq!(outcomes, json!(["not_dispatched", "unknown"]));
+            assert_eq!((bridge.calls(), bridge.output.running), (1, 1));
         });
     }
 
