@@ -229,6 +229,7 @@ enum Inbound {
     Frame(Frame),
     RawReply {
         id: u64,
+        resume_absent: bool,
         result: Result<Option<Box<RawValue>>, String>,
     },
 }
@@ -236,6 +237,8 @@ enum Inbound {
 #[derive(Deserialize)]
 struct RawReplyEnvelope {
     id: u64,
+    #[serde(default)]
+    resume_absent: bool,
     result: Result<Option<Box<RawValue>>, String>,
 }
 
@@ -248,6 +251,7 @@ fn decode_inbound(text: &str, max_frame_bytes: usize) -> Result<Inbound, CodeMod
     {
         return Ok(Inbound::RawReply {
             id: envelope.id,
+            resume_absent: envelope.resume_absent,
             result: envelope.result,
         });
     }
@@ -266,8 +270,16 @@ fn raw_to_remote_reply(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tracking {
+    Ordinary,
+    Guarded,
+    Resumed,
+}
+
 #[derive(Clone)]
 struct Waiter {
+    tracking: Tracking,
     replies: mpsc::UnboundedSender<(Inbound, bool)>,
     written: Arc<AtomicBool>,
     confirmed: bool,
@@ -300,10 +312,17 @@ impl Outgoing {
     }
 }
 
-fn waiter() -> (Waiter, mpsc::UnboundedReceiver<(Inbound, bool)>) {
+fn waiter(frame: Option<&Frame>) -> (Waiter, mpsc::UnboundedReceiver<(Inbound, bool)>) {
     let (replies, receiver) = mpsc::unbounded_channel();
     (
         Waiter {
+            tracking: match frame {
+                Some(Frame::Request {
+                    operation: RemoteOperation::Guarded { .. },
+                    ..
+                }) => Tracking::Guarded,
+                _ => Tracking::Ordinary,
+            },
             replies,
             written: Arc::default(),
             confirmed: false,
@@ -485,6 +504,7 @@ fn answer(ids: &[u64], pending: &mut Waiters) {
             let _ = waiter.replies.send((
                 Inbound::RawReply {
                     id: *id,
+                    resume_absent: false,
                     result: Ok(None),
                 },
                 false,
@@ -523,12 +543,12 @@ impl Binding {
 
 struct Dispatch {
     binding: Option<Arc<Binding>>,
-    complete: bool,
+    unconfirmed: bool,
 }
 
 impl Dispatch {
     const fn callback(&mut self, frame: &Frame) {
-        self.complete = matches!(frame, Frame::CallbackResult { result: Ok(_), .. });
+        self.unconfirmed = !matches!(frame, Frame::CallbackResult { result: Ok(_), .. });
     }
 
     fn new(binding: Option<Arc<Binding>>) -> Self {
@@ -537,15 +557,39 @@ impl Dispatch {
         }
         Self {
             binding,
-            complete: false,
+            unconfirmed: false,
         }
+    }
+
+    fn refused(&self, message: impl Into<String>) -> CodeModeHostError {
+        if self.binding.is_some() {
+            CodeModeHostError::unsent(message)
+        } else {
+            CodeModeHostError::new(message)
+        }
+    }
+
+    fn send(
+        &mut self,
+        client: &Client,
+        frame: Encoded,
+        delivery: RemoteDelivery,
+        waiter: (u64, Waiter),
+    ) -> Result<(), CodeModeHostError> {
+        client
+            .dispatch(frame, delivery, Some(waiter))
+            .map_err(|_| {
+                self.refused("remote connection closed; the operation was not dispatched")
+            })?;
+        self.unconfirmed = true;
+        Ok(())
     }
 }
 
 impl Drop for Dispatch {
     fn drop(&mut self) {
         if let Some(binding) = &self.binding {
-            if !self.complete {
+            if self.unconfirmed {
                 binding.lost.store(true, Ordering::Release);
             }
             if binding.active.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -589,6 +633,41 @@ pub struct RemoteActivity(Weak<Client>);
 
 fn error(value: impl std::fmt::Display) -> CodeModeHostError {
     CodeModeHostError::new(value.to_string())
+}
+
+pub(super) fn reserved(message: &str) -> bool {
+    matches!(
+        message,
+        NOT_RECEIVED | REQUEST_IN_USE | RESTART_UNSENT | LOCAL_TOOLS_UNKNOWN
+    )
+}
+
+pub(super) const UNKNOWN_REPLY: &str = "remote operation outcome unknown; do not retry";
+
+fn check_refusal(reply: &mut Inbound, pending: &Waiters, resuming: bool) {
+    let (id, message, absent) = match reply {
+        Inbound::RawReply {
+            id,
+            result: Err(message),
+            resume_absent,
+        } => (*id, message, *resume_absent),
+        Inbound::Frame(Frame::Reply {
+            id,
+            result: Err(message),
+        }) => (*id, message, false),
+        _ => return,
+    };
+    let Some(waiter) = pending.get(&id) else {
+        return;
+    };
+    match waiter.tracking {
+        Tracking::Ordinary => return,
+        Tracking::Resumed if !resuming && absent && message == NOT_RECEIVED => return,
+        _ => {}
+    }
+    if reserved(message) {
+        *message = UNKNOWN_REPLY.into();
+    }
 }
 
 fn replied(message: String) -> CodeModeHostError {
@@ -1000,7 +1079,7 @@ impl RemoteClient {
         let mut ids = Vec::with_capacity(pending.len());
         for request in pending {
             let id = request.id();
-            let (waiter, receiver) = waiter();
+            let (waiter, receiver) = waiter(None);
             if client.resumable {
                 client.register_recovery(request);
                 ids.push(id);
@@ -1010,6 +1089,7 @@ impl RemoteClient {
                 let _ = waiter.replies.send((
                     Inbound::RawReply {
                         id,
+                        resume_absent: false,
                         result: Err(HAND_RESTARTED.into()),
                     },
                     false,
@@ -1022,9 +1102,6 @@ impl RemoteClient {
         } else {
             Frame::Ack { ids }
         };
-        let _ = client
-            .outgoing
-            .send(Outgoing::frames(vec![first], RemoteDelivery::Immediate));
         let driver = Box::pin(drive(
             Driver {
                 client: Arc::downgrade(&client),
@@ -1032,6 +1109,7 @@ impl RemoteClient {
             },
             link,
             resumes,
+            first,
             stopped,
             waiters,
         ));
@@ -1165,8 +1243,8 @@ fn prepare_call(
     let text = fits(&frame, client.max_frame_bytes).map_err(|issue| {
         CodeModeHostError::unsent(format!("{issue}; the operation was not dispatched"))
     })?;
+    let (registered, mut replies) = waiter(Some(&frame));
     let frame = (frame, text);
-    let (registered, mut replies) = waiter();
     let guard = Pending {
         client: Arc::clone(client),
         id,
@@ -1350,6 +1428,7 @@ impl Client {
         }
         let (replies, receiver) = mpsc::unbounded_channel();
         let kept = Waiter {
+            tracking: waiter.tracking,
             replies,
             written: Arc::clone(&waiter.written),
             confirmed: waiter.confirmed,
@@ -1386,6 +1465,7 @@ impl Client {
         pending.insert(
             id,
             Waiter {
+                tracking: Tracking::Ordinary,
                 replies,
                 written: Arc::new(AtomicBool::new(true)),
                 confirmed: false,
@@ -1648,6 +1728,7 @@ impl Client {
             self.foreground
                 .read(|sessions| sessions.get(&context.session_id).cloned()),
         );
+        callback.unconfirmed = true;
         Box::pin(async move {
             let local = if let Some(local) = local {
                 Some(local)
@@ -1805,23 +1886,26 @@ impl Client {
         })
     }
 
-    fn resume_pending(&self, pending: &Waiters) -> Result<(), CodeModeHostError> {
-        let mut ids: Vec<u64> = pending
-            .iter()
-            .filter(|(_, waiter)| waiter.written.load(Ordering::SeqCst))
-            .map(|(id, _)| *id)
-            .collect();
+    const fn confirms_refusal(&self, issue: &CodeModeHostError) -> bool {
+        self.resumable && !self.settles && issue.is_unsent()
+    }
+
+    fn resume_frame(&self, pending: &mut Waiters) -> Frame {
+        let mut ids = Vec::with_capacity(pending.len());
+        for (&id, waiter) in pending {
+            if waiter.written.load(Ordering::SeqCst) {
+                if self.resumable && !self.settles && waiter.tracking == Tracking::Guarded {
+                    waiter.tracking = Tracking::Resumed;
+                }
+                ids.push(id);
+            }
+        }
         ids.extend(
             self.unacked
                 .read(|unacked| unacked.keys().copied().collect::<Vec<_>>()),
         );
         ids.sort_unstable();
-        self.outgoing
-            .send(Outgoing::frames(
-                vec![Frame::Resume { pending: ids }],
-                RemoteDelivery::Immediate,
-            ))
-            .map_err(error)
+        Frame::Resume { pending: ids }
     }
 
     fn clear_callbacks(&self) {
@@ -1848,6 +1932,7 @@ impl Client {
             let _ = waiter.replies.send((
                 Inbound::RawReply {
                     id,
+                    resume_absent: false,
                     result: Err(refused.clone()),
                 },
                 false,
@@ -2009,6 +2094,7 @@ fn fail_pending(pending: &mut Waiters, uncertain: &str, unsent: &str) {
         let _ = waiter.replies.send((
             Inbound::RawReply {
                 id,
+                resume_absent: false,
                 result: Err(result.to_owned()),
             },
             false,
@@ -2048,6 +2134,7 @@ async fn drive(
     mut driver: Driver,
     link: impl RemoteLink,
     mut runtime: Option<String>,
+    first: Frame,
     mut stopped: oneshot::Receiver<()>,
     mut pending: Waiters,
 ) -> String {
@@ -2072,6 +2159,7 @@ async fn drive(
             Some(fut) => Receiving::Raw(fut),
             None => Receiving::Frames(link.receive()),
         };
+        let mut resuming = Some(link.send(vec![first], RemoteDelivery::Immediate));
         let mut sending: Option<Sending<'_>> = None;
         let result = poll_fn(|cx| {
             loop {
@@ -2079,7 +2167,13 @@ async fn drive(
                     return Poll::Ready(Ok(()));
                 }
                 let mut progressed = false;
-                if let Some((send, ids, settled)) = sending.as_mut() {
+                if let Some(resume) = resuming.as_mut() {
+                    if let Poll::Ready(result) = resume.as_mut().poll(cx) {
+                        result?;
+                        resuming = None;
+                        progressed = true;
+                    }
+                } else if let Some((send, ids, settled)) = sending.as_mut() {
                     match send.as_mut().poll(cx) {
                         Poll::Ready(Ok(())) => {
                             mark_written(&pending, ids);
@@ -2145,7 +2239,7 @@ async fn drive(
                         let Some(client) = client.upgrade() else {
                             return Poll::Ready(Ok(()));
                         };
-                        for inbound in received {
+                        for mut inbound in received {
                             if let Inbound::Frame(Frame::Catalog {
                                 runtime_id,
                                 resumable,
@@ -2176,16 +2270,18 @@ async fn drive(
                                     fail_pending(&mut pending, HAND_RESTARTED, RESTART_UNSENT);
                                     runtime = Some(runtime_id);
                                 }
-                                if let Err(issue) = client.resume_pending(&pending) {
-                                    return Poll::Ready(Err(issue));
-                                }
+                                resuming = Some(link.send(
+                                    vec![client.resume_frame(&mut pending)],
+                                    RemoteDelivery::Immediate,
+                                ));
                                 continue;
                             }
+                            check_refusal(&mut inbound, &pending, resuming.is_some());
                             let reply_meta = match &inbound {
                                 Inbound::Frame(Frame::Reply { id, result }) => {
                                     Some((*id, result.is_ok()))
                                 }
-                                Inbound::RawReply { id, result } => Some((*id, result.is_ok())),
+                                Inbound::RawReply { id, result, .. } => Some((*id, result.is_ok())),
                                 _ => None,
                             };
                             if let Some((id, ok)) = reply_meta {
@@ -2227,7 +2323,7 @@ async fn drive(
                     Poll::Ready(Err(issue)) => return Poll::Ready(Err(issue)),
                     Poll::Pending => {}
                 }
-                if sending.is_none() {
+                if resuming.is_none() && sending.is_none() {
                     let mut batch = Vec::new();
                     let mut settled = Vec::new();
                     let mut delivery = RemoteDelivery::Immediate;
@@ -2467,11 +2563,16 @@ impl RemoteClient {
         let (requested, default_yield) = requested_yield(&operation);
         let delivery = delivery(&operation);
         let recorded = recorded(&operation);
-        let (operation, mut full) = client.elide_local_tools(operation);
+        let (operation, mut full) = if dispatch.binding.is_some() {
+            (operation, None)
+        } else {
+            client.elide_local_tools(operation)
+        };
         let id = client.next.fetch_add(1, Ordering::Relaxed);
         let frame = client.request_frame(id, operation);
-        let text = fits(&frame, client.max_frame_bytes)
-            .map_err(|issue| error(format!("{issue}; the operation was not dispatched")))?;
+        let text = fits(&frame, client.max_frame_bytes).map_err(|issue| {
+            dispatch.refused(format!("{issue}; the operation was not dispatched"))
+        })?;
         client.record(id, recorded.as_ref(), barrier).await?;
         let epoch = client.epoch();
         if let Some(context) = executed {
@@ -2489,17 +2590,17 @@ impl RemoteClient {
             };
             client.callbacks.modify(|book| {
                 if !Arc::ptr_eq(&book.epoch, &epoch) {
-                    return Err(error(RESTART_UNSENT));
+                    return Err(dispatch.refused(RESTART_UNSENT));
                 }
                 if book.receipts.contains_key(&key) {
-                    return Err(error("callback origin is already active"));
+                    return Err(dispatch.refused("callback origin is already active"));
                 }
                 book.origins.insert(key.clone(), state.clone());
                 book.receipts.entry(key.clone()).or_default();
                 Ok(())
             })?;
         }
-        let (mut registered, mut replies) = waiter();
+        let (mut registered, mut replies) = waiter(Some(&frame));
         registered.confirmed = confirmed;
         let mut guard = Pending {
             client: Arc::clone(client),
@@ -2509,9 +2610,7 @@ impl RemoteClient {
             epoch: epoch.clone(),
             complete: false,
         };
-        client
-            .dispatch((frame, text), delivery, Some((id, registered)))
-            .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
+        dispatch.send(client, (frame, text), delivery, (id, registered))?;
         let elapsed =
             "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry";
         let mut deadline_at = client.deadline(requested);
@@ -2532,7 +2631,7 @@ impl RemoteClient {
                 };
                 let frame = match inbound {
                     Inbound::Frame(frame) => frame,
-                    Inbound::RawReply { id, result } => Frame::Reply {
+                    Inbound::RawReply { id, result, .. } => Frame::Reply {
                         id,
                         result: raw_to_remote_reply(result)?,
                     },
@@ -2560,13 +2659,9 @@ impl RemoteClient {
                         })?;
                         client.record(id, recorded.as_ref(), barrier).await?;
                         let registered;
-                        (registered, replies) = waiter();
+                        (registered, replies) = waiter(Some(&frame));
                         guard.id = id;
-                        client
-                            .dispatch((frame, text), delivery, Some((id, registered)))
-                            .map_err(|_| {
-                                error("remote connection closed; the operation was not dispatched")
-                            })?;
+                        dispatch.send(client, (frame, text), delivery, (id, registered))?;
                     }
                     Frame::Reply { result, .. } => {
                         let result = match result {
@@ -2616,8 +2711,12 @@ impl RemoteClient {
         }
         .await;
         guard.complete = true;
-        if matches!(result, Ok(Some(_))) {
-            dispatch.complete = true;
+        if matches!(result, Ok(Some(_)))
+            || result
+                .as_ref()
+                .is_err_and(|issue| client.confirms_refusal(issue))
+        {
+            dispatch.unconfirmed = false;
         }
         if !Arc::ptr_eq(&epoch, &client.epoch()) {
             return result;
@@ -2694,9 +2793,7 @@ impl RemoteClient {
         client
             .record(id, recorded.as_ref(), barrier.as_deref())
             .await?;
-        client
-            .dispatch(frame, RemoteDelivery::Immediate, Some(registered))
-            .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
+        dispatch.send(client, frame, RemoteDelivery::Immediate, registered)?;
         let reply = reply.await;
         if let Some((session, ForegroundAction::Drain)) = &tracking
             && let Some(binding) = client
@@ -2705,8 +2802,10 @@ impl RemoteClient {
         {
             binding.join().await;
         }
+        dispatch.unconfirmed = reply
+            .as_ref()
+            .is_err_and(|issue| !client.confirms_refusal(issue));
         let reply = reply?;
-        dispatch.complete = true;
         if let Some((session, action)) = tracking {
             let incarnation = reply["incarnation"]
                 .as_str()
@@ -2839,7 +2938,7 @@ impl RemoteTransport for RemoteClient {
             let text = fits(&frame, client.max_frame_bytes).map_err(|issue| {
                 CodeModeHostError::unsent(format!("{issue}; the operation was not dispatched"))
             })?;
-            let (registered, mut replies) = waiter();
+            let (registered, mut replies) = waiter(Some(&frame));
             let guard = Pending {
                 client: Arc::clone(client),
                 id,

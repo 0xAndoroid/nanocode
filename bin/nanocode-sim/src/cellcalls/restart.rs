@@ -6,12 +6,13 @@ use std::{
 };
 
 use nanocode_code_mode::{
-    embedded::{CodeModeHostError, HostFuture},
+    embedded::{CodeModeHost, CodeModeHostError, HostFuture},
     remote::{
-        HAND_RESTARTED, RemoteClient, RemoteContext, RemoteDelivery, RemoteFrame, RemoteLink,
-        RemoteOperation, RemoteTransport,
+        HAND_RESTARTED, NOT_RECEIVED, RemoteClient, RemoteContext, RemoteDelivery, RemoteFrame,
+        RemoteLink, RemoteOperation, RemoteReply, RemoteTransport,
     },
 };
+use nanocode_process_contracts::foreground::ForegroundAction;
 use nanocode_sync::{Slot, mpsc};
 use serde_json::{Value, json};
 
@@ -38,7 +39,14 @@ impl RemoteLink for Link {
         Box::pin(async move {
             for frame in frames {
                 if let Some(gate) = &self.gate
-                    && matches!(frame, RemoteFrame::CallbackResult { .. })
+                    && matches!(
+                        frame,
+                        RemoteFrame::CallbackResult { .. }
+                            | RemoteFrame::Request {
+                                operation: RemoteOperation::Guarded { .. },
+                                ..
+                            }
+                    )
                 {
                     gate.wait().await;
                 }
@@ -132,12 +140,13 @@ fn resume(
 pub(super) fn run(closes_on_restart: bool) -> Result<(), String> {
     let (requests_tx, mut requests) = mpsc::unbounded_channel();
     let (replies, replies_rx) = mpsc::unbounded_channel();
+    let gate = std::sync::Arc::new(nanocode_sync::Signal::new());
     let (client, mut driver) = RemoteClient::new(
         Link {
             requests: requests_tx,
             replies: Slot::new(Some(replies_rx)),
             closes_on_restart,
-            gate: None,
+            gate: Some(gate.clone()),
         },
         None,
     );
@@ -189,6 +198,89 @@ pub(super) fn run(closes_on_restart: bool) -> Result<(), String> {
     assert!(poll(driver.as_mut()).is_pending());
     if !matches!(poll(fresh.as_mut()), Poll::Ready(Ok(value)) if value == "replacement") {
         return Err("new call did not return the replacement runtime's reply".to_owned());
+    }
+    continuity(&client, driver, requests, &replies, &gate)
+}
+
+fn next(requests: &mut mpsc::UnboundedReceiver<RemoteFrame>) -> Result<RemoteFrame, String> {
+    while let Ok(frame) = requests.try_recv() {
+        if !matches!(frame, RemoteFrame::Ack { .. }) {
+            return Ok(frame);
+        }
+    }
+    Err("missing foreground frame".into())
+}
+
+fn continuity(
+    client: &RemoteClient,
+    mut driver: HostFuture<'_, String>,
+    mut requests: mpsc::UnboundedReceiver<RemoteFrame>,
+    replies: &mpsc::UnboundedSender<RemoteFrame>,
+    gate: &nanocode_sync::Signal,
+) -> Result<(), String> {
+    let host = client.clone().into_host(Vec::new());
+    let mut answer = |work: Option<RemoteReply>| -> Result<(), String> {
+        assert!(poll(driver.as_mut()).is_pending());
+        if work.is_some() && !gate.is_fired() {
+            catalog(replies, REPLACEMENT)?;
+            assert!(poll(driver.as_mut()).is_pending());
+            if !matches!(next(&mut requests)?, RemoteFrame::Resume { pending } if pending.is_empty())
+            {
+                return Err("resume did not precede the blocked request".into());
+            }
+            gate.fire();
+            assert!(poll(driver.as_mut()).is_pending());
+        }
+        let RemoteFrame::Request { id, operation, .. } = next(&mut requests)? else {
+            return Err("missing foreground request".into());
+        };
+        let result = match operation {
+            RemoteOperation::Foreground {
+                session_id, action, ..
+            } if work.is_none() => Ok(Some(json!({
+                "session_id": session_id, "action": action, "incarnation": REPLACEMENT, "receipts": []
+            }))),
+            RemoteOperation::Guarded { incarnation, .. } if incarnation == REPLACEMENT => {
+                catalog(replies, REPLACEMENT)?;
+                assert!(poll(driver.as_mut()).is_pending());
+                resume(&mut requests, &[id])?;
+                work.ok_or("unexpected guarded work")?
+            }
+            _ => return Err("unexpected foreground request".into()),
+        };
+        replies
+            .send(RemoteFrame::Reply { id, result })
+            .map_err(|error| error.to_string())?;
+        assert!(poll(driver.as_mut()).is_pending());
+        Ok(())
+    };
+    let mut open = host.foreground("same-session", ForegroundAction::Open, "");
+    assert!(poll(open.as_mut()).is_pending());
+    answer(None)?;
+    assert!(matches!(poll(open.as_mut()), Poll::Ready(Ok(_))));
+
+    let context = RemoteContext::new("same-session".into(), "cell".into(), None).owned();
+    let execute = || host.execute("pass", context.as_context());
+    let mut cell = execute();
+    assert!(poll(cell.as_mut()).is_pending());
+    assert!(matches!(poll(execute().as_mut()), Poll::Ready(Err(issue)) if issue.is_unsent()));
+    answer(Some(Ok(Some(json!({"output":"done", "success":true})))))?;
+    assert!(matches!(poll(cell.as_mut()), Poll::Ready(Ok(_))));
+    let mut verify = host.foreground("same-session", ForegroundAction::Verify, REPLACEMENT);
+    assert!(poll(verify.as_mut()).is_pending());
+    answer(None)?;
+    if !matches!(poll(verify.as_mut()), Poll::Ready(Ok(_))) {
+        return Err("a local refusal lost foreground continuity".into());
+    }
+    let mut call = client.call(request("unproven"));
+    assert!(poll(call.as_mut()).is_pending());
+    answer(Some(Err(NOT_RECEIVED.into())))?;
+    assert!(matches!(poll(call.as_mut()), Poll::Ready(Err(error)) if !error.is_unsent()));
+    let mut drain = host.foreground("same-session", ForegroundAction::Drain, REPLACEMENT);
+    assert!(poll(drain.as_mut()).is_pending());
+    answer(None)?;
+    if !matches!(poll(drain.as_mut()), Poll::Ready(Err(_))) {
+        return Err("a bare refusal proved foreground continuity".into());
     }
     Ok(())
 }

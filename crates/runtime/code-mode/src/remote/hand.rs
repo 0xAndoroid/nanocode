@@ -568,6 +568,27 @@ impl Outgoing {
             None => Err((text, error(BRAIN_DISCONNECTED))),
         }
     }
+    fn absent(&self, id: u64) -> Result<(), CodeModeHostError> {
+        #[derive(serde::Serialize)]
+        struct Absence {
+            #[serde(flatten)]
+            reply: Frame,
+            resume_absent: bool,
+        }
+        let text = serde_json::to_string(&Absence {
+            reply: Frame::Reply {
+                id,
+                result: Err(NOT_RECEIVED.into()),
+            },
+            resume_absent: true,
+        })
+        .map_err(error)?;
+        let limit = self.limit.load(Ordering::Relaxed);
+        if text.len() > limit {
+            return Err(super::oversized(text.len(), limit));
+        }
+        self.push(text)
+    }
     fn send(&self, frame: &Frame) -> Result<(), CodeModeHostError> {
         self.push(self.encode(frame)?)
     }
@@ -1718,6 +1739,14 @@ impl Drop for OriginGuard {
     }
 }
 
+fn handler_error(message: String) -> String {
+    if super::client::reserved(&message) {
+        super::client::UNKNOWN_REPLY.into()
+    } else {
+        message
+    }
+}
+
 type ReplyResult = Result<Option<Value>, String>;
 
 enum LiveReply {
@@ -1745,20 +1774,43 @@ impl FullReply {
 
 enum RetainedText {
     Ready(Arc<String>),
-    Lazy(Option<FullReply>),
+    Lazy(FullReply),
+    Unavailable,
 }
 
-impl RetainedText {
-    fn text(&mut self, outgoing: &Outgoing, id: u64) -> Result<Arc<String>, CodeModeHostError> {
-        match self {
-            Self::Ready(text) => Ok(Arc::clone(text)),
-            Self::Lazy(slot) => {
-                let full = slot.take().expect("lazy retained reply is populated");
-                let text = Arc::new(full.encode(outgoing, id)?);
-                *self = Self::Ready(Arc::clone(&text));
-                Ok(text)
+impl Retained {
+    fn materialize(
+        &mut self,
+        outgoing: &Outgoing,
+        id: u64,
+        _sessions: &HashMap<String, Session>,
+    ) -> Result<Arc<String>, CodeModeHostError> {
+        let text = match std::mem::replace(&mut self.text, RetainedText::Unavailable) {
+            RetainedText::Ready(text) if text.len() <= outgoing.limit.load(Ordering::Relaxed) => {
+                Some(text)
             }
-        }
+            RetainedText::Lazy(full) => full.encode(outgoing, id).ok().map(Arc::new),
+            RetainedText::Ready(_) | RetainedText::Unavailable => None,
+        };
+        let text = match text {
+            Some(text) => text,
+            None => {
+                let encoded = outgoing.encode(&Frame::Reply {
+                    id,
+                    result: Err("result unavailable; outcome unknown; do not retry".into()),
+                });
+                #[cfg(not(target_family = "wasm"))]
+                if encoded.is_err()
+                    && let Some((session, _)) = _sessions.get(&self.work.session_id)
+                    && let Some(owner) = session.foreground()
+                {
+                    owner.invalidate();
+                }
+                Arc::new(encoded?)
+            }
+        };
+        self.text = RetainedText::Ready(Arc::clone(&text));
+        Ok(text)
     }
 }
 
@@ -2148,7 +2200,7 @@ async fn drive(mut state: State, mut inbox: mpsc::UnboundedReceiver<Event>) {
         nanocode_sync::select! {
             Some(done) = state.results.recv() => {
                 if let Err(issue) = state.deliver(done) {
-                    nanocode_trace::error!(%issue, "remote reply could not be encoded");
+                    state.fail_connection(issue).await;
                 }
             },
             () = due(&mut state.work_due) => state.publish_work(),
@@ -2240,6 +2292,16 @@ impl State {
         }
     }
 
+    async fn fail_connection(&mut self, issue: CodeModeHostError) {
+        if let Some(ended) = self.ended.take() {
+            self.disconnected();
+            if !self.resumable {
+                self.reset().await;
+            }
+            let _ = ended.send(issue);
+        }
+    }
+
     async fn event(&mut self, event: Event) {
         match event {
             Event::Catalog {
@@ -2290,14 +2352,8 @@ impl State {
                     Ok(frame) => self.frame(frame, charge).await,
                     Err(issue) => Err(issue),
                 };
-                if let Err(issue) = result
-                    && let Some(ended) = self.ended.take()
-                {
-                    self.disconnected();
-                    if !self.resumable {
-                        self.reset().await;
-                    }
-                    let _ = ended.send(issue);
+                if let Err(issue) = result {
+                    self.fail_connection(issue).await;
                 }
             }
             Event::Closed { connection, reply } => {
@@ -2574,26 +2630,25 @@ impl State {
             .as_ref()
             .is_some_and(|running| running.connection != self.connection);
         let status = status.as_deref();
-        let refused = matches!(&live, LiveReply::Result(Err(message)) if message == NOT_RECEIVED);
         let encode_live = |outgoing: &Outgoing, live: LiveReply| match live {
             LiveReply::Encoded(text) => Ok(text),
             LiveReply::Result(result) => reply_text(outgoing, id, result, status),
         };
         match running {
-            Some(running) if running.resumable && !refused => {
-                let (retained, shared) = match full {
-                    Some(full) if !reconnected => {
-                        let text = encode_live(&self.outgoing, live)?;
-                        (RetainedText::Lazy(Some(full)), Arc::new(text))
-                    }
-                    Some(full) => {
-                        let shared = Arc::new(full.encode(&self.outgoing, id)?);
-                        (RetainedText::Ready(Arc::clone(&shared)), shared)
-                    }
-                    None => {
-                        let shared = Arc::new(encode_live(&self.outgoing, live)?);
-                        (RetainedText::Ready(Arc::clone(&shared)), shared)
-                    }
+            Some(running) if running.resumable => {
+                let (text, immediate) = match full {
+                    Some(full) if reconnected => (RetainedText::Lazy(full), None),
+                    full => match encode_live(&self.outgoing, live) {
+                        Ok(text) => {
+                            let text = Arc::new(text);
+                            let retained = match full {
+                                Some(full) => RetainedText::Lazy(full),
+                                None => RetainedText::Ready(Arc::clone(&text)),
+                            };
+                            (retained, Some(text))
+                        }
+                        Err(_) => (RetainedText::Unavailable, None),
+                    },
                 };
                 let work = Arc::new(Pending {
                     kind: BusyKind::Reply,
@@ -2602,14 +2657,15 @@ impl State {
                 });
                 self.unlist(&running.ended);
                 let ended = self.list(&work);
-                self.retained.insert(
-                    id,
-                    Retained {
-                        text: retained,
-                        work,
-                        ended,
-                    },
-                );
+                let retained = self
+                    .retained
+                    .entry(id)
+                    .insert_entry(Retained { text, work, ended })
+                    .into_mut();
+                let shared = match immediate {
+                    Some(text) => text,
+                    None => retained.materialize(&self.outgoing, id, &self.sessions)?,
+                };
                 let _ = self.outgoing.push_shared(shared);
             }
             Some(running) => {
@@ -2645,13 +2701,10 @@ impl State {
         }
         for id in pending {
             if let Some(retained) = self.retained.get_mut(id) {
-                let text = retained.text.text(&self.outgoing, *id)?;
+                let text = retained.materialize(&self.outgoing, *id, &self.sessions)?;
                 self.outgoing.push_shared(text)?;
             } else if !self.running.contains_key(id) {
-                self.outgoing.send(&Frame::Reply {
-                    id: *id,
-                    result: Err(NOT_RECEIVED.into()),
-                })?;
+                self.outgoing.absent(*id)?;
             }
         }
         Ok(())
@@ -2725,7 +2778,7 @@ impl State {
                 };
                 let _ = finished.send(Done {
                     id,
-                    live: LiveReply::Result(live),
+                    live: LiveReply::Result(live.map_err(handler_error)),
                     full: None,
                     status: None,
                 });
@@ -2871,7 +2924,7 @@ impl State {
                     result: Err(REQUEST_IN_USE.into()),
                 })?;
             } else if let Some(retained) = self.retained.get_mut(&id) {
-                let text = retained.text.text(&outgoing, id)?;
+                let text = retained.materialize(&outgoing, id, &self.sessions)?;
                 outgoing.push_shared(text)?;
             }
             return Ok(());
@@ -3048,7 +3101,7 @@ impl State {
                     self.publish_sessions();
                 }
                 Err(issue) => {
-                    self.finish(id, Err(issue.to_string()));
+                    self.finish(id, Err(handler_error(issue.to_string())));
                     return Ok(());
                 }
             }
@@ -3143,7 +3196,7 @@ impl State {
                 local_tools.clone(),
             )
         {
-            self.finish(id, Err(issue.to_string()));
+            self.finish(id, Err(handler_error(issue.to_string())));
             return Ok(());
         }
         let session = if matches!(&operation, RemoteOperation::Cancel { .. }) {
@@ -3227,7 +3280,7 @@ impl State {
                 .await
                 {
                     Ok(live) => live,
-                    Err(issue) => LiveReply::Result(Err(issue.to_string())),
+                    Err(issue) => LiveReply::Result(Err(handler_error(issue.to_string()))),
                 };
                 #[cfg(not(target_family = "wasm"))]
                 if let Some(admission) = admission
