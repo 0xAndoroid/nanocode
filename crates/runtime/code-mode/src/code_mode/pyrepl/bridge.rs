@@ -879,7 +879,7 @@ pub(super) fn attach(
 
 fn attached_file(name: &str, arguments: &Value, metadata: &Value) -> Option<AttachedFile> {
     let field = match name {
-        "read" | "view_pdf" => "path",
+        "read" | "view_audio" | "view_pdf" => "path",
         _ => image_reader(name)?,
     };
     Some(AttachedFile {
@@ -2304,10 +2304,23 @@ print('null')
         ));
 
         let (_, without_files) = extract_body_text_and_attachments(&body, false);
-        assert_eq!(without_files.len(), 1);
-        assert!(matches!(
-            &without_files[0],
-            ToolOutputContent::InputAudio { .. }
-        ));
+        let call = CallAttachments {
+            name: "view_audio".to_owned(),
+            file: attached_file("view_audio", &json!({"path": "clip.pcm"}), &Value::Null),
+            items: without_files,
+        };
+        let output = attach(text, BTreeMap::from([(0, call)]), usize::MAX, |path| path);
+        let ToolOutputBody::Content(items) = output else {
+            panic!("expected audio attachment");
+        };
+        let [
+            _,
+            ToolOutputContent::InputText { text },
+            ToolOutputContent::InputAudio { .. },
+        ] = items.as_slice()
+        else {
+            panic!("expected labeled audio, got {items:?}");
+        };
+        assert_eq!(text, "[attachment 1: view_audio \"clip.pcm\"]");
     }
 }
