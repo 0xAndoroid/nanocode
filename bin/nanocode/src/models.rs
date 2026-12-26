@@ -33,10 +33,15 @@ pub struct Group {
 }
 
 pub fn catalog(clients: &ModelClients) -> Vec<Group> {
-    let mut groups = HarnessFamily::builtin()
-        .into_iter()
-        .map(|family| builtin_group(&family, clients))
-        .collect::<Vec<_>>();
+    let mut groups = Vec::new();
+    for family in HarnessFamily::builtin() {
+        groups.push(builtin_group(&family, clients));
+        if family == HarnessFamily::Codex
+            && let Some(listed) = codex_listed_group(clients)
+        {
+            groups.push(listed);
+        }
+    }
     let gemini = AntigravityHarness::selection(DEFAULT_MODEL);
     groups.push(Group {
         title: family_label(&gemini.family()).to_owned(),
@@ -72,6 +77,26 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
         });
     }
     groups
+}
+
+fn codex_listed_group(clients: &ModelClients) -> Option<Group> {
+    if !clients.has_native_openai() {
+        return None;
+    }
+    let url = clients.codex_listing_url()?;
+    let (models, note) = match clients.codex_models() {
+        Some(Ok(served)) => (served.iter().copied().collect::<Vec<_>>(), None),
+        Some(Err(note)) => (Vec::new(), Some(note)),
+        None => (Vec::new(), None),
+    };
+    Some(Group {
+        title: format!("Codex · listed by {}", listing_host(url)),
+        note,
+        models: models
+            .into_iter()
+            .map(|model| (Route::Native, ModelSelection::Codex(model), None))
+            .collect(),
+    })
 }
 
 pub(crate) fn tempo_catalog(tempo: &Tempo) -> Vec<Group> {
@@ -129,6 +154,9 @@ pub(crate) fn completions(clients: &ModelClients, partial: &str) -> Vec<(String,
 fn builtin_group(family: &HarnessFamily, clients: &ModelClients) -> Group {
     let mut title = family_label(family).to_owned();
     let (models, note) = match family {
+        family if *family == HarnessFamily::Codex && clients.has_native_openai() => {
+            (family.models().collect(), None)
+        }
         family if *family == HarnessFamily::Codex => match clients.codex_models() {
             Some(Ok(served)) => {
                 if let Some(url) = clients.codex_listing_url() {

@@ -40,6 +40,7 @@ enum Served {
 #[derive(Clone, Default)]
 pub struct ModelClients {
     openai: Option<std::sync::Arc<dyn Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync>>,
+    native_openai: Option<std::sync::Arc<dyn Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync>>,
     claude: Option<std::sync::Arc<dyn Fn() -> ClaudeClient + Send + Sync>>,
     warm_up: Option<std::sync::Arc<dyn Fn() -> WarmUp + Send + Sync>>,
     status: Option<std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>>,
@@ -217,6 +218,19 @@ impl ModelClients {
     ) -> Self {
         self.openai = Some(std::sync::Arc::new(openai));
         self
+    }
+
+    #[must_use]
+    pub(crate) fn native_openai(
+        mut self,
+        openai: impl Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync + 'static,
+    ) -> Self {
+        self.native_openai = Some(std::sync::Arc::new(openai));
+        self
+    }
+
+    pub(crate) const fn has_native_openai(&self) -> bool {
+        self.native_openai.is_some()
     }
 
     #[must_use]
@@ -457,6 +471,11 @@ impl ModelClients {
         &self,
         family: Option<&nanocode::HarnessFamily>,
     ) -> std::result::Result<ModelSelection, String> {
+        if self.has_native_openai()
+            && family.is_none_or(|family| *family == nanocode::HarnessFamily::Codex)
+        {
+            return Ok(nanocode::HarnessFamily::Codex.default_model());
+        }
         let models = self
             .codex_models()
             .filter(|_| family.is_none_or(|family| *family == nanocode::HarnessFamily::Codex))
@@ -963,18 +982,27 @@ impl Host {
         thinking: Thinking,
     ) -> Result<Self> {
         let hedging = std::sync::Arc::new(nanocode::hedge::Hedging::new(config.hedge));
-        let openai = match (&config.clients.openai, &config.gateway) {
+        let build_openai = |builder: nanocode::codex::OpenAiBuilder| {
+            builder
+                .raw_api_events(false)
+                .cyber_access_program(config.cyber_access_program)
+                .hedging(std::sync::Arc::clone(&hedging))
+                .build()
+        };
+        let openai = build_openai(match (&config.clients.openai, &config.gateway) {
             (Some(openai), _) => openai(),
             (None, Some(gateway)) => {
                 gateway.check(model)?;
                 OpenAi::builder(gateway.auth.clone()).responses_gateway(gateway.route.clone())
             }
             (None, None) => OpenAi::builder(nanocode::codex::OpenAiAuth::chatgpt()),
-        }
-        .raw_api_events(false)
-        .cyber_access_program(config.cyber_access_program)
-        .hedging(std::sync::Arc::clone(&hedging))
-        .build()?;
+        })?;
+        let native_openai = config
+            .clients
+            .native_openai
+            .as_ref()
+            .map(|native| build_openai(native()))
+            .transpose()?;
         let install = install_id(!config.headless);
         let identified = |client: ClaudeClient| {
             if client.uses_subscription() {
@@ -1108,6 +1136,7 @@ impl Host {
                 }
                 .with_responses_api()
             });
+        let native_codex = native_openai.clone();
         let codex = CodexHarness::new(openai)
             .client_for(move |request| match route(request) {
                 Some(Route::Tempo) => tempo_openai.clone(),
@@ -1122,6 +1151,15 @@ impl Host {
                 Some(Route::OpenRouter) => openrouter_responses.clone(),
                 Some(Route::Native) | None if request.model.is_anthropic_model() => {
                     codex_anthropic.clone()
+                }
+                Some(Route::Native) | None
+                    if native_codex.is_some()
+                        && request
+                            .model
+                            .as_codex()
+                            .is_some_and(|model| Model::ALL.contains(&model)) =>
+                {
+                    native_codex.clone()
                 }
                 _ => None,
             })

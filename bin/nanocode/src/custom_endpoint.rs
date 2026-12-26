@@ -77,12 +77,21 @@ pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, Strin
             }
         }
         OpenAiEndpoint::Custom(base) => {
+            let native = signed_in_to_chatgpt(
+                key.as_ref()
+                    .map_or("the configured endpoint", |(name, _)| name.as_str()),
+            )?;
             clients = clients
                 .unlisted_models(nanocode::HarnessFamily::Codex)
                 .custom_openai(crate::host::CustomOpenAi {
                     base_url: base.clone(),
                     api_key: key.as_ref().map(|(_, key)| key.clone()),
                 });
+            if native {
+                clients = clients.native_openai(|| {
+                    nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::chatgpt())
+                });
+            }
             let auth = match key {
                 Some((_, key)) => nanocode::codex::OpenAiAuth::api_key(key),
                 None => nanocode::codex::OpenAiAuth::gateway_managed(),

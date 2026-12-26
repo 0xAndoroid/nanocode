@@ -406,6 +406,7 @@ fn effective_model(
         None => (Source::BuiltIn, clients.default_model(None)?),
     };
     let source = if model.family() == nanocode::HarnessFamily::Codex
+        && !clients.has_native_openai()
         && clients.codex_listing_url().is_some()
     {
         Source::Listed
