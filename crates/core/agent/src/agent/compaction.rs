@@ -837,13 +837,6 @@ impl<B: PreparedCompaction> Compactor<B> {
         }
     }
 
-    fn resolved(&self) -> Result<()> {
-        self.standing.read(|standing| match &standing.closed {
-            Some(closed @ Closed::Unresolved(_)) => Err(closed.refusal()),
-            Some(Closed::Transient | Closed::Stopped) | None => Ok(()),
-        })
-    }
-
     fn unresolved(&self, detail: &str) {
         if !mutated(Mutation::UnresolvedForgotten) {
             let closed = Closed::Unresolved(Arc::from(detail));
@@ -964,8 +957,12 @@ impl<B: PreparedCompaction> Compactor<B> {
                 return;
             }
         };
+        let closed = backend
+            .compactor()
+            .standing
+            .read(|standing| matches!(standing.closed, Some(Closed::Stopped)));
         let outcome = match ended {
-            _ if state.stopped() || mutated(Mutation::IdleErrorDropped) => {
+            _ if closed || state.stopped() || mutated(Mutation::IdleErrorDropped) => {
                 CompactionOutcome::Cancelled
             }
             Err(error) => CompactionOutcome::Failed(CompactionFailure::Install(error)),
@@ -1077,7 +1074,7 @@ impl<B: PreparedCompaction> Compactor<B> {
 
     pub async fn install_ready(backend: &B, live: &mut B::Live<'_>) -> Result<Option<u64>> {
         backend.compactor().rendered().await;
-        let installed = Self::install_rendered(backend, live).await?;
+        let installed = Self::install_rendered(backend, live, std::future::pending()).await?;
         Ok(installed.map(|(input, _)| input))
     }
 
@@ -1093,30 +1090,28 @@ impl<B: PreparedCompaction> Compactor<B> {
             } else {
                 ready.hold_turn(rendered, cancelled.clone()).await;
             }
-            if ready.trigger == CompactionTrigger::Overflow
-                && cancelled.now_or_never().is_some()
-                && !mutated(Mutation::StoppedOverflowInstalls)
-            {
-                ready.cancel();
-            }
         }
-        Self::install_rendered(backend, live).await
+        Self::install_rendered(backend, live, cancelled).await
     }
 
     async fn install_rendered(
         backend: &B,
         live: &mut B::Live<'_>,
+        cancelled: impl Future<Output = ()> + MaybeSend,
     ) -> Result<Option<(u64, CompactionTail)>> {
         let this = backend.compactor();
-        this.resolved()?;
-        let claimed = this.standing.update(|standing| match &standing.phase {
-            Phase::Ready(ticket, summary) if ticket.state.installable() => {
-                let claimed = (Arc::clone(ticket), Arc::clone(summary));
-                standing.phase = Phase::Installing(Arc::clone(&claimed.0));
-                Some(claimed)
-            }
-            _ => None,
-        });
+        let claimed = this.standing.modify(|standing| match &standing.closed {
+            Some(closed @ Closed::Unresolved(_)) => Err(closed.refusal()),
+            Some(Closed::Transient | Closed::Stopped) => Ok(None),
+            None => match &standing.phase {
+                Phase::Ready(ticket, summary) if ticket.state.installable() => {
+                    let claimed = (Arc::clone(ticket), Arc::clone(summary));
+                    standing.phase = Phase::Installing(Arc::clone(&claimed.0));
+                    Ok(Some(claimed))
+                }
+                _ => Ok(None),
+            },
+        })?;
         let Some((ticket, summary)) = claimed else {
             return Ok(None);
         };
@@ -1125,6 +1120,14 @@ impl<B: PreparedCompaction> Compactor<B> {
             ticket: Some(ticket),
         };
         let ticket = claim.ticket();
+        if ticket.state.trigger == CompactionTrigger::Overflow
+            && cancelled.now_or_never().is_some()
+            && !mutated(Mutation::StoppedOverflowInstalls)
+        {
+            ticket.state.cancel();
+            claim.finish(CompactionOutcome::Cancelled);
+            return Ok(None);
+        }
         let live_cut = backend.cut(live, ticket.cut.items);
         if let Some(stale) = ticket.cut.stale(live_cut.as_ref())
             && !mutated(Mutation::StaleInstalled)
