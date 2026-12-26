@@ -13,7 +13,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -301,12 +301,15 @@ struct ExecutorEntry {
     identity: Arc<()>,
     runtime_id: Option<Box<str>>,
     shutdown: SocketShutdown,
+    terminal: watch::Receiver<Option<String>>,
     closed: watch::Receiver<Option<String>>,
     host: Arc<dyn CodeModeHost>,
+    ended: Arc<OnceLock<Option<String>>>,
     monitor: Slot<AbortHandle>,
 }
 impl Drop for ExecutorEntry {
     fn drop(&mut self) {
+        self.record_release();
         self.shutdown.close();
         if let Some(monitor) = self.monitor.take() {
             monitor.abort();
@@ -314,6 +317,10 @@ impl Drop for ExecutorEntry {
     }
 }
 impl ExecutorEntry {
+    fn record_release(&self) {
+        self.ended.get_or_init(|| self.terminal.borrow().clone());
+    }
+
     fn info(&self, name: &str) -> RunnerInfo {
         RunnerInfo {
             name: name.into(),
@@ -661,6 +668,9 @@ impl RunnerPool {
             }
             (entries, Vec::new())
         });
+        for (_, entry) in &entries {
+            entry.record_release();
+        }
         self.inner.code_mode.detach();
         for (_, entry) in entries {
             entry.status.send_replace(RunnerStatus::Disconnected);
@@ -675,44 +685,38 @@ impl RunnerPool {
         let watched = self.inner.state.read(|state| {
             state
                 .executors
-                .iter()
-                .find(|(_, entry)| entry.mode == RemoteMode::Replace)
-                .map(|(name, entry)| {
+                .values()
+                .find(|entry| entry.mode == RemoteMode::Replace)
+                .map(|entry| {
                     (
-                        name.clone(),
-                        Arc::clone(&entry.identity),
+                        entry.terminal.clone(),
                         entry.status.subscribe(),
-                        entry.closed.clone(),
+                        Arc::clone(&entry.ended),
                     )
                 })
         });
-        let pool = Arc::downgrade(&self.inner);
         async move {
-            let (name, identity, mut status, closed) = watched?;
-            let status = status
-                .wait_for(|status| *status != RunnerStatus::Ready)
-                .await
-                .ok()?
-                .clone();
-            let held = pool.upgrade()?.state.read(|state| {
-                state
-                    .executors
-                    .get(&name)
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.identity, &identity))
-            });
-            let ended = if mutated(Mutation::EndedOnlyByFailure) {
-                matches!(status, RunnerStatus::Failed(_))
-            } else if mutated(Mutation::EndedOnlyByDisconnect) {
-                status == RunnerStatus::Disconnected
-            } else {
-                held
-            };
-            ended.then(|| {
-                closed
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| crate::remote::LOCAL_CLOSED.to_owned())
-            })
+            let (mut terminal, mut status, ended) = watched?;
+            let released = status.wait_for(|status| *status != RunnerStatus::Ready);
+            if mutated(Mutation::EndedOnlyByFailure) || mutated(Mutation::EndedOnlyByDisconnect) {
+                let status = released.await.ok()?;
+                let lost = if mutated(Mutation::EndedOnlyByFailure) {
+                    matches!(*status, RunnerStatus::Failed(_))
+                } else {
+                    *status == RunnerStatus::Disconnected
+                };
+                return lost.then(|| {
+                    terminal
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| crate::remote::LOCAL_CLOSED.to_owned())
+                });
+            }
+            nanocode_sync::select! {
+                _ = terminal.wait_for(Option::is_some) => {}
+                _ = released => {}
+            }
+            ended.get_or_init(|| terminal.borrow().clone()).clone()
         }
     }
 
@@ -875,6 +879,7 @@ impl RunnerPool {
         let workspace = workspace.or_else(|| transport.workspace().map(PathBuf::from));
         let tool_count = transport.definitions().len();
         let runtime_id = transport.runtime_id().map(Box::<str>::from);
+        let terminal = transport.terminal();
         let closed = transport.closed();
         let shutdown = transport.shutdown_handle();
         let host: Arc<dyn CodeModeHost> = Arc::new(transport.into_host());
@@ -890,13 +895,6 @@ impl RunnerPool {
             identity: identity.clone(),
             status: status.subscribe(),
         };
-        let monitor = executor_monitor(
-            Arc::downgrade(&self.inner),
-            name.clone(),
-            identity.clone(),
-            Arc::clone(&host),
-            closed.clone(),
-        );
         let entry = Arc::new(ExecutorEntry {
             config,
             endpoint,
@@ -907,9 +905,11 @@ impl RunnerPool {
             identity,
             runtime_id: runtime_id.clone(),
             shutdown: shutdown.clone(),
+            terminal,
             closed,
             host: Arc::clone(&host),
-            monitor: Slot::new(Some(monitor)),
+            ended: Arc::default(),
+            monitor: Slot::default(),
         });
         let registered = self.inner.state.modify(|state| {
             if state.closed {
@@ -956,9 +956,6 @@ impl RunnerPool {
         let revision = match registered {
             Ok(revision) => revision,
             Err(refusal) => {
-                if let Some(monitor) = entry.monitor.take() {
-                    monitor.abort();
-                }
                 return Err(match refusal {
                     Refusal::Revoked => {
                         shutdown.revoke();
@@ -1002,9 +999,6 @@ impl RunnerPool {
         };
         if let Err(refusal) = bound {
             shutdown.close();
-            if let Some(monitor) = entry.monitor.take() {
-                monitor.abort();
-            }
             if let Some(revision) = self.inner.state.try_update(|state| {
                 if !Arc::ptr_eq(state.executors.get(&name)?, &entry) {
                     return None;
@@ -1017,6 +1011,13 @@ impl RunnerPool {
             }
             return Err(refusal);
         }
+        entry.monitor.put(executor_monitor(
+            Arc::downgrade(&self.inner),
+            name.clone(),
+            Arc::clone(&entry.identity),
+            Arc::clone(&host),
+            entry.closed.clone(),
+        ));
         self.inner.publish(revision, Vec::new());
         let current = self.inner.state.read(|state| {
             state
@@ -1122,6 +1123,7 @@ impl RunnerPool {
         let Some(entry) = entry else {
             return Ok(None);
         };
+        entry.record_release();
         entry.status.send_replace(RunnerStatus::Disconnected);
         self.inner.code_mode.remove_host(name, &entry.host);
         self.inner.code_mode.clear_selections(name);

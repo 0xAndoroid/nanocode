@@ -24,7 +24,7 @@ use nanocode_sync::{
     future::{Either, select},
     stream::FuturesUnordered,
 };
-use nanocode_sync::{mpsc, oneshot};
+use nanocode_sync::{mpsc, oneshot, watch};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
@@ -566,7 +566,7 @@ struct Client {
     turns: Atom<nanocode_sync::Map<String, u64>>,
     operation_timeout: Option<Duration>,
     uptime: Option<Uptime>,
-    failure: Atom<Option<String>>,
+    failure: watch::Sender<Option<String>>,
     hands: Atom<Option<Arc<dyn HandCalls>>>,
     max_frame_bytes: Option<usize>,
     resumable: bool,
@@ -983,7 +983,7 @@ impl RemoteClient {
             turns: Atom::default(),
             operation_timeout,
             uptime,
-            failure: Atom::default(),
+            failure: watch::Sender::default(),
             hands: Atom::default(),
             max_frame_bytes,
             resumable: resumes.is_some(),
@@ -1026,10 +1026,12 @@ impl RemoteClient {
             .outgoing
             .send(Outgoing::frames(vec![first], RemoteDelivery::Immediate));
         let driver = Box::pin(drive(
-            Driver(Arc::downgrade(&client)),
+            Driver {
+                client: Arc::downgrade(&client),
+                frames,
+            },
             link,
             resumes,
-            frames,
             stopped,
             waiters,
         ));
@@ -1075,8 +1077,13 @@ impl RemoteClient {
     }
 
     #[must_use]
+    pub fn subscribe_failure(&self) -> watch::Receiver<Option<String>> {
+        self.client.failure.subscribe()
+    }
+
+    #[must_use]
     pub fn failure(&self) -> Option<String> {
-        Option::clone(&self.client.failure.get())
+        self.client.failure.borrow().clone()
     }
 
     #[must_use]
@@ -1822,7 +1829,6 @@ impl Client {
     }
 
     fn terminate(&self, message: &str, pending: &mut Waiters) {
-        self.failure.set(Some(message.to_owned()));
         self.clear_callbacks();
         fail_pending(
             pending,
@@ -1982,7 +1988,7 @@ impl Client {
     }
 
     fn not_dispatched(&self) -> Result<(), CodeModeHostError> {
-        match Option::clone(&self.failure.get()) {
+        match self.failure.borrow().clone() {
             Some(failure) => Err(error(format!(
                 "{failure}; the operation was not dispatched"
             ))),
@@ -2022,28 +2028,31 @@ fn drain_outgoing(frames: &mut mpsc::UnboundedReceiver<Outgoing>, pending: &mut 
     }
 }
 
-struct Driver(Weak<Client>);
+struct Driver {
+    client: Weak<Client>,
+    frames: mpsc::UnboundedReceiver<Outgoing>,
+}
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        if let Some(client) = self.0.upgrade()
-            && client.failure.read(Option::is_none)
+        if let Some(client) = self.client.upgrade()
+            && client.failure.borrow().is_none()
         {
-            client.failure.set(Some(LOCAL_CLOSED.into()));
+            client.failure.send_replace(Some(LOCAL_CLOSED.into()));
             client.clear_callbacks();
         }
     }
 }
 
 async fn drive(
-    driver: Driver,
+    mut driver: Driver,
     link: impl RemoteLink,
     mut runtime: Option<String>,
-    mut frames: mpsc::UnboundedReceiver<Outgoing>,
     mut stopped: oneshot::Receiver<()>,
     mut pending: Waiters,
 ) -> String {
-    let client = &driver.0;
+    let client = &driver.client;
+    let frames = &mut driver.frames;
     let mut callbacks = FuturesUnordered::new();
     let mut recorders = FuturesUnordered::new();
     let mut acks = Vec::new();
@@ -2163,7 +2172,7 @@ async fn drive(
                                     cancelling.clear();
                                     client.clear_callbacks();
                                     client.unacked.set(nanocode_sync::Map::new());
-                                    drain_outgoing(&mut frames, &mut pending);
+                                    drain_outgoing(frames, &mut pending);
                                     fail_pending(&mut pending, HAND_RESTARTED, RESTART_UNSENT);
                                     runtime = Some(runtime_id);
                                 }
@@ -2353,10 +2362,14 @@ async fn drive(
     };
     drop(callbacks);
     drop(recorders);
-    frames.close();
-    drain_outgoing(&mut frames, &mut pending);
     let message = result.map_or_else(|issue| issue.to_string(), |()| LOCAL_CLOSED.to_owned());
-    if let Some(client) = client.upgrade() {
+    let client = client.upgrade();
+    if let Some(client) = &client {
+        client.failure.send_replace(Some(message.clone()));
+    }
+    frames.close();
+    drain_outgoing(frames, &mut pending);
+    if let Some(client) = client {
         client.terminate(&message, &mut pending);
     }
     link.close(&message).await;
@@ -2730,7 +2743,7 @@ impl RemoteTransport for RemoteClient {
         self.client.tool_selection
     }
     fn ended(&self) -> bool {
-        self.client.outgoing.is_closed() || self.client.failure.read(Option::is_some)
+        self.client.failure.borrow().is_some()
     }
     fn adopt(&self, context: &RemoteContext, tools: Vec<Arc<dyn Tool>>) {
         let held = Adoption::Held {
@@ -2917,7 +2930,7 @@ impl RemoteTransport for RemoteClient {
                 *turns.entry(session_id.clone()).or_default() += 1;
             });
         }
-        if let Some(failure) = Option::clone(&self.client.failure.get()) {
+        if let Some(failure) = self.failure() {
             return Err(error(failure));
         }
         let delivery = delivery(&operation);

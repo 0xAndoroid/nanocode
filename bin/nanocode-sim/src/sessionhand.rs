@@ -836,14 +836,21 @@ async fn ended_after_a_spent_redial() -> Checked {
 async fn asked_after_the_end() -> Checked {
     let stage = Stage::new(Harness::Claude, Shape::PythonOnly)?;
     let machine = Machine::new("machine")?;
-    let (_hand, relay, session) = relayed(&stage, &machine, None).await?;
+    let (_hand, relay, mut session) = relayed(&stage, &machine, None).await?;
     let ended = session.hand_ended();
+    let delayed = session.hand_ended();
     relay.end(Ending::Closed);
     verdict("a close by the peer", ended).await?;
     let asked_late = session.hand_ended().now_or_never().flatten();
     ended_with(
         "a hand asked about after it ended",
         asked_late.map(|ended| ended.reason),
+        nanocode_code_mode::remote::PEER_CLOSED,
+    )?;
+    detach(&mut session).await?;
+    ended_with(
+        "a peer close observed after detach",
+        verdict("a peer close observed after detach", delayed).await?,
         nanocode_code_mode::remote::PEER_CLOSED,
     )?;
     stage.close(session).await
@@ -1698,7 +1705,7 @@ impl RemoteLink for Unanswered {
     }
 
     fn close<'a>(&'a self, _: &'a str) -> HostFuture<'a, ()> {
-        Box::pin(async {})
+        Box::pin(self.sent.closed())
     }
 }
 
@@ -1739,13 +1746,14 @@ async fn session_end_is_confirmed() -> Checked {
 }
 
 async fn ended_connection_is_no_hand() -> Checked {
-    let (sent, _requests) = mpsc::unbounded_channel();
+    let (sent, requests) = mpsc::unbounded_channel();
     let (answers, answered) = mpsc::unbounded_channel();
     let link = Unanswered {
         sent,
         answers: Slot::new(Some(answered)),
     };
-    let (client, driver) = RemoteClient::new(link, None);
+    let (client, mut driver) = RemoteClient::new(link, None);
+    let terminal = client.subscribe_failure();
     let host = client.into_host(Vec::new()).described(&RemoteCatalog {
         definitions: Vec::new(),
         name: None,
@@ -1771,10 +1779,20 @@ async fn ended_connection_is_no_hand() -> Checked {
         "a registered hand is not connected".to_owned()
     })?;
     drop(answers);
-    driver.await;
+    require(driver.as_mut().now_or_never().is_none(), || {
+        "the driver finished before link cleanup".to_owned()
+    })?;
     require(!executors.hand_connected(), || {
         "a hand counts as connected after its connection ended".to_owned()
-    })
+    })?;
+    ended_with(
+        "a blocked link close",
+        terminal.borrow().clone(),
+        "no more answers",
+    )?;
+    drop(requests);
+    driver.await;
+    Ok(())
 }
 
 struct PrepareExtract;

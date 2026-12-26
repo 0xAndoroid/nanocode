@@ -91,7 +91,7 @@ pub struct SocketTransport {
     client: RemoteClient,
     call_deadline: Option<Duration>,
     uptime: Option<Uptime>,
-    closed: Arc<watch::Sender<Option<String>>>,
+    closed: watch::Receiver<Option<String>>,
     definitions: Vec<ToolDefinition>,
     name: Option<String>,
     workspace: Option<String>,
@@ -889,7 +889,10 @@ impl SocketTransport {
         self.workspace.as_deref()
     }
     pub(crate) fn closed(&self) -> watch::Receiver<Option<String>> {
-        self.closed.subscribe()
+        self.closed.clone()
+    }
+    pub(crate) fn terminal(&self) -> watch::Receiver<Option<String>> {
+        self.client.subscribe_failure()
     }
     pub(crate) fn runtime_id(&self) -> Option<&str> {
         self.runtime_id.as_deref()
@@ -949,8 +952,7 @@ impl SocketTransport {
             host,
             ..
         } = catalog;
-        let closed = Arc::new(watch::channel(None).0);
-        let published = Arc::clone(&closed);
+        let (published, closed) = watch::channel(None);
         nanocode_platform::spawn_task(async move {
             let message = driver.await;
             published.send_replace(Some(message));
