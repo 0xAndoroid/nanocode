@@ -152,6 +152,7 @@ default_table='
 1 canary_shell_output_hide_prompt canary --scenario shell_output --mutation hide_prompt
 1 canary_shell_output_hold_line canary --scenario shell_output --mutation hold_line
 1 canary_shell_output_background_stripped canary --scenario shell_output --mutation background_stripped
+1 canary_shell_output_timeout_cap canary --scenario shell_output --mutation timeout_cap
 1 session_hand pass --scenario session_hand
 1 canary_session_hand_hand_facts_from_host canary --scenario session_hand --mutation hand_facts_from_host
 1 canary_session_hand_install_without_hand_facts canary --scenario session_hand --mutation install_without_hand_facts
@@ -1067,6 +1068,10 @@ default_table='
 1 canary_codex_compaction_render_holds_driver canary:8 --scenario codex_compaction --mutation render_holds_driver
 1 canary_codex_compaction_retried_turn_counted canary:8 --scenario codex_compaction --mutation retried_turn_counted
 1 canary_codex_compaction_refused_turn_counted canary:8 --scenario codex_compaction --mutation refused_turn_counted
+1 canary_codex_compaction_rejected_start_blocks_install canary:1 --scenario codex_compaction --mutation rejected_start_blocks_install
+1 canary_codex_compaction_overflow_passes_cancel canary:1 --scenario codex_compaction --mutation overflow_passes_cancel
+1 canary_codex_compaction_overflow_drains_refills canary:1 --scenario codex_compaction --mutation overflow_drains_refills
+1 canary_codex_compaction_install_keeps_settling canary:1 --scenario codex_compaction --mutation install_keeps_settling
 1 canary_codex_compaction_install_drops_prompt canary:8 --scenario codex_compaction --mutation install_drops_prompt
 1 canary_codex_compaction_routed_prompt_unordered canary:8 --scenario codex_compaction --mutation routed_prompt_unordered
 1 canary_codex_compaction_unresolved_keeps_driver canary:8 --scenario codex_compaction --mutation unresolved_keeps_driver
