@@ -1243,6 +1243,33 @@ async fn refused_request(world: &World) -> Result<(), String> {
     session.close().await
 }
 
+async fn preempted_retry(world: &World) -> Result<(), String> {
+    let script = &world.script;
+    let session = world.open(true, Host::default()).await?;
+    session.turn(FIRST, "ASKFIRST").await?;
+    script.plan(&[Answer::TooLarge, Answer::Held(SMALL), Answer::TooLarge]);
+    let (retry, _resume) = script.pause();
+    let turn = session.prompt(FLIGHT, "ASKFLIGHT").await?;
+    retry.wait().await;
+    turn.steer_with_priority(
+        "steer-now".to_owned(),
+        Prompt::new(STEER),
+        SteerPriority::Now,
+    )
+    .await
+    .map_err(failed("steer"))?;
+    let result = crate::mocks::drain_turn_usage(turn, "exceeds the maximum number of tokens").await;
+    let summaries = script.asked.read(Vec::len);
+    let sent = contents(&world.last()?);
+    session.close().await?;
+    if summaries != 1 || result != Err("too large") || holding(&sent, STEER).len() != 1 {
+        return Err(format!(
+            "preempted retry: {summaries} summaries, result {result:?}, request {sent:?}"
+        ));
+    }
+    Ok(())
+}
+
 async fn overflow_after_install(world: &World) -> Result<(), String> {
     let script = &world.script;
     let session = world.open(true, Host::default()).await?;
@@ -2090,6 +2117,7 @@ pub(super) fn simulate(seed: u64) -> (u64, u64, Vec<String>) {
     runs.resumed_install();
     runs.alone("install in the first turn", Store::GateLog, first_turn);
     runs.alone("over the window", Store::GateLog, over_window);
+    runs.alone("preempted retry", Store::GateLog, preempted_retry);
     runs.alone("other login", Store::GateLog, other_login);
     runs.alone("stale", Store::GateLog, stale);
     for store in [Store::GateLog, Store::Kv] {

@@ -1634,7 +1634,9 @@ impl Inner {
                     }
                     Err(error) => return Err(error),
                 };
-                round.accepted();
+                if !matches!(outcome, ReplyOutcome::Preempted) {
+                    round.accepted();
+                }
                 if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
                     turn.calls.store(state.progress.calls, Ordering::SeqCst);
                 }
