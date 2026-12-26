@@ -1361,7 +1361,9 @@ impl Inner {
             _ => state.push(Content::user(parts)),
         }
         self.save(state);
-        self.bind_steers(turn, &steers, call).await?;
+        if self.facts_only() {
+            self.bind_steers(turn, &steers, call).await?;
+        }
         Ok(steers)
     }
 
