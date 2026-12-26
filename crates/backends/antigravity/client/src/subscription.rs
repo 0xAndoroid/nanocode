@@ -240,6 +240,11 @@ pub(crate) enum SearchModelError {
     Missing,
 }
 
+enum SubjectBinding {
+    Compatible(Option<String>),
+    Required(String),
+}
+
 struct Inner {
     project: String,
     state: Atom<TokenState>,
@@ -247,7 +252,7 @@ struct Inner {
     flight: SingleFlight<Result<String, String>>,
     search_model: OnceCell<String>,
     store: Atom<Option<SubscriptionStore>>,
-    subject: Atom<Option<String>>,
+    subject: SubjectBinding,
 }
 
 #[derive(Clone)]
@@ -273,6 +278,14 @@ impl fmt::Debug for SubscriptionAuth {
 
 impl SubscriptionAuth {
     pub fn new(credentials: SubscriptionCredentials, sender: Arc<dyn Sender>) -> Self {
+        Self::bound(credentials, sender, SubjectBinding::Compatible(None))
+    }
+
+    fn bound(
+        credentials: SubscriptionCredentials,
+        sender: Arc<dyn Sender>,
+        subject: SubjectBinding,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 project: credentials.project.clone(),
@@ -281,21 +294,16 @@ impl SubscriptionAuth {
                 flight: SingleFlight::default(),
                 search_model: OnceCell::new(),
                 store: Atom::new(None),
-                subject: Atom::new(None),
+                subject,
             }),
         }
     }
 
-    pub(crate) fn held_to(self, subject: Option<String>) -> Self {
-        self.inner.subject.set(subject);
-        self
-    }
-
-    fn subject(&self, credentials: &SubscriptionCredentials) -> Option<String> {
-        credentials
-            .subject
-            .clone()
-            .or_else(|| self.inner.subject.read(Clone::clone))
+    fn subject<'a>(&'a self, credentials: &'a SubscriptionCredentials) -> Option<&'a str> {
+        match &self.inner.subject {
+            SubjectBinding::Required(subject) => Some(subject),
+            SubjectBinding::Compatible(held) => credentials.subject.as_deref().or(held.as_deref()),
+        }
     }
 
     #[must_use]
@@ -416,9 +424,10 @@ impl SubscriptionAuth {
         held: &SubscriptionCredentials,
         stored: SubscriptionCredentials,
     ) -> Result<SubscriptionCredentials, String> {
-        let same = match (self.subject(held), &stored.subject) {
-            (Some(held), Some(stored)) => held == *stored,
-            (None, _) | (_, None) => stored.project == self.inner.project,
+        let same = match (self.subject(held), stored.subject.as_deref()) {
+            (Some(held), Some(stored)) => held == stored,
+            _ if matches!(self.inner.subject, SubjectBinding::Required(_)) => false,
+            _ => stored.project == self.inner.project,
         };
         if same {
             Ok(stored)
@@ -492,7 +501,9 @@ impl SubscriptionAuth {
     ) -> Result<String, String> {
         let saved = match self.inner.store.read(Clone::clone) {
             Some(store) => {
-                let stored = store.replace(&previous, credentials.clone()).await?;
+                let stored = store
+                    .replace(&previous, credentials.clone(), &self.inner.subject)
+                    .await?;
                 self.same_account(&credentials, stored)?
             }
             None => credentials,

@@ -1,5 +1,6 @@
 use super::{
-    SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_STATE_FILE, SubscriptionAuth, SubscriptionCredentials,
+    SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_STATE_FILE, SubjectBinding, SubscriptionAuth,
+    SubscriptionCredentials,
 };
 use nanocode_http::layer::{BoxFuture, Sender};
 use std::fmt;
@@ -200,10 +201,29 @@ impl SubscriptionStore {
         &self,
         expected: &SubscriptionCredentials,
         credentials: SubscriptionCredentials,
+        binding: &SubjectBinding,
     ) -> Result<SubscriptionCredentials, String> {
         credentials.validate()?;
+        if let SubjectBinding::Required(subject) = binding
+            && credentials.subject.as_ref() != Some(subject)
+        {
+            return Err(super::ACCOUNT_CHANGED.into());
+        }
         let bytes = serde_json::to_vec(&credentials)
             .map_err(|_| "could not encode Antigravity credentials")?;
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(binding, SubjectBinding::Required(_)) && self.storage.is_none() {
+            if let Some(current) =
+                write_native(self.path.clone(), bytes, Some(expected.clone())).await?
+            {
+                current.validate()?;
+                if current.subject != credentials.subject {
+                    return Err(super::ACCOUNT_CHANGED.into());
+                }
+                return self.load().await;
+            }
+            return Ok(credentials);
+        }
         if self
             .storage()
             .compare_and_swap(&self.path, expected.clone(), bytes)
@@ -219,6 +239,23 @@ impl SubscriptionStore {
         self.load_auth_held(sender, None).await
     }
 
+    pub async fn load_auth_for_subject(
+        &self,
+        sender: Arc<dyn Sender>,
+        subject: &str,
+    ) -> Result<SubscriptionAuth, String> {
+        let credentials = self.load().await?;
+        if subject.trim().is_empty() || credentials.subject.as_deref() != Some(subject) {
+            return Err(super::ACCOUNT_CHANGED.into());
+        }
+        Ok(SubscriptionAuth::bound(
+            credentials,
+            sender,
+            SubjectBinding::Required(subject.to_owned()),
+        )
+        .with_store(self.clone()))
+    }
+
     pub(crate) async fn load_auth_held(
         &self,
         sender: Arc<dyn Sender>,
@@ -230,9 +267,10 @@ impl SubscriptionStore {
         {
             return Err(super::ACCOUNT_CHANGED.into());
         }
-        Ok(SubscriptionAuth::new(credentials, sender)
-            .with_store(self.clone())
-            .held_to(subject))
+        Ok(
+            SubscriptionAuth::bound(credentials, sender, SubjectBinding::Compatible(subject))
+                .with_store(self.clone()),
+        )
     }
 }
 
@@ -286,6 +324,18 @@ pub(crate) async fn write<T>(
 where
     T: serde::de::DeserializeOwned + PartialEq + Send + 'static,
 {
+    Ok(write_native(path, bytes, expected).await?.is_none())
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn write_native<T>(
+    path: PathBuf,
+    bytes: Vec<u8>,
+    expected: Option<T>,
+) -> Result<Option<T>, String>
+where
+    T: serde::de::DeserializeOwned + PartialEq + Send + 'static,
+{
     nanocode_platform::spawn_blocking(move || {
         use std::io::Write;
         let parent = path
@@ -312,7 +362,7 @@ where
             let proposed: T = serde_json::from_slice(&bytes)
                 .map_err(|_| "invalid proposed credentials".to_owned())?;
             if current != expected && current != proposed {
-                return Ok(false);
+                return Ok(Some(current));
             }
         }
         let mut staged =
@@ -329,7 +379,7 @@ where
         std::fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(|error| error.to_string())?;
-        Ok(true)
+        Ok(None)
     })
     .await
     .map_err(|error| error.to_string())?

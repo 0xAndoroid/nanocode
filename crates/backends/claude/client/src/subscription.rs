@@ -284,6 +284,7 @@ struct Inner {
     key: String,
     config: ClaudeSubscriptionConfig,
     binding: String,
+    pin: Option<ClaudeIdentity>,
     resolving: SingleFlight<std::result::Result<(HeaderMap, ClaudeIdentity), ResolveError>>,
     refreshing: Atom<Weak<Renewal>>,
 }
@@ -374,6 +375,32 @@ enum State {
 }
 
 impl State {
+    fn check_pin(&self, pin: Option<&ClaudeIdentity>) -> Result<()> {
+        let Some(pin) = pin else {
+            return Ok(());
+        };
+        let matches = match self {
+            Self::Ready { token, identity }
+            | Self::Exchanging {
+                restore: Some(Restore { token, identity }),
+            }
+            | Self::Validating {
+                token,
+                prior: Some(identity),
+            } => identity == pin && !token.mismatches_expected(pin),
+            Self::Validating { token, prior: None } => token.proves_expected(pin),
+            Self::SignedOut
+            | Self::AccountOnHold
+            | Self::Pending { .. }
+            | Self::Exchanging { restore: None } => true,
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(ClaudeSubscriptionError::Invalid)
+        }
+    }
+
     fn mismatches_expected(&self, expected: &ClaudeIdentity) -> bool {
         match self {
             Self::Ready { identity, .. }
@@ -456,6 +483,15 @@ impl ClaudeSubscription {
         key: impl Into<String>,
         config: ClaudeSubscriptionConfig,
     ) -> Result<Self> {
+        Self::bound(host, key, config, None)
+    }
+
+    pub(crate) fn bound(
+        host: Arc<dyn ClaudeSubscriptionHost>,
+        key: impl Into<String>,
+        config: ClaudeSubscriptionConfig,
+        pin: Option<ClaudeIdentity>,
+    ) -> Result<Self> {
         for endpoint in [
             &config.authorize_url,
             &config.token_url,
@@ -486,6 +522,7 @@ impl ClaudeSubscription {
                 key,
                 config,
                 binding,
+                pin,
                 resolving: SingleFlight::default(),
                 refreshing: Atom::default(),
             }),
@@ -518,9 +555,11 @@ impl ClaudeSubscription {
                 envelope.state
             }
         };
+        state.check_pin(self.inner.pin.as_ref())?;
         Ok((stored.revision, state))
     }
     async fn save(&self, revision: u64, state: State) -> Result<u64> {
+        state.check_pin(self.inner.pin.as_ref())?;
         let payload = serde_json::to_string(&Envelope {
             version: 1,
             binding: self.inner.binding.clone(),

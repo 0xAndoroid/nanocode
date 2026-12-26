@@ -710,6 +710,13 @@ default_table='
 1 canary_credential_pool_failed_issue_not_cooled canary:8 --scenario credential_pool --mutation failed_issue_not_cooled
 1 canary_credential_pool_forgets_issuer canary:8 --scenario credential_pool --mutation forgets_issuer
 1 canary_credential_pool_retries_throttled canary:8 --scenario credential_pool --mutation retries_throttled
+1 canary_credential_pool_ignore_organization canary:8 --scenario credential_pool --mutation ignore_organization
+1 canary_credential_pool_trust_stored_id canary:8 --scenario credential_pool --mutation trust_stored_id
+1 canary_credential_pool_cached_after_conflict canary:8 --scenario credential_pool --mutation cached_after_conflict
+1 canary_credential_pool_adopt_by_project canary:8 --scenario credential_pool --mutation adopt_by_project
+1 canary_credential_pool_skip_refresh_lock canary:8 --scenario credential_pool --mutation skip_refresh_lock
+1 canary_credential_pool_repeat_usage canary:8 --scenario credential_pool --mutation repeat_usage
+1 canary_credential_pool_drop_renewal_identity canary:8 --scenario credential_pool --mutation drop_renewal_identity
 4 pg_pool pass --scenario pg_pool
 1 pg_pool_twice pass --scenario pg_pool --twice
 1 canary_pg_pool_waits_unbounded canary:8 --scenario pg_pool --mutation waits_unbounded

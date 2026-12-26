@@ -415,13 +415,42 @@ pub fn load_chatgpt_home_account_held_from(
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub fn load_chatgpt_home_account_strict_from(
+    home: &std::path::Path,
+    name: &str,
+    expected_id: &str,
+) -> Result<OpenAiAuth, OpenAiAuthError> {
+    load_named_chatgpt_account_with(home, name, Some(expected_id), None).map(|(auth, _)| auth)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn load_chatgpt_home_account_held_for_sim(
+    home: &std::path::Path,
+    name: &str,
+    expected_id: &str,
+    http: nanocode_http::Client,
+) -> Result<OpenAiAuth, OpenAiAuthError> {
+    load_named_chatgpt_account_with(home, name, Some(expected_id), Some(http)).map(|(auth, _)| auth)
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn load_named_chatgpt_account(
     home: &std::path::Path,
     name: &str,
 ) -> Result<(OpenAiAuth, Option<Arc<str>>), OpenAiAuthError> {
+    load_named_chatgpt_account_with(home, name, None, None)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn load_named_chatgpt_account_with(
+    home: &std::path::Path,
+    name: &str,
+    expected_id: Option<&str>,
+    http: Option<nanocode_http::Client>,
+) -> Result<(OpenAiAuth, Option<Arc<str>>), OpenAiAuthError> {
     let path = chatgpt_account_file(home, name)
         .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
-    chatgpt::load_chatgpt_auth_with_id(path).map_err(|error| {
+    chatgpt::load_chatgpt_auth_with_id(path, expected_id, http).map_err(|error| {
         OpenAiAuthError::LoginRequired(Arc::from(format!(
             "ChatGPT account '{name}' is not signed in ({error}); run `nc login codex --account {name}`"
         )))

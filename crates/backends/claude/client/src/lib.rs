@@ -48,7 +48,8 @@ pub use auth::{
 pub use federation::{ClaudeIdentityTokenSource, ClaudeTokenCache, ClaudeWorkloadIdentity};
 #[cfg(not(target_family = "wasm"))]
 pub use home::{
-    ClaudeHomeLogin, claude_home_access_token_at, claude_home_accounts, claude_home_identity,
+    ClaudeHomeLogin, claude_home_access_token_at, claude_home_accounts, claude_home_auth_held_at,
+    claude_home_auth_held_for_sim, claude_home_identity,
 };
 pub use openai_responses::is_openai_model;
 pub use pool::ClaudeAuthPool;

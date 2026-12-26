@@ -1,3 +1,5 @@
+mod identity;
+
 use std::{
     future::Future,
     ops::Range,
@@ -52,16 +54,30 @@ pub enum CredentialPoolMutation {
     FailedIssueNotCooled,
     ForgetsIssuer,
     RetriesThrottled,
+    IgnoreOrganization,
+    TrustStoredId,
+    CachedAfterConflict,
+    AdoptByProject,
+    SkipRefreshLock,
+    RepeatUsage,
+    DropRenewalIdentity,
 }
 
 impl CredentialPoolMutation {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 13] = [
         Self::None,
         Self::CoolKeepsActive,
         Self::CoolingFirst,
         Self::FailedIssueNotCooled,
         Self::ForgetsIssuer,
         Self::RetriesThrottled,
+        Self::IgnoreOrganization,
+        Self::TrustStoredId,
+        Self::CachedAfterConflict,
+        Self::AdoptByProject,
+        Self::SkipRefreshLock,
+        Self::RepeatUsage,
+        Self::DropRenewalIdentity,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -78,6 +94,13 @@ impl CredentialPoolMutation {
             Self::FailedIssueNotCooled => "failed_issue_not_cooled",
             Self::ForgetsIssuer => "forgets_issuer",
             Self::RetriesThrottled => "retries_throttled",
+            Self::IgnoreOrganization => "ignore_organization",
+            Self::TrustStoredId => "trust_stored_id",
+            Self::CachedAfterConflict => "cached_after_conflict",
+            Self::AdoptByProject => "adopt_by_project",
+            Self::SkipRefreshLock => "skip_refresh_lock",
+            Self::RepeatUsage => "repeat_usage",
+            Self::DropRenewalIdentity => "drop_renewal_identity",
         }
     }
 
@@ -91,7 +114,15 @@ impl CredentialPoolMutation {
 
     const fn rule(self) -> Rule {
         match self {
-            Self::None | Self::RetriesThrottled => Rule::None,
+            Self::None
+            | Self::RetriesThrottled
+            | Self::IgnoreOrganization
+            | Self::TrustStoredId
+            | Self::CachedAfterConflict
+            | Self::AdoptByProject
+            | Self::SkipRefreshLock
+            | Self::RepeatUsage
+            | Self::DropRenewalIdentity => Rule::None,
             Self::CoolKeepsActive => Rule::CoolKeepsActive,
             Self::CoolingFirst => Rule::CoolingFirst,
             Self::FailedIssueNotCooled => Rule::FailedIssueNotCooled,
@@ -887,7 +918,8 @@ fn run_seed(seed: u64, mutation: CredentialPoolMutation) -> Outcome {
     let mut shape = String::new();
     let verdict = run_pool(seed, &clock, &mut stats, &mut shape)
         .and_then(|digest| run_client(seed, &clock, &mut stats, &mut shape, digest))
-        .and_then(|digest| run_invariants(mutation, digest));
+        .and_then(|digest| run_invariants(mutation, digest))
+        .and_then(|digest| identity::check(seed, &clock, mutation, digest));
     pool_sim::mutate(Rule::None);
     client_sim::mutate(ClientRule::None);
     let (digest, wrong) = match verdict {

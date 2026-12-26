@@ -49,6 +49,7 @@ struct Entry {
 pub(crate) struct HomeHost {
     path: PathBuf,
     http: nanocode_http::Client,
+    pin: Option<ClaudeIdentity>,
 }
 
 impl HomeHost {
@@ -191,11 +192,17 @@ impl ClaudeSubscriptionHost for HomeHost {
 
 impl HomeHost {
     pub(crate) fn at(home: &Path) -> Arc<Self> {
-        nanocode_tls::install_default_rustls_crypto_provider();
+        let http = Self::http();
         Arc::new(Self {
             path: home.join(FILE),
-            http: nanocode_http::client(),
+            http,
+            pin: None,
         })
+    }
+
+    fn http() -> nanocode_http::Client {
+        nanocode_tls::install_default_rustls_crypto_provider();
+        nanocode_http::client()
     }
 
     fn signed_in_keys(path: &Path, known: Option<u64>) -> io::Result<Option<(u64, Vec<String>)>> {
@@ -218,6 +225,14 @@ impl HomeHost {
         self: &Arc<Self>,
         key: String,
     ) -> Result<ClaudeSubscription, ClaudeSubscriptionError> {
+        if let Some(pin) = &self.pin {
+            return ClaudeSubscription::bound(
+                Arc::clone(self) as Arc<dyn ClaudeSubscriptionHost>,
+                key,
+                ClaudeSubscriptionConfig::default(),
+                Some(pin.clone()),
+            );
+        }
         let id = (self.path.clone(), key);
         SUBSCRIPTIONS.modify(|live| {
             if let Some(shared) = live.get(&id).and_then(WeakClaudeSubscription::upgrade) {
@@ -655,6 +670,45 @@ impl crate::ClaudeClient {
         let login = Arc::new(HomeOnly::held(home, account, identity)?);
         Ok(Self::subscription(Self::http_client(), login).with_account(account))
     }
+}
+
+pub fn claude_home_auth_held_at(
+    home: &Path,
+    name: &str,
+    identity: ClaudeIdentity,
+) -> Result<Arc<dyn ClaudeAuthProvider>, ClaudeSubscriptionError> {
+    held_provider(home, name, identity, None)
+}
+
+pub fn claude_home_auth_held_for_sim(
+    home: &Path,
+    name: &str,
+    identity: ClaudeIdentity,
+    http: nanocode_http::Client,
+) -> Result<Arc<dyn ClaudeAuthProvider>, ClaudeSubscriptionError> {
+    held_provider(home, name, identity, Some(http))
+}
+
+fn held_provider(
+    home: &Path,
+    name: &str,
+    identity: ClaudeIdentity,
+    http: Option<nanocode_http::Client>,
+) -> Result<Arc<dyn ClaudeAuthProvider>, ClaudeSubscriptionError> {
+    if identity.account.trim().is_empty() || identity.organization.trim().is_empty() {
+        return Err(ClaudeSubscriptionError::Invalid);
+    }
+    let key = account_key(name)?;
+    Ok(Arc::new(HomeOnly {
+        home: Arc::new(HomeHost {
+            path: home.join(FILE),
+            http: http.unwrap_or_else(HomeHost::http),
+            pin: Some(identity.clone()),
+        }),
+        key: Some(key),
+        accounts: Atom::default(),
+        opened: Arc::new(Atom::new(Some(identity))),
+    }))
 }
 
 pub async fn claude_home_access_token_at(

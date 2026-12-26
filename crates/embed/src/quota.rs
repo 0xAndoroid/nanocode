@@ -1,9 +1,15 @@
 use std::path::{Path, PathBuf};
 
 use nanocode::antigravity::{Client, SubscriptionStore, antigravity_account_file_in};
-use nanocode::claude::subscription::{ClaudeSubscription, ClaudeSubscriptionStatus};
+use nanocode::claude::{
+    self,
+    subscription::{ClaudeIdentity, ClaudeSubscription, ClaudeSubscriptionStatus},
+};
 use nanocode::codex::transport::rate_limit::bucket_id_for_window;
-use nanocode::codex::{OpenAiAuthError, auth::chatgpt_account_file};
+use nanocode::codex::{
+    OpenAiAuth, OpenAiAuthError,
+    auth::{self, chatgpt_account_file},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -182,41 +188,67 @@ pub async fn fetch(
         }
         QuotaHarness::Claude => Ok(fetch_claude_quota(account_label, home).await?.report),
         QuotaHarness::Codex => {
-            let path = chatgpt_account_file(home, account_label).map_err(host::Error::from)?;
-            let auth_error = |error| match error {
-                OpenAiAuthError::LoginRequired(_) => PlanError::LoginRequired {
-                    provider: harness,
-                    account: account.map(str::to_owned),
-                    path: path.clone(),
-                },
-                _ => "Codex quota auth failed".into(),
-            };
-            let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, account)
-                .map_err(auth_error)?;
-            let snapshot = auth.snapshot().await.map_err(auth_error)?;
-            nanocode::codex::transport::install_default_rustls_crypto_provider();
-            let mut request = nanocode_http::client()
-                .get(CODEX_USAGE_URL)
-                .timeout(QUOTA_TIMEOUT)
-                .bearer_auth(snapshot.bearer())
-                .header(
-                    nanocode_http::header::USER_AGENT,
-                    concat!("nanocode/", env!("CARGO_PKG_VERSION")),
-                );
-            if let Some(account_id) = snapshot.account_id() {
-                request = request.header("ChatGPT-Account-ID", account_id);
-            }
-            let response = request
-                .send()
-                .await
-                .map(nanocode_http::decode_flate_response)
-                .map_err(|_| "Codex quota request failed")?;
-            let body = usage_body(harness, response).await?;
-            let payload = usage_json("Codex", &body)?;
-            let now_secs = nanocode_platform::unix_millis() / 1000;
-            Ok(parse_codex_usage_quota(&payload, account_label, now_secs))
+            let auth = auth::load_chatgpt_home_account_from(home, account);
+            fetch_codex_quota(home, account_label, auth, None).await
         }
     }
+}
+
+fn usage_client() -> nanocode_http::Client {
+    nanocode::codex::transport::install_default_rustls_crypto_provider();
+    nanocode_http::client()
+}
+
+pub async fn fetch_codex_held(
+    home: &Path,
+    name: &str,
+    account_id: &str,
+) -> std::result::Result<QuotaReport, PlanError> {
+    let auth = auth::load_chatgpt_home_account_strict_from(home, name, account_id);
+    fetch_codex_quota(home, name, auth, None).await
+}
+
+pub(crate) async fn fetch_codex_quota(
+    home: &Path,
+    account_label: &str,
+    auth: std::result::Result<OpenAiAuth, OpenAiAuthError>,
+    http: Option<nanocode_http::Client>,
+) -> std::result::Result<QuotaReport, PlanError> {
+    let path = chatgpt_account_file(home, account_label).map_err(host::Error::from)?;
+    let auth_error = |error| match error {
+        OpenAiAuthError::LoginRequired(_) => PlanError::LoginRequired {
+            provider: QuotaHarness::Codex,
+            account: Some(account_label.to_owned()),
+            path: path.clone(),
+        },
+        _ => "Codex quota auth failed".into(),
+    };
+    let snapshot = auth
+        .map_err(auth_error)?
+        .snapshot()
+        .await
+        .map_err(auth_error)?;
+    let mut request = http
+        .unwrap_or_else(usage_client)
+        .get(CODEX_USAGE_URL)
+        .timeout(QUOTA_TIMEOUT)
+        .bearer_auth(snapshot.bearer())
+        .header(
+            nanocode_http::header::USER_AGENT,
+            concat!("nanocode/", env!("CARGO_PKG_VERSION")),
+        );
+    if let Some(account_id) = snapshot.account_id() {
+        request = request.header("ChatGPT-Account-ID", account_id);
+    }
+    let response = request
+        .send()
+        .await
+        .map(nanocode_http::decode_flate_response)
+        .map_err(|_| "Codex quota request failed")?;
+    let body = usage_body(QuotaHarness::Codex, response).await?;
+    let payload = usage_json("Codex", &body)?;
+    let now_secs = nanocode_platform::unix_millis() / 1000;
+    Ok(parse_codex_usage_quota(&payload, account_label, now_secs))
 }
 
 pub async fn fetch_claude_with_evidence(
@@ -252,12 +284,47 @@ async fn fetch_claude_quota(
     let Ok(token) = nanocode::claude::claude_home_access_token_at(home, Some(account)).await else {
         return Err(claude_auth_error(account, home).await);
     };
-    nanocode::codex::transport::install_default_rustls_crypto_provider();
-    let response = nanocode_http::client()
+    let request = usage_client()
         .get(CLAUDE_USAGE_URL)
-        .timeout(QUOTA_TIMEOUT)
         .bearer_auth(token)
-        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("anthropic-beta", "oauth-2025-04-20");
+    claude_usage(account, request).await
+}
+
+pub async fn fetch_claude_held(
+    home: &Path,
+    name: &str,
+    account: &str,
+    organization: &str,
+) -> std::result::Result<ClaudeQuotaEvidence, PlanError> {
+    let identity = ClaudeIdentity {
+        account: account.to_owned(),
+        organization: organization.to_owned(),
+    };
+    let auth = claude::claude_home_auth_held_at(home, name, identity)
+        .map_err(|_| "Claude quota auth failed")?;
+    fetch_claude_held_with(name, auth.as_ref(), usage_client()).await
+}
+
+pub(crate) async fn fetch_claude_held_with(
+    name: &str,
+    auth: &dyn claude::ClaudeAuthProvider,
+    http: nanocode_http::Client,
+) -> std::result::Result<ClaudeQuotaEvidence, PlanError> {
+    let headers = auth
+        .headers()
+        .await
+        .map_err(|_| "Claude quota auth failed")?;
+    let request = http.get(CLAUDE_USAGE_URL).headers(headers);
+    claude_usage(name, request).await
+}
+
+async fn claude_usage(
+    account: &str,
+    request: nanocode_http::RequestBuilder,
+) -> std::result::Result<ClaudeQuotaEvidence, PlanError> {
+    let response = request
+        .timeout(QUOTA_TIMEOUT)
         .header(
             nanocode_http::header::USER_AGENT,
             concat!("nanocode/", env!("CARGO_PKG_VERSION")),

@@ -1,6 +1,6 @@
 use nanocode::{
     antigravity::{Client, SubscriptionStore, antigravity_account_file_in},
-    claude::claude_home_access_token_at,
+    claude::{ClaudeClient, claude_home_access_token_at, subscription::ClaudeIdentity},
     codex::auth::load_chatgpt_home_account_from,
 };
 use std::{
@@ -14,11 +14,30 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("expected provider and account"));
     };
     let home = env::current_dir()?;
-    let account = Some(account.as_str());
+    let name = account.as_str();
+    let account = Some(name);
     let runtime = nanocode_executor::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let observed = match provider.as_str() {
+        "invalid-claude" => {
+            let identity = ClaudeIdentity {
+                account: "A".into(),
+                organization: "org".into(),
+            };
+            if nanocode_tls::rustls::crypto::CryptoProvider::get_default().is_some()
+                || runtime
+                    .block_on(claude_home_access_token_at(&home, account))
+                    .is_ok()
+                || ClaudeClient::home_subscription_held_at(&home, name, identity).is_ok()
+                || nanocode_tls::rustls::crypto::CryptoProvider::get_default().is_some()
+            {
+                return Err(io::Error::other(
+                    "invalid account opened a Claude client or installed TLS",
+                ));
+            }
+            return Ok(());
+        }
         "claude" => runtime
             .block_on(claude_home_access_token_at(&home, account))
             .map_err(io::Error::other)?,

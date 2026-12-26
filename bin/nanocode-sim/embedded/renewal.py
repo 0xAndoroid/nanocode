@@ -242,16 +242,16 @@ class Renewal(PlanCase):
                 self.refresh(provider, "refresh_token_reused" if provider == "codex" else "invalid_grant")
                 self.result(proc, None)
 
-    def test_refresh_at_client_margin(self):
-        now = int(time.time())
+    def fixed_clock(self, now):
         clock = self.home / "clock.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", clock, "-ldl"],
                        input=f"""
 #include <dlfcn.h>
 #include <time.h>
+#include <unistd.h>
 int clock_gettime(clockid_t id, struct timespec *ts) {{
     if (id == CLOCK_REALTIME) {{
-        *ts = (struct timespec){{.tv_sec = {now}}};
+        *ts = (struct timespec){{.tv_sec = {now} + (access("tick", F_OK) == 0)}};
         return 0;
     }}
     int (*next)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
@@ -262,6 +262,31 @@ int clock_gettime(clockid_t id, struct timespec *ts) {{
             self.env.update(DYLD_INSERT_LIBRARIES=str(clock), DYLD_FORCE_FLAT_NAMESPACE="1")
         else:
             self.env["LD_PRELOAD"] = str(clock)
+
+    def test_invalid_claude_account_leaves_tls_unset(self):
+        subprocess.run([RENEWAL, "invalid-claude", "bad/name"], cwd=self.home, env=self.env,
+                       check=True, timeout=10)
+
+    def test_opaque_codex_lifetime_starts_after_the_credential_reread(self):
+        now = int(time.time())
+        self.fixed_clock(now)
+        login(self.home, "codex", now - 1, "work")
+        slot = self.home / "chatgpt-accounts/work.json"
+        with self.reader("codex") as proc:
+            conn = self.https(*TOKEN_ENDPOINT["codex"])
+            slot.rename(self.home / "saved")
+            os.mkfifo(slot, 0o600)
+            self.reply(conn, '{"access_token":"fixture-opaque","expires_in":301}')
+            subprocess.run(["sh", "-ec", 'exec 3>"$1"; mv saved "$1"; touch tick; cat "$1" >&3',
+                            "reread", slot], cwd=self.home, timeout=10, check=True)
+            self.result(proc, "fixture-opaque")
+        self.assertEqual(json.loads(slot.read_text())["tokens"]["expires_at"], now + 302)
+        with self.reader("codex") as proc:
+            self.result(proc, "fixture-opaque")
+
+    def test_refresh_at_client_margin(self):
+        now = int(time.time())
+        self.fixed_clock(now)
         for provider, margin in (("claude", 300), ("codex", 300), ("antigravity", 60)):
             with self.subTest(provider=provider):
                 cached = login(self.home, provider, now + margin + 1, "work")

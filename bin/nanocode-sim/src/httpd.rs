@@ -497,12 +497,12 @@ impl Connect for Connector {
     }
 }
 
-struct Incoming {
-    head: RequestHead,
-    body: Vec<u8>,
+pub(crate) struct Incoming {
+    pub head: RequestHead,
+    pub body: Vec<u8>,
 }
 
-async fn request(
+pub(crate) async fn request(
     side: &ServerSide,
     buffer: &mut Vec<u8>,
     idle: Duration,
