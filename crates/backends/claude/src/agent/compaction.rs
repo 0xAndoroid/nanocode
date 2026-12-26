@@ -143,6 +143,15 @@ fn effort_in_effect(messages: &[HistoryMessage]) -> Option<crate::Effort> {
         .and_then(|config| config.effort)
 }
 
+impl Conversation {
+    pub(super) fn unpack_loaded_summary(&mut self) {
+        let mut messages = self.with_summary(history::History::default());
+        history::strip_thinking(&mut messages);
+        self.messages = messages;
+        self.summary.clear();
+    }
+}
+
 impl State {
     pub(super) async fn at_boundary(
         &self,
@@ -202,10 +211,7 @@ impl State {
             return Ok(());
         }
         self.load_all(&[&conversation.messages]).await?;
-        let mut messages = conversation.with_summary(history::History::default());
-        history::strip_thinking(&mut messages);
-        conversation.messages = messages;
-        conversation.summary.clear();
+        conversation.unpack_loaded_summary();
         Ok(())
     }
 

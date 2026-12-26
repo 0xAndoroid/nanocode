@@ -133,6 +133,7 @@ pub enum Mutation {
     TicketUsageInTurn,
     InstallForgetsEffort,
     InstallDropsTail,
+    ReopenPacksBoundary,
     SummaryPromptMovesNotice,
     UnresolvedInstallRunsOn,
     BlockedInstallStops,
@@ -207,6 +208,25 @@ pub enum Mutation {
     LateEndKeepsSteers,
     RemovedSteerContinues,
     ShutdownCancelHeld,
+}
+
+type Loan = (
+    std::sync::Arc<nanocode_sync::Signal>,
+    std::sync::Arc<nanocode_sync::Signal>,
+);
+
+std::thread_local! {
+    static NEXT_LOAN: std::cell::Cell<Option<Loan>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn hold_next_loan() -> Loan {
+    let loan = Loan::default();
+    NEXT_LOAN.set(Some(loan.clone()));
+    loan
+}
+
+pub(crate) fn take_loan_hold() -> Option<Loan> {
+    NEXT_LOAN.take()
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

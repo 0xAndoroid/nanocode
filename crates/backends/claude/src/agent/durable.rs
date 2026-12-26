@@ -19,6 +19,12 @@ impl ClaudeBuilder {
         restored: crate::durability::Restored,
     ) -> Result<(Self, Vec<u64>, Option<crate::WireStamp>)> {
         let (mut this, synced, synced_stamp) = self.apply_folded_restored(restored)?;
+        if let Some(snapshot) = &mut this.restored
+            && !snapshot.conversation.summary.is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::ReopenPacksBoundary)
+        {
+            snapshot.conversation.unpack_loaded_summary();
+        }
         this.policy = Some(policy);
         Ok((this, synced, synced_stamp))
     }
@@ -991,6 +997,10 @@ impl State {
 
     pub(super) async fn lend_conversation(&self) -> Result<owner::Lent<Conversation>> {
         let mut conversation = self.conversation.lend().await?;
+        if let Some((lent, release)) = crate::sim::take_loan_hold() {
+            lent.fire();
+            release.wait().await;
+        }
         self.restore_deferred(&mut conversation).await?;
         Ok(conversation)
     }

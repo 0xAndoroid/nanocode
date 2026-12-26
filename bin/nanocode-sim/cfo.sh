@@ -1006,6 +1006,7 @@ default_table='
 1 canary_compaction_ticket_empty_tail_summarized_again canary:8 --scenario compaction_ticket --mutation empty_tail_summarized_again
 1 canary_compaction_ticket_stopped_overflow_installs canary:8 --scenario compaction_ticket --mutation stopped_overflow_installs
 1 prepared_compaction pass --scenario prepared_compaction
+1 canary_prepared_compaction_reopen_packs_boundary canary:8 --scenario prepared_compaction --mutation reopen_packs_boundary
 1 canary_prepared_compaction_install_drops_tail canary:8 --scenario prepared_compaction --mutation install_drops_tail
 1 canary_prepared_compaction_install_forgets_effort canary:8 --scenario prepared_compaction --mutation install_forgets_effort
 1 canary_prepared_compaction_ticket_usage_in_turn canary:8 --scenario prepared_compaction --mutation ticket_usage_in_turn

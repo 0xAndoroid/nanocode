@@ -66,6 +66,10 @@ enum Broken {
 
 const MUTATIONS: &[(&str, Broken)] = &[
     (
+        "reopen_packs_boundary",
+        Broken::Claude(Claude::ReopenPacksBoundary),
+    ),
+    (
         "install_drops_tail",
         Broken::Claude(Claude::InstallDropsTail),
     ),
@@ -2037,6 +2041,38 @@ fn oversized_fork(seed: u64) -> Checked<u64> {
     })
 }
 
+fn reopened_boundary(seed: u64) -> Checked<u64> {
+    run(seed, "reopened boundary".to_owned(), |run| {
+        let wire = Wire::new(false);
+        let medium = run.medium(Store::Gates, false);
+        run.act("compact", async {
+            let session = open(&wire, &medium, sonnet(), true).await?;
+            session.turn("p0", "").await?;
+            receipt(&session.compact().await?, "installed").await?;
+            session.close().await
+        })?;
+        run.act("capture before the first request", async {
+            let session = open(&wire, &medium, sonnet(), false).await?;
+            let (lent, release) = nanocode::claude::sim::hold_next_loan();
+            let turn = session.begun("p1", "").await?;
+            lent.wait().await;
+            let begun = session.agent.begin_compaction(None).await;
+            release.fire();
+            turn.result().await.map_err(|error| error.to_string())?;
+            let ticket = begun
+                .map_err(|error| error.to_string())?
+                .ok_or("the reopened summary was not captured")?;
+            receipt(&ticket, "installed").await?;
+            let sent = history(&wire.last(true)?)?;
+            require(sent == ["sum"], || {
+                format!("the reopened compaction saw {sent:?}")
+            })?;
+            session.close().await
+        })?;
+        Ok(wire.calls.get().len() as u64)
+    })
+}
+
 fn dropped_session(seed: u64) -> Checked<u64> {
     run(seed, "dropped session".to_owned(), |run| {
         let wire = Wire::new(seed.is_multiple_of(2));
@@ -2629,7 +2665,8 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 68] = [
+    let cases: [(&str, Checked<u64>); 69] = [
+        ("reopened boundary", reopened_boundary(seed)),
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
         (
