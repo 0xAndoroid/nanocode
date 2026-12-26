@@ -512,3 +512,211 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
         served.join().unwrap();
     }
 }
+
+fn advertised(value: &Value, names: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                if matches!(key.as_str(), "tools" | "functionDeclarations")
+                    && let Value::Array(tools) = item
+                {
+                    for tool in tools {
+                        if let Some(name) = tool["name"].as_str() {
+                            names.push(name.to_owned());
+                        }
+                    }
+                }
+                advertised(item, names);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| advertised(item, names)),
+        _ => {}
+    }
+}
+
+fn gemini_response(call: Option<Value>) -> String {
+    let part = call.map_or_else(
+        || json!({"text":"done"}),
+        |call| json!({"functionCall":call}),
+    );
+    let chunk = json!({
+        "candidates":[{"content":{"role":"model","parts":[part]},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2},
+    });
+    format!("data: {chunk}\n\n")
+}
+
+fn no_tools_options(root: &Path, harness: &str, model: &str, key: &str) -> OpenOptions {
+    let home = root.join("nanocode");
+    let workspace = root.join("workspace");
+    for dir in [&home, &workspace] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    OpenOptions {
+        home,
+        cwd: workspace.display().to_string(),
+        harness: harness.into(),
+        model: model.into(),
+        auth_mode: Some("api-key".into()),
+        env: HashMap::from([(key.to_owned(), "local-fixture".to_owned())]),
+        no_tools: true,
+        ..OpenOptions::default()
+    }
+}
+
+#[test]
+fn no_tools_advertises_zero_tools_and_refuses_calls_across_harnesses() -> crate::host::Result<()> {
+    let runtime = nanocode_executor::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    for harness in ["claude", "codex", "pi", "antigravity"] {
+        let dir = TempDir::new();
+        let marker = dir.0.join("workspace").join("marker");
+        let touch = format!("touch {}", marker.display());
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (options, clients, replies) = match harness {
+            "claude" => (
+                no_tools_options(&dir.0, harness, "claude-sonnet-4-6", "ANTHROPIC_API_KEY"),
+                Some(EmbedClients::default().claude(move || {
+                    ClaudeClient::new(
+                        ClaudeClient::http_client(),
+                        format!("{url}/v1/messages"),
+                        "local-fixture",
+                    )
+                })),
+                vec![
+                    response(0, Some(("Bash", json!({"command":touch})))),
+                    response(1, None),
+                ],
+            ),
+            "codex" => (
+                no_tools_options(&dir.0, harness, "gpt-6.3-astra", "OPENAI_API_KEY"),
+                Some(EmbedClients::default().openai(move || {
+                    OpenAi::builder(OpenAiAuth::api_key("local-fixture"))
+                        .api_base_url(format!("{url}/v1"))
+                        .transport(ResponsesTransport::Https)
+                        .history(ResponsesHistory::FullReplay)
+                        .store(false)
+                        .websocket_warmup(false)
+                })),
+                vec![codex_call(0, &touch), codex_response(1, None)],
+            ),
+            "pi" => {
+                let mut options =
+                    no_tools_options(&dir.0, harness, "claude-sonnet-4-6", "ANTHROPIC_API_KEY");
+                options.provider = Some("anthropic".into());
+                options.base_url = Some(url);
+                (
+                    options,
+                    None,
+                    vec![
+                        response(0, Some(("bash", json!({"command":touch})))),
+                        response(1, None),
+                    ],
+                )
+            }
+            _ => {
+                let options = no_tools_options(
+                    &dir.0,
+                    harness,
+                    nanocode::antigravity::DEFAULT_MODEL,
+                    "GEMINI_API_KEY",
+                );
+                let app_data = options.home.join("antigravity");
+                let mut clients = EmbedClients::default();
+                clients.antigravity = Some(
+                    nanocode::antigravity::AntigravityHarness::new()
+                        .endpoint(nanocode::antigravity::Endpoint {
+                            base_url: url,
+                            auth: nanocode::antigravity::Auth::ApiKey("local-fixture".into()),
+                            user_agent: "fixture".into(),
+                            route: nanocode::antigravity::Route::GeminiApi,
+                            notice: None,
+                        })
+                        .app_data(app_data),
+                );
+                (
+                    options,
+                    Some(clients),
+                    vec![
+                        gemini_response(Some(
+                            json!({"name":"run_command","args":{"CommandLine":touch}}),
+                        )),
+                        gemini_response(None),
+                    ],
+                )
+            }
+        };
+        let served = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            serve_model(listener, replies, |body| requests.push(body));
+            requests
+        });
+        runtime.block_on(async {
+            let mut session = match clients {
+                Some(clients) => Session::open_with_clients(options, clients).await?,
+                None => Session::open(options).await?,
+            };
+            let turn = session
+                .start("Touch the marker".into(), "turn-0".into(), None, None)
+                .await?;
+            let _ = nanocode_platform::timeout(Duration::from_secs(60), turn).await?;
+            session
+                .close(false, crate::embedded::CloseCompaction::Cancel)
+                .await?;
+            Ok::<_, crate::host::Error>(())
+        })?;
+        let requests = served.join().map_err(|_| "model fixture failed")?;
+        assert_eq!(requests.len(), 2, "{harness}");
+        for body in &requests {
+            let mut names = Vec::new();
+            advertised(&serde_json::from_slice(body)?, &mut names);
+            assert_eq!(names, Vec::<String>::new(), "{harness}");
+        }
+        assert!(!marker.exists(), "{harness} executed a tool call");
+    }
+    Ok(())
+}
+
+fn codex_call(step: usize, command: &str) -> String {
+    let item = json!({"type":"function_call","name":"exec_command","call_id":format!("ex{step}"),
+        "arguments":json!({"cmd":command}).to_string()});
+    let done = json!({"type":"response.output_item.done","item":item});
+    let completed = json!({"type":"response.completed","response":{"id":format!("r{step}"),
+        "status":"completed","output":[item]}});
+    format!(
+        "event: response.output_item.done\ndata: {done}\n\nevent: response.completed\ndata: {completed}\n\n"
+    )
+}
+
+#[test]
+fn no_tools_refuses_resuming_existing_session() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let runtime = nanocode_executor::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let closed = Session::open(claude_options(&dir.0)).await?;
+        let closed_id = closed.id().to_owned();
+        closed
+            .close(false, crate::embedded::CloseCompaction::Cancel)
+            .await?;
+        let live = Session::open(claude_options(&dir.0)).await?;
+        for id in [closed_id.as_str(), live.id(), "nonexistent-session"] {
+            let mut options =
+                no_tools_options(&dir.0, "claude", "claude-sonnet-4-6", "ANTHROPIC_API_KEY");
+            options.resume_session_id = Some(id.to_owned());
+            let Err(error) = Session::open(options).await else {
+                return Err(format!("no_tools resumed {id}").into());
+            };
+            assert_eq!(
+                error.to_string(),
+                "no_tools sessions cannot resume an existing session"
+            );
+        }
+        live.close(false, crate::embedded::CloseCompaction::Cancel)
+            .await?;
+        Ok(())
+    })
+}

@@ -851,7 +851,7 @@ impl EmbedHost {
         thinking: Thinking,
         hooks: EmbedHooks,
     ) -> Result<Self> {
-        Self::build_inner(config, model, thinking, hooks, false).await
+        Self::build_inner(config, model, thinking, hooks, false, false).await
     }
 
     pub(crate) async fn build_inner(
@@ -860,7 +860,20 @@ impl EmbedHost {
         thinking: Thinking,
         hooks: EmbedHooks,
         acknowledge_started_turns: bool,
+        no_tools: bool,
     ) -> Result<Self> {
+        let no_tools = no_tools
+            .then(|| {
+                nanocode::Tools::builder()
+                    .without_defaults()
+                    .exposure(crate::tools::ToolExposure::DirectOnly)
+                    .build()
+            })
+            .transpose()?;
+        let subagents = match no_tools {
+            Some(_) => Subagents::Off,
+            None => config.subagents,
+        };
         let hedging = Arc::new(nanocode::hedge::Hedging::new(config.hedge));
         let strict = config.auth_mode != AuthMode::Auto;
         let family = model.family();
@@ -898,7 +911,7 @@ impl EmbedHost {
         let hand = Arc::new(nanocode_sync::Atom::new(None::<nanocode::HandDescription>));
         let described = Arc::clone(&hand);
         let bound = config.replace;
-        let codex_direct = config.codex_direct;
+        let codex_direct = config.codex_direct && no_tools.is_none();
         let skip_finish_check = config.skip_finish_check;
         let no_reasoning_replay = config.no_reasoning_replay;
         let tool_output_token_limit = config.tool_output_token_limit;
@@ -974,7 +987,7 @@ impl EmbedHost {
                     None
                 })
                 .direct_tools_for(move |_| codex_direct)
-                .direct_subagents(config.subagents == Subagents::AllModels)
+                .direct_subagents(subagents == Subagents::AllModels)
                 .headless(config.headless)
                 .codesign(config.codesign)
                 .configure(move |builder| {
@@ -1060,7 +1073,7 @@ impl EmbedHost {
                 }
                 None
             })
-            .direct_subagents(config.subagents == Subagents::AllModels)
+            .direct_subagents(subagents == Subagents::AllModels)
             .headless(config.headless)
             .codesign(config.codesign)
             .configure(move |builder| {
@@ -1126,6 +1139,9 @@ impl EmbedHost {
                         .collect(),
                 );
             }
+            if let Some(tools) = &no_tools {
+                pi = pi.tools(tools.clone());
+            }
             if let Some(tokens) = config.max_output_tokens {
                 pi = pi.max_output_tokens(tokens);
             }
@@ -1156,7 +1172,7 @@ impl EmbedHost {
                             .map_err(nanocode::NanocodeError::InvalidRequest)
                     })
                 })
-                .direct_subagents(config.subagents == Subagents::AllModels)
+                .direct_subagents(subagents == Subagents::AllModels)
                 .headless(config.headless)
                 .context_window_tokens(config.context_window);
             builder = builder.google(google);
@@ -1164,14 +1180,22 @@ impl EmbedHost {
         builder = builder
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
-            .direct_code_tools(config.direct_tools.clone());
+            .direct_code_tools(match no_tools {
+                Some(_) => Vec::new(),
+                None => config.direct_tools.clone(),
+            });
         if let Some(instructions) = &config.system_prompt {
             builder = builder.instructions(instructions.as_str());
         }
-        if config.replace || !hooks.default_cua {
+        if no_tools.is_some() || config.replace || !hooks.default_cua {
             builder = builder.without_cua();
         }
-        if config.replace {
+        if let Some(tools) = &no_tools {
+            builder = builder
+                .tools(tools.clone())
+                .runner_management(false)
+                .without_runners();
+        } else if config.replace {
             builder = builder.runner_management(false);
         } else {
             for provider in &config.tool_providers {
@@ -1193,14 +1217,16 @@ impl EmbedHost {
                 builder = builder.tool_provider(mcp);
             }
         }
-        if let Some(dispatch) = config.clients.mcp() {
-            builder = builder.tool_provider(dispatch.clone());
-        }
-        for runner in &config.runners {
-            builder = builder.runner(runner.clone());
-        }
-        for server in &config.runner_servers {
-            builder = builder.runner_server(server.clone());
+        if no_tools.is_none() {
+            if let Some(dispatch) = config.clients.mcp() {
+                builder = builder.tool_provider(dispatch.clone());
+            }
+            for runner in &config.runners {
+                builder = builder.runner(runner.clone());
+            }
+            for server in &config.runner_servers {
+                builder = builder.runner_server(server.clone());
+            }
         }
         builder = match &config.store {
             Some(store) => builder.durability(store.clone()),
@@ -1212,7 +1238,7 @@ impl EmbedHost {
                 builder = builder.acknowledge_started_turns();
             }
         }
-        if config.subagents == Subagents::Off {
+        if subagents == Subagents::Off {
             builder = builder.without_subagents();
         }
         let builder = builder.harness_model(model.clone()).thinking(thinking);

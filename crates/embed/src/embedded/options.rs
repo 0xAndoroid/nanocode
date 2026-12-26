@@ -62,12 +62,14 @@ pub struct OpenOptions {
     pub hand: Option<Hand>,
     pub tool_providers: Vec<Arc<dyn crate::tools::DynamicToolProvider>>,
     pub mcp: Option<nanocode::tools::mcp::McpDispatch>,
+    pub no_tools: bool,
 }
 
 pub(super) struct Plan {
     pub(super) config: EmbedHostConfig,
     pub(super) model: ModelSelection,
     pub(super) launch: Launch,
+    pub(super) no_tools: bool,
 }
 
 pub(super) struct Launch {
@@ -85,6 +87,31 @@ impl OpenOptions {
         if let Some(policy) = &mut self.settings.context_steps {
             policy.validate_and_normalize()?;
         }
+        if self.no_tools {
+            if self.resume_session_id.is_some() {
+                return Err("no_tools sessions cannot resume an existing session".into());
+            }
+            if self.hand.is_some() {
+                return Err("no_tools sessions cannot use a replacement hand".into());
+            }
+            self.pyrepl = None;
+            self.environment.clear();
+            self.pass_env.clear();
+            self.tool_providers.clear();
+            self.mcp = None;
+            let settings = &mut self.settings;
+            settings.python_only = None;
+            settings.web_fetch_command = Some(Vec::new());
+            settings.web_search_command = Some(Vec::new());
+            settings.no_subagents = Some(true);
+            if !settings
+                .hidden_tools
+                .iter()
+                .any(|name| name == "update_up_next")
+            {
+                settings.hidden_tools.push("update_up_next".into());
+            }
+        }
         let cwd = Path::new(&self.cwd);
         let cwd_is_absolute = if self.hand.is_some() {
             is_absolute_remote_workspace(cwd)
@@ -101,7 +128,9 @@ impl OpenOptions {
         {
             return Err("Python worker and lease paths must be absolute".into());
         }
-        let shell = if let Some(hand) = &self.hand {
+        let shell = if self.no_tools {
+            nanocode_home::SessionShell::Disabled
+        } else if let Some(hand) = &self.hand {
             if hand.name.trim().is_empty()
                 || hand.token.trim().is_empty()
                 || hand.endpoint.trim().is_empty()
@@ -222,6 +251,7 @@ impl OpenOptions {
         capabilities.check_service_tier(tier)?;
         let workspace = match &self.hand {
             Some(_) => self.home.clone(),
+            None if self.no_tools => std::fs::canonicalize(&self.cwd)?,
             None => {
                 let shell = session_context
                     .chosen_shell()
@@ -247,6 +277,7 @@ impl OpenOptions {
         Ok(Plan {
             config,
             model,
+            no_tools: self.no_tools,
             launch: Launch {
                 resume: self.resume_session_id,
                 thinking,

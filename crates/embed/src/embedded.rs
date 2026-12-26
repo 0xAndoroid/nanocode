@@ -149,6 +149,7 @@ impl Session {
             plan.launch.thinking,
             host::EmbedHooks::default(),
             true,
+            plan.no_tools,
         )
         .boxed()
         .await?;
