@@ -1061,13 +1061,51 @@ struct CallbackAnswer {
     _charge: super::wire::QueuedCallback,
 }
 
+#[derive(Clone, Copy)]
+enum Delivery {
+    Open,
+    Sending,
+    Sent,
+    Closed,
+}
+
 #[derive(Clone)]
 struct PendingCallback {
     wake: Arc<Signal>,
     phase: PendingPhase,
-    sent: Arc<AtomicBool>,
+    delivery: Arc<Atom<Delivery>>,
     origin: Arc<LastActivity>,
     _slot: Arc<nanocode_sync::Reservation>,
+}
+
+impl PendingCallback {
+    fn resend(self, outgoing: &Outgoing) -> Result<(), CodeModeHostError> {
+        let PendingPhase::Waiting { frame, .. } = self.phase else {
+            return Ok(());
+        };
+        let claimed = self.delivery.update(|state| match state {
+            Delivery::Open => {
+                *state = Delivery::Sending;
+                true
+            }
+            Delivery::Sent => true,
+            Delivery::Sending | Delivery::Closed => false,
+        });
+        if !claimed {
+            return Ok(());
+        }
+        let result = outgoing.push_shared(frame);
+        self.delivery.update(|state| {
+            if matches!(state, Delivery::Sending) {
+                *state = if result.is_ok() {
+                    Delivery::Sent
+                } else {
+                    Delivery::Open
+                };
+            }
+        });
+        result
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1115,10 +1153,8 @@ impl CallbackBus {
             if self
                 .pending
                 .read(|pending| pending.requests.contains_key(&id))
-                && let PendingPhase::Waiting { frame, .. } = entry.phase
             {
-                entry.sent.store(true, Ordering::SeqCst);
-                self.outgoing.push_shared(frame)?;
+                entry.resend(&self.outgoing)?;
             }
         }
         Ok(())
@@ -1223,17 +1259,14 @@ async fn callback(
     );
     let wake = Arc::new(Signal::new());
     let wire = bus.outgoing.wire.get();
-    let sent = Arc::new(AtomicBool::new(false));
-    let unanswered = |message: &str| {
-        if sent.load(Ordering::SeqCst) {
-            Ok(ToolOutput::outcome_unknown(message))
-        } else {
-            Err(error(CALLBACK_UNSENT))
-        }
+    let delivery = Arc::new(Atom::new(Delivery::Open));
+    let unanswered = |message: &str| match *delivery.set(Delivery::Closed) {
+        Delivery::Sending | Delivery::Sent => Ok(ToolOutput::outcome_unknown(message)),
+        Delivery::Open | Delivery::Closed => Err(error(CALLBACK_UNSENT)),
     };
     let pending = PendingCallback {
         wake: wake.clone(),
-        sent: sent.clone(),
+        delivery: delivery.clone(),
         phase: PendingPhase::Waiting {
             frame: text.clone(),
             held: wire.is_none(),
@@ -1271,7 +1304,7 @@ async fn callback(
         if let Err(issue) = wire.send_shared(text.clone()) {
             return unanswered(issue.message());
         }
-        sent.store(true, Ordering::SeqCst);
+        delivery.set(Delivery::Sent);
     }
     drop(frame);
     drop(pending);
@@ -3482,6 +3515,31 @@ mod tests {
                     (CALLBACK_UNSENT.into(), Value::Null)
                 );
 
+                let rejected = catalog();
+                rejected.bus.hold(1);
+                let mut stale = None;
+                let closed = || {
+                    drop(link(&rejected));
+                    assert!(rejected.bus.resend().is_err());
+                    rejected.bus.hold(2);
+                    stale = rejected
+                        .bus
+                        .pending
+                        .read(|state| state.requests.iter().next().map(|(_, entry)| entry.clone()));
+                    rejected.bus.fail_pending(Some(2));
+                };
+                assert_eq!(
+                    outcome(&rejected, closed).await,
+                    (CALLBACK_UNSENT.into(), Value::Null)
+                );
+
+                let mut frames = link(&rejected);
+                stale
+                    .expect("a resend already found the request")
+                    .resend(&rejected.bus.outgoing)
+                    .expect("the link is up");
+                assert!(frames.try_recv().is_err());
+
                 let resent = catalog();
                 resent.bus.hold(1);
                 let dropped = || {
@@ -3499,6 +3557,9 @@ mod tests {
                 let mut frames = link(&sent);
                 let dropped = || {
                     assert!(frames.try_recv().is_ok());
+                    sent.bus.hold(1);
+                    drop(link(&sent));
+                    assert!(sent.bus.resend().is_err());
                     sent.bus.fail_pending(None);
                 };
                 assert_eq!(
