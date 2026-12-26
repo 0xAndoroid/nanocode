@@ -85,12 +85,11 @@ pub(super) fn install(
         .for_backend(handle.session_id(), "claude")
         .headless_exec_description(mode.headless)
         .with_code_mode_policy(crate::code_mode_policy::claude_tool_policy());
-    let runtime = Arc::new(ToolRuntime::new_with_tools(
-        workspace.clone(),
-        Vec::new(),
-        &tools,
-        Arc::clone(&context),
-    ));
+    let runtime =
+        ToolRuntime::new_with_tools(workspace.clone(), Vec::new(), &tools, Arc::clone(&context));
+    #[cfg(not(target_family = "wasm"))]
+    let runtime = runtime.with_execution_denied(handle.is_transient());
+    let runtime = Arc::new(runtime);
 
     let guard = Arc::new(RuntimeGuard {
         control: runtime.control(),

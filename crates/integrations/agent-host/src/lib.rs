@@ -307,6 +307,11 @@ impl HostServices for Services {
                 } else {
                     tools.with_runner_pool(self.pool.clone())
                 };
+                if handle.is_transient() {
+                    let executors = tools.code_mode_executors().cloned().unwrap_or_default();
+                    executors.pin_fork(handle.session_id());
+                    tools = tools.with_code_mode_executors(executors);
+                }
                 if let Some(store) = store {
                     tools = tools.with_default_process_route_store(
                         process_routes::DurableProcessRoutes::new(store),

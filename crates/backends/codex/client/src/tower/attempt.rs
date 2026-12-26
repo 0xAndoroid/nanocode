@@ -463,6 +463,21 @@ impl ResponsesAttempt {
         self.attempt
     }
 
+    #[must_use]
+    pub fn has_server_web_search(&self) -> bool {
+        self.canonical_input()
+            .iter()
+            .find_map(|item| match item {
+                ResponseItem::AdditionalTools { tools, .. } => Some(tools),
+                _ => None,
+            })
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| matches!(tool, crate::client::ToolDefinition::WebSearch { .. }))
+            })
+    }
+
     pub fn input_items(&self) -> impl Iterator<Item = &ResponseItem> {
         self.input().iter()
     }

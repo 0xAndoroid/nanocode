@@ -95,6 +95,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                 lineage.root_session_id.as_str()
             }),
     )
+    .with_transient(builder.transient)
     .with_origin(
         builder
             .lineage

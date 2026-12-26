@@ -1376,6 +1376,9 @@ impl Inner {
     }
 
     async fn tell_instructions(&self, state: &mut State) -> Result<()> {
+        if self.config.transient {
+            return Ok(());
+        }
         let told = latest_drift_notice(&state.contents)
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats));
         let changed = nanocode_agent_core::instructions_changed(

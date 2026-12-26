@@ -195,16 +195,14 @@ struct State {
 #[derive(Clone)]
 enum Pin {
     Foreground(Weak<dyn CodeModeHost>),
-    Fork(Option<Weak<dyn CodeModeHost>>),
+    Fork,
 }
 
 impl Pin {
     fn admits(&self, host: &Arc<dyn CodeModeHost>) -> bool {
         match self {
-            Self::Foreground(pinned) | Self::Fork(Some(pinned)) => {
-                pinned.ptr_eq(&Arc::downgrade(host))
-            }
-            Self::Fork(None) => false,
+            Self::Foreground(pinned) => pinned.ptr_eq(&Arc::downgrade(host)),
+            Self::Fork => false,
         }
     }
 }
@@ -439,7 +437,7 @@ impl State {
         if crate::sim::mutated(crate::sim::Mutation::ForegroundPinKept) {
             return;
         }
-        self.pins.retain(|_, pin| matches!(pin, Pin::Fork(_)));
+        self.pins.retain(|_, pin| matches!(pin, Pin::Fork));
     }
 
     fn placement(&self, session_id: &str) -> Placement {
@@ -1351,7 +1349,7 @@ impl CodeModeExecutors {
             {
                 return Err(disconnected(&name));
             }
-            if !matches!(state.pins.get(session_id), Some(Pin::Fork(_))) {
+            if !matches!(state.pins.get(session_id), Some(Pin::Fork)) {
                 state
                     .pins
                     .insert(session_id.into(), Pin::Foreground(Arc::downgrade(&host)));
@@ -1381,12 +1379,15 @@ impl CodeModeExecutors {
         if crate::sim::mutated(crate::sim::Mutation::ForkReachesNewHand) {
             return;
         }
-        self.state.try_update(|state| {
-            let required = state.required.as_ref()?;
-            let host = state.executors.get(&required.name).map(Arc::downgrade);
-            state.pins.insert(session_id.into(), Pin::Fork(host));
-            Some(())
+        self.state.update(|state| {
+            state.pins.insert(session_id.into(), Pin::Fork);
         });
+    }
+
+    #[must_use]
+    pub fn is_execution_denied(&self, session_id: &str) -> bool {
+        self.state
+            .read(|state| matches!(state.pins.get(session_id), Some(Pin::Fork)))
     }
 
     pub fn inherit_pin(&self, session_id: &str, parent_session_id: &str) {
@@ -1394,7 +1395,7 @@ impl CodeModeExecutors {
             let pin = state
                 .pins
                 .get(parent_session_id)
-                .filter(|pin| matches!(pin, Pin::Fork(_)))?
+                .filter(|pin| matches!(pin, Pin::Fork))?
                 .clone();
             state.pins.insert(session_id.into(), pin);
             Some(())
@@ -1577,13 +1578,18 @@ impl CodeModeExecutors {
 
     pub fn forget(&self, session_id: &str) {
         if !self.state.read(|state| {
-            state.sessions.contains_key(session_id) || state.selections.contains_key(session_id)
+            state.sessions.contains_key(session_id)
+                || state.selections.contains_key(session_id)
+                || matches!(state.pins.get(session_id), Some(Pin::Fork))
         }) {
             return;
         }
         self.state.update(|state| {
             state.selections.remove(session_id);
             state.sessions.remove(session_id);
+            if matches!(state.pins.get(session_id), Some(Pin::Fork)) {
+                state.pins.remove(session_id);
+            }
         });
     }
 
@@ -2228,6 +2234,21 @@ mod tests {
         ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
             Box::pin(async { Err(CodeModeHostError::new("unused")) })
         }
+    }
+
+    #[test]
+    fn transient_pins_end_per_session_not_per_family() {
+        let executors = CodeModeExecutors::new();
+        executors.pin_fork("fork");
+        executors.inherit_pin("child", "fork");
+        executors.forget("fork");
+        assert!(!executors.is_execution_denied("fork"));
+        assert!(executors.is_execution_denied("child"));
+        executors.inherit_pin("grandchild", "child");
+        executors.forget("child");
+        assert!(executors.is_execution_denied("grandchild"));
+        executors.forget("grandchild");
+        assert!(!executors.is_execution_denied("grandchild"));
     }
 
     #[test]

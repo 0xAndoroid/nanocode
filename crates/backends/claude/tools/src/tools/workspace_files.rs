@@ -45,10 +45,15 @@ impl ClaudeWorkspaceFiles {
         context: Arc<nanocode_home::SessionContext>,
     ) -> Result<Self, String> {
         let given = root.as_ref();
-        let root = fs::canonicalize(given).map_err(|e| format!("workspace root: {e}"))?;
-        if !root.is_dir() {
-            return Err("workspace root is not a directory".into());
-        }
+        let root = if context.uses_stored_workspace() {
+            given.to_path_buf()
+        } else {
+            let root = fs::canonicalize(given).map_err(|e| format!("workspace root: {e}"))?;
+            if !root.is_dir() {
+                return Err("workspace root is not a directory".into());
+            }
+            root
+        };
         Ok(Self {
             base: root.clone(),
             confined: false,

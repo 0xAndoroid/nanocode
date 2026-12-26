@@ -83,6 +83,30 @@ pub(super) struct Launch {
 }
 
 impl OpenOptions {
+    pub(super) fn transient_context(&mut self) -> Result<Arc<SessionContext>> {
+        if self.resume_session_id.is_none() {
+            return Err("a transient fork requires a stored session ID".into());
+        }
+        if self.hand.is_some()
+            || self.mcp.is_some()
+            || self.pyrepl.is_some()
+            || !self.tool_providers.is_empty()
+            || self.no_tools
+        {
+            return Err("a transient fork inherits its source's tools without execution".into());
+        }
+        if !self.home.is_absolute() || !is_absolute_remote_workspace(Path::new(&self.cwd)) {
+            return Err("session home and cwd must be absolute paths".into());
+        }
+        if let Some(policy) = &mut self.settings.context_steps {
+            policy.validate_and_normalize()?;
+        }
+        Ok(Arc::new(SessionContext::transient_fork(
+            self.home.clone(),
+            std::mem::take(&mut self.settings),
+        )))
+    }
+
     pub(super) fn take_context(&mut self) -> Result<Arc<SessionContext>> {
         if let Some(policy) = &mut self.settings.context_steps {
             policy.validate_and_normalize()?;
@@ -250,6 +274,7 @@ impl OpenOptions {
         capabilities.check_thinking(thinking)?;
         capabilities.check_service_tier(tier)?;
         let workspace = match &self.hand {
+            None if session_context.uses_stored_workspace() => PathBuf::from(&self.cwd),
             Some(_) => self.home.clone(),
             None if self.no_tools => std::fs::canonicalize(&self.cwd)?,
             None => {
@@ -270,7 +295,7 @@ impl OpenOptions {
                 std::fs::canonicalize(&self.cwd)?
             }
         };
-        if !workspace.is_dir() {
+        if !session_context.uses_stored_workspace() && !workspace.is_dir() {
             return Err("session workspace must be a directory".into());
         }
         let config = self.config(session_context, &model, workspace, store, gates)?;
@@ -469,7 +494,7 @@ fn resolve_cache_ttl(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
     use nanocode::{Model, codex::CyberAccessProgram};
@@ -514,7 +539,10 @@ mod tests {
         runtime.block_on(async { nanocode_executor::timeout(DEADLINE, future).await? })
     }
 
-    async fn advertise(name: &str, workspace: &str) -> Result<(String, JoinHandle<Result<()>>)> {
+    pub(in crate::embedded) async fn advertise(
+        name: &str,
+        workspace: &str,
+    ) -> Result<(String, JoinHandle<Result<()>>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
         let catalog =
@@ -539,13 +567,25 @@ mod tests {
                 if matches!(message, Message::Close(_)) {
                     break;
                 }
+                if let Message::Text(text) = message {
+                    let request: serde_json::Value = serde_json::from_str(&text)?;
+                    if request["type"] == "request" {
+                        let operation = &request["operation"];
+                        assert!(
+                            operation.get("Execute").is_none() && operation.get("Call").is_none(),
+                            "{operation}"
+                        );
+                        let reply = json!({"type":"reply","id":request["id"],"result":{"Ok":null}});
+                        ws.send(Message::text(reply.to_string())).await?;
+                    }
+                }
             }
             Ok(())
         });
         Ok((url, served))
     }
 
-    fn hand(endpoint: String) -> Hand {
+    pub(in crate::embedded) fn hand(endpoint: String) -> Hand {
         Hand {
             endpoint,
             name: NAME.into(),

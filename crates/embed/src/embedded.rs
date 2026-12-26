@@ -8,6 +8,7 @@ pub use hand::{HandEnded, HandRefusal};
 pub use nanocode_home::foreground::{ForegroundKind, ForegroundReceipt};
 mod options;
 mod rewind;
+mod source;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -103,11 +104,17 @@ pub struct Session {
 enum Keep {
     Stored,
     Transient,
+    TransientOwned,
 }
 
 impl Session {
     pub async fn open(mut options: OpenOptions) -> Result<Self, Error> {
         let context = options.take_context()?;
+        Self::open_in(context, options, None).boxed().await
+    }
+
+    pub async fn open_transient_fork(mut options: OpenOptions) -> Result<Self, Error> {
+        let context = options.transient_context()?;
         Self::open_in(context, options, None).boxed().await
     }
 
@@ -121,11 +128,16 @@ impl Session {
 
     async fn open_in(
         context: Arc<SessionContext>,
-        options: OpenOptions,
+        mut options: OpenOptions,
         clients: Option<host::EmbedClients>,
     ) -> Result<Self, Error> {
         let model = options.selection()?;
-        let (store, gates) = host::open_gate_store(&options.home, &model, true).await?;
+        let transient = context.uses_stored_workspace();
+        let (store, gates) = if transient {
+            source::open(&mut options, &model).await?
+        } else {
+            host::open_gate_store(&options.home, &model, true).await?
+        };
         if let Some(id) = &options.resume_session_id
             && !gates.holds(id).await.map_err(host::Error::from)?
         {
@@ -158,9 +170,15 @@ impl Session {
             tier: plan.launch.tier,
             compaction_trigger: plan.launch.compaction_trigger,
         };
+        if transient && let Some(id) = &plan.launch.resume {
+            host.runtime
+                .runner_pool()
+                .code_mode_executors()
+                .pin_fork(id);
+        }
         let agent = open_agent(&host, &plan.model, plan.launch).boxed().await;
-        match agent {
-            Ok(agent) => Ok(Self {
+        let parent = match agent {
+            Ok(agent) => Self {
                 settlement: Settlement::Fresh,
                 context,
                 host,
@@ -169,12 +187,24 @@ impl Session {
                 settings,
                 keep: Keep::Stored,
                 forks: Arc::default(),
-            }),
+            },
             Err(error) => {
                 let _ = host.runtime.shutdown().await;
-                Err(error.into())
+                return Err(error.into());
             }
+        };
+        if !transient {
+            return Ok(parent);
         }
+        let child = parent.transient_child().boxed().await;
+        let stopped = parent.agent.shutdown().await;
+        if child.is_err() || stopped.is_err() {
+            let _ = parent.host.runtime.shutdown().await;
+        }
+        let mut child = child?;
+        stopped.map_err(host::Error::from)?;
+        child.keep = Keep::TransientOwned;
+        Ok(child)
     }
 
     #[must_use]
@@ -288,7 +318,7 @@ impl Session {
                     self.host.runtime.host().name_runners(self.id()).await?;
                 }
             }
-            Keep::Transient => {
+            Keep::Transient | Keep::TransientOwned => {
                 self.settings
                     .apply(&self.agent, &self.model, thinking, false)
                     .await?;
@@ -307,7 +337,7 @@ impl Session {
     fn stored(&self) -> host::Result<()> {
         match self.keep {
             Keep::Stored => Ok(()),
-            Keep::Transient => {
+            Keep::Transient | Keep::TransientOwned => {
                 Err("a transient session keeps nothing in the store to fork or compact".into())
             }
         }
@@ -406,12 +436,12 @@ impl Session {
         retire_pyrepl: bool,
         compaction: CloseCompaction,
     ) -> host::Result<Option<Arc<CompactionReceipt>>> {
-        let ticket = self.agent.open_compaction()?;
-        if let (Some(ticket), CloseCompaction::Cancel) = (&ticket, compaction) {
-            ticket.cancel();
-        }
         let mut receipt = None;
         let settled = async {
+            let ticket = self.agent.open_compaction()?;
+            if let (Some(ticket), CloseCompaction::Cancel) = (&ticket, compaction) {
+                ticket.cancel();
+            }
             for (request, _) in self.agent.turn_controls() {
                 self.agent.cancel_request(&request).await?;
             }
@@ -421,7 +451,7 @@ impl Session {
             }
             match self.keep {
                 Keep::Stored => save(&self.host, &self.agent).await,
-                Keep::Transient => Ok(()),
+                Keep::Transient | Keep::TransientOwned => Ok(()),
             }
         }
         .await;
@@ -429,12 +459,13 @@ impl Session {
         let (closed, servers) = match self.keep {
             Keep::Stored => (self.host.runtime.shutdown().await, self.stop_mcp()),
             Keep::Transient => (Ok(()), Ok(Vec::new())),
+            Keep::TransientOwned => (self.host.runtime.shutdown().await, Ok(Vec::new())),
         };
         settled?;
         stopped?;
         closed?;
         servers.map_err(host::Error::from)?;
-        if (retire_pyrepl || self.keep == Keep::Transient) && !self.host.config.replace {
+        if retire_pyrepl && self.keep == Keep::Stored && !self.host.config.replace {
             let id = self.id().to_owned();
             let context = Arc::clone(&self.context);
             nanocode_platform::spawn_blocking(move || {
@@ -482,6 +513,9 @@ async fn open_agent(
             }
         } else if let Some(gates) = &host.config.gates {
             gates.facts().log(agent.session_id()).claim().await?;
+        }
+        if host.config.session_context.uses_stored_workspace() {
+            return Ok(());
         }
         apply_tier(&agent, model, launch.tier).await?;
         if let Some(trigger) = launch.compaction_trigger {

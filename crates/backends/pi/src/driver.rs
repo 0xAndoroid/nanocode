@@ -1478,6 +1478,9 @@ impl Inner {
     }
 
     async fn tell_instructions(&self, messages: &mut Vec<PiMessage>) -> Result<()> {
+        if self.config.transient {
+            return Ok(());
+        }
         let pinned = self.pinned_template.get();
         let Some(pinned) = pinned.as_ref() else {
             return Ok(());

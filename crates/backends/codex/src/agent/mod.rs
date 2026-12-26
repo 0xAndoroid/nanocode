@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use std::{collections::VecDeque, path::PathBuf};
 
+use crate::builtin_tools::SessionTools;
 use crate::client::{
     __private::{EventSink, ModelConfig, ResponsesServiceFactory, into_openai_parts},
     OpenAi, ReasoningMode, ResponseError,
@@ -95,7 +96,7 @@ impl InitialResume {
     fn prepared(
         self,
         config: &ModelConfig,
-        tools: &Tools,
+        tools: &SessionTools,
         session_id: &str,
         context_source: ContextSource,
     ) -> Result<PreparedCheckpoint> {

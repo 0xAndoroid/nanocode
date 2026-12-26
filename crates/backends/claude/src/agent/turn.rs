@@ -61,12 +61,15 @@ pub(super) fn call_tool<'a>(
             unknown: Vec::new(),
         };
         let mut stopped = false;
-        if recovered.is_none() {
+        let denied = state.is_execution_denied();
+        if !denied && recovered.is_none() {
             state
                 .fact_intent(cursor.operation.as_deref(), id, cell)
                 .await?;
         }
-        let outcome = if let Some(reply) = recovered {
+        let outcome = if denied {
+            Err(nanocode_tool_host::runtime::ToolRuntime::EXECUTION_DISABLED.to_owned())
+        } else if let Some(reply) = recovered {
             Ok(reply)
         } else if matches!(name, "python" | "exec" | "wait") {
             let dispatch = name == "python"

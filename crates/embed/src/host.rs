@@ -1611,8 +1611,16 @@ pub async fn open_gate_store(
     model: &ModelSelection,
     headless: bool,
 ) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
+    gate_store(home_gates(home).await?, model, headless)
+}
+
+pub(crate) fn gate_store(
+    source: nanocode::gates::SharedGates,
+    model: &ModelSelection,
+    headless: bool,
+) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
     let extract = gate_extract(model)?;
-    let (store, gates) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
+    let (store, gates) = nanocode_agent_host::gate_sessions(source, extract);
     let store = nanocode::session_store(store)?;
     let store = if headless {
         store.with_deferred_start()

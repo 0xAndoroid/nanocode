@@ -107,6 +107,31 @@ pub(crate) fn codex_web_mode(
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SessionTools {
+    pub(crate) selected: nanocode_tool_host::Tools,
+    pub(crate) transient: bool,
+}
+
+impl SessionTools {
+    pub(crate) fn runtime(
+        &self,
+        workspace: &str,
+        config: &crate::client::ModelConfig,
+        context: &crate::agent::ContextSource,
+    ) -> nanocode_tool_host::runtime::ToolRuntime {
+        let runtime = tool_runtime(
+            context.working_directory().unwrap_or(workspace),
+            config,
+            &self.selected,
+            std::sync::Arc::clone(context.session_context()),
+        );
+        #[cfg(not(target_family = "wasm"))]
+        let runtime = runtime.with_execution_denied(self.transient);
+        runtime
+    }
+}
+
 pub fn tool_runtime(
     workspace: impl AsRef<std::path::Path>,
     config: &crate::client::tower::ResponsesServiceConfig,

@@ -109,7 +109,12 @@ pub(super) fn build_agent(
                 })
         })
         .transpose()?;
-    let workspace = if let Some(initial) = initial_resume.as_ref() {
+    let workspace = if context_source.session_context().uses_stored_workspace() {
+        let initial = initial_resume
+            .as_ref()
+            .ok_or(NanocodeError::ForkBeforeCompletedTurn)?;
+        Some(Arc::<str>::from(initial.workspace()))
+    } else if let Some(initial) = initial_resume.as_ref() {
         let restored = context_source.resolve_workspace(Some(initial.workspace()))?;
         if restored != initial.workspace() {
             return Err(NanocodeError::InvalidCheckpoint(
@@ -209,6 +214,7 @@ pub(super) fn spawn_agent_driver(
         }),
     )
     .with_root_session_id(origin.lineage.root_session_id.as_str())
+    .with_transient(spawner.transient)
     .with_origin(origin.lineage.origin);
     if let Some(factory) = &spawner.spawn_factory {
         child_handle = child_handle.with_spawn_factory(factory.clone());
@@ -233,6 +239,10 @@ pub(super) fn spawn_agent_driver(
             "Nanocode agents require Code Mode or direct tool exposure".to_owned(),
         ));
     }
+    let tools = SessionTools {
+        selected: tools,
+        transient: child_handle.is_transient(),
+    };
     let prompt_cache_key = spawner
         .prompt_cache_key
         .as_deref()
@@ -298,7 +308,21 @@ pub(super) fn spawn_agent_driver(
         compactions: Arc::clone(&compactions),
     });
 
-    tools.start_providers();
+    #[cfg(not(target_family = "wasm"))]
+    let service: ResponsesClientBox = if tools.transient
+        || tools
+            .selected
+            .code_mode_executors()
+            .is_some_and(|executors| executors.is_execution_denied(&session_id_text))
+    {
+        let factory = spawner.service_factory;
+        spawner.service_factory =
+            Arc::new(move |config| Box::new(executor::NoExec(factory(config))));
+        Box::new(executor::NoExec(service))
+    } else {
+        service
+    };
+    tools.selected.start_providers();
     let driver = Box::new(AgentDriver {
         shutdown: shutdown.clone(),
         commands: receiver,

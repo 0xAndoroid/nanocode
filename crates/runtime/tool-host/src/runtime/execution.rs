@@ -10,6 +10,7 @@ use crate::effects::{Deferred, ended};
 
 pub struct ToolRuntime {
     inner: Runtime,
+    execution_denied: bool,
     cell_preempted: Arc<AtomicBool>,
     python_policy: Result<(), &'static str>,
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
@@ -134,6 +135,7 @@ impl ToolRuntime {
     ) -> Self {
         Self {
             inner: Runtime::Native(NativeToolRuntime::new(workspace, builtin_tools, context)),
+            execution_denied: false,
             cell_preempted: Arc::default(),
             python_policy: Ok(()),
             recovery: None,
@@ -175,6 +177,7 @@ impl ToolRuntime {
         };
         Self {
             inner,
+            execution_denied: false,
             cell_preempted: Arc::default(),
             python_policy: tools.python_policy(),
             recovery: tools.recovery(),
@@ -362,6 +365,29 @@ impl ToolRuntime {
         }
     }
 
+    #[must_use]
+    pub const fn with_execution_denied(mut self, denied: bool) -> Self {
+        self.execution_denied = denied;
+        self
+    }
+
+    #[must_use]
+    pub fn is_execution_denied(&self, session_id: &str) -> bool {
+        self.execution_denied
+            || match &self.inner {
+                Runtime::Native(runtime) => runtime
+                    .executors
+                    .as_ref()
+                    .is_some_and(|executors| executors.is_execution_denied(session_id)),
+                Runtime::Host(_) => false,
+            }
+    }
+
+    fn execution_refusal(&self, context: ToolContext<'_>) -> Option<CodeModeHostError> {
+        self.is_execution_denied(context.session_id())
+            .then(|| CodeModeHostError::unsent(Self::EXECUTION_DISABLED))
+    }
+
     pub fn execute_code<'call>(
         &'call self,
         source: &'call str,
@@ -370,6 +396,9 @@ impl ToolRuntime {
         'call,
         Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
     > {
+        if let Some(error) = self.execution_refusal(context) {
+            return Box::pin(async move { Ok(CodeModeExecutors::failed(&error)) });
+        }
         let context = self.stamp(context);
         Box::pin(async move {
             if let Some(interrupted) = self.admit_cell().await? {
@@ -396,6 +425,9 @@ impl ToolRuntime {
         'call,
         Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
     > {
+        if let Some(error) = self.execution_refusal(context) {
+            return Box::pin(async move { Ok(CodeModeExecutors::failed(&error)) });
+        }
         let context = self.stamp(context);
         Box::pin(async move {
             if let Some(interrupted) = self.admit_cell().await? {
@@ -429,6 +461,9 @@ impl ToolRuntime {
         'call,
         Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
     > {
+        if let Some(error) = self.execution_refusal(context.as_context()) {
+            return Box::pin(async move { Ok(CodeModeExecutors::failed(&error)) });
+        }
         let context = self.stamp_owned(context);
         Box::pin(async move {
             if let Some(interrupted) = self.admit_cell().await? {
@@ -454,6 +489,9 @@ impl ToolRuntime {
         'call,
         Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
     > {
+        if let Some(error) = self.execution_refusal(context.as_context()) {
+            return Box::pin(async move { Ok(CodeModeExecutors::failed(&error)) });
+        }
         let context = self.stamp_owned(context);
         Box::pin(async move {
             if let Some(interrupted) = self.admit_cell().await? {
@@ -486,6 +524,9 @@ impl ToolRuntime {
         'call,
         Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
     > {
+        if let Some(error) = self.execution_refusal(context) {
+            return Box::pin(async move { Ok(CodeModeExecutors::failed(&error)) });
+        }
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
@@ -505,6 +546,9 @@ impl ToolRuntime {
         'call,
         Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
     > {
+        if let Some(error) = self.execution_refusal(context) {
+            return Box::pin(async move { Ok(CodeModeExecutors::failed(&error)) });
+        }
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
@@ -530,6 +574,9 @@ impl ToolRuntime {
         'call,
         Result<Option<CodeModeExecution>, crate::embedded::CodeModeHostError>,
     > {
+        if let Some(error) = self.execution_refusal(context) {
+            return Box::pin(async move { Ok(Some(CodeModeExecutors::failed(&error))) });
+        }
         let context = self.stamp(context);
         Box::pin(async move {
             match &self.inner {
@@ -544,6 +591,9 @@ impl ToolRuntime {
         name: &'call str,
         context: ToolContext<'call>,
     ) -> nanocode_sync::future::BoxFuture<'call, Option<ToolOutput>> {
+        if let Some(error) = self.execution_refusal(context) {
+            return Box::pin(async move { Some(ToolOutput::error(error.message())) });
+        }
         let context = self.stamp(context);
         Box::pin(async move {
             match &self.inner {
@@ -562,6 +612,9 @@ impl ToolRuntime {
         'call,
         Result<ToolOutput, crate::embedded::CodeModeHostError>,
     > {
+        if let Some(error) = self.execution_refusal(context) {
+            return Box::pin(async move { Ok(ToolOutput::error(error.message())) });
+        }
         let context = self.stamp(context);
         Box::pin(async move {
             match &self.inner {
@@ -595,6 +648,9 @@ impl ToolRuntime {
         input: Value,
         context: ToolContext<'call>,
     ) -> nanocode_sync::future::BoxFuture<'call, ToolOutput> {
+        if let Some(error) = self.execution_refusal(context) {
+            return Box::pin(async move { ToolOutput::error(error.message()) });
+        }
         let context = self.stamp(context);
         match &self.inner {
             Runtime::Native(runtime) => runtime.execute_nested_tool(name, input, context),

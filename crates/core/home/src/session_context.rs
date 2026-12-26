@@ -109,6 +109,8 @@ pub enum SessionShell {
 }
 
 pub struct SessionContext {
+    #[cfg(not(target_family = "wasm"))]
+    stored_workspace: bool,
     pub settings: SessionSettings,
     pub nanocode_home: PathBuf,
     pub environment: Vec<(OsString, OsString)>,
@@ -171,6 +173,7 @@ impl SessionContext {
         commands: Option<CommandPolicy>,
     ) -> Self {
         Self {
+            stored_workspace: false,
             settings,
             nanocode_home,
             environment,
@@ -195,6 +198,27 @@ impl SessionContext {
             nanocode_home,
             environment,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn transient_fork(home: PathBuf, settings: SessionSettings) -> Self {
+        Self {
+            stored_workspace: true,
+            ..Self::new(home, settings, Vec::new(), SessionShell::Disabled, None)
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub const fn uses_stored_workspace(&self) -> bool {
+        self.stored_workspace
+    }
+
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub const fn uses_stored_workspace(&self) -> bool {
+        false
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -304,7 +328,7 @@ impl SessionContext {
         &self,
         workspace: impl AsRef<Path>,
     ) -> Arc<crate::ProjectInstructions> {
-        if self.settings.load_project_instructions == Some(false) {
+        if self.stored_workspace || self.settings.load_project_instructions == Some(false) {
             return Arc::default();
         }
         crate::project_instructions_cached(workspace)

@@ -184,7 +184,7 @@ impl ModelRun {
         let profile = session.factory.profile();
         let settings = &self.context_source.session_context().settings;
         let candidate = tools
-            .compaction_model_specs(self.events.request_id(), self.transient)
+            .compaction_model_specs(self.events.request_id(), self.tools.transient)
             .await
             .map_err(NanocodeError::InvalidRequest)?;
         let mut specs = candidate.specs;

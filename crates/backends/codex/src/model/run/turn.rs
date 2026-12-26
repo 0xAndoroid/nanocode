@@ -406,6 +406,21 @@ impl ModelRun {
         if crate::sim::mutated(crate::sim::Mutation::UnsentDeltaCleared) {
             session.conversation.managed.clear_delta();
         }
+        if !self.tools.transient {
+            self.update_context(session);
+        }
+        let user_content = self
+            .images
+            .prepare_user_input(&task.instruction)
+            .await
+            .map_err(nanocode_durability::agent_store_error)?;
+        session
+            .conversation
+            .append(prompt_messages(task, user_content));
+        Ok(())
+    }
+
+    fn update_context(&self, session: &mut ModelSessionState) {
         let current_context = session.context.capture(
             &session.tools.context_directory(),
             &session.tools.context_shell(),
@@ -471,15 +486,6 @@ impl ModelRun {
                     .append([host_context(host_instructions)]);
             }
         }
-        let user_content = self
-            .images
-            .prepare_user_input(&task.instruction)
-            .await
-            .map_err(nanocode_durability::agent_store_error)?;
-        session
-            .conversation
-            .append(prompt_messages(task, user_content));
-        Ok(())
     }
 
     fn mark_turn(&self, start: usize) {
@@ -1264,7 +1270,7 @@ impl ModelRun {
                     self.append_notice(
                         &mut session.conversation,
                         call_index,
-                        empty_response(&self.tools),
+                        empty_response(&self.tools.selected),
                     )?;
                     continue;
                 }

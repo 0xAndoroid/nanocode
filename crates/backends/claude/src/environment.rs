@@ -10,7 +10,7 @@ pub(crate) fn environment_section(
         lines.push(format!(" - Primary working directory: {workspace}"));
         lines.push(format!(
             " - Is a git repository: {}",
-            is_git_repository(workspace)
+            !session_context.uses_stored_workspace() && is_git_repository(workspace)
         ));
     }
     lines.extend(
@@ -69,7 +69,7 @@ pub(crate) fn upstream_environment(
             lines.push(format!(" - Primary working directory: {workspace}"));
             lines.push(format!(
                 " - Is a git repository: {}",
-                is_git_repository(workspace)
+                !session_context.uses_stored_workspace() && is_git_repository(workspace)
             ));
             lines.extend(upstream_host_lines(session_context));
             None
@@ -208,7 +208,10 @@ pub(crate) async fn git_status(
     workspace: String,
     session_context: std::sync::Arc<nanocode_home::SessionContext>,
 ) -> Option<String> {
-    if workspace.is_empty() || !is_git_repository(&workspace) {
+    if session_context.uses_stored_workspace()
+        || workspace.is_empty()
+        || !is_git_repository(&workspace)
+    {
         return None;
     }
     nanocode_platform::spawn_blocking(move || {

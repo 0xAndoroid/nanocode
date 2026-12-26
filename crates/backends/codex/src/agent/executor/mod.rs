@@ -28,6 +28,32 @@ pub(crate) trait ResponsesExecutor: AgentSend {
     fn preconnect(&mut self, request: ResponsesAttempt) -> Option<ExecutionFuture<'static, ()>>;
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(super) struct NoExec(pub(super) ResponsesClientBox);
+
+#[cfg(not(target_family = "wasm"))]
+impl ResponsesExecutor for NoExec {
+    fn execute(
+        &mut self,
+        request: ResponsesAttempt,
+    ) -> ExecutionFuture<'_, std::result::Result<ResponsesServiceResponse, ResponseError>> {
+        if !request.is_local_compaction() && request.has_server_web_search() {
+            return Box::pin(async {
+                Err(ResponseError::service(
+                    crate::NanocodeError::InvalidRequest(
+                        "transient no-exec fork cannot send server-side web_search".into(),
+                    ),
+                ))
+            });
+        }
+        self.0.execute(request)
+    }
+
+    fn preconnect(&mut self, request: ResponsesAttempt) -> Option<ExecutionFuture<'static, ()>> {
+        self.0.preconnect(request)
+    }
+}
+
 impl<S> ResponsesExecutor for ResponsesClient<S>
 where
     S: Service<ResponsesAttempt, Response = ResponsesServiceResponse> + AgentSend + 'static,

@@ -31,7 +31,7 @@ pub(super) struct AgentDriver {
     pub(super) events: EventSink,
     pub(super) client: ResponsesClientBox,
     pub(super) transport_stats: Arc<TransportStats>,
-    pub(super) tools: Tools,
+    pub(super) tools: SessionTools,
     pub(super) workspace: Option<Arc<str>>,
     pub(super) spawner: BranchSpawner,
     pub(super) initial_model: Option<PreparedCheckpoint>,
@@ -143,16 +143,19 @@ impl AgentDriver {
             let outcome = if let Err(error) = initial_notices {
                 Err(error)
             } else if (child || self.execution.commits_initial()) && self.execution.has_policy() {
+                #[cfg(not(target_family = "wasm"))]
+                let host_binding = self
+                    .tools
+                    .selected
+                    .providers()
+                    .iter()
+                    .find_map(|provider| provider.current_host_binding(&session_id));
                 self.execution
                     .commit_initial_checkpoint(
                         latest_fork_checkpoint.as_deref(),
                         crate::execution::InitialSettings {
                             #[cfg(not(target_family = "wasm"))]
-                            host_binding: self
-                                .tools
-                                .providers()
-                                .iter()
-                                .find_map(|provider| provider.current_host_binding(&session_id)),
+                            host_binding,
                             #[cfg(target_family = "wasm")]
                             host_binding: None,
                             model: thread_model,
@@ -983,7 +986,6 @@ impl AgentDriver {
             model.set_events(events);
             model.set_compaction_thinking(self.spawner.config.compaction_thinking);
             model.set_compaction_trigger(self.spawner.config.auto_compact_token_limit);
-            model.transient = self.spawner.transient;
             model.set_defaults(crate::durability::Settings::new(
                 default_thinking,
                 default_service_tier,
@@ -2130,7 +2132,7 @@ async fn refolded(
     execution: &Execution,
     operation: &str,
     spawner: &BranchSpawner,
-    tools: &Tools,
+    tools: &SessionTools,
     session_id: &str,
     revision: Option<u64>,
 ) -> Result<Option<PreparedCheckpoint>> {
@@ -2157,7 +2159,7 @@ async fn refolded(
 fn prepared_base(
     checkpoint: Option<&CommittedSession>,
     spawner: &BranchSpawner,
-    tools: &Tools,
+    tools: &SessionTools,
 ) -> Option<PreparedCheckpoint> {
     Some(prepare_checkpoint(
         checkpoint?.model().clone(),
@@ -2170,7 +2172,7 @@ fn prepared_base(
 fn model_from_checkpoint(
     events: &EventSink,
     transport_stats: &Arc<TransportStats>,
-    tools: &Tools,
+    tools: &SessionTools,
     spawner: &BranchSpawner,
     prompt_cache: &ModelPromptCache,
     checkpoint: Option<&CommittedSession>,
@@ -2190,7 +2192,7 @@ fn model_from_checkpoint(
 fn model_from_prepared(
     events: &EventSink,
     transport_stats: &Arc<TransportStats>,
-    tools: &Tools,
+    tools: &SessionTools,
     spawner: &BranchSpawner,
     prompt_cache: &ModelPromptCache,
     prepared: Option<PreparedCheckpoint>,

@@ -637,6 +637,7 @@ impl RuntimeBackend for PiHarness {
             let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
             let handle = AgentHandle::new(session_id.clone(), model.clone(), factory.clone())
                 .with_root_session_id(lineage.root_session_id.clone())
+                .with_transient(harness.transient)
                 .with_origin(lineage.origin)
                 .with_spawn_factory(spec.spawn_factory.clone())
                 .with_child_journal(durable_journal);
@@ -696,6 +697,8 @@ impl RuntimeBackend for PiHarness {
                 &selected_tools,
                 Arc::clone(&session_context),
             );
+            #[cfg(not(target_family = "wasm"))]
+            let tool_runtime = tool_runtime.with_execution_denied(handle.is_transient());
 
             let mut anthropic = harness.anthropic.clone();
             let mut openai = harness.openai.clone();

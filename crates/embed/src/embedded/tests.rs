@@ -17,11 +17,13 @@ use nanocode::{
         OpenAi, OpenAiAuth,
         transport::{ResponsesHistory, ResponsesTransport},
     },
+    gates::log,
     tools::mcp::{Mcp, McpDispatch, McpServer},
 };
+use nanocode_http::layer;
 use serde_json::{Value, json, value::RawValue};
 
-use super::{OpenOptions, Session};
+use super::{CloseCompaction::Cancel, OpenOptions, Session};
 use crate::host::EmbedClients;
 use crate::tools::{
     DynamicToolProvider, Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolInput, ToolOutput,
@@ -564,6 +566,100 @@ fn no_tools_options(root: &Path, harness: &str, model: &str, key: &str) -> OpenO
     }
 }
 
+struct WithoutPreconnect;
+
+impl layer::Layer for WithoutPreconnect {
+    fn send<'a>(
+        &'a self,
+        request: layer::Request,
+        next: layer::Next<'a>,
+    ) -> layer::BoxFuture<'a, Result<layer::Response, layer::Error>> {
+        next.send(request)
+    }
+}
+
+fn scripted_model(
+    root: &Path,
+    harness: &str,
+    url: String,
+    touch: &str,
+) -> (OpenOptions, Option<EmbedClients>, Vec<String>) {
+    match harness {
+        "claude" => (
+            no_tools_options(root, harness, "claude-sonnet-4-6", "ANTHROPIC_API_KEY"),
+            Some(EmbedClients::default().claude(move || {
+                ClaudeClient::new(
+                    ClaudeClient::http_client(),
+                    format!("{url}/v1/messages"),
+                    "local-fixture",
+                )
+                .with_http_layer(WithoutPreconnect)
+            })),
+            vec![
+                response(0, Some(("Bash", json!({"command":touch})))),
+                response(1, None),
+            ],
+        ),
+        "codex" => (
+            no_tools_options(root, harness, "gpt-6.3-astra", "OPENAI_API_KEY"),
+            Some(EmbedClients::default().openai(move || {
+                OpenAi::builder(OpenAiAuth::api_key("local-fixture"))
+                    .api_base_url(format!("{url}/v1"))
+                    .transport(ResponsesTransport::Https)
+                    .history(ResponsesHistory::FullReplay)
+                    .store(false)
+                    .websocket_warmup(false)
+            })),
+            vec![codex_call(0, touch), codex_response(1, None)],
+        ),
+        "pi" => {
+            let mut options =
+                no_tools_options(root, harness, "claude-sonnet-4-6", "ANTHROPIC_API_KEY");
+            options.provider = Some("anthropic".into());
+            options.base_url = Some(url);
+            (
+                options,
+                None,
+                vec![
+                    response(0, Some(("bash", json!({"command":touch})))),
+                    response(1, None),
+                ],
+            )
+        }
+        _ => {
+            let options = no_tools_options(
+                root,
+                harness,
+                nanocode::antigravity::DEFAULT_MODEL,
+                "GEMINI_API_KEY",
+            );
+            let app_data = options.home.join("antigravity");
+            let mut clients = EmbedClients::default();
+            clients.antigravity = Some(
+                nanocode::antigravity::AntigravityHarness::new()
+                    .endpoint(nanocode::antigravity::Endpoint {
+                        base_url: url,
+                        auth: nanocode::antigravity::Auth::ApiKey("local-fixture".into()),
+                        user_agent: "fixture".into(),
+                        route: nanocode::antigravity::Route::GeminiApi,
+                        notice: None,
+                    })
+                    .app_data(app_data),
+            );
+            (
+                options,
+                Some(clients),
+                vec![
+                    gemini_response(Some(
+                        json!({"name":"run_command","args":{"CommandLine":touch}}),
+                    )),
+                    gemini_response(None),
+                ],
+            )
+        }
+    }
+}
+
 #[test]
 fn no_tools_advertises_zero_tools_and_refuses_calls_across_harnesses() -> crate::host::Result<()> {
     let runtime = nanocode_executor::Builder::new_multi_thread()
@@ -575,79 +671,7 @@ fn no_tools_advertises_zero_tools_and_refuses_calls_across_harnesses() -> crate:
         let touch = format!("touch {}", marker.display());
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
-        let (options, clients, replies) = match harness {
-            "claude" => (
-                no_tools_options(&dir.0, harness, "claude-sonnet-4-6", "ANTHROPIC_API_KEY"),
-                Some(EmbedClients::default().claude(move || {
-                    ClaudeClient::new(
-                        ClaudeClient::http_client(),
-                        format!("{url}/v1/messages"),
-                        "local-fixture",
-                    )
-                })),
-                vec![
-                    response(0, Some(("Bash", json!({"command":touch})))),
-                    response(1, None),
-                ],
-            ),
-            "codex" => (
-                no_tools_options(&dir.0, harness, "gpt-6.3-astra", "OPENAI_API_KEY"),
-                Some(EmbedClients::default().openai(move || {
-                    OpenAi::builder(OpenAiAuth::api_key("local-fixture"))
-                        .api_base_url(format!("{url}/v1"))
-                        .transport(ResponsesTransport::Https)
-                        .history(ResponsesHistory::FullReplay)
-                        .store(false)
-                        .websocket_warmup(false)
-                })),
-                vec![codex_call(0, &touch), codex_response(1, None)],
-            ),
-            "pi" => {
-                let mut options =
-                    no_tools_options(&dir.0, harness, "claude-sonnet-4-6", "ANTHROPIC_API_KEY");
-                options.provider = Some("anthropic".into());
-                options.base_url = Some(url);
-                (
-                    options,
-                    None,
-                    vec![
-                        response(0, Some(("bash", json!({"command":touch})))),
-                        response(1, None),
-                    ],
-                )
-            }
-            _ => {
-                let options = no_tools_options(
-                    &dir.0,
-                    harness,
-                    nanocode::antigravity::DEFAULT_MODEL,
-                    "GEMINI_API_KEY",
-                );
-                let app_data = options.home.join("antigravity");
-                let mut clients = EmbedClients::default();
-                clients.antigravity = Some(
-                    nanocode::antigravity::AntigravityHarness::new()
-                        .endpoint(nanocode::antigravity::Endpoint {
-                            base_url: url,
-                            auth: nanocode::antigravity::Auth::ApiKey("local-fixture".into()),
-                            user_agent: "fixture".into(),
-                            route: nanocode::antigravity::Route::GeminiApi,
-                            notice: None,
-                        })
-                        .app_data(app_data),
-                );
-                (
-                    options,
-                    Some(clients),
-                    vec![
-                        gemini_response(Some(
-                            json!({"name":"run_command","args":{"CommandLine":touch}}),
-                        )),
-                        gemini_response(None),
-                    ],
-                )
-            }
-        };
+        let (options, clients, replies) = scripted_model(&dir.0, harness, url, &touch);
         let served = std::thread::spawn(move || {
             let mut requests = Vec::new();
             serve_model(listener, replies, |body| requests.push(body));
@@ -717,6 +741,797 @@ fn no_tools_refuses_resuming_existing_session() -> crate::host::Result<()> {
         }
         live.close(false, crate::embedded::CloseCompaction::Cancel)
             .await?;
+        Ok(())
+    })
+}
+
+fn fork_response(harness: &str, step: usize, code: Option<&str>) -> String {
+    match harness {
+        "codex" => codex_response(step, code),
+        "antigravity" => {
+            gemini_response(code.map(|code| json!({"name":"python","args":{"code":code}})))
+        }
+        _ => response(step, code.map(|code| ("python", json!({"code":code})))),
+    }
+}
+
+async fn prompt(session: &mut Session, text: &str) -> crate::host::Result<()> {
+    let turn = session.start(text.into(), text.into(), None, None).await?;
+    nanocode_platform::timeout(Duration::from_secs(60), turn).await??;
+    Ok(())
+}
+
+fn assert_same_body(a: &[u8], b: &[u8]) {
+    if a != b {
+        let at = a
+            .iter()
+            .zip(b)
+            .position(|(a, b)| a != b)
+            .unwrap_or(a.len().min(b.len()));
+        let excerpt = |bytes: &[u8]| {
+            String::from_utf8_lossy(&bytes[at.saturating_sub(80)..bytes.len().min(at + 160)])
+                .into_owned()
+        };
+        panic!(
+            "request differs at {at}: {:?} vs {:?}",
+            excerpt(a),
+            excerpt(b)
+        );
+    }
+}
+
+#[test]
+fn transient_open_requires_a_source_without_execution_bindings() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let mut options = claude_options(&dir.0);
+    let runtime = nanocode_executor::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    assert!(
+        runtime
+            .block_on(Session::open_transient_fork(options))
+            .is_err()
+    );
+    let source = || {
+        let mut options = claude_options(&dir.0);
+        options.resume_session_id = Some("stored".into());
+        options
+    };
+    options = source();
+    options.hand = Some(super::options::tests::hand("ws://127.0.0.1:0".into()));
+    assert!(options.transient_context().is_err());
+    options = source();
+    options.pyrepl = Some(super::PythonWorker {
+        executable: dir.0.join("pyrepl"),
+        arguments: vec![],
+        lease: super::PythonLease::Session,
+    });
+    assert!(options.transient_context().is_err());
+    options = source();
+    options.mcp = Some(Mcp::builder().build_dispatch()?);
+    assert!(options.transient_context().is_err());
+    options = source();
+    options.tool_providers.push(Arc::new(Echo));
+    assert!(options.transient_context().is_err());
+    Ok(())
+}
+
+fn normalized_request(harness: &str, bytes: &[u8]) -> crate::host::Result<String> {
+    let body: Value = serde_json::from_slice(bytes)?;
+    let mut raw = std::str::from_utf8(bytes)?.to_owned();
+    let mut replace = |id: &str, field: &str| -> crate::host::Result<()> {
+        nanocode_platform::Uuid::parse_str(id)?;
+        raw = raw.replace(id, field);
+        Ok(())
+    };
+    match harness {
+        "claude" => {
+            let user: Value = serde_json::from_str(
+                body["metadata"]["user_id"]
+                    .as_str()
+                    .ok_or("missing user metadata")?,
+            )?;
+            replace(
+                user["session_id"].as_str().ok_or("missing session ID")?,
+                "CHILD",
+            )?;
+        }
+        "codex" => {
+            replace(
+                body["client_metadata"]["thread_id"]
+                    .as_str()
+                    .ok_or("missing thread ID")?,
+                "THREAD",
+            )?;
+            let prompt = body["input"]
+                .as_array()
+                .and_then(|input| input.last())
+                .ok_or("missing input")?;
+            assert_eq!(prompt["role"], "user");
+            replace(
+                prompt["id"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("msg_"))
+                    .ok_or("missing message ID")?,
+                "PROMPT",
+            )?;
+        }
+        "antigravity" => {
+            for label in ["last_execution_id", "trajectory_id"] {
+                replace(
+                    body["labels"][label].as_str().ok_or("missing label")?,
+                    label,
+                )?;
+            }
+            let prefix = "The current local time is: ";
+            let start = raw.rfind(prefix).ok_or("missing timestamp")? + prefix.len();
+            let end = raw[start..].find(".\\n").ok_or("missing timestamp end")?;
+            raw.replace_range(start..start + end, "NOW");
+        }
+        _ => {}
+    }
+    Ok(raw)
+}
+
+fn bind_python(options: &mut OpenOptions, home: &Path) -> crate::host::Result<()> {
+    options.policy = Some(Arc::new(|_, _| Ok(())));
+    options.environment = vec![
+        ("HOME".into(), home.as_os_str().to_owned()),
+        ("PATH".into(), std::env::var_os("PATH").ok_or("no PATH")?),
+    ];
+    let executable = std::env::split_paths(&std::env::var_os("PATH").ok_or("no PATH")?)
+        .map(|dir| dir.join("pyrepl"))
+        .find(|path| path.is_file())
+        .ok_or("pyrepl not found")?;
+    options.pyrepl = Some(super::PythonWorker {
+        executable,
+        arguments: vec![],
+        lease: super::PythonLease::Session,
+    });
+    Ok(())
+}
+
+async fn check_stored(
+    mut reopen: OpenOptions,
+    clients: Option<EmbedClients>,
+    source: &log::Session,
+    workspace: &Path,
+) -> crate::host::Result<()> {
+    fs::remove_dir_all(&reopen.cwd)?;
+    let gates = nanocode::gates::home_gates(&reopen.home).await?;
+    let tip = gates.tip(source).await?.ok_or("missing stored session")?;
+    let record = gates.record(source).await?;
+    let cells = gates.cells(source).await?;
+    reopen.resume_session_id = Some(source.id().into());
+    let mut owned = match clients {
+        Some(clients) => {
+            let context = reopen.transient_context()?;
+            Session::open_in(context, reopen, Some(clients)).await?
+        }
+        None => Session::open_transient_fork(reopen).await?,
+    };
+    assert_eq!(workspace, owned.host.config.workspace);
+    assert!(owned.context.chosen_shell().is_none());
+    assert!(owned.context.pyrepl.is_err());
+    assert_ne!(source.id(), owned.id());
+    let child = log::Session::new(owned.id());
+    let host = owned.host.runtime.clone();
+    prompt(&mut owned, "inspect").await?;
+    owned.close(true, Cancel).await?;
+    assert!(matches!(
+        host.spawn().build().await,
+        Err(nanocode::NanocodeError::AgentStopped)
+    ));
+    assert_eq!(gates.tip(source).await?, Some(tip));
+    assert_eq!(gates.record(source).await?, record);
+    assert_eq!(gates.cells(source).await?, cells);
+    assert_eq!(gates.tip(&child).await?, None);
+    Ok(())
+}
+
+async fn check_fork(harness: &str, hand: bool, shell: bool) -> crate::host::Result<()> {
+    use super::options::tests;
+
+    let dir = TempDir::new();
+    let marker = dir.0.join("marker");
+    let control = dir.0.join("control");
+    let touch = format!("touch {}", marker.display());
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let (mut options, clients, shell_replies) =
+        scripted_model(&dir.0, harness, url.clone(), &touch);
+    let (mut reopen, _, _) = scripted_model(&dir.0, harness, url, &touch);
+    for options in [&mut options, &mut reopen] {
+        options.no_tools = false;
+        options.settings.python_only = Some(!shell);
+        options.settings.no_subagents = Some(true);
+        options.instructions = Some("A cached instruction".into());
+    }
+    let mut replies = Vec::new();
+    let served_hand = if hand {
+        let (endpoint, served) = tests::advertise("loopback", &options.cwd).await?;
+        options.hand = Some(tests::hand(endpoint));
+        reopen.settings.load_project_instructions = Some(false);
+        reopen.settings.load_user_settings = Some(false);
+        Some(served)
+    } else {
+        if harness == "claude" && shell {
+            options.tool_providers.push(Arc::new(Echo));
+        }
+        bind_python(&mut options, &dir.0)?;
+        let seed = format!("from pathlib import Path; Path({control:?}).touch()");
+        replies.push(fork_response(harness, 4, Some(&seed)));
+        None
+    };
+    replies.push(fork_response(harness, 1, None));
+    let attempt = format!("from pathlib import Path; Path({marker:?}).touch()");
+    for _ in 0..2 {
+        if shell {
+            replies.extend(shell_replies.clone());
+        } else {
+            replies.push(fork_response(harness, 2, Some(&attempt)));
+            replies.push(fork_response(harness, 3, None));
+        }
+    }
+    let (send, bodies) = mpsc::channel();
+    let served = std::thread::spawn(move || {
+        serve_model(listener, replies, |body| send.send(body).unwrap());
+    });
+    let receive = || bodies.recv_timeout(Duration::from_secs(5));
+    let mut parent = match clients.clone() {
+        Some(clients) => Session::open_with_clients(options, clients).await?,
+        None => Session::open(options).await?,
+    };
+    let source = log::Session::new(parent.id());
+    let workspace = parent.host.config.workspace.clone();
+    prompt(&mut parent, "seed").await?;
+    let first = receive()?;
+    if !hand {
+        let reply = receive()?;
+        assert!(
+            control.exists(),
+            "parent failed to run Python: {}",
+            String::from_utf8_lossy(&reply[reply.len().saturating_sub(600)..])
+        );
+    }
+    let (raw, events) = parent
+        .agent()
+        .fork(nanocode::ForkRequest::latest().transient())
+        .await?;
+    drop(events);
+    assert!(parent.executors().is_execution_denied(raw.session_id()));
+    raw.shutdown().await?;
+    assert!(!parent.executors().is_execution_denied(raw.session_id()));
+    let mut live = parent.fork_transient().await?;
+    prompt(&mut live, "inspect").await?;
+    let live_body = receive()?;
+    let refused = |body: &[u8]| {
+        let text = String::from_utf8_lossy(body);
+        assert!(
+            text.contains("tool execution is disabled on transient forks"),
+            "{}",
+            String::from_utf8_lossy(&body[body.len().saturating_sub(650)..])
+        );
+        assert!(!marker.exists());
+    };
+    refused(&receive()?);
+    live.close(false, Cancel).await?;
+    parent.close(true, Cancel).await?;
+    if let Some(served) = served_hand {
+        served.await??;
+    }
+    check_stored(reopen, clients, &source, &workspace).await?;
+    let owned_body = receive()?;
+    refused(&receive()?);
+    served.join().map_err(|_| "model fixture failed")?;
+    compare_requests(harness, &first, &live_body, &owned_body)
+}
+
+fn compare_requests(
+    harness: &str,
+    first: &[u8],
+    live_body: &[u8],
+    owned_body: &[u8],
+) -> crate::host::Result<()> {
+    let mut names = Vec::new();
+    advertised(&serde_json::from_slice(first)?, &mut names);
+    assert!(names.iter().any(|name| name == "python"), "{names:?}");
+    let declarations = |body: &[u8]| {
+        let fields: HashMap<&str, &RawValue> = serde_json::from_slice(body).unwrap();
+        match harness {
+            "codex" => serde_json::from_str::<Vec<&RawValue>>(fields["input"].get()).unwrap()[0]
+                .get()
+                .to_owned(),
+            _ => fields["tools"].get().to_owned(),
+        }
+    };
+    assert_same_body(
+        declarations(first).as_bytes(),
+        declarations(live_body).as_bytes(),
+    );
+    assert_same_body(
+        normalized_request(harness, live_body)?.as_bytes(),
+        normalized_request(harness, owned_body)?.as_bytes(),
+    );
+    Ok(())
+}
+
+macro_rules! fork_test {
+    ($name:ident, $harness:literal, $hand:literal, $shell:literal) => {
+        #[test]
+        fn $name() -> crate::host::Result<()> {
+            nanocode_executor::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(check_fork($harness, $hand, $shell))
+        }
+    };
+}
+
+fork_test!(transient_claude_local, "claude", false, false);
+fork_test!(transient_claude_hand, "claude", true, false);
+fork_test!(transient_codex_local, "codex", false, false);
+fork_test!(transient_codex_hand, "codex", true, false);
+fork_test!(transient_pi_local, "pi", false, false);
+fork_test!(transient_pi_hand, "pi", true, false);
+fork_test!(transient_antigravity_local, "antigravity", false, false);
+fork_test!(transient_antigravity_hand, "antigravity", true, false);
+fork_test!(transient_bash, "claude", false, true);
+fork_test!(transient_exec_command, "codex", false, true);
+
+struct WebScript {
+    requests: Arc<nanocode_sync::Atom<Vec<Value>>>,
+    replies: Vec<String>,
+}
+
+impl layer::Layer for WebScript {
+    fn send<'a>(
+        &'a self,
+        request: layer::Request,
+        _: layer::Next<'a>,
+    ) -> layer::BoxFuture<'a, Result<layer::Response, layer::Error>> {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            let body: Value = serde_json::from_slice(&body).expect("JSON request");
+            let index = self.requests.update(|requests| {
+                requests.push(body.clone());
+                requests.len() - 1
+            });
+            let reply = self
+                .replies
+                .get(index)
+                .ok_or_else(|| layer::Error::new("unexpected request"))?
+                .clone();
+            let mut headers = nanocode_http::types::HeaderMap::new();
+            headers.insert(
+                "content-type",
+                nanocode_http::types::HeaderValue::from_static("text/event-stream"),
+            );
+            Ok(layer::Response::new(
+                nanocode_http::StatusCode::OK,
+                headers,
+                Box::pin(nanocode_sync::stream::once(async move {
+                    Ok(reply.into_bytes())
+                })),
+            ))
+        })
+    }
+}
+
+async fn seed_web_fork(runtime: &nanocode::Nanocode) -> crate::host::Result<nanocode::Agent> {
+    let (parent, _) = runtime.spawn().build().await?;
+    seed_transient_fork(parent).await
+}
+
+async fn seed_transient_fork(parent: nanocode::Agent) -> crate::host::Result<nanocode::Agent> {
+    parent.prompt("seed").await?.result().await?;
+    parent.requests_settled().await;
+    let (child, _) = parent
+        .fork(nanocode::ForkRequest::latest().transient())
+        .await?;
+    parent.shutdown().await?;
+    Ok(child)
+}
+
+#[test]
+fn transient_claude_direct_web_search_never_sends_a_side_request() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let mut options = claude_options(&dir.0);
+    let model = options.selection()?;
+    let requests = Arc::new(nanocode_sync::Atom::default());
+    let client = ClaudeClient::new(
+        ClaudeClient::http_client(),
+        "http://model.invalid/v1/messages",
+        "local-fixture",
+    )
+    .with_request_gzip(false)
+    .with_http_layer(WebScript {
+        requests: Arc::clone(&requests),
+        replies: vec![
+            response(0, None),
+            response(1, Some(("WebSearch", json!({"query":"test query"})))),
+            response(2, None),
+        ],
+    });
+    nanocode_executor::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let runtime = nanocode::Nanocode::builder(options.take_context()?)
+                .without_default_backends()
+                .without_subagents()
+                .workspace(options.cwd)
+                .harness_model(model)
+                .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+                .build()?;
+            let fork = seed_web_fork(&runtime).await?;
+            fork.prompt("inspect").await?.result().await?;
+            fork.shutdown().await?;
+            runtime.shutdown().await?;
+            let bodies = requests.get();
+            assert_eq!(bodies.len(), 3);
+            assert!(
+                bodies[1]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "WebSearch")
+            );
+            assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+            assert!(
+                bodies[2]["messages"]
+                    .to_string()
+                    .contains("tool execution is disabled on transient forks")
+            );
+            Ok(())
+        })
+}
+
+async fn refuse_server_tools(
+    runtime: &nanocode::Nanocode,
+    refusal: &str,
+) -> crate::host::Result<()> {
+    let fork = seed_web_fork(runtime).await?;
+    check_server_refusal(fork, refusal).await?;
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+async fn check_server_refusal(fork: nanocode::Agent, refusal: &str) -> crate::host::Result<()> {
+    let side = fork
+        .side_question("inspect")
+        .await
+        .expect_err("unsafe side question");
+    assert!(side.to_string().contains(refusal), "{side}");
+    let turn = fork
+        .prompt("inspect")
+        .await?
+        .result()
+        .await
+        .expect_err("unsafe request");
+    assert!(turn.to_string().contains(refusal), "{turn}");
+    fork.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn transient_claude_server_tools_fail_before_send() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let mut options = claude_options(&dir.0);
+    let model = options.selection()?;
+    let requests = Arc::new(nanocode_sync::Atom::default());
+    let client = ClaudeClient::new(
+        ClaudeClient::http_client(),
+        "http://model.invalid/v1/messages",
+        "local-fixture",
+    )
+    .with_request_gzip(false)
+    .with_http_layer(WebScript {
+        requests: Arc::clone(&requests),
+        replies: vec![response(0, None)],
+    });
+    let harness = nanocode::ClaudeHarness::new(client)
+        .direct_tools_for(|_| true)
+        .configure(|builder| {
+            Ok(builder.server_tool(nanocode::claude::ServerToolDefinition::web_search_basic(1)))
+        });
+    nanocode_executor::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let runtime = nanocode::Nanocode::builder(options.take_context()?)
+                .without_default_backends()
+                .without_subagents()
+                .workspace(options.cwd)
+                .harness_model(model)
+                .claude(harness)
+                .build()?;
+            refuse_server_tools(
+                &runtime,
+                "transient no-exec fork cannot send server-executed tools",
+            )
+            .await?;
+            let bodies = requests.get();
+            assert_eq!(bodies.len(), 1);
+            let tools = bodies[0]["tools"].as_array().unwrap();
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| tool["type"] == "web_search_20250305")
+            );
+            Ok(())
+        })
+}
+
+#[test]
+fn transient_codex_server_web_search_fails_before_send() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let mut options = claude_options(&dir.0);
+    options.settings.python_only = Some(true);
+    let model = nanocode::Model::Custom(nanocode::CustomModel::new("fixture-custom"));
+    let requests = Arc::new(nanocode_sync::Atom::default());
+    let client = OpenAi::builder(OpenAiAuth::api_key("local-fixture"))
+        .api_base_url("http://model.invalid/v1")
+        .transport(ResponsesTransport::Https)
+        .history(ResponsesHistory::FullReplay)
+        .store(false)
+        .model(model)
+        .http_layer(WebScript {
+            requests: Arc::clone(&requests),
+            replies: vec![codex_response(0, None)],
+        })
+        .build()?;
+    let runtime = nanocode_executor::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let runtime = nanocode::Nanocode::builder(options.take_context()?)
+            .without_default_backends()
+            .without_subagents()
+            .workspace(options.cwd)
+            .harness_model(nanocode::ModelSelection::Codex(model))
+            .openai(nanocode::CodexHarness::new(client))
+            .build()?;
+        refuse_server_tools(
+            &runtime,
+            "transient no-exec fork cannot send server-side web_search",
+        )
+        .await?;
+        let bodies = requests.get();
+        assert_eq!(bodies.len(), 1);
+        let tools = bodies[0]["tools"].as_array().unwrap();
+        assert!(
+            tools.iter().any(|tool| {
+                tool["type"] == "web_search" && tool["external_web_access"] == true
+            })
+        );
+        Ok(())
+    })
+}
+
+fn standalone_codex(
+    root: &Path,
+    script: WebScript,
+    web_search: bool,
+) -> crate::host::Result<nanocode::Agent> {
+    let mut options = claude_options(root);
+    let client = OpenAi::builder(OpenAiAuth::api_key("local-fixture"))
+        .api_base_url("http://model.invalid/v1")
+        .transport(ResponsesTransport::Https)
+        .history(ResponsesHistory::FullReplay)
+        .store(false)
+        .model(nanocode::Model::Custom(nanocode::CustomModel::new(
+            "fixture-custom",
+        )))
+        .http_layer(script)
+        .build()?;
+    let tools = nanocode::Tools::builder().web_search(web_search).build()?;
+    Ok(nanocode::CodexBuilder::new(client, options.take_context()?)
+        .workspace(options.cwd)
+        .tools(tools)
+        .build()?
+        .0)
+}
+
+fn standalone_claude(
+    root: &Path,
+    script: WebScript,
+    server_tool: bool,
+) -> crate::host::Result<nanocode::Agent> {
+    let mut options = claude_options(root);
+    let context = options.take_context()?;
+    let client = ClaudeClient::new(
+        ClaudeClient::http_client(),
+        "http://model.invalid/v1/messages",
+        "local-fixture",
+    )
+    .with_request_gzip(false)
+    .with_http_layer(script);
+    let builder = nanocode::Claude::builder(client, options.model, Arc::clone(&context))
+        .workspace(options.cwd.clone())
+        .tools_factory(move |handle| {
+            nanocode::claude::install_default_tools(
+                PathBuf::from(&options.cwd),
+                &handle,
+                None,
+                Vec::new(),
+                Arc::clone(&context),
+            )
+        });
+    let builder = if server_tool {
+        builder.server_tool(nanocode::claude::ServerToolDefinition::web_search_basic(1))
+    } else {
+        builder
+    };
+    Ok(builder.build()?.0)
+}
+
+async fn check_standalone_shell(
+    parent: nanocode::Agent,
+    requests: &nanocode_sync::Atom<Vec<Value>>,
+    marker: &Path,
+    tool: &str,
+) -> crate::host::Result<()> {
+    parent.prompt("seed").await?.result().await?;
+    parent.requests_settled().await;
+    let (child, _) = parent
+        .fork(nanocode::ForkRequest::latest().transient())
+        .await?;
+    child.prompt("inspect").await?.result().await?;
+    child.shutdown().await?;
+    assert!(!marker.exists());
+    let bodies = requests.get();
+    assert_eq!(bodies.len(), 3);
+    let mut names = Vec::new();
+    advertised(&bodies[1], &mut names);
+    assert!(names.iter().any(|name| name == tool), "{names:?}");
+    assert!(
+        bodies[2]
+            .to_string()
+            .contains("tool execution is disabled on transient forks")
+    );
+    parent
+        .prompt("run the same command")
+        .await?
+        .result()
+        .await?;
+    parent.shutdown().await?;
+    assert!(marker.with_file_name("parent-control").exists());
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[test]
+fn transient_standalone_codex_refuses_exec_command() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let marker = dir.0.join("ordinary-marker");
+    let requests = Arc::new(nanocode_sync::Atom::default());
+    let command = format!("touch {}", marker.display());
+    let script = WebScript {
+        requests: Arc::clone(&requests),
+        replies: vec![
+            codex_response(0, None),
+            codex_call(1, &command),
+            codex_response(2, None),
+            codex_call(
+                3,
+                &format!("touch {}", dir.0.join("parent-control").display()),
+            ),
+            codex_response(4, None),
+        ],
+    };
+    super::claude_script::block_on(async {
+        let parent = standalone_codex(&dir.0, script, false)?;
+        check_standalone_shell(parent, &requests, &marker, "exec_command").await
+    })
+}
+
+#[test]
+fn transient_standalone_claude_refuses_bash() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let marker = dir.0.join("claude-marker");
+    let requests = Arc::new(nanocode_sync::Atom::default());
+    let command = json!({"command":format!("touch {}", marker.display())});
+    let script = WebScript {
+        requests: Arc::clone(&requests),
+        replies: vec![
+            response(0, None),
+            response(1, Some(("Bash", command))),
+            response(2, None),
+            response(
+                3,
+                Some((
+                    "Bash",
+                    json!({"command":format!("touch {}", dir.0.join("parent-control").display())}),
+                )),
+            ),
+            response(4, None),
+        ],
+    };
+    super::claude_script::block_on(async {
+        let parent = standalone_claude(&dir.0, script, false)?;
+        check_standalone_shell(parent, &requests, &marker, "Bash").await
+    })
+}
+
+#[test]
+fn transient_standalone_codex_refuses_web_search_before_send() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let requests = Arc::new(nanocode_sync::Atom::default());
+    let script = WebScript {
+        requests: Arc::clone(&requests),
+        replies: vec![codex_response(0, None)],
+    };
+    super::claude_script::block_on(async {
+        let fork = seed_transient_fork(standalone_codex(&dir.0, script, true)?).await?;
+        check_server_refusal(
+            fork,
+            "transient no-exec fork cannot send server-side web_search",
+        )
+        .await?;
+        let bodies = requests.get();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["type"] == "web_search")
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn transient_standalone_claude_refuses_server_tool_before_send() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let requests = Arc::new(nanocode_sync::Atom::default());
+    let script = WebScript {
+        requests: Arc::clone(&requests),
+        replies: vec![response(0, None)],
+    };
+    super::claude_script::block_on(async {
+        let fork = seed_transient_fork(standalone_claude(&dir.0, script, true)?).await?;
+        check_server_refusal(
+            fork,
+            "transient no-exec fork cannot send server-executed tools",
+        )
+        .await?;
+        let bodies = requests.get();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["type"] == "web_search_20250305")
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn transient_pin_does_not_follow_a_reused_id_into_a_new_root() -> crate::host::Result<()> {
+    use super::claude_script::{Home, block_on};
+
+    let home = Home::new("fork-id-reuse")?;
+    block_on(async {
+        let mut parent = home.open_with(home.options(None)).await?;
+        home.answer(&mut parent, "seed", "done").await?;
+        let fork = parent.fork_transient().await?;
+        let id = fork.id().to_owned();
+        assert!(parent.executors().is_execution_denied(&id));
+        fork.close(false, Cancel).await?;
+        let (new_root, _) = parent.host.runtime.spawn().session_id(&id).build().await?;
+        assert_eq!(new_root.session().lineage.origin, nanocode::Origin::Root);
+        assert_eq!(new_root.session_id(), id);
+        assert!(
+            !parent
+                .executors()
+                .is_execution_denied(new_root.session_id())
+        );
+        new_root.shutdown().await?;
+        parent.close(false, Cancel).await?;
         Ok(())
     })
 }

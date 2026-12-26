@@ -6618,6 +6618,9 @@ impl State {
         nanocode_agent_core::instructions_changed((&sent, &live), text.as_deref(), told)
     }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
+        if self.transient {
+            return Vec::new();
+        }
         let mut told = self.told.take().unwrap_or_default();
         told.read(&conversation.messages);
         if crate::sim::mutated(crate::sim::Mutation::StoredWordsTrusted)
@@ -6764,7 +6767,17 @@ impl State {
             None => Arc::clone(&built),
         })
     }
+    fn is_execution_denied(&self) -> bool {
+        self.transient
+            || self
+                .tool_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.is_execution_denied(&self.session_id))
+    }
     fn tool_changes(&self, messages: &[HistoryMessage]) -> Result<Option<HistoryMessage>> {
+        if self.transient {
+            return Ok(None);
+        }
         let Some(kept) = Option::clone(&self.kept_prefix.get()) else {
             return Ok(None);
         };

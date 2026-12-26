@@ -2197,7 +2197,8 @@ fn try_recover_refusal(
         *plain_summary = true;
         return true;
     }
-    if !*fresh_tools
+    if !state.transient
+        && !*fresh_tools
         && refused_tool_changes(error)
         && pending
             .iter()

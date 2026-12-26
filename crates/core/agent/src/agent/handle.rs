@@ -660,6 +660,7 @@ pub struct AgentHandle {
     pub(super) session_id: Arc<str>,
     root_session_id: Arc<str>,
     origin: crate::Origin,
+    transient: bool,
     pub(super) model: crate::ModelSelection,
     native_model_id: Arc<str>,
     pub(super) native: Arc<dyn super::backend::AgentFactory>,
@@ -677,6 +678,7 @@ impl AgentHandle {
         Self {
             root_session_id: Arc::clone(&session_id),
             origin: crate::Origin::Root,
+            transient: false,
             session_id,
             model: model.clone(),
             native_model_id: Arc::from(model.as_str()),
@@ -722,6 +724,16 @@ impl AgentHandle {
     pub const fn with_origin(mut self, origin: crate::Origin) -> Self {
         self.origin = origin;
         self
+    }
+
+    #[must_use]
+    pub const fn with_transient(mut self, transient: bool) -> Self {
+        self.transient = transient;
+        self
+    }
+
+    pub const fn is_transient(&self) -> bool {
+        self.transient
     }
 
     pub const fn origin(&self) -> crate::Origin {

@@ -79,7 +79,7 @@ use nanocode_agent_core::backend::{
 };
 use nanocode_code_mode::contract::{HistorySource, SharedHistory};
 use nanocode_tool_host::{
-    ToolContext, Tools,
+    ToolContext,
     code_mode::{CodeModeExecution, CodeModeObserver, CodeModeUpdate},
     contract::{DEFAULT_TOOL_OUTPUT_TOKENS, ToolInput, ToolOutput, ToolOutputBody},
     image::{ImageHistory, prepare_output_images},
@@ -95,7 +95,6 @@ enum Interrupt {
 }
 
 pub(crate) struct ModelRun {
-    pub(crate) transient: bool,
     pub(crate) compactions: Arc<crate::agent::compactions::Compactions>,
     interrupt: Arc<nanocode_sync::Atom<Interrupt>>,
     events: EventSink,
@@ -119,7 +118,7 @@ pub(crate) struct ModelRun {
     terminated_cell_output: Vec<(String, String)>,
     active_tool_batch_started_at: Option<Instant>,
     tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
-    tools: Tools,
+    tools: SessionTools,
     prompt_cache: ModelPromptCache,
     context_source: ContextSource,
     host_context: Option<Arc<str>>,
@@ -398,7 +397,7 @@ impl ModelRun {
         config: Arc<ModelConfig>,
         client: ResponsesClientBox,
         transport_stats: Arc<TransportStats>,
-        tools: Tools,
+        tools: SessionTools,
         prompt_cache: ModelPromptCache,
         context_source: ContextSource,
         host_context: Option<Arc<str>>,
@@ -443,7 +442,6 @@ impl ModelRun {
             deadline: None,
             finish_check: false,
             root: false,
-            transient: false,
             compactions,
             interrupt: Arc::default(),
             images: ImageHistory::default(),
@@ -461,7 +459,7 @@ impl ModelRun {
         config: Arc<ModelConfig>,
         client: ResponsesClientBox,
         transport_stats: Arc<TransportStats>,
-        tools: Tools,
+        tools: SessionTools,
         prompt_cache: ModelPromptCache,
         prepared: PreparedCheckpoint,
         host_context: Option<Arc<str>>,
@@ -539,7 +537,6 @@ impl ModelRun {
             deadline: None,
             finish_check: false,
             root: false,
-            transient: false,
             compactions,
             interrupt: Arc::default(),
             images: ImageHistory::default(),
@@ -625,6 +622,9 @@ impl ModelRun {
     }
 
     fn tell_instructions(&self, session: &mut ModelSessionState) {
+        if self.tools.transient {
+            return;
+        }
         let Some(pinned) = prefix_instructions(session.factory.profile().prefix()) else {
             return;
         };
@@ -717,7 +717,7 @@ impl ModelRun {
                 || crate::sim::mutated(crate::sim::Mutation::UnsentPromptKept))
             && prepared.model == self.model
             && prepared.request_id == self.events.request_id()
-            && self.tools.catalog_revision().as_ref() == Some(&prepared.catalog)
+            && self.tools.selected.catalog_revision().as_ref() == Some(&prepared.catalog)
     }
 
     fn prepare_session(&mut self) {
@@ -736,20 +736,15 @@ impl ModelRun {
             return;
         }
         self.prepared = None;
-        let catalog = self.tools.catalog_revision();
-        let tools = tool_runtime(
-            self.context_source
-                .working_directory()
-                .unwrap_or(&workspace),
-            &self.config,
-            &self.tools,
-            Arc::clone(self.context_source.session_context()),
-        );
+        let catalog = self.tools.selected.catalog_revision();
+        let tools = self
+            .tools
+            .runtime(&workspace, &self.config, &self.context_source);
         let Ok(factory) = self.attempt_factory(&tools) else {
             return;
         };
-        if let Some(catalog) =
-            catalog.filter(|catalog| self.tools.catalog_revision().as_ref() == Some(catalog))
+        if let Some(catalog) = catalog
+            .filter(|catalog| self.tools.selected.catalog_revision().as_ref() == Some(catalog))
         {
             self.prepared = Some(PreparedSession {
                 workspace,
@@ -775,12 +770,9 @@ impl ModelRun {
             factory.set_events(self.events.clone());
             return Ok((tools, factory));
         }
-        let tools = tool_runtime(
-            self.context_source.working_directory().unwrap_or(workspace),
-            &self.config,
-            &self.tools,
-            Arc::clone(self.context_source.session_context()),
-        );
+        let tools = self
+            .tools
+            .runtime(workspace, &self.config, &self.context_source);
         let factory = self.attempt_factory(&tools)?;
         Ok((tools, factory))
     }
@@ -826,14 +818,9 @@ impl ModelRun {
             .context_source
             .project_instructions(&workspace)
             .map(Arc::<str>::from);
-        let tools = tool_runtime(
-            self.context_source
-                .working_directory()
-                .unwrap_or(&workspace),
-            &self.config,
-            &self.tools,
-            Arc::clone(self.context_source.session_context()),
-        );
+        let tools = self
+            .tools
+            .runtime(&workspace, &self.config, &self.context_source);
         let factory = self.attempt_factory(&tools)?;
         let context = ContextState::new(selected_agents_md, ContextBaseline::Missing);
         let canonical_context = context
@@ -955,17 +942,10 @@ fn clear_code_only_schemas(history: &mut [ResponseItem]) -> bool {
 pub(crate) fn prepare_checkpoint(
     checkpoint: ModelCheckpoint,
     config: &ModelConfig,
-    tools: &Tools,
+    tools: &SessionTools,
     context_source: ContextSource,
 ) -> PreparedCheckpoint {
-    let runtime = tool_runtime(
-        context_source
-            .working_directory()
-            .unwrap_or_else(|| checkpoint.workspace()),
-        config,
-        tools,
-        Arc::clone(context_source.session_context()),
-    );
+    let runtime = tools.runtime(checkpoint.workspace(), config, &context_source);
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
         .map(Arc::from);
@@ -981,13 +961,13 @@ pub(crate) fn prepare_checkpoint(
 pub(crate) fn prepare_resumed_checkpoint(
     mut checkpoint: ModelCheckpoint,
     config: &ModelConfig,
-    tools: &Tools,
+    tools: &SessionTools,
     session_id: &str,
     context_source: ContextSource,
 ) -> Result<PreparedCheckpoint> {
     checkpoint.conversation.prepare_replay_images();
 
-    let replaced = tools.replacement_workspace().is_some();
+    let replaced = tools.selected.replacement_workspace().is_some();
     if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
         snapshot.environment = None;
     }
@@ -1010,14 +990,7 @@ pub(crate) fn prepare_resumed_checkpoint(
             checkpoint.global_instructions
         }
     });
-    let runtime = tool_runtime(
-        context_source
-            .working_directory()
-            .unwrap_or_else(|| checkpoint.workspace()),
-        config,
-        tools,
-        Arc::clone(context_source.session_context()),
-    );
+    let runtime = tools.runtime(checkpoint.workspace(), config, &context_source);
     if refresh || checkpoint.request_prefix.is_empty() {
         let tool_specs = model_tools(
             &runtime,
@@ -1084,7 +1057,7 @@ fn prefix_instructions(prefix: &[ResponseItem]) -> Option<&str> {
 pub(crate) fn prepare_history_checkpoint(
     resume: HistoryCheckpoint,
     config: &ModelConfig,
-    tools: &Tools,
+    tools: &SessionTools,
     session_id: &str,
     context_source: ContextSource,
 ) -> Result<PreparedCheckpoint> {
@@ -1102,12 +1075,7 @@ pub(crate) fn prepare_history_checkpoint(
     let selected_agents_md = context_source
         .project_instructions(&workspace)
         .map(Arc::from);
-    let runtime = tool_runtime(
-        context_source.working_directory().unwrap_or(&workspace),
-        config,
-        tools,
-        Arc::clone(context_source.session_context()),
-    );
+    let runtime = tools.runtime(&workspace, config, &context_source);
     let tool_specs = model_tools(
         &runtime,
         config,
@@ -1154,4 +1122,8 @@ pub(crate) fn prepare_history_checkpoint(
     })
 }
 
+use crate::builtin_tools::SessionTools;
+#[cfg(all(test, not(target_family = "wasm")))]
 use crate::builtin_tools::tool_runtime;
+#[cfg(all(test, not(target_family = "wasm")))]
+use nanocode_tool_host::Tools;

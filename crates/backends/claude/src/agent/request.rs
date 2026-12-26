@@ -658,6 +658,18 @@ pub(super) fn request_response<'a>(
             }
         }
 
+        if !context.force_text
+            && state.is_execution_denied()
+            && request
+                .tools
+                .iter()
+                .any(|tool| matches!(tool, ClaudeToolSpec::Server(_)))
+        {
+            return Err(NanocodeError::InvalidRequest(
+                "transient no-exec fork cannot send server-executed tools".into(),
+            )
+            .into());
+        }
         let inlined = match imaged {
             true => images::inline_images(&state.images, &sent).await?,
             false => None,

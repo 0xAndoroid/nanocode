@@ -551,6 +551,7 @@ impl AntigravityHarness {
             Arc::clone(&factory) as Arc<dyn nanocode_agent_core::backend::AgentFactory>,
         )
         .with_root_session_id(root)
+        .with_transient(transient.is_some())
         .with_origin(lineage.origin)
         .with_spawn_factory(spec.spawn_factory.clone())
         .with_child_journal(durable.as_ref().map(|durable| durable.journal.clone()));
@@ -646,6 +647,8 @@ impl AntigravityHarness {
             &selected,
             Arc::clone(&session_context),
         );
+        #[cfg(not(target_family = "wasm"))]
+        let runtime = runtime.with_execution_denied(handle.is_transient());
         let nano = NanoTools::new(
             runtime,
             &selected,
@@ -657,7 +660,7 @@ impl AntigravityHarness {
             crate::prompts::Layout::Exact
         } else {
             let hand = selected.replacement_workspace();
-            let skills = if hand.is_some() {
+            let skills = if hand.is_some() || session_context.uses_stored_workspace() {
                 Vec::new()
             } else {
                 skills(&workspace, &session_context)

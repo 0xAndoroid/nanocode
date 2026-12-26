@@ -137,6 +137,14 @@ fn description_override(definition: ToolDefinition, lines: Option<&str>) -> Tool
 }
 
 impl runtime::ToolRuntime {
+    pub const EXECUTION_DISABLED: &str = "tool execution is disabled on transient forks";
+
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub const fn is_execution_denied(&self, _session_id: &str) -> bool {
+        false
+    }
+
     pub async fn compaction_model_specs(
         &self,
         session_id: &str,
