@@ -22,6 +22,7 @@ use serde_json::value::RawValue;
 
 use crate::compact::Window;
 use crate::effects::{Tools, Workspace};
+use crate::events::Followed;
 use crate::extract::{Decided, Extract};
 use crate::input::{framed, keyed_id};
 use crate::kept::Kept;
@@ -252,14 +253,14 @@ struct Released {
 
 #[derive(Default)]
 pub(crate) struct FactSeq {
-    last: u64,
+    pub(crate) last: u64,
     floor: u64,
     retained: Retained,
     prefix: Vec<(u64, StoredFact)>,
     pub(crate) tail: Vec<(u64, StoredFact)>,
     digests: DigestLog,
     blobs: BTreeMap<Digest, Arc<RawValue>>,
-    buffered: Vec<Appended>,
+    pub(crate) buffered: Vec<Appended>,
     readers: Vec<Weak<AtomicU64>>,
     trimmed: Option<u64>,
     released: Option<Released>,
@@ -280,6 +281,10 @@ impl FactSeq {
         self.retained = Retained::Compacted;
         self.released = None;
         self.waypoints = Waypoints::default();
+    }
+
+    pub(crate) fn buffered_facts(&self) -> impl Iterator<Item = &StoredFact> {
+        self.buffered.iter().flat_map(|appended| &appended.facts)
     }
 
     fn read_by(&mut self, reader: &Frontier) {
@@ -938,35 +943,33 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
         running: &HashSet<String>,
     ) -> Result<Option<Committed>, GatesError> {
-        let buffered: Vec<&StoredFact> = self
-            .log
-            .buffered
-            .iter()
-            .flat_map(|appended| &appended.facts)
+        let early = self.early();
+        let placed = early.is_some_and(crate::events::Early::unwritten);
+        let buffered: Vec<&StoredFact> = self.log.buffered_facts().collect();
+        let inputs: Vec<(&InputKind, &str)> = early
+            .into_iter()
+            .flat_map(crate::events::Early::inputs)
+            .chain(buffered.iter().filter_map(|fact| match fact {
+                Fact::Input(input) => Some((&input.kind, input.turn.as_str())),
+                _ => None,
+            }))
             .collect();
         let round = !self.facts.resulted.is_empty()
             || buffered
                 .iter()
                 .any(|fact| matches!(fact, Fact::EffectResult(_)));
-        let woken = self.facts.turn.is_empty()
-            && buffered
+        let woken = early.map_or(self.facts.turn.is_empty(), crate::events::Early::idle)
+            && inputs
                 .iter()
-                .find_map(|fact| match fact {
-                    Fact::Input(input)
-                        if input.kind == InputKind::Prompt
-                            && input.turn.starts_with(COMPLETION_REQUEST_PREFIX) =>
-                    {
-                        Some(input.turn.as_str())
-                    }
-                    _ => None,
+                .find_map(|(kind, turn)| {
+                    (**kind == InputKind::Prompt && turn.starts_with(COMPLETION_REQUEST_PREFIX))
+                        .then_some(*turn)
                 })
                 .is_some_and(|wake| {
                     running.iter().all(|turn| turn == wake)
-                        && buffered
-                            .iter()
-                            .all(|fact| !matches!(fact, Fact::Input(input) if input.turn != wake))
+                        && inputs.iter().all(|(_, turn)| *turn == wake)
                 });
-        if !buffered.is_empty() && (round || woken) {
+        if (placed || !buffered.is_empty()) && (round || woken) {
             self.drain(extract, tools, keys).await?;
             let committed = self.ack().await?;
             assert!(
@@ -974,6 +977,9 @@ impl GateSession {
                 "a pinned model boundary leaves no fact buffered"
             );
             return Ok(committed);
+        }
+        if placed {
+            return Ok(None);
         }
         // When the internal buffer is empty (drain already ran) but the
         // writer still holds pending gate entries, ack them so a crash
@@ -998,6 +1004,7 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         let buffered = std::mem::take(&mut self.log.buffered);
+        self.early = None;
         self.facts(buffered, extract, tools, keys).await
     }
 
@@ -2507,6 +2514,49 @@ impl GateFactLog {
             .map_err(stored)?;
         self.last.store(last, Ordering::Release);
         Ok(state)
+    }
+
+    pub async fn events_from<S: Send + 'static>(
+        &self,
+        after: u64,
+        turn: Option<&str>,
+        state: S,
+        visit: impl FnMut(&mut S, Option<u64>, &StoredFact) -> ControlFlow<()> + Send + 'static,
+    ) -> Result<S, StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        task.events_from(
+            after,
+            turn.map(str::to_owned),
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+            state,
+            visit,
+        )
+        .await
+        .map_err(stored)
+    }
+
+    pub async fn compacted_events(&self) -> Result<u64, StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        task.compacted_events().await.map_err(stored)
+    }
+
+    pub async fn follow_events<S: Send + 'static>(
+        &self,
+        state: S,
+        visit: impl FnMut(&mut S, Option<u64>, &StoredFact) + Send + 'static,
+    ) -> Result<(S, Followed), StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        task.follow_events(
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+            state,
+            visit,
+        )
+        .await
+        .map_err(stored)
     }
 
     /// The turns this session's facts name, folded with its resend window: from a fold snapshot's

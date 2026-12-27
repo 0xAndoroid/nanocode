@@ -2,6 +2,7 @@ use nanocode_gatelog::{ClientId, Committed, Content, Entry, Hash, InputClass, Tu
 use serde_json::value::RawValue;
 
 use crate::extract::Extract;
+use crate::input::placed;
 use crate::writer::{GateSession, GatesError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,8 +86,13 @@ impl GateSession {
         &mut self,
         template: Hash,
         summary: &[u8],
-        retained: Vec<Entry>,
+        mut retained: Vec<Entry>,
     ) -> Result<Committed, GatesError> {
+        let origin = self.origin()?;
+        let held = self.writer()?.live().len();
+        if !crate::sim::mutated(crate::sim::Mutation::EventAnchorDropped) {
+            retained.push(self.anchor()?);
+        }
         let seen = self.seen_window()?;
         let prompts = self.prompts_seen()?;
         let missing = self.writer()?.carried_chunks();
@@ -95,24 +101,34 @@ impl GateSession {
         } else {
             self.plain_chunks(&missing).await?
         };
-        self.writing()?
-            .compact(template, summary, retained, (seen, prompts), &bodies)?;
+        self.writing()?.compact_carrying(
+            template,
+            summary,
+            retained,
+            (seen, prompts),
+            &bodies,
+            |index, class, bytes| placed(class, bytes, |known| origin.first(held + index, known)),
+        )?;
         self.flush().await
     }
 
-    async fn retained(&self) -> Result<Vec<Entry>, GatesError> {
+    async fn retained(&mut self) -> Result<Vec<Entry>, GatesError> {
+        let origin = self.origin()?;
+        let start = self.open_start()?;
         let writer = self.writer()?;
         let turn = writer.ordinal();
-        let open: Vec<Entry> = writer
-            .live()
-            .turn_entries(turn)
-            .filter(|live| client(&live.entry))
-            .map(|live| live.into_owned().entry)
+        let open: Vec<(usize, Entry)> = (start..)
+            .zip(writer.live().turn_entries(turn))
+            .filter(|(_, live)| client(&live.entry))
+            .map(|(index, live)| (index, live.into_owned().entry))
             .collect();
         let mut retained = Vec::with_capacity(open.len());
-        for mut entry in open {
-            if let Entry::Input { content, .. } = &mut entry {
-                *content = Content::Inline(self.bytes(content).await?);
+        for (index, mut entry) in open {
+            if let Entry::Input { class, content, .. } = &mut entry {
+                let bytes = self.bytes(content).await?;
+                *content = Content::Inline(placed(*class, bytes, |known| {
+                    origin.first(index, known)
+                }));
             }
             retained.push(entry);
         }

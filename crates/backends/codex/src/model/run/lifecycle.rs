@@ -114,9 +114,43 @@ pub(super) struct CompactionOutcome {
     pub(super) status: String,
     pub(super) usage: Option<Usage>,
     pub(super) server_reasoning_included: bool,
+    pub(super) announced: AnnouncedCompaction,
+}
+
+pub(super) struct AnnouncedCompaction {
+    after_model_call_index: u32,
+    response_id: String,
+    attempt: u32,
+    connection_generation: u32,
+    duration_ns: u64,
+    time_to_first_event_ns: u64,
+    time_to_first_output_ns: Option<u64>,
 }
 
 impl ModelRun {
+    pub(super) fn announce_compaction(
+        &self,
+        announced: &AnnouncedCompaction,
+        status: &str,
+        usage: Option<&Usage>,
+    ) -> Result<()> {
+        self.events.emit(
+            AgentEventKind::ModelCompactionCompleted,
+            CompactionCompleted {
+                after_model_call_index: announced.after_model_call_index,
+                response_id: &announced.response_id,
+                attempt: announced.attempt,
+                connection_generation: announced.connection_generation,
+                status,
+                duration_ns: announced.duration_ns,
+                time_to_first_event_ns: announced.time_to_first_event_ns,
+                time_to_first_output_ns: announced.time_to_first_output_ns,
+                usage,
+            },
+        )?;
+        Ok(())
+    }
+
     pub(super) fn auto_compact_token_limit(&self) -> Option<u64> {
         let window = self.config.context_window_tokens;
         self.config
@@ -175,6 +209,7 @@ impl ModelRun {
             status,
             usage,
             server_reasoning_included,
+            announced,
         } = self
             .perform_compaction(
                 after_model_call_index,
@@ -225,6 +260,7 @@ impl ModelRun {
             },
         )
         .await?;
+        self.announce_compaction(&announced, &status, usage.as_ref())?;
         self.force_compaction = false;
         Ok(true)
     }
@@ -711,20 +747,6 @@ impl ModelRun {
             span.record("status", "completed");
             span.record("otel.status_code", "OK");
             span.record("duration_ns", duration_ns);
-            self.events.emit(
-                AgentEventKind::ModelCompactionCompleted,
-                CompactionCompleted {
-                    after_model_call_index,
-                    response_id: &response_id,
-                    attempt,
-                    connection_generation,
-                    status: &status,
-                    duration_ns,
-                    time_to_first_event_ns,
-                    time_to_first_output_ns,
-                    usage: usage.as_ref(),
-                },
-            )?;
             lifecycle.finished = true;
             lifecycle.stats.model_duration_ns += duration_ns;
             lifecycle.stats.compaction_duration_ns += duration_ns;
@@ -732,12 +754,21 @@ impl ModelRun {
                 record_usage(&span, usage, model, service_tier);
                 lifecycle.stats.usage.add(usage, model, service_tier);
             }
-            lifecycle.stats.last_response_id = Some(response_id);
+            lifecycle.stats.last_response_id = Some(response_id.clone());
             Ok(CompactionOutcome {
                 item,
                 status,
                 usage,
                 server_reasoning_included,
+                announced: AnnouncedCompaction {
+                    after_model_call_index,
+                    response_id,
+                    attempt,
+                    connection_generation,
+                    duration_ns,
+                    time_to_first_event_ns,
+                    time_to_first_output_ns,
+                },
             })
         }
         .await;

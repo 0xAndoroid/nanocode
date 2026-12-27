@@ -130,6 +130,7 @@ impl ModelRun {
             status,
             usage,
             server_reasoning_included,
+            announced,
         } = match compacted {
             Ok(compacted) => compacted,
             Err(error) => {
@@ -170,6 +171,7 @@ impl ModelRun {
             },
         )
         .await?;
+        self.announce_compaction(&announced, &status, usage.as_ref())?;
         session.conversation.commit_tail();
         session.context.require_full_reinjection();
         session.preserve_inherited_delta = false;

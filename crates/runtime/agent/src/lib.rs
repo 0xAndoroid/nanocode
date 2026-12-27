@@ -9,6 +9,7 @@ pub use nanocode_durability as durability;
 mod delegates;
 #[cfg(feature = "full")]
 mod gate_children;
+mod gate_events;
 pub mod gate_log;
 mod gate_wakes;
 mod gate_holds;

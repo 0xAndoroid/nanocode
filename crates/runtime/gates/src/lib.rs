@@ -1,6 +1,7 @@
 pub mod cells;
 mod compact;
 mod effects;
+mod events;
 mod extract;
 mod facts;
 mod input;
@@ -15,6 +16,7 @@ mod writer;
 
 pub use compact::Window;
 pub use effects::{GateEffects, Tools, Workspace};
+pub use events::{EVENT_SLOTS, Followed, OpenCall};
 pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized, Used, used};
 pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
 pub use input::{framed_turn, prompt_id, unframed, unframed_slices};

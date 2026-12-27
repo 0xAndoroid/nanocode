@@ -522,6 +522,12 @@ default_table='
 1 canary_inbox_stress_steer_unacked canary:8 --scenario inbox_stress --mutation steer_unacked
 4 inbox_stress_gatelog pass --scenario inbox_stress --policy gatelog
 2 inbox_stress_gatelog_twice pass --scenario inbox_stress --policy gatelog --twice
+4 event_cursor pass --scenario event_cursor
+2 event_cursor_twice pass --scenario event_cursor --twice
+1 canary_event_cursor_events_renumbered canary:8 --scenario event_cursor --mutation gates_events_renumbered
+1 canary_event_cursor_event_anchor_dropped canary:8 --scenario event_cursor --mutation gates_event_anchor_dropped
+1 canary_event_cursor_events_placed_written canary:8 --scenario event_cursor --mutation gates_events_placed_written
+1 canary_event_cursor_published_unplaced canary:8 --scenario event_cursor --mutation published_unplaced
 8 board_brief pass --scenario board_brief
 2 board_brief_twice pass --scenario board_brief --twice
 1 canary_board_brief_over_budget canary:40 --scenario board_brief --mutation brief_over_budget

@@ -8,6 +8,7 @@ use nanocode_gatelog::{
 };
 use nanocode_sync::{Actor, AtomMap};
 
+use crate::events::Followed;
 use crate::effects::{Tools, Workspace};
 use crate::extract::Extract;
 use crate::facts::Frontier;
@@ -352,6 +353,61 @@ impl GateTask {
                 )
                 .await?;
             Ok((state, last))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn events_from<S: Send + 'static>(
+        &self,
+        after: u64,
+        turn: Option<String>,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        state: S,
+        visit: impl FnMut(&mut S, Option<u64>, &StoredFact) -> ControlFlow<()> + Send + 'static,
+    ) -> Result<S, GatesError> {
+        owned!(self, |session| {
+            let mut state = state;
+            let mut visit = visit;
+            session
+                .visited_events(
+                    after,
+                    turn.as_deref(),
+                    &*extract,
+                    &*tools,
+                    &keys,
+                    &mut |entry, fact| visit(&mut state, entry, fact),
+                )
+                .await?;
+            Ok(state)
+        })
+    }
+
+    pub(crate) async fn compacted_events(&self) -> Result<u64, GatesError> {
+        owned!(self, |session| session
+            .origin()
+            .map(crate::events::Origin::compacted))
+    }
+
+    pub(crate) async fn follow_events<S: Send + 'static>(
+        &self,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        state: S,
+        visit: impl FnMut(&mut S, Option<u64>, &StoredFact) + Send + 'static,
+    ) -> Result<(S, Followed), GatesError> {
+        owned!(self, |session| {
+            let mut state = state;
+            let mut visit = visit;
+            let followed = session
+                .followed_events(&*extract, &*tools, &keys, &mut |entry, fact| {
+                    visit(&mut state, entry, fact);
+                    ControlFlow::Continue(())
+                })
+                .await?;
+            Ok((state, followed))
         })
     }
 

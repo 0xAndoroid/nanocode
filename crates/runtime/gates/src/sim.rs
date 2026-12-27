@@ -72,10 +72,13 @@ pub enum Mutation {
     FamilyResolveLocksBeforeOpen,
     FamilyBindMutatesInsideCas,
     RenderedLeavesExecuting,
+    EventAnchorDropped,
+    EventsRenumbered,
+    EventsPlacedWritten,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 68] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -141,6 +144,9 @@ impl Mutation {
         Self::FamilyResolveLocksBeforeOpen,
         Self::FamilyBindMutatesInsideCas,
         Self::RenderedLeavesExecuting,
+        Self::EventAnchorDropped,
+        Self::EventsRenumbered,
+        Self::EventsPlacedWritten,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -210,6 +216,9 @@ impl Mutation {
             Self::FamilyResolveLocksBeforeOpen => "gates_family_resolve_locks_before_open",
             Self::FamilyBindMutatesInsideCas => "gates_family_bind_mutates_inside_cas",
             Self::RenderedLeavesExecuting => "gates_rendered_leaves_executing",
+            Self::EventAnchorDropped => "gates_event_anchor_dropped",
+            Self::EventsRenumbered => "gates_events_renumbered",
+            Self::EventsPlacedWritten => "gates_events_placed_written",
         }
     }
 }

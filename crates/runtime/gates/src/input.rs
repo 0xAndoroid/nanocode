@@ -50,6 +50,22 @@ pub(crate) fn steer_id(message_id: &str) -> ClientId {
     client_id(InputClass::Steer, &[message_id.as_bytes()])
 }
 
+pub(crate) fn pending_steer_id(message_id: &str) -> ClientId {
+    client_id(InputClass::Steer, &[message_id.as_bytes(), PENDING])
+}
+
+pub(crate) fn placed(
+    class: InputClass,
+    bytes: Vec<u8>,
+    first: impl FnOnce(Option<u64>) -> u64,
+) -> Vec<u8> {
+    let Ok((mut input, _)) = unframed(class, &bytes) else {
+        return bytes;
+    };
+    input.first = Some(first(input.first));
+    framed(&input, 0).bytes
+}
+
 pub(crate) fn keyed_id(kind: &InputKind) -> Option<ClientId> {
     match kind {
         InputKind::Steer {
@@ -83,7 +99,7 @@ pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
             match message_id {
                 Some(message) if nanocode_durability_core::pending_after(&input.metadata).is_some() => (
                     InputClass::Steer,
-                    client_id(InputClass::Steer, &[message.as_bytes(), PENDING]),
+                    pending_steer_id(message),
                     true,
                 ),
                 Some(message) => (

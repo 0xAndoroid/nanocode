@@ -30,6 +30,7 @@ mod drive;
 mod durable;
 #[cfg(unix)]
 mod egress;
+mod eventcursor;
 mod executor;
 mod external;
 mod faults;
@@ -149,6 +150,7 @@ use crate::{
     hostinterrupt::{HostInterruptMutation, HostInterruptStats},
     httpd::WireMutation,
     httpserver::{HttpServerMutation, HttpServerStats},
+    eventcursor::{EventCursorMutation, EventCursorStats},
     inboxstress::{InboxStressMutation, InboxStressStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
     lease::{LeaseMutation, LeaseStats},
@@ -217,6 +219,7 @@ enum Scenario {
     HostInterrupt,
     SteerCarry,
     AntigravityDurable,
+    EventCursor,
     InboxStress,
     Capture,
     Executor,
@@ -313,6 +316,7 @@ struct Args {
     board_steer: BoardSteerMutation,
     steer_carry: CarryMutation,
     antigravity_durable: AntigravityMutation,
+    event_cursor: EventCursorMutation,
     inbox_stress: InboxStressMutation,
     board_brief: BoardBriefMutation,
     workspace_fs: WorkspaceFsMutation,
@@ -359,7 +363,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|cell_calls|long_thread|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|mcp_events|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|slog|write_set|scope|pg_pool|formats|memory|audit_parity|cross_provider_parity|pi_parity|cold_resume_wire|wire_parity|harness_bisect|acp|log_query|hand_auto|nested_meta|prompt_cache|shard_pack] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|cell_calls|long_thread|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|event_cursor|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|mcp_events|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|slog|write_set|scope|pg_pool|formats|memory|audit_parity|cross_provider_parity|pi_parity|cold_resume_wire|wire_parity|harness_bisect|acp|log_query|hand_auto|nested_meta|prompt_cache|shard_pack] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -540,6 +544,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut board_steer = BoardSteerMutation::None;
     let mut steer_carry = CarryMutation::None;
     let mut antigravity_durable = AntigravityMutation::None;
+    let mut event_cursor = EventCursorMutation::None;
     let mut inbox_stress = InboxStressMutation::None;
     let mut board_brief = BoardBriefMutation::None;
     let mut workspace_fs = WorkspaceFsMutation::None;
@@ -670,6 +675,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "host_interrupt" => Scenario::HostInterrupt,
                     "steer_carry" => Scenario::SteerCarry,
                     "antigravity_durable" => Scenario::AntigravityDurable,
+                    "event_cursor" => Scenario::EventCursor,
                     "inbox_stress" => Scenario::InboxStress,
                     "executor" => Scenario::Executor,
                     "board" => Scenario::Board,
@@ -764,6 +770,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::AntigravityDurable, Some(name)) => {
             antigravity_durable = AntigravityMutation::parse(name)?;
         }
+        (Scenario::EventCursor, Some(name)) => event_cursor = EventCursorMutation::parse(name)?,
         (Scenario::InboxStress, Some(name)) => inbox_stress = InboxStressMutation::parse(name)?,
         (Scenario::Board, Some(name)) => board = BoardMutation::parse(name)?,
         (Scenario::Controlplane, Some(name)) => {
@@ -895,6 +902,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         board_steer,
         steer_carry,
         antigravity_durable,
+        event_cursor,
         inbox_stress,
         board_brief,
         workspace_fs,
@@ -988,6 +996,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::AntigravityDurable {
         return antigravitydurable::replay(seed, args.antigravity_durable);
+    }
+    if args.scenario == Scenario::EventCursor {
+        return eventcursor::replay(seed, args.event_cursor);
     }
     if args.scenario == Scenario::InboxStress {
         return inboxstress::replay(seed, args.inbox_stress);
@@ -1463,6 +1474,7 @@ fn mutations() -> ExitCode {
     add("board_steer", BoardSteerMutation::names());
     add("steer_carry", CarryMutation::names());
     add("antigravity_durable", AntigravityMutation::names());
+    add("event_cursor", EventCursorMutation::names());
     add("inbox_stress", InboxStressMutation::names());
     add("board_brief", BoardBriefMutation::names());
     add("workspace_fs", WorkspaceFsMutation::names());
@@ -1549,6 +1561,7 @@ struct Totals {
     host_interrupt_totals: HostInterruptStats,
     steer_carry_totals: CarryStats,
     antigravity_durable_totals: AntigravityStats,
+    event_cursor_totals: EventCursorStats,
     inbox_stress_totals: InboxStressStats,
     tasks_totals: TasksStats,
     board_totals: BoardStats,
@@ -1625,6 +1638,7 @@ impl Totals {
         self.steer_carry_totals.add(&other.steer_carry_totals);
         self.antigravity_durable_totals
             .add(&other.antigravity_durable_totals);
+        self.event_cursor_totals.add(&other.event_cursor_totals);
         self.inbox_stress_totals.add(&other.inbox_stress_totals);
         self.tasks_totals.add(&other.tasks_totals);
         self.board_totals.add(&other.board_totals);
@@ -1789,6 +1803,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.antigravity_durable_totals,
+        ),
+        Scenario::EventCursor => eventcursor::judge(
+            seed,
+            args.event_cursor,
+            args.twice,
+            args.options.verbose,
+            &mut totals.event_cursor_totals,
         ),
         Scenario::InboxStress => inboxstress::judge(
             seed,
@@ -2357,6 +2378,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::SteerCarry && args.steer_carry != CarryMutation::None)
         || (args.scenario == Scenario::AntigravityDurable
             && args.antigravity_durable != AntigravityMutation::None)
+        || (args.scenario == Scenario::EventCursor
+            && args.event_cursor != EventCursorMutation::None)
         || (args.scenario == Scenario::InboxStress
             && args.inbox_stress != InboxStressMutation::None)
         || (args.scenario == Scenario::BoardBrief && args.board_brief != BoardBriefMutation::None)
@@ -2462,6 +2485,7 @@ fn main() -> ExitCode {
         host_interrupt_totals,
         steer_carry_totals,
         antigravity_durable_totals,
+        event_cursor_totals,
         inbox_stress_totals,
         tasks_totals,
         board_totals,
@@ -2607,6 +2631,16 @@ fn main() -> ExitCode {
             args.twice,
             args.antigravity_durable,
             &antigravity_durable_totals,
+        );
+    }
+    if args.scenario == Scenario::EventCursor {
+        return eventcursor::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.event_cursor,
+            &event_cursor_totals,
         );
     }
     if args.scenario == Scenario::InboxStress {
