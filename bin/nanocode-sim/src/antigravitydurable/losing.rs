@@ -5,14 +5,14 @@ use nanocode_gatelog::{
 };
 
 #[derive(Default)]
-pub(super) struct Losing {
+pub(crate) struct Losing {
     inner: MemoryGates,
     landed: Atom<Option<bool>>,
     silent: AtomicBool,
 }
 
 impl Losing {
-    pub(super) fn lose_next(&self, landed: bool) {
+    pub(crate) fn lose_next(&self, landed: bool) {
         self.landed.set(Some(landed));
     }
 }

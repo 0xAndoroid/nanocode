@@ -102,7 +102,15 @@ impl Session {
 
     pub async fn detach_hand(&mut self) -> Result<(), Error> {
         self.between_runs()?;
-        self.host.runtime.runner_pool().detach_replacement().await;
+        let pool = self.host.runtime.runner_pool();
+        self.agent
+            .detach_attachment(Box::pin(async move {
+                pool.detach_replacement()
+                    .await
+                    .map_err(|error| error.to_string())
+            }))
+            .await
+            .map_err(|error| Error::Host(error.into()))?;
         if !mutated(Mutation::ForegroundOwnerKept) {
             self.settlement = Settlement::Fresh;
         }

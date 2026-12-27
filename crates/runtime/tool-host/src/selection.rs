@@ -527,6 +527,38 @@ impl Tools {
     }
 
     #[must_use]
+    pub fn hand_cleanup(&self) -> Option<nanocode_tool_contracts::HandCleanup> {
+        let (key, host): (_, Arc<dyn crate::embedded::CodeModeHost>) = match self.embedded() {
+            Some(host) => (Arc::as_ptr(host).cast::<()>() as usize, Arc::clone(host)),
+            #[cfg(not(target_family = "wasm"))]
+            None => {
+                let executors = self.code_mode_executors.as_ref()?;
+                (executors.identity(), Arc::new(executors.clone()))
+            }
+            #[cfg(target_family = "wasm")]
+            None => return None,
+        };
+        Some((
+            key,
+            Arc::new(move |session, action| {
+                let session = session.to_owned();
+                let host = Arc::clone(&host);
+                Box::pin(async move {
+                    match action {
+                        nanocode_tool_contracts::HandAction::Retire => {
+                            host.retire_turn(&session).await
+                        }
+                        nanocode_tool_contracts::HandAction::End => {
+                            host.end_session(&session).await
+                        }
+                    }
+                    .map_err(|error| format!("hand cleanup for {session}: {error}"))
+                })
+            }),
+        ))
+    }
+
+    #[must_use]
     pub fn has_code_mode_host(&self) -> bool {
         self.embedded().is_some()
     }

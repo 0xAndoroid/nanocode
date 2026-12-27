@@ -581,6 +581,7 @@ impl Acceptor {
             acceptor: Arc::clone(self),
             resolve,
             last: Atom::default(),
+            sessions: Atom::default(),
             routed: Atom::default(),
         }
     }
@@ -891,6 +892,7 @@ pub struct AcceptorRoute {
     acceptor: Arc<Acceptor>,
     resolve: ResolveKey,
     last: Atom<Option<String>>,
+    sessions: Atom<HashMap<String, Vec<(String, crate::remote::RemoteActivity)>>>,
     routed: Atom<Option<Arc<dyn HandCalls>>>,
 }
 
@@ -899,6 +901,7 @@ fn worked(operation: &RemoteOperation) -> Option<&str> {
         RemoteOperation::Execute { context, .. }
         | RemoteOperation::Wait { context, .. }
         | RemoteOperation::Call { context, .. } => Some(&context.session_id),
+        RemoteOperation::Foreground { session_id, .. } => Some(session_id),
         _ => None,
     }
 }
@@ -953,16 +956,21 @@ impl AcceptorRoute {
         &self,
         operation: &RemoteOperation,
     ) -> Result<RemoteClient, CodeModeHostError> {
+        if matches!(operation, RemoteOperation::RetireTurn { .. }) {
+            return Err(CodeModeHostError::unsent(
+                "retirement requires the original hand",
+            ));
+        }
         if let Some(session) = stopping(operation) {
             self.acceptor.stops.update(|stops| {
                 if let Some(entry) = stops.get_mut(session) {
                     entry.count += 1;
                 }
             });
-            return self.client().await;
+            return self.client().await.map(|(_, client)| client);
         }
         let Some(session) = worked(operation) else {
-            return self.client().await;
+            return self.client().await.map(|(_, client)| client);
         };
         let count = self.acceptor.stops.update(|stops| {
             let entry = stops.entry(session.to_owned()).or_default();
@@ -974,14 +982,54 @@ impl AcceptorRoute {
             session: session.to_owned(),
             count,
         };
-        let client = self.client().await?;
+        let (key, client) = self.client().await?;
         if waiting.stopped() {
             return Err(CodeModeHostError::unsent(STOPPED_UNATTACHED));
         }
+        self.sessions.try_update(|sessions| {
+            let clients = sessions.entry(session.to_owned()).or_default();
+            if clients.iter().any(|(_, prior)| prior.belongs_to(&client)) {
+                return None;
+            }
+            clients.push((key.clone(), client.activity()));
+            Some(())
+        });
         Ok(client)
     }
 
-    async fn client(&self) -> Result<RemoteClient, CodeModeHostError> {
+    async fn finish(&self, session: &str, end: bool) -> Result<(), CodeModeHostError> {
+        self.acceptor.stops.try_update(|stops| {
+            stops.get_mut(session)?.count += 1;
+            Some(())
+        });
+        let clients = self
+            .sessions
+            .read(|sessions| sessions.get(session).cloned().unwrap_or_default());
+        let mut outcome = Ok(());
+        for (key, activity) in clients {
+            let result = match activity.original() {
+                Ok(client) if end => client.end_session(session).await,
+                Ok(client) => client.retire_turn(session).await,
+                Err(error) => Err(error),
+            };
+            outcome = outcome.and(result);
+            if end {
+                self.acceptor.bindings.update(|bindings| {
+                    if let Some(binding) = bindings.get_mut(&key) {
+                        binding.adopted.remove(session);
+                    }
+                });
+            }
+        }
+        if end {
+            self.sessions.update(|sessions| {
+                sessions.remove(session);
+            });
+        }
+        outcome
+    }
+
+    async fn client(&self) -> Result<(String, RemoteClient), CodeModeHostError> {
         let deadline = nanocode_platform::now() + self.acceptor.options.reconnect_grace;
         let mut changes = self.acceptor.changes();
         loop {
@@ -1003,7 +1051,7 @@ impl AcceptorRoute {
                     }
                 }
                 if let Some((client, _)) = live {
-                    return Ok(client);
+                    return Ok((key, client));
                 }
             }
             let left = deadline.saturating_duration_since(nanocode_platform::now());
@@ -1016,6 +1064,20 @@ impl AcceptorRoute {
 }
 
 impl RemoteTransport for AcceptorRoute {
+    fn retire_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        Box::pin(self.finish(session_id, false))
+    }
+
+    fn end_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        Box::pin(self.finish(session_id, true))
+    }
+
     fn supports_tool_selection(&self) -> bool {
         self.current()
             .is_ok_and(|client| client.supports_tool_selection())

@@ -47,7 +47,7 @@ pub(super) fn require(holds: bool, wrong: impl FnOnce() -> String) -> Checked {
     }
 }
 
-async fn until(what: &str, done: impl Fn() -> bool) -> Checked {
+pub(super) async fn until(what: &str, done: impl Fn() -> bool) -> Checked {
     let waited = async {
         while !done() {
             nanocode_platform::sleep(Duration::from_millis(1)).await;
@@ -567,12 +567,14 @@ pub(super) struct Stage {
     home: Directory,
     wire: Arc<Wire>,
     shape: Shape,
+    source: Option<nanocode::gates::SharedGates>,
 }
 
 impl Stage {
     pub(super) fn new(harness: Harness, shape: Shape) -> Checked<Self> {
         Ok(Self {
             shape,
+            source: None,
             home: Directory::new("brain")?,
             wire: Arc::new(Wire {
                 harness,
@@ -580,6 +582,11 @@ impl Stage {
                 bodies: Atom::default(),
             }),
         })
+    }
+
+    pub(super) fn with_source(mut self, source: nanocode::gates::SharedGates) -> Self {
+        self.source = Some(source);
+        self
     }
 
     fn plan(&self, next: Move, held: Option<Arc<Held>>) {
@@ -825,9 +832,14 @@ impl Stage {
             mcp: Some(mcp),
             ..OpenOptions::default()
         };
-        nanocode_embed::sim::open(options, self.clients(login)?)
-            .await
-            .map_err(|error| format!("open: {error}"))
+        let clients = self.clients(login)?;
+        match &self.source {
+            Some(source) => {
+                nanocode_embed::sim::open_with_source(options, clients, Arc::clone(source)).await
+            }
+            None => nanocode_embed::sim::open(options, clients).await,
+        }
+        .map_err(|error| format!("open: {error}"))
     }
 
     pub(super) async fn turn(&self, session: &mut Session, id: &str) -> Checked<String> {

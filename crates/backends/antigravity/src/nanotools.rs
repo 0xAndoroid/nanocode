@@ -607,7 +607,8 @@ impl NanoTools {
     }
 
     pub async fn shutdown(&self) {
-        self.runtime.control().cancel().await;
+        #[cfg(not(target_family = "wasm"))]
+        self.runtime.control().release_local().await;
         if !crate::sim::mutated(crate::sim::Mutation::CloseSkipped) {
             self.runtime.close_session(&self.session).await;
         }

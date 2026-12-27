@@ -307,6 +307,7 @@ pub(super) fn spawn_agent_driver(
         ending_turn: Arc::clone(&ending_turn),
         compactions: Arc::clone(&compactions),
     });
+    agent.bind_hand_cleanup(tools.selected.hand_cleanup());
 
     #[cfg(not(target_family = "wasm"))]
     let service: ResponsesClientBox = if tools.transient
@@ -341,6 +342,7 @@ pub(super) fn spawn_agent_driver(
         compactions: Arc::clone(&compactions),
     });
     let owner = CompactionOwner::new(&compactions);
+    let complete = shutdown.completion();
     let driver_task = async move {
         let outcome = driver.run().await;
         drop(owner);
@@ -355,7 +357,7 @@ pub(super) fn spawn_agent_driver(
                 "agent driver stopped with an error"
             );
         }
-        shutdown.complete(outcome);
+        complete(outcome);
     };
     spawn_driver(Box::pin(driver_task))?;
     Ok((agent, event_stream))

@@ -397,6 +397,7 @@ fn scoped(operation: &RemoteOperation) -> Option<&str> {
         RemoteOperation::Foreground { session_id, .. }
         | RemoteOperation::Guarded { session_id, .. }
         | RemoteOperation::DetachTurn { session_id }
+        | RemoteOperation::RetireTurn { session_id, .. }
         | RemoteOperation::CancelTurn { session_id, .. }
         | RemoteOperation::Cancel { session_id }
         | RemoteOperation::CancelCall { session_id, .. }
@@ -521,6 +522,128 @@ fn mark_written(pending: &Waiters, ids: &[u64]) {
     }
 }
 
+#[derive(Clone)]
+struct WorkOrigin {
+    turn: Option<String>,
+    sent: Arc<Signal>,
+}
+
+#[derive(Clone)]
+struct CallbackWork {
+    observer: Arc<Observer>,
+    finished: Arc<Signal>,
+}
+
+#[derive(Clone)]
+struct Attachment {
+    epoch: Arc<Epoch>,
+    sealed: bool,
+    dispatched: HashMap<u64, WorkOrigin>,
+    last: Option<WorkOrigin>,
+    callbacks: HashMap<u64, CallbackWork>,
+}
+
+impl Attachment {
+    fn new(epoch: Arc<Epoch>) -> Self {
+        Self {
+            epoch,
+            sealed: false,
+            dispatched: HashMap::new(),
+            last: None,
+            callbacks: HashMap::new(),
+        }
+    }
+}
+
+struct CallbackLease {
+    client: Weak<Client>,
+    session: String,
+    id: u64,
+    work: CallbackWork,
+}
+
+impl Drop for CallbackLease {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.upgrade() {
+            client
+                .attachments
+                .try_update(|all| all.get_mut(&self.session)?.callbacks.remove(&self.id));
+        }
+        self.work.finished.fire();
+    }
+}
+
+impl Client {
+    fn hold_callback(
+        self: &Arc<Self>,
+        session: &str,
+        id: u64,
+        observer: &Arc<Observer>,
+    ) -> CallbackLease {
+        let work = CallbackWork {
+            observer: Arc::clone(observer),
+            finished: Arc::default(),
+        };
+        let epoch = self.epoch();
+        self.attachments.update(|all| {
+            let entry = all
+                .entry(session.to_owned())
+                .or_insert_with(|| Attachment::new(Arc::clone(&epoch)));
+            entry.callbacks.insert(id, work.clone());
+        });
+        CallbackLease {
+            client: Arc::downgrade(self),
+            session: session.into(),
+            id,
+            work,
+        }
+    }
+
+    fn register_work(
+        &self,
+        id: u64,
+        operation: &RemoteOperation,
+        epoch: &Arc<Epoch>,
+    ) -> Result<Option<Arc<Signal>>, CodeModeHostError> {
+        let operation = match operation {
+            RemoteOperation::Guarded { operation, .. } => operation.as_ref(),
+            other => other,
+        };
+        let (session, work) = match operation {
+            RemoteOperation::Execute { context, .. }
+            | RemoteOperation::Call { context, .. }
+            | RemoteOperation::Wait { context, .. } => (
+                &context.session_id,
+                Some(WorkOrigin {
+                    turn: context.turn_id.clone(),
+                    sent: Arc::default(),
+                }),
+            ),
+            RemoteOperation::Foreground {
+                session_id,
+                action: ForegroundAction::Open,
+                ..
+            } => (session_id, None),
+            _ => return Ok(None),
+        };
+        self.attachments.modify(|all| {
+            let entry = all
+                .entry(session.clone())
+                .or_insert_with(|| Attachment::new(Arc::clone(epoch)));
+            if entry.sealed || !Arc::ptr_eq(&entry.epoch, epoch) {
+                return Err(CodeModeHostError::unsent(
+                    "old hand attachment unavailable; nothing was dispatched",
+                ));
+            }
+            if let Some(work) = &work {
+                entry.dispatched.insert(id, work.clone());
+                entry.last = Some(work.clone());
+            }
+            Ok(work.as_ref().map(|work| Arc::clone(&work.sent)))
+        })
+    }
+}
+
 struct Binding {
     incarnation: String,
     lost: AtomicBool,
@@ -601,6 +724,7 @@ impl Drop for Dispatch {
 
 struct Client {
     foreground: Atom<HashMap<String, Arc<Binding>>>,
+    attachments: Atom<HashMap<String, Attachment>>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
     callbacks: Atom<Callbacks>,
     limits: Limits,
@@ -968,6 +1092,18 @@ async fn recv_within(
 
 impl RemoteActivity {
     #[must_use]
+    pub fn belongs_to(&self, client: &RemoteClient) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&client.client))
+    }
+
+    pub fn original(&self) -> Result<RemoteClient, CodeModeHostError> {
+        self.0
+            .upgrade()
+            .map(|client| RemoteClient { client })
+            .ok_or_else(|| error(PEER_CLOSED))
+    }
+
+    #[must_use]
     pub fn is_alive(&self) -> bool {
         self.0.strong_count() > 0
     }
@@ -1050,6 +1186,7 @@ impl RemoteClient {
             .min(2 * SOCKET_MESSAGE_BYTES);
         let client = Arc::new(Client {
             foreground: Atom::default(),
+            attachments: Atom::default(),
             outgoing,
             callbacks: Atom::default(),
             limits: Limits {
@@ -1493,6 +1630,21 @@ impl Client {
         waiter: Option<(u64, Waiter)>,
     ) -> Result<(), CodeModeHostError> {
         let confirmed = waiter.as_ref().is_some_and(|(_, waiter)| waiter.confirmed);
+        let attachment = self.epoch();
+        let sent = if let Frame::Request { id, operation, .. } = &frame.0 {
+            if confirmed
+                && let Some(session) = scoped(operation)
+                && self.attachments.read(|all| {
+                    all.get(session)
+                        .is_some_and(|old| !Arc::ptr_eq(&old.epoch, &attachment))
+                })
+            {
+                return Err(error(HAND_RESTARTED));
+            }
+            self.register_work(*id, operation, &attachment)?
+        } else {
+            None
+        };
         let idle = match &frame.0 {
             Frame::Request { operation, .. } if !confirmed => {
                 stops(operation).is_some_and(|session_id| {
@@ -1509,8 +1661,9 @@ impl Client {
         };
         let epoch = match &frame.0 {
             Frame::Request { operation, .. } => match operation {
+                RemoteOperation::RetireTurn { .. } => Some(attachment),
                 RemoteOperation::Cancel { session_id } => {
-                    let epoch = self.epoch();
+                    let epoch = attachment;
                     self.close_origins(session_id, None, &epoch);
                     self.turns.update(|turns| turns.remove(session_id));
                     Some(epoch)
@@ -1535,7 +1688,8 @@ impl Client {
             },
             _ => None,
         };
-        self.outgoing
+        let result = self
+            .outgoing
             .send(Outgoing::Send {
                 frames: vec![frame],
                 delivery,
@@ -1543,7 +1697,11 @@ impl Client {
                 idle,
                 epoch,
             })
-            .map_err(error)
+            .map_err(error);
+        if let Some(sent) = sent {
+            sent.fire();
+        }
+        result
     }
 
     fn cancel_call(&self, session_id: String, call_id: String, epoch: Arc<Epoch>) {
@@ -1706,6 +1864,7 @@ impl Client {
             input: charge,
             slot,
         } = invocation;
+        let lease = self.hold_callback(&context.session_id, id, &state.observer);
         let local = state.tools.map(|tools| {
             (
                 tools
@@ -1730,6 +1889,7 @@ impl Client {
         );
         callback.unconfirmed = true;
         Box::pin(async move {
+            let _lease = lease;
             let local = if let Some(local) = local {
                 Some(local)
             } else {
@@ -2290,6 +2450,11 @@ async fn drive(
                                 {
                                     quieted.insert(session);
                                 }
+                                if let Some((session, _)) = dispatched.get(&id) {
+                                    client.attachments.try_update(|all| {
+                                        all.get_mut(session)?.dispatched.remove(&id)
+                                    });
+                                }
                                 if let Some((session, work)) = dispatched.remove(&id)
                                     && let Some(origin) = work.completed(&inbound)
                                 {
@@ -2515,6 +2680,72 @@ impl Drop for Pending {
 }
 
 impl RemoteClient {
+    async fn retire(&self, session: &str, end: bool) -> Result<(), CodeModeHostError> {
+        let epoch = self.client.epoch();
+        let snapshot = self.client.attachments.modify(|all| {
+            let Some(attachment) = all.get_mut(session) else {
+                return Ok(None);
+            };
+            if !Arc::ptr_eq(&attachment.epoch, &epoch) {
+                return Err(error(HAND_RESTARTED));
+            }
+            if attachment.sealed {
+                return Err(error(format!(
+                    "hand retirement for {session} is unconfirmed; not retried"
+                )));
+            }
+            attachment.sealed = true;
+            Ok(Some(attachment.clone()))
+        })?;
+        let Some(snapshot) = snapshot else {
+            return Ok(());
+        };
+        let mut turns = std::collections::BTreeSet::new();
+        for origin in snapshot.dispatched.values().chain(snapshot.last.iter()) {
+            origin.sent.wait().await;
+            turns.insert(origin.turn.clone());
+        }
+        for turn_id in turns {
+            let retire = RemoteOperation::RetireTurn {
+                session_id: session.into(),
+                turn_id: turn_id.clone(),
+            };
+            self.requested(retire, Vec::new(), None, None, true)
+                .await
+                .map_err(|cause| error(format!("{session}/{turn_id:?}: {cause}")))?;
+        }
+        let callbacks = self.client.attachments.read(|all| {
+            all.get(session)
+                .map(|a| a.callbacks.clone())
+                .unwrap_or_default()
+        });
+        for work in callbacks.values() {
+            if end || !work.observer.attached.load(Ordering::Acquire) {
+                work.finished.wait().await;
+            }
+        }
+        if !Arc::ptr_eq(&self.client.epoch(), &epoch) || self.ended() {
+            return Err(error(HAND_RESTARTED));
+        }
+        if self.client.foreground.read(|bindings| {
+            bindings
+                .get(session)
+                .is_some_and(|binding| binding.lost.load(Ordering::Acquire))
+        }) {
+            return Err(error("hand foreground continuity lost"));
+        }
+        if !end {
+            self.client.attachments.try_update(|all| {
+                let a = all.get_mut(session)?;
+                a.sealed = false;
+                a.last = None;
+                a.dispatched.clear();
+                Some(())
+            });
+        }
+        Ok(())
+    }
+
     async fn requested(
         &self,
         mut operation: RemoteOperation,
@@ -2880,7 +3111,15 @@ impl RemoteTransport for RemoteClient {
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        Box::pin(self.requested(operation, tools, observer, None, false))
+        let confirmed = matches!(operation, RemoteOperation::RetireTurn { .. });
+        Box::pin(self.requested(operation, tools, observer, None, confirmed))
+    }
+
+    fn retire_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        Box::pin(self.retire(session_id, false))
     }
 
     fn end_session<'a>(
@@ -2891,10 +3130,17 @@ impl RemoteTransport for RemoteClient {
             session_id: session_id.to_owned(),
         };
         Box::pin(async move {
+            self.retire(session_id, true).await?;
             let confirmed = !crate::sim::mutated(crate::sim::Mutation::SessionEndUnconfirmed);
             self.requested(cancel, Vec::new(), None, None, confirmed)
-                .await
-                .map(|_| ())
+                .await?;
+            self.client.attachments.update(|known| {
+                known.remove(session_id);
+            });
+            self.client.foreground.update(|sessions| {
+                sessions.remove(session_id);
+            });
+            Ok(())
         })
     }
 

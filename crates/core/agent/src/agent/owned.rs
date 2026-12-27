@@ -8,7 +8,131 @@ use super::compaction::Compactions;
 use super::handle::{Interrupted, OwnershipProbe, Signal, Turns};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
+use nanocode_tool_contracts::{HandAction, HandCleanup};
 use std::sync::atomic::AtomicU8;
+
+type CloseResult = std::result::Result<(), Arc<NanocodeError>>;
+pub(super) type Closed =
+    nanocode_sync::future::Shared<nanocode_sync::oneshot::Receiver<CloseResult>>;
+
+pub(super) struct Hands {
+    cleanup: nanocode_sync::Atom<Vec<HandCleanup>>,
+    sender: nanocode_sync::Slot<nanocode_sync::oneshot::Sender<CloseResult>>,
+    pub(super) closed: Closed,
+    session: Arc<str>,
+}
+
+fn hand_error(message: String) -> NanocodeError {
+    NanocodeError::Backend {
+        backend: "hand",
+        source: Arc::new(std::io::Error::other(message)),
+    }
+}
+
+impl Agent {
+    pub fn bind_hand_cleanup(&self, cleanup: Option<HandCleanup>) {
+        if let Some(cleanup) = cleanup {
+            self.hands.bind(cleanup);
+        }
+    }
+
+    pub async fn detach_attachment(
+        &self,
+        detach: BackendFuture<std::result::Result<(), String>>,
+    ) -> Result<()> {
+        let guard = self.hold_attachment().await?;
+        let (send, receive) = nanocode_sync::oneshot::channel();
+        let shared = self.owned.clone();
+        spawn_detached(async move {
+            let result = detach.await.map_err(hand_error);
+            if result.is_ok()
+                && let Some(shared) = shared
+            {
+                shared.retirement_error.store(None);
+            }
+            drop(guard);
+            let _ = send.send(result);
+        });
+        receive.await.map_err(|_| NanocodeError::AgentStopped)?
+    }
+
+    async fn hold_attachment(&self) -> Result<Option<Arc<Healing>>> {
+        let Some(shared) = &self.owned else {
+            return Ok(None);
+        };
+        loop {
+            if shared.life.get() == Life::Closed {
+                return Err(NanocodeError::AgentStopped);
+            }
+            let backend = shared.backend();
+            if let HealPermit::Leader(guard) = shared.acquire_heal(&backend).await {
+                if shared.life.get() == Life::Closed {
+                    return Err(NanocodeError::AgentStopped);
+                }
+                return Ok(Some(guard));
+            }
+        }
+    }
+
+    pub(super) async fn close_agent(&self, disconnect: bool) -> Result<()> {
+        if let Some(shared) = &self.owned {
+            shared.close(disconnect);
+        } else if let Some(sender) = self.hands.sender.take() {
+            let backend = Arc::clone(&self.backend);
+            let hands = Arc::clone(&self.hands);
+            spawn_detached(async move {
+                let stopped = if disconnect {
+                    backend.disconnect().await
+                } else {
+                    backend.shutdown().await
+                };
+                let ended = hands.finish(HandAction::End).await;
+                let _ = sender.send(ended.and(stopped).map_err(Arc::new));
+            });
+        }
+        closed(self.hands.closed.clone()).await
+    }
+
+    #[must_use]
+    pub fn closing(&self) -> bool {
+        self.hands.sender.is_empty()
+    }
+}
+
+pub(super) async fn closed(result: Closed) -> Result<()> {
+    result
+        .await
+        .map_err(|_| NanocodeError::AgentStopped)?
+        .map_err(NanocodeError::Shutdown)
+}
+
+impl Hands {
+    pub(super) fn new(session: Arc<str>) -> Self {
+        let (sender, receiver) = nanocode_sync::oneshot::channel();
+        Self {
+            session,
+            cleanup: nanocode_sync::Atom::default(),
+            sender: nanocode_sync::Slot::new(Some(sender)),
+            closed: nanocode_sync::FutureExt::shared(receiver),
+        }
+    }
+
+    fn bind(&self, cleanup: HandCleanup) {
+        self.cleanup.update(|hosts| {
+            if !hosts.iter().any(|(key, _)| *key == cleanup.0) {
+                hosts.push(cleanup.clone());
+            }
+        });
+    }
+
+    async fn finish(&self, action: HandAction) -> Result<()> {
+        let mut outcome = Ok(());
+        for (_, cleanup) in self.cleanup.get().iter() {
+            outcome = outcome.and(cleanup(&self.session, action).await.map_err(hand_error));
+        }
+        outcome
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -79,13 +203,16 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         session_id: Arc::from(agent.session_id()),
         events: agent.events.downgrade(),
         interrupted: Arc::clone(&agent.interrupted),
-        healing: SwapOption::empty(),
+        hands: Arc::clone(&agent.hands),
+        retirement_error: SwapOption::empty(),
+        healing: Arc::default(),
         life: Lifecycle::new(),
     });
     let backend: Arc<dyn LifecycleBackend> = Arc::new(Owned(Arc::clone(&shared)));
     let owned = Agent {
         backend,
         owned: Some(shared),
+        hands: Arc::clone(&agent.hands),
         events: agent.events.clone(),
         next_turn: Arc::clone(&agent.next_turn),
         agent_id: Arc::clone(&agent.agent_id),
@@ -101,7 +228,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         return Ok(owned);
     }
 
-    agent.backend.shutdown().await?;
+    agent.shutdown().await?;
     Err(NanocodeError::AgentStopped)
 }
 
@@ -142,16 +269,18 @@ pub(super) struct Shared {
     session_id: Arc<str>,
     events: nanocode_types::events::WeakAgentEventPublisher,
     interrupted: Arc<Interrupted>,
-    healing: SwapOption<Signal>,
+    hands: Arc<Hands>,
+    retirement_error: SwapOption<NanocodeError>,
+    healing: Arc<SwapOption<Signal>>,
     life: Lifecycle,
 }
 
-pub(super) struct Healing<'a> {
-    healing: &'a SwapOption<Signal>,
+pub(super) struct Healing {
+    healing: Arc<SwapOption<Signal>>,
     signal: Arc<Signal>,
 }
 
-impl Drop for Healing<'_> {
+impl Drop for Healing {
     fn drop(&mut self) {
         self.healing.rcu(|current| match current {
             Some(current) if Arc::ptr_eq(current, &self.signal) => None,
@@ -161,8 +290,8 @@ impl Drop for Healing<'_> {
     }
 }
 
-pub(super) enum HealPermit<'a> {
-    Leader(Healing<'a>),
+pub(super) enum HealPermit {
+    Leader(Arc<Healing>),
     Healed,
 }
 
@@ -202,6 +331,10 @@ impl Shared {
         }
     }
 
+    fn admit_on(&self, target: &Arc<dyn LifecycleBackend>) -> bool {
+        self.life.get() == Life::Live && Arc::ptr_eq(target, &self.backend())
+    }
+
     pub(super) fn submit_on(
         self: &Arc<Self>,
         target: &Arc<dyn LifecycleBackend>,
@@ -210,6 +343,9 @@ impl Shared {
     ) -> BackendFuture<Result<BackendTurn>> {
         let shared = Arc::clone(self);
         let target = Arc::clone(target);
+        if !self.admit_on(&target) {
+            return Box::pin(async { Err(NanocodeError::AgentStopped) });
+        }
         let submitted = target.submit_with_close(prompt, close);
         Box::pin(async move {
             shared
@@ -226,6 +362,9 @@ impl Shared {
     ) -> BackendFuture<Result<BackendPromptRoute>> {
         let shared = Arc::clone(self);
         let target = Arc::clone(target);
+        if !self.admit_on(&target) {
+            return Box::pin(async { Err(NanocodeError::AgentStopped) });
+        }
         let routed = target.route_with_close(prompt, close);
         Box::pin(async move {
             shared
@@ -261,7 +400,7 @@ impl Shared {
         }
     }
 
-    pub(super) async fn acquire_heal(&self, failed: &Arc<dyn LifecycleBackend>) -> HealPermit<'_> {
+    pub(super) async fn acquire_heal(&self, failed: &Arc<dyn LifecycleBackend>) -> HealPermit {
         loop {
             if let Some(running) = self.healing.load_full() {
                 running.wait().await;
@@ -279,35 +418,107 @@ impl Shared {
                 continue;
             }
             let guard = Healing {
-                healing: &self.healing,
+                healing: Arc::clone(&self.healing),
                 signal,
             };
             if !Arc::ptr_eq(&self.backend(), failed) {
                 return HealPermit::Healed;
             }
-            return HealPermit::Leader(guard);
+            return HealPermit::Leader(Arc::new(guard));
         }
     }
 
     pub(super) async fn heal(
-        &self,
+        self: &Arc<Self>,
         failed: &Arc<dyn LifecycleBackend>,
-        wait_shutdown: bool,
     ) -> Result<Arc<dyn LifecycleBackend>> {
         match self.acquire_heal(failed).await {
             HealPermit::Healed => Ok(self.backend()),
-            HealPermit::Leader(_healing) => self.reopen(wait_shutdown).await,
+            HealPermit::Leader(guard) => self.reopen(&guard).await,
         }
     }
 
-    pub(super) async fn reopen(&self, wait_shutdown: bool) -> Result<Arc<dyn LifecycleBackend>> {
+    pub(super) async fn reopen(
+        self: &Arc<Self>,
+        guard: &Arc<Healing>,
+    ) -> Result<Arc<dyn LifecycleBackend>> {
+        let (send, receive) = nanocode_sync::oneshot::channel();
+        let shared = Arc::clone(self);
+        let guard = Arc::clone(guard);
+        spawn_detached(async move {
+            let result = shared.replace().await;
+            drop(guard);
+            let _ = send.send(result);
+        });
+        receive.await.map_err(|_| NanocodeError::AgentStopped)?
+    }
+
+    fn close(self: &Arc<Self>, disconnect: bool) {
+        let Some(sender) = self.hands.sender.take() else {
+            return;
+        };
+        self.life.close();
+        let shared = Arc::clone(self);
+        spawn_detached(async move {
+            shared.wait_healing().await;
+            let backend = shared.backend();
+            let stopped = if disconnect {
+                backend.disconnect().await
+            } else {
+                backend.shutdown().await
+            };
+            let ended = shared.hands.finish(HandAction::End).await;
+            if let Some(owner) = shared.owner.upgrade() {
+                owner.release(shared.key);
+            }
+            let _ = sender.send(ended.and(stopped).map_err(Arc::new));
+        });
+    }
+
+    async fn retire(&self) -> Result<()> {
+        if let Some(error) = self.retirement_error.load_full() {
+            return Err(NanocodeError::Shutdown(error));
+        }
+        if let Err(error) = self.backend().shutdown().await
+            && !requires_reopen(&error)
+        {
+            return Err(error);
+        }
+        let action = if mutated(Mutation::ReopenEndsSession) {
+            HandAction::End
+        } else {
+            HandAction::Retire
+        };
+        if let Err(error) = self.hands.finish(action).await {
+            let error = Arc::new(error);
+            self.retirement_error.store(Some(Arc::clone(&error)));
+            return Err(NanocodeError::Shutdown(error));
+        }
+        Ok(())
+    }
+
+    async fn replace(&self) -> Result<Arc<dyn LifecycleBackend>> {
         self.life.turn(Life::Live, Life::Stale);
+        if self.life.get() == Life::Closed {
+            return Err(NanocodeError::AgentStopped);
+        }
+        self.retire().await?;
+        if self.life.get() == Life::Closed {
+            return Err(NanocodeError::AgentStopped);
+        }
         let owner = self.owner.upgrade().ok_or(NanocodeError::AgentStopped)?;
         let reopened = owner
             .reopen(&self.session_id)
             .ok_or(NanocodeError::AgentStopped)?;
         let (agent, agent_events) = reopened.await?;
+        for cleanup in agent.hands.cleanup.get().iter() {
+            self.hands.bind(cleanup.clone());
+        }
         let backend = Arc::clone(&agent.backend);
+        if self.life.get() == Life::Closed {
+            backend.shutdown().await?;
+            return Err(NanocodeError::AgentStopped);
+        }
         if let (Some(turns), Some(next)) = (&self.turns, &agent.turns)
             && !mutated(Mutation::ReopenedTurnsKept)
         {
@@ -321,18 +532,10 @@ impl Shared {
         }
         let turns = self.interrupted.resumable(agent.interrupted.take_turns());
         self.interrupted.replace(turns);
-        let previous = self.inner.swap(Arc::new(Arc::clone(&backend)));
+        self.inner.store(Arc::new(Arc::clone(&backend)));
         self.probe.store(agent.ownership.clone().map(Arc::new));
         self.life.turn(Life::Stale, Life::Live);
         forward_events(agent_events, self.events.clone());
-        let (stopped, shutdown) = nanocode_sync::oneshot::channel();
-        spawn_detached(async move {
-            let _ = previous.shutdown().await;
-            let _ = stopped.send(());
-        });
-        if wait_shutdown && !mutated(Mutation::ReopenDetachesShutdown) {
-            let _ = shutdown.await;
-        }
         Ok(backend)
     }
 }
@@ -364,6 +567,12 @@ fn spawn_detached(future: impl Future<Output = ()> + 'static) {
 }
 
 struct Owned(Arc<Shared>);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.0.close(false);
+    }
+}
 
 struct OwnedTurns(Arc<Swap<Arc<dyn DurableTurns>>>);
 
@@ -485,7 +694,7 @@ impl LifecycleBackend for Owned {
                 return Err(NanocodeError::AgentStopped);
             }
             let backend = shared.backend();
-            shared.heal(&backend, true).await.map(drop)
+            shared.heal(&backend).await.map(drop)
         })
     }
     fn reopen_unanswered(
@@ -508,7 +717,7 @@ impl LifecycleBackend for Owned {
             if shared.life.get() == Life::Closed {
                 return Err(NanocodeError::AgentStopped);
             }
-            shared.heal(&backend, true).await.map(|_| true)
+            shared.heal(&backend).await.map(|_| true)
         })
     }
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
@@ -673,30 +882,12 @@ impl LifecycleBackend for Owned {
         self.0.backend().flush()
     }
     fn disconnect(&self) -> BackendFuture<Result<()>> {
-        self.0.life.close();
-        let disconnected = self.0.backend().disconnect();
-        let owner = self.0.owner.clone();
-        let key = self.0.key;
-        Box::pin(async move {
-            let result = disconnected.await;
-            if let Some(owner) = owner.upgrade() {
-                owner.release(key);
-            }
-            result
-        })
+        self.0.close(true);
+        Box::pin(closed(self.0.hands.closed.clone()))
     }
     fn shutdown(&self) -> BackendFuture<Result<()>> {
-        self.0.life.close();
-        let stopped = self.0.backend().shutdown();
-        let owner = self.0.owner.clone();
-        let key = self.0.key;
-        Box::pin(async move {
-            let result = stopped.await;
-            if let Some(owner) = owner.upgrade() {
-                owner.release(key);
-            }
-            result
-        })
+        self.0.close(false);
+        Box::pin(closed(self.0.hands.closed.clone()))
     }
     fn snapshot(&self, gates: u64, bytes: u64) -> BackendFuture<Result<bool>> {
         self.0.backend().snapshot(gates, bytes)

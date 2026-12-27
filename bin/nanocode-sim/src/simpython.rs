@@ -223,6 +223,18 @@ impl CodeModeHost for SimPythonHost {
 
     fn settle_preempt(&self, _session_id: &str) {}
 
+    fn retire_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        let control = self.control(session_id);
+        self.signal_cancel(session_id);
+        Box::pin(async move {
+            control.cancel.closed().await;
+            Ok(())
+        })
+    }
+
     fn cancel_turn<'a>(
         &'a self,
         session_id: &'a str,

@@ -723,6 +723,14 @@ impl ToolRuntime {
 
 impl ToolRuntimeControl {
     #[must_use]
+    pub fn cells_retired(&self) -> bool {
+        match &self.inner {
+            RuntimeControl::Native(control) => control.code_mode.retired(),
+            RuntimeControl::Host(control) => control.quiet(),
+        }
+    }
+
+    #[must_use]
     pub fn quiet(&self) -> bool {
         match &self.inner {
             RuntimeControl::Native(control) => control.quiet(),
@@ -791,6 +799,12 @@ impl ToolRuntimeControl {
                 RuntimeControl::Host(control) => control.cancel_turn_with_updates(observer).await,
             }
         })
+    }
+
+    pub async fn release_local(&self) {
+        if let RuntimeControl::Native(control) = &self.inner {
+            control.release_local().await;
+        }
     }
 
     pub fn cancel<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
@@ -1492,17 +1506,9 @@ impl NativeToolRuntime {
                             .await
                     }
                     Some(name) => {
-                        let waited = match executors.reachable(session_id, name) {
-                            Ok(host) => {
-                                host.wait_with_updates(
-                                    input,
-                                    context,
-                                    &mut *observer as &mut dyn CodeModeObserver,
-                                )
-                                .await
-                            }
-                            Err(error) => Err(error),
-                        };
+                        let waited = executors
+                            .wait_on(name, input, context, &mut *observer)
+                            .await;
                         match waited {
                             Ok(execution) => execution,
                             Err(error) => {
@@ -1516,7 +1522,9 @@ impl NativeToolRuntime {
                     missing = Some(execution);
                     continue;
                 }
-                executors.record(session_id, place.as_ref(), &execution);
+                if place.is_none() {
+                    executors.record(session_id, None, &execution);
+                }
                 return Ok(execution);
             }
             Ok(match (missing, failure) {
@@ -1798,13 +1806,17 @@ impl NativeToolRuntimeControl {
         })
     }
 
+    async fn release_local(&self) {
+        self.code_mode.terminate_all(None).await;
+        if let Some(workspace) = &self.workspace {
+            workspace.cancel().await;
+        }
+    }
+
     #[doc(hidden)]
     pub fn cancel<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
         Box::pin(async move {
-            self.code_mode.terminate_all(None).await;
-            if let Some(workspace) = &self.workspace {
-                workspace.cancel().await;
-            }
+            self.release_local().await;
             for (session, host) in self.remote() {
                 if let Err(error) = host.cancel(&session).await {
                     nanocode_trace::warn!(target: "nanocode_code_mode", %error, "remote Code Mode cancellation failed");

@@ -128,12 +128,34 @@ impl Session {
 
     async fn open_in(
         context: Arc<SessionContext>,
+        options: OpenOptions,
+        clients: Option<host::EmbedClients>,
+    ) -> Result<Self, Error> {
+        Self::open_from(context, options, clients, None).await
+    }
+
+    pub(crate) async fn open_with_source(
+        mut options: OpenOptions,
+        clients: host::EmbedClients,
+        source: nanocode::gates::SharedGates,
+    ) -> Result<Self, Error> {
+        let context = options.take_context()?;
+        Self::open_from(context, options, Some(clients), Some(source))
+            .boxed()
+            .await
+    }
+
+    async fn open_from(
+        context: Arc<SessionContext>,
         mut options: OpenOptions,
         clients: Option<host::EmbedClients>,
+        source: Option<nanocode::gates::SharedGates>,
     ) -> Result<Self, Error> {
         let model = options.selection()?;
         let transient = context.uses_stored_workspace();
-        let (store, gates) = if transient {
+        let (store, gates) = if let Some(source) = source {
+            host::gate_store(source, &model, true)?
+        } else if transient {
             source::open(&mut options, &model).await?
         } else {
             host::open_gate_store(&options.home, &model, true).await?

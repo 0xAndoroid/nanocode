@@ -106,6 +106,10 @@ impl Foreground {
         &self.incarnation
     }
 
+    pub fn uncertain(&self) -> bool {
+        self.state.read(|state| state.unknown)
+    }
+
     pub fn open(&self) -> bool {
         self.state.read(|state| state.phase == Phase::Open)
     }

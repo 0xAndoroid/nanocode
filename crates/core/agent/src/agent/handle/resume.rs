@@ -2,11 +2,6 @@ use super::*;
 
 pub(super) type Resumed<'a> = (bool, Option<ResumptionClaim<'a>>);
 
-pub(super) enum HealError {
-    ReopenFailed,
-    ResumeFailed(NanocodeError),
-}
-
 pub(super) struct AdmitError {
     pub(super) error: NanocodeError,
     pub(super) failed: Option<Arc<dyn LifecycleBackend>>,
@@ -213,31 +208,24 @@ fn match_interrupted_prompt(this: &Agent, prompt: &Prompt) -> Result<Option<Stri
 #[inline(never)]
 pub(super) fn heal_for_prompt<'a, 'b>(
     this: &'a Agent,
-    shared: &'a super::super::owned::Shared,
+    shared: &'a Arc<super::super::owned::Shared>,
     failed: &'b Arc<dyn LifecycleBackend>,
     request_id: &'b mut Option<String>,
     prompt: &'b Prompt,
-) -> HandleFuture<'b, std::result::Result<Option<Resumed<'a>>, HealError>>
+) -> HandleFuture<'b, Result<Option<Resumed<'a>>>>
 where
     'a: 'b,
 {
     Box::pin(async move {
-        let _healing = match shared.acquire_heal(failed).await {
+        let healing = match shared.acquire_heal(failed).await {
             super::super::owned::HealPermit::Leader(guard) => guard,
             super::super::owned::HealPermit::Healed => return Ok(None),
         };
-        shared
-            .reopen(false)
-            .await
-            .map_err(|_| HealError::ReopenFailed)?;
+        shared.reopen(&healing).await?;
         if request_id.is_none() {
-            *request_id =
-                match_interrupted_prompt(this, prompt).map_err(HealError::ResumeFailed)?;
+            *request_id = match_interrupted_prompt(this, prompt)?;
         }
-        let resumed = this
-            .resume_interrupted(request_id.as_deref(), true)
-            .await
-            .map_err(HealError::ResumeFailed)?;
+        let resumed = this.resume_interrupted(request_id.as_deref(), true).await?;
         Ok(Some(resumed))
     })
 }

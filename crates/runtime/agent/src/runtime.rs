@@ -1417,7 +1417,7 @@ struct RuntimeState {
 
 impl AgentRuntime {
     async fn claim_session(&self, session_id: &str) -> Result<Opened> {
-        let opened = self.inner.ownership.open_session(session_id).await;
+        let opened = self.inner.ownership.open_session(session_id).await?;
         if let (Opened::Vacant(_), Some(gated)) = (&opened, &self.inner.gated) {
             gated.reopen(session_id).await?;
         }
@@ -2019,8 +2019,8 @@ impl AgentRuntime {
             delegates.shutdown().await;
         }
         self.inner.services.close();
-        let host_result = self.inner.services.shutdown().await;
         let ownership_result = self.inner.ownership.shutdown().await;
+        let host_result = self.inner.services.shutdown().await;
         let settled = match &self.inner.gated {
             Some(gated) => gated.settle_rejected_inputs().await,
             None => Ok(()),
@@ -2442,10 +2442,27 @@ impl Ownership {
         }
     }
 
-    async fn open_session(self: &Arc<Self>, session_id: &str) -> Opened {
+    async fn open_session(self: &Arc<Self>, session_id: &str) -> Result<Opened> {
         let opening = self.claim_opening(session_id).await;
-        let Some(live) = self.agent(session_id) else {
-            return Opened::Vacant(opening);
+        let registered = self.owned.read(|owned| {
+            owned
+                .values()
+                .filter(|(_, agent)| agent.session_id() == session_id)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let mut live = None;
+        for (order, agent) in registered {
+            if let Some(current) = agent.upgrade().filter(|agent| !agent.closing()) {
+                if live.as_ref().is_none_or(|(previous, _)| order < *previous) {
+                    live = Some((order, current));
+                }
+            } else if let Some(result) = agent.shutdown().await {
+                result?;
+            }
+        }
+        let Some((_, live)) = live else {
+            return Ok(Opened::Vacant(opening));
         };
         drop(opening);
         if (live.is_stopped() || !live.owns_session().await.unwrap_or(true))
@@ -2457,7 +2474,7 @@ impl Ownership {
                 "the session's agent no longer owns it and could not reopen; its next prompt retries"
             );
         }
-        Opened::Live(live)
+        Ok(Opened::Live(live))
     }
 
     fn admission(&self) -> Result<Admission<'_>> {
@@ -2597,9 +2614,6 @@ impl AgentOwner for Ownership {
         let adopted = self.adopted.fetch_add(1, Ordering::AcqRel);
         self.owned.update(|owned| {
             owned.insert(key, (adopted, weak.clone()));
-            if owned.len().is_power_of_two() {
-                owned.retain(|_, (_, agent)| agent.is_live());
-            }
         });
         if let Some(services) = self.services() {
             #[cfg(not(target_family = "wasm"))]
@@ -2647,11 +2661,15 @@ impl AgentOwner for Ownership {
     }
 
     fn release(&self, key: usize) {
-        if let Some(session_id) = self.forget(key)
-            && let Some(runners) = self.services()
+        if let Some(session_id) = self.owned.read(|owned| {
+            owned
+                .get(&key)
+                .map(|(_, agent)| agent.session_id().to_owned())
+        }) && let Some(runners) = self.services()
         {
             runners.unregister(&session_id);
         }
+        self.forget(key);
     }
 }
 #[derive(Debug)]

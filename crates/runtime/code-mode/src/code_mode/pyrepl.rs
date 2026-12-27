@@ -89,6 +89,7 @@ mod native {
         cancel: watch::Sender<u64>,
         preempted: AtomicBool,
         active_count: AtomicU64,
+        unconfirmed_stop: AtomicBool,
     }
 
     impl PyReplEngine {
@@ -103,6 +104,7 @@ mod native {
                 cancel,
                 preempted: AtomicBool::new(false),
                 active_count: AtomicU64::new(0),
+                unconfirmed_stop: AtomicBool::new(false),
             }
         }
 
@@ -117,6 +119,10 @@ mod native {
         #[must_use]
         pub fn quiet(&self) -> bool {
             self.active_count.load(Ordering::Acquire) == 0
+        }
+
+        pub fn retired(&self) -> bool {
+            self.quiet() && !self.unconfirmed_stop.load(Ordering::Acquire)
         }
 
         pub fn signal_cancel(&self) {
@@ -171,6 +177,9 @@ mod native {
                 Some(limit) => nanocode_platform::timeout_at(started + limit, run)
                     .await
                     .unwrap_or_else(|_| {
+                        if policy.dispatched {
+                            self.unconfirmed_stop.store(true, Ordering::Release);
+                        }
                         failed(timeout_message(
                             &self.context,
                             "Python execution timed out",
@@ -691,7 +700,10 @@ mod native {
                     worker.active = false;
                     WorkerStop::Reset
                 }
-                Err(error) => WorkerStop::Unconfirmed(error.to_string()),
+                Err(error) => {
+                    self.unconfirmed_stop.store(true, Ordering::Release);
+                    WorkerStop::Unconfirmed(error.to_string())
+                }
             })
         }
 
@@ -1746,6 +1758,10 @@ mod wasm {
 
         #[must_use]
         pub fn quiet(&self) -> bool {
+            true
+        }
+
+        pub fn retired(&self) -> bool {
             true
         }
 

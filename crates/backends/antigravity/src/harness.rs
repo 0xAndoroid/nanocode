@@ -855,12 +855,15 @@ impl AntigravityHarness {
             driver
         };
         driver.restore_unfinished().await?;
+        if let Some(text) = &initial_notice {
+            driver.seed_notice(text);
+        }
+        let agent = runtime.bind(driver);
+        agent.bind_hand_cleanup(selected.hand_cleanup());
         let Some(text) = initial_notice else {
-            return Ok((runtime.bind(driver), events));
+            return Ok((agent, events));
         };
-        driver.seed_notice(&text);
-        let built =
-            nanocode_agent_core::Agent::persist_created(Ok((runtime.bind(driver), events))).await?;
+        let built = nanocode_agent_core::Agent::persist_created(Ok((agent, events))).await?;
         services.initial_notice_committed(&built.0, text);
         Ok(built)
     }

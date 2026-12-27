@@ -366,7 +366,6 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             tool_runtime: tool_runtime.clone(),
             shared_catalog: None,
             shared_tool_names: HashSet::new(),
-            shared_shutdown: None,
             agent_bound: Vec::new(),
             turn_hold: Vec::new(),
             round_notices: Vec::new(),

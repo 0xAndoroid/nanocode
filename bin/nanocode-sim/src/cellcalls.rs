@@ -1,7 +1,7 @@
 mod admission;
 mod lazy;
 mod restart;
-mod resume;
+pub(crate) mod resume;
 mod stubs;
 
 use std::{

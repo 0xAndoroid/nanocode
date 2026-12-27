@@ -199,6 +199,11 @@ impl CodeModeExecution {
 
 impl CodeModeControl {
     #[must_use]
+    pub fn retired(&self) -> bool {
+        self.engine.retired()
+    }
+
+    #[must_use]
     pub fn quiet(&self) -> bool {
         self.engine.quiet()
     }

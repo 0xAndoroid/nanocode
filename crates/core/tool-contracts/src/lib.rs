@@ -19,6 +19,17 @@ pub type ToolCallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
 pub type ToolCallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
+#[derive(Clone, Copy)]
+pub enum HandAction {
+    Retire,
+    End,
+}
+
+pub type HandCleanup = (
+    usize,
+    Arc<dyn Fn(&str, HandAction) -> ToolCallFuture<'static, Result<(), String>> + Send + Sync>,
+);
+
 pub trait CellGate: Send + Sync {
     fn needs_row(&self, tool: &str) -> bool;
 

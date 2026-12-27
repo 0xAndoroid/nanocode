@@ -473,6 +473,10 @@ pub enum RemoteOperation {
     DetachTurn {
         session_id: String,
     },
+    RetireTurn {
+        session_id: String,
+        turn_id: Option<String>,
+    },
     CancelTurn {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,6 +549,16 @@ pub trait RemoteTransport: Send + Sync + 'static {
         Box::pin(async move {
             barrier.settle().await.map_err(unsaved)?;
             self.request(operation, local_tools, observer).await
+        })
+    }
+    fn retire_turn<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        Box::pin(async {
+            Err(CodeModeHostError::new(
+                "transport cannot confirm hand retirement",
+            ))
         })
     }
     fn end_session<'a>(
@@ -1246,6 +1260,12 @@ impl CodeModeHost for RemoteCodeModeHost {
         if let Err(error) = self.transport.detach_turn(session_id, observer) {
             nanocode_trace::error!(%error, "remote detach turn failed");
         }
+    }
+    fn retire_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        self.transport.retire_turn(session_id)
     }
     fn cancel_turn<'a>(
         &'a self,

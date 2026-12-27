@@ -619,8 +619,9 @@ impl ModelRun {
     }
 
     pub(crate) async fn shutdown(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
         if let Some(tools) = &self.active_tools {
-            tools.cancel().await;
+            tools.release_local().await;
         }
     }
 

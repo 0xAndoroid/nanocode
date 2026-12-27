@@ -187,6 +187,10 @@ pub trait HandSession: Send + Sync + 'static {
 
     fn detach_turn<'a>(&'a self, observers: DetachedObservers<'a>) -> HostFuture<'a, ()>;
 
+    fn retired(&self) -> Result<(), CodeModeHostError> {
+        Ok(())
+    }
+
     fn begin_turn(&self);
 
     fn preempt(&self) -> HostFuture<'_, ()>;
@@ -1827,6 +1831,12 @@ struct Running {
     work: Arc<Pending>,
     ended: Arc<AtomicBool>,
     cancel: Option<Cancel>,
+    active: Option<ActiveWork>,
+}
+
+struct ActiveWork {
+    turn: Option<String>,
+    retired: Option<Arc<Signal>>,
 }
 
 struct Retained {
@@ -1876,6 +1886,7 @@ impl Pending {
             ),
             RemoteOperation::Wait { context, .. } => request("wait", &context.session_id),
             RemoteOperation::DetachTurn { session_id } => request("detach turn", session_id),
+            RemoteOperation::RetireTurn { session_id, .. } => request("retire turn", session_id),
             RemoteOperation::CancelTurn { session_id, .. } => request("cancel turn", session_id),
             RemoteOperation::Cancel { session_id } => request("cancel", session_id),
             RemoteOperation::CancelCall { session_id, .. } => request("cancel call", session_id),
@@ -2626,6 +2637,12 @@ impl State {
         } = done;
         self.tasks.remove(&id);
         let running = self.running.remove(&id);
+        if let Some(signal) = running
+            .as_ref()
+            .and_then(|running| running.active.as_ref()?.retired.as_ref())
+        {
+            signal.fire();
+        }
         let reconnected = running
             .as_ref()
             .is_some_and(|running| running.connection != self.connection);
@@ -2877,6 +2894,79 @@ impl State {
         Ok((work, Some(admission)))
     }
 
+    async fn retire_turn(&mut self, id: u64, session_id: &str, turn_id: Option<&str>) {
+        let Some((session, catalog)) = self.sessions.get(session_id).cloned() else {
+            self.finish(
+                id,
+                Err(format!(
+                    "hand lost session {session_id} before retiring {turn_id:?}"
+                )),
+            );
+            return;
+        };
+        let mut pending = Vec::new();
+        for running in self.running.values_mut() {
+            if running.work.session_id != session_id {
+                continue;
+            }
+            let Some(work) = &mut running.active else {
+                continue;
+            };
+            if work.turn.as_deref() != turn_id {
+                continue;
+            }
+            pending.push(Arc::clone(work.retired.get_or_insert_with(Arc::default)));
+        }
+        if !pending.is_empty() {
+            for running in self.running.values().filter(|running| {
+                running.work.session_id == session_id
+                    && running
+                        .active
+                        .as_ref()
+                        .is_some_and(|work| work.turn.as_deref() == turn_id)
+            }) {
+                if let Some(cancel) = &running.cancel {
+                    cancel.cancel();
+                }
+                if running.work.kind == BusyKind::Cell {
+                    catalog.retire_origin(&running.work.id);
+                }
+            }
+            session
+                .cancel_turn(&mut Observer {
+                    id,
+                    outgoing: self.outgoing.clone(),
+                    catalog,
+                    calls: SentCalls::new(),
+                    extend_yield: false,
+                })
+                .await;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::RetireRepliesEarly) {
+            self.finish(id, Ok(None));
+            return;
+        }
+        let finished = self.finished.clone();
+        let identity = format!("{session_id}/{turn_id:?}");
+        self.spawn(
+            id,
+            Box::pin(async move {
+                for done in pending {
+                    done.wait().await;
+                }
+                let result = session
+                    .retired()
+                    .map_err(|error| format!("{identity}: {error}"));
+                let _ = finished.send(Done {
+                    id,
+                    live: LiveReply::Result(result.map(|()| None)),
+                    full: None,
+                    status: None,
+                });
+            }),
+        );
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn request(
         &mut self,
@@ -2950,6 +3040,15 @@ impl State {
                 work: Arc::clone(&work),
                 ended,
                 cancel: None,
+                active: match &operation {
+                    RemoteOperation::Execute { context, .. }
+                    | RemoteOperation::Wait { context, .. }
+                    | RemoteOperation::Call { context, .. } => Some(ActiveWork {
+                        turn: context.turn_id.clone(),
+                        retired: None,
+                    }),
+                    _ => None,
+                },
             },
         );
         self.publish();
@@ -2974,6 +3073,14 @@ impl State {
                 self.finish(id, Err(LOCAL_TOOLS_UNKNOWN.into()));
                 return Ok(());
             }
+        }
+        if let RemoteOperation::RetireTurn {
+            session_id,
+            turn_id,
+        } = &operation
+        {
+            self.retire_turn(id, session_id, turn_id.as_deref()).await;
+            return Ok(());
         }
         if let RemoteOperation::EndTurn {
             session_id,
@@ -3199,7 +3306,17 @@ impl State {
             self.finish(id, Err(handler_error(issue.to_string())));
             return Ok(());
         }
+        let mut ending = Vec::new();
         let session = if matches!(&operation, RemoteOperation::Cancel { .. }) {
+            for running in self
+                .running
+                .values_mut()
+                .filter(|running| running.work.session_id == session_id)
+            {
+                if let Some(work) = &mut running.active {
+                    ending.push(Arc::clone(work.retired.get_or_insert_with(Arc::default)));
+                }
+            }
             let removed = self.sessions.remove(&session_id);
             if let Some((_, catalog)) = &removed {
                 catalog.finish_turn(None);
@@ -3276,6 +3393,7 @@ impl State {
                     &cancelled,
                     &mut status,
                     &mut full,
+                    ending,
                 )
                 .await
                 {
@@ -3311,6 +3429,7 @@ async fn run(
     cancelled: &Cancel,
     status: &mut Option<String>,
     full: &mut Option<FullReply>,
+    ending: Vec<Arc<Signal>>,
 ) -> Result<LiveReply, CodeModeHostError> {
     let Some((session, catalog, turn)) = session else {
         return match operation {
@@ -3445,7 +3564,12 @@ async fn run(
         ))))),
         RemoteOperation::Cancel { .. } => {
             session.cancel(&mut observer).await;
+            for done in ending {
+                done.wait().await;
+            }
+            let retired = session.retired();
             session.close().await;
+            retired?;
             Ok(LiveReply::Result(Ok(None)))
         }
         RemoteOperation::CancelTurn { .. } => {
@@ -3480,7 +3604,8 @@ async fn run(
             session.settle_preempt();
             Ok(LiveReply::Result(Ok(None)))
         }
-        RemoteOperation::EndTurn { .. }
+        RemoteOperation::RetireTurn { .. }
+        | RemoteOperation::EndTurn { .. }
         | RemoteOperation::CancelCall { .. }
         | RemoteOperation::Capabilities
         | RemoteOperation::RequestCapability { .. }

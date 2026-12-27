@@ -27,6 +27,7 @@ pub enum Mutation {
     DetachClearsBinding,
     DetachLeavesRunning,
     SessionEndUnconfirmed,
+    RetireRepliesEarly,
     ForkReachesNewHand,
     ForegroundPinKept,
     AttachIgnoresPlace,

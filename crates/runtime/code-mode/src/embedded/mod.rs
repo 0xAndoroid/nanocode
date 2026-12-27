@@ -472,6 +472,21 @@ pub trait CodeModeHost: Send + Sync + 'static {
 
     fn settle_preempt(&self, _session_id: &str) {}
 
+    fn retire_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        Box::pin(async move {
+            if self.quiet(session_id) {
+                Ok(())
+            } else {
+                Err(CodeModeHostError::new(
+                    "hand cannot confirm turn retirement",
+                ))
+            }
+        })
+    }
+
     fn cancel_turn<'a>(
         &'a self,
         session_id: &'a str,
@@ -697,6 +712,13 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     fn settle_preempt(&self, session_id: &str) {
         (**self).settle_preempt(session_id);
     }
+    fn retire_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        (**self).retire_turn(session_id)
+    }
+
     fn cancel_turn<'a>(
         &'a self,
         session_id: &'a str,

@@ -654,29 +654,45 @@ impl RunnerPool {
             .await
             .map(|_| ())
     }
-    pub async fn detach_replacement(&self) {
-        self.inner.code_mode.quiesce().await;
-        let entries = self.inner.commit(|state| {
-            let entries = state
+    pub async fn detach_replacement(&self) -> Result<(), AttachmentError> {
+        let revision = self.inner.code_mode.hand_revision();
+        let entries = self.inner.state.read(|state| {
+            state
                 .executors
                 .iter()
                 .filter(|(_, entry)| entry.mode == RemoteMode::Replace)
                 .map(|(name, entry)| (name.clone(), Arc::clone(entry)))
-                .collect::<Vec<_>>();
-            for (name, _) in &entries {
-                state.executors.remove(name);
+                .collect::<Vec<_>>()
+        });
+        self.inner
+            .code_mode
+            .quiesce_revision(revision)
+            .await
+            .map_err(error)?;
+        if !self.inner.code_mode.detach_revision(revision) {
+            return Err(AttachmentError::HandChanged);
+        }
+        self.inner.commit(|state| {
+            for (name, entry) in &entries {
+                if state
+                    .executors
+                    .get(name)
+                    .is_some_and(|live| Arc::ptr_eq(live, entry))
+                {
+                    state.executors.remove(name);
+                }
             }
-            (entries, Vec::new())
+            ((), Vec::new())
         });
         for (_, entry) in &entries {
             entry.record_release();
         }
-        self.inner.code_mode.detach();
         for (_, entry) in entries {
             entry.status.send_replace(RunnerStatus::Disconnected);
             entry.shutdown.close();
             Self::executor_closed(entry.closed.clone()).await;
         }
+        Ok(())
     }
     pub fn replacement_ended(
         &self,

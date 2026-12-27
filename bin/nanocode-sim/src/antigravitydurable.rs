@@ -6,7 +6,7 @@ mod compact_resume;
 mod defaults;
 mod delegation;
 mod environment;
-mod losing;
+pub(crate) mod losing;
 mod notices;
 mod output;
 mod overflow;

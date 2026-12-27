@@ -40,7 +40,95 @@ const ASK: &str = "ask ";
 const ELSEWHERE: &str = "elsewhere";
 const ANSWERED: &str = "the other hand answered";
 
+#[derive(Default)]
+struct HeldExecution {
+    started: Signal,
+    release: Signal,
+}
+
+pub(crate) async fn retirement() -> Result<(), String> {
+    use nanocode_code_mode::remote::{RemoteContext, RemoteOperation};
+    let held = Arc::new(HeldExecution::default());
+    let host = SleepHost {
+        started: Arc::default(),
+        asked: Arc::default(),
+        held: Some(Arc::clone(&held)),
+    };
+    let (core, driver) = HandCore::new(
+        Arc::new(host),
+        ExecutorOptions::default(),
+        HandActivity::new(Vec::new()),
+    );
+    let task = nanocode_platform::spawn_task(driver);
+    let (wire, mut replies) = mpsc::unbounded_channel();
+    let connection = core.connect(wire, FRAME_BYTES);
+    let send = |id, operation| {
+        core.receive(
+            connection.id,
+            RemoteFrame::Request {
+                id,
+                operation,
+                max_frame_bytes: None,
+                resumable: false,
+                extend_yield: false,
+            },
+        )
+    };
+    let result = nanocode_platform::timeout(CALL_TIMEOUT, async {
+        send(
+            1,
+            RemoteOperation::Execute {
+                source: "held".into(),
+                context: RemoteContext::new("session".into(), "cell".into(), Some("turn".into())),
+                local_tools: Vec::new(),
+                local_tools_key: None,
+                hand: None,
+                selected_tools: None,
+            },
+        );
+        held.started.wait().await;
+        send(
+            2,
+            RemoteOperation::RetireTurn {
+                session_id: "session".into(),
+                turn_id: Some("turn".into()),
+            },
+        );
+        send(
+            3,
+            RemoteOperation::BeginTurn {
+                session_id: "session".into(),
+            },
+        );
+        for expected in [3, 1, 2] {
+            let text = replies
+                .recv()
+                .await
+                .ok_or("hand stopped during retirement")?;
+            let reply = RemoteFrame::decode(&text, FRAME_BYTES).map_err(|e| e.to_string())?;
+            let RemoteFrame::Reply { id, result: Ok(_) } = reply else {
+                return Err(format!("unexpected retirement reply: {text}"));
+            };
+            if id != expected {
+                return Err(format!(
+                    "retirement response {id} arrived before {expected}"
+                ));
+            }
+            if id == 3 {
+                held.release.fire();
+            }
+        }
+        Ok(())
+    })
+    .await;
+    held.release.fire();
+    core.reset().await;
+    task.abort();
+    result.map_err(|_| "retirement did not settle".to_owned())?
+}
+
 struct SleepHost {
+    held: Option<Arc<HeldExecution>>,
     started: Arc<AtomicU64>,
     asked: Arc<AtomicU64>,
 }
@@ -67,6 +155,7 @@ impl HandHost for SleepHost {
         brain: HandBrain,
     ) -> Result<Arc<dyn HandSession>, CodeModeHostError> {
         Ok(Arc::new(SleepSession {
+            held: self.held.clone(),
             started: Arc::clone(&self.started),
             asked: Arc::clone(&self.asked),
             hands: brain.hand_calls(),
@@ -77,6 +166,7 @@ impl HandHost for SleepHost {
 }
 
 struct SleepSession {
+    held: Option<Arc<HeldExecution>>,
     started: Arc<AtomicU64>,
     asked: Arc<AtomicU64>,
     hands: Arc<dyn HandCalls>,
@@ -89,6 +179,20 @@ impl HandSession for SleepSession {
         context: OwnedToolContext,
         _observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+        if let Some(held) = &self.held {
+            return Box::pin(async move {
+                held.started.fire();
+                held.release.wait().await;
+                Ok(CodeModeExecution {
+                    cell: None,
+                    output: ToolOutputBody::Text("completed".into()),
+                    success: true,
+                    nested_calls: Vec::new(),
+                    notifications: Vec::new(),
+                    truncated: false,
+                })
+            });
+        }
         let Some(ms) = source
             .strip_prefix(ASK)
             .and_then(|ms| ms.parse::<u64>().ok())
@@ -305,6 +409,7 @@ fn hand_with(
 ) -> HandCore {
     let (core, driver) = HandCore::new(
         Arc::new(SleepHost {
+            held: None,
             started: Arc::clone(started),
             asked: Arc::clone(asked),
         }),

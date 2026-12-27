@@ -1288,6 +1288,12 @@ impl RemoteTransport for SocketTransport {
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
         self.bounded(self.client.request(operation, tools, observer))
     }
+    fn retire_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        self.bounded(self.client.retire_turn(session_id))
+    }
     fn end_session<'a>(
         &'a self,
         session_id: &'a str,
@@ -1458,6 +1464,15 @@ struct NativeSession {
 }
 
 impl HandSession for NativeSession {
+    fn retired(&self) -> Result<(), CodeModeHostError> {
+        if self.foreground().is_some_and(|owner| owner.uncertain())
+            || !self.runtime.control().cells_retired()
+        {
+            return Err(error("hand work remains unconfirmed; not replayed"));
+        }
+        Ok(())
+    }
+
     fn foreground(&self) -> Option<&Arc<Foreground>> {
         self.foreground.get()
     }

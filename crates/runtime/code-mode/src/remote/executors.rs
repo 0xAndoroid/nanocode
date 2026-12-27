@@ -310,6 +310,7 @@ struct Session {
     root: Option<Box<str>>,
     backend: Option<Box<str>>,
     touched: Vec<Arc<str>>,
+    lost: bool,
     cells: Vec<(Box<str>, Option<Arc<str>>)>,
 }
 
@@ -469,6 +470,7 @@ impl State {
 
     fn forget_executor(&mut self, name: &str) {
         for (_, places) in self.sessions.iter_mut() {
+            places.lost |= places.touched.iter().any(|touched| &**touched == name);
             places.touched.retain(|touched| &**touched != name);
             places
                 .cells
@@ -1402,43 +1404,63 @@ impl CodeModeExecutors {
         });
     }
 
-    pub async fn quiesce(&self) {
+    pub async fn quiesce(&self) -> Result<(), CodeModeHostError> {
+        self.quiesce_revision(self.hand_revision()).await
+    }
+
+    pub async fn quiesce_revision(&self, revision: Option<u64>) -> Result<(), CodeModeHostError> {
         if crate::sim::mutated(crate::sim::Mutation::DetachLeavesRunning) {
-            return;
+            return Ok(());
         }
         let running = self.state.read(|state| {
+            if revision != Some(state.revision) {
+                return None;
+            }
             let name = &state.required.as_ref()?.name;
             let host = state.executors.get(name)?;
             let sessions = state
                 .sessions
                 .iter()
+                .filter(|(_, session)| session.touched.contains(name))
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             Some((Arc::clone(host), sessions))
         });
         let Some((host, sessions)) = running else {
-            return;
+            return Ok(());
         };
-        nanocode_sync::future::join_all(sessions.iter().map(|session| async {
-            if let Err(error) = host.end_session(session).await {
-                nanocode_trace::warn!(target: "nanocode_code_mode", %error, "a detached hand's session did not end");
-            }
-        }))
-        .await;
+        if host.ended() {
+            return Ok(());
+        }
+        for session in sessions {
+            host.end_session(&session).await?;
+        }
+        Ok(())
     }
 
     pub fn detach(&self) {
+        self.detach_revision(self.hand_revision());
+    }
+
+    pub fn detach_revision(&self, revision: Option<u64>) -> bool {
         self.state.update(|state| {
             let Some(required) = state.required.clone() else {
-                return;
+                return revision.is_none();
             };
+            if revision != Some(state.revision) {
+                return false;
+            }
             state.executors.remove(&required.name);
             state.forget_executor(&required.name);
+            for (_, session) in state.sessions.iter_mut() {
+                session.lost = false;
+            }
             state.release_foreground();
             if crate::sim::mutated(crate::sim::Mutation::DetachClearsBinding) {
                 state.required = None;
             }
-        });
+            true
+        })
     }
 
     pub fn attach(
@@ -1593,46 +1615,79 @@ impl CodeModeExecutors {
         });
     }
 
+    fn dispatch_to(
+        &self,
+        session_id: &str,
+        name: &Arc<str>,
+        host: &Arc<dyn CodeModeHost>,
+    ) -> Result<(), CodeModeHostError> {
+        self.state.modify(|state| {
+            if !state
+                .reach(session_id, name)
+                .is_ok_and(|(_, current)| Arc::ptr_eq(&current, host))
+            {
+                return Err(disconnected(name));
+            }
+            let session = state.sessions.entry(session_id.into()).or_default();
+            if !session.touched.contains(name) {
+                session.touched.push(Arc::clone(name));
+            }
+            Ok(())
+        })
+    }
+
     pub fn record(
         &self,
         session_id: &str,
         executor: Option<&Arc<str>>,
         execution: &CodeModeExecution,
     ) {
-        let recorded = self.state.read(|state| {
-            let session = state.sessions.get(session_id);
-            executor
-                .is_none_or(|name| session.is_some_and(|session| session.touched.contains(name)))
-                && execution.cell.as_ref().is_none_or(|cell| {
-                    !cell.running
-                        && !session.is_some_and(|session| {
-                            session.cells.iter().any(|(origin, place)| {
-                                **origin == *cell.origin_call_id && place.as_ref() == executor
-                            })
-                        })
-                })
-        });
-        if recorded {
+        let host = executor.and_then(|name| self.get(name));
+        self.record_from(session_id, executor.zip(host.as_ref()), execution);
+    }
+
+    fn record_from(
+        &self,
+        session_id: &str,
+        remote: Option<(&Arc<str>, &Arc<dyn CodeModeHost>)>,
+        execution: &CodeModeExecution,
+    ) {
+        let Some(cell) = &execution.cell else {
             return;
-        }
-        self.state.update(|state| {
-            let places = state.sessions.entry(session_id.into()).or_default();
-            if let Some(name) = executor
-                && !places.touched.contains(name)
+        };
+        self.state.try_update(|state| {
+            if let Some((name, host)) = remote
+                && !Arc::ptr_eq(state.executors.get(name)?, host)
             {
-                places.touched.push(Arc::clone(name));
+                return None;
             }
-            if let Some(cell) = &execution.cell {
-                places.cells.retain(|(origin, place)| {
-                    **origin != *cell.origin_call_id || place.as_ref() != executor
-                });
-                if cell.running {
-                    places
-                        .cells
-                        .push((cell.origin_call_id.as_str().into(), executor.cloned()));
-                }
+            let executor = remote.map(|(name, _)| name);
+            let places = state.sessions.entry(session_id.into()).or_default();
+            places.cells.retain(|(origin, place)| {
+                **origin != *cell.origin_call_id || place.as_ref() != executor
+            });
+            if cell.running {
+                places
+                    .cells
+                    .push((cell.origin_call_id.as_str().into(), executor.cloned()));
             }
+            Some(())
         });
+    }
+
+    pub async fn wait_on(
+        &self,
+        name: &Arc<str>,
+        input: &str,
+        context: ToolContext<'_>,
+        observer: &mut dyn CodeModeObserver,
+    ) -> Result<CodeModeExecution, CodeModeHostError> {
+        let session = context.session_id();
+        let host = self.reachable(session, name)?;
+        self.dispatch_to(session, name, &host)?;
+        let execution = host.wait_with_updates(input, context, observer).await?;
+        self.record_from(session, Some((name, &host)), &execution);
+        Ok(execution)
     }
 
     #[must_use]
@@ -1695,6 +1750,30 @@ impl CodeModeExecutors {
             "no hand is selected to run this session's scripts ({}); nothing was dispatched",
             self.state.read(State::attached)
         ))
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.state) as usize
+    }
+
+    fn retirement_hosts(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<Arc<dyn CodeModeHost>>, CodeModeHostError> {
+        let hosts = self.touched(session_id);
+        let lost = self.state.read(|state| {
+            state
+                .sessions
+                .get(session_id)
+                .is_some_and(|session| session.lost)
+        });
+        if lost {
+            return Err(CodeModeHostError::new(format!(
+                "hand lost during {session_id}; old work unconfirmed"
+            )));
+        }
+        Ok(hosts)
     }
 
     #[must_use]
@@ -1776,6 +1855,9 @@ impl CodeModeExecutors {
         let Some(host) = hand.host else {
             return Self::failed(&disconnected(&hand.name));
         };
+        if let Err(error) = self.dispatch_to(context.session_id(), &hand.name, &host) {
+            return Self::failed(&error);
+        }
         let mut delivered = Delivered::new(observer);
         let dispatch = tools
             .iter()
@@ -1789,7 +1871,7 @@ impl CodeModeExecutors {
         };
         match result {
             Ok(execution) => {
-                self.record(context.session_id(), Some(&hand.name), &execution);
+                self.record_from(context.session_id(), Some((&hand.name, &host)), &execution);
                 execution
             }
             Err(error) => {
@@ -1831,7 +1913,7 @@ impl CodeModeExecutors {
         let session_id = context.session_id();
         let places = self.wait_route(session_id);
         let remaining = places.len();
-        let mut failure = self.unselected();
+        let failure = self.unselected();
         let mut lost = None;
         let mut missing = None;
         let mut delivered = Delivered::new(Some(observer));
@@ -1839,24 +1921,14 @@ impl CodeModeExecutors {
             let Some(name) = place else {
                 continue;
             };
-            let host = match self.reachable(session_id, &name) {
-                Ok(host) => host,
-                Err(error) => {
-                    failure = error;
-                    continue;
-                }
-            };
-            match host.wait_with_updates(input, context, &mut delivered).await {
+            match self.wait_on(&name, input, context, &mut delivered).await {
                 Ok(execution)
                     if Self::missing_cell(&execution)
                         && (lost.is_some() || index + 1 < remaining) =>
                 {
                     missing.get_or_insert(execution);
                 }
-                Ok(execution) => {
-                    self.record(session_id, Some(&name), &execution);
-                    return Ok(execution);
-                }
+                Ok(execution) => return Ok(execution),
                 Err(error) => {
                     lost.get_or_insert(error);
                 }
@@ -2091,9 +2163,13 @@ impl CodeModeHost for CodeModeExecutors {
             let mut unrecorded = None;
             let mut non_unsent = None;
             for (name, host) in routes {
-                match host.recover(context).await {
+                let recovered = match self.dispatch_to(context.session_id(), &name, &host) {
+                    Ok(()) => host.recover(context).await,
+                    Err(error) => Err(error),
+                };
+                match recovered {
                     Ok(Some(execution)) => {
-                        self.record(context.session_id(), Some(&name), &execution);
+                        self.record_from(context.session_id(), Some((&name, &host)), &execution);
                         return Ok(Some(execution));
                     }
                     Ok(None) => uncertain = true,
@@ -2218,6 +2294,32 @@ impl CodeModeHost for CodeModeExecutors {
         for host in self.touched(session_id) {
             host.settle_preempt(session_id);
         }
+    }
+
+    fn retire_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        Box::pin(async move {
+            let mut outcome = Ok(());
+            for host in self.retirement_hosts(session_id)? {
+                outcome = outcome.and(host.retire_turn(session_id).await);
+            }
+            outcome
+        })
+    }
+
+    fn end_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        Box::pin(async move {
+            let mut outcome = Ok(());
+            for host in self.touched(session_id) {
+                outcome = outcome.and(host.end_session(session_id).await);
+            }
+            outcome
+        })
     }
 
     fn cancel_turn<'a>(

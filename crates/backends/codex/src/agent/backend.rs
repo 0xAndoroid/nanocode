@@ -631,15 +631,10 @@ impl LifecycleBackend for LocalLifecycle {
     fn shutdown(&self) -> BackendFuture<Result<()>> {
         let commands = self.commands.clone();
         let compactions = Arc::clone(&self.compactions);
-        let execution = self.execution.clone();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
-            if shutdown.request() && compactions.shut_down(&commands).await.is_err() {
-                let outcome = match execution.shutdown().await {
-                    Ok(()) => Err(NanocodeError::AgentStopped),
-                    Err(error) => Err(error),
-                };
-                shutdown.complete(outcome);
+            if shutdown.request() {
+                let _ = compactions.shut_down(&commands).await;
             }
             shutdown.outcome().await.map_err(NanocodeError::Shutdown)
         })

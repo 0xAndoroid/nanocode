@@ -2,7 +2,7 @@ mod stage;
 
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
-use nanocode::{CodeModeExecutors, claude::sim::Mutation as Claude};
+use nanocode::CodeModeExecutors;
 use nanocode_agent::gate_log_sim::Mutation as GateLog;
 use nanocode_agent_core::backend::sim::Mutation as Agent;
 use nanocode_agent_host::sim::Mutation as AgentHost;
@@ -41,7 +41,6 @@ enum Broken {
     AgentHost(AgentHost),
     Agent(Agent),
     GateLog(GateLog),
-    Claude(Claude),
 }
 
 const MUTATIONS: &[(&str, &[Broken])] = &[
@@ -133,16 +132,16 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
         &[Broken::AgentHost(AgentHost::NoticeWorkerExitsOnStopped)],
     ),
     (
-        "reopen_detaches_shutdown",
-        &[Broken::Agent(Agent::ReopenDetachesShutdown)],
+        "reopen_ends_session",
+        &[Broken::Agent(Agent::ReopenEndsSession)],
     ),
     (
         "stopped_agent_unhealed",
         &[Broken::GateLog(GateLog::StoppedAgentUnhealed)],
     ),
     (
-        "shutdown_cancel_held",
-        &[Broken::Claude(Claude::ShutdownCancelHeld)],
+        "retire_replies_early",
+        &[Broken::CodeMode(CodeMode::RetireRepliesEarly)],
     ),
 ];
 
@@ -162,7 +161,6 @@ fn apply(broken: &[Broken]) {
     nanocode_agent_host::sim::mutate(AgentHost::None);
     nanocode_agent_core::backend::sim::mutate(Agent::None);
     nanocode_agent::gate_log_sim::mutate(GateLog::None);
-    nanocode::claude::sim::mutate(Claude::None);
     for broken in broken {
         match broken {
             Broken::CodeMode(mutation) => nanocode_code_mode::sim::mutate(*mutation),
@@ -174,7 +172,6 @@ fn apply(broken: &[Broken]) {
             Broken::AgentHost(mutation) => nanocode_agent_host::sim::mutate(*mutation),
             Broken::Agent(mutation) => nanocode_agent_core::backend::sim::mutate(*mutation),
             Broken::GateLog(mutation) => nanocode_agent::gate_log_sim::mutate(*mutation),
-            Broken::Claude(mutation) => nanocode::claude::sim::mutate(*mutation),
         }
     }
 }
@@ -538,6 +535,54 @@ async fn gated_on_the_second_hand(harness: Harness) -> Checked {
     stage.close(session).await
 }
 
+async fn owner_survives_unresolved_install(harness: Harness) -> Checked {
+    if harness == Harness::Pi {
+        return Ok(());
+    }
+    let source = Arc::new(crate::antigravitydurable::losing::Losing::default());
+    let stage = Stage::new(harness, Shape::Direct)?.with_source(source.clone());
+    let machine = Machine::new("machine")?;
+    let hand = machine.serve(ONE).await?;
+    let mut session = stage.open(&hand, None).await?;
+    stage.gated(&mut session).await?;
+    let marker = machine.marker();
+    stage.next(Move::Call(stage.running(&format!(
+        "true; echo $$ > {}; sleep 6; echo carried",
+        marker.display()
+    ))));
+    stage.gated(&mut session).await?;
+    let process = pid(&marker)?;
+    let (ticket, summary) = compacting(&stage, &session).await?;
+    session
+        .agent()
+        .flush()
+        .await
+        .map_err(|error| error.to_string())?;
+    source.lose_next(false);
+    summary.release();
+    let receipt = ticket.receipt().await;
+    require(receipt.status() == "unresolved", || {
+        format!("lost install settled {}", receipt.status())
+    })?;
+    stage::until("backend stopped", || session.agent().is_stopped()).await?;
+    stage.gated(&mut session).await?;
+    ended(&process).await?;
+    let receipts = session
+        .drain_foreground()
+        .await
+        .map_err(|error| format!("drain after reopen: {error}"))?;
+    require(
+        matches!(&receipts[..], [one] if one.output.contains("carried")),
+        || {
+            format!(
+                "expected the original foreground receipt, got {}",
+                receipts.len()
+            )
+        },
+    )?;
+    stage.close(session).await
+}
+
 async fn reopened_after_a_provider_failure(harness: Harness) -> Checked {
     if matches!(harness, Harness::Pi | Harness::Gemini) {
         return Ok(());
@@ -565,7 +610,6 @@ async fn reopened_after_a_provider_failure(harness: Harness) -> Checked {
         .await
         .map_err(|error| format!("start a gated turn: {error}"))?;
     call.asked().await;
-    nanocode::claude::sim::held_cancels().await;
     call.release();
     stage.settled(turn).await?;
     let named = stage
@@ -2115,6 +2159,9 @@ async fn check() -> Vec<String> {
     if let Err(error) = ended_connection_is_no_hand().await {
         wrong.push(format!("the end of a connection: {error}"));
     }
+    if let Err(error) = crate::cellcalls::resume::retirement().await {
+        wrong.push(format!("retirement before completion: {error}"));
+    }
     if let Err(error) = session_end_is_confirmed().await {
         wrong.push(format!("the end of a session: {error}"));
     }
@@ -2194,6 +2241,10 @@ async fn check() -> Vec<String> {
             ("a hand in another place", another_place(harness).await),
             ("lost while attaching", lost_while_attaching(harness).await),
             ("lost while starting", lost_while_starting(harness).await),
+            (
+                "owner survives unresolved install",
+                owner_survives_unresolved_install(harness).await,
+            ),
             (
                 "reopened after a provider failure",
                 reopened_after_a_provider_failure(harness).await,

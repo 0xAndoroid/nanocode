@@ -71,6 +71,14 @@ pub fn hand_connected(session: &Session) -> bool {
     session.hand_connected()
 }
 
+pub async fn open_with_source(
+    options: OpenOptions,
+    clients: EmbedClients,
+    source: nanocode::gates::SharedGates,
+) -> Result<Session, Error> {
+    Session::open_with_source(options, clients, source).await
+}
+
 pub async fn stop_backend(session: &Session) -> Result<(), Error> {
     session
         .agent()

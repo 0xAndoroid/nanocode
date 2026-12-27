@@ -518,7 +518,7 @@ pub mod sim {
         EmptyTailSummarizedAgain,
         OpenedBeforeEnded,
         StoppedOverflowInstalls,
-        ReopenDetachesShutdown,
+        ReopenEndsSession,
     }
 
     std::thread_local! {
@@ -940,6 +940,7 @@ impl BackendRuntime {
         };
         Agent {
             backend: Arc::new(backend),
+            hands: Arc::new(super::owned::Hands::new(Arc::clone(&self.session_id))),
             owned: None,
             events: self.events,
             next_turn: Arc::new(AtomicU64::new(1)),

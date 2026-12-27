@@ -96,7 +96,9 @@ pub(super) fn install(
         #[cfg(not(target_family = "wasm"))]
         owes_cancel: AtomicBool::new(!tools.has_code_mode_host()),
     });
-    let mut native = ClaudeTools::new();
+    let cleanup = tools.hand_cleanup();
+    let mut native =
+        ClaudeTools::new().agent_bound(move |agent, _| agent.bind_hand_cleanup(cleanup.clone()));
     #[cfg(not(target_family = "wasm"))]
     {
         let owed = Arc::clone(&guard);
@@ -104,14 +106,6 @@ pub(super) fn install(
             let guard = Arc::clone(&owed);
             Box::pin(async move { guard.cancel().await })
         }));
-    }
-    if cfg!(target_family = "wasm") || tools.has_code_mode_host() {
-        let shutdown = Arc::clone(&guard);
-        native = native.adapter_shutdown(move || {
-            let shutdown = Arc::clone(&shutdown);
-            async move { shutdown.control.cancel().await }
-        });
-        native.shared_shutdown = native.adapter_shutdown.last().cloned();
     }
     let nested = Arc::clone(&runtime);
     native.nested_tools = Some(Arc::new(move |name| nested.contains(name)));
@@ -752,11 +746,7 @@ impl RuntimeGuard {
         if !self.owes_cancel.swap(false, Ordering::AcqRel) {
             return;
         }
-        if crate::sim::mutated(crate::sim::Mutation::ShutdownCancelHeld) {
-            crate::sim::hold_cancel(self.control.clone());
-            return;
-        }
-        self.control.cancel().await;
+        self.control.release_local().await;
     }
 }
 
@@ -768,7 +758,7 @@ impl Drop for RuntimeGuard {
         }
         let control = self.control.clone();
         if let Ok(runtime) = nanocode_platform::Handle::try_current() {
-            runtime.spawn(async move { control.cancel().await });
+            runtime.spawn(async move { control.release_local().await });
         }
     }
 }

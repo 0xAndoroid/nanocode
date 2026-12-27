@@ -639,7 +639,6 @@ pub struct ClaudeTools {
         Arc<nanocode_home::SessionContext>,
     )>,
     pub(crate) shared_tool_names: HashSet<String>,
-    pub(crate) shared_shutdown: Option<ToolCleanup>,
     pub(crate) agent_bound: Vec<AgentBound>,
     pub(crate) turn_hold: Vec<TurnHold>,
     pub(crate) round_notices: Vec<RoundNotices>,
@@ -671,12 +670,7 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
             });
             self.tools.extend(replacement.tools);
             self.adapter_cleanup.extend(replacement.adapter_cleanup);
-            if let Some(shutdown) = self.shared_shutdown.take() {
-                self.adapter_shutdown
-                    .retain(|hook| !Arc::ptr_eq(hook, &shutdown));
-            }
             self.adapter_shutdown.extend(replacement.adapter_shutdown);
-            self.shared_shutdown = replacement.shared_shutdown;
             self.shutdown_cancel = replacement.shutdown_cancel;
             self.shared_tool_names = replacement.shared_tool_names;
             self.code_turn_cleanup = replacement.code_turn_cleanup;

@@ -82,13 +82,22 @@ impl DriverShutdown {
         self.state.outcome().await
     }
 
-    pub(in crate::agent) fn complete(&self, outcome: Result<()>) {
-        self.state
-            .outcome
-            .store(Some(Arc::new(outcome.map_err(Arc::new))));
-        self.state.done.fire();
+    pub(in crate::agent) fn completion(&self) -> impl FnOnce(Result<()>) + use<> {
+        struct Completion(Arc<ShutdownState>);
+        impl Drop for Completion {
+            fn drop(&mut self) {
+                self.0.done.fire();
+            }
+        }
+        let completion = Completion(Arc::clone(&self.state));
+        move |outcome| {
+            completion
+                .0
+                .outcome
+                .store(Some(Arc::new(outcome.map_err(Arc::new))));
+            drop(completion);
+        }
     }
-
     pub(in crate::agent) async fn stopped_error(&self) -> NanocodeError {
         let error = match self.state.outcome().await {
             Err(error)

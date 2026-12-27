@@ -16,6 +16,7 @@ type HandleFuture<'a, T> = nanocode_sync::future::BoxFuture<'a, T>;
 type HandleFuture<'a, T> = nanocode_sync::future::LocalBoxFuture<'a, T>;
 
 pub struct Agent {
+    pub(super) hands: Arc<super::owned::Hands>,
     pub(super) backend: Arc<dyn LifecycleBackend>,
     pub(super) owned: Option<Arc<super::owned::Shared>>,
     pub(super) events: nanocode_types::events::AgentEventPublisher,
@@ -576,6 +577,7 @@ fn turn_ending(result: &Result<TurnResult>) -> Option<super::backend::TurnEnding
 impl Clone for Agent {
     fn clone(&self) -> Self {
         Self {
+            hands: Arc::clone(&self.hands),
             backend: Arc::clone(&self.backend),
             owned: self.owned.clone(),
             events: self.events.clone(),
@@ -594,6 +596,8 @@ impl Clone for Agent {
 
 #[derive(Clone)]
 pub struct WeakAgent {
+    closed: super::owned::Closed,
+    hands: std::sync::Weak<super::owned::Hands>,
     backend: std::sync::Weak<dyn LifecycleBackend>,
     owned: Option<std::sync::Weak<super::owned::Shared>>,
     events: nanocode_types::events::WeakAgentEventPublisher,
@@ -626,6 +630,7 @@ impl WeakAgent {
             nanocode_types::events::AgentEventPublisher::channel(self.events.request_id()).0
         });
         Some(Agent {
+            hands: self.hands.upgrade()?,
             backend,
             owned: self.owned.as_ref().and_then(std::sync::Weak::upgrade),
             events,
@@ -671,8 +676,11 @@ impl WeakAgent {
     }
 
     pub async fn shutdown(&self) -> Option<Result<()>> {
-        let backend = self.backend.upgrade()?;
-        Some(backend.shutdown().await)
+        if let Some(agent) = self.upgrade() {
+            return Some(agent.shutdown().await);
+        }
+        self.owned.as_ref()?;
+        Some(super::owned::closed(self.closed.clone()).await)
     }
 }
 
@@ -977,6 +985,8 @@ impl Agent {
     #[must_use]
     pub fn downgrade(&self) -> WeakAgent {
         WeakAgent {
+            closed: self.hands.closed.clone(),
+            hands: Arc::downgrade(&self.hands),
             backend: Arc::downgrade(&self.backend),
             owned: self.owned.as_ref().map(Arc::downgrade),
             events: self.events.downgrade(),
@@ -1119,9 +1129,7 @@ impl Agent {
                 if shared.stale() && !pre_healed {
                     pre_healed = true;
                     let failed = shared.backend();
-                    if shared.heal(&failed, false).await.is_err() {
-                        submit_healed = true;
-                    }
+                    shared.heal(&failed).await?;
                 }
             }
             let failed = self.owned.as_ref().map(|shared| shared.backend());
@@ -1133,9 +1141,7 @@ impl Agent {
                         && shared.heals_error(&error) =>
                 {
                     submit_healed = true;
-                    if shared.heal(&failed, false).await.is_err() {
-                        return Err(error);
-                    }
+                    shared.heal(&failed).await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1224,11 +1230,11 @@ impl Agent {
 
     async fn heal_for_prompt<'a, 'b>(
         &'a self,
-        shared: &'a super::owned::Shared,
+        shared: &'a Arc<super::owned::Shared>,
         failed: &'b Arc<dyn LifecycleBackend>,
         request_id: &'b mut Option<String>,
         prompt: &'b Prompt,
-    ) -> std::result::Result<Option<resume::Resumed<'a>>, resume::HealError>
+    ) -> Result<Option<resume::Resumed<'a>>>
     where
         'a: 'b,
     {
@@ -1357,11 +1363,11 @@ impl Agent {
     }
 
     pub async fn disconnect(&self) -> Result<()> {
-        self.backend.disconnect().await
+        self.close_agent(true).await
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        self.backend.shutdown().await
+        self.close_agent(false).await
     }
 
     pub async fn snapshot(&self, gates: u64, bytes: u64) -> Result<bool> {
@@ -1468,10 +1474,7 @@ impl Agent {
                     {
                         Ok(Some(resumed)) => healed_from = Some(resumed),
                         Ok(None) => continue,
-                        Err(resume::HealError::ReopenFailed) => {
-                            submit_healed = true;
-                        }
-                        Err(resume::HealError::ResumeFailed(error)) => return Err(error),
+                        Err(error) => return Err(error),
                     }
                 }
             }
@@ -1499,8 +1502,7 @@ impl Agent {
                                 healed_from = resumed;
                                 continue;
                             }
-                            Err(resume::HealError::ReopenFailed) => return Err(error),
-                            Err(resume::HealError::ResumeFailed(resume_error)) => {
+                            Err(resume_error) => {
                                 return Err(resume_error);
                             }
                         }
@@ -1651,8 +1653,7 @@ impl Agent {
                             healed_from = resumed;
                             continue;
                         }
-                        Err(resume::HealError::ReopenFailed) => return Err(error),
-                        Err(resume::HealError::ResumeFailed(resume_error)) => {
+                        Err(resume_error) => {
                             return Err(resume_error);
                         }
                     }
@@ -1771,10 +1772,7 @@ impl Agent {
                     {
                         Ok(Some(resumed)) => healed_from = Some(resumed),
                         Ok(None) => continue,
-                        Err(resume::HealError::ReopenFailed) => {
-                            submit_healed = true;
-                        }
-                        Err(resume::HealError::ResumeFailed(error)) => return Err(error),
+                        Err(error) => return Err(error),
                     }
                 }
             }
@@ -1802,8 +1800,7 @@ impl Agent {
                                 healed_from = resumed;
                                 continue;
                             }
-                            Err(resume::HealError::ReopenFailed) => return Err(error),
-                            Err(resume::HealError::ResumeFailed(resume_error)) => {
+                            Err(resume_error) => {
                                 return Err(resume_error);
                             }
                         }
@@ -1975,8 +1972,7 @@ impl Agent {
                             healed_from = resumed;
                             continue;
                         }
-                        Err(resume::HealError::ReopenFailed) => return Err(error),
-                        Err(resume::HealError::ResumeFailed(resume_error)) => {
+                        Err(resume_error) => {
                             return Err(resume_error);
                         }
                     }
