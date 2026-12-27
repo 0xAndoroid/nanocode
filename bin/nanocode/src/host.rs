@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use nanocode::antigravity::{AntigravityHarness, DEFAULT_MODEL, FAMILY, GoogleBuilder};
+use nanocode::antigravity::{AntigravityHarness, FAMILY, GoogleBuilder};
 use nanocode::pi::PiBuilder;
 use nanocode::{
     ClaudeHarness, ClaudeModel, CodexHarness, Model, ModelSelection, Nanocode, OpenAi, Runner,
@@ -639,8 +639,10 @@ impl ModelClients {
     }
 
     pub fn parse_model(&self, value: &str) -> Result<ModelSelection> {
-        if value.trim().eq_ignore_ascii_case(DEFAULT_MODEL) {
-            return Ok(AntigravityHarness::selection(DEFAULT_MODEL));
+        let trimmed = value.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("gemini-") {
+            return Ok(AntigravityHarness::selection(lower));
         }
         let listed = self.listed_model(value);
         let decided = self.codex_models().is_none_or(|served| served.is_ok())
