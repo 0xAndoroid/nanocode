@@ -150,6 +150,11 @@ pub(super) enum Command {
         question: String,
         result: oneshot::Sender<Result<nanocode_agent_core::SideAnswer>>,
     },
+    GenerateTitle {
+        content: String,
+        model: Model,
+        result: oneshot::Sender<Result<Option<String>>>,
+    },
     Shutdown,
 }
 

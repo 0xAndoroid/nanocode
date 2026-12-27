@@ -686,16 +686,23 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn identified_steer_accepted(
         &self,
         message_id: String,
+        identity_json: String,
         input_json: String,
     ) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
-            let identity = canonical_json(&input_json)?;
-            Ok(self
-                .scratch
-                .lock()
-                .expect("scratch lock")
-                .steer_receipt(&message_id, &identity)
-                == SteerReceiptStatus::Accepted)
+            match self
+                .steer_receipt(message_id.clone(), identity_json, input_json)
+                .await?
+            {
+                SteerReceiptStatus::Accepted => Ok(true),
+                SteerReceiptStatus::Different => {
+                    Err(agent_error(Error::SteerConflict { message_id }))
+                }
+                SteerReceiptStatus::Withdrawn => {
+                    Err(agent_error(Error::SteerWithdrawn { message_id }))
+                }
+                SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown => Ok(false),
+            }
         })
     }
 
@@ -725,6 +732,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn steer_receipt(
         &self,
         message_id: String,
+        _identity_json: String,
         input_json: String,
     ) -> PolicyFuture<'_, SteerReceiptStatus> {
         Box::pin(async move {
@@ -761,12 +769,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         id: String,
         message_id: Option<String>,
         after: u32,
-        identity_json: String,
+        _identity_json: String,
         input_json: String,
     ) -> PolicyFuture<'_, Option<u32>> {
         Box::pin(async move {
             let input = raw_input(&input_json)?;
-            let identity = canonical_json(&identity_json)?;
+            let identity = canonical_json(&input_json)?;
             let accepted = self
                 .scratch
                 .lock()
@@ -790,8 +798,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     ) -> PolicyFuture<'_, Vec<Option<(u32, u32)>>> {
         Box::pin(async move {
             let mut prepared = Vec::with_capacity(steers.len());
-            for (message_id, identity_json, input_json) in steers {
-                let identity = canonical_json(&identity_json)?;
+            for (message_id, _identity_json, input_json) in steers {
+                let identity = canonical_json(&input_json)?;
                 let input = raw_input(&input_json)?;
                 let folded = held_steer(&self.facts, &message_id).await?;
                 prepared.push((message_id, identity, input_json, input, folded));

@@ -186,7 +186,7 @@ fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
     url.query().unwrap_or_default().as_bytes().to_vec()
 }
 
-async fn post(url: Url, pairs: &[(&str, &str)]) -> Result<(u16, String), TempoIdError> {
+pub(crate) async fn post(url: Url, pairs: &[(&str, &str)]) -> Result<(u16, String), TempoIdError> {
     let response = nanocode_http::client()
         .post(url)
         .header(

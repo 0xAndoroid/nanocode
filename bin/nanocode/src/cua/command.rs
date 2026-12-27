@@ -50,6 +50,11 @@ pub(super) fn cua(
                         }
                     );
                 }
+                if browsers.iter().any(browser::Browser::extension_loaded) {
+                    println!(
+                        "Reload the nanocode extension in chrome://extensions to apply updates."
+                    );
+                }
                 if browsers.iter().any(|browser| !browser.extension_loaded()) {
                     println!(
                         "
@@ -98,7 +103,15 @@ Its ID is {}.",
                         }
                     );
                 }
-                println!("browser socket: {}", browser_socket(&home).display());
+                let socket = browser_socket(&home);
+                println!("browser hosts: {}", browser::host_dir(&socket).display());
+                for host in browser::connected(&socket)? {
+                    println!(
+                        "connected: {} (extension {})",
+                        host["browser"]["name"].as_str().unwrap_or("unknown"),
+                        host["extension"].as_str().unwrap_or("unknown"),
+                    );
+                }
             }
             #[cfg(target_os = "macos")]
             CuaCommand::DriverMcp => nanocode_computer::embedded::serve_stdio().await?,

@@ -1,7 +1,9 @@
 use crate::path::{home_dir, resolve_to_cwd};
 use nanocode_process_contracts::{FileHost, SessionContext};
 use serde_json::Value;
+use std::ops::Range;
 use std::path::Path;
+use std::str::CharIndices;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditItem {
@@ -74,40 +76,27 @@ pub fn normalize_for_fuzzy_match(text: &str) -> String {
     lines.join("\n")
 }
 
-struct FuzzyMatchResult {
-    found: bool,
-    index: usize,
-    match_length: usize,
-    used_fuzzy: bool,
-}
-
-fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatchResult {
-    if let Some(exact_index) = content.find(old_text) {
-        return FuzzyMatchResult {
-            found: true,
-            index: exact_index,
-            match_length: old_text.len(),
-            used_fuzzy: false,
+fn original_span(
+    source: &mut CharIndices<'_>,
+    view: &mut CharIndices<'_>,
+    span: Range<usize>,
+) -> Option<Range<usize>> {
+    let mut start = None;
+    while view.offset() < span.end {
+        let (index, ch) = view.next()?;
+        let (offset, original) = if ch == '\n' {
+            source.find(|(_, c)| matches!(c, '\r' | '\n'))?
+        } else {
+            source.next()?
         };
+        if original == '\r' && source.as_str().starts_with('\n') {
+            source.next()?;
+        }
+        if index == span.start {
+            start = Some(offset);
+        }
     }
-
-    let fuzzy_content = normalize_for_fuzzy_match(content);
-    let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
-    if let Some(fuzzy_index) = fuzzy_content.find(&fuzzy_old_text) {
-        return FuzzyMatchResult {
-            found: true,
-            index: fuzzy_index,
-            match_length: fuzzy_old_text.len(),
-            used_fuzzy: true,
-        };
-    }
-
-    FuzzyMatchResult {
-        found: false,
-        index: 0,
-        match_length: 0,
-        used_fuzzy: false,
-    }
+    Some(start?..source.offset())
 }
 
 fn count_occurrences(haystack: &str, needle: &str) -> usize {
@@ -229,18 +218,15 @@ fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -
 
     struct MatchedEdit {
         edit_index: usize,
-        match_index: usize,
-        match_length: usize,
+        span: Range<usize>,
         new_text: String,
     }
 
-    let mut base_content = normalized_content.clone();
-    let mut use_fuzzy_base = false;
     let mut matched: Vec<MatchedEdit> = Vec::with_capacity(edits.len());
 
     for (index, edit) in edits.iter().enumerate() {
         let normalized_old = normalize_to_lf(&edit.old_text);
-        let normalized_new = normalize_to_lf(&edit.new_text);
+        let new_text = restore_line_endings(&normalize_to_lf(&edit.new_text), original_ending);
 
         if normalized_old.is_empty() {
             return Err(if edits.len() == 1 {
@@ -250,53 +236,9 @@ fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -
             });
         }
 
-        if edit.replace_all {
-            let exact_indices: Vec<usize> = normalized_content
-                .match_indices(&normalized_old)
-                .map(|(pos, _)| pos)
-                .collect();
-            if !exact_indices.is_empty() {
-                for pos in exact_indices {
-                    matched.push(MatchedEdit {
-                        edit_index: index,
-                        match_index: pos,
-                        match_length: normalized_old.len(),
-                        new_text: normalized_new.clone(),
-                    });
-                }
-            } else {
-                let fuzzy_old = normalize_for_fuzzy_match(&normalized_old);
-                let fuzzy_indices: Vec<usize> = if fuzzy_old.is_empty() {
-                    Vec::new()
-                } else {
-                    fuzzy_content
-                        .match_indices(&fuzzy_old)
-                        .map(|(pos, _)| pos)
-                        .collect()
-                };
-                if fuzzy_indices.is_empty() {
-                    return Err(if edits.len() == 1 {
-                        format!("Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines.")
-                    } else {
-                        format!("Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines.")
-                    });
-                }
-                use_fuzzy_base = true;
-                for pos in fuzzy_indices {
-                    matched.push(MatchedEdit {
-                        edit_index: index,
-                        match_index: pos,
-                        match_length: fuzzy_old.len(),
-                        new_text: normalized_new.clone(),
-                    });
-                }
-            }
-            continue;
-        }
-
         let fuzzy_old = normalize_for_fuzzy_match(&normalized_old);
         let occurrences = count_occurrences(&fuzzy_content, &fuzzy_old);
-        if occurrences > 1 {
+        if !edit.replace_all && occurrences > 1 {
             return Err(if edits.len() == 1 {
                 format!("Found {occurrences} occurrences of the text in {path}. The text must be unique. Please provide more context to make it unique.")
             } else {
@@ -304,8 +246,13 @@ fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -
             });
         }
 
-        let found = fuzzy_find_text(&normalized_content, &normalized_old);
-        if !found.found {
+        let mut view = &normalized_content;
+        let mut matches = view.match_indices(&normalized_old).peekable();
+        if matches.peek().is_none() && !fuzzy_old.is_empty() {
+            view = &fuzzy_content;
+            matches = view.match_indices(&fuzzy_old).peekable();
+        }
+        if matches.peek().is_none() {
             return Err(if edits.len() == 1 {
                 format!("Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines.")
             } else {
@@ -313,67 +260,31 @@ fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -
             });
         }
 
-        if found.used_fuzzy {
-            use_fuzzy_base = true;
-        }
-        matched.push(MatchedEdit {
-            edit_index: index,
-            match_index: found.index,
-            match_length: found.match_length,
-            new_text: normalized_new,
-        });
-    }
-
-    if use_fuzzy_base {
-        base_content = fuzzy_content;
-        matched.clear();
-        for (index, edit) in edits.iter().enumerate() {
-            let normalized_old = normalize_to_lf(&edit.old_text);
-            let normalized_new = normalize_to_lf(&edit.new_text);
-            let fuzzy_old = normalize_for_fuzzy_match(&normalized_old);
-            if edit.replace_all {
-                let fuzzy_indices: Vec<usize> = if fuzzy_old.is_empty() {
-                    Vec::new()
-                } else {
-                    base_content
-                        .match_indices(&fuzzy_old)
-                        .map(|(pos, _)| pos)
-                        .collect()
-                };
-                if fuzzy_indices.is_empty() {
-                    return Err(format!(
-                        "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
-                    ));
-                }
-                for pos in fuzzy_indices {
-                    matched.push(MatchedEdit {
-                        edit_index: index,
-                        match_index: pos,
-                        match_length: fuzzy_old.len(),
-                        new_text: normalized_new.clone(),
-                    });
-                }
-            } else {
-                let Some(pos) = base_content.find(&fuzzy_old) else {
-                    return Err(format!(
-                        "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
-                    ));
-                };
-                matched.push(MatchedEdit {
-                    edit_index: index,
-                    match_index: pos,
-                    match_length: fuzzy_old.len(),
-                    new_text: normalized_new,
-                });
+        let identical = content == view;
+        let mut source = content.char_indices();
+        let mut chars = view.char_indices();
+        for (start, text) in matches {
+            let mut span = start..start + text.len();
+            if !identical {
+                span = original_span(&mut source, &mut chars, span)
+                    .ok_or_else(|| format!("Invalid edit boundary in {path}."))?;
+            }
+            matched.push(MatchedEdit {
+                edit_index: index,
+                span,
+                new_text: new_text.clone(),
+            });
+            if !edit.replace_all {
+                break;
             }
         }
     }
 
-    matched.sort_by_key(|entry| entry.match_index);
+    matched.sort_by_key(|entry| entry.span.start);
     for pair in matched.windows(2) {
         let prev = &pair[0];
         let next = &pair[1];
-        if prev.match_index + prev.match_length > next.match_index {
+        if prev.span.end > next.span.start {
             return Err(format!(
                 "edits[{}] and edits[{}] overlap in {path}. Merge them into one edit or target disjoint regions.",
                 prev.edit_index, next.edit_index
@@ -381,15 +292,15 @@ fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -
         }
     }
 
-    let mut updated = base_content.clone();
+    let mut updated = raw_content.to_owned();
     for entry in matched.iter().rev() {
         updated.replace_range(
-            entry.match_index..entry.match_index + entry.match_length,
+            bom.len() + entry.span.start..bom.len() + entry.span.end,
             &entry.new_text,
         );
     }
 
-    if updated == base_content {
+    if updated == raw_content {
         return Err(if edits.len() == 1 {
             format!("No changes made to {path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.")
         } else {
@@ -397,8 +308,7 @@ fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -
         });
     }
 
-    let final_content = format!("{bom}{}", restore_line_endings(&updated, original_ending));
-    Ok(final_content)
+    Ok(updated)
 }
 
 pub async fn run(

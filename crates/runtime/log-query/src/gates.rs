@@ -1,4 +1,4 @@
-use nanocode_durability_core::{SqlDialect, StoreError, StoreFuture};
+use nanocode_durability_core::{SqlDialect, StateSummary, StoreError, StoreFuture};
 use nanocode_gatelog::{
     Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, GateStore, Hash, Head, INLINE_MAX,
     InputClass, LiveSink, Outcome, Session, Status, Tip, ValueKind, chunk_body, decode,
@@ -12,6 +12,7 @@ use nanocode_log_query::{
 };
 use nanocode_sync::Atom;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
@@ -233,6 +234,22 @@ impl Default for SessionCache {
 }
 
 impl SessionCache {
+    fn first_at_ms(&self, summary: Option<&StateSummary>) -> Result<i64, LogQueryError> {
+        #[derive(serde::Deserialize)]
+        struct Created {
+            #[serde(default)]
+            created_at_ms: i64,
+        }
+
+        if self.first_at == 0
+            && let Some(row) = summary
+        {
+            let created: Created = serde_json::from_str(&row.value).map_err(decoded)?;
+            return Ok(created.created_at_ms);
+        }
+        Ok(self.first_at)
+    }
+
     fn record_checkpoint(&mut self, seq: u64, at_ms: i64) {
         let last = self.checkpoints.last();
         if seq.saturating_sub(last.map_or(0, |ckpt| ckpt.seq)) < WINDOW_GATES {
@@ -275,9 +292,15 @@ impl SessionCache {
 }
 
 #[derive(Clone)]
+enum Catalog {
+    Explicit(Arc<dyn GateSessions>),
+    Recorded(fn(&str) -> Option<Arc<dyn Extract>>),
+}
+
+#[derive(Clone)]
 pub struct GateLogIndex<C = DefaultClassifier> {
     store: SharedGateStore,
-    sessions: Arc<dyn GateSessions>,
+    sessions: Catalog,
     classifier: Arc<C>,
     extracts: Option<Arc<dyn GateExtracts>>,
     cache: Arc<Atom<BTreeMap<String, Arc<SessionCache>>>>,
@@ -286,6 +309,15 @@ pub struct GateLogIndex<C = DefaultClassifier> {
 impl GateLogIndex<DefaultClassifier> {
     #[must_use]
     pub fn new(store: SharedGateStore, sessions: Arc<dyn GateSessions>) -> Self {
+        Self::from_catalog(store, Catalog::Explicit(sessions))
+    }
+
+    #[must_use]
+    pub fn recorded(store: SharedGateStore, extract: fn(&str) -> Option<Arc<dyn Extract>>) -> Self {
+        Self::from_catalog(store, Catalog::Recorded(extract))
+    }
+
+    fn from_catalog(store: SharedGateStore, sessions: Catalog) -> Self {
         Self {
             store,
             sessions,
@@ -317,13 +349,44 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
         self
     }
 
+    async fn records(&self) -> Result<Vec<(String, Option<StateSummary>)>, LogQueryError> {
+        match &self.sessions {
+            Catalog::Explicit(sessions) => Ok(sessions
+                .sessions()
+                .await?
+                .into_iter()
+                .map(|id| (id, None))
+                .collect()),
+            Catalog::Recorded(_) => self
+                .store
+                .records()
+                .await?
+                .into_iter()
+                .map(|(id, body)| {
+                    let summary = serde_json::from_slice(&body).map_err(decoded)?;
+                    Ok((id, summary))
+                })
+                .collect(),
+        }
+    }
+
+    fn extract(&self, id: &str, summary: Option<&StateSummary>) -> Option<Arc<dyn Extract>> {
+        self.extracts
+            .as_ref()
+            .and_then(|extracts| extracts.extract(id))
+            .or_else(|| match self.sessions {
+                Catalog::Recorded(resolve) => resolve(summary?.attributes.get("family")?),
+                Catalog::Explicit(_) => None,
+            })
+    }
+
     pub async fn refresh(&self) -> Result<GateRefresh, LogQueryError> {
-        let ids = self.sessions.sessions().await?;
+        let records = self.records().await?;
         let mut stats = GateRefresh {
-            sessions: ids.len() as u64,
+            sessions: records.len() as u64,
             ..GateRefresh::default()
         };
-        let listed: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        let listed: BTreeSet<&str> = records.iter().map(|(id, _)| id.as_str()).collect();
         let known = self.cache.get();
         let removed: Vec<String> = known
             .keys()
@@ -337,8 +400,9 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
                 }
             });
         }
-        for id in &ids {
-            if let Some((_, delta)) = self.refresh_session(id).await?
+        for (id, summary) in &records {
+            let extract = self.extract(id, summary.as_ref());
+            if let Some((_, delta)) = self.refresh_session(id, extract.as_deref()).await?
                 && delta.folded
             {
                 stats.folded += 1;
@@ -353,6 +417,7 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
     async fn refresh_session(
         &self,
         id: &str,
+        extract: Option<&dyn Extract>,
     ) -> Result<Option<(Arc<SessionCache>, SessionDeltaStats)>, LogQueryError> {
         let session = Session::new(id);
         let tip = self.store.tip(&session).await?;
@@ -371,10 +436,6 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
         {
             return Ok(Some((Arc::clone(cached), SessionDeltaStats::default())));
         }
-        let extract = self
-            .extracts
-            .as_ref()
-            .and_then(|extracts| extracts.extract(id));
         let can_delta = prev.as_ref().is_some_and(|cached| {
             cached.last_seq > 0
                 && now.head.root == cached.root
@@ -386,7 +447,7 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
         {
             let mut next = (**cached).clone();
             let after = cached.last_seq;
-            let mut sink = SummarySink::new(session.key(), &mut next, extract.as_deref());
+            let mut sink = SummarySink::new(session.key(), &mut next, extract);
             match self.store.live_after(&session, after, &mut sink).await {
                 Ok(head)
                     if head.root == cached.root
@@ -397,7 +458,7 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
                 }
                 Ok(_) => {
                     let mut fresh = SessionCache::default();
-                    let mut full = SummarySink::new(session.key(), &mut fresh, extract.as_deref());
+                    let mut full = SummarySink::new(session.key(), &mut fresh, extract);
                     match self.store.live(&session, &mut full).await {
                         Ok(head) => {
                             let delta_stats = full.finish(head, now);
@@ -410,7 +471,7 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
                 Err(StoreError::NotCommitted(_)) => return Ok(None),
                 Err(_) => {
                     let mut fresh = SessionCache::default();
-                    let mut full = SummarySink::new(session.key(), &mut fresh, extract.as_deref());
+                    let mut full = SummarySink::new(session.key(), &mut fresh, extract);
                     match self.store.live(&session, &mut full).await {
                         Ok(head) => {
                             let delta_stats = full.finish(head, now);
@@ -423,7 +484,7 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
             }
         } else {
             let mut fresh = SessionCache::default();
-            let mut full = SummarySink::new(session.key(), &mut fresh, extract.as_deref());
+            let mut full = SummarySink::new(session.key(), &mut fresh, extract);
             match self.store.live(&session, &mut full).await {
                 Ok(head) => {
                     let delta_stats = full.finish(head, now);
@@ -434,7 +495,7 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
             }
         };
         if next.tools.is_none()
-            && extract.is_none()
+            && !has_tool_names(extract)
             && next.template_tools.is_none()
             && let Some(digest) = next.template
             && let Some(body) = self.store.template(&digest).await?
@@ -570,7 +631,7 @@ impl<'a> SummarySink<'a> {
                         }
                         if let Some(Block::ToolUse { tool, input, .. }) = blocks.get(at)
                             && self.cache.tools.is_none()
-                            && self.extract.is_none()
+                            && !has_tool_names(self.extract)
                         {
                             self.cache.observed.insert((*tool, argument_keys(input)));
                         }
@@ -647,7 +708,7 @@ impl<C: ScopeClassifier + 'static> LogSource for GateLogIndex<C> {
     ) -> StoreFuture<'a, Result<(), LogQueryError>> {
         Box::pin(async move {
             let visibility = Visibility::of(setup);
-            for id in self.sessions.sessions().await? {
+            for (id, summary) in self.records().await? {
                 if scan.scope.as_deref().is_some_and(|wanted| wanted != id) {
                     continue;
                 }
@@ -656,13 +717,26 @@ impl<C: ScopeClassifier + 'static> LogSource for GateLogIndex<C> {
                 if !visibility.allows(&meta.tenant, &meta.kind, excluded) {
                     continue;
                 }
-                let Some((cached, _)) = self.refresh_session(&id).await? else {
+                let record = summary.as_ref();
+                let extract = self.extract(&id, record);
+                let Some((cached, _)) = self.refresh_session(&id, extract.as_deref()).await? else {
                     continue;
+                };
+                let attribute = |key: &str| {
+                    record
+                        .and_then(|row| row.attributes.get(key))
+                        .map(String::as_str)
+                };
+                let updated_at = match record {
+                    Some(row) => cached
+                        .updated_at
+                        .max(i64::try_from(row.updated_at_ms).map_err(decoded)?),
+                    None => cached.updated_at,
                 };
                 match scan.table {
                     LogTable::Scopes => {
                         let excluded_str = if excluded { "true" } else { "false" };
-                        let updated = IntBuf::from_i64(cached.updated_at);
+                        let updated = IntBuf::from_i64(updated_at);
                         let cells = [
                             Some(id.as_str()),
                             Some(meta.tenant.as_str()),
@@ -678,17 +752,21 @@ impl<C: ScopeClassifier + 'static> LogSource for GateLogIndex<C> {
                         let excluded_str = if excluded { "true" } else { "false" };
                         let turns = IntBuf::from_i64(cached.turn_count);
                         let events = IntBuf::from_i64(cached.event_count);
-                        let first = IntBuf::from_i64(cached.first_at);
-                        let updated = IntBuf::from_i64(cached.updated_at);
+                        let first = IntBuf::from_i64(cached.first_at_ms(record)?);
+                        let updated = IntBuf::from_i64(updated_at);
                         let cells = [
                             Some(id.as_str()),
                             Some(meta.tenant.as_str()),
                             Some(meta.kind.as_str()),
                             Some(excluded_str),
-                            None,
-                            Some(""),
-                            Some(""),
-                            Some(cached.model.as_str()),
+                            record.and_then(|row| row.parent.as_deref()),
+                            Some(
+                                record
+                                    .and_then(|row| row.title.as_deref())
+                                    .unwrap_or_default(),
+                            ),
+                            Some(attribute("family").unwrap_or_default()),
+                            Some(attribute("model").unwrap_or(&cached.model)),
                             Some(turns.as_str()),
                             Some(events.as_str()),
                             Some(first.as_str()),
@@ -699,10 +777,6 @@ impl<C: ScopeClassifier + 'static> LogSource for GateLogIndex<C> {
                         }
                     }
                     LogTable::Turns | LogTable::Events => {
-                        let extract = self
-                            .extracts
-                            .as_ref()
-                            .and_then(|extracts| extracts.extract(&id));
                         let session = Session::new(id.as_str());
                         let mut current = cached;
                         let mut retried = false;
@@ -723,7 +797,8 @@ impl<C: ScopeClassifier + 'static> LogSource for GateLogIndex<C> {
                                 Err(LogQueryError::Decode(msg))
                                     if !retried && tracked.emitted == 0 =>
                                 {
-                                    let Some((refreshed, _)) = self.refresh_session(&id).await?
+                                    let Some((refreshed, _)) =
+                                        self.refresh_session(&id, extract.as_deref()).await?
                                     else {
                                         break;
                                     };
@@ -755,7 +830,7 @@ impl<C: ScopeClassifier + 'static> LogSource for GateLogIndex<C> {
             }
             let visibility = Visibility::of(setup);
             let mut total: usize = 0;
-            for id in self.sessions.sessions().await? {
+            for (id, summary) in self.records().await? {
                 if scan.scope.as_deref().is_some_and(|wanted| wanted != id) {
                     continue;
                 }
@@ -764,7 +839,9 @@ impl<C: ScopeClassifier + 'static> LogSource for GateLogIndex<C> {
                 if !visibility.allows(&meta.tenant, &meta.kind, excluded) {
                     continue;
                 }
-                let Some((cached, _)) = self.refresh_session(&id).await? else {
+                let record = summary.as_ref();
+                let extract = self.extract(&id, record);
+                let Some((cached, _)) = self.refresh_session(&id, extract.as_deref()).await? else {
                     continue;
                 };
                 let count = match scan.table {
@@ -1378,6 +1455,12 @@ fn native_use(bytes: &[u8]) -> Option<(String, String, String)> {
     Some((id, name, input))
 }
 
+fn has_tool_names(extract: Option<&dyn Extract>) -> bool {
+    extract
+        .and_then(Extract::tools)
+        .is_some_and(|tools| !tools.is_empty())
+}
+
 fn is_tool_call(blocks: &[Block], at: usize, extract: Option<&dyn Extract>) -> bool {
     match blocks.get(at) {
         Some(Block::ToolUse { .. }) => true,
@@ -1881,8 +1964,8 @@ impl<'p> Pass<'p> {
                 Some(id),
             ),
         };
+        let turn = self.headers.entry(header).or_insert(turn).clone();
         self.current = turn.clone();
-        self.headers.insert(header, turn.clone());
         if turns {
             let prompt = class == InputClass::Prompt;
             let acc = self.turn(&turn);
@@ -1960,13 +2043,21 @@ impl<'p> Pass<'p> {
                 let mut text = String::new();
                 if need_model_text {
                     for block in blocks {
-                        if let Block::Text(part) = block
+                        let part = match block {
+                            Block::Text(text) => Some(Cow::Borrowed(text.as_str())),
+                            Block::Native(_) => self
+                                .extract
+                                .and_then(|extract| extract.text(block))
+                                .map(Cow::Owned),
+                            _ => None,
+                        };
+                        if let Some(part) = part
                             && !part.is_empty()
                         {
                             if !text.is_empty() {
-                                text.push(' ');
+                                append_bounded(&mut text, " ", MAX_TEXT_BYTES);
                             }
-                            append_bounded(&mut text, part, MAX_TEXT_BYTES);
+                            append_bounded(&mut text, &part, MAX_TEXT_BYTES);
                         }
                     }
                 }

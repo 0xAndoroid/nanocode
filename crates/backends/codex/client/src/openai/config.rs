@@ -105,6 +105,25 @@ impl PromptCacheTtl {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningSummary {
+    Auto,
+    Concise,
+    Detailed,
+}
+
+impl ReasoningSummary {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Concise => "concise",
+            Self::Detailed => "detailed",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ModelConfig {
     pub model: Model,
@@ -114,6 +133,8 @@ pub struct ModelConfig {
     pub auth: OpenAiAuth,
 
     pub reasoning_mode: ReasoningMode,
+
+    pub reasoning_summary: Option<ReasoningSummary>,
 
     pub thinking: Thinking,
 
@@ -192,6 +213,8 @@ pub struct ModelConfig {
     pub http_layer: Option<Arc<dyn nanocode_http::layer::Layer>>,
 
     pub responses_gateway: Option<Arc<crate::client::transport::ResponsesGateway>>,
+
+    pub custom_model_function_tools: bool,
 
     pub system_prompt: Option<Arc<str>>,
 
@@ -275,6 +298,13 @@ impl ModelConfig {
             && !self.auth.is_gateway_managed()
             && self.responses_gateway.is_none()
             && self.chat_gateway.is_none()
+    }
+
+    pub(crate) fn sends_custom_tools_as_functions(&self, model: Model) -> bool {
+        self.responses_gateway.as_deref().map_or(
+            self.custom_model_function_tools && model.is_custom(),
+            |gateway| gateway.sends_custom_tools_as_functions(model),
+        )
     }
 
     #[doc(hidden)]
@@ -473,6 +503,7 @@ impl ModelConfig {
             model_id_prefix: None,
             auth: OpenAiAuth::api_key(String::new()),
             reasoning_mode: ReasoningMode::default(),
+            reasoning_summary: None,
             thinking: Thinking::default(),
             thinking_explicit: false,
             service_tier: ServiceTier::Standard,
@@ -511,6 +542,7 @@ impl ModelConfig {
             #[cfg(not(target_family = "wasm"))]
             http_layer: None,
             responses_gateway: None,
+            custom_model_function_tools: false,
             system_prompt: None,
             model_system_prompts: Vec::new(),
             model_cyber_access_programs: Vec::new(),

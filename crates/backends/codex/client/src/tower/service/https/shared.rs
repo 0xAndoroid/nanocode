@@ -231,7 +231,7 @@ async fn run_once(
                 reported_service_tier,
             } = stream::receive(
                 &mut stream::Primed::new(buffered, &mut response),
-                request.freeform_calls(service.config.responses_gateway.as_deref()),
+                request.freeform_calls(&service.config),
                 stream::StreamContext {
                     transport,
                     observer: &request.observer,

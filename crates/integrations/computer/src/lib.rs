@@ -2,6 +2,8 @@
 
 pub mod ax_diff;
 mod backend;
+#[cfg(unix)]
+mod browser_repl;
 #[cfg(target_os = "macos")]
 pub mod bundle;
 #[cfg(target_os = "macos")]

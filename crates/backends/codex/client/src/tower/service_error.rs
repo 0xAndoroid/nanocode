@@ -39,6 +39,9 @@ impl ResponsesServiceError {
         self.first_event = first_event;
         self.connection_renewal = first_event
             && self
+                .retry_advice
+                .is_some_and(|advice| advice.server_delay.is_none())
+            && self
                 .responses_error()
                 .is_some_and(ResponsesError::is_connection_expired);
         self

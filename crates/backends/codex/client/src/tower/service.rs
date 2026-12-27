@@ -124,6 +124,23 @@ impl ConnectionState {
         self.next_purpose = purpose;
     }
 
+    fn invalidate_after_failure(
+        &mut self,
+        kind: ResponsesAttemptKind,
+        transport: ResponsesTransport,
+        failure: &ResponsesServiceError,
+    ) {
+        if matches!(kind, ResponsesAttemptKind::Warmup) {
+            self.invalidate(ConnectionPurpose::WarmupFallback);
+        } else if failure.retry_advice.is_some()
+            || (matches!(transport, ResponsesTransport::WebSocket)
+                && failure.is_checkpoint_missing()
+                && !crate::sim::mutated(crate::sim::Mutation::CheckpointMissingReusesSocket))
+        {
+            self.invalidate(ConnectionPurpose::Reconnect);
+        }
+    }
+
     fn cancel_in_flight(&mut self) {
         self.invalidate(ConnectionPurpose::Reconnect);
     }
@@ -330,6 +347,17 @@ impl ResponsesService {
         Retry::new(retry, service)
     }
 
+    #[doc(hidden)]
+    pub fn reconnects_after_failure_for_sim(
+        transport: ResponsesTransport,
+        error: ResponsesError,
+    ) -> bool {
+        let mut connection = ConnectionState::new();
+        let failure = ResponsesServiceError::responses(error, FailurePhase::Output, 1);
+        connection.invalidate_after_failure(ResponsesAttemptKind::Generation, transport, &failure);
+        matches!(connection.next_purpose, ConnectionPurpose::Reconnect)
+    }
+
     async fn run(
         &self,
         connection: &mut ConnectionState,
@@ -401,11 +429,7 @@ impl ResponsesService {
         nanocode_trace::Span::current().record("duration_ns", elapsed_ns(started_at));
         connection.capture_turn_state();
         if let Err(failure) = &result {
-            if matches!(request.kind, ResponsesAttemptKind::Warmup) {
-                connection.invalidate(ConnectionPurpose::WarmupFallback);
-            } else if failure.retry_advice.is_some() {
-                connection.invalidate(ConnectionPurpose::Reconnect);
-            }
+            connection.invalidate_after_failure(request.kind, transport, failure);
             let message = failure.source.to_string();
             request.observer.emit(
                 AgentEventKind::ModelAttemptFailed,
@@ -417,7 +441,10 @@ impl ResponsesService {
                     duration_ns: elapsed_ns(started_at),
                     failure_phase: failure.phase,
                     error_class: failure.error_class(),
-                    retryable: failure.is_retryable() || failure.is_checkpoint_missing(),
+                    retryable: failure.is_retryable()
+                        || failure
+                            .responses_error()
+                            .is_some_and(ResponsesError::can_recover_checkpoint),
                     connection_generation: failure.connection_generation,
                     error: &message,
                 },
@@ -551,7 +578,7 @@ impl ResponsesService {
                     reported_service_tier,
                 } = stream::receive(
                     &mut stream::Primed::new(buffered, socket),
-                    request.freeform_calls(self.config.responses_gateway.as_deref()),
+                    request.freeform_calls(&self.config),
                     stream::StreamContext {
                         transport: ResponsesTransport::WebSocket.as_str(),
                         observer: &request.observer,
@@ -1518,7 +1545,11 @@ impl ResponsesService {
                     {
                         if matches!(
                             error.responses_error(),
-                            Some(ResponsesError::HandshakeRejected { status: 426, .. })
+                            Some(ResponsesError::HandshakeRejected {
+                                status: 426,
+                                should_retry: None | Some(true),
+                                ..
+                            })
                         ) && request.activate_https_fallback()
                         {
                             nanocode_trace::warn!(

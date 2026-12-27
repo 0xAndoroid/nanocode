@@ -20,11 +20,11 @@ nanocode-sys.workspace = true
 nanocode-tool-contracts.workspace = true
 serde_json.workspace = true
 nanocode-executor.workspace = true
+nanocode-types.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nanocode-mcp.workspace = true
 nanocode-sys.workspace = true
-nanocode-types.workspace = true
 
 [lints.rust]
 unsafe_code = "deny"

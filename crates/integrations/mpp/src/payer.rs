@@ -7,6 +7,7 @@ use nanocode_tempo::Address;
 use super::charge::{self, AutoswapConfig};
 use super::error::Fault;
 use super::events::Events;
+use super::keys::KeySigner;
 use super::keys::{Accounts, AuthorizationReservation};
 use super::protocol::{
     self, Challenge, Credential, INTENT_CHARGE, INTENT_SESSION, METHOD_NAME, Receipt,
@@ -15,7 +16,6 @@ use super::provider::{ManagementTransport, PaymentContext, PaymentEventFuture, P
 use super::rpc::Rpc;
 use super::session::SessionProvider;
 use super::session::channel::resolve_chain_id;
-use super::signing::{KeychainVersion, TempoSigningMode};
 use super::store::ChannelStore;
 
 mod paying;
@@ -41,6 +41,7 @@ struct SessionSettings {
 #[derive(Clone)]
 pub struct Payer {
     accounts: Accounts,
+    voucher: Option<KeySigner>,
     autoswap: Option<AutoswapConfig>,
     preferred_currency: Option<Address>,
     expected_chain_id: Option<u64>,
@@ -63,8 +64,21 @@ impl Payer {
         let accounts = Accounts::from_default_store().map_err(|error| {
             Fault::Config(format!("failed to read the Tempo ID sign-in: {error}"))
         })?;
-        Ok(Self {
+        Ok(Self::new(accounts, None))
+    }
+
+    pub fn from_wallet(wallet: &super::wallet::Wallet) -> Result<Self, Fault> {
+        let key = wallet.signer()?;
+        Ok(Self::new(
+            Accounts::from_access_key(key),
+            Some(wallet.voucher()),
+        ))
+    }
+
+    fn new(accounts: Accounts, voucher: Option<KeySigner>) -> Self {
+        Self {
             accounts,
+            voucher,
             autoswap: None,
             preferred_currency: None,
             expected_chain_id: None,
@@ -73,7 +87,7 @@ impl Payer {
             session: None,
             settings: SessionSettings::default(),
             rpcs: Arc::default(),
-        })
+        }
     }
 
     pub const fn with_expected_chain_id(mut self, chain_id: u64) -> Self {
@@ -141,17 +155,11 @@ impl Payer {
             .map_err(|error| {
                 Fault::Config(format!("failed to select a Tempo ID session key: {error}"))
             })?;
-        let account = key.account();
-        let access_key = key.address();
-        let key_authorization = key.key_authorization().cloned().map(Box::new);
+        let mode = key.mode();
         let rpc_url = charge::settlement_rpc_url(chain_id)?;
         let mut provider = SessionProvider::new(key, rpc_url.as_str())?
-            .with_signing_mode(TempoSigningMode::Keychain {
-                wallet: account,
-                key_authorization,
-                version: KeychainVersion::V2,
-            })
-            .with_authorized_signer(access_key)
+            .with_signing_mode(mode)
+            .with_voucher_key(self.voucher.clone())
             .with_channel_store(store);
         if let Some(config) = &self.autoswap {
             provider = provider.with_autoswap(config.clone());

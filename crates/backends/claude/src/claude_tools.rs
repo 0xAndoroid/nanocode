@@ -208,16 +208,18 @@ fn hold_hand_jobs(
         .agent_bound(move |_, steer| {
             bound.set(Some(Arc::clone(steer)));
         })
-        .turn_hold(move |steered| {
+        .turn_hold(move |mut steered| {
             let runtime = Arc::clone(&runtime);
             let session_id = Arc::clone(&session_id);
             let steer = Option::clone(&steer.get());
             let watches = Arc::clone(&watches);
             async move {
+                let steerable = subagent_hold
+                    || !crate::sim::mutated(crate::sim::Mutation::HeadlessHandHoldIgnoresSteer);
                 let mut errors = 0_u32;
                 loop {
                     let mut wait = watches.left().map_or(wait, |left| left.min(wait));
-                    if subagent_hold {
+                    if steerable {
                         wait = wait.min(HELD_POLL);
                     }
                     let jobs = match runtime.hand_notices(&session_id, wait).await {
@@ -246,17 +248,17 @@ fn hold_hand_jobs(
                         false => None,
                     };
                     if notices.is_empty() && prompt.is_none() {
-                        if subagent_hold && steered.has_changed().unwrap_or(true) {
+                        if steerable && steered.has_changed().unwrap_or(true) {
                             return;
                         }
                         if jobs.busy {
                             continue;
                         }
                         match watches.left() {
-                            Some(left) => {
-                                nanocode_platform::sleep(left).await;
-                                continue;
-                            }
+                            Some(left) => nanocode_sync::select! {
+                                _ = steered.changed(), if steerable => { return; },
+                                () = nanocode_platform::sleep(left) => { continue; },
+                            },
                             None => return,
                         }
                     }

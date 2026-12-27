@@ -127,6 +127,14 @@ pub enum Mutation {
     QueuedPromptWritten,
     EndLeavesSteerUnsettled,
     CancelBindsRetiredSteers,
+    ToolResultPartsDropped,
+    ToolResultBase64Kept,
+    NestedToolResultBase64Kept,
+    ProviderImageExposed,
+    UnsentCellMoved,
+    UnsentCellAnyOutcome,
+    ModelCallSpanMissing,
+    SubscriptionHarnessResetSkipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

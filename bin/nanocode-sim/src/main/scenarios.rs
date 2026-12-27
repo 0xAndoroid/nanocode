@@ -41,6 +41,7 @@ scenarios! {
     #[cfg(unix)]
     "egress" => Egress,
     "mpp" => Mpp,
+    "acp" => Acp,
     "sync" => Sync,
     "streams" => Streams,
     "cell_calls" => CellCalls,

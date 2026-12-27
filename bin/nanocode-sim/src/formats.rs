@@ -1,3 +1,4 @@
+mod archival;
 mod durable;
 mod golden;
 
@@ -5,9 +6,7 @@ pub(crate) use golden::{log_gates, shard_gates};
 
 use std::{ops::Range, path::Path, process::ExitCode};
 
-use nanocode_durability_core::{
-    EncodedPayload, JournalState, Transition, sim as durability_sim,
-};
+use nanocode_durability_core::{EncodedPayload, JournalState, Transition, sim as durability_sim};
 use nanocode_sync::block_on;
 use nanocode_turnlog::{Encoder, FormatError, Formats, Layout, Release, Written};
 
@@ -29,14 +28,20 @@ pub enum FormatsMutation {
     StateFormatForgotten,
     MigrationReordered,
     GateVersionForgotten,
+    ClaudeArchivalImageRefused,
+    ClaudeSeededHistoryRefused,
+    ArchivalPendingForgotten,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 7] = [
         Self::None,
         Self::StateFormatForgotten,
         Self::MigrationReordered,
         Self::GateVersionForgotten,
+        Self::ClaudeArchivalImageRefused,
+        Self::ClaudeSeededHistoryRefused,
+        Self::ArchivalPendingForgotten,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -51,6 +56,9 @@ impl FormatsMutation {
             Self::StateFormatForgotten => "state_format_forgotten",
             Self::MigrationReordered => "migration_reordered",
             Self::GateVersionForgotten => "gate_version_forgotten",
+            Self::ClaudeArchivalImageRefused => "claude_archival_image_refused",
+            Self::ClaudeSeededHistoryRefused => "claude_seeded_history_refused",
+            Self::ArchivalPendingForgotten => "archival_pending_forgotten",
         }
     }
 
@@ -64,9 +72,22 @@ impl FormatsMutation {
 
     const fn durability(self) -> durability_sim::Mutation {
         match self {
-            Self::None | Self::GateVersionForgotten => durability_sim::Mutation::None,
             Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
             Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
+            Self::ArchivalPendingForgotten => durability_sim::Mutation::ArchivalPendingForgotten,
+            _ => durability_sim::Mutation::None,
+        }
+    }
+
+    const fn claude(self) -> nanocode::claude::sim::Mutation {
+        match self {
+            Self::ClaudeArchivalImageRefused => {
+                nanocode::claude::sim::Mutation::ArchivalImageRefused
+            }
+            Self::ClaudeSeededHistoryRefused => {
+                nanocode::claude::sim::Mutation::SeededHistoryRefused
+            }
+            _ => nanocode::claude::sim::Mutation::None,
         }
     }
 
@@ -85,6 +106,7 @@ pub struct FormatsStats {
     pub durable_pages: u64,
     pub golden_fixtures: u64,
     pub golden_bytes: u64,
+    pub archival_histories: u64,
 }
 
 impl FormatsStats {
@@ -92,6 +114,7 @@ impl FormatsStats {
         self.seeds += other.seeds;
         self.golden_fixtures += other.golden_fixtures;
         self.golden_bytes += other.golden_bytes;
+        self.archival_histories += other.archival_histories;
         self.durable_operations += other.durable_operations;
         self.durable_pages += other.durable_pages;
     }
@@ -287,15 +310,18 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
     };
     durability_sim::mutate(mutation.durability());
     nanocode_gatelog::sim::mutate(mutation.gatelog());
+    nanocode::claude::sim::mutate(mutation.claude());
     let root = tidy::workspace_root();
     let checked = refusals()
         .and_then(|()| opt_ins())
         .and_then(|()| claude_state(&root))
         .and_then(|()| golden::check(&root, &mut stats))
         .and_then(|()| durable_state(&mut rng, &mut stats))
+        .and_then(|()| archival::check(seed, &mut stats))
         .map(|()| fnv(FNV_OFFSET, &stats.golden_bytes.to_le_bytes()));
     durability_sim::mutate(durability_sim::Mutation::None);
     nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::None);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     let (digest, wrong) = match checked {
         Ok(digest) => (fnv(digest, &seed.to_le_bytes()), None),
         Err(wrong) => (0, Some(wrong)),

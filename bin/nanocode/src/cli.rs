@@ -22,11 +22,14 @@ pub struct Cli {
 
 #[derive(Debug)]
 pub enum Command {
+    Acp(SessionArgs),
     Hand(HandArgs),
     Sessions(SessionsArgs),
     Log(LogArgs),
     Exec(SessionArgs),
-    Models,
+    Models {
+        all: bool,
+    },
     Resume {
         id: Option<String>,
     },
@@ -327,7 +330,7 @@ const SESSION: Group = Group::new(&[
         .long("model")
         .env("NANOCODE_MODEL")
         .help(
-            "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo ID account; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
+            "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo wallet; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
         ),
     Argument::value("harness", "HARNESS", Parser::Choice(&HARNESS_CHOICES))
         .long("harness")
@@ -587,7 +590,7 @@ const GATEWAY: Group = Group::named(
             .long("no-tempo-tools")
             .env("NANOCODE_NO_TEMPO_TOOLS")
             .help(
-                "Leave out the paid tools of the Tempo gateway (key-value store, buckets, compute) and Mercator, and the local proxy through which shell commands pay Tempo's services (*.mpp.tempo.xyz), the Tempo gateway and Mercator; every session has them by default and pays from your Tempo ID account (/login tempo, /fund) when one charges. A session whose environment sets its own HTTP(S)_PROXY, ALL_PROXY or CA bundle keeps those and gets no proxy",
+                "Leave out the paid tools of the Tempo gateway (key-value store, buckets, compute) and Mercator, and the local proxy through which shell commands pay Tempo's services (*.mpp.tempo.xyz), the Tempo gateway and Mercator; every session has them by default and pays from your Tempo wallet (/wallet fund) when one charges. A session whose environment sets its own HTTP(S)_PROXY, ALL_PROXY or CA bundle keeps those and gets no proxy",
             ),
         Argument::repeated("identity_issuer", "URL", Parser::Text)
             .long("identity-issuer")
@@ -943,12 +946,21 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             .about("List saved sessions (current workspace unless --all)")
             .groups(&[SESSIONS]),
         LOG,
+        arguments::Command::new("acp")
+            .about(
+                "Run an Agent Client Protocol (ACP) v1 JSON-RPC server over stdio backed by the persistent runtime and gate log",
+            )
+            .groups(&[SESSION, GATEWAY, GOOGLE, REMOTE]),
         arguments::Command::new("exec")
             .about(
                 "Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr",
             )
             .groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
-        arguments::Command::new("models").about("List models per harness with thinking levels and speed tiers"),
+        arguments::Command::new("models")
+            .about("List models per harness with thinking levels and speed tiers")
+            .groups(&[Group::new(&[Argument::flag("all")
+                .long("all")
+                .help("Include pay-per-token models available through Tempo ID")])]),
         arguments::Command::new("resume")
             .about("Resume a saved session by id or name; without one, pick one interactively")
             .groups(&[Group::named(
@@ -1001,11 +1013,14 @@ impl Cli {
 impl Command {
     fn from_matches(name: &str, matches: &Matches) -> Self {
         match name {
+            "acp" => Self::Acp(SessionArgs::from_matches(matches)),
             "hand" => Self::Hand(HandArgs::from_matches(matches)),
             "sessions" => Self::Sessions(SessionsArgs::from_matches(matches)),
             "log" => Self::Log(LogArgs::from_matches(matches)),
             "exec" => Self::Exec(SessionArgs::from_matches(matches)),
-            "models" => Self::Models,
+            "models" => Self::Models {
+                all: matches.flag("all"),
+            },
             "resume" => Self::Resume {
                 id: matches.text("id"),
             },
@@ -1129,6 +1144,13 @@ pub struct GatewayArgs {
 }
 
 impl SessionArgs {
+    pub(crate) fn effective_auth_mode(&self) -> AuthModeArg {
+        match (self.auth_mode.unwrap_or_default(), &self.account) {
+            (AuthModeArg::Auto, Some(_)) => AuthModeArg::Plan,
+            (mode, _) => mode,
+        }
+    }
+
     fn from_matches(matches: &Matches) -> Self {
         Self {
             prompt: matches.text("prompt"),

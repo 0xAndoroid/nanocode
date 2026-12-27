@@ -740,7 +740,9 @@ impl ModelRun {
     }
 
     async fn stop_open_calls(&mut self) -> Result<Vec<StoppedCall>> {
-        self.abandon_open_calls().await?;
+        if !crate::sim::mutated(crate::sim::Mutation::CancelLeavesToolUnsettled) {
+            self.abandon_open_calls().await?;
+        }
         let mut stopped = Vec::with_capacity(self.active_tool_calls.len());
         let mut terminated = std::mem::take(&mut self.terminated_cell_output);
         for call in std::mem::take(&mut self.active_tool_calls) {
@@ -765,6 +767,7 @@ impl ModelRun {
                     None,
                 )?;
             }
+            let dispatched = call.execution_started_at.load().is_some();
             self.finish_cancelled_tool_work(&call);
             let partial = match terminated
                 .iter()
@@ -776,7 +779,7 @@ impl ModelRun {
                 }
                 None => None,
             };
-            let output = self.emit_cancelled_tool_result(
+            let mut output = self.emit_cancelled_tool_result(
                 &call.call_id,
                 &call.name,
                 call.started_at,
@@ -785,9 +788,16 @@ impl ModelRun {
                 Some(&call.span),
                 partial.as_deref(),
             )?;
+            if dispatched && let ToolOutputBody::Text(text) = &mut output {
+                text.push('\n');
+                text.push_str(crate::model::CANCELLED_UNKNOWN);
+            }
             stopped.push(StoppedCall::Aborted {
-                item: tool_output(call.kind, call.call_id.clone(), &output),
                 call_id: call.call_id,
+                tool: call.name,
+                kind: call.kind,
+                output,
+                duration_ns: elapsed_ns(call.started_at),
             });
         }
         self.finish_active_tool_batch_wall();

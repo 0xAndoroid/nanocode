@@ -16,6 +16,8 @@ use nanocode_sync::{Slot, block_on};
 use super::{Invariant, Run, workload::Workload};
 use crate::rng::Rng;
 
+mod delta_predecessor;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
     DuplicateCommitted,
@@ -32,13 +34,14 @@ pub enum Mutation {
     DeltaWindowAsPrevious,
     DeltaKeyframeSkipped,
     DeltaCompactionChained,
+    DeltaUnboundedPredecessor,
     SpillUnprobed,
     TemplateDictUnshipped,
     RowsKept,
     UnansweredFlushRefused,
 }
 
-pub const ALL: [Mutation; 18] = [
+pub const ALL: [Mutation; 19] = [
     Mutation::DuplicateCommitted,
     Mutation::UncertainRetried,
     Mutation::LiveErrorMasked,
@@ -53,6 +56,7 @@ pub const ALL: [Mutation; 18] = [
     Mutation::DeltaWindowAsPrevious,
     Mutation::DeltaKeyframeSkipped,
     Mutation::DeltaCompactionChained,
+    Mutation::DeltaUnboundedPredecessor,
     Mutation::SpillUnprobed,
     Mutation::TemplateDictUnshipped,
     Mutation::RowsKept,
@@ -117,6 +121,7 @@ impl Mutation {
             | Self::DeltaWindowAsPrevious
             | Self::DeltaKeyframeSkipped
             | Self::DeltaCompactionChained
+            | Self::DeltaUnboundedPredecessor
             | Self::SpillUnprobed
             | Self::TemplateDictUnshipped => Invariant::D1,
             Self::ClaimUnchecked | Self::StaleClaimed => Invariant::D4,
@@ -136,6 +141,7 @@ impl Mutation {
             Self::DeltaCheckSkipped => gatelog::sim::Mutation::DeltaCheckSkipped,
             Self::DeltaKeyframeSkipped => gatelog::sim::Mutation::DeltaKeyframeSkipped,
             Self::DeltaCompactionChained => gatelog::sim::Mutation::DeltaCompactionChained,
+            Self::DeltaUnboundedPredecessor => gatelog::sim::Mutation::DeltaUnboundedPredecessor,
             Self::SpillUnprobed => gatelog::sim::Mutation::SpillUnprobed,
             Self::TemplateDictUnshipped => gatelog::sim::Mutation::TemplateDictUnshipped,
             Self::RowsKept => gatelog::sim::Mutation::CompactionRowsKept,
@@ -2155,6 +2161,12 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         }
     }
     if let Err(error) = block_on(check_at_risk_and_busy_dst(run)) {
+        run.fail(Invariant::D1, error);
+    }
+    if matches!(picked, None | Some(Mutation::DeltaUnboundedPredecessor))
+        && gatelog::formats::gate_deltas_written()
+        && let Err(error) = block_on(delta_predecessor::check(run.seed))
+    {
         run.fail(Invariant::D1, error);
     }
     gatelog::sim::mutate(gatelog::sim::Mutation::None);

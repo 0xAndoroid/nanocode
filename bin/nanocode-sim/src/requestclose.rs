@@ -1,3 +1,5 @@
+mod headless_hold;
+
 use std::{
     future::Future,
     ops::Range,
@@ -56,8 +58,10 @@ pub enum RequestCloseMutation {
     OwnedCancelCloses,
     CancelHoldKept,
     LatePassReplacesAnswer,
+    CompletionUsageDropped,
     HoldSubscribesFirst,
     CompletionPreemptsCell,
+    HeadlessHandHoldIgnoresSteer,
     AnswersUnread,
     UnloggedCancelIgnored,
     ResumeReplaysActive,
@@ -65,13 +69,15 @@ pub enum RequestCloseMutation {
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
+        Self::CompletionUsageDropped,
         Self::HoldSubscribesFirst,
         Self::CompletionPreemptsCell,
+        Self::HeadlessHandHoldIgnoresSteer,
         Self::AnswersUnread,
         Self::UnloggedCancelIgnored,
         Self::ResumeReplaysActive,
@@ -85,8 +91,10 @@ impl RequestCloseMutation {
             Self::OwnedCancelCloses => "owned_cancel_closes",
             Self::CancelHoldKept => SubagentMutation::CancelHoldKept.name(),
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
+            Self::CompletionUsageDropped => "completion_usage_dropped",
             Self::HoldSubscribesFirst => "hold_subscribes_first",
             Self::CompletionPreemptsCell => "completion_preempts_cell",
+            Self::HeadlessHandHoldIgnoresSteer => "headless_hand_hold_ignores_steer",
             Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
             Self::UnloggedCancelIgnored => "unlogged_cancel_ignored",
             Self::ResumeReplaysActive => "resume_replays_active",
@@ -105,12 +113,14 @@ impl RequestCloseMutation {
             Self::OwnedRequestHeld => inbox_sim::Mutation::OwnedRequestHeld,
             Self::OwnedCancelCloses => inbox_sim::Mutation::OwnedCancelCloses,
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
+            Self::CompletionUsageDropped => inbox_sim::Mutation::CompletionUsageDropped,
             Self::UnloggedCancelIgnored => inbox_sim::Mutation::UnloggedCancelIgnored,
             Self::ResumeReplaysActive => inbox_sim::Mutation::ResumeReplaysActive,
             Self::None
             | Self::CancelHoldKept
             | Self::HoldSubscribesFirst
             | Self::CompletionPreemptsCell
+            | Self::HeadlessHandHoldIgnoresSteer
             | Self::AnswersUnread
             | Self::CancelMarkUnread => inbox_sim::Mutation::None,
         });
@@ -119,10 +129,12 @@ impl RequestCloseMutation {
         } else {
             nanocode_agent::backend::sim::Mutation::None
         });
-        nanocode::claude::sim::mutate(match self {
-            Self::HoldSubscribesFirst => nanocode::claude::sim::Mutation::HoldSubscribesFirst,
-            Self::CompletionPreemptsCell => nanocode::claude::sim::Mutation::SteerPreemptsCell,
-            _ => nanocode::claude::sim::Mutation::None,
+        use nanocode::claude::sim::{Mutation, mutate};
+        mutate(match self {
+            Self::HoldSubscribesFirst => Mutation::HoldSubscribesFirst,
+            Self::HeadlessHandHoldIgnoresSteer => Mutation::HeadlessHandHoldIgnoresSteer,
+            Self::CompletionPreemptsCell => Mutation::SteerPreemptsCell,
+            _ => Mutation::None,
         });
         nanocode_gates::sim::mutate(if self == Self::AnswersUnread {
             nanocode_gates::sim::Mutation::AnswersUnread
@@ -379,6 +391,7 @@ struct Inbox {
     hang_finishing: AtomicBool,
     owns: AtomicBool,
     answer: Atom<Option<String>>,
+    input_tokens: AtomicU64,
     replayed: Atom<Vec<String>>,
     placed_after_close: AtomicU64,
 }
@@ -425,6 +438,12 @@ impl InboxHost for Inbox {
                             .pointer("/ok/message")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        self.input_tokens.store(
+                            body.pointer("/ok/usage/input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default(),
+                            Ordering::Release,
+                        );
                         self.answer.set(message);
                     }
                 }
@@ -1035,6 +1054,13 @@ fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
     let message = inbox.answer.read(Clone::clone).unwrap_or_default();
     let root_calls = wire.root_calls.get();
     let root_calls: &Vec<String> = &root_calls;
+    let input_tokens = inbox.input_tokens.load(Ordering::Acquire);
+    if case == Case::NoCrash && input_tokens != root_calls.len() as u64 {
+        run.wrong.push(format!(
+            "the parent used {} input tokens including completion passes, reported {input_tokens}",
+            root_calls.len()
+        ));
+    }
     let delivered = |result: &str| {
         root_calls
             .iter()
@@ -1164,6 +1190,26 @@ fn simulate(seed: u64) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    let clock = Clock::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    let (ended, hold) = crate::host::entered(seed, &clock, || {
+        epoch(
+            seed,
+            &clock,
+            "headless Bash hold",
+            headless_hold::run(Arc::clone(&calls)),
+        )
+    });
+    let calls = calls.load(Ordering::Acquire);
+    stats.cases += 1;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    match (ended, hold) {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => wrong.push(error),
+        (ended, _) => wrong.push(format!("headless Bash hold ended {ended:?}")),
+    }
     let mut check = |case, drop_receipts| {
         let (run, calls) = simulate_case(seed, case, drop_receipts);
         stats.cases += 1;

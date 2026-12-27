@@ -1,8 +1,8 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::durability_rt::facts::{
-    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
-    commit_fact_with, fold_facts,
+    Decision, EffectResult, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact,
+    PackSource, commit_fact_with, fold_facts,
 };
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_sync::{future, mpsc, oneshot};
@@ -634,6 +634,11 @@ impl ClaudeFacts {
         let build = move |fold: &ClaudeFold| {
             let cut = decided(facts_only, &turn, cut(fold))
                 .map_err(|error| FoldError::Encode(error.to_string()))?;
+            if fold.template().is_none()
+                && crate::sim::mutated(crate::sim::Mutation::CompactionWithoutTemplate)
+            {
+                return Ok(vec![cut, out.clone()]);
+            }
             Ok(vec![head.clone(), cut, out.clone()])
         };
         self.run(move |owner| {
@@ -801,6 +806,34 @@ impl ClaudeFacts {
     #[doc(hidden)]
     pub async fn commit(&self, fact: OwnedFact<super::ClaudeDecision>) -> Result<u64> {
         self.run(move |owner| Box::pin(owner.commit(fact))).await?
+    }
+
+    pub(crate) async fn settle_unknown(
+        &self,
+        id: &str,
+        output: Box<serde_json::value::RawValue>,
+    ) -> Result<()> {
+        let id = id.to_owned();
+        let decide = move |fold: &ClaudeFold| {
+            let Some(call) = fold.open_call(&id) else {
+                return Ok(None);
+            };
+            if !call.intended || call.output || fold.result(&id).is_some() {
+                return Ok(None);
+            }
+            let fact: OwnedFact<super::ClaudeDecision> = Fact::EffectResult(EffectResult {
+                call_id: id,
+                output,
+                duration_ns: None,
+                status: Some("unknown".to_owned()),
+                tool: Some(call.name.to_owned()),
+                structured_result: None,
+            });
+            Ok(Some(fact))
+        };
+        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+            .await?
+            .map(drop)
     }
 
     pub(crate) async fn refresh(&self) -> Result<()> {

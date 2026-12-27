@@ -341,6 +341,9 @@ pub(super) async fn begin_shutdown(
             Command::SideQuestion { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
+            Command::GenerateTitle { result, .. } => {
+                drop(result.send(Err(NanocodeError::AgentStopped)));
+            }
             Command::WithdrawSteer { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
@@ -828,6 +831,33 @@ pub(super) fn handle_idle_command(
         }
         Command::SideQuestion { question, result } => {
             spawn_side_question(latest, spawner, defaults, session_id, question, result);
+        }
+        Command::GenerateTitle {
+            content,
+            model,
+            result,
+        } => {
+            let config = ModelConfig::clone(&spawner.config);
+            let service_factory = spawner.service_factory.clone();
+            let provider_session_id = Arc::clone(&spawner.provider_session_id);
+            let task = crate::client::transport::layer::origin::Origin {
+                context: spawner.host_context.as_ref().map(Arc::clone),
+                session: Some(Arc::from(session_id)),
+            }
+            .scope(async move {
+                let outcome = crate::model::run::generate_title(
+                    config,
+                    &*service_factory,
+                    &provider_session_id,
+                    model,
+                    &content,
+                )
+                .await;
+                drop(result.send(outcome));
+            });
+            if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
+                nanocode_trace::warn!(target: "nanocode", %error, "session title could not start");
+            }
         }
         Command::WithdrawSteer { result, .. } => {
             drop(result.send(Ok(false)));

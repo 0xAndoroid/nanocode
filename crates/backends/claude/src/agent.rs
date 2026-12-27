@@ -8467,7 +8467,10 @@ impl State {
         usage: &mut Usage,
     ) -> Result<Option<(crate::MessageResponse, ContentBlock)>> {
         let mut template = request.template.clone();
-        template.compaction = Some(json!({"type":"summarize"}));
+        template.compaction = Some(match &request.instructions {
+            Some(instructions) => json!({"type":"summarize","instructions":instructions}),
+            None => json!({"type":"summarize"}),
+        });
         template.context_management = None;
         let outcome = self
             .response(
@@ -8644,6 +8647,29 @@ impl State {
             .store_prompt(&mut prompt.instruction)
             .await
             .map_err(crate::durability_rt::agent_store_error)
+    }
+
+    async fn steer_identities(&self, prompt: &Prompt) -> Result<(String, String)> {
+        let identity = serde_json::to_string(prompt).map_err(provider_error)?;
+        let frozen = if matches!(
+            prompt.instruction,
+            nanocode_agent_core::input::PromptInput::Content(_)
+        ) {
+            match crate::prompt::freeze(
+                prompt.clone(),
+                crate::prompt::ImageResolution::of(&self.model()),
+                &self.images,
+            )
+            .await
+            {
+                Ok(frozen) => serde_json::to_string(&frozen).map_err(provider_error)?,
+                Err(NanocodeError::InvalidRequest(_)) => identity.clone(),
+                Err(error) => return Err(error),
+            }
+        } else {
+            identity.clone()
+        };
+        Ok((identity, frozen))
     }
 
     async fn accept_steer(
@@ -9287,6 +9313,16 @@ impl LifecycleBackend for Driver {
         Ok(serde_json::json!({ "prompt": prompt }))
     }
 
+    fn recordable_prompt(&self, mut prompt: Prompt) -> BackendFuture<Prompt> {
+        let resolution = crate::prompt::ImageResolution::of(&self.state.model());
+        Box::pin(async move {
+            if !crate::sim::mutated(crate::sim::Mutation::PromptImageUnbounded) {
+                crate::prompt::bound_images(&mut prompt, resolution).await;
+            }
+            prompt
+        })
+    }
+
     fn harness_family(&self) -> HarnessFamily {
         HarnessFamily::Claude
     }
@@ -9471,9 +9507,8 @@ impl LifecycleBackend for Driver {
                 return Ok(SteerReceiptStatus::Unknown);
             };
             state.store_prompt_images(&mut prompt).await?;
-            policy
-                .steer_receipt(id, serde_json::to_string(&prompt).map_err(provider_error)?)
-                .await
+            let (identity, frozen) = state.steer_identities(&prompt).await?;
+            policy.steer_receipt(id, identity, frozen).await
         })
     }
     fn withdraw_steer(&self, key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
@@ -9652,8 +9687,19 @@ impl LifecycleBackend for Driver {
         Box::pin(async move { state.side_question(question).await })
     }
     fn generate_title(&self, prompt: String) -> BackendFuture<Result<Option<String>>> {
+        self.generate_title_with_model(
+            prompt,
+            nanocode_agent_core::ModelSelection::Claude(nanocode_agent_core::ClaudeModel::Haiku45),
+        )
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: nanocode_agent_core::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         let state = self.state.clone();
-        Box::pin(async move { state.generate_title(prompt).await })
+        Box::pin(async move { state.generate_title(content, model).await })
     }
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {
         let state = self.state.clone();

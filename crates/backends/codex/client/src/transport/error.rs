@@ -5,9 +5,10 @@ use nanocode_http::layer::retry;
 use super::RetryAfter;
 
 use super::api_error::{
-    api_error_has_code, api_error_is_checkpoint_missing, api_error_is_connection_expired,
-    api_error_is_content_filter, api_error_is_incomplete, api_error_is_terminal, api_error_status,
-    api_error_throttle, invalid_tool_schema_path, retryable_api_error,
+    api_error_code_message, api_error_has_code, api_error_is_checkpoint_missing,
+    api_error_is_connection_expired, api_error_is_content_filter, api_error_is_incomplete,
+    api_error_is_response_failure, api_error_is_terminal, api_error_retry_refused,
+    api_error_status, api_error_throttle, invalid_tool_schema_path, retryable_api_error,
     retryable_api_error_received,
 };
 
@@ -193,10 +194,19 @@ impl std::fmt::Display for ResponsesError {
             Self::Handshake { detail, .. } => {
                 write!(formatter, "Responses WebSocket handshake failed: {detail}")
             }
-            Self::HandshakeRejected { status, body, .. } => write!(
-                formatter,
-                "Responses WebSocket handshake was rejected with HTTP {status}: {body}"
-            ),
+            Self::HandshakeRejected { status, body, .. } => {
+                if let Some((code, message)) = api_error_code_message(body) {
+                    write!(
+                        formatter,
+                        "Responses WebSocket handshake rejected (HTTP {status}, {code}): {message}"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "Responses WebSocket handshake was rejected with HTTP {status}: {body}"
+                    )
+                }
+            }
             Self::Send { detail, .. } => write!(
                 formatter,
                 "failed to send a Responses WebSocket frame: {detail}"
@@ -238,17 +248,39 @@ impl std::fmt::Display for ResponsesError {
             Self::EncodeRequest(..) => {
                 formatter.write_str("failed to encode a Responses WebSocket request")
             }
-            Self::InvalidPayload { event, .. } => write!(
-                formatter,
-                "Responses API event did not match its declared type: {event}"
-            ),
+            Self::InvalidPayload { source, event } => {
+                if crate::sim::mutated(crate::sim::Mutation::InvalidPayloadEchoesRawEvent) {
+                    return write!(
+                        formatter,
+                        "Responses API event did not match its declared type: {source}: {event}"
+                    );
+                }
+                let category = json_error_category(source);
+                let line = source.line();
+                let column = source.column();
+                if let Some(kind) = recognized_event_type(event) {
+                    write!(
+                        formatter,
+                        "Responses API event '{kind}' did not match its declared type ({category} error at line {line} column {column})"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "Responses API event did not match its declared type ({category} error at line {line} column {column})"
+                    )
+                }
+            }
             Self::Closed { detail } => write!(formatter, "Responses WebSocket closed {detail}"),
             Self::MessageTooLarge { detail } => write!(
                 formatter,
                 "Responses WebSocket request exceeds the server's message size limit: {detail}"
             ),
             Self::Api { event, .. } => {
-                write!(formatter, "Responses API returned an error event: {event}")
+                if let Some((code, message)) = api_error_code_message(event) {
+                    write!(formatter, "Responses API returned {code}: {message}")
+                } else {
+                    write!(formatter, "Responses API returned an error event: {event}")
+                }
             }
             Self::ContextWindowExceeded { .. } => {
                 formatter.write_str("Responses input exceeded the model context window")
@@ -269,10 +301,19 @@ impl std::fmt::Display for ResponsesError {
             Self::HttpRequest { detail, .. } => {
                 write!(formatter, "Responses HTTPS request failed: {detail}")
             }
-            Self::HttpRejected { status, body, .. } => write!(
-                formatter,
-                "Responses HTTPS request was rejected with HTTP {status}: {body}"
-            ),
+            Self::HttpRejected { status, body, .. } => {
+                if let Some((code, message)) = api_error_code_message(body) {
+                    write!(
+                        formatter,
+                        "Responses HTTPS request was rejected with HTTP {status}: {code}: {message}"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "Responses HTTPS request was rejected with HTTP {status}: {body}"
+                    )
+                }
+            }
             Self::Interrupted { detail } => {
                 write!(
                     formatter,
@@ -329,7 +370,9 @@ impl ResponsesError {
                 retry_after,
                 should_retry,
             } if should_retry.unwrap_or_else(|| {
-                (*status == 403 || retry::retryable_status(*status)) && !api_error_is_terminal(body)
+                retry_after.is_some()
+                    || (*status == 403 || retry::retryable_status(*status))
+                        && !api_error_is_terminal(body)
             }) =>
             {
                 let class = match status {
@@ -375,7 +418,9 @@ impl ResponsesError {
                 should_retry,
                 ..
             } if should_retry.unwrap_or_else(|| {
-                retry::retryable_status_with_body(*status, body) && !api_error_is_terminal(body)
+                retry_after.is_some()
+                    || (retry::retryable_status_with_body(*status, body))
+                        && !api_error_is_terminal(body)
             }) =>
             {
                 let class = match status {
@@ -465,33 +510,52 @@ impl ResponsesError {
         }
     }
 
+    pub(crate) fn retry_refused(&self) -> bool {
+        match self {
+            Self::Api { event, .. } => {
+                !crate::sim::mutated(crate::sim::Mutation::RecoveryIgnoresRetryHints)
+                    && api_error_retry_refused(event)
+            }
+            Self::HttpRejected { should_retry, .. }
+            | Self::HandshakeRejected { should_retry, .. } => *should_retry == Some(false),
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_terminal_provider_error(&self) -> bool {
         match self {
             Self::Api { event, .. } => api_error_is_terminal(event),
             Self::HttpRejected {
-                body, should_retry, ..
+                body,
+                should_retry,
+                retry_after,
+                ..
             }
             | Self::HandshakeRejected {
-                body, should_retry, ..
-            } => *should_retry != Some(true) && api_error_is_terminal(body),
+                body,
+                should_retry,
+                retry_after,
+                ..
+            } => {
+                *should_retry != Some(true) && retry_after.is_none() && api_error_is_terminal(body)
+            }
             _ => false,
         }
     }
 
     #[must_use]
     pub fn rejected(&self) -> bool {
-        if self.retry_advice().is_some()
-            || self.is_checkpoint_missing()
-            || self.throttled_for().is_some()
-        {
+        if self.retry_advice().is_some() || self.can_recover_checkpoint() {
             return false;
         }
         match self {
             Self::HttpRejected { status, .. } | Self::HandshakeRejected { status, .. } => {
-                rejected_status(*status)
+                *status >= 400
             }
             Self::Api { event, .. } => {
-                api_error_is_terminal(event) || api_error_status(event).is_some_and(rejected_status)
+                api_error_is_terminal(event)
+                    || api_error_status(event).is_some_and(rejected_status)
+                    || api_error_is_response_failure(event)
             }
             _ => false,
         }
@@ -610,6 +674,10 @@ impl ResponsesError {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn can_recover_checkpoint(&self) -> bool {
+        self.is_checkpoint_missing() && !self.retry_refused()
     }
 
     #[must_use]
@@ -1041,6 +1109,47 @@ fn invalid_provider_stream(detail: &str) -> bool {
             "Responses: invalid provider stream" | "Error: Responses: invalid provider stream"
         )
     })
+}
+
+fn json_error_category(source: &serde_json::Error) -> &'static str {
+    match source.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    }
+}
+
+fn recognized_event_type(raw: &str) -> Option<&'static str> {
+    #[derive(serde::Deserialize)]
+    struct EventTypeOnly {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    let parsed = serde_json::from_str::<EventTypeOnly>(raw).ok()?;
+    match parsed.kind.as_str() {
+        "response.created" => Some("response.created"),
+        "response.in_progress" => Some("response.in_progress"),
+        "response.output_item.added" => Some("response.output_item.added"),
+        "response.output_item.done" => Some("response.output_item.done"),
+        "response.output_text.delta" => Some("response.output_text.delta"),
+        "response.output_text.done" => Some("response.output_text.done"),
+        "response.refusal.delta" => Some("response.refusal.delta"),
+        "response.refusal.done" => Some("response.refusal.done"),
+        "response.content_part.added" => Some("response.content_part.added"),
+        "response.function_call_arguments.delta" => Some("response.function_call_arguments.delta"),
+        "response.custom_tool_call_input.delta" => Some("response.custom_tool_call_input.delta"),
+        "response.reasoning_summary_text.delta" => Some("response.reasoning_summary_text.delta"),
+        "response.reasoning_summary.delta" => Some("response.reasoning_summary.delta"),
+        "response.reasoning_summary_text.done" => Some("response.reasoning_summary_text.done"),
+        "response.reasoning_text.delta" => Some("response.reasoning_text.delta"),
+        "response.reasoning_summary_part.added" => Some("response.reasoning_summary_part.added"),
+        "response.completed" => Some("response.completed"),
+        "response.failed" => Some("response.failed"),
+        "response.incomplete" => Some("response.incomplete"),
+        "error" => Some("error"),
+        _ => None,
+    }
 }
 
 fn is_transient_transport_detail(detail: &str) -> bool {

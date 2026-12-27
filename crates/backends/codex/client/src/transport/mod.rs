@@ -3,7 +3,6 @@ mod api_error;
 pub(crate) mod chat;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod connector;
-pub(crate) use api_error::api_error_status;
 #[cfg(not(target_family = "wasm"))]
 pub use connector::connect_async;
 #[cfg(not(target_family = "wasm"))]

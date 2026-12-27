@@ -520,7 +520,7 @@ struct ModelRequest<'a> {
     thinking: Thinking,
     session_id_override: Option<&'a str>,
     cache_retention: CacheRetention,
-    summary: bool,
+    private: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1354,9 +1354,13 @@ impl Inner {
     }
 
     fn provider_kind(&self) -> ProviderKind {
+        self.provider_for_model(self.model_name())
+    }
+
+    fn provider_for_model(&self, model: &str) -> ProviderKind {
         self.config
             .provider_override
-            .unwrap_or_else(|| ProviderKind::for_model(self.model_name()))
+            .unwrap_or_else(|| ProviderKind::for_model(model))
     }
 
     fn steer_accepted(
@@ -1510,21 +1514,21 @@ impl Inner {
             .model_calls
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
-        self.call(index, events, thinking)
+        self.call(index, events, self.model_name(), thinking)
     }
 
     fn call<'a>(
         &'a self,
         index: u32,
         events: &'a AgentEventPublisher,
+        model: &'a str,
         thinking: Thinking,
     ) -> Call<'a> {
-        let model = self.model_name();
         Call::new(
             index,
             events,
             model,
-            reasoning_mode(model, self.provider_kind(), thinking),
+            reasoning_mode(model, self.provider_for_model(model), thinking),
             thinking.as_str(),
         )
     }
@@ -1561,7 +1565,7 @@ impl Inner {
         let cache_retention = request.cache_retention;
         if (cache_retention != CacheRetention::None
             || crate::sim::mutated(crate::sim::Mutation::SummaryLogged))
-            && self.provider_kind() != ProviderKind::Google
+            && self.provider_for_model(call.model) != ProviderKind::Google
         {
             let now_ms = nanocode_platform::unix_millis();
             self.last_request_unix_ms.store(now_ms, Ordering::Release);
@@ -1593,14 +1597,14 @@ impl Inner {
             thinking,
             session_id_override,
             cache_retention,
-            summary,
+            private,
         } = request;
-        let model = self.model_name();
+        let model = call.model;
         let max_tokens = self
             .config
             .max_output_tokens
             .unwrap_or_else(|| default_max_output_tokens(model));
-        match self.provider_kind() {
+        match self.provider_for_model(model) {
             ProviderKind::Anthropic => {
                 let sender = self
                     .config
@@ -1705,7 +1709,7 @@ impl Inner {
                 );
                 google::attach_session_id(&mut body, endpoint, &self.config.session_id);
                 let shared =
-                    !summary || crate::sim::mutated(crate::sim::Mutation::SummaryTakesTurnRound);
+                    !private || crate::sim::mutated(crate::sim::Mutation::SummaryTakesTurnRound);
                 let round = usize::try_from(match shared {
                     true => self.google_round_seq.fetch_add(1, Ordering::AcqRel),
                     false => 0,
@@ -1779,6 +1783,34 @@ impl Inner {
         Ok(())
     }
 
+    async fn generate_title(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> Result<Option<String>> {
+        let Some(input) = nanocode_agent_core::title::input(&content) else {
+            return Ok(None);
+        };
+        let (events, _stream) = AgentEventPublisher::channel(self.config.session_id.clone());
+        let response = self
+            .call_model(
+                ModelRequest {
+                    system_prompt: nanocode_agent_core::title::INSTRUCTIONS,
+                    messages: &[PiMessage::user_text(input)],
+                    specs: &[],
+                    thinking: Thinking::Low,
+                    session_id_override: None,
+                    cache_retention: CacheRetention::None,
+                    private: true,
+                },
+                &mut self.call(1, &events, model.as_str(), Thinking::Low),
+                &mut PiUsage::default(),
+                false,
+            )
+            .await?;
+        Ok(nanocode_agent_core::title::parse(&response.text()))
+    }
+
     async fn summarize(
         &self,
         snapshot: &Snapshot,
@@ -1792,7 +1824,7 @@ impl Inner {
         let mut calls = 0;
         let mut generate = async |mut prompt: String, label: &str| {
             if let Some(text) = instructions {
-                prompt.push_str("\n\n");
+                prompt.push_str("\n\n## Compact Instructions\n");
                 prompt.push_str(text);
             }
             calls += 1;
@@ -1809,10 +1841,10 @@ impl Inner {
                         thinking: Thinking::Low,
                         session_id_override: None,
                         cache_retention: CacheRetention::None,
-                        summary: true,
+                        private: true,
                     },
                     &mut self
-                        .call(index, private, Thinking::Low)
+                        .call(index, private, self.model_name(), Thinking::Low)
                         .counting(unreported),
                     usage,
                     false,
@@ -2381,7 +2413,7 @@ impl Inner {
                         thinking,
                         session_id_override: pinned_cache_key.as_deref(),
                         cache_retention: self.cache_retention,
-                        summary: false,
+                        private: false,
                     },
                     &mut call,
                     &mut total_usage,
@@ -3501,6 +3533,15 @@ impl LifecycleBackend for Driver {
 
     fn compactions(&self) -> Result<Box<dyn Compactions>> {
         Ok(prepared(&self.inner))
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.generate_title(content, model).await })
     }
 
     fn side_question(&self, _question: String) -> BackendFuture<Result<SideAnswer>> {

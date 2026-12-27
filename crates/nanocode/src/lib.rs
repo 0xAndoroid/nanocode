@@ -127,7 +127,7 @@ pub use runners::{
 };
 
 #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
-pub use nanocode_backend_codex::{Codex, client::OpenAi};
+pub use nanocode_backend_codex::{Codex, ReasoningSummary, client::OpenAi};
 #[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
 pub use nanocode_code_mode::Tool;
 pub use nanocode_tool_host::image::{ImageHistory, SharedBlobStore};
@@ -660,7 +660,7 @@ pub mod prelude {
     ))]
     pub use crate::pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiHarness};
     #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
-    pub use crate::{CodexBuilder, OpenAi};
+    pub use crate::{CodexBuilder, OpenAi, ReasoningSummary};
     #[cfg(all(not(target_family = "wasm"), feature = "cua"))]
     pub use crate::{ComputerConfig, ComputerTools};
 }

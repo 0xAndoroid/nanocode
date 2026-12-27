@@ -360,6 +360,15 @@ impl<F> CodexBuilder<F> {
     }
 
     #[must_use]
+    pub fn reasoning_summary(
+        mut self,
+        summary: impl Into<Option<crate::client::ReasoningSummary>>,
+    ) -> Self {
+        self.config.reasoning_summary = summary.into();
+        self
+    }
+
+    #[must_use]
     pub fn tools(mut self, tools: Tools) -> Self {
         self.tools = ToolsConfiguration::Shared(tools);
         self

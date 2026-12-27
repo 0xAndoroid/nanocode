@@ -112,7 +112,7 @@ pub(super) fn deserialize(
         _ => None,
     };
 
-    let emit_fields = !has_flatten && cattrs.deny_unknown_fields();
+    let emit_fields = !has_flatten;
     let fields_stmt = if emit_fields {
         let field_names = deserialized_fields.iter().flat_map(|field| field.aliases);
 

@@ -612,6 +612,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 
+    fn recordable_prompt(&self, prompt: Prompt) -> BackendFuture<Prompt> {
+        Box::pin(async move { prompt })
+    }
+
     fn harness_family(&self) -> crate::HarnessFamily;
 
     fn capabilities(&self) -> Capabilities;
@@ -755,6 +759,14 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     }
 
     fn generate_title(&self, _prompt: String) -> BackendFuture<Result<Option<String>>> {
+        unsupported("title_generation")
+    }
+
+    fn generate_title_with_model(
+        &self,
+        _content: String,
+        _model: crate::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
         unsupported("title_generation")
     }
 

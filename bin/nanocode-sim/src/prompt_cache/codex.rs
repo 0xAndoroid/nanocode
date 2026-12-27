@@ -13,14 +13,16 @@ use std::{
 };
 
 use nanocode::{
-    Agent, ForkRequest, FunctionTool, OpenAi, PromptRequest, ServiceTier, Thinking, Tools,
+    Agent, CodexHarness, CustomModel, ForkRequest, FunctionTool, HarnessFamily, ModelSelection,
+    Nanocode, OpenAi, PromptRequest, ReasoningSummary, ServiceTier, Thinking, Tools,
 };
+use nanocode_agent::TurnLog as _;
 use nanocode_backend_codex::{
     CodexBuilder,
     client::{
-        ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, Model, ModelConfig,
-        OpenAiAuth, PromptCacheRetention, PromptCacheTtl, ResponseItem, ResponsesHistory,
-        ToolDefinition,
+        AgentEventKind, ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, Model,
+        ModelConfig, OpenAiAuth, PromptCacheRetention, PromptCacheTtl, ResponseItem,
+        ResponsesHistory, ToolDefinition,
         responses::{JsonSchema, RenderTemplate, RequestProfile},
         session::SessionId,
         transport::{
@@ -69,6 +71,8 @@ pub fn run(
 ) -> Result<(), String> {
     check_prompt_cache_retention_dropped(seed, digest, stats)?;
     check_prompt_cache_ttl_dropped(seed, digest, stats)?;
+    check_reasoning_summary_opt_in(seed, digest, stats)?;
+    check_reasoning_summary_parts_distinct(seed, digest, stats)?;
     check_unsorted_tool_schema_keys(seed, digest, stats)?;
     check_resumed_delta_cleared(seed, digest, stats)?;
     check_facts_session_id_unrestored(seed, digest, stats)?;
@@ -88,6 +92,7 @@ pub fn run(
     check_code_mode_view_pdf(seed, digest, stats)?;
     check_pdf_compaction_budget(seed, digest, stats)?;
     interrupted::check(seed, digest, stats)?;
+    check_compaction_usage_reported(seed, digest, stats)?;
     Ok(())
 }
 
@@ -219,6 +224,7 @@ enum HttpPlan {
         response_id: String,
         text: String,
     },
+    ResponsesEvents(Vec<Value>),
     ResponsesFunctionCall {
         response_id: String,
         call_id: String,
@@ -237,6 +243,11 @@ enum HttpPlan {
     ChatCompaction {
         id: String,
         summary: String,
+    },
+    ResponsesItem {
+        response_id: String,
+        item: Value,
+        usage: Value,
     },
 }
 
@@ -318,20 +329,7 @@ impl SimWire {
     }
 }
 
-fn responses_sse(response_id: &str, items: impl IntoIterator<Item = Value>) -> Vec<u8> {
-    let mut events = vec![json!({ "type": "response.created", "response": { "id": response_id } })];
-    events.extend(items.into_iter().enumerate().map(|(index, item)| {
-        json!({ "type": "response.output_item.done", "output_index": index, "item": item })
-    }));
-    events.push(json!({
-            "type": "response.completed",
-            "response": {
-                "id": response_id,
-                "status": "completed",
-                "output": [],
-                "usage": { "input_tokens": 12, "output_tokens": 6, "total_tokens": 18 }
-            }
-    }));
+fn responses_sse_events(events: &[Value]) -> Vec<u8> {
     let mut out = String::new();
     for event in events {
         let ty = event
@@ -345,6 +343,35 @@ fn responses_sse(response_id: &str, items: impl IntoIterator<Item = Value>) -> V
         out.push_str("\n\n");
     }
     out.into_bytes()
+}
+
+fn responses_sse_with_usage(
+    response_id: &str,
+    items: impl IntoIterator<Item = Value>,
+    usage: Value,
+) -> Vec<u8> {
+    let mut events = vec![json!({ "type": "response.created", "response": { "id": response_id } })];
+    events.extend(items.into_iter().enumerate().map(|(index, item)| {
+        json!({ "type": "response.output_item.done", "output_index": index, "item": item })
+    }));
+    events.push(json!({
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "output": [],
+                "usage": usage
+            }
+    }));
+    responses_sse_events(&events)
+}
+
+fn responses_sse(response_id: &str, items: impl IntoIterator<Item = Value>) -> Vec<u8> {
+    responses_sse_with_usage(
+        response_id,
+        items,
+        json!({ "input_tokens": 12, "output_tokens": 6, "total_tokens": 18 }),
+    )
 }
 
 fn chat_sse(id: &str, text: &str) -> Vec<u8> {
@@ -522,6 +549,7 @@ impl HostTransport for ArcSimWire {
                     });
                     responses_sse(&response_id, [item])
                 }
+                Some(HttpPlan::ResponsesEvents(events)) => responses_sse_events(&events),
                 Some(HttpPlan::ResponsesFunctionCall {
                     response_id,
                     call_id,
@@ -566,6 +594,11 @@ impl HostTransport for ArcSimWire {
                 })
                 .to_string()
                 .into_bytes(),
+                Some(HttpPlan::ResponsesItem {
+                    response_id,
+                    item,
+                    usage,
+                }) => responses_sse_with_usage(&response_id, [item], usage),
                 None => {
                     return Err(HostError::new("no scripted http plan remaining"));
                 }
@@ -634,7 +667,7 @@ impl SimGateEnv {
         })
     }
 
-    fn reopen_store(&self, state_id: &str) -> Result<SharedStore, String> {
+    fn reopen_facts(&self, state_id: &str) -> Result<Arc<GateFacts>, String> {
         let facts = Arc::new(GateFacts::new(GateConfig {
             store: Arc::clone(&self.gates) as SharedGates,
             policy: Policy {
@@ -654,6 +687,11 @@ impl SimGateEnv {
                     as Arc<dyn nanocode_gates::Extract>),
             )
             .map_err(|err| format!("rebind codex extract: {err}"))?;
+        Ok(facts)
+    }
+
+    fn reopen_store(&self, state_id: &str) -> Result<SharedStore, String> {
+        let facts = self.reopen_facts(state_id)?;
         SharedStore::new(GateStateStore::new(facts))
             .map_err(|err| format!("SharedStore::new reopen: {err}"))
     }
@@ -2468,6 +2506,7 @@ fn check_stored_ws_renewal_drops_continuation(
                 nanocode_backend_codex::Thinking::default(),
                 ServiceTier::Standard,
             );
+            check_recovery_hints(&stored_attempt).await?;
             let full_when_stored = stored_attempt.prepare_transport_fallback_for_sim(true);
             let kept_prev_id = stored_attempt.previous_response_id().map(str::to_owned);
 
@@ -2503,6 +2542,66 @@ fn check_stored_ws_renewal_drops_continuation(
     stats.codex_checks += 1;
     stats.cache_hits += 1;
     Ok(())
+}
+
+async fn check_recovery_hints(
+    generation: &nanocode_backend_codex::client::ResponsesAttempt,
+) -> Result<(), String> {
+    use nanocode_backend_codex::client::{
+        ResponsesError, ResponsesRetryPolicy, sim, tower::Policy as _,
+    };
+
+    let delay = nanocode_http::layer::retry::PATIENCE + Duration::from_secs(1);
+    let mut failures = Vec::new();
+    for code in [
+        "previous_response_not_found",
+        "websocket_connection_limit_reached",
+    ] {
+        let expired = code == "websocket_connection_limit_reached";
+        for (headers, expected) in [
+            (json!({}), Some(Duration::ZERO)),
+            (json!({"x-should-retry": "false"}), None),
+            (
+                json!({"Retry-After": delay.as_secs().to_string()}),
+                Some(delay),
+            ),
+        ] {
+            let event = json!({"type": "error", "headers": headers, "error": {"code": code}});
+            let error = || ResponsesError::api_event(event.to_string());
+            let renew = sim::renews_on_first_event(error());
+            if renew != (expired && expected == Some(Duration::ZERO)) {
+                failures.push(format!("{event}: immediate renewal={renew}"));
+            }
+            if renew {
+                continue;
+            }
+            let mut request = generation.clone();
+            let mut result = Err(error().into());
+            let mut policy = ResponsesRetryPolicy::default();
+            let start = nanocode_platform::now();
+            let retry = policy.retry(&mut request, &mut result);
+            if let Some(expected) = expected {
+                let Some(wait) = retry else {
+                    failures.push(format!("{event}: recovery refused"));
+                    continue;
+                };
+                wait.await;
+                let waited = nanocode_platform::now().duration_since(start);
+                if waited != expected || !request.is_full_replay() {
+                    failures.push(format!(
+                        "{event}: expected full replay after {expected:?}, waited {waited:?}"
+                    ));
+                }
+            } else if retry.is_some() || request.is_full_replay() || !error().rejected() {
+                failures.push(format!("{event}: refusal did not stop recovery"));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 fn check_prompt_cache_ttl_dropped(
@@ -3247,6 +3346,994 @@ fn check_code_mode_view_pdf(
         ));
     }
     feed_bytes(digest, second.body.as_bytes());
+    stats.codex_checks += 1;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ExpectedCallUsage {
+    input: u64,
+    cached: u64,
+    cache_write: u64,
+    output: u64,
+    reasoning: u64,
+}
+
+impl ExpectedCallUsage {
+    const fn total(self) -> u64 {
+        self.input + self.output
+    }
+
+    const fn add(self, other: Self) -> Self {
+        Self {
+            input: self.input + other.input,
+            cached: self.cached + other.cached,
+            cache_write: self.cache_write + other.cache_write,
+            output: self.output + other.output,
+            reasoning: self.reasoning + other.reasoning,
+        }
+    }
+
+    fn wire_json(self) -> Value {
+        json!({
+            "input_tokens": self.input,
+            "input_tokens_details": {
+                "cached_tokens": self.cached,
+                "cache_write_tokens": self.cache_write
+            },
+            "output_tokens": self.output,
+            "output_tokens_details": {
+                "reasoning_tokens": self.reasoning
+            },
+            "total_tokens": self.total()
+        })
+    }
+}
+
+struct PingTool;
+
+impl Tool for PingTool {
+    fn definition(&self) -> nanocode_tool_runtime::ToolDefinition {
+        nanocode_tool_runtime::ToolDefinition::function(
+            "ping",
+            "Return pong",
+            json!({ "type": "object", "properties": {} }),
+        )
+    }
+
+    fn execute<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _input: ToolInput,
+        _context: ToolContext<'life1>,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { Ok(ToolOutput::text("pong")) })
+    }
+}
+
+fn assert_turn_usage(
+    label: &str,
+    actual: Option<&nanocode::TurnUsage>,
+    expected: ExpectedCallUsage,
+) -> Result<(), String> {
+    let usage = actual.ok_or_else(|| format!("{label}: missing turn usage"))?;
+    if usage.input_tokens() != expected.input
+        || usage.cached_input_tokens() != expected.cached
+        || usage.cache_write_input_tokens() != expected.cache_write
+        || usage.output_tokens() != expected.output
+        || usage.reasoning_output_tokens() != expected.reasoning
+        || usage.total_tokens() != expected.total()
+    {
+        return Err(format!(
+            "{label}: turn usage mismatch: got in={} cached={} write={} out={} reasoning={} total={}, expected in={} cached={} write={} out={} reasoning={} total={}",
+            usage.input_tokens(),
+            usage.cached_input_tokens(),
+            usage.cache_write_input_tokens(),
+            usage.output_tokens(),
+            usage.reasoning_output_tokens(),
+            usage.total_tokens(),
+            expected.input,
+            expected.cached,
+            expected.cache_write,
+            expected.output,
+            expected.reasoning,
+            expected.total(),
+        ));
+    }
+    Ok(())
+}
+
+fn assert_summary_usage(
+    agent: &Agent,
+    label: &str,
+    expected: ExpectedCallUsage,
+) -> Result<(), String> {
+    let installed = agent
+        .last_compaction()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{label}: no installed compaction"))?;
+    if !installed.usage.is_exact() {
+        return Err(format!("{label}: summary usage is not exact"));
+    }
+    assert_turn_usage(label, Some(installed.usage.reported()), expected)
+}
+
+fn parse_model_call_events(
+    events: &[nanocode_agent::LoggedEvent],
+) -> Result<Vec<(Option<String>, Value)>, String> {
+    let mut calls = Vec::new();
+    for logged in events {
+        let parsed: Value = serde_json::from_str(logged.event.get())
+            .map_err(|err| format!("parse logged event: {err}"))?;
+        if parsed["event"]["type"].as_str() == Some("model.call.completed") {
+            calls.push((logged.request_id.clone(), parsed["event"]["payload"].clone()));
+        }
+    }
+    Ok(calls)
+}
+
+fn assert_call_payload(
+    label: &str,
+    payload: &Value,
+    expected_model: &str,
+    expected: ExpectedCallUsage,
+) -> Result<(), String> {
+    if payload["model"].as_str() != Some(expected_model) {
+        return Err(format!(
+            "{label}: expected model {expected_model}, got {:?}",
+            payload["model"]
+        ));
+    }
+    if payload["status"].as_str() != Some("completed") {
+        return Err(format!(
+            "{label}: expected status completed, got {:?}",
+            payload["status"]
+        ));
+    }
+    let usage = &payload["usage"];
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let cached = usage["input_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let cache_write = usage["input_tokens_details"]["cache_write_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let output = usage["output_tokens"].as_u64().unwrap_or(0);
+    let reasoning = usage["output_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let total = usage["total_tokens"].as_u64().unwrap_or(0);
+    if input != expected.input
+        || cached != expected.cached
+        || cache_write != expected.cache_write
+        || output != expected.output
+        || reasoning != expected.reasoning
+        || total != expected.total()
+    {
+        return Err(format!(
+            "{label} (codex_compaction_usage_dropped): model.call.completed usage mismatch: got in={input} cached={cached} write={cache_write} out={output} reasoning={reasoning} total={total}, expected in={} cached={} write={} out={} reasoning={} total={}",
+            expected.input,
+            expected.cached,
+            expected.cache_write,
+            expected.output,
+            expected.reasoning,
+            expected.total(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_compaction_usage_reported(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "codex-check-compaction-usage");
+    let clock = Clock::new();
+    let state_id = format!("codex-cmp-usage-{seed}-{:x}", rng.draw());
+    let auto_limit = 9_000_u64;
+
+    let t1_usage = ExpectedCallUsage {
+        input: 9_600 + (rng.draw() % 200),
+        cached: 0,
+        cache_write: 0,
+        output: 11 + (rng.draw() % 10),
+        reasoning: 0,
+    };
+    let pre_cmp_usage = ExpectedCallUsage {
+        input: 320 + (rng.draw() % 100),
+        cached: 110 + (rng.draw() % 50),
+        cache_write: 12 + (rng.draw() % 10),
+        output: 23 + (rng.draw() % 20),
+        reasoning: 5 + (rng.draw() % 10),
+    };
+    let t2_usage = ExpectedCallUsage {
+        input: 100 + (rng.draw() % 50),
+        cached: 20 + (rng.draw() % 20),
+        cache_write: 0,
+        output: 7 + (rng.draw() % 10),
+        reasoning: 2 + (rng.draw() % 5),
+    };
+    let t3_call1_usage = ExpectedCallUsage {
+        input: 9_500 + (rng.draw() % 200),
+        cached: 40 + (rng.draw() % 30),
+        cache_write: 0,
+        output: 15 + (rng.draw() % 10),
+        reasoning: 3 + (rng.draw() % 5),
+    };
+    let mid_cmp_usage = ExpectedCallUsage {
+        input: 410 + (rng.draw() % 100),
+        cached: 140 + (rng.draw() % 50),
+        cache_write: 8 + (rng.draw() % 10),
+        output: 31 + (rng.draw() % 20),
+        reasoning: 7 + (rng.draw() % 10),
+    };
+    let t3_call2_usage = ExpectedCallUsage {
+        input: 130 + (rng.draw() % 50),
+        cached: 30 + (rng.draw() % 20),
+        cache_write: 0,
+        output: 9 + (rng.draw() % 10),
+        reasoning: 1 + (rng.draw() % 4),
+    };
+    let explicit_cmp_usage = ExpectedCallUsage {
+        input: 512 + (rng.draw() % 100),
+        cached: 200 + (rng.draw() % 50),
+        cache_write: 16 + (rng.draw() % 10),
+        output: 41 + (rng.draw() % 20),
+        reasoning: 9 + (rng.draw() % 10),
+    };
+
+    let wire = SimWire::new(Arc::clone(&clock));
+    wire.push_http(HttpPlan::ResponsesItem {
+        response_id: format!("resp_cu_t1_{seed}"),
+        item: json!({
+            "type": "message",
+            "id": format!("msg_cu_t1_{seed}"),
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "t1-ok" }]
+        }),
+        usage: t1_usage.wire_json(),
+    });
+    wire.push_http(HttpPlan::ResponsesItem {
+        response_id: format!("resp_cu_pre_{seed}"),
+        item: json!({
+            "type": "compaction",
+            "id": format!("cmp_pre_{seed}"),
+            "encrypted_content": format!("pre-summary-{seed}")
+        }),
+        usage: pre_cmp_usage.wire_json(),
+    });
+    wire.push_http(HttpPlan::ResponsesItem {
+        response_id: format!("resp_cu_t2_{seed}"),
+        item: json!({
+            "type": "message",
+            "id": format!("msg_cu_t2_{seed}"),
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "t2-ok" }]
+        }),
+        usage: t2_usage.wire_json(),
+    });
+    wire.push_http(HttpPlan::ResponsesItem {
+        response_id: format!("resp_cu_t3a_{seed}"),
+        item: json!({
+            "type": "function_call",
+            "id": format!("fc_cu_t3_{seed}"),
+            "call_id": format!("call_cu_t3_{seed}"),
+            "name": "ping",
+            "arguments": "{}"
+        }),
+        usage: t3_call1_usage.wire_json(),
+    });
+    wire.push_http(HttpPlan::ResponsesItem {
+        response_id: format!("resp_cu_mid_{seed}"),
+        item: json!({
+            "type": "compaction",
+            "id": format!("cmp_mid_{seed}"),
+            "encrypted_content": format!("mid-summary-{seed}")
+        }),
+        usage: mid_cmp_usage.wire_json(),
+    });
+    wire.push_http(HttpPlan::ResponsesItem {
+        response_id: format!("resp_cu_t3b_{seed}"),
+        item: json!({
+            "type": "message",
+            "id": format!("msg_cu_t3b_{seed}"),
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "t3-ok" }]
+        }),
+        usage: t3_call2_usage.wire_json(),
+    });
+    let wire_exp = SimWire::new(Arc::clone(&clock));
+    wire_exp.push_http(HttpPlan::ResponsesItem {
+        response_id: format!("resp_cu_expt1_{seed}"),
+        item: json!({
+            "type": "message",
+            "id": format!("msg_cu_expt1_{seed}"),
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "exp-t1-ok" }]
+        }),
+        usage: t2_usage.wire_json(),
+    });
+    wire_exp.push_http(HttpPlan::ResponsesItem {
+        response_id: format!("resp_cu_exp_{seed}"),
+        item: json!({
+            "type": "compaction",
+            "id": format!("cmp_exp_{seed}"),
+            "encrypted_content": format!("exp-summary-{seed}")
+        }),
+        usage: explicit_cmp_usage.wire_json(),
+    });
+
+    let state_id_exp = format!("codex-cmp-usage-exp-{seed}-{:x}", rng.draw());
+    let wire_run = Arc::clone(&wire);
+    let wire_exp_run = Arc::clone(&wire_exp);
+    let recorded = run_to_completion(seed ^ 0x1592, &clock, async move {
+        let env = SimGateEnv::new(&state_id)?;
+        let openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+            .api_base_url(API_BASE)
+            .transport(ResponsesTransport::Https)
+            .model(Model::Sol62)
+            .store(false)
+            .websocket_warmup(false)
+            .context_window_tokens(auto_limit)
+            .auto_compact_token_limit(auto_limit)
+            .host_transport(ArcSimWire(Arc::clone(&wire_run)))
+            .build()
+            .map_err(|err| format!("compaction usage openai build: {err}"))?;
+        let durable = env.open_durable(&state_id).await?;
+        let tools = Tools::builder()
+            .without_defaults()
+            .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+            .tool(PingTool)
+            .build()
+            .map_err(|err| format!("compaction usage tools build: {err}"))?;
+        let (agent, _events) = CodexBuilder::new(openai, crate::context())
+            .workspace(sim_workspace())
+            .tools(tools)
+            .durability(durable)
+            .await
+            .map_err(|err| format!("compaction usage durability: {err}"))?
+            .build()
+            .map_err(|err| format!("compaction usage agent build: {err}"))?;
+
+        let gate_log = nanocode_agent::GateLog::open(env.facts.log(&state_id), &state_id)
+            .await
+            .map_err(|err| format!("open gate log: {err}"))?
+            .acknowledging(true);
+        let empty_meta =
+            RawValue::from_string("{}".to_owned()).map_err(|err| format!("meta raw: {err}"))?;
+
+        gate_log
+            .submit(&nanocode_agent::Submission {
+                request_id: "t1".to_owned(),
+                prompt: Prompt::new("turn 1"),
+                hand: None,
+                metadata: empty_meta.clone(),
+            })
+            .await
+            .map_err(|err| format!("submit t1: {err}"))?;
+        gate_log
+            .start("t1")
+            .await
+            .map_err(|err| format!("start t1: {err}"))?;
+        let t1 = agent
+            .prompt(PromptRequest::new("turn 1").request_id("t1"))
+            .await
+            .map_err(|err| format!("prompt t1: {err}"))?
+            .result()
+            .await
+            .map_err(|err| format!("turn t1 result: {err}"))?;
+        gate_log
+            .finish("t1", nanocode_agent::TurnState::Completed, &Map::new())
+            .await
+            .map_err(|err| format!("finish t1: {err}"))?;
+        assert_turn_usage("t1", t1.usage.as_ref(), t1_usage)?;
+
+        gate_log
+            .submit(&nanocode_agent::Submission {
+                request_id: "t2".to_owned(),
+                prompt: Prompt::new("turn 2"),
+                hand: None,
+                metadata: empty_meta.clone(),
+            })
+            .await
+            .map_err(|err| format!("submit t2: {err}"))?;
+        gate_log
+            .start("t2")
+            .await
+            .map_err(|err| format!("start t2: {err}"))?;
+        let t2 = agent
+            .prompt(PromptRequest::new("turn 2").request_id("t2"))
+            .await
+            .map_err(|err| format!("prompt t2: {err}"))?
+            .result()
+            .await
+            .map_err(|err| format!("turn t2 result: {err}"))?;
+        gate_log
+            .finish("t2", nanocode_agent::TurnState::Completed, &Map::new())
+            .await
+            .map_err(|err| format!("finish t2: {err}"))?;
+        assert_turn_usage("t2", t2.usage.as_ref(), t2_usage)?;
+
+        assert_summary_usage(&agent, "pre-turn compaction", pre_cmp_usage)?;
+        let t2_page = gate_log
+            .turn_page("t2", 0, 1_000)
+            .await
+            .map_err(|err| format!("turn_page t2: {err}"))?;
+        let t2_calls = parse_model_call_events(&t2_page.events)?;
+        if t2_calls.len() != 2 {
+            return Err(format!(
+                "pre-turn compaction: expected 2 model.call.completed events for t2, got {}",
+                t2_calls.len()
+            ));
+        }
+        assert_call_payload(
+            "pre-turn compaction",
+            &t2_calls[0].1,
+            Model::Sol62.as_str(),
+            pre_cmp_usage,
+        )?;
+        assert_call_payload(
+            "t2 generation",
+            &t2_calls[1].1,
+            Model::Sol62.as_str(),
+            t2_usage,
+        )?;
+
+        gate_log
+            .submit(&nanocode_agent::Submission {
+                request_id: "t3".to_owned(),
+                prompt: Prompt::new("turn 3"),
+                hand: None,
+                metadata: empty_meta,
+            })
+            .await
+            .map_err(|err| format!("submit t3: {err}"))?;
+        gate_log
+            .start("t3")
+            .await
+            .map_err(|err| format!("start t3: {err}"))?;
+        let t3 = agent
+            .prompt(PromptRequest::new("turn 3").request_id("t3"))
+            .await
+            .map_err(|err| format!("prompt t3: {err}"))?
+            .result()
+            .await
+            .map_err(|err| format!("turn t3 result: {err}"))?;
+        gate_log
+            .finish("t3", nanocode_agent::TurnState::Completed, &Map::new())
+            .await
+            .map_err(|err| format!("finish t3: {err}"))?;
+        assert_turn_usage("t3", t3.usage.as_ref(), t3_call1_usage.add(t3_call2_usage))?;
+
+        assert_summary_usage(&agent, "mid-turn compaction", mid_cmp_usage)?;
+        let t3_page = gate_log
+            .turn_page("t3", 0, 1_000)
+            .await
+            .map_err(|err| format!("turn_page t3: {err}"))?;
+        let t3_calls = parse_model_call_events(&t3_page.events)?;
+        if t3_calls.len() < 2 {
+            return Err(format!(
+                "mid-turn compaction: expected at least 2 model.call.completed events for t3, got {}",
+                t3_calls.len()
+            ));
+        }
+        let mid_idx = t3_calls.len() - 2;
+        assert_call_payload(
+            "mid-turn compaction",
+            &t3_calls[mid_idx].1,
+            Model::Sol62.as_str(),
+            mid_cmp_usage,
+        )?;
+        assert_call_payload(
+            "t3 final generation",
+            &t3_calls[mid_idx + 1].1,
+            Model::Sol62.as_str(),
+            t3_call2_usage,
+        )?;
+
+        drop(gate_log);
+        drop(agent);
+
+        let exp_env = SimGateEnv::new(&state_id_exp)?;
+        let exp_openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+            .api_base_url(API_BASE)
+            .transport(ResponsesTransport::Https)
+            .model(Model::Sol62)
+            .store(false)
+            .websocket_warmup(false)
+            .host_transport(ArcSimWire(Arc::clone(&wire_exp_run)))
+            .build()
+            .map_err(|err| format!("explicit compaction openai build: {err}"))?;
+        let exp_durable = exp_env.open_durable(&state_id_exp).await?;
+        let (exp_agent, _exp_events) = CodexBuilder::new(exp_openai, crate::context())
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .durability(exp_durable)
+            .await
+            .map_err(|err| format!("explicit compaction durability: {err}"))?
+            .build()
+            .map_err(|err| format!("explicit compaction agent build: {err}"))?;
+        let exp_log =
+            nanocode_agent::GateLog::open(exp_env.facts.log(&state_id_exp), &state_id_exp)
+                .await
+                .map_err(|err| format!("open explicit gate log: {err}"))?
+                .acknowledging(true);
+        let exp_meta =
+            RawValue::from_string("{}".to_owned()).map_err(|err| format!("exp meta raw: {err}"))?;
+        exp_log
+            .submit(&nanocode_agent::Submission {
+                request_id: "exp-t1".to_owned(),
+                prompt: Prompt::new("seed turn"),
+                hand: None,
+                metadata: exp_meta,
+            })
+            .await
+            .map_err(|err| format!("submit exp-t1: {err}"))?;
+        exp_log
+            .start("exp-t1")
+            .await
+            .map_err(|err| format!("start exp-t1: {err}"))?;
+        let exp_t1 = exp_agent
+            .prompt(PromptRequest::new("seed turn").request_id("exp-t1"))
+            .await
+            .map_err(|err| format!("prompt exp-t1: {err}"))?
+            .result()
+            .await
+            .map_err(|err| format!("turn exp-t1 result: {err}"))?;
+        exp_log
+            .finish("exp-t1", nanocode_agent::TurnState::Completed, &Map::new())
+            .await
+            .map_err(|err| format!("finish exp-t1: {err}"))?;
+        assert_turn_usage("exp-t1", exp_t1.usage.as_ref(), t2_usage)?;
+
+        exp_agent
+            .compact()
+            .await
+            .map_err(|err| format!("explicit compact: {err}"))?;
+
+        assert_summary_usage(&exp_agent, "explicit compaction", explicit_cmp_usage)?;
+        let all_page = exp_log
+            .page(0, 1_000)
+            .await
+            .map_err(|err| format!("page after explicit compact: {err}"))?;
+        let explicit_calls = parse_model_call_events(&all_page.events)?;
+        let [(_, explicit_payload)] = explicit_calls.as_slice() else {
+            return Err(format!(
+                "explicit compaction: expected 1 model.call.completed event after standalone compact, got {}",
+                explicit_calls.len()
+            ));
+        };
+        assert_call_payload(
+            "explicit compaction",
+            explicit_payload,
+            Model::Sol62.as_str(),
+            explicit_cmp_usage,
+        )?;
+
+        drop(exp_log);
+        drop(exp_agent);
+
+        let reopened_facts = exp_env.reopen_facts(&state_id_exp)?;
+        let reopened_log =
+            nanocode_agent::GateLog::open(reopened_facts.log(&state_id_exp), &state_id_exp)
+                .await
+                .map_err(|err| format!("reopen gate log: {err}"))?;
+        let reopened_page = reopened_log
+            .page(0, 1_000)
+            .await
+            .map_err(|err| format!("reopened page: {err}"))?;
+        let reopened_calls = parse_model_call_events(&reopened_page.events)?;
+        let [(_, reopened_payload)] = reopened_calls.as_slice() else {
+            return Err(format!(
+                "cold reopen: expected 1 model.call.completed event after standalone compact reopen, got {}",
+                reopened_calls.len()
+            ));
+        };
+        assert_call_payload(
+            "reopened explicit compaction",
+            reopened_payload,
+            Model::Sol62.as_str(),
+            explicit_cmp_usage,
+        )?;
+
+        Ok((
+            t2_calls[0].1.to_string(),
+            t3_calls[mid_idx].1.to_string(),
+            explicit_calls[0].1.to_string(),
+        ))
+    })?;
+
+    let reqs = wire.http_requests();
+    if reqs.len() != 6 {
+        return Err(format!(
+            "compaction usage: expected 6 auto-compaction HTTP requests, got {}",
+            reqs.len()
+        ));
+    }
+    let exp_reqs = wire_exp.http_requests();
+    if exp_reqs.len() != 2 {
+        return Err(format!(
+            "compaction usage: expected 2 explicit-compaction HTTP requests, got {}",
+            exp_reqs.len()
+        ));
+    }
+    feed_bytes(digest, recorded.0.as_bytes());
+    feed_bytes(digest, recorded.1.as_bytes());
+    feed_bytes(digest, recorded.2.as_bytes());
+    stats.codex_checks += 1;
+    Ok(())
+}
+
+fn check_reasoning_summary_opt_in(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    const GPT6_MODELS: &[Model] = &[
+        Model::Astra63,
+        Model::Astra62,
+        Model::Sol62,
+        Model::Astra,
+        Model::Sol,
+        Model::Terra,
+        Model::Luna,
+        Model::DaybreakBlue,
+    ];
+    let mut rng = Rng::derive(seed, "codex-check-reasoning-summary");
+    let model = GPT6_MODELS[rng.pick(GPT6_MODELS.len())];
+    let mut modes = [
+        ReasoningSummary::Auto,
+        ReasoningSummary::Concise,
+        ReasoningSummary::Detailed,
+    ];
+    shuffle_slice(&mut rng, &mut modes);
+    let clock = Clock::new();
+    let wire = SimWire::new(Arc::clone(&clock));
+    let total_requests = 4 + modes.len() * 2;
+    for index in 0..total_requests {
+        wire.push_http(HttpPlan::ResponsesText {
+            response_id: format!("resp_rs_{seed}_{index}"),
+            text: format!("ack-rs-{index}"),
+        });
+    }
+
+    let wire_run = Arc::clone(&wire);
+    run_to_completion(seed ^ 0x1626, &clock, async move {
+        let default_builder_client = base_openai_https(&wire_run, model, false)?;
+        let (agent, _events) = CodexBuilder::new(default_builder_client, crate::context())
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .build()
+            .map_err(|err| format!("default builder build: {err}"))?;
+        let _ = run_turn(&agent, "default builder", "rs-def-builder").await?;
+
+        let env = SimGateEnv::new(&format!("codex-rs-def-{seed}"))?;
+        let default_harness_client = base_openai_https(&wire_run, model, false)?;
+        let runtime = Nanocode::builder(crate::context())
+            .runner_management(false)
+            .without_cua()
+            .gates(Arc::clone(&env.facts))
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .openai(CodexHarness::new(default_harness_client).direct_tools_for(|_| true))
+            .build()
+            .map_err(|err| format!("default harness runtime: {err}"))?;
+        let (agent, _events) = runtime
+            .spawn()
+            .harness_model(ModelSelection::new(HarnessFamily::Codex, model.as_str()))
+            .build()
+            .await
+            .map_err(|err| format!("default harness agent: {err}"))?;
+        let _ = run_turn(&agent, "default harness", "rs-def-harness").await?;
+        agent.shutdown().await.map_err(|err| err.to_string())?;
+
+        let custom_model = Model::Custom(CustomModel::new("custom-codex-summary-model"));
+        let custom_client = base_openai_https(&wire_run, custom_model, false)?;
+        let (agent, _events) = CodexBuilder::new(custom_client, crate::context())
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .build()
+            .map_err(|err| format!("custom builder build: {err}"))?;
+        let _ = run_turn(&agent, "custom default", "rs-custom-def").await?;
+
+        let openai_opt_in = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+            .api_base_url(API_BASE)
+            .transport(ResponsesTransport::Https)
+            .model(model)
+            .store(false)
+            .websocket_warmup(false)
+            .reasoning_summary(ReasoningSummary::Concise)
+            .host_transport(ArcSimWire(Arc::clone(&wire_run)))
+            .build()
+            .map_err(|err| format!("openai opt-in build: {err}"))?;
+        let (agent, _events) = CodexBuilder::new(openai_opt_in, crate::context())
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .build()
+            .map_err(|err| format!("openai opt-in agent: {err}"))?;
+        let _ = run_turn(&agent, "openai opt-in", "rs-openai-opt").await?;
+
+        for summary in modes {
+            let client = base_openai_https(&wire_run, model, false)?;
+            let (agent, _events) = CodexBuilder::new(client, crate::context())
+                .workspace(sim_workspace())
+                .tools(direct_empty_tools())
+                .reasoning_summary(summary)
+                .build()
+                .map_err(|err| format!("opt-in builder build: {err}"))?;
+            let _ = run_turn(&agent, "builder opt-in", "rs-builder-opt").await?;
+        }
+
+        for (idx, summary) in modes.into_iter().enumerate() {
+            let env = SimGateEnv::new(&format!("codex-rs-opt-{seed}-{idx}"))?;
+            let client = base_openai_https(&wire_run, model, false)?;
+            let runtime = Nanocode::builder(crate::context())
+                .runner_management(false)
+                .without_cua()
+                .gates(Arc::clone(&env.facts))
+                .workspace(sim_workspace())
+                .tools(direct_empty_tools())
+                .openai(
+                    CodexHarness::new(client)
+                        .direct_tools_for(|_| true)
+                        .reasoning_summary(summary),
+                )
+                .build()
+                .map_err(|err| format!("opt-in harness runtime: {err}"))?;
+            let (agent, _events) = runtime
+                .spawn()
+                .harness_model(ModelSelection::new(HarnessFamily::Codex, model.as_str()))
+                .build()
+                .await
+                .map_err(|err| format!("opt-in harness agent: {err}"))?;
+            let _ = run_turn(&agent, "harness opt-in", "rs-harness-opt").await?;
+            agent.shutdown().await.map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    })?;
+
+    let reqs = wire.http_requests();
+    if reqs.len() != total_requests {
+        return Err(format!(
+            "codex_reasoning_summary_dropped: expected {total_requests} requests, got {}",
+            reqs.len()
+        ));
+    }
+    let mut expected: Vec<Option<&str>> = vec![None, None, Some("auto"), Some("concise")];
+    for summary in modes {
+        expected.push(Some(summary.as_str()));
+    }
+    for summary in modes {
+        expected.push(Some(summary.as_str()));
+    }
+    for (index, (req, want)) in reqs.iter().zip(expected).enumerate() {
+        let got = req.json.pointer("/reasoning/summary").and_then(Value::as_str);
+        if got != want {
+            return Err(format!(
+                "codex_reasoning_summary_dropped: request {index} for {model} expected reasoning.summary={want:?}, got {got:?}"
+            ));
+        }
+        feed_bytes(digest, req.body.as_bytes());
+    }
+    stats.codex_checks += 1;
+    Ok(())
+}
+
+fn check_reasoning_summary_parts_distinct(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let wire = SimWire::new(Arc::clone(&clock));
+    let response_id = format!("resp_rs_parts_{seed}");
+    let rs_one = format!("rs_one_{seed}");
+    let rs_two = format!("rs_two_{seed}");
+    let part0_a = "**Checking ";
+    let part0_b = "A-seat cases**";
+    let part0 = format!("{part0_a}{part0_b}");
+    let part1 = "**Reading the next section**";
+    let part2 = "**Checking candidate orderings**";
+    let part_two_item = "**Confirming final answer**";
+    wire.push_http(HttpPlan::ResponsesEvents(vec![
+        json!({ "type": "response.created", "response": { "id": response_id } }),
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": { "type": "reasoning", "id": rs_one, "summary": [] }
+        }),
+        json!({
+            "type": "response.reasoning_summary_part.added",
+            "output_index": 0,
+            "item_id": rs_one,
+            "summary_index": 0,
+            "part": { "type": "summary_text", "text": "" }
+        }),
+        json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 0,
+            "item_id": rs_one,
+            "summary_index": 0,
+            "delta": part0_a
+        }),
+        json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 0,
+            "item_id": rs_one,
+            "summary_index": 0,
+            "delta": part0_b
+        }),
+        json!({
+            "type": "response.reasoning_summary_text.done",
+            "output_index": 0,
+            "item_id": rs_one,
+            "summary_index": 0,
+            "text": part0
+        }),
+        json!({
+            "type": "response.reasoning_summary_part.added",
+            "output_index": 0,
+            "item_id": rs_one,
+            "summary_index": 1,
+            "part": { "type": "summary_text", "text": "" }
+        }),
+        json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 0,
+            "item_id": rs_one,
+            "summary_index": 1,
+            "delta": part1
+        }),
+        json!({
+            "type": "response.reasoning_summary_text.done",
+            "output_index": 0,
+            "item_id": rs_one,
+            "summary_index": 1,
+            "text": part1
+        }),
+        json!({
+            "type": "response.reasoning_summary_part.added",
+            "output_index": 0,
+            "item_id": rs_one,
+            "summary_index": 2,
+            "part": { "type": "summary_text", "text": "" }
+        }),
+        json!({
+            "type": "response.reasoning_summary.delta",
+            "output_index": 0,
+            "item_id": rs_one,
+            "delta": part2
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "reasoning",
+                "id": rs_one,
+                "summary": [
+                    { "type": "summary_text", "text": part0 },
+                    { "type": "summary_text", "text": part1 },
+                    { "type": "summary_text", "text": part2 }
+                ]
+            }
+        }),
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": { "type": "reasoning", "id": rs_two, "summary": [] }
+        }),
+        json!({
+            "type": "response.reasoning_summary_part.added",
+            "output_index": 1,
+            "item_id": rs_two,
+            "summary_index": 0,
+            "part": { "type": "summary_text", "text": "" }
+        }),
+        json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 1,
+            "item_id": rs_two,
+            "summary_index": 0,
+            "delta": part_two_item
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "item": {
+                "type": "reasoning",
+                "id": rs_two,
+                "summary": [{ "type": "summary_text", "text": part_two_item }]
+            }
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 2,
+            "item": {
+                "type": "message",
+                "id": format!("msg_{response_id}"),
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "done-parts" }]
+            }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "output": [],
+                "usage": { "input_tokens": 12, "output_tokens": 6, "total_tokens": 18 }
+            }
+        }),
+    ]));
+
+    let wire_run = Arc::clone(&wire);
+    let parts = run_to_completion(seed ^ 0x1627, &clock, async move {
+        let env = SimGateEnv::new(&format!("codex-rs-parts-{seed}"))?;
+        let client = base_openai_https(&wire_run, Model::Sol, false)?;
+        let runtime = Nanocode::builder(crate::context())
+            .runner_management(false)
+            .without_cua()
+            .gates(Arc::clone(&env.facts))
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .openai(
+                CodexHarness::new(client)
+                    .direct_tools_for(|_| true)
+                    .reasoning_summary(ReasoningSummary::Auto),
+            )
+            .build()
+            .map_err(|err| format!("parts harness runtime: {err}"))?;
+        let (agent, mut events) = runtime
+            .spawn()
+            .harness_model(ModelSelection::new(HarnessFamily::Codex, Model::Sol.as_str()))
+            .build()
+            .await
+            .map_err(|err| format!("parts harness agent: {err}"))?;
+        let reply = run_turn(&agent, "multi-part reasoning", "rs-parts").await?;
+        agent.shutdown().await.map_err(|err| err.to_string())?;
+        if reply != "done-parts" {
+            return Err(format!("unexpected reply: {reply}"));
+        }
+        let mut grouped: Vec<(Option<String>, String)> = Vec::new();
+        while let Some(event) = events.try_recv() {
+            if event.kind != AgentEventKind::ReasoningSummaryDelta {
+                continue;
+            }
+            let delta = event
+                .text_delta()
+                .ok_or_else(|| "reasoning summary delta missing text_delta".to_owned())?
+                .map_err(|err| format!("decode reasoning summary delta: {err}"))?;
+            let id = delta.item_id.map(std::borrow::Cow::into_owned);
+            match grouped.last_mut() {
+                Some((last_id, text)) if *last_id == id => text.push_str(&delta.text),
+                _ => grouped.push((id, delta.text.into_owned())),
+            }
+        }
+        Ok(grouped)
+    })?;
+
+    let expected = vec![
+        (Some(format!("{rs_one}:summary:0")), part0),
+        (Some(format!("{rs_one}:summary:1")), part1.to_owned()),
+        (Some(format!("{rs_one}:summary:2")), part2.to_owned()),
+        (Some(format!("{rs_two}:summary:0")), part_two_item.to_owned()),
+    ];
+    if parts != expected {
+        return Err(format!(
+            "codex_reasoning_summary_part_id_dropped: live reasoning summary parts mismatched: expected {expected:?}, got {parts:?}"
+        ));
+    }
+    for (id, text) in &parts {
+        if let Some(id) = id {
+            feed_bytes(digest, id.as_bytes());
+        }
+        feed_bytes(digest, text.as_bytes());
+    }
     stats.codex_checks += 1;
     Ok(())
 }

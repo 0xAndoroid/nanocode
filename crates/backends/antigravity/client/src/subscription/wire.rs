@@ -1,4 +1,4 @@
-use super::{TOKEN_URL, now};
+use super::{CLIENT_SECRET, TOKEN_URL, now};
 use crate::http::{SUBSCRIPTION_BASE_URL, USER_AGENT_SUBSCRIPTION};
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderValue};
@@ -9,8 +9,29 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const ONBOARD_INTERVAL: Duration = Duration::from_secs(1);
+const REQUEST_TIMEOUT_SECS: u64 = 30;
+const ONBOARD_INTERVAL_SECS: u64 = 1;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(REQUEST_TIMEOUT_SECS);
+const ONBOARD_INTERVAL: Duration = Duration::from_secs(ONBOARD_INTERVAL_SECS);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WireError {
+    InvalidGrant(String),
+    Refused(String),
+    Transient(String),
+    InvalidResponse(String),
+}
+
+impl WireError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::InvalidGrant(message)
+            | Self::Refused(message)
+            | Self::Transient(message)
+            | Self::InvalidResponse(message) => message,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 pub(super) struct Token {
@@ -27,7 +48,7 @@ struct IdClaims {
 }
 
 impl Token {
-    pub fn expiry(&self, started: u64) -> Result<u64, String> {
+    pub fn expiry(&self, started: u64) -> Result<u64, WireError> {
         if self.access_token.trim().is_empty()
             || self.expires_in == 0
             || self
@@ -35,12 +56,18 @@ impl Token {
                 .as_deref()
                 .is_some_and(|kind| !kind.eq_ignore_ascii_case("bearer"))
         {
-            return Err("Google returned an invalid Antigravity access token".into());
+            return Err(WireError::InvalidResponse(
+                "Google returned an invalid Antigravity access token".into(),
+            ));
         }
         started
             .checked_add(self.expires_in)
             .filter(|expiry| *expiry > now())
-            .ok_or_else(|| "Google returned an invalid Antigravity token expiry".into())
+            .ok_or_else(|| {
+                WireError::InvalidResponse(
+                    "Google returned an invalid Antigravity token expiry".into(),
+                )
+            })
     }
 }
 
@@ -61,70 +88,93 @@ impl Token {
     }
 }
 
-pub(super) enum Failure {
-    Refused(String),
-    Unsettled(String),
-}
-
-impl From<String> for Failure {
-    fn from(error: String) -> Self {
-        Self::Unsettled(error)
+fn redact(text: &str, secrets: &[&str]) -> String {
+    let mut sanitized = text.trim().to_owned();
+    if !CLIENT_SECRET.is_empty() {
+        sanitized = sanitized.replace(CLIENT_SECRET, "[REDACTED]");
     }
-}
-
-impl From<Failure> for String {
-    fn from(failure: Failure) -> Self {
-        match failure {
-            Failure::Refused(error) | Failure::Unsettled(error) => error,
+    for secret in secrets {
+        if !secret.is_empty() {
+            sanitized = sanitized.replace(secret, "[REDACTED]");
         }
     }
+    sanitized
 }
 
-async fn call(sender: &dyn Sender, request: Request) -> Result<Value, Failure> {
+fn non_success_error(status: u16, bytes: &[u8]) -> WireError {
+    assert!(!(200..300).contains(&status));
+    if (400..500).contains(&status) {
+        let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+        match body.get("error").and_then(Value::as_str) {
+            Some("invalid_grant") => {
+                return WireError::InvalidGrant(
+                    "Google revoked the Antigravity refresh token (invalid_grant); sign in again"
+                        .into(),
+                );
+            }
+            Some("unauthorized_client") => {
+                return WireError::Refused(
+                    "Google refused the Antigravity client (unauthorized_client); sign in again"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    WireError::Transient(format!("Antigravity authentication returned HTTP {status}"))
+}
+
+async fn call(sender: &dyn Sender, request: Request, secrets: &[&str]) -> Result<Value, WireError> {
     let operation = async {
-        let response = sender.send(request).await.map_err(|_| {
-            "Antigravity authentication request failed; its outcome may be unknown".to_owned()
+        let response = sender.send(request).await.map_err(|error| {
+            let detail = redact(error.detail(), secrets);
+            WireError::Transient(format!(
+                "Antigravity authentication request failed; its outcome may be unknown: {detail}"
+            ))
         })?;
         let status = response.status.as_u16();
         let mut stream = response.body;
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            bytes.extend_from_slice(
-                &chunk.map_err(|_| {
-                    "Antigravity authentication response was interrupted".to_owned()
-                })?,
-            );
+            let chunk = chunk.map_err(|error| {
+                let detail = redact(error.detail(), secrets);
+                WireError::Transient(format!(
+                    "Antigravity authentication response was interrupted: {detail}"
+                ))
+            })?;
+            bytes.extend_from_slice(&chunk);
         }
         if !(200..300).contains(&status) {
-            let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
-            return Err(match body.get("error").and_then(Value::as_str) {
-                Some(error @ ("invalid_grant" | "unauthorized_client")) => {
-                    Failure::Refused(format!(
-                        "Google revoked the Antigravity refresh token ({error}); sign in again"
-                    ))
-                }
-                _ if status >= 500 => {
-                    Failure::Unsettled(format!("Antigravity authentication returned HTTP {status}"))
-                }
-                _ => Failure::Unsettled(format!(
-                    "Antigravity authentication returned HTTP {status}; verify account eligibility and sign in again"
-                )),
-            });
+            return Err(non_success_error(status, &bytes));
         }
-        serde_json::from_slice(&bytes).map_err(|_| {
-            Failure::Unsettled("Antigravity authentication returned invalid JSON".to_owned())
+        serde_json::from_slice(&bytes).map_err(|error| {
+            WireError::InvalidResponse(format!(
+                "Antigravity authentication returned invalid JSON: {error}"
+            ))
         })
     };
     nanocode_platform::timeout(REQUEST_TIMEOUT, operation)
         .await
         .map_err(|_| {
-            "Antigravity authentication request timed out; its outcome is unknown".to_owned()
+            WireError::Transient(
+                "Antigravity authentication request timed out; its outcome is unknown".into(),
+            )
         })?
 }
 
-pub(super) async fn token(sender: &dyn Sender, pairs: &[(&str, &str)]) -> Result<Token, Failure> {
+pub(super) async fn token(sender: &dyn Sender, pairs: &[(&str, &str)]) -> Result<Token, WireError> {
     let mut pairs = pairs.to_vec();
     pairs.sort_by_key(|(key, _)| *key);
+    let secrets: Vec<&str> = pairs
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                *key,
+                "refresh_token" | "client_secret" | "code" | "code_verifier"
+            )
+        })
+        .map(|(_, value)| *value)
+        .collect();
     let mut body = nanocode_url::form::Serializer::new(String::new());
     body.extend_pairs(pairs);
     let mut headers = HeaderMap::new();
@@ -141,10 +191,11 @@ pub(super) async fn token(sender: &dyn Sender, pairs: &[(&str, &str)]) -> Result
             headers,
             body: body.finish().into_bytes().into(),
         },
+        &secrets,
     )
     .await?;
     serde_json::from_value(value).map_err(|_| {
-        Failure::Unsettled("Google returned an invalid Antigravity token response".into())
+        WireError::InvalidResponse("Google returned an invalid Antigravity token response".into())
     })
 }
 
@@ -167,7 +218,7 @@ async fn api_request(
         "user-agent",
         HeaderValue::from_static(USER_AGENT_SUBSCRIPTION),
     );
-    Ok(call(
+    call(
         sender,
         Request {
             method,
@@ -178,8 +229,10 @@ async fn api_request(
                 .unwrap_or_default()
                 .into(),
         },
+        &[token],
     )
-    .await?)
+    .await
+    .map_err(WireError::into_message)
 }
 
 async fn api(sender: &dyn Sender, token: &str, action: &str, body: Value) -> Result<Value, String> {
@@ -262,8 +315,12 @@ async fn onboard(sender: &dyn Sender, token: &str) -> Result<(), String> {
             response = api_request(sender, token, Method::GET, &path, None).await?;
         }
     };
-    nanocode_platform::timeout(REQUEST_TIMEOUT, operation).await
-        .map_err(|_| "Antigravity onboarding timed out; its outcome is unknown, finish account setup in Antigravity and sign in again".to_owned())?
+    nanocode_platform::timeout(REQUEST_TIMEOUT, operation)
+        .await
+        .map_err(|_| {
+            "Antigravity onboarding timed out; its outcome is unknown, finish account setup in Antigravity and sign in again"
+                .to_owned()
+        })?
 }
 
 pub(super) async fn discover_project(sender: &dyn Sender, token: &str) -> Result<String, String> {

@@ -19,6 +19,7 @@ pub struct CodexHarness {
     client_for: Option<Route>,
     direct_tools_for: Option<Direct>,
     deadline: Option<crate::Deadline>,
+    reasoning_summary: Option<crate::ReasoningSummary>,
     direct_subagents: bool,
     headless: bool,
     codesign: bool,
@@ -34,6 +35,7 @@ impl CodexHarness {
             client_for: None,
             direct_tools_for: None,
             deadline: None,
+            reasoning_summary: None,
             direct_subagents: false,
             headless: false,
             codesign: true,
@@ -43,6 +45,15 @@ impl CodexHarness {
     #[must_use]
     pub const fn deadline(mut self, deadline: crate::Deadline) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    #[must_use]
+    pub fn reasoning_summary(
+        mut self,
+        summary: impl Into<Option<crate::ReasoningSummary>>,
+    ) -> Self {
+        self.reasoning_summary = summary.into();
         self
     }
 
@@ -178,6 +189,7 @@ impl RuntimeBackend for CodexHarness {
         let headless = self.headless;
         let codesign = self.codesign;
         let deadline = self.deadline;
+        let reasoning_summary = self.reasoning_summary;
         Box::pin(async move {
             let remote = settings
                 .tools
@@ -212,6 +224,9 @@ impl RuntimeBackend for CodexHarness {
             }
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);
+            }
+            if let Some(reasoning_summary) = reasoning_summary {
+                builder = builder.reasoning_summary(reasoning_summary);
             }
             if let Some(instructions) = settings.instructions {
                 builder = builder.instructions(instructions);

@@ -4,6 +4,7 @@ mod compaction;
 mod control;
 mod driver;
 mod durability;
+mod event_media;
 mod extract;
 mod factory;
 mod facts;

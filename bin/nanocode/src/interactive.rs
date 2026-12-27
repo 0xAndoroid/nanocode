@@ -99,7 +99,7 @@ pub(super) fn interactive(
                 pick_session,
                 name,
                 prompt: args.prompt,
-                history_path: Some(prepared.home.join("history.jsonl")),
+                history_path: (!args.ephemeral).then(|| prepared.home.join("history.jsonl")),
                 home: prepared.home.clone(),
                 thinking_override: args
                     .thinking

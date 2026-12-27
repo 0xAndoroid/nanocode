@@ -9,8 +9,7 @@ use super::keys::{Accounts, AuthorizationReservation, calls_allowed};
 use super::protocol::{Challenge, Credential, INTENT_CHARGE, INTENT_SESSION, METHOD_NAME};
 use super::rpc::{Rpc, RpcFault};
 use super::signing::{
-    KeychainVersion, TempoSigningMode, build_tempo_signature_primitive, effective_signing_hash,
-    encode_signed_fee_payer_envelope,
+    build_tempo_signature_primitive, effective_signing_hash, encode_signed_fee_payer_envelope,
 };
 use super::tx::{
     self, CHAIN_ID, FEE_PAYER_MIN_REMAINING_VALIDITY_SECS, FEE_PAYER_PLACEHOLDER, MAX_FEE_PER_GAS,
@@ -990,11 +989,7 @@ impl TempoCharge {
                 got: self.chain_id,
             });
         }
-        let mode = TempoSigningMode::Keychain {
-            wallet: from,
-            key_authorization: None,
-            version: KeychainVersion::V2,
-        };
+        let mode = access_key.mode();
         let hash = effective_signing_hash(
             proof_signing_hash(
                 from,
@@ -1255,6 +1250,20 @@ pub(crate) async fn pay(
         Fault::config(format!("failed to read the active Tempo account: {error}"))
     })?;
     let charge = prepare_charge_request(challenge, expected_chain_id, client_id)?;
+    if let Some(key) = accounts.wallet_agent()
+        && !charge.amount.is_zero()
+    {
+        if charge.currency != tx::MACH {
+            return Err(Fault::config(
+                "the passkey allows agent charges in MACH only",
+            ));
+        }
+        let amount = charge
+            .amount
+            .to_u128()
+            .ok_or_else(|| Fault::config("invalid MACH charge"))?;
+        super::wallet::available(rpc, from, key, amount).await?;
+    }
     let funded = fund(charge, autoswap, rpc, from).await?;
     on_funded(funded.funding);
     let signed = funded

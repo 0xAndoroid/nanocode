@@ -146,12 +146,14 @@ pub mod sim {
         ArchivedTurnUnread,
         PromptUnacked,
         UnlistedUsesDropped,
+        ChildrenExtractDefault,
         SteerUnacked,
         FencedLogReused,
         ResumedTurnMarked,
         ResentTurnMarked,
         RefusedPromptKept,
         StoppedAgentUnhealed,
+        ForkTurnsUnhooked,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -1162,16 +1164,16 @@ impl EventLog for GateLog {
 const SUB: u64 = 1 << 16;
 
 #[derive(Serialize)]
-struct StoredAgentEvent<'a> {
+struct StoredAgentEvent<'a, T> {
     source: &'static str,
-    event: EventBody<'a>,
+    event: EventBody<'a, T>,
 }
 
 #[derive(Serialize)]
-struct EventBody<'a> {
+struct EventBody<'a, T> {
     #[serde(rename = "type")]
     kind: &'static str,
-    payload: &'a RawValue,
+    payload: &'a T,
 }
 
 #[derive(Serialize)]
@@ -1277,35 +1279,35 @@ struct ToolResultPayload<'a> {
 }
 
 #[derive(Deserialize)]
-struct OutputCodeMetadata {
-    #[serde(default)]
-    metadata: Option<CodeMetadataField>,
+struct OutputCodeMetadata<'a> {
+    #[serde(default, borrow)]
+    metadata: Option<CodeMetadataField<'a>>,
 }
 
 #[derive(Deserialize)]
-struct CodeMetadataField {
-    #[serde(default, rename = "_nanocode_code")]
-    code: Option<NestedCodeBlock>,
+struct CodeMetadataField<'a> {
+    #[serde(default, borrow, rename = "_nanocode_code")]
+    code: Option<NestedCodeBlock<'a>>,
 }
 
 #[derive(Deserialize)]
-struct NestedCodeBlock {
+struct NestedCodeBlock<'a> {
     #[serde(default)]
     origin_call_id: Option<String>,
-    #[serde(default)]
-    calls: Vec<NestedCodeCall>,
+    #[serde(default, borrow)]
+    calls: Vec<NestedCodeCall<'a>>,
 }
 
 #[derive(Deserialize)]
-struct NestedCodeCall {
+struct NestedCodeCall<'a> {
     call_id: String,
     name: String,
-    #[serde(default)]
-    input: Option<Box<RawValue>>,
-    #[serde(default)]
-    output: Option<Box<RawValue>>,
-    #[serde(default)]
-    structured_result: Option<Box<RawValue>>,
+    #[serde(default, borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    output: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    structured_result: Option<&'a RawValue>,
     #[serde(default)]
     success: Option<bool>,
     #[serde(default)]
@@ -1344,13 +1346,9 @@ struct AssistantMessagePayload<'a> {
 }
 
 fn event_body(kind: &'static str, payload: &impl Serialize) -> Result<Box<RawValue>, StoreError> {
-    let payload_raw = raw(payload)?;
     raw(&StoredAgentEvent {
         source: "agent",
-        event: EventBody {
-            kind,
-            payload: &payload_raw,
-        },
+        event: EventBody { kind, payload },
     })
 }
 
@@ -1818,6 +1816,35 @@ fn succeeded(output: &RawValue) -> Option<&'static str> {
         })
 }
 
+fn expand_code_output(output: &RawValue) -> Result<Option<Box<RawValue>>, StoreError> {
+    if !output.get().contains("\"output_from_structured\"") {
+        return Ok(None);
+    }
+    let mut value: Json = serde_json::from_str(output.get())
+        .map_err(|error| invalid("decode code output", &error))?;
+    let Some(calls) = value
+        .pointer_mut("/metadata/_nanocode_code/calls")
+        .and_then(Json::as_array_mut)
+    else {
+        return Ok(None);
+    };
+    let mut expanded = false;
+    for call in calls.iter_mut().filter_map(Json::as_object_mut) {
+        if call.get("output_from_structured") == Some(&Json::Bool(true))
+            && !call.contains_key("output")
+            && let Some(result) = call
+                .get("structured_result")
+                .filter(|value| value.is_object())
+        {
+            let text = result.to_string();
+            call.remove("output_from_structured");
+            call.insert("output".into(), Json::String(text));
+            expanded = true;
+        }
+    }
+    expanded.then(|| raw(&value)).transpose()
+}
+
 fn derive_events(
     seq: u64,
     fact: &StoredFact,
@@ -1970,6 +1997,11 @@ fn derive_events(
             let turn = paging.turn_of(fact);
             let mut events = Vec::new();
             let mut offset: u64 = 0;
+            let expanded = match expand_code_output(output_value) {
+                Ok(value) => value,
+                Err(error) => return vec![Err(error)],
+            };
+            let output_value = expanded.as_deref().unwrap_or(output_value);
             if output_value.get().contains("_nanocode_code")
                 && let Ok(parsed) = serde_json::from_str::<OutputCodeMetadata>(output_value.get())
                 && let Some(code) = parsed.metadata.and_then(|meta| meta.code)
@@ -1986,7 +2018,7 @@ fn derive_events(
                         &ToolCallPayload {
                             call_id: nested.call_id.as_str(),
                             tool: nested.name.as_str(),
-                            arguments: nested.input.as_deref(),
+                            arguments: nested.input,
                             parent_call_id: Some(parent_id),
                         },
                     );
@@ -1995,7 +2027,7 @@ fn derive_events(
                             .map(|body| logged(base.saturating_add(offset), turn, at, body)),
                     );
                     let result_body = raw(&TextResult {
-                        text: nested.output.as_deref(),
+                        text: nested.output,
                     })
                     .and_then(|result_raw| {
                         event_body(
@@ -2011,7 +2043,6 @@ fn derive_events(
                                 tool: Some(nested.name.as_str()),
                                 structured_result: nested
                                     .structured_result
-                                    .as_deref()
                                     .filter(|v| v.get() != "null"),
                                 parent_call_id: Some(parent_id),
                             },
@@ -2201,6 +2232,7 @@ impl GateLog {
             limit,
             max_bytes,
         };
+        self.facts.task().await.map_err(refused)?;
         let extract = self.facts.extract();
         let paging = self
             .facts

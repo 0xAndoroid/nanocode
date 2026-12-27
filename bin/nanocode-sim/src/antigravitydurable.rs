@@ -20,6 +20,9 @@ mod retry;
 mod steers;
 mod streak;
 mod subscription;
+mod subscription_auth;
+mod telemetry;
+mod unsent_cell;
 mod user_rules;
 mod workspace;
 
@@ -132,6 +135,7 @@ pub enum AntigravityMutation {
     OverflowCompactionSkipped,
     CompactionOverflowNotRecovered,
     CodeModeReminded,
+    LocalSettlementUnlogged,
     CancelAdmissionSkipsAttempt,
     RetryHintKept,
     ModelRetriesKeepsStale,
@@ -176,10 +180,31 @@ pub enum AntigravityMutation {
     ResumedTurnMarked,
     InstallCompactsAgain,
     StoppedOverflowInstalls,
+    ToolResultPartsDropped,
+    ToolResultBase64Kept,
+    NestedToolResultBase64Kept,
+    ProviderImageExposed,
+    UnsentCellMoved,
+    UnsentCellAnyOutcome,
+    CompositeRecoverShortCircuitsUnsent,
+    CompositeMissReturnsUnsent,
+    CompositeRefusalReturnsUnknown,
+    ModelCallSpanMissing,
+    FirstEventLatencyMissing,
+    SubscriptionCasDeadlocks,
+    SubscriptionTransientLatched,
+    SubscriptionCancelDeadlocks,
+    SubscriptionCancelDropsRotation,
+    SubscriptionCasDropsRotation,
+    SubscriptionInvalidGrantPremature,
+    SubscriptionReadyInvalidateRace,
+    SubscriptionStaleProject,
+    SubscriptionLoginReloadSkipped,
+    SubscriptionHarnessResetSkipped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 100] = [
+    const ALL: [Self; 122] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -236,6 +261,7 @@ impl AntigravityMutation {
         Self::OverflowCompactionSkipped,
         Self::CompactionOverflowNotRecovered,
         Self::CodeModeReminded,
+        Self::LocalSettlementUnlogged,
         Self::CancelAdmissionSkipsAttempt,
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
@@ -280,6 +306,27 @@ impl AntigravityMutation {
         Self::ResumedTurnMarked,
         Self::InstallCompactsAgain,
         Self::StoppedOverflowInstalls,
+        Self::ToolResultPartsDropped,
+        Self::ToolResultBase64Kept,
+        Self::NestedToolResultBase64Kept,
+        Self::ProviderImageExposed,
+        Self::UnsentCellMoved,
+        Self::UnsentCellAnyOutcome,
+        Self::CompositeRecoverShortCircuitsUnsent,
+        Self::CompositeMissReturnsUnsent,
+        Self::CompositeRefusalReturnsUnknown,
+        Self::ModelCallSpanMissing,
+        Self::FirstEventLatencyMissing,
+        Self::SubscriptionCasDeadlocks,
+        Self::SubscriptionTransientLatched,
+        Self::SubscriptionCancelDeadlocks,
+        Self::SubscriptionCancelDropsRotation,
+        Self::SubscriptionCasDropsRotation,
+        Self::SubscriptionInvalidGrantPremature,
+        Self::SubscriptionReadyInvalidateRace,
+        Self::SubscriptionStaleProject,
+        Self::SubscriptionLoginReloadSkipped,
+        Self::SubscriptionHarnessResetSkipped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -346,6 +393,7 @@ impl AntigravityMutation {
             Self::OverflowCompactionSkipped => "antigravity_overflow_compaction_skipped",
             Self::CompactionOverflowNotRecovered => "antigravity_compaction_overflow_not_recovered",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
+            Self::LocalSettlementUnlogged => "antigravity_local_settlement_unlogged",
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
@@ -390,6 +438,37 @@ impl AntigravityMutation {
             Self::UnsentUncounted => "antigravity_unsent_uncounted",
             Self::InstalledUnsentCountedTwice => "antigravity_installed_unsent_counted_twice",
             Self::EmptySummaryInstalled => "antigravity_empty_summary_installed",
+            Self::ToolResultPartsDropped => "antigravity_tool_result_parts_dropped",
+            Self::ToolResultBase64Kept => "antigravity_tool_result_base64_kept",
+            Self::NestedToolResultBase64Kept => "antigravity_nested_tool_result_base64_kept",
+            Self::ProviderImageExposed => "antigravity_provider_image_exposed",
+            Self::UnsentCellMoved => "antigravity_unsent_cell_moved",
+            Self::UnsentCellAnyOutcome => "antigravity_unsent_cell_any_outcome",
+            Self::CompositeRecoverShortCircuitsUnsent => {
+                "antigravity_composite_recover_short_circuits_unsent"
+            }
+            Self::CompositeMissReturnsUnsent => "antigravity_composite_miss_returns_unsent",
+            Self::CompositeRefusalReturnsUnknown => "antigravity_composite_refusal_returns_unknown",
+            Self::ModelCallSpanMissing => "antigravity_model_call_span_missing",
+            Self::FirstEventLatencyMissing => "antigravity_first_event_latency_missing",
+            Self::SubscriptionCasDeadlocks => "antigravity_subscription_cas_deadlocks",
+            Self::SubscriptionTransientLatched => "antigravity_subscription_transient_latched",
+            Self::SubscriptionCancelDeadlocks => "antigravity_subscription_cancel_deadlocks",
+            Self::SubscriptionCancelDropsRotation => {
+                "antigravity_subscription_cancel_drops_rotation"
+            }
+            Self::SubscriptionCasDropsRotation => "antigravity_subscription_cas_drops_rotation",
+            Self::SubscriptionInvalidGrantPremature => {
+                "antigravity_subscription_invalid_grant_premature"
+            }
+            Self::SubscriptionReadyInvalidateRace => {
+                "antigravity_subscription_ready_invalidate_race"
+            }
+            Self::SubscriptionStaleProject => "antigravity_subscription_stale_project",
+            Self::SubscriptionLoginReloadSkipped => "antigravity_subscription_login_reload_skipped",
+            Self::SubscriptionHarnessResetSkipped => {
+                "antigravity_subscription_harness_reset_skipped"
+            }
         }
     }
 
@@ -465,7 +544,28 @@ impl AntigravityMutation {
             | Self::ReadImageStructuredDropped
             | Self::ReadPdfDropped
             | Self::NestedPdfHidden => Production::None,
-            Self::TailTurnsUnread
+            Self::ToolResultPartsDropped => Production::ToolResultPartsDropped,
+            Self::ToolResultBase64Kept => Production::ToolResultBase64Kept,
+            Self::NestedToolResultBase64Kept => Production::NestedToolResultBase64Kept,
+            Self::ProviderImageExposed => Production::ProviderImageExposed,
+            Self::UnsentCellMoved => Production::UnsentCellMoved,
+            Self::UnsentCellAnyOutcome => Production::UnsentCellAnyOutcome,
+            Self::ModelCallSpanMissing => Production::ModelCallSpanMissing,
+            Self::SubscriptionHarnessResetSkipped => Production::SubscriptionHarnessResetSkipped,
+            Self::FirstEventLatencyMissing
+            | Self::SubscriptionCasDeadlocks
+            | Self::SubscriptionTransientLatched
+            | Self::SubscriptionCancelDeadlocks
+            | Self::SubscriptionCancelDropsRotation
+            | Self::SubscriptionCasDropsRotation
+            | Self::SubscriptionInvalidGrantPremature
+            | Self::SubscriptionReadyInvalidateRace
+            | Self::SubscriptionStaleProject
+            | Self::SubscriptionLoginReloadSkipped
+            | Self::CompositeRecoverShortCircuitsUnsent
+            | Self::CompositeMissReturnsUnsent
+            | Self::CompositeRefusalReturnsUnknown
+            | Self::TailTurnsUnread
             | Self::ForkRefusalRaised
             | Self::InstallCompactsAgain
             | Self::StoppedOverflowInstalls
@@ -486,6 +586,7 @@ impl AntigravityMutation {
             | Self::CloseForgetsLateCommand
             | Self::FailedPollReleases
             | Self::CloseKeepsPolling
+            | Self::LocalSettlementUnlogged
             | Self::OwnerIsConversation
             | Self::OutputKept
             | Self::LogRewritten
@@ -556,6 +657,21 @@ impl AntigravityMutation {
         }
     }
 
+    const fn code_mode(self) -> nanocode_code_mode::sim::Mutation {
+        match self {
+            Self::CompositeRecoverShortCircuitsUnsent => {
+                nanocode_code_mode::sim::Mutation::RecoverShortCircuitsUnsent
+            }
+            Self::CompositeMissReturnsUnsent => {
+                nanocode_code_mode::sim::Mutation::CompositeMissReturnsUnsent
+            }
+            Self::CompositeRefusalReturnsUnknown => {
+                nanocode_code_mode::sim::Mutation::CompositeRefusalReturnsUnknown
+            }
+            _ => nanocode_code_mode::sim::Mutation::None,
+        }
+    }
+
     const fn client(self) -> nanocode_backend_antigravity_client::sim::Mutation {
         match self {
             Self::RetryHintKept => {
@@ -566,6 +682,33 @@ impl AntigravityMutation {
             }
             Self::WebSearchUsesAgent => {
                 nanocode_backend_antigravity_client::sim::Mutation::WebSearchUsesAgent
+            }
+            Self::SubscriptionCasDeadlocks => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionCasDeadlocks
+            }
+            Self::SubscriptionTransientLatched => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionTransientLatched
+            }
+            Self::SubscriptionCancelDeadlocks => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionCancelDeadlocks
+            }
+            Self::SubscriptionCancelDropsRotation => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionCancelDropsRotation
+            }
+            Self::SubscriptionCasDropsRotation => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionCasDropsRotation
+            }
+            Self::SubscriptionInvalidGrantPremature => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionInvalidGrantPremature
+            }
+            Self::SubscriptionReadyInvalidateRace => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionReadyInvalidateRace
+            }
+            Self::SubscriptionStaleProject => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionStaleProject
+            }
+            Self::SubscriptionLoginReloadSkipped => {
+                nanocode_backend_antigravity_client::sim::Mutation::SubscriptionLoginReloadSkipped
             }
             _ => nanocode_backend_antigravity_client::sim::Mutation::None,
         }
@@ -681,7 +824,29 @@ impl AntigravityMutation {
             | Self::UnfinishedTurnUntyped
             | Self::ResumedTurnMarked
             | Self::InstallCompactsAgain
-            | Self::StoppedOverflowInstalls => Types::None,
+            | Self::StoppedOverflowInstalls
+            | Self::ToolResultPartsDropped
+            | Self::ToolResultBase64Kept
+            | Self::NestedToolResultBase64Kept
+            | Self::ProviderImageExposed
+            | Self::LocalSettlementUnlogged
+            | Self::UnsentCellMoved
+            | Self::UnsentCellAnyOutcome
+            | Self::CompositeRecoverShortCircuitsUnsent
+            | Self::CompositeMissReturnsUnsent
+            | Self::CompositeRefusalReturnsUnknown
+            | Self::ModelCallSpanMissing
+            | Self::FirstEventLatencyMissing
+            | Self::SubscriptionCasDeadlocks
+            | Self::SubscriptionTransientLatched
+            | Self::SubscriptionCancelDeadlocks
+            | Self::SubscriptionCancelDropsRotation
+            | Self::SubscriptionCasDropsRotation
+            | Self::SubscriptionInvalidGrantPremature
+            | Self::SubscriptionReadyInvalidateRace
+            | Self::SubscriptionStaleProject
+            | Self::SubscriptionLoginReloadSkipped
+            | Self::SubscriptionHarnessResetSkipped => Types::None,
         }
     }
 
@@ -1217,7 +1382,7 @@ fn runtime_on(
     tools: Tools,
     direct: bool,
 ) -> Result<Nanocode, String> {
-    let tools = if direct {
+    let tools = if direct || tools.has_code_mode_host() {
         tools
     } else {
         tools.code_mode_host(crate::simpython::SimPythonHost::code_only())
@@ -1741,8 +1906,18 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_gates::sim::mutate(mutation.gates());
     nanocode_agent::backend::sim::mutate(mutation.agent());
     nanocode_durability_core::sim::mutate(mutation.log());
+    nanocode_subagents::sim::mutate(match mutation {
+        AntigravityMutation::LocalSettlementUnlogged => {
+            nanocode_subagents::sim::Mutation::FactsSettleUnlogged
+        }
+        _ => nanocode_subagents::sim::Mutation::None,
+    });
     nanocode::router_sim::mutate(mutation.router());
     nanocode_agent::gate_log_sim::mutate(mutation.turns());
+    nanocode_code_mode::sim::mutate(mutation.code_mode());
+    crate::turn_spans::set_omit_first_event(
+        mutation == AntigravityMutation::FirstEventLatencyMissing,
+    );
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1795,8 +1970,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
         }
     }
     let (calls, errors) = delegation::simulate(seed);
-    stats.cases += 2;
-    stats.epochs += 2;
+    stats.cases += 3;
+    stats.epochs += 3;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
@@ -1853,6 +2028,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, errors) = telemetry::simulate(seed);
+    stats.cases += 3;
+    stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     let (calls, errors) = prefix::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
@@ -1904,13 +2085,21 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
     let (calls, errors) = read_image::simulate(seed);
-    stats.cases += 2;
+    stats.cases += 5;
     stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = unsent_cell::simulate(seed);
+    stats.cases += unsent_cell::CASES;
+    stats.epochs += unsent_cell::CASES * 2;
+    stats.crashes += unsent_cell::CASES;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     wrong.extend(check_pricing());
     wrong.extend(subscription::simulate(seed));
+    wrong.extend(subscription_auth::simulate(seed));
     wrong.extend(providers::simulate(
         seed,
         mutation == AntigravityMutation::ConfiguredProvidersMissing,
@@ -1926,6 +2115,10 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_agent::backend::sim::mutate(nanocode_agent::backend::sim::Mutation::None);
     nanocode_agent::gate_log_sim::mutate(nanocode_agent::gate_log_sim::Mutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
+    nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
+    nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::None);
+    nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::None);
+    crate::turn_spans::set_omit_first_event(false);
     Outcome {
         digest,
         stats,

@@ -135,6 +135,7 @@ pub(super) fn run(
         if let Some(notices) = app.host.config.clients.notifying() {
             forward_notices(notices, app.tx.clone());
         }
+        app.welcome_wallet();
         crate::update::notify(app.tx.clone());
         if let Some(updates) = app.host.runtime.take_subagent_updates() {
             forward_subagents(updates, app.tx.clone());

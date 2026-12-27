@@ -31,6 +31,8 @@ use crate::{
     turn_log::{Dispatch, EventLog, Guarded, Recording, TurnLog},
 };
 
+mod completion;
+
 pub mod sim {
     use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -42,6 +44,7 @@ pub mod sim {
         OwnedCancelCloses,
         PassEndSkipsSteerRead,
         LatePassReplacesAnswer,
+        CompletionUsageDropped,
         BlindRestart,
         RejectedTurnRetries,
         UnloggedCancelIgnored,
@@ -311,6 +314,7 @@ struct Requests {
     turns: HashMap<String, String>,
     usage: HashMap<String, nanocode_agent_core::TurnUsage>,
     cost_usd: HashMap<String, f64>,
+    completion: HashMap<String, completion::Completion>,
     holder: Option<String>,
 }
 
@@ -346,6 +350,7 @@ impl Requests {
     }
 
     fn finished(&mut self, id: &str) {
+        self.completion.remove(id);
         self.usage.remove(id);
         self.cost_usd.remove(id);
         self.turns.retain(|_, request| request != id);
@@ -385,9 +390,21 @@ impl Requests {
     fn record_run_costs(&mut self, events: &[SessionEvent], request_ids: &[Option<String>]) {
         for (event, request_id) in events.iter().zip(request_ids) {
             #[allow(irrefutable_let_patterns)]
-        let SessionEvent::Agent { event, .. } = event else {
+            let SessionEvent::Agent { event, .. } = event else {
                 continue;
             };
+            if let Some(owner) = &self.holder
+                && request_id.as_ref() == Some(owner)
+                && matches!(
+                    event.kind,
+                    AgentEventKind::ModelCallCompleted | AgentEventKind::RunCompleted
+                )
+            {
+                self.completion
+                    .entry(owner.clone())
+                    .or_default()
+                    .observe(event);
+            }
             if !matches!(
                 event.kind,
                 AgentEventKind::RunCompleted | AgentEventKind::RunFailed
@@ -1877,7 +1894,13 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                     "model": self.model,
                     "message": message,
                 }});
-                if let Some(usage) = self.shared.state.read(|state| state.usage.get(id).cloned()) {
+                if let Some(usage) = self.shared.state.read(|state| {
+                    let usage = state.usage.get(id)?;
+                    Some(match state.completion.get(id) {
+                        Some(completion) => completion.total(usage),
+                        None => usage.clone(),
+                    })
+                }) {
                     ok["ok"]["usage"] = serde_json::to_value(usage).map_err(|error| {
                         InboxError::Agent(NanocodeError::InvalidRequest(error.to_string()))
                     })?;
@@ -1951,6 +1974,9 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                     continue;
                 }
                 delegates.activity_after(root, activity.revision).await;
+            }
+            if self.events.drained().await.is_err() {
+                return DurableOutcome::Interrupted;
             }
             let replaces = !answered || sim::mutated(sim::Mutation::LatePassReplacesAnswer);
             if replaces && let Ok(Some(answers)) = self.runtime.answers_after(root, id).await {

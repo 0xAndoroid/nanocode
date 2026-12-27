@@ -1867,6 +1867,53 @@ impl CodeModeExecutors {
             None => missing.unwrap_or_else(|| Self::failed(&failure)),
         })
     }
+
+    fn recovery_routes(&self, session_id: &str, placement: Placement) -> RecoveryRoutes {
+        let mut routes = Vec::new();
+        let mut uncertain = match placement {
+            Placement::Hand(HandRoute {
+                name,
+                host: Some(host),
+            }) => {
+                routes.push((name, host));
+                false
+            }
+            Placement::Hand(HandRoute { host: None, .. }) | Placement::Local => true,
+        };
+        self.state.read(|state| {
+            if state.required.is_some() {
+                return;
+            }
+            if let Some(name) = &state.fallback
+                && !routes.iter().any(|(queued, _)| queued == name)
+            {
+                match state.reach(session_id, name) {
+                    Ok(route) => routes.push(route),
+                    Err(_) => uncertain = true,
+                }
+            }
+            if let Some(name) = &state.default
+                && !routes.iter().any(|(queued, _)| queued == name)
+                && !state.executors.contains_key(name)
+            {
+                uncertain = true;
+            }
+            for (name, host) in &state.executors {
+                if state.admits(session_id, host)
+                    && host.runs_cells()
+                    && !routes.iter().any(|(queued, _)| queued == name)
+                {
+                    routes.push((Arc::clone(name), Arc::clone(host)));
+                }
+            }
+        });
+        RecoveryRoutes { routes, uncertain }
+    }
+}
+
+struct RecoveryRoutes {
+    routes: Vec<(Arc<str>, Arc<dyn CodeModeHost>)>,
+    uncertain: bool,
 }
 
 impl CodeModeHost for CodeModeExecutors {
@@ -2035,31 +2082,51 @@ impl CodeModeHost for CodeModeExecutors {
         context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
         Box::pin(async move {
-            let mut routes = Vec::new();
-            if let Placement::Hand(HandRoute {
-                name,
-                host: Some(host),
-            }) = self.ready_placement(context.session_id()).await
-            {
-                routes.push((name, host));
-            }
-            if let Some((name, host)) = self.state.read(|state| {
-                if state.required.is_some() {
-                    return None;
-                }
-                let name = state.fallback.clone()?;
-                let host = state.executors.get(&name).cloned()?;
-                Some((name, host))
-            }) && !routes.iter().any(|(placed, _)| *placed == name)
-            {
-                routes.push((name, host));
-            }
+            let placement = self.ready_placement(context.session_id()).await;
+            let RecoveryRoutes {
+                routes,
+                mut uncertain,
+            } = self.recovery_routes(context.session_id(), placement);
+            let mut refusal = None;
+            let mut unrecorded = None;
+            let mut non_unsent = None;
             for (name, host) in routes {
-                let recovered = host.recover(context).await?;
-                if let Some(execution) = &recovered {
-                    self.record(context.session_id(), Some(&name), execution);
-                    return Ok(recovered);
+                match host.recover(context).await {
+                    Ok(Some(execution)) => {
+                        self.record(context.session_id(), Some(&name), &execution);
+                        return Ok(Some(execution));
+                    }
+                    Ok(None) => uncertain = true,
+                    Err(error) if error.is_unsent() => {
+                        if crate::sim::mutated(crate::sim::Mutation::RecoverShortCircuitsUnsent) {
+                            return Err(error);
+                        }
+                        if error.is_unrecorded() {
+                            unrecorded.get_or_insert(error);
+                        } else {
+                            refusal.get_or_insert(error);
+                        }
+                    }
+                    Err(error) => {
+                        uncertain = true;
+                        non_unsent.get_or_insert(error);
+                    }
                 }
+            }
+            if !uncertain {
+                if let Some(error) = refusal
+                    && !crate::sim::mutated(crate::sim::Mutation::CompositeRefusalReturnsUnknown)
+                {
+                    return Err(error);
+                }
+                if crate::sim::mutated(crate::sim::Mutation::CompositeMissReturnsUnsent)
+                    && let Some(error) = unrecorded
+                {
+                    return Err(error);
+                }
+            }
+            if let Some(error) = non_unsent {
+                return Err(error);
             }
             Ok(None)
         })

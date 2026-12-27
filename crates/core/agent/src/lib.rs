@@ -5,6 +5,7 @@ pub use nanocode_hedge as hedge;
 mod prompt;
 mod runtime_tools;
 pub mod session;
+pub mod title;
 pub mod usage;
 pub use agent::{
     Agent, AgentHandle, AgentSessionContext, BuilderBackend, PromptRequest, PromptRoute,

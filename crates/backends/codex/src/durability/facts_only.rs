@@ -340,27 +340,21 @@ async fn opened(
 }
 
 pub(crate) async fn open_child(
-    store: SharedStore,
+    mut store: SharedStore,
     child: String,
     record: Option<nanocode_durability::SessionRecord>,
     explicit_prompt_cache_key: Option<String>,
     settings: &nanocode_home::SessionSettings,
 ) -> AgentResult<(FactsOpened, ChildJournal)> {
-    let stored_origin = {
-        let mut probe = store.clone();
-        probe
-            .read_summary(&child)
-            .await
-            .map_err(agent_store_error)?
-            .and_then(|summary| {
-                serde_json::from_str::<nanocode_durability::SessionRecord>(&summary.value).ok()
-            })
-            .map(|record| record.lineage.origin)
-    };
-    let record = match stored_origin {
-        Some(_) => None,
-        None => record,
-    };
+    let stored = store
+        .read_summary(&child)
+        .await
+        .map_err(agent_store_error)?
+        .map(|summary| serde_json::from_str::<nanocode_durability::SessionRecord>(&summary.value))
+        .transpose()
+        .map_err(|error| invalid(&format!("has an invalid child record: {error}")))?;
+    let stored_origin = stored.as_ref().map(|record| record.lineage.origin);
+    let record = stored.or(record);
     let state = DurableSession::open_shared_described(store, child, None, record)
         .await
         .map_err(agent_error)?;

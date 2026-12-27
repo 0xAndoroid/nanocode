@@ -505,6 +505,29 @@ impl LifecycleBackend for LocalLifecycle {
         })
     }
 
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: crate::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
+        let commands = self.commands.clone();
+        let shutdown = self.shutdown.clone();
+        Box::pin(async move {
+            let model = model.as_codex().ok_or_else(|| {
+                NanocodeError::InvalidRequest(format!(
+                    "the Codex harness cannot title a session with {}",
+                    model.as_str()
+                ))
+            })?;
+            request_command(&commands, &shutdown, |result| Command::GenerateTitle {
+                content,
+                model,
+                result,
+            })
+            .await
+        })
+    }
+
     fn side_question(
         &self,
         question: String,

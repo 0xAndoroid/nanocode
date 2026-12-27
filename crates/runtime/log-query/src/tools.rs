@@ -12,18 +12,18 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const QUERY_DESCRIPTION: &str = "\
-Run a read-only SQL query against visible turn logs (enforcing tenant isolation, scope exclusions, row/byte limits, and statement timeout).\n\
+Run a read-only SELECT on visible Nanocode session logs. Use scope for the session ID and $1, $2, ... for string params. Results have columns, rows, row_count and truncated.\n\
 Tables:\n\
 - nanocode_log_scopes(scope, tenant, kind, excluded, updated_at_ms)\n\
 - nanocode_log_sessions(scope, parent_scope, title, harness, model, turn_count, event_count, first_at_ms, updated_at_ms)\n\
 - nanocode_log_turns(scope, turn_id, seq, status, outcome, actor, prompt, response, started_at_ms, ended_at_ms)\n\
 - nanocode_log_events(scope, seq, ordinal, turn_id, kind, tool, call_id, status, text, payload, at_ms)\n\
-Full-text search (GIN-indexed on Postgres; supports \"exact phrase\", OR, -exclude):\n\
+Full-text search (supports \"exact phrase\", OR, -exclude):\n\
 - SELECT scope, turn_id, seq, kind, tool, snippet, at_ms, rank FROM nanocode_log_search_events('query', '', '', 20)\n\
 - SELECT scope, turn_id, seq, status, outcome, actor, prompt, snippet, started_at_ms, rank FROM nanocode_log_search_turns('query', '', 20)\n\
-Exact substring search (when pg_trgm is enabled):\n\
+Exact substring search (local or Postgres with pg_trgm):\n\
 - SELECT scope, turn_id, seq, kind, tool, snippet, at_ms FROM nanocode_log_grep_events('substring', '', '', 20)\n\
-Tips: batch independent queries with Promise.all in Code Mode, search/narrow with FTS before fetching full event text, and prefer keyset pagination (WHERE seq >  ORDER BY seq LIMIT 50) over large OFFSET.";
+Find recent sessions with ORDER BY updated_at_ms DESC LIMIT 10. Filter turns or events by scope and order by seq. Events with the same seq have distinct ordinals. A timestamp of 0 means no time was recorded.";
 
 #[derive(Clone)]
 pub struct LogQueryTools {
@@ -89,6 +89,13 @@ impl LogQueryTools {
     #[must_use]
     pub fn into_tools(self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::new(self.into_tool()) as Arc<dyn Tool>]
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl nanocode_tool_host::runtime::DynamicToolProvider for LogQueryTools {
+    fn direct_tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.clone().into_tools()
     }
 }
 

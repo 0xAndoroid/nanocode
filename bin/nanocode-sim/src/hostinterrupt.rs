@@ -39,6 +39,7 @@ use serde_json::{Value, json};
 mod appends;
 mod delivered;
 mod fenced;
+mod forked;
 mod identified;
 mod lost;
 mod moved;
@@ -106,10 +107,11 @@ pub enum HostInterruptMutation {
     ReopenedTurnsKept,
     TakenLogReopened,
     SendingKept,
+    ForkTurnsUnhooked,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -136,6 +138,7 @@ impl HostInterruptMutation {
         Self::ReopenedTurnsKept,
         Self::TakenLogReopened,
         Self::SendingKept,
+        Self::ForkTurnsUnhooked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -167,6 +170,7 @@ impl HostInterruptMutation {
             Self::ReopenedTurnsKept => "reopened_turns_kept",
             Self::TakenLogReopened => "taken_log_reopened",
             Self::SendingKept => "sending_kept",
+            Self::ForkTurnsUnhooked => "fork_turns_unhooked",
         }
     }
 
@@ -235,6 +239,7 @@ impl HostInterruptMutation {
             Self::RecoveredTurnsDropped => nanocode_agent::gate_log_sim::Mutation::RecoveredTurnsDropped,
             Self::GateTurnsUnread => nanocode_agent::gate_log_sim::Mutation::TurnsUnread,
             Self::FencedLogReused => nanocode_agent::gate_log_sim::Mutation::FencedLogReused,
+            Self::ForkTurnsUnhooked => nanocode_agent::gate_log_sim::Mutation::ForkTurnsUnhooked,
             _ => nanocode_agent::gate_log_sim::Mutation::None,
         });
         nanocode_subagents::sim::mutate(match self {
@@ -1153,6 +1158,14 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    if mutation == HostInterruptMutation::ForkTurnsUnhooked {
+        wrong.extend(forked::simulate(seed));
+        return Outcome {
+            digest,
+            stats,
+            wrong: (!wrong.is_empty()).then(|| wrong.join(" | ")),
+        };
+    }
     if mutation == HostInterruptMutation::None {
         for identified in [false, true] {
             let (result, calls) = reopened::simulate_case(seed, identified);
@@ -1268,6 +1281,9 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
                 ));
             }
         }
+    }
+    if mutation == HostInterruptMutation::None {
+        wrong.extend(forked::simulate(seed));
     }
     let (failed, calls) = fenced::simulate_case(seed);
     stats.model_calls += calls;

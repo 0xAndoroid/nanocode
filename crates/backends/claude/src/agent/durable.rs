@@ -2361,7 +2361,19 @@ impl State {
                 result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell)) => result?,
                 () = cancel.cancelled() => match self.abandoned(id).await? {
                     Some(settled) => settled,
-                    None => self.interrupted_result(cursor, id).await?,
+                    None => {
+                        if !cancel.stopped()
+                            && !crate::sim::mutated(crate::sim::Mutation::CancelLeavesToolUnsettled)
+                            && !crate::sim::mutated(crate::sim::Mutation::InterruptedResultDropped)
+                            && let Some(facts) = self.facts()
+                        {
+                            let content = ToolResultContent::Text(StartedToolCall::REASON.into());
+                            let output = crate::durability::tool_output_raw(&content, true, None)
+                                .map_err(provider_error)?;
+                            facts.settle_unknown(id, output).await?;
+                        }
+                        self.interrupted_result(cursor, id).await?
+                    }
                 },
             }
         } else if self.code_only

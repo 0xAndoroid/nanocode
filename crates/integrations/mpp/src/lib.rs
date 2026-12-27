@@ -17,11 +17,12 @@ pub mod provider;
 pub mod proxy;
 mod rpc;
 pub mod session;
-pub mod sim;
 mod signing;
+pub mod sim;
 pub mod store;
 pub mod tempo_id;
 pub mod tx;
+pub mod wallet;
 mod x509;
 
 pub type Listeners = Atom<Vec<UnboundedSender<String>>>;

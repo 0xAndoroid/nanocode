@@ -411,10 +411,19 @@ impl std::fmt::Display for ClientError {
                 write!(formatter, "Gemini request is invalid: {detail}")
             }
             Self::Blocked(detail) => write!(formatter, "Gemini blocked the request: {detail}"),
-            Self::SubscriptionAuth(detail) => write!(
-                formatter,
-                "Antigravity subscription authentication failed: {detail}\nhint: run `{SUBSCRIPTION_LOGIN_COMMAND}` to sign in again"
-            ),
+            Self::SubscriptionAuth(detail) => {
+                write!(
+                    formatter,
+                    "Antigravity subscription authentication failed: {detail}"
+                )?;
+                match mentions_reauth(detail) {
+                    true => write!(
+                        formatter,
+                        "\nhint: run `{SUBSCRIPTION_LOGIN_COMMAND}` to sign in again"
+                    ),
+                    false => Ok(()),
+                }
+            }
             Self::PlanAuth(detail) => {
                 write!(formatter, "Google AI plan authentication failed: {detail}")
             }
@@ -803,14 +812,23 @@ impl Endpoint {
         }
     }
 
-    async fn authorized_headers(&self) -> Result<(HeaderMap, Option<String>), ClientError> {
+    async fn authorized_headers(
+        &self,
+    ) -> Result<(HeaderMap, Option<String>, Option<String>), ClientError> {
         let mut headers = self.headers();
-        let token = match &self.auth {
+        let (token, project) = match &self.auth {
             Auth::Subscription(auth) => {
-                Some(auth.token().await.map_err(ClientError::SubscriptionAuth)?)
+                let resolved = auth
+                    .resolve_auth()
+                    .await
+                    .map_err(ClientError::SubscriptionAuth)?;
+                (Some(resolved.access_token), Some(resolved.project))
             }
-            Auth::Plan(auth) => Some(auth.token().await.map_err(ClientError::PlanAuth)?),
-            Auth::ApiKey(_) | Auth::Bearer(_) | Auth::Google(_) | Auth::None => None,
+            Auth::Plan(auth) => (
+                Some(auth.token().await.map_err(ClientError::PlanAuth)?),
+                None,
+            ),
+            Auth::ApiKey(_) | Auth::Bearer(_) | Auth::Google(_) | Auth::None => (None, None),
         };
         if let Some(token) = token {
             let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
@@ -818,10 +836,10 @@ impl Endpoint {
             })?;
             value.set_sensitive(true);
             headers.insert(HeaderName::from_static("authorization"), value);
-            return Ok((headers, Some(token)));
+            return Ok((headers, Some(token), project));
         }
         let Auth::Google(auth) = &self.auth else {
-            return Ok((headers, None));
+            return Ok((headers, None, None));
         };
         let token = auth
             .token()
@@ -837,7 +855,7 @@ impl Endpoint {
         if let Some(project) = auth.user_project() {
             put("x-goog-user-project", project);
         }
-        Ok((headers, Some(token)))
+        Ok((headers, Some(token), None))
     }
 
     fn headers(&self) -> HeaderMap {
@@ -905,6 +923,34 @@ const UNGATED: Option<fn() -> std::future::Ready<bool>> = None;
 enum GenerateKind {
     Agent,
     WebSearch,
+}
+
+enum Payload<'a> {
+    Ready(RequestBody),
+    Raw {
+        model: &'a str,
+        body: &'a str,
+        kind: GenerateKind,
+    },
+    Contents {
+        model: &'a str,
+        body: ContentsBody,
+        facts: &'a BodyFacts,
+    },
+}
+
+impl Payload<'_> {
+    fn build(&self, client: &Client, project: Option<&str>) -> Result<RequestBody, ClientError> {
+        match self {
+            Self::Ready(body) => Ok(body.clone()),
+            Self::Raw { model, body, kind } => client
+                .request_body(model, body, *kind, project)
+                .map(|encoded| RequestBody::from(encoded.into_owned())),
+            Self::Contents { model, body, facts } => {
+                client.contents_body(model, body.clone(), facts, project)
+            }
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1022,10 +1068,10 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        body: &RequestBody,
+        payload: &Payload<'_>,
         admit: Option<impl Fn() -> F>,
     ) -> Result<nanocode_http::layer::Response, Attempt> {
-        let (headers, token) = self
+        let (headers, token, project) = self
             .endpoint
             .authorized_headers()
             .await
@@ -1034,7 +1080,9 @@ impl Client {
             method,
             url: self.url(path),
             headers,
-            body: body.clone(),
+            body: payload
+                .build(self, project.as_deref())
+                .map_err(Attempt::Fatal)?,
         };
         let response = match admit {
             Some(check) => {
@@ -1108,14 +1156,14 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        body: &RequestBody,
+        payload: &Payload<'_>,
         hint: Hint<'_>,
     ) -> Result<nanocode_http::layer::Response, ClientError> {
         let mut delay = self.retry.initial;
         let mut attempt = 0;
         let mut disabled = self.service_disabled_backoff().iter();
         let result = loop {
-            match self.send_once(method.clone(), path, body, UNGATED).await {
+            match self.send_once(method.clone(), path, payload, UNGATED).await {
                 Ok(response) => break Ok(response),
                 Err(Attempt::ServiceDisabled(error)) => match disabled.next() {
                     Some(wait) => nanocode_platform::sleep(*wait).await,
@@ -1141,10 +1189,19 @@ impl Client {
         path: &str,
         body: &str,
     ) -> Result<serde_json::Value, ClientError> {
-        let request = RequestBody::from(body.to_owned());
-        let response = self
-            .send(method, path, &request, Hint::Request(body))
-            .await?;
+        let payload = Payload::Ready(RequestBody::from(body.to_owned()));
+        self.json_payload(method, path, &payload, Hint::Request(body))
+            .await
+    }
+
+    async fn json_payload(
+        &self,
+        method: Method,
+        path: &str,
+        payload: &Payload<'_>,
+        hint: Hint<'_>,
+    ) -> Result<serde_json::Value, ClientError> {
+        let response = self.send(method, path, payload, hint).await?;
         let bytes = collect(response.body)
             .await
             .map_err(|error| ClientError::Transport(error.detail().to_owned()))?;
@@ -1161,9 +1218,10 @@ impl Client {
         model: &str,
         body: &'a str,
         kind: GenerateKind,
+        resolved_project: Option<&str>,
     ) -> Result<Cow<'a, str>, ClientError> {
         let project = match &self.endpoint.route {
-            Route::Antigravity { project } => project,
+            Route::Antigravity { project } => resolved_project.unwrap_or(project),
             Route::GoogleAiPlan => return plan::request(model, body).map(Cow::Owned),
             Route::GeminiApi => {
                 if self.is_default_gemini_api()
@@ -1280,7 +1338,7 @@ impl Client {
                 ClientError::Decode("Antigravity model catalog has no web search model".to_owned())
             }
         })?;
-        self.generate_kind(model, body, GenerateKind::WebSearch)
+        self.generate_kind(&model, body, GenerateKind::WebSearch)
             .await
     }
 
@@ -1293,14 +1351,15 @@ impl Client {
         if self.endpoint.route == Route::GoogleAiPlan {
             return self.stream(model, body, &mut |_| {}).await;
         }
-        let body = self.request_body(model, body, kind)?;
-        let value = self
-            .json(
-                Method::POST,
-                &self.endpoint.model_path(model, "generateContent"),
-                &body,
-            )
-            .await?;
+        let path = self.endpoint.model_path(model, "generateContent");
+        let value = if matches!(self.endpoint.auth, Auth::Subscription(_)) {
+            let payload = Payload::Raw { model, body, kind };
+            self.json_payload(Method::POST, &path, &payload, Hint::Model(model))
+                .await?
+        } else {
+            let body = self.request_body(model, body, kind, None)?;
+            self.json(Method::POST, &path, &body).await?
+        };
         let response = match self.endpoint.route {
             Route::Antigravity { .. } => serde_json::from_value::<SubscriptionResponse>(value)
                 .map(|wrapped| wrapped.response),
@@ -1320,9 +1379,17 @@ impl Client {
         body: &str,
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, ClientError> {
-        let body = self.request_body(model, body, GenerateKind::Agent)?;
-        let body = RequestBody::from(body.into_owned());
-        self.stream_request(model, &body, &mut |event| {
+        let payload = if matches!(self.endpoint.auth, Auth::Subscription(_)) {
+            Payload::Raw {
+                model,
+                body,
+                kind: GenerateKind::Agent,
+            }
+        } else {
+            let body = self.request_body(model, body, GenerateKind::Agent, None)?;
+            Payload::Ready(RequestBody::from(body.into_owned()))
+        };
+        self.stream_request(model, &payload, &mut |event| {
             if let StreamEvent::Part(part) = event {
                 on_part(part);
             }
@@ -1338,8 +1405,7 @@ impl Client {
         facts: &BodyFacts,
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, ClientError> {
-        let body = self.contents_body(model, body, facts)?;
-        self.stream_request(model, &body, &mut |event| {
+        self.stream_contents_with_tier(model, body, facts, &mut |event| {
             if let StreamEvent::Part(part) = event {
                 on_part(part);
             }
@@ -1367,8 +1433,8 @@ impl Client {
         facts: &BodyFacts,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
-        let body = self.contents_body(model, body, facts)?;
-        self.stream_request(model, &body, on_event).await
+        self.stream_contents_gated(model, body, facts, on_event, UNGATED)
+            .await
     }
 
     pub async fn stream_contents_gated<F: Future<Output = bool>>(
@@ -1379,8 +1445,14 @@ impl Client {
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
         admit: Option<impl Fn() -> F>,
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
-        let body = self.contents_body(model, body, facts)?;
-        self.stream_attempts(model, &body, on_event, admit).await
+        let payload = if matches!(self.endpoint.auth, Auth::Subscription(_))
+            && !mutated(Mutation::SubscriptionStaleProject)
+        {
+            Payload::Contents { model, body, facts }
+        } else {
+            Payload::Ready(self.contents_body(model, body, facts, None)?)
+        };
+        self.stream_attempts(model, &payload, on_event, admit).await
     }
 
     fn contents_body(
@@ -1388,13 +1460,14 @@ impl Client {
         model: &str,
         body: ContentsBody,
         facts: &BodyFacts,
+        resolved_project: Option<&str>,
     ) -> Result<RequestBody, ClientError> {
         let stream = cfg!(target_family = "wasm");
         let encode = |error: std::io::Error| {
             ClientError::InvalidRequest(format!("encode the request: {error}"))
         };
         let project = match &self.endpoint.route {
-            Route::Antigravity { project } => project,
+            Route::Antigravity { project } => resolved_project.unwrap_or(project),
             Route::GoogleAiPlan => {
                 let text = body.encode().map_err(encode)?;
                 return plan::request(model, &text).map(RequestBody::from);
@@ -1502,16 +1575,17 @@ impl Client {
     async fn stream_request(
         &self,
         model: &str,
-        body: &RequestBody,
+        payload: &Payload<'_>,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
-        self.stream_attempts(model, body, on_event, UNGATED).await
+        self.stream_attempts(model, payload, on_event, UNGATED)
+            .await
     }
 
     async fn stream_attempts<F: Future<Output = bool>>(
         &self,
         model: &str,
-        body: &RequestBody,
+        payload: &Payload<'_>,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
         admit: Option<impl Fn() -> F>,
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
@@ -1526,7 +1600,7 @@ impl Client {
         let result = loop {
             on_event(StreamEvent::AttemptStarted { attempt });
             match self
-                .stream_once(&path, body, attempt, on_event, admit.as_ref())
+                .stream_once(&path, payload, attempt, on_event, admit.as_ref())
                 .await
             {
                 Ok((reply, priority)) => break Ok((reply, attempt, priority)),
@@ -1589,13 +1663,13 @@ impl Client {
     async fn stream_once<F: Future<Output = bool>>(
         &self,
         path: &str,
-        body: &RequestBody,
+        payload: &Payload<'_>,
         attempt: u32,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
         admit: Option<impl Fn() -> F>,
     ) -> Result<(Reply, Option<bool>), Attempt> {
         let started = nanocode_platform::now();
-        let response = self.send_once(Method::POST, path, body, admit).await?;
+        let response = self.send_once(Method::POST, path, payload, admit).await?;
         let send_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         on_event(StreamEvent::ResponseHeaders { attempt, send_ns });

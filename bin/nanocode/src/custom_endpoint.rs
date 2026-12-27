@@ -75,7 +75,22 @@ pub fn apply(
             }
         }
         OpenAiEndpoint::Custom(base) => {
-            clients = clients.unlisted_models(nanocode::HarnessFamily::Codex);
+            let native = signed_in_to_chatgpt(
+                home,
+                key.as_ref()
+                    .map_or("the configured endpoint", |(name, _)| name.as_str()),
+            )?;
+            clients = clients
+                .unlisted_models(nanocode::HarnessFamily::Codex)
+                .custom_openai(crate::host::CustomOpenAi {
+                    base_url: base.clone(),
+                    api_key: key.as_ref().map(|(_, key)| key.clone()),
+                });
+            if native {
+                let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, None)
+                    .map_err(|error| error.to_string())?;
+                clients = clients.native_openai(move || nanocode::OpenAi::builder(auth.clone()));
+            }
             let auth = match key {
                 Some((_, key)) => nanocode::codex::OpenAiAuth::api_key(key),
                 None => nanocode::codex::OpenAiAuth::gateway_managed(),
@@ -83,6 +98,7 @@ pub fn apply(
             clients = clients.openai(move || {
                 nanocode::OpenAi::builder(auth.clone())
                     .api_base_url(base.clone())
+                    .custom_model_function_tools()
                     .transport(nanocode::codex::transport::ResponsesTransport::Https)
             });
         }

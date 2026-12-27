@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use super::registry::Catalog;
 use super::*;
 use crate::embedded::{CodeModeHost, CodeModeHostError};
-use nanocode_code_mode::remote::{CodeModeExecutors, HandRoute, Placement};
+use nanocode_code_mode::remote::{CodeModeExecutors, Placement};
 use nanocode_sync::Atom;
 
 use crate::effects::{Deferred, ended};
@@ -1537,14 +1537,17 @@ impl NativeToolRuntime {
         Result<Option<CodeModeExecution>, crate::embedded::CodeModeHostError>,
     > {
         Box::pin(async move {
-            match (&self.executors, self.placement(context.session_id())) {
-                (
-                    Some(_),
-                    Placement::Hand(HandRoute {
-                        host: Some(host), ..
-                    }),
-                ) => host.recover(context).await,
-                _ => Ok(None),
+            let Some(executors) = &self.executors else {
+                return Ok(None);
+            };
+            self.track(context.session_id());
+            match executors.recover(context).await {
+                Err(error)
+                    if error.is_unsent() && (self.opened_on.is_none() || self.hand_changed()) =>
+                {
+                    Ok(None)
+                }
+                other => other,
             }
         })
     }

@@ -47,6 +47,7 @@ pub(crate) struct ToolCallOutput {
     pub(crate) text: String,
     pub(crate) full: Option<String>,
     pub(crate) parts: Vec<Part>,
+    pub(crate) mask_images: bool,
     pub(crate) truncated: bool,
 }
 
@@ -61,6 +62,11 @@ impl ToolCallOutput {
         let result = Self {
             text,
             full: output.event_text,
+            mask_images: !parts.is_empty()
+                && output.metadata.as_deref().is_some_and(|raw| {
+                    serde_json::from_str(raw.get())
+                        .map_or(true, |meta| preview::provider_media(&meta))
+                }),
             parts,
             truncated: false,
         };
@@ -76,9 +82,16 @@ impl ToolCallOutput {
             text,
             full: None,
             parts: Vec::new(),
+            mask_images: false,
             truncated: false,
         }
     }
+}
+
+pub(crate) enum RecoveredCall {
+    Found(std::result::Result<ToolCallOutput, ToolCallOutput>),
+    Unsent,
+    Unknown,
 }
 
 #[derive(Clone)]
@@ -134,11 +147,30 @@ impl CodeModeObserver for Observer<'_> {
             }
             CodeModeUpdate::NestedCallCompleted(call) => {
                 self.pending.complete(&call.call_id);
-                let output = preview::EventOutput::new(
-                    &call.output,
+                let summary;
+                let body = if call.name == "read_file"
+                    && let ToolOutputBody::Content(items) = &call.output
+                    && let [
+                        ToolOutputContent::InputText { text },
+                        ToolOutputContent::InputImage { .. },
+                    ] = items.as_slice()
+                    && call.structured_result.as_str() == Some(text)
+                {
+                    summary = ToolOutputBody::Text(text.clone());
+                    &summary
+                } else {
+                    &call.output
+                };
+                let mut output = preview::EventOutput::new(
+                    body,
                     &call.structured_result,
                     call.metadata.as_deref(),
                 );
+                let keep_base64 =
+                    crate::sim::mutated(crate::sim::Mutation::NestedToolResultBase64Kept);
+                if !keep_base64 {
+                    crate::event_media::redact_body(&mut output.result, &call.output);
+                }
                 let mut payload = json!({
                     "call_id": call.call_id,
                     "tool": call.name,
@@ -151,7 +183,13 @@ impl CodeModeObserver for Observer<'_> {
                     payload["parent_call_id"] = json!(self.parent(&call.call_id));
                 }
                 if !output.structured_result.is_null() {
-                    payload["structured_result"] = output.structured_result.into_owned();
+                    payload["structured_result"] = match keep_base64 {
+                        true => output.structured_result.into_owned(),
+                        false => crate::event_media::redacted_value(
+                            &output.structured_result,
+                            &call.output,
+                        ),
+                    };
                 }
                 crate::driver::emit(self.events, AgentEventKind::ToolResult, payload);
             }
@@ -637,19 +675,30 @@ impl NanoTools {
         self.runtime.abandon(call_id).await
     }
 
-    pub async fn recover(
-        &self,
-        name: &str,
-        context: ToolContext<'_>,
-    ) -> Option<std::result::Result<ToolCallOutput, ToolCallOutput>> {
-        match self.routes.get(name)? {
-            Route::Python => {
-                let execution = self.runtime.recover_code(context).await.ok()??;
-                Some(rendered(execution).await)
-            }
+    pub(crate) async fn recover(&self, name: &str, context: ToolContext<'_>) -> RecoveredCall {
+        let Some(route) = self.routes.get(name) else {
+            return RecoveredCall::Unknown;
+        };
+        match route {
+            Route::Python => match self.runtime.recover_code(context).await {
+                Ok(Some(execution)) => RecoveredCall::Found(rendered(execution).await),
+                Err(error)
+                    if (error.is_unsent()
+                        || crate::sim::mutated(crate::sim::Mutation::UnsentCellAnyOutcome))
+                        && !crate::sim::mutated(crate::sim::Mutation::UnsentCellMoved) =>
+                {
+                    RecoveredCall::Unsent
+                }
+                Ok(None) if crate::sim::mutated(crate::sim::Mutation::UnsentCellAnyOutcome) => {
+                    RecoveredCall::Unsent
+                }
+                Ok(None) | Err(_) => RecoveredCall::Unknown,
+            },
             Route::Function(target) | Route::Freeform(target) => {
-                let output = self.runtime.recover_tool(target, context).await?;
-                Some(ToolCallOutput::direct(output).await)
+                let Some(output) = self.runtime.recover_tool(target, context).await else {
+                    return RecoveredCall::Unknown;
+                };
+                RecoveredCall::Found(ToolCallOutput::direct(output).await)
             }
         }
     }
@@ -698,6 +747,7 @@ async fn rendered(
     nanocode_image::prepare_output_images(&mut execution.output).await;
     let truncated = execution.truncated;
     let (body, parts) = body_parts(&execution.output);
+    let mask_images = mask_python_images(&parts, execution.nested_calls);
     let mut text = std::iter::once(body)
         .chain(
             execution
@@ -712,12 +762,56 @@ async fn rendered(
         text,
         full: None,
         parts,
+        mask_images,
         truncated,
     };
     match execution.success {
         true => Ok(result),
         false => Err(result),
     }
+}
+
+fn mask_python_images(
+    parts: &[Part],
+    nested: Vec<nanocode_tool_host::embedded::NestedToolCall>,
+) -> bool {
+    let images = parts
+        .iter()
+        .filter_map(|part| part.inline_data.as_ref())
+        .filter(|inline| inline.mime_type.starts_with("image/"))
+        .map(|inline| inline.data.as_str());
+    if !images
+        .clone()
+        .any(|data| data.len() <= crate::event_media::EVENT_INLINE_BYTES)
+    {
+        return false;
+    }
+    let calls = nested.into_iter().map(|call| {
+        let mut entry = json!({"metadata": call.metadata});
+        if let ToolOutputBody::Content(items) = call.output {
+            entry["output"] = Value::Array(
+                items
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        ToolOutputContent::InputImage { image_url, .. } => {
+                            let mut image = json!({"type": "input_image"});
+                            image["image_url"] = Value::String(image_url);
+                            Some(image)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+        entry
+    });
+    let mut metadata = json!({"_nanocode_code": {}});
+    metadata["_nanocode_code"]["calls"] = Value::Array(calls.collect());
+    preview::mask_event_images(
+        nanocode_tool_host::code_mode::PYTHON_TOOL_NAME,
+        Some(&metadata),
+        images,
+    )
 }
 
 pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {

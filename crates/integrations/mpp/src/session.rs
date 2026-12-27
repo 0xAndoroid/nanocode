@@ -246,7 +246,7 @@ struct Shared {
 pub struct SessionProvider {
     signer: PrimitiveSigner,
     rpc: Rpc,
-    authorized_signer: Option<Address>,
+    voucher_key: Option<PrimitiveSigner>,
     signing_mode: TempoSigningMode,
     default_deposit: Option<u128>,
     max_deposit: Option<u128>,
@@ -512,7 +512,7 @@ impl SessionProvider {
         Ok(Self {
             signer: PrimitiveSigner::from(key),
             rpc: Rpc::new(None, url),
-            authorized_signer: None,
+            voucher_key: None,
             signing_mode: TempoSigningMode::Direct,
             default_deposit: None,
             max_deposit: None,
@@ -532,8 +532,8 @@ impl SessionProvider {
         self
     }
 
-    pub(crate) const fn with_authorized_signer(mut self, address: Address) -> Self {
-        self.authorized_signer = Some(address);
+    pub(crate) fn with_voucher_key(mut self, key: Option<super::keys::KeySigner>) -> Self {
+        self.voucher_key = key.map(PrimitiveSigner::from);
         self
     }
 
@@ -582,7 +582,7 @@ impl SessionProvider {
     }
 
     fn voucher_signer(&self) -> Address {
-        self.authorized_signer.unwrap_or(self.signer.address())
+        self.voucher_key.as_ref().unwrap_or(&self.signer).address()
     }
 
     pub fn spend(&self) -> SessionSpend {
@@ -771,6 +771,28 @@ impl SessionProvider {
                 .or(advertised)
                 .unwrap_or_else(|| self.default_fee_token(currency, route)),
         })
+    }
+
+    async fn wallet_deposit(
+        &self,
+        currency: Address,
+        amount: u128,
+        minimum: u128,
+    ) -> Result<u128, Fault> {
+        if self.voucher_key.is_none()
+            || !matches!(self.signing_mode, TempoSigningMode::Keychain { .. })
+        {
+            return Ok(amount);
+        }
+        if currency != tx::MACH {
+            return Err(Fault::config(
+                "the passkey allows agent deposits in MACH only",
+            ));
+        }
+        let left =
+            super::wallet::available(&self.rpc, self.payer(), self.signer.address(), minimum)
+                .await?;
+        Ok(amount.min(left))
     }
 
     fn key_token_limit(&self, currency: Address) -> Option<u128> {
@@ -1546,7 +1568,9 @@ impl SessionProvider {
 
     fn sign(&self, hash: &Hash, label: &str) -> Result<String, Fault> {
         let signature = self
-            .signer
+            .voucher_key
+            .as_ref()
+            .unwrap_or(&self.signer)
             .sign_hash(hash)
             .map_err(|error| Fault::Internal(format!("failed to sign {label}: {error}")))?;
         Ok(hex::encode_prefixed(signature.to_bytes()))
@@ -1899,6 +1923,8 @@ impl SessionProvider {
         let currency: Address = entry.descriptor.token.parse().map_err(|error| {
             Fault::config(format!("invalid TIP-1034 descriptor token: {error}"))
         })?;
+        self.wallet_deposit(currency, additional, additional)
+            .await?;
         let (prefix_calls, route) = self.autoswap_calls(payer, currency, additional).await?;
         let fee_token = self.session_fee_token(&request, currency, route.as_ref())?;
         let payload = self
@@ -2807,6 +2833,7 @@ impl SessionProvider {
                 .await;
         }
         let deposit = self.resolve_deposit(request.suggested_deposit.as_deref(), currency)?;
+        let deposit = self.wallet_deposit(currency, deposit, amount).await?;
         if deposit < amount {
             return Err(Fault::config(format!(
                 "opening deposit {deposit} below request amount {amount}"

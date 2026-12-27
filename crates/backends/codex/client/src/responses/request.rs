@@ -1363,10 +1363,16 @@ impl RenderTemplate {
                 .wire_thinking(policy.thinking)
                 .request_value()
                 .to_owned(),
-            summary: policy
-                .model
-                .requests_reasoning_summary()
-                .then(|| "auto".to_owned()),
+            summary: config
+                .reasoning_summary
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ReasoningSummaryDropped))
+                .map(|summary| summary.as_str().to_owned())
+                .or_else(|| {
+                    policy
+                        .model
+                        .requests_reasoning_summary()
+                        .then(|| "auto".to_owned())
+                }),
             lite: policy.model.uses_responses_lite(),
             store: retained.map_or(config.store_responses, |retained| retained.store_responses),
             max_output_tokens: config.max_output_tokens,
@@ -1406,10 +1412,7 @@ impl RenderTemplate {
                 && retained.map_or(config.model_id_prefix.is_none(), |retained| {
                     retained.model_id_prefix.is_none()
                 }),
-            custom_tools_as_functions: config
-                .responses_gateway
-                .as_deref()
-                .is_some_and(|gateway| gateway.sends_custom_tools_as_functions(policy.model)),
+            custom_tools_as_functions: config.sends_custom_tools_as_functions(policy.model),
             strip_image_detail: matches!(
                 policy.model,
                 crate::client::Model::Sol

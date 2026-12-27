@@ -355,12 +355,61 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         .await
 }
 
+fn model_response(
+    id: Option<&str>,
+    model: Option<&str>,
+    status: Option<&str>,
+    output: &(impl Serialize + ?Sized),
+    usage: Option<&Usage>,
+) -> Result<Box<RawValue>> {
+    let mut response = serde_json::Map::new();
+    if let Some(id) = id {
+        response.insert("id".to_owned(), serde_json::Value::String(id.to_owned()));
+    }
+    if let Some(model) = model {
+        response.insert(
+            "model".to_owned(),
+            serde_json::Value::String(model.to_owned()),
+        );
+    }
+    if let Some(status) = status.filter(|s| !s.is_empty()) {
+        response.insert(
+            "status".to_owned(),
+            serde_json::Value::String(status.to_owned()),
+        );
+    }
+    response.insert(
+        "output".to_owned(),
+        serde_json::to_value(output).map_err(|error| {
+            NanocodeError::InvalidExecutionPolicy(format!("a Codex fact does not encode: {error}"))
+        })?,
+    );
+    if let Some(usage) = usage {
+        response.insert(
+            "usage".to_owned(),
+            serde_json::to_value(usage).map_err(|error| {
+                NanocodeError::InvalidExecutionPolicy(format!(
+                    "a Codex fact does not encode: {error}"
+                ))
+            })?,
+        );
+    }
+    raw(&serde_json::Value::Object(response))
+}
+
+pub(super) struct CompactionFact {
+    pub(super) model: Model,
+    pub(super) status: String,
+    pub(super) usage: Option<Usage>,
+}
+
 pub(super) async fn fact_compaction(
     steps: Option<&ExecutionSteps>,
     logical_turn: u64,
     settings: Option<Settings>,
     history: &RequestHistory,
     candidate: crate::durability::CutTemplate,
+    meta: CompactionFact,
 ) -> Result<()> {
     let Some(steps) = steps else {
         return Ok(());
@@ -370,7 +419,15 @@ pub(super) async fn fact_compaction(
     };
     let turn = steps.operation_id().to_owned();
     let output = history.full().iter().collect::<Vec<_>>();
-    let response = raw(&serde_json::json!({ "output": output }))?;
+    let response = model_response(
+        None,
+        Some(meta.model.as_str()),
+        Some(&meta.status),
+        &output,
+        meta.usage
+            .as_ref()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::CompactionUsageDropped)),
+    )?;
     facts
         .compaction(move |fold| {
             let compacting =
@@ -419,39 +476,9 @@ pub(super) async fn fact_model(
     {
         return Ok(());
     }
-    let mut response = serde_json::Map::new();
-    response.insert("id".to_owned(), serde_json::Value::String(id.to_owned()));
-    if let Some(model) = model {
-        response.insert(
-            "model".to_owned(),
-            serde_json::Value::String(model.to_owned()),
-        );
-    }
-    if let Some(status) = status.filter(|s| !s.is_empty()) {
-        response.insert(
-            "status".to_owned(),
-            serde_json::Value::String(status.to_owned()),
-        );
-    }
-    response.insert(
-        "output".to_owned(),
-        serde_json::to_value(output).map_err(|error| {
-            NanocodeError::InvalidExecutionPolicy(format!("a Codex fact does not encode: {error}"))
-        })?,
-    );
-    if let Some(usage) = usage {
-        response.insert(
-            "usage".to_owned(),
-            serde_json::to_value(usage).map_err(|error| {
-                NanocodeError::InvalidExecutionPolicy(format!(
-                    "a Codex fact does not encode: {error}"
-                ))
-            })?,
-        );
-    }
     let fact = Fact::ModelOut(ModelOut {
         turn: turn.to_owned(),
-        response: raw(&serde_json::Value::Object(response))?,
+        response: model_response(Some(id), model, status, output, usage)?,
         content: None,
         duration_ns,
         attempt: attempt.map(|a| format!("{a}")),
@@ -699,7 +726,10 @@ pub(crate) enum StoppedCall {
     },
     Aborted {
         call_id: String,
-        item: ResponseItem,
+        tool: String,
+        kind: CodeCallKind,
+        output: ToolOutputBody,
+        duration_ns: u64,
     },
 }
 
@@ -707,20 +737,80 @@ impl StoppedCall {
     pub(super) fn into_items(self) -> Vec<ResponseItem> {
         match self {
             Self::Completed { items, .. } => items,
-            Self::Aborted { item, .. } => vec![item],
+            Self::Aborted {
+                call_id,
+                kind,
+                output,
+                ..
+            } => vec![tool_output(kind, call_id, &output)],
         }
     }
 
     fn settled(self, fold: &CodexFold) -> Vec<ResponseItem> {
         let (call_id, items) = match self {
             Self::Completed { call_id, items } => (call_id, items),
-            Self::Aborted { call_id, item } => {
-                let item = fold.settled_output(&call_id).cloned().unwrap_or(item);
+            Self::Aborted {
+                call_id,
+                kind,
+                output,
+                ..
+            } => {
+                let item = fold
+                    .settled_output(&call_id)
+                    .cloned()
+                    .unwrap_or_else(|| tool_output(kind, call_id.clone(), &output));
                 (call_id, vec![item])
             }
         };
         named_outputs(&call_id, fold.tool_output_tokens(), items)
     }
+}
+
+async fn fact_result_unknown(facts: &CodexFacts, turn: &str, call: &StoppedCall) -> Result<()> {
+    let StoppedCall::Aborted {
+        call_id,
+        tool,
+        kind,
+        output,
+        duration_ns,
+    } = call
+    else {
+        return Ok(());
+    };
+    let id = call_id.clone();
+    let open = facts
+        .read(move |fold| {
+            fold.open_call(&id)
+                .is_some_and(|call| call.intended && !call.output)
+        })
+        .await?;
+    if !open {
+        return Ok(());
+    }
+    let wire = ToolOutputWire {
+        output: output.clone(),
+        success: false,
+        structured_result: None,
+        metadata: None,
+        process_trace: None,
+    };
+    let fact = Fact::EffectResult(EffectResult {
+        call_id: call_id.clone(),
+        output: raw(&wire)?,
+        duration_ns: Some(*duration_ns),
+        status: Some("unknown".to_owned()),
+        tool: Some(tool.clone()),
+        structured_result: None,
+    });
+    facts.commit(fact).await?;
+    if matches!(kind, CodeCallKind::ToolSearch) {
+        let rendered = CodexDecision::Rendered {
+            call_id: call_id.clone(),
+            items: vec![tool_search_output(call_id.clone(), Vec::new())],
+        };
+        facts.commit(decided(facts, turn, rendered)?).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn fact_interrupted(
@@ -730,6 +820,12 @@ pub(super) async fn fact_interrupted(
     client_authored: std::collections::BTreeSet<String>,
     stopped: Vec<StoppedCall>,
 ) -> Result<Vec<ResponseItem>> {
+    if !facts.reconciles() && !crate::sim::mutated(crate::sim::Mutation::CancelLeavesToolUnsettled)
+    {
+        for call in &stopped {
+            fact_result_unknown(facts, turn, call).await?;
+        }
+    }
     let kept = history.len();
     let only = facts.keeps_only_facts();
     let turn = turn.to_owned();

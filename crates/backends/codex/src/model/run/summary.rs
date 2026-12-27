@@ -9,6 +9,7 @@ use nanocode_agent_core::compaction::{
 };
 
 pub(super) struct SummaryRequest<'a> {
+    pub(super) instructions: Option<&'a str>,
     pub(super) factory: &'a ResponsesAttemptFactory,
     pub(super) images: &'a ImageHistory,
     pub(super) call_index: u32,
@@ -18,12 +19,25 @@ pub(super) struct SummaryRequest<'a> {
 }
 
 impl SummaryRequest<'_> {
+    fn local(&self) -> bool {
+        self.instructions.is_some() || !compaction::remote_compaction(self.model.as_str())
+    }
+
     pub(super) fn attempt(&self, history: &RequestHistory, local: bool) -> ResponsesAttempt {
         self.factory.compaction(
             self.call_index,
             history,
             if local {
-                compaction::local_trigger()
+                self.instructions
+                    .map_or_else(compaction::local_trigger, |text| {
+                        ResponseItem::message(
+                            MessageRole::User,
+                            [
+                                ContentItem::input_text(compaction::SUMMARIZATION_PROMPT),
+                                ContentItem::input_text(format!("## Compact Instructions\n{text}")),
+                            ],
+                        )
+                    })
             } else {
                 compaction::trigger()
             },
@@ -40,7 +54,7 @@ impl SummaryRequest<'_> {
         span: &nanocode_trace::Span,
         trace: Option<nanocode_trace::Span>,
     ) -> Result<ResponsesServiceResponse> {
-        let mut local = !compaction::remote_compaction(self.model.as_str());
+        let mut local = self.local();
         loop {
             let sent = inline_images(self.images, history.clone(), self.model).await?;
             let request = self.attempt(&sent, local).with_input_trace(trace.clone());
@@ -116,6 +130,7 @@ fn is_empty(content: &CompactionContent) -> bool {
 }
 
 pub(crate) struct Summary {
+    pub(super) fact: super::facts::CompactionFact,
     pub(super) item: ResponseItem,
     pub(super) content: CompactionContent,
     pub(super) server_reasoning_included: bool,
@@ -309,6 +324,7 @@ impl CompactionSnapshot {
             }
         };
         let request = SummaryRequest {
+            instructions: run.focus.as_deref(),
             factory: &factory,
             images: place.images,
             call_index: 1,
@@ -319,7 +335,7 @@ impl CompactionSnapshot {
         let span = compaction_span(
             1,
             request
-                .attempt(&history, !compaction::remote_compaction(model.as_str()))
+                .attempt(&history, request.local())
                 .input_item_count(),
             self.effort.effort,
         );
@@ -374,6 +390,11 @@ impl CompactionSnapshot {
             })
         } else {
             validate_provider_response_id(&response.id).map(|_| Summary {
+                fact: super::facts::CompactionFact {
+                    model,
+                    status: response.status,
+                    usage: response.usage,
+                },
                 item: response.item,
                 content,
                 server_reasoning_included,
@@ -390,12 +411,6 @@ impl CompactionSnapshot {
     ) -> Result<RequestHistory> {
         let mut history = self.checkpoint.conversation.managed.compaction_request();
         history.clear_continuation();
-        if let Some(focus) = &run.focus {
-            history.push(ResponseItem::message(
-                MessageRole::Developer,
-                [ContentItem::input_text(focus.clone())],
-            ));
-        }
         if let Some(hook) = place.before_compaction {
             let request = crate::execution::BeforeCompactionRequest::from_history(
                 format!("{}:{}:before-compaction", place.session_id, run.id()),

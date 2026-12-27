@@ -37,6 +37,7 @@ use serde_json::{json, value::RawValue};
 use super::{Invariant, Run, workload::Workload};
 
 mod gemini;
+mod mixed;
 use crate::{
     executor::{Clock, Ended, Executor, Task},
     rng::Rng,
@@ -69,10 +70,16 @@ pub enum Mutation {
     ListingResumes,
     ReopenByNumber,
     UnlistedUsesDropped,
+    ChildrenExtractDefault,
+    FamilyResolvePinsBound,
+    FamilyDescribedBypassesReplace,
+    FamilyResolveRereadsLive,
+    FamilyResolveLocksBeforeOpen,
+    FamilyBindMutatesInsideCas,
     CompactionReadAsModelOut,
 }
 
-pub const ALL: [Mutation; 26] = [
+pub const ALL: [Mutation; 32] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -98,6 +105,12 @@ pub const ALL: [Mutation; 26] = [
     Mutation::ListingResumes,
     Mutation::ReopenByNumber,
     Mutation::UnlistedUsesDropped,
+    Mutation::ChildrenExtractDefault,
+    Mutation::FamilyResolvePinsBound,
+    Mutation::FamilyDescribedBypassesReplace,
+    Mutation::FamilyResolveRereadsLive,
+    Mutation::FamilyResolveLocksBeforeOpen,
+    Mutation::FamilyBindMutatesInsideCas,
     Mutation::CompactionReadAsModelOut,
 ];
 
@@ -129,6 +142,12 @@ impl Mutation {
             Self::ListingResumes => "subagents_listing_resumes",
             Self::ReopenByNumber => "subagents_reopen_by_number",
             Self::UnlistedUsesDropped => "subagents_unlisted_uses_dropped",
+            Self::ChildrenExtractDefault => "subagents_children_extract_default",
+            Self::FamilyResolvePinsBound => "subagents_family_resolve_pins_bound",
+            Self::FamilyDescribedBypassesReplace => "subagents_family_described_bypasses_replace",
+            Self::FamilyResolveRereadsLive => "subagents_family_resolve_rereads_live",
+            Self::FamilyResolveLocksBeforeOpen => "subagents_family_resolve_locks_before_open",
+            Self::FamilyBindMutatesInsideCas => "subagents_family_bind_mutates_inside_cas",
             Self::CompactionReadAsModelOut => "subagents_compaction_read_as_model_out",
         }
     }
@@ -139,6 +158,12 @@ impl Mutation {
             Self::SpawnUnprobed => Invariant::D3,
             Self::TreeFromResults
             | Self::UnlistedUsesDropped
+            | Self::ChildrenExtractDefault
+            | Self::FamilyResolvePinsBound
+            | Self::FamilyDescribedBypassesReplace
+            | Self::FamilyResolveRereadsLive
+            | Self::FamilyResolveLocksBeforeOpen
+            | Self::FamilyBindMutatesInsideCas
             | Self::CompactionReadAsModelOut => Invariant::D1,
             Self::TurnUnlogged => Invariant::D1,
             Self::ChildUnkeyed => Invariant::D1,
@@ -185,6 +210,12 @@ impl Mutation {
             Self::ChildInMemory
             | Self::CodexChildInMemory
             | Self::UnlistedUsesDropped
+            | Self::ChildrenExtractDefault
+            | Self::FamilyResolvePinsBound
+            | Self::FamilyDescribedBypassesReplace
+            | Self::FamilyResolveRereadsLive
+            | Self::FamilyResolveLocksBeforeOpen
+            | Self::FamilyBindMutatesInsideCas
             | Self::ModelUnrestored
             | Self::GeminiForkIdMinted
             | Self::GeminiResultFormatted
@@ -208,6 +239,9 @@ impl Mutation {
     const fn gates(self) -> nanocode_agent::gate_log_sim::Mutation {
         match self {
             Self::UnlistedUsesDropped => nanocode_agent::gate_log_sim::Mutation::UnlistedUsesDropped,
+            Self::ChildrenExtractDefault => {
+                nanocode_agent::gate_log_sim::Mutation::ChildrenExtractDefault
+            }
             _ => nanocode_agent::gate_log_sim::Mutation::None,
         }
     }
@@ -282,6 +316,7 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_crash_before_spawn_record",
     "subagents_live_crash_after_spawn_record",
     "subagents_compacted_reopened",
+    "subagents_mixed_family_extract",
 ];
 
 const SCOPE: &str = "write-set-subagents";
@@ -1825,6 +1860,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     live_scenario(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::Gemini)?;
     compacted_scenario(run, &live_plan)?;
+    mixed::scenario(run, &live_plan)?;
     run.count("subagents_children", plan.agents.len() as u64);
     run.count("subagents_sends", plan.sends.len() as u64);
     run.count("subagents_appends", total);
@@ -1837,10 +1873,24 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         .into_iter()
         .find(|mutation| run.is(super::WriteSetMutation::Subagents(*mutation)));
     nanocode_subagents::sim::mutate(mutation.map_or(Crate::None, Mutation::crate_mutation));
-    nanocode_gates::sim::mutate(if mutation == Some(Mutation::ProbeSkipped) {
-        nanocode_gates::sim::Mutation::ReplayedUntipped
-    } else {
-        nanocode_gates::sim::Mutation::None
+    nanocode_gates::sim::mutate(match mutation {
+        Some(Mutation::ProbeSkipped) => nanocode_gates::sim::Mutation::ReplayedUntipped,
+        Some(Mutation::FamilyResolvePinsBound) => {
+            nanocode_gates::sim::Mutation::FamilyResolvePinsBound
+        }
+        Some(Mutation::FamilyDescribedBypassesReplace) => {
+            nanocode_gates::sim::Mutation::FamilyDescribedBypassesReplace
+        }
+        Some(Mutation::FamilyResolveRereadsLive) => {
+            nanocode_gates::sim::Mutation::FamilyResolveRereadsLive
+        }
+        Some(Mutation::FamilyResolveLocksBeforeOpen) => {
+            nanocode_gates::sim::Mutation::FamilyResolveLocksBeforeOpen
+        }
+        Some(Mutation::FamilyBindMutatesInsideCas) => {
+            nanocode_gates::sim::Mutation::FamilyBindMutatesInsideCas
+        }
+        _ => nanocode_gates::sim::Mutation::None,
     });
     nanocode_agent::gate_log_sim::mutate(
         mutation.map_or(nanocode_agent::gate_log_sim::Mutation::None, Mutation::gates),
@@ -3104,22 +3154,42 @@ async fn spoken(
     Ok(spoken)
 }
 
+struct Ran {
+    gates: Arc<CrashGates>,
+    ids: AgentIds,
+    usage: nanocode_agent_core::AgentUsage,
+}
+
 async fn live_run(
     plan: &Plan,
     memory: &Arc<MemoryGates>,
     crash: Crash,
     answers: &Arc<Answers>,
     family: Family,
-) -> Result<(Arc<CrashGates>, AgentIds), String> {
+) -> Result<Ran, String> {
     let (facts, crashing) = live_facts(memory, crash, family, plan);
     let live = open_live(memory, facts, answers, family, LIVE_MODEL).await?;
     let ids = drive_live(&live, memory, plan, None, family).await?;
     settle_live(&live, memory, plan).await?;
+    let (_, &first) = ids.first_key_value().ok_or("a live plan needs a child")?;
+    let usage = live
+        .control
+        .agents(ROOT)
+        .await
+        .map_err(|error| format!("list the settled children: {error}"))?
+        .into_iter()
+        .find(|entry| entry.agent_id == first)
+        .ok_or("the live directory lacks the first child")?
+        .usage;
     live.control
         .close_all(ROOT)
         .await
         .map_err(|error| format!("close the live children: {error}"))?;
-    Ok((crashing, ids))
+    Ok(Ran {
+        gates: crashing,
+        ids,
+        usage,
+    })
 }
 
 async fn live_moved(
@@ -3127,8 +3197,9 @@ async fn live_moved(
     memory: &Arc<MemoryGates>,
     answers: &Arc<Answers>,
     family: Family,
-    ids: &AgentIds,
+    reference: &Ran,
 ) -> Result<bool, String> {
+    let ids = &reference.ids;
     let (facts, counted) = live_facts(memory, Crash::Never, family, plan);
     let live = open_live(memory, facts, answers, family, LIVE_MODEL).await?;
     let before = counted.appends.load(Ordering::Acquire);
@@ -3159,6 +3230,15 @@ async fn live_moved(
         .agents(ROOT)
         .await
         .map_err(|error| format!("list the selected session: {error}"))?;
+    if let Some(entry) = listed.first()
+        && entry.agent_id == id
+        && entry.usage != reference.usage
+    {
+        return Err(format!(
+            "child {id} usage changed after reopen: {:?} before, {:?} after",
+            reference.usage, entry.usage
+        ));
+    }
     Ok(held == [id]
         && matches!(listed.as_slice(), [entry] if entry.agent_id == id && !entry.status.is_active())
         && counted.appends.load(Ordering::Acquire) == before)
@@ -3828,7 +3908,7 @@ fn fork_intent(run: &mut Run, live: &Plan, family: Family) -> Result<(), String>
         })
     };
     let reference = Arc::new(MemoryGates::new());
-    let (counted, _) = finished("fork reference", execute(&reference, Crash::Never))?;
+    let counted = finished("fork reference", execute(&reference, Crash::Never))?.gates;
     let key = Session::new(&state).key();
     let bootstrap = counted
         .starts
@@ -3873,7 +3953,7 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
     }
     let reference = Arc::new(MemoryGates::new());
     let untouched = Answers::new(seed);
-    let (counted, reference_ids) = finished(
+    let reference_run = finished(
         "the live registry run",
         crate::host::entered(seed, &clock, || {
             epoch(
@@ -3889,7 +3969,7 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             epoch(
                 seed,
                 &clock,
-                live_moved(plan, &reference, &untouched, family, &reference_ids),
+                live_moved(plan, &reference, &untouched, family, &reference_run),
             )
         }),
     )?;
@@ -3900,6 +3980,7 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             "subagents live: a handoff changed a settled child or reopened the wrong session".into(),
         );
     }
+    let counted = &reference_run.gates;
     let total = counted.appends.load(Ordering::Acquire);
     let children = counted.children.get();
     let lasts: Vec<u64> = counted.lasts.get().values().copied().collect();
@@ -3968,7 +4049,9 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             live_run(plan, &memory, crash, &before, family),
         )
     });
-    if matches!(crashed, (Ended::Finished, Some(Ok(_)))) {
+    if let (Ended::Finished, Some(Ok(ran))) = &crashed
+        && !ran.gates.dead.load(Ordering::Acquire)
+    {
         return Err(format!(
             "the live run never crashed at gate append {at} of {total}"
         ));

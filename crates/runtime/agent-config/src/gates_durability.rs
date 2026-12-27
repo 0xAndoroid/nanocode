@@ -280,6 +280,17 @@ impl StoreSlot {
         }
     }
 
+    async fn describe(&self, record: &SessionRecord) -> Result<()> {
+        let summary = described(record, None)?;
+        if let Some(facts) = self.facts.as_ref().filter(|_| self.facts_only) {
+            facts
+                .described(record.session_id.clone(), summary.clone())
+                .await?;
+        }
+        self.summaries.insert(record.session_id.clone(), summary);
+        Ok(())
+    }
+
     async fn read_summary(
         &self,
         state_id: &str,
@@ -405,8 +416,7 @@ impl SessionStore {
 
     pub async fn session(&self, record: SessionRecord) -> Result<DurableSession> {
         let id = record.session_id.clone();
-        let summary = described(&record, None)?;
-        self.slot.summaries.insert(id.clone(), summary);
+        self.slot.describe(&record).await?;
         self.records.insert(id.clone(), record.clone());
         Ok(self.durable_session(id, Some(record)))
     }
@@ -631,9 +641,8 @@ impl DurableSession {
         memory_budget: Option<Arc<Budget>>,
         record: Option<SessionRecord>,
     ) -> Result<Self> {
-        if let Some(ref record) = record {
-            let summary = described(record, None)?;
-            store.0.summaries.insert(state_id.clone(), summary);
+        if let Some(record) = &record {
+            store.0.describe(record).await?;
         }
         Ok(Self {
             state_id,

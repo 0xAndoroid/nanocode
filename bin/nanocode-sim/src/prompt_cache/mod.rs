@@ -44,7 +44,9 @@ pub enum PromptCacheMutation {
     ClaudeOpenAiIndexShiftedMessageId,
     ClaudeOpenAiForkChangesCacheKey,
     ClaudeCompactionDropsEffortUpdates,
+    ClaudeCompactionDropsSteer,
     ClaudeCompactionRewritesCachedMedia,
+    ClaudeCompactionDropsInstructions,
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeEvictUnseenImages,
@@ -65,6 +67,8 @@ pub enum PromptCacheMutation {
     ClaudeImageElisionClaimsSeen,
     CodexPromptCacheRetentionDropped,
     CodexPromptCacheTtlDropped,
+    CodexReasoningSummaryDropped,
+    CodexReasoningSummaryPartIdDropped,
     CodexUnsortedToolSchemaKeys,
     CodexResumedDeltaCleared,
     CodexFactsSessionIdUnrestored,
@@ -77,6 +81,7 @@ pub enum PromptCacheMutation {
     CodexAnthropicSingleMessageBreakpoint,
     CodexChildInheritsParentSessionCacheKey,
     CodexStoredWsRenewalDropsContinuation,
+    CodexRecoveryIgnoresRetryHints,
     CodexToolFileOmitted,
     CodexInputFileUngated,
     CodexAnthropicFileDropped,
@@ -87,6 +92,7 @@ pub enum PromptCacheMutation {
     CodexSpliceKeepsRound,
     CodexStoppedTurnInterrupted,
     CodexStoredImageSizeUsesUrlLen,
+    CodexCompactionUsageDropped,
     AgyResumeRebuildsPrefix,
     AgyForkPrefixDiverges,
     AgySubscriptionSessionConstant,
@@ -148,7 +154,9 @@ impl PromptCacheMutation {
         Self::ClaudeOpenAiIndexShiftedMessageId,
         Self::ClaudeOpenAiForkChangesCacheKey,
         Self::ClaudeCompactionDropsEffortUpdates,
+        Self::ClaudeCompactionDropsSteer,
         Self::ClaudeCompactionRewritesCachedMedia,
+        Self::ClaudeCompactionDropsInstructions,
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeEvictUnseenImages,
@@ -169,6 +177,8 @@ impl PromptCacheMutation {
         Self::ClaudeImageElisionClaimsSeen,
         Self::CodexPromptCacheRetentionDropped,
         Self::CodexPromptCacheTtlDropped,
+        Self::CodexReasoningSummaryDropped,
+        Self::CodexReasoningSummaryPartIdDropped,
         Self::CodexUnsortedToolSchemaKeys,
         Self::CodexResumedDeltaCleared,
         Self::CodexFactsSessionIdUnrestored,
@@ -181,6 +191,7 @@ impl PromptCacheMutation {
         Self::CodexAnthropicSingleMessageBreakpoint,
         Self::CodexChildInheritsParentSessionCacheKey,
         Self::CodexStoredWsRenewalDropsContinuation,
+        Self::CodexRecoveryIgnoresRetryHints,
         Self::CodexToolFileOmitted,
         Self::CodexInputFileUngated,
         Self::CodexAnthropicFileDropped,
@@ -191,6 +202,7 @@ impl PromptCacheMutation {
         Self::CodexSpliceKeepsRound,
         Self::CodexStoppedTurnInterrupted,
         Self::CodexStoredImageSizeUsesUrlLen,
+        Self::CodexCompactionUsageDropped,
         Self::AgyResumeRebuildsPrefix,
         Self::AgyForkPrefixDiverges,
         Self::AgySubscriptionSessionConstant,
@@ -262,7 +274,9 @@ impl PromptCacheMutation {
             Self::ClaudeOpenAiIndexShiftedMessageId => "claude_openai_index_shifted_message_id",
             Self::ClaudeOpenAiForkChangesCacheKey => "claude_openai_fork_changes_cache_key",
             Self::ClaudeCompactionDropsEffortUpdates => "claude_compaction_drops_effort_updates",
+            Self::ClaudeCompactionDropsSteer => "claude_compaction_drops_steer",
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
+            Self::ClaudeCompactionDropsInstructions => "claude_compaction_drops_instructions",
             Self::ClaudeToolSchemaKeysUncanonicalized => "claude_tool_schema_keys_uncanonicalized",
             Self::ClaudeBlobImageSizeUsesUrlLen => "claude_blob_image_size_uses_url_len",
             Self::ClaudeEvictUnseenImages => "claude_evict_unseen_images",
@@ -297,6 +311,8 @@ impl PromptCacheMutation {
             Self::ClaudeImageElisionClaimsSeen => "claude_image_elision_claims_seen",
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
             Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
+            Self::CodexReasoningSummaryDropped => "codex_reasoning_summary_dropped",
+            Self::CodexReasoningSummaryPartIdDropped => "codex_reasoning_summary_part_id_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
             Self::CodexResumedDeltaCleared => "codex_resumed_delta_cleared",
             Self::CodexFactsSessionIdUnrestored => "codex_facts_session_id_unrestored",
@@ -319,6 +335,7 @@ impl PromptCacheMutation {
             Self::CodexStoredWsRenewalDropsContinuation => {
                 "codex_stored_ws_renewal_drops_continuation"
             }
+            Self::CodexRecoveryIgnoresRetryHints => "codex_recovery_ignores_retry_hints",
             Self::CodexToolFileOmitted => "codex_tool_file_omitted",
             Self::CodexInputFileUngated => "codex_input_file_ungated",
             Self::CodexAnthropicFileDropped => "codex_anthropic_file_dropped",
@@ -329,6 +346,7 @@ impl PromptCacheMutation {
             Self::CodexSpliceKeepsRound => "codex_splice_keeps_round",
             Self::CodexStoppedTurnInterrupted => "codex_stopped_turn_interrupted",
             Self::CodexStoredImageSizeUsesUrlLen => "codex_stored_image_size_uses_url_len",
+            Self::CodexCompactionUsageDropped => "codex_compaction_usage_dropped",
             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
@@ -500,6 +518,11 @@ impl PromptCacheMutation {
                     nanocode::claude::sim::Mutation::OpenAiForkChangesCacheKey,
                 );
             }
+            Self::ClaudeCompactionDropsSteer => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionDropsSteer,
+                );
+            }
             Self::ClaudeCompactionDropsEffortUpdates => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::CompactionDropsEffortUpdates,
@@ -508,6 +531,11 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRewritesCachedMedia => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::CompactionRewritesCachedMedia,
+                );
+            }
+            Self::ClaudeCompactionDropsInstructions => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionDropsInstructions,
                 );
             }
             Self::ClaudeToolSchemaKeysUncanonicalized => {
@@ -608,6 +636,16 @@ impl PromptCacheMutation {
                     nanocode_backend_codex::client::sim::Mutation::PromptCacheTtlDropped,
                 );
             }
+            Self::CodexReasoningSummaryDropped => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::ReasoningSummaryDropped,
+                );
+            }
+            Self::CodexReasoningSummaryPartIdDropped => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::ReasoningSummaryPartIdDropped,
+                );
+            }
             Self::CodexUnsortedToolSchemaKeys => {
                 nanocode_backend_codex::client::sim::mutate(
                     nanocode_backend_codex::client::sim::Mutation::UnsortedToolSchemaKeys,
@@ -668,6 +706,11 @@ impl PromptCacheMutation {
                     nanocode_backend_codex::client::sim::Mutation::StoredWsRenewalDropsContinuation,
                 );
             }
+            Self::CodexRecoveryIgnoresRetryHints => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::RecoveryIgnoresRetryHints,
+                );
+            }
             Self::CodexToolFileOmitted => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::ToolFileOmitted,
@@ -716,6 +759,11 @@ impl PromptCacheMutation {
             Self::CodexNestedPdfHidden => {
                 nanocode_backend_codex_tools::sim::mutate(
                     nanocode_backend_codex_tools::sim::Mutation::NestedPdfHidden,
+                );
+            }
+            Self::CodexCompactionUsageDropped => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::CompactionUsageDropped,
                 );
             }
             Self::AgyResumeRebuildsPrefix => {

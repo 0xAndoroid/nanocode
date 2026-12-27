@@ -3,7 +3,7 @@ use crate::{
     AgentDescriptor, AgentStatus, AgentUpdate, channel,
     durable::Unstarted,
     facts::{Calls, Host, Use},
-    runtime::{OutputContract, SubmissionOutcome},
+    runtime::{OutputContract, SubmissionOutcome, UnstartedState},
 };
 use nanocode_agent_core::{
     AgentEvents, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, ModelSelection,
@@ -257,8 +257,11 @@ async fn completion(submit: bool, fail_close: bool) -> AgentStatus {
             None,
             OutputContract::compile(&schema).unwrap(),
             None,
-            Unstarted::of(&SpawnOptions::new()),
-            false,
+            UnstartedState {
+                runtime: Unstarted::of(&SpawnOptions::new()),
+                start: false,
+                usage: Default::default(),
+            },
         )
         .await
         .unwrap();

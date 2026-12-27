@@ -634,8 +634,12 @@ fn caught_up<F: DurableFold>(
     };
     folded.prepare_replay(&facts);
     let outcome = (|| {
+        let mut pending = None;
         for (seq, fact) in &facts {
-            folded.replay(*seq, fact, &blob)?;
+            folded.replay(*seq, fact, &blob, &mut pending)?;
+        }
+        if let Some((_, error)) = pending {
+            return Err(error);
         }
         Ok(())
     })();

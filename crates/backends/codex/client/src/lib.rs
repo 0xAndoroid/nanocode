@@ -49,7 +49,7 @@ pub use openai::PersistentTurnBudget;
 
 pub use openai::OpenAiError;
 
-pub use openai::{CyberAccessProgram, PromptCacheRetention, PromptCacheTtl};
+pub use openai::{CyberAccessProgram, PromptCacheRetention, PromptCacheTtl, ReasoningSummary};
 
 #[doc(hidden)]
 pub use pricing::{CostStatus, EstimatedUsdCost};

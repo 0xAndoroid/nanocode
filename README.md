@@ -121,6 +121,14 @@ Nanocode speaks HTTP `402` natively via the [Machine Payments Protocol (MPP)](ht
   <img alt="Built for Machine Payments: Nanocode MPP Proxy handles both streaming inference sessions and one-time tool charges with zero wallet keys in sandboxes" src="assets/mpp-payments.svg" width="100%" />
 </p>
 
+### Pay with MACH
+
+On first use, Nanocode creates a local Tempo wallet in `$NANOCODE_HOME/tempo-id/wallet.json` (by default `~/.nanocode/tempo-id/wallet.json`). Anyone with that file controls the guest account. Keep it private and backed up. Earlier login credentials and balances stay with their original accounts.
+
+- Run `/wallet fund` to buy MACH by card. Check the recipient, then use `/wallet` to see the balance and `/model` to select a `tempo/` model. Agents share this wallet. A guest has no monthly cap.
+- Run `/wallet 2fa` to make a new Tempo ID passkey the sole owner of the same address. Check the code in the browser. Once the chain confirms the upgrade, Nanocode removes the owner key from the file and keeps a separate payment key with a one-year lifetime and $100 of MACH every 30 days. Run the command again to check an interrupted upgrade.
+- At $0 remaining, wait for the reset or run `/wallet limit 150` and approve in [Tempo Wallet](https://wallet.tempo.xyz). This replaces the remaining allowance with $150 immediately and at each reset. It does not buy MACH. Channel deposits count toward the allowance when funded.
+
 ## The CLI
 
 ```sh
@@ -179,6 +187,10 @@ rex.set("resume.trust.nanocode", {
 [dependencies]
 nanocode = { git = "https://github.com/nanocodexyz/nanocode" }
 ```
+
+In Rust, `agent.compact_with("Focus on open decisions").await?` adds instructions to one summary request.
+`agent.compact().await?` uses the harness default.
+Summary instructions guide compaction. They do not delete retained history.
 
 | Component | Repository |
 | --- | --- |

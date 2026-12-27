@@ -460,7 +460,7 @@ fn run_checks_inner(
     }
     stats.tool_checks += 3;
 
-    let crlf_bom = "\u{FEFF}let a = \u{201C}hello\u{201D};\r\nlet b = 2;\r\n";
+    let crlf_bom = "\u{FEFF}// “keep”  \r\nlet a = \u{201C}hello\u{201D};\r\nlet b = 2;  \r\n";
     let fuzzy_old = if mutation == PiParityMutation::EditFuzzyDrift {
         "NON_EXISTENT_TEXT"
     } else {
@@ -474,7 +474,7 @@ fn run_checks_inner(
             new_text: "let a = \"world\";".to_owned(),
         }],
     )?;
-    if edited != "\u{FEFF}let a = \"world\";\r\nlet b = 2;\r\n" {
+    if edited != "\u{FEFF}// “keep”  \r\nlet a = \"world\";\r\nlet b = 2;  \r\n" {
         return Err(format!("edit fuzzy/CRLF/BOM parity failed: {edited:?}"));
     }
     let overlap_err = apply_edits(

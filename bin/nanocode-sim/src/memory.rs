@@ -2442,6 +2442,16 @@ fn builder(
     }
 }
 
+pub(crate) fn gated_runtime(
+    backend: &Backend,
+    model: &Arc<Model>,
+    store: SessionStore,
+    facts: Arc<nanocode_gates::GateFacts>,
+) -> Result<Nanocode, String> {
+    GATE_FACTS.set(Some(facts));
+    (backend.runtime)(model, Some(store), tools())
+}
+
 pub(crate) fn claude_runtime(
     model: &Arc<Model>,
     store: Option<SessionStore>,

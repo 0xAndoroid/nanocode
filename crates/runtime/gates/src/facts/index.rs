@@ -348,6 +348,31 @@ impl SessionIndex {
             .read(|sessions| sessions.local.get(state_id).cloned())
     }
 
+    pub(super) async fn family(&self, state_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .summary(state_id)
+            .await?
+            .and_then(|mut summary| summary.attributes.remove("family")))
+    }
+
+    pub(super) fn family_cached(&self, state_id: &str) -> Option<String> {
+        self.local(state_id)?
+            .overlay(None)??
+            .attributes
+            .remove("family")
+    }
+
+    pub(super) async fn same_family(
+        &self,
+        parent: &str,
+        child: &StateSummary,
+    ) -> Result<bool, StoreError> {
+        let Some(family) = child.attributes.get("family") else {
+            return Ok(false);
+        };
+        Ok(self.family(parent).await?.as_ref() == Some(family))
+    }
+
     pub(super) async fn summary(&self, state_id: &str) -> Result<Option<StateSummary>, StoreError> {
         let body = self.record(state_id).await?;
         if let Some(summary) = self

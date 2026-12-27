@@ -28,6 +28,8 @@ pub(crate) type Notices = std::pin::Pin<Box<dyn nanocode_sync::Stream<Item = Str
 #[derive(Clone, Default)]
 pub struct ModelClients {
     pub(crate) embed: EmbedClients,
+    native_openai: Option<Arc<dyn Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync>>,
+    custom_openai: Option<CustomOpenAi>,
     warm_up: Option<Arc<dyn Fn() -> WarmUp + Send + Sync>>,
     status: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     notices: Option<Arc<dyn Fn() -> Notices + Send + Sync>>,
@@ -36,6 +38,12 @@ pub struct ModelClients {
     tempo: Option<Tempo>,
     opencode_go: Option<OpenCodeGo>,
     openrouter: Option<OpenRouter>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CustomOpenAi {
+    pub(crate) base_url: String,
+    pub(crate) api_key: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -167,6 +175,25 @@ impl ModelClients {
     }
 
     #[must_use]
+    pub(crate) fn native_openai(
+        mut self,
+        openai: impl Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync + 'static,
+    ) -> Self {
+        self.native_openai = Some(Arc::new(openai));
+        self
+    }
+
+    pub(crate) const fn has_native_openai(&self) -> bool {
+        self.native_openai.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn custom_openai(mut self, endpoint: CustomOpenAi) -> Self {
+        self.custom_openai = Some(endpoint);
+        self
+    }
+
+    #[must_use]
     pub fn claude(mut self, claude: impl Fn() -> ClaudeClient + Send + Sync + 'static) -> Self {
         self.embed = self.embed.claude(claude);
         self
@@ -264,6 +291,49 @@ impl ModelClients {
     }
 
     #[must_use]
+    pub(crate) fn replace_mcp_server(
+        mut self,
+        name: impl Into<String>,
+        server: nanocode::tools::mcp::McpServer,
+    ) -> Self {
+        self.embed = self.embed.replace_mcp_server(name, server);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn context_window_for(&self, model: &ModelSelection) -> u64 {
+        if let Some(tokens) = self
+            .embed
+            .listed_window(model.as_str())
+            .or_else(|| {
+                self.opencode_go
+                    .as_ref()
+                    .and_then(|go| go.window(model.as_str()))
+            })
+            .or_else(|| {
+                self.openrouter
+                    .as_ref()
+                    .and_then(|openrouter| openrouter.window(model.as_str()))
+            })
+        {
+            return tokens;
+        }
+        if let Some(codex) = model.as_codex() {
+            return codex.default_context_window_tokens();
+        }
+        if model.family() == nanocode::HarnessFamily::Claude {
+            return nanocode::claude::default_context_window_tokens(model.as_str());
+        }
+        if model.family().as_str() == nanocode::antigravity::FAMILY {
+            return nanocode::antigravity::Profile::for_model(model.as_str()).context_window;
+        }
+        if model.family().as_str() == nanocode::pi::FAMILY {
+            return nanocode::pi::default_context_window(model.as_str());
+        }
+        Model::default().default_context_window_tokens()
+    }
+
+    #[must_use]
     pub fn models(mut self, models: impl IntoIterator<Item = Model>) -> Self {
         self.embed = self.embed.models(models);
         self
@@ -309,6 +379,11 @@ impl ModelClients {
         &self,
         family: Option<&nanocode::HarnessFamily>,
     ) -> std::result::Result<ModelSelection, String> {
+        if self.has_native_openai()
+            && family.is_none_or(|family| *family == nanocode::HarnessFamily::Codex)
+        {
+            return Ok(nanocode::HarnessFamily::Codex.default_model());
+        }
         self.embed.default_model(family)
     }
 
@@ -460,7 +535,7 @@ fn unknown_model(value: &str, clients: &ModelClients) -> Error {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "unknown model {value:?}; known models: {known}; models the Tempo gateway serves are named {}<model> ('nanocode models' lists them)",
+        "unknown model {value:?}; known models: {known}; models the Tempo gateway serves are named {}<model> ('nanocode models --all' lists them)",
         Tempo::PREFIX
     )
     .into()
@@ -498,6 +573,17 @@ pub struct HostConfig {
 
 impl HostConfig {
     fn to_embed(&self) -> EmbedHostConfig {
+        let mut tool_providers: Vec<Arc<dyn nanocode_embed::tools::DynamicToolProvider>> =
+            Vec::new();
+        if let Some(gates) = &self.gates {
+            use nanocode::log_query::{GateLogIndex, LogQueryTools};
+
+            let index = GateLogIndex::recorded(Arc::clone(gates.store()), |family| {
+                nanocode_embed::host::family_extract(&nanocode::HarnessFamily::new(family))
+            })
+            .with_extracts(gates.facts().clone());
+            tool_providers.push(Arc::new(LogQueryTools::allow_all(Arc::new(index))));
+        }
         EmbedHostConfig {
             workspace: self.workspace.clone(),
             session_context: Arc::clone(&self.session_context),
@@ -505,7 +591,7 @@ impl HostConfig {
             gates: self.gates.clone(),
             subagents: self.subagents,
             replace: self.replace,
-            tool_providers: Vec::new(),
+            tool_providers,
             runners: self.runners.clone(),
             runner_servers: self.runner_servers.clone(),
             gateway: self.gateway.clone(),
@@ -620,6 +706,45 @@ impl Host {
         let go_windows = config.clients.opencode_go.clone();
         let openrouter_windows = config.clients.openrouter.clone();
 
+        let mut embedded = config.to_embed();
+        embedded.clients.antigravity.get_or_insert_default();
+        let native_codex = config
+            .clients
+            .native_openai
+            .as_ref()
+            .filter(|_| !strict)
+            .map(|native| {
+                native()
+                    .raw_api_events(false)
+                    .cyber_access_program(config.cyber_access_program)
+                    .hedging(Arc::clone(&hedging))
+                    .build()
+            })
+            .transpose()?;
+        let custom = config.clients.custom_openai.as_ref().filter(|_| !strict);
+        if let Some(endpoint) = custom {
+            let pi = embedded.clients.pi.take().unwrap_or_default();
+            embedded.clients.pi = Some(pi.openai(nanocode::pi::OpenAiEndpoint {
+                base_url: endpoint.base_url.clone(),
+                api_key: endpoint.api_key.clone(),
+                ..Default::default()
+            }));
+        }
+        let claude_custom = custom
+            .filter(|_| !config.clients.embed.has_custom_claude_endpoint())
+            .map(|endpoint| {
+                let url = format!("{}/responses", endpoint.base_url);
+                match &endpoint.api_key {
+                    Some(key) => ClaudeClient::with_api_key(url, key),
+                    None => ClaudeClient::with_auth_headers(
+                        ClaudeClient::http_client(),
+                        url,
+                        Default::default(),
+                    ),
+                }
+                .with_responses_api()
+            });
+
         let hooks = EmbedHooks {
             default_cua: true,
             save_install_id: (!config.headless).then(|| {
@@ -642,6 +767,14 @@ impl Host {
                         _ => go_chat.clone(),
                     },
                     Some(Route::OpenRouter) => openrouter_responses.clone(),
+                    Some(Route::Native)
+                        if request
+                            .model
+                            .as_codex()
+                            .is_some_and(|model| Model::ALL.contains(&model)) =>
+                    {
+                        native_codex.clone()
+                    }
                     _ => None,
                 }
             })),
@@ -650,6 +783,12 @@ impl Host {
                     Some(Route::Tempo) => tempo_claude.clone(),
                     Some(Route::OpenCodeGo) => go_claude.clone(),
                     Some(Route::OpenRouter) => openrouter_claude.clone(),
+                    Some(Route::Native)
+                        if !request.model.is_openai_model()
+                            && request.model.as_claude().is_none() =>
+                    {
+                        claude_custom.clone()
+                    }
                     _ => None,
                 }
             })),
@@ -666,7 +805,7 @@ impl Host {
             default_claude_max_tokens: Some(Tempo::OUTPUT_TOKENS),
         };
 
-        let embed = EmbedHost::build_with_hooks(config.to_embed(), model, thinking, hooks).await?;
+        let embed = EmbedHost::build_with_hooks(embedded, model, thinking, hooks).await?;
         if let Some(subagents) = embed.runtime.subagents() {
             if strict {
                 subagents.update_spawn_policy(|policy| {
@@ -683,6 +822,12 @@ impl Host {
             config,
             runtime,
         })
+    }
+
+    pub(crate) fn reset_google_connection(&self) {
+        if let Some(google) = &self.embed.config.clients.antigravity {
+            google.reset_connection();
+        }
     }
 
     pub async fn start(

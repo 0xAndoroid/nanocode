@@ -8,9 +8,12 @@ pub use storage::{
     antigravity_signed_in_accounts, validate_account_name,
 };
 
+use storage::ReplaceOutcome;
+
+use crate::sim::{Mutation, mutated};
 use nanocode_digest::Sha256;
 use nanocode_http::layer::Sender;
-use nanocode_sync::{Atom, FutureExt as _, OnceCell, SingleFlight, future::Shared, oneshot};
+use nanocode_sync::{Atom, FutureExt as _, SingleFlight, future::Shared, oneshot};
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_url::Url;
 use serde::{Deserialize, Serialize};
@@ -18,6 +21,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub const SUBSCRIPTION_REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
 pub const SUBSCRIPTION_STATE_FILE: &str = "antigravity-subscription.json";
@@ -30,6 +34,9 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode openid";
 pub const ACCOUNT_CHANGED: &str = "Antigravity login changed; reload credentials";
 const REFRESH_MARGIN_SECONDS: u64 = 60;
+const REFRESH_ATTEMPTS_MAX: u32 = 2;
+const PERSIST_CAS_ATTEMPTS_MAX: u32 = 3;
+const INVALID_GRANT_RECHECK_DELAYS_MS: [u64; 4] = [25, 75, 200, 500];
 const STATE_RANDOM_BYTES: usize = 16;
 const PKCE_RANDOM_BYTES: usize = 32;
 
@@ -65,8 +72,8 @@ impl SubscriptionCredentials {
         Ok(())
     }
 
-    fn remaining(&self) -> u64 {
-        self.expires_at.saturating_sub(now())
+    fn fresh(&self) -> bool {
+        self.expires_at.saturating_sub(now()) > REFRESH_MARGIN_SECONDS
     }
 }
 
@@ -195,7 +202,8 @@ impl SubscriptionLogin {
                 ("code_verifier", &self.verifier),
             ],
         )
-        .await?;
+        .await
+        .map_err(wire::WireError::into_message)?;
         let refresh_token = token
             .refresh_token
             .clone()
@@ -203,7 +211,9 @@ impl SubscriptionLogin {
             .ok_or_else(|| {
                 "Google returned no refresh token; start a new login with consent".to_owned()
             })?;
-        let expires_at = token.expiry(started)?;
+        let expires_at = token
+            .expiry(started)
+            .map_err(wire::WireError::into_message)?;
         let subject = token.subject()?;
         let project = wire::discover_project(sender.as_ref(), &token.access_token).await?;
         let credentials = SubscriptionCredentials {
@@ -218,7 +228,27 @@ impl SubscriptionLogin {
     }
 }
 
-type Pending = Shared<oneshot::Receiver<Result<String, String>>>;
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedAuth {
+    pub(crate) access_token: String,
+    pub(crate) project: String,
+}
+
+impl ResolvedAuth {
+    fn from_credentials(credentials: &SubscriptionCredentials) -> Self {
+        Self {
+            access_token: credentials.access_token.clone(),
+            project: credentials.project.clone(),
+        }
+    }
+}
+
+enum PersistOutcome {
+    Token(ResolvedAuth),
+    Retry(SubscriptionCredentials),
+}
+
+type Pending = Shared<oneshot::Receiver<Result<ResolvedAuth, String>>>;
 
 #[derive(Clone)]
 enum TokenState {
@@ -249,8 +279,8 @@ struct Inner {
     project: String,
     state: Atom<TokenState>,
     sender: Arc<dyn Sender>,
-    flight: SingleFlight<Result<String, String>>,
-    search_model: OnceCell<String>,
+    flight: SingleFlight<Result<ResolvedAuth, String>>,
+    search_model: Atom<Option<(String, String)>>,
     store: Atom<Option<SubscriptionStore>>,
     subject: SubjectBinding,
 }
@@ -292,7 +322,7 @@ impl SubscriptionAuth {
                 state: Atom::new(TokenState::Ready(credentials)),
                 sender,
                 flight: SingleFlight::default(),
-                search_model: OnceCell::new(),
+                search_model: Atom::new(None),
                 store: Atom::new(None),
                 subject,
             }),
@@ -336,46 +366,77 @@ impl SubscriptionAuth {
     }
 
     pub async fn available_models(&self) -> Result<serde_json::Value, String> {
-        let token = self.token().await?;
-        wire::available_models(self.inner.sender.as_ref(), &token, self.project()).await
+        let resolved = self.resolve_auth().await?;
+        wire::available_models(
+            self.inner.sender.as_ref(),
+            &resolved.access_token,
+            &resolved.project,
+        )
+        .await
     }
 
     pub async fn quota_summary(&self) -> Result<serde_json::Value, String> {
-        let token = self.token().await?;
-        wire::quota_summary(self.inner.sender.as_ref(), &token, self.project()).await
+        let resolved = self.resolve_auth().await?;
+        wire::quota_summary(
+            self.inner.sender.as_ref(),
+            &resolved.access_token,
+            &resolved.project,
+        )
+        .await
     }
 
-    pub(crate) async fn web_search_model(&self) -> Result<&str, SearchModelError> {
-        let model = self
-            .inner
+    pub(crate) async fn web_search_model(&self) -> Result<String, SearchModelError> {
+        let resolved = self.resolve_auth().await.map_err(SearchModelError::Fetch)?;
+        if let Some(model) = self.inner.search_model.read(|cached| {
+            cached
+                .as_ref()
+                .filter(|(project, _)| *project == resolved.project)
+                .map(|(_, model)| model.clone())
+        }) {
+            return Ok(model);
+        }
+        let catalog = wire::available_models(
+            self.inner.sender.as_ref(),
+            &resolved.access_token,
+            &resolved.project,
+        )
+        .await
+        .map_err(SearchModelError::Fetch)?;
+        let model = catalog
+            .get("webSearchModelIds")
+            .and_then(|ids| ids.get(0))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(SearchModelError::Missing)?;
+        self.inner
             .search_model
-            .get_or_try_init(|| async {
-                let catalog = self
-                    .available_models()
-                    .await
-                    .map_err(SearchModelError::Fetch)?;
-                catalog
-                    .get("webSearchModelIds")
-                    .and_then(|ids| ids.get(0))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|id| !id.trim().is_empty())
-                    .map(str::to_owned)
-                    .ok_or(SearchModelError::Missing)
-            })
-            .await?;
-        Ok(model.as_str())
+            .set(Some((resolved.project, model.clone())));
+        Ok(model)
     }
 
     pub async fn token(&self) -> Result<String, String> {
+        self.resolve_auth()
+            .await
+            .map(|resolved| resolved.access_token)
+    }
+
+    pub(crate) async fn resolve_auth(&self) -> Result<ResolvedAuth, String> {
         self.inner.flight.run(|| self.resolve()).await
     }
 
-    async fn resolve(&self) -> Result<String, String> {
+    fn store(&self) -> Option<SubscriptionStore> {
+        self.inner.store.read(Clone::clone)
+    }
+
+    async fn resolve(&self) -> Result<ResolvedAuth, String> {
         let (known, refused) = match self.inner.state.read(Clone::clone) {
             TokenState::Ready(credentials) => {
                 credentials.validate()?;
-                if credentials.remaining() > REFRESH_MARGIN_SECONDS {
-                    return Ok(credentials.access_token);
+                if credentials.fresh()
+                    && let Some(resolved) = self.check_ready_reload(&credentials).await?
+                {
+                    return Ok(resolved);
                 }
                 (credentials, None)
             }
@@ -383,33 +444,59 @@ impl SubscriptionAuth {
             TokenState::Unsaved {
                 previous,
                 credentials,
-            } => return self.persist(previous, credentials).await,
+            } => match self.persist(previous, credentials).await? {
+                PersistOutcome::Token(resolved) => return Ok(resolved),
+                PersistOutcome::Retry(disk) => {
+                    self.inner.state.set(TokenState::Rejected(disk.clone()));
+                    (disk, None)
+                }
+            },
             TokenState::Refreshing(pending) => return joined(pending).await,
             TokenState::Refused { credentials, error } => (credentials, Some(error)),
         };
-        let store = self.inner.store.read(Clone::clone);
+        self.refresh_or_reload(known, refused).await
+    }
+
+    async fn refresh_or_reload(
+        &self,
+        known: SubscriptionCredentials,
+        refused: Option<String>,
+    ) -> Result<ResolvedAuth, String> {
+        let store = self.store();
         #[cfg(not(target_family = "wasm"))]
         let lock = match &store {
             Some(store) => store.refresh_lock().await?,
             None => None,
         };
-        let credentials = match &store {
-            Some(store) => self.same_account(&known, store.load().await?)?,
-            None => known.clone(),
+        let skip_reload = mutated(Mutation::SubscriptionCasDeadlocks)
+            || (refused.is_some() && mutated(Mutation::SubscriptionLoginReloadSkipped));
+        let credentials = match store {
+            Some(store) if !skip_reload => self.same_account(&known, store.load().await?)?,
+            _ => known.clone(),
         };
-        if credentials == known {
-            if let Some(error) = refused {
-                return Err(error);
-            }
-        } else if credentials.remaining() > REFRESH_MARGIN_SECONDS {
-            self.inner.state.set(TokenState::Ready(credentials.clone()));
-            return Ok(credentials.access_token);
+        if credentials != known && credentials.fresh() && self.adopt(&credentials) {
+            return Ok(ResolvedAuth::from_credentials(&credentials));
+        }
+        if let Some(error) = refused
+            && credentials.refresh_token == known.refresh_token
+        {
+            return Err(error);
         }
         let (send, receive) = oneshot::channel();
         let pending = receive.shared();
         self.inner
             .state
             .set(TokenState::Refreshing(pending.clone()));
+        if mutated(Mutation::SubscriptionCancelDeadlocks)
+            || mutated(Mutation::SubscriptionCancelDropsRotation)
+        {
+            if mutated(Mutation::SubscriptionCancelDropsRotation) {
+                self.inner
+                    .state
+                    .set(TokenState::Rejected(credentials.clone()));
+            }
+            return self.refresh(credentials).await;
+        }
         let auth = self.clone();
         crate::detach(async move {
             #[cfg(not(target_family = "wasm"))]
@@ -417,6 +504,56 @@ impl SubscriptionAuth {
             let _ = send.send(auth.refresh(credentials).await);
         });
         joined(pending).await
+    }
+
+    fn ready(&self, credentials: SubscriptionCredentials) -> ResolvedAuth {
+        let resolved = ResolvedAuth::from_credentials(&credentials);
+        self.inner.state.set(TokenState::Ready(credentials));
+        resolved
+    }
+
+    async fn check_ready_reload(
+        &self,
+        credentials: &SubscriptionCredentials,
+    ) -> Result<Option<ResolvedAuth>, String> {
+        if !mutated(Mutation::SubscriptionLoginReloadSkipped)
+            && let Some(store) = self.store()
+        {
+            let disk = self.same_account(credentials, store.load().await?)?;
+            if should_adopt_over_ready(credentials, &disk) {
+                return Ok(self
+                    .adopt(&disk)
+                    .then(|| ResolvedAuth::from_credentials(&disk)));
+            }
+            if !disk.fresh() && disk.refresh_token != credentials.refresh_token {
+                return Ok(None);
+            }
+        }
+        let still_ready = self.inner.state.read(|state| {
+            matches!(state, TokenState::Ready(current) if current.access_token == credentials.access_token)
+        });
+        Ok(
+            (still_ready || mutated(Mutation::SubscriptionReadyInvalidateRace))
+                .then(|| ResolvedAuth::from_credentials(credentials)),
+        )
+    }
+
+    fn adopt(&self, disk: &SubscriptionCredentials) -> bool {
+        self.inner.state.update(|state| match state {
+            TokenState::Ready(_) => {
+                *state = TokenState::Ready(disk.clone());
+                true
+            }
+            TokenState::Rejected(rejected)
+            | TokenState::Refused {
+                credentials: rejected,
+                ..
+            } if rejected.access_token != disk.access_token => {
+                *state = TokenState::Ready(disk.clone());
+                true
+            }
+            _ => false,
+        })
     }
 
     fn same_account(
@@ -436,33 +573,85 @@ impl SubscriptionAuth {
         }
     }
 
-    async fn refresh(&self, credentials: SubscriptionCredentials) -> Result<String, String> {
-        match self.renew(&credentials).await {
-            Ok(renewed) => {
-                self.inner.state.set(TokenState::Unsaved {
-                    previous: credentials.clone(),
-                    credentials: renewed.clone(),
-                });
-                self.persist(credentials, renewed).await
+    async fn refresh(
+        &self,
+        mut credentials: SubscriptionCredentials,
+    ) -> Result<ResolvedAuth, String> {
+        for _ in 0..REFRESH_ATTEMPTS_MAX {
+            let outcome = match self.renew(&credentials).await {
+                Ok(renewed) => self.persist(credentials, renewed).await?,
+                Err(wire::WireError::InvalidGrant(error)) => {
+                    match self.recheck_invalid_grant(&credentials).await {
+                        Ok(Some(outcome)) => outcome,
+                        result => {
+                            self.inner.state.set(TokenState::Refused {
+                                credentials,
+                                error: error.clone(),
+                            });
+                            return Err(result.err().unwrap_or(error));
+                        }
+                    }
+                }
+                Err(wire::WireError::Refused(error)) => {
+                    self.inner.state.set(TokenState::Refused {
+                        credentials,
+                        error: error.clone(),
+                    });
+                    return Err(error);
+                }
+                Err(
+                    wire::WireError::Transient(error) | wire::WireError::InvalidResponse(error),
+                ) => {
+                    if mutated(Mutation::SubscriptionTransientLatched) {
+                        self.inner.state.set(TokenState::Refused {
+                            credentials,
+                            error: error.clone(),
+                        });
+                    } else {
+                        self.inner.state.set(TokenState::Rejected(credentials));
+                    }
+                    return Err(error);
+                }
+            };
+            match outcome {
+                PersistOutcome::Token(resolved) => return Ok(resolved),
+                PersistOutcome::Retry(disk) => credentials = disk,
             }
-            Err(wire::Failure::Refused(error)) => {
-                self.inner.state.set(TokenState::Refused {
-                    credentials,
-                    error: error.clone(),
-                });
-                Err(error)
+        }
+        self.inner.state.set(TokenState::Rejected(credentials));
+        Err("Antigravity credentials kept changing in another session; retry the request".into())
+    }
+
+    async fn recheck_invalid_grant(
+        &self,
+        credentials: &SubscriptionCredentials,
+    ) -> Result<Option<PersistOutcome>, String> {
+        let Some(store) = self.store() else {
+            return Ok(None);
+        };
+        let mut delays = INVALID_GRANT_RECHECK_DELAYS_MS.into_iter();
+        loop {
+            let disk = self.same_account(credentials, store.load().await?)?;
+            if adoptable_fresh(&disk, &credentials.access_token) {
+                return Ok(Some(PersistOutcome::Token(self.ready(disk))));
             }
-            Err(wire::Failure::Unsettled(error)) => {
-                self.inner.state.set(TokenState::Rejected(credentials));
-                Err(error)
+            if disk.refresh_token != credentials.refresh_token {
+                return Ok(Some(PersistOutcome::Retry(disk)));
             }
+            let Some(delay_ms) = delays.next() else {
+                return Ok(None);
+            };
+            if mutated(Mutation::SubscriptionInvalidGrantPremature) {
+                return Ok(None);
+            }
+            nanocode_platform::sleep(Duration::from_millis(delay_ms)).await;
         }
     }
 
     async fn renew(
         &self,
         credentials: &SubscriptionCredentials,
-    ) -> Result<SubscriptionCredentials, wire::Failure> {
+    ) -> Result<SubscriptionCredentials, wire::WireError> {
         let started = now();
         let token = wire::token(
             self.inner.sender.as_ref(),
@@ -475,9 +664,12 @@ impl SubscriptionAuth {
         )
         .await?;
         let expires_at = token.expiry(started)?;
-        let subject = match (token.subject()?, self.subject(credentials)) {
+        let subject = match (
+            token.subject().map_err(wire::WireError::InvalidResponse)?,
+            self.subject(credentials),
+        ) {
             (Some(answered), Some(held)) if answered != held => {
-                return Err(wire::Failure::Refused(ACCOUNT_CHANGED.into()));
+                return Err(wire::WireError::Refused(ACCOUNT_CHANGED.into()));
             }
             (answered, _) => answered.or_else(|| credentials.subject.clone()),
         };
@@ -485,12 +677,15 @@ impl SubscriptionAuth {
             access_token: token.access_token,
             refresh_token: token
                 .refresh_token
+                .filter(|refresh_token| !refresh_token.trim().is_empty())
                 .unwrap_or_else(|| credentials.refresh_token.clone()),
             expires_at,
             project: credentials.project.clone(),
             subject,
         };
-        renewed.validate()?;
+        renewed
+            .validate()
+            .map_err(wire::WireError::InvalidResponse)?;
         Ok(renewed)
     }
 
@@ -498,18 +693,55 @@ impl SubscriptionAuth {
         &self,
         previous: SubscriptionCredentials,
         credentials: SubscriptionCredentials,
-    ) -> Result<String, String> {
-        let saved = match self.inner.store.read(Clone::clone) {
-            Some(store) => {
-                let stored = store
-                    .replace(&previous, credentials.clone(), &self.inner.subject)
-                    .await?;
-                self.same_account(&credentials, stored)?
-            }
-            None => credentials,
+    ) -> Result<PersistOutcome, String> {
+        let Some(store) = self.store() else {
+            return Ok(PersistOutcome::Token(self.ready(credentials)));
         };
-        self.inner.state.set(TokenState::Ready(saved.clone()));
-        Ok(saved.access_token)
+        let mut expected = previous.clone();
+        let saved = async {
+            for _ in 0..PERSIST_CAS_ATTEMPTS_MAX {
+                match store
+                    .replace(&expected, &credentials, &self.inner.subject)
+                    .await?
+                {
+                    ReplaceOutcome::Saved => return Ok(None),
+                    ReplaceOutcome::Conflict => {
+                        if mutated(Mutation::SubscriptionCasDeadlocks) {
+                            return Err(
+                                "Antigravity credentials changed in another session".to_owned()
+                            );
+                        }
+                        let disk = self.same_account(&credentials, store.load().await?)?;
+                        if !mutated(Mutation::SubscriptionCasDropsRotation)
+                            && should_overwrite_conflict(&previous, &credentials, &disk)
+                        {
+                            expected = disk;
+                            continue;
+                        }
+                        return Ok(Some(disk));
+                    }
+                }
+            }
+            Err(
+                "Antigravity credentials kept changing in another session; retry the request"
+                    .into(),
+            )
+        }
+        .await;
+        let saved = match saved {
+            Ok(None) if credentials.expires_at > now() => credentials,
+            Ok(None) => return Ok(PersistOutcome::Retry(credentials)),
+            Ok(Some(disk)) if adoptable_fresh(&disk, &previous.access_token) => disk,
+            Ok(Some(disk)) => return Ok(PersistOutcome::Retry(disk)),
+            Err(error) => {
+                self.inner.state.set(TokenState::Unsaved {
+                    previous: expected,
+                    credentials,
+                });
+                return Err(error);
+            }
+        };
+        Ok(PersistOutcome::Token(self.ready(saved)))
     }
 
     pub fn invalidate(&self, rejected: &str) {
@@ -523,7 +755,7 @@ impl SubscriptionAuth {
     }
 }
 
-async fn joined(pending: Pending) -> Result<String, String> {
+async fn joined(pending: Pending) -> Result<ResolvedAuth, String> {
     pending.await.unwrap_or_else(|_| {
         Err(
             "Antigravity token refresh was interrupted and its outcome is unknown; sign in again"
@@ -537,6 +769,38 @@ fn random_secret<const N: usize>() -> Result<String, String> {
     nanocode_platform::fill_random(&mut bytes)
         .map_err(|_| "could not generate secure Antigravity OAuth randomness".to_owned())?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn adoptable_fresh(disk: &SubscriptionCredentials, rejected_access_token: &str) -> bool {
+    disk.fresh() && rejected_access_token != disk.access_token
+}
+
+fn should_adopt_over_ready(
+    current: &SubscriptionCredentials,
+    disk: &SubscriptionCredentials,
+) -> bool {
+    disk.fresh()
+        && disk != current
+        && (disk.refresh_token != current.refresh_token
+            || disk.project != current.project
+            || disk.expires_at >= current.expires_at)
+}
+
+fn should_overwrite_conflict(
+    previous: &SubscriptionCredentials,
+    proposed: &SubscriptionCredentials,
+    disk: &SubscriptionCredentials,
+) -> bool {
+    if proposed.refresh_token == previous.refresh_token {
+        return false;
+    }
+    if disk.project != previous.project || (disk.subject.is_some() && proposed.subject.is_none()) {
+        return false;
+    }
+    if disk.refresh_token == previous.refresh_token {
+        return true;
+    }
+    proposed.expires_at > disk.expires_at
 }
 
 fn now() -> u64 {

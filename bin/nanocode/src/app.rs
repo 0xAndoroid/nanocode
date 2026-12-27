@@ -70,6 +70,7 @@ const PROGRAM_STATUS_APP: &str = "nanocode";
 
 pub enum AppEvent {
     Reload,
+    TempoLoaded,
     Compacted {
         since: usize,
     },
@@ -178,6 +179,7 @@ impl AppEvent {
     const fn kind(&self) -> &'static str {
         match self {
             Self::Reload => "reload",
+            Self::TempoLoaded => "tempo_loaded",
             Self::Compacted { .. } => "compacted",
             Self::TurnStarted { .. } => "turn_started",
             Self::RoutedTurn { .. } => "routed_turn",
@@ -273,7 +275,9 @@ impl Drop for HostEdit {
 }
 
 pub enum PickerPurpose {
-    Model(models::Choices),
+    Model(Vec<models::Choice>),
+    LoadingTempo,
+    Tempo(Vec<models::Choice>),
     Harness,
     Thinking(ModelSelection, Route),
     Tier(ModelSelection, Thinking, Route),
@@ -1092,6 +1096,18 @@ impl App {
         match event {
             AppEvent::Reload => {
                 self.request_reload(false);
+                Redraw::Immediate
+            }
+            AppEvent::TempoLoaded => {
+                if matches!(
+                    self.overlay,
+                    Some(Overlay::Picker(PickerPurpose::LoadingTempo, _))
+                ) && let Some(tempo) = self.host.config.clients.tempo_models()
+                {
+                    let (picker, choices) =
+                        models::model_picker(&self.model, self.route, models::Menu::Tempo(tempo));
+                    self.overlay = Some(Overlay::Picker(PickerPurpose::Tempo(choices), picker));
+                }
                 Redraw::Immediate
             }
             AppEvent::TurnStarted {
@@ -3193,24 +3209,18 @@ impl App {
             .split_once(' ')
             .map_or((command, ""), |(name, rest)| (name, rest.trim()));
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.command", command.name = name, session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let name = match name {
+            "m" | "models" => "model",
+            name => name,
+        };
         match name {
-            "model" | "m" if self.session_started => {
+            "model" if self.session_started => {
                 self.flash(
                     "the model is fixed for this thread; use /new before choosing another model",
                 );
             }
-            "model" | "m" if argument.is_empty() => {
-                if let Some(tempo) = self.host.config.clients.tempo_models().cloned() {
-                    nanocode_platform::spawn_task(async move { tempo.load().await });
-                }
-                let (picker, choices) = models::model_picker(
-                    &self.model,
-                    self.route,
-                    self.host.config.gateway.as_ref(),
-                    &self.host.config.clients,
-                );
-                self.overlay = Some(Overlay::Picker(PickerPurpose::Model(choices), picker));
-            }
+            "model" if argument.is_empty() => self.open_models(),
+            "model" if argument == crate::tempo::Tempo::PREFIX => self.browse_tempo(),
             "harness" if self.session_started => {
                 self.flash(
                     "the harness is fixed for this thread; use /new before choosing another harness",
@@ -3231,7 +3241,7 @@ impl App {
                     format!("unknown harness {other:?}; use /harness codex or /harness claude"),
                 ),
             },
-            "model" | "m" => {
+            "model" => {
                 match self
                     .host
                     .config
@@ -3300,9 +3310,8 @@ impl App {
             "login" | "provider" if argument.is_empty() => self.open_login(),
             "login" | "provider" => self.login(argument),
             "mcp" if matches!(argument, "" | "list") => self.mcp_servers(),
-            "fund" => self.fund(argument),
+            "wallet" => self.wallet(argument),
             "default" | "defaults" => self.save_defaults(argument),
-            "account" => self.account(),
             "pass" => self.pass(argument),
             "resume" | "sessions" => self.open_session_picker(),
             "new" | "clear" => self.new_session(),
@@ -3616,6 +3625,8 @@ impl App {
                 Some(
                     Overlay::Picker(
                         PickerPurpose::Model(_)
+                        | PickerPurpose::LoadingTempo
+                        | PickerPurpose::Tempo(_)
                         | PickerPurpose::Thinking(..)
                         | PickerPurpose::Tier(..),
                         _,
@@ -3681,6 +3692,14 @@ impl App {
             Overlay::Picker(_, picker) => picker.handle_key(key),
         };
         match action {
+            PickerAction::Cancelled
+                if matches!(
+                    overlay,
+                    Overlay::Picker(PickerPurpose::LoadingTempo | PickerPurpose::Tempo(_), _)
+                ) =>
+            {
+                self.open_models();
+            }
             PickerAction::Cancelled => self.close_overlay(),
             PickerAction::Selected(index) => {
                 let Some(Overlay::Picker(purpose, picker)) = self.overlay.take() else {
@@ -3699,6 +3718,34 @@ impl App {
         {
             self.quit = true;
         }
+    }
+
+    fn open_models(&mut self) {
+        let (picker, choices) = models::model_picker(
+            &self.model,
+            self.route,
+            models::Menu::Main(&self.host.config),
+        );
+        self.overlay = Some(Overlay::Picker(PickerPurpose::Model(choices), picker));
+    }
+
+    fn browse_tempo(&mut self) {
+        let Some(tempo) = self.host.config.clients.tempo_models().cloned() else {
+            self.flash("Tempo models are unavailable in this session");
+            return;
+        };
+        let tx = self.tx.clone();
+        self.overlay = Some(Overlay::Picker(
+            PickerPurpose::LoadingTempo,
+            Picker::new(
+                "Loading Tempo models…",
+                vec![PickerItem::choice("Back to models")],
+            ),
+        ));
+        nanocode_platform::spawn_task(async move {
+            tempo.load().await;
+            drop(tx.send(AppEvent::TempoLoaded));
+        });
     }
 
     pub(crate) fn open_dial(
@@ -3774,9 +3821,12 @@ impl App {
     fn picked(&mut self, purpose: PickerPurpose, picker: &Picker, index: usize) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "picked", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
         match purpose {
-            PickerPurpose::Model(choices) => {
-                let Some((route, model)) = choices.get(index).cloned().flatten() else {
-                    return;
+            PickerPurpose::LoadingTempo => self.open_models(),
+            PickerPurpose::Model(choices) | PickerPurpose::Tempo(choices) => {
+                let (route, model) = match choices.into_iter().nth(index) {
+                    Some(models::Choice::BrowseTempo) => return self.browse_tempo(),
+                    Some(models::Choice::Select(route, model)) => (route, model),
+                    Some(models::Choice::Header) | None => return,
                 };
                 let family = self.model.family();
                 let model = match crate::host::follows_harness(route, &model, &family) {

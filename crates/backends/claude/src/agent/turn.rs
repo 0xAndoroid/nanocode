@@ -169,7 +169,7 @@ pub(super) fn call_tool<'a>(
         } else {
             handler(input, invocation).await
         };
-        let (mut content, is_error, metadata, structured_result) = match outcome {
+        let (mut content, is_error, mut metadata, structured_result) = match outcome {
             Ok(reply) => (
                 reply.content,
                 reply.is_error,
@@ -197,6 +197,23 @@ pub(super) fn call_tool<'a>(
         let structured_result = structured_result.filter(|value| {
             !matches!((&content, value), (ToolResultContent::Text(text), Value::String(value)) if text == value)
         });
+        if matches!(name, "python" | "exec" | "wait")
+            && let Some(calls) = metadata
+                .as_mut()
+                .and_then(|value| value.pointer_mut("/_nanocode_code/calls"))
+                .and_then(Value::as_array_mut)
+        {
+            for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+                if let Some(text) = call.get("output").and_then(Value::as_str)
+                    && let Some(result) = call.get("structured_result")
+                    && result.is_object()
+                    && text == result.to_string()
+                {
+                    call.remove("output");
+                    call.insert("output_from_structured".into(), Value::Bool(true));
+                }
+            }
+        }
         state
             .fact_result(
                 id,
@@ -379,7 +396,7 @@ pub(super) struct SummaryRequest<'a> {
     pub(super) origin: Option<Arc<str>>,
     pub(super) boundary: CompactionBoundary,
     pub(super) low_effort: bool,
-    pub(super) focus: Option<&'a str>,
+    pub(super) instructions: Option<String>,
 }
 
 pub(super) struct Summarized {
@@ -401,10 +418,10 @@ pub(super) fn summarize_text<'a>(
             messages.push(Message::effort(crate::Effort::Low).into());
             request_only_tail += 1;
         }
-        let prompt = request.focus.map_or_else(
-            || COMPACTION_INSTRUCTIONS.to_owned(),
-            |text| format!("{COMPACTION_INSTRUCTIONS}\n\n{text}"),
-        );
+        let prompt = request
+            .instructions
+            .take()
+            .unwrap_or_else(|| COMPACTION_INSTRUCTIONS.to_owned());
         let role = match messages.last() {
             Some(last)
                 if last.role() == Role::System

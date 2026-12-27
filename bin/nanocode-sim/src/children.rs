@@ -5,7 +5,8 @@ use std::{
 };
 
 use nanocode::{
-    ChildHost, ChildSpec, ChildToolCall, ChildTurn, NanocodeError, RemoteChildren,
+    ChildHost, ChildSpec, ChildToolCall, ChildTurn, CostStatus, EstimatedUsdCost, NanocodeError,
+    RemoteChildren, ReportedTurnUsage, ServiceTier, TurnUsage, UsdAmount,
     backend::{BackendFuture, Prompt, PromptInput, ToolInput, TurnResult},
 };
 use nanocode_sync::{
@@ -70,6 +71,7 @@ pub enum ChildMutation {
     DispatchUnlogged,
     DropUnlogged,
     LastOutputDropped,
+    UsageDropped,
     RemoteCallsUnread,
     CutRerun,
     CutUnlogged,
@@ -99,6 +101,7 @@ impl ChildMutation {
             "child-dispatch-unlogged" => Some(Self::DispatchUnlogged),
             "child-drop-unlogged" => Some(Self::DropUnlogged),
             "child-last-output-dropped" => Some(Self::LastOutputDropped),
+            "child-usage-dropped" => Some(Self::UsageDropped),
             "child-remote-calls-unread" => Some(Self::RemoteCallsUnread),
             "child-cut-rerun" => Some(Self::CutRerun),
             "child-cut-unlogged" => Some(Self::CutUnlogged),
@@ -130,13 +133,14 @@ impl ChildMutation {
             Self::DispatchUnlogged => "child-dispatch-unlogged",
             Self::DropUnlogged => "child-drop-unlogged",
             Self::LastOutputDropped => "child-last-output-dropped",
+            Self::UsageDropped => "child-usage-dropped",
             Self::RemoteCallsUnread => "child-remote-calls-unread",
             Self::CutRerun => "child-cut-rerun",
             Self::CutUnlogged => "child-cut-unlogged",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-cut-rerun|child-cut-unlogged|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-cut-rerun|child-cut-unlogged|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|child-usage-dropped|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]
@@ -1237,7 +1241,22 @@ impl SimChildren {
                     request_id: Some(request.clone()),
                     turn_id: Some(request),
                     final_message,
-                    usage: None,
+                    usage: Some(TurnUsage::from_reported(ReportedTurnUsage {
+                        input_tokens: 20,
+                        cached_input_tokens: 3,
+                        cache_write_input_tokens: 2,
+                        output_tokens: 5,
+                        reasoning_output_tokens: 1,
+                        total_tokens: 25,
+                        estimated_cost: Some(EstimatedUsdCost::new(
+                            UsdAmount::from_nano_usd(20),
+                            UsdAmount::from_nano_usd(3),
+                            UsdAmount::from_nano_usd(2),
+                            UsdAmount::from_nano_usd(5),
+                            ServiceTier::Standard,
+                        )),
+                        cost_status: CostStatus::EstimatedFromUsage,
+                    })),
                     boundary: None,
                 })
             }

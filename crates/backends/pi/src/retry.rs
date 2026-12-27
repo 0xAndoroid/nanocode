@@ -28,7 +28,7 @@ struct TextBlock {
 pub(crate) struct Call<'a> {
     pub(crate) index: u32,
     pub(crate) events: &'a AgentEventPublisher,
-    model: &'a str,
+    pub(crate) model: &'a str,
     reasoning_mode: &'a str,
     effort: &'a str,
     request_started: nanocode_platform::Instant,

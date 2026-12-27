@@ -1,35 +1,36 @@
 use super::model_max_tokens;
 use super::{ContentBlock, Message, MessagesRequest, Result, Role, State, StopReason};
 use crate::{OutputConfig, collect_stream};
+use nanocode_agent_core::{ModelSelection, NanocodeError, title};
 use nanocode_sync::StreamExt;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
 
-const TITLE_MODEL: &str = "claude-haiku-4-5-20251001";
-const TITLE_MIN_CHARS: usize = 10;
-const TITLE_SYSTEM: &str = include_str!("../../prompts/session_title.md");
-const TITLE_LANGUAGE: &str = "Write the title in the predominant language of the session \u{2014} a stray word or code token in another language doesn't change it, and neither does the English of these instructions.";
-
 impl State {
-    pub(super) async fn generate_title(&self, prompt: String) -> Result<Option<String>> {
-        let prompt = prompt.trim();
-        if prompt.chars().count() < TITLE_MIN_CHARS {
+    pub(super) async fn generate_title(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> Result<Option<String>> {
+        let Some(input) = title::input(&content) else {
             return Ok(None);
-        }
+        };
         let mut request = MessagesRequest {
-            model: TITLE_MODEL.into(),
-            max_tokens: model_max_tokens(TITLE_MODEL).expect("known model"),
+            max_tokens: model_max_tokens(&model.model)
+                .or(self.max_tokens)
+                .ok_or_else(|| {
+                    NanocodeError::InvalidRequest(format!(
+                        "unknown output limit for the title model {}",
+                        model.model
+                    ))
+                })?,
+            model: model.model,
             cache_control: None,
             output_config: Some(OutputConfig {
                 effort: None,
                 format: Some(json!({
                     "type": "json_schema",
-                    "schema": {
-                        "type": "object",
-                        "properties": {"title": {"type": "string"}},
-                        "required": ["title"],
-                        "additionalProperties": false,
-                    },
+                    "schema": title::schema(),
                 })),
             }),
             effort_updates: false,
@@ -39,11 +40,8 @@ impl State {
             context_management: None,
             compaction: None,
             diagnostics: None,
-            system: Some(Arc::new(TITLE_SYSTEM.into())),
-            messages: vec![Message::text(
-                Role::User,
-                format!("<session>\n{prompt}\n</session>\n\n{TITLE_LANGUAGE}"),
-            )],
+            system: Some(Arc::new(title::INSTRUCTIONS.into())),
+            messages: vec![Message::text(Role::User, input)],
             container: None,
             tools: Vec::new(),
         };
@@ -62,7 +60,7 @@ impl State {
         let response = collect_stream(first, stream)
             .await
             .map_err(super::provider_error)?;
-        super::spend_aside(&self.session_id, TITLE_MODEL, &response.usage);
+        super::spend_aside(&self.session_id, &request.model, &response.usage);
         if response.stop_reason != Some(StopReason::EndTurn) {
             return Err(failed("response"));
         }
@@ -74,15 +72,6 @@ impl State {
                 _ => None,
             })
             .collect();
-        Ok(serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("title")?
-                    .as_str()
-                    .map(str::trim)
-                    .map(str::to_owned)
-            })
-            .filter(|title| !title.is_empty()))
+        Ok(title::parse(&text))
     }
 }

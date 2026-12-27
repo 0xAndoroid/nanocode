@@ -115,6 +115,8 @@ pub enum CarryMutation {
     CodexPythonOnlyShortOutput,
     PiPythonOnlyNoImage,
     AntigravityPythonOnlyStaleTools,
+    ClaudePromptImageUnbounded,
+    ClaudePromptImageBoundFirst,
     AntigravityFactsResumeExecutes,
     AntigravityFactsTurnUnseeded,
     AntigravityFactsQueuedAbandonSkipped,
@@ -162,10 +164,13 @@ pub enum CarryMutation {
     CodexNowKeepsOutput,
     CodexCutUnsettled,
     CodexCutUngated,
+    GatesCancelLeavesExecuting,
+    ClaudeCancelLeavesToolUnsettled,
+    CodexCancelLeavesToolUnsettled,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 93] = [
+    const ALL: [Self; 98] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -212,6 +217,8 @@ impl CarryMutation {
         Self::CodexPythonOnlyShortOutput,
         Self::PiPythonOnlyNoImage,
         Self::AntigravityPythonOnlyStaleTools,
+        Self::ClaudePromptImageUnbounded,
+        Self::ClaudePromptImageBoundFirst,
         Self::AntigravityFactsResumeExecutes,
         Self::AntigravityFactsTurnUnseeded,
         Self::AntigravityFactsQueuedAbandonSkipped,
@@ -259,6 +266,9 @@ impl CarryMutation {
         Self::CodexNowKeepsOutput,
         Self::CodexCutUnsettled,
         Self::CodexCutUngated,
+        Self::GatesCancelLeavesExecuting,
+        Self::ClaudeCancelLeavesToolUnsettled,
+        Self::CodexCancelLeavesToolUnsettled,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -315,6 +325,8 @@ impl CarryMutation {
             Self::CodexPythonOnlyShortOutput => "codex_python_only_short_output",
             Self::PiPythonOnlyNoImage => "pi_python_only_no_image",
             Self::AntigravityPythonOnlyStaleTools => "antigravity_python_only_stale_tools",
+            Self::ClaudePromptImageUnbounded => "claude_prompt_image_unbounded",
+            Self::ClaudePromptImageBoundFirst => "claude_prompt_image_bound_first",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
             Self::AntigravityFactsQueuedAbandonSkipped => {
@@ -368,6 +380,9 @@ impl CarryMutation {
             Self::CodexNowKeepsOutput => "codex_now_keeps_output",
             Self::CodexCutUnsettled => "codex_cut_unsettled",
             Self::CodexCutUngated => "codex_cut_ungated",
+            Self::GatesCancelLeavesExecuting => "gates_cancel_leaves_executing",
+            Self::ClaudeCancelLeavesToolUnsettled => "claude_cancel_leaves_tool_unsettled",
+            Self::CodexCancelLeavesToolUnsettled => "codex_cancel_leaves_tool_unsettled",
         }
     }
 
@@ -489,7 +504,12 @@ impl CarryMutation {
             | Self::PiPythonOnlyNoImage
             | Self::AntigravityPythonOnlyStaleTools
             | Self::ClaudeCodeOnlyAnnouncesDirect
-            | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
+            | Self::ClaudePythonOnlyOffersDirect
+            | Self::GatesCancelLeavesExecuting
+            | Self::ClaudeCancelLeavesToolUnsettled
+            | Self::CodexCancelLeavesToolUnsettled
+            | Self::ClaudePromptImageUnbounded
+            | Self::ClaudePromptImageBoundFirst => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -511,6 +531,9 @@ impl CarryMutation {
             }
             Self::GatesHistoryPendingSteersShown => {
                 nanocode_gates::sim::Mutation::HistoryPendingSteersShown
+            }
+            Self::GatesCancelLeavesExecuting => {
+                nanocode_gates::sim::Mutation::CancelLeavesExecuting
             }
             _ => nanocode_gates::sim::Mutation::None,
         }
@@ -584,6 +607,15 @@ impl CarryMutation {
                 nanocode::claude::sim::Mutation::SteerDeadlineIgnored
             }
             Self::ClaudeNowKeepsOutput => nanocode::claude::sim::Mutation::NowKeepsOutput,
+            Self::ClaudeCancelLeavesToolUnsettled => {
+                nanocode::claude::sim::Mutation::CancelLeavesToolUnsettled
+            }
+            Self::ClaudePromptImageUnbounded => {
+                nanocode::claude::sim::Mutation::PromptImageUnbounded
+            }
+            Self::ClaudePromptImageBoundFirst => {
+                nanocode::claude::sim::Mutation::PromptImageBoundFirst
+            }
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -645,6 +677,9 @@ impl CarryMutation {
             }
             Self::CodexEndedBatchUnsent => {
                 nanocode_backend_codex::sim::Mutation::UnsentDeltaCleared
+            }
+            Self::CodexCancelLeavesToolUnsettled => {
+                nanocode_backend_codex::sim::Mutation::CancelLeavesToolUnsettled
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -1320,11 +1355,15 @@ async fn settled_gated(facts: &Arc<nanocode_gates::GateFacts>, what: &str) -> Re
 
 async fn completion_order() -> Result<(), String> {
     use nanocode::tools::{ToolInput, ToolOutput};
-    use nanocode_durability_core::{EffectResult, Fact, Input, InputKind, ModelOut, Value};
+    use nanocode_durability_core::{
+        EffectResult, Fact, Input, InputKind, Marker, ModelOut, Outcome, TurnStatus, Value,
+    };
+    use nanocode_gatelog::Status;
     use nanocode_tool_host::effects::{EffectCall, EffectClass, EffectGate};
 
+    let store = Arc::new(nanocode_gatelog::MemoryGates::new());
     let facts = nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
-        store: Arc::new(nanocode_gatelog::MemoryGates::new()),
+        store: Arc::clone(&store) as nanocode_gates::SharedGates,
         policy: nanocode_gates::Policy {
             codec: nanocode_gatelog::Codec::Plain,
             at_risk: nanocode_gatelog::AtRisk { max: None },
@@ -1348,7 +1387,7 @@ async fn completion_order() -> Result<(), String> {
             session_id: None,
             item_id: None,
         }))?;
-        let blocks = ["committed", "returned"]
+        let blocks = ["committed", "returned", "executing"]
             .map(|id| json!({"type":"tool_use", "id":id, "name":TOOL, "input":{}}));
         sink.append(Fact::ModelOut(ModelOut {
             turn: FIRST_REQUEST.into(),
@@ -1363,7 +1402,7 @@ async fn completion_order() -> Result<(), String> {
     }))
     .await
     .map_err(|error| error.to_string())?;
-    for call_id in ["committed", "returned"] {
+    for call_id in ["committed", "returned", "executing"] {
         facts
             .before(EffectCall {
                 call_id,
@@ -1377,7 +1416,9 @@ async fn completion_order() -> Result<(), String> {
         if facts.key(call_id).is_none() {
             return Err(format!("{call_id} started without a gate key"));
         }
-        facts.after(call_id, &ToolOutput::text("done")).await;
+        if call_id != "executing" {
+            facts.after(call_id, &ToolOutput::text("done")).await;
+        }
     }
     log.append_at_tip(Box::new(move |_, sink| {
         sink.append(Fact::EffectResult(EffectResult {
@@ -1401,14 +1442,29 @@ async fn completion_order() -> Result<(), String> {
     {
         return Err("abandon lost a returned call before its result was committed".into());
     }
-    Ok(())
+    let result = serde_json::value::to_raw_value(&json!({})).map_err(|error| error.to_string())?;
+    log.append_at_tip(Box::new(move |_, sink| {
+        sink.append(Fact::Marker(Marker::Status {
+            turn: FIRST_REQUEST.into(),
+            status: TurnStatus::Finished {
+                last: 0,
+                outcome: Outcome::Cancelled,
+                result,
+                cost_usd: None,
+            },
+        }))
+    }))
+    .await
+    .map_err(|error| format!("cancel with an executing call: {error}"))?;
+    log.ack().await.map_err(|error| error.to_string())?;
+    cancelled_gate(&*store, &[Status::Ok, Status::Unknown, Status::Unknown]).await
 }
 
 async fn cancelled_gate(
     store: &dyn nanocode_gatelog::GateStore,
-    batch: bool,
+    expected: &[nanocode_gatelog::Status],
 ) -> Result<(), String> {
-    use nanocode_gatelog::{Entry, Outcome, Resume, Session, Status};
+    use nanocode_gatelog::{Entry, Outcome, Resume, Session};
 
     let session = Session::new(SESSION);
     let mut resume = Resume::new(session.key());
@@ -1421,10 +1477,9 @@ async fn cancelled_gate(
         Entry::Result { status, .. } => Some(status),
         _ => None,
     });
-    let expected = [Some(Status::Unknown), batch.then_some(Status::NotRun)];
-    if results.ne(expected.into_iter().flatten()) {
+    if results.ne(expected.iter().copied()) || !live.open_calls().is_empty() {
         return Err(format!(
-            "cancelled batch={batch} did not persist Unknown for the started hold and NotRun only for the queued hold"
+            "cancelled gate did not settle all calls with statuses {expected:?}"
         ));
     }
     if !live
@@ -1662,7 +1717,12 @@ async fn carry_turn(
         | CarryMutation::PiPythonOnlyNoImage
         | CarryMutation::AntigravityPythonOnlyStaleTools
         | CarryMutation::ClaudeCodeOnlyAnnouncesDirect
-        | CarryMutation::ClaudePythonOnlyOffersDirect => {
+        | CarryMutation::ClaudePythonOnlyOffersDirect
+        | CarryMutation::GatesCancelLeavesExecuting
+        | CarryMutation::ClaudeCancelLeavesToolUnsettled
+        | CarryMutation::CodexCancelLeavesToolUnsettled
+        | CarryMutation::ClaudePromptImageUnbounded
+        | CarryMutation::ClaudePromptImageBoundFirst => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -2096,7 +2156,13 @@ async fn epoch_work(
                     ));
                 }
                 settled_gated(facts, "the cancelled turn").await?;
-                cancelled_gate(&*media.gates, case.batch).await?;
+                use nanocode_gatelog::Status;
+                let expected: &[Status] = if case.batch {
+                    &[Status::Unknown, Status::NotRun]
+                } else {
+                    &[Status::Unknown]
+                };
+                cancelled_gate(&*media.gates, expected).await?;
             }
             if case.backend == Backend::Codex && case.first == First::Read {
                 codex::check(facts, wire).await?;
@@ -2749,6 +2815,17 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         Err(error) => wrong.push(error),
     }
     stats.cases += 1;
+    nanocode::claude::sim::mutate(mutation.claude());
+    let promptimage = crate::promptimage::check(seed);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    match promptimage {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("prompt_image {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
     if mutation == CarryMutation::ClaudeFoldedDateRefreshed {
         nanocode::claude::sim::mutate(mutation.claude());
     }
@@ -2766,6 +2843,21 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("gate_table {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    nanocode::claude::sim::mutate(mutation.claude());
+    nanocode_backend_codex::sim::mutate(mutation.codex());
+    nanocode_gates::sim::mutate(mutation.gates());
+    let gatecancel = crate::gatecancel::check(seed);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    match gatecancel {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("gate_cancel {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }

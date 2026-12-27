@@ -128,6 +128,23 @@ impl EmbedClients {
     }
 
     #[must_use]
+    pub fn replace_mcp_server(
+        mut self,
+        name: impl Into<String>,
+        server: nanocode::tools::mcp::McpServer,
+    ) -> Self {
+        let name = name.into();
+        self.mcp_servers.retain(|(existing, _)| existing != &name);
+        self.mcp_servers.push((name, server));
+        self
+    }
+
+    #[must_use]
+    pub fn listed_window(&self, model: &str) -> Option<u64> {
+        listed_window(self.listing_windows().as_ref(), model)
+    }
+
+    #[must_use]
     pub fn mcp_dispatch(mut self, dispatch: nanocode::tools::mcp::McpDispatch) -> Self {
         self.mcp_dispatch = Some(dispatch);
         self
@@ -1612,7 +1629,8 @@ pub async fn open_gate_listing(
         Some(model) => gate_extract(model)?,
         None => Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
     };
-    let (store, _) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
+    let (store, gates) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
+    register_family_extracts(gates.facts());
     Ok(nanocode::session_store(store)?)
 }
 
@@ -1642,6 +1660,7 @@ pub(crate) fn gate_store(
 ) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
     let extract = gate_extract(model)?;
     let (store, gates) = nanocode_agent_host::gate_sessions(source, extract);
+    register_family_extracts(gates.facts());
     let store = nanocode::session_store(store)?;
     let store = if headless {
         store.with_deferred_start()
@@ -1651,7 +1670,22 @@ pub(crate) fn gate_store(
     Ok((store, gates))
 }
 
-fn family_extract(family: &HarnessFamily) -> Option<Arc<dyn nanocode::gates::Extract>> {
+fn register_family_extracts(facts: &nanocode::gates::GateFacts) {
+    let families = [
+        HarnessFamily::Codex,
+        HarnessFamily::Claude,
+        HarnessFamily::new(FAMILY),
+        HarnessFamily::new(nanocode::pi::FAMILY),
+    ];
+    for family in &families {
+        if let Some(extract) = family_extract(family) {
+            facts.register_family(family.as_str(), extract);
+        }
+    }
+}
+
+#[must_use]
+pub fn family_extract(family: &HarnessFamily) -> Option<Arc<dyn nanocode::gates::Extract>> {
     match family {
         family if *family == HarnessFamily::Codex => Some(Arc::new(
             nanocode::gates::CodexExtract::new(false, Vec::new()),

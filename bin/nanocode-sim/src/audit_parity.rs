@@ -1,15 +1,20 @@
-use std::{ops::Range, path::Path, process::ExitCode, sync::Arc};
+use std::{
+    collections::VecDeque, ops::Range, path::Path, process::ExitCode, sync::Arc, time::Duration,
+};
 
-use nanocode::antigravity::{
-    Auth as AgyAuth, Client as AgyClient, Endpoint as AgyEndpoint, Profile as AgyProfile,
-    Route as AgyRoute,
-};
-use nanocode::claude_tools::web::{
-    ApprovedWebProvider, ClaudeWeb, WebFetchRequest, WebSearchRequest,
-};
-use nanocode::pi::{
-    PiBuilder, PiContent, PiHarness, PiMessage, PiToolSpec, ProviderKind, anthropic,
-    openai::{self, OpenAiEndpoint, OpenAiRequestOptions},
+use nanocode::{
+    OpenAi, PromptRequest, Tools,
+    antigravity::{
+        Auth as AgyAuth, Client as AgyClient, Endpoint as AgyEndpoint, Profile as AgyProfile,
+        Route as AgyRoute,
+    },
+    claude_tools::web::{
+        ApprovedWebProvider, ClaudeWeb, WebFetchRequest, WebSearchRequest,
+    },
+    pi::{
+        PiBuilder, PiContent, PiHarness, PiMessage, PiToolSpec, ProviderKind, anthropic,
+        openai::{self, OpenAiEndpoint, OpenAiRequestOptions},
+    },
 };
 use nanocode_agent_core::{
     ClaudeModel, Thinking,
@@ -23,6 +28,19 @@ use nanocode_backend_claude_client::{
     ContentBlock, ContentDelta, MessageAccumulator, MessageChange, MessageResponse, StopReason,
     StreamEvent,
 };
+use nanocode_backend_codex::{
+    CodexBuilder,
+    client::{
+        Model, OpenAiAuth, ResponsesError, sim as codex_client_sim,
+        transport::{
+            ResponsesTransport,
+            host::{
+                ConnectedHost, HostConnectRequest, HostConnectionMetadata, HostError,
+                HostFuture as TransportFuture, HostHttpBody, HostHttpResponse, HostTransport,
+            },
+        },
+    },
+};
 use nanocode_backend_pi::types::UNPARSED_TOOL_ARGUMENTS_KEY;
 use nanocode_backend_pi_tools::bash as pi_bash;
 use nanocode_code_mode::{code_mode::LocalCells, embedded::CodeModeHost};
@@ -34,11 +52,12 @@ use nanocode_http::{
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, FileHost, ProcessFuture, ShellExecutor, WriteStdin,
 };
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Slot};
 use nanocode_tool_host::{
     FunctionHandler, FunctionTool, Tool, ToolContext, ToolInput, code_mode_spec,
     embedded::{EmbeddedToolRuntime, HostFuture},
 };
+use nanocode_types_core::{pricing::UsdAmount, responses::Usage as ResponsesUsage};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -76,6 +95,8 @@ pub enum AuditParityMutation {
     RunNoticeAsError,
     AssistantTextKeepsStale,
     AssistantTextIgnoresRunStart,
+    ReportedUsdRejectsEmptyObject,
+    InvalidPayloadEchoesRawEvent,
 }
 
 impl AuditParityMutation {
@@ -104,6 +125,8 @@ impl AuditParityMutation {
         Self::RunNoticeAsError,
         Self::AssistantTextKeepsStale,
         Self::AssistantTextIgnoresRunStart,
+        Self::ReportedUsdRejectsEmptyObject,
+        Self::InvalidPayloadEchoesRawEvent,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -135,6 +158,8 @@ impl AuditParityMutation {
             "run_notice_as_error" => Some(Self::RunNoticeAsError),
             "assistant_text_keeps_stale" => Some(Self::AssistantTextKeepsStale),
             "assistant_text_ignores_run_start" => Some(Self::AssistantTextIgnoresRunStart),
+            "reported_usd_rejects_empty_object" => Some(Self::ReportedUsdRejectsEmptyObject),
+            "invalid_payload_echoes_raw_event" => Some(Self::InvalidPayloadEchoesRawEvent),
             _ => None,
         }
     }
@@ -166,6 +191,8 @@ impl AuditParityMutation {
             Self::RunNoticeAsError => "run_notice_as_error",
             Self::AssistantTextKeepsStale => "assistant_text_keeps_stale",
             Self::AssistantTextIgnoresRunStart => "assistant_text_ignores_run_start",
+            Self::ReportedUsdRejectsEmptyObject => "reported_usd_rejects_empty_object",
+            Self::InvalidPayloadEchoesRawEvent => "invalid_payload_echoes_raw_event",
         }
     }
 
@@ -943,6 +970,292 @@ fn check_assistant_text_completion_paths(text: &mut AssistantText) -> Result<(),
     Ok(())
 }
 
+struct ResponsesChunkBody(Option<Vec<u8>>);
+
+impl HostHttpBody for ResponsesChunkBody {
+    fn next(&mut self) -> TransportFuture<'_, Result<Option<Vec<u8>>, HostError>> {
+        let chunk = self.0.take();
+        Box::pin(async move { Ok(chunk) })
+    }
+}
+
+struct ScriptedResponsesHost {
+    clock: Arc<Clock>,
+    bodies: Slot<VecDeque<Vec<u8>>>,
+}
+
+impl ScriptedResponsesHost {
+    fn new(clock: Arc<Clock>, bodies: Vec<Vec<u8>>) -> Self {
+        Self {
+            clock,
+            bodies: Slot::new(Some(VecDeque::from(bodies))),
+        }
+    }
+}
+
+impl HostTransport for ScriptedResponsesHost {
+    fn connect<'a>(
+        &'a self,
+        _request: HostConnectRequest<'a>,
+    ) -> TransportFuture<'a, Result<ConnectedHost, HostError>> {
+        Box::pin(async move { Err(HostError::new("websocket disabled in audit_parity")) })
+    }
+
+    fn http<'a>(
+        &'a self,
+        _request: HostConnectRequest<'a>,
+        _body: &'a str,
+    ) -> TransportFuture<'a, Result<HostHttpResponse, HostError>> {
+        Box::pin(async move {
+            let mut queue = self.bodies.take().unwrap_or_default();
+            let bytes = queue
+                .pop_front()
+                .ok_or_else(|| HostError::new("no scripted responses body remaining"))?;
+            let _ = self.bodies.put(queue);
+            Ok(HostHttpResponse {
+                body: Box::new(ResponsesChunkBody(Some(bytes))),
+                metadata: HostConnectionMetadata::new(200).with_request_id("req_audit_parity"),
+            })
+        })
+    }
+
+    fn sleep<'a>(&'a self, _session_id: &'a str, duration: Duration) -> TransportFuture<'a, ()> {
+        let clock = Arc::clone(&self.clock);
+        Box::pin(async move {
+            clock.sleep(duration).await;
+        })
+    }
+}
+
+fn check_responses_usage_cost_and_invalid_payload(
+    seed: u64,
+    clock: &Arc<Clock>,
+    stats: &mut AuditParityStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let empty_cost_sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_empty_cost\"}}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"empty-cost ok\"}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_empty_cost\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"empty-cost ok\"}]}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_empty_cost\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":5586,\"output_tokens\":19,\"total_tokens\":5605,\"cost\":{}}}}\n\n",
+    )
+    .as_bytes()
+    .to_vec();
+
+    let malformed_field_sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bad_cost\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bad_cost\",\"status\":\"completed\",\"output\":[],\"tools\":[{\"name\":\"secret_tool_schema_sentinel\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12,\"cost\":\"private_field_sentinel\"}}}\n\n",
+    )
+    .as_bytes()
+    .to_vec();
+
+    let runtime_result = std::cell::RefCell::new(None);
+    let mut executor = Executor::new(
+        Arc::clone(clock),
+        Rng::derive(seed, "audit_parity_responses_cost_exec"),
+    );
+    let task: Task<'_> = Box::pin(async {
+        let res = async {
+            let host = ScriptedResponsesHost::new(
+                Arc::clone(clock),
+                vec![empty_cost_sse, malformed_field_sse],
+            );
+            let openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+                .api_base_url("https://api.openai.com/v1")
+                .transport(ResponsesTransport::Https)
+                .model(Model::Custom(nanocode_types_core::CustomModel::new(
+                    "gateway-custom/empty-cost",
+                )))
+                .websocket_warmup(false)
+                .host_transport(host)
+                .build()
+                .map_err(|err| format!("codex openai build: {err}"))?;
+            let empty_tools = Tools::builder()
+                .without_defaults()
+                .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+                .build()
+                .map_err(|err| format!("empty tools build: {err}"))?;
+            let (agent, _events) = CodexBuilder::new(openai, crate::context())
+                .workspace(std::env::temp_dir())
+                .tools(empty_tools)
+                .build()
+                .map_err(|err| format!("codex agent build: {err}"))?;
+
+            let ok_turn = agent
+                .prompt(PromptRequest::new("check empty cost").request_id("req-empty-cost"))
+                .await
+                .map_err(|err| format!("empty-cost prompt start: {err}"))?;
+            let ok_result = ok_turn
+                .result()
+                .await
+                .map_err(|err| format!("empty-cost streaming completion failed: {err}"))?;
+            if ok_result.final_message() != "empty-cost ok" {
+                return Err(format!(
+                    "unexpected empty-cost final message: {:?}",
+                    ok_result.final_message()
+                ));
+            }
+            let usage = ok_result
+                .usage
+                .as_ref()
+                .ok_or_else(|| "empty-cost streaming completion missing usage".to_owned())?;
+            if usage.input_tokens() != 5586
+                || usage.output_tokens() != 19
+                || usage.total_tokens() != 5605
+            {
+                return Err(format!(
+                    "empty-cost streaming completion lost token counts: {usage:?}"
+                ));
+            }
+            if usage.estimated_cost().is_some() {
+                return Err(format!(
+                    "empty-cost streaming completion expected None cost, got {:?}",
+                    usage.estimated_cost()
+                ));
+            }
+
+            let bad_turn = agent
+                .prompt(PromptRequest::new("check malformed payload").request_id("req-bad-cost"))
+                .await
+                .map_err(|err| format!("malformed-cost prompt start: {err}"))?;
+            let err_text = match bad_turn.result().await {
+                Ok(unexpected) => {
+                    return Err(format!(
+                        "malformed string cost unexpectedly succeeded: {:?}",
+                        unexpected.final_message()
+                    ));
+                }
+                Err(err) => err.to_string(),
+            };
+            if err_text.contains("private_field_sentinel")
+                || err_text.contains("secret_tool_schema_sentinel")
+            {
+                return Err(format!(
+                    "malformed streaming error leaked sensitive payload sentinel: {err_text}"
+                ));
+            }
+            if !err_text.contains("response.completed")
+                || !err_text.contains("data error at line ")
+            {
+                return Err(format!(
+                    "malformed streaming error missing recognized event/category: {err_text}"
+                ));
+            }
+
+            let _ = agent.shutdown().await;
+            Ok::<_, String>(())
+        }
+        .await;
+        runtime_result.replace(Some(res));
+    });
+    let ended = executor.run(vec![task], Some(clock.now_ns() + 30_000_000_000));
+    while !host::spawned().is_empty() {}
+    runtime_result
+        .into_inner()
+        .ok_or_else(|| format!("responses cost async task did not finish (ended={ended:?})"))??;
+
+    let absent: ResponsesUsage = serde_json::from_str(
+        r#"{"input_tokens":5586,"output_tokens":19,"total_tokens":5605}"#,
+    )
+    .map_err(|err| format!("absent cost rejected: {err}"))?;
+    if absent.cost.is_some() || absent.input_tokens != 5586 || absent.output_tokens != 19 {
+        return Err(format!("unexpected absent cost usage: {absent:?}"));
+    }
+
+    let null_cost: ResponsesUsage = serde_json::from_str(
+        r#"{"input_tokens":5586,"output_tokens":19,"total_tokens":5605,"cost":null}"#,
+    )
+    .map_err(|err| format!("null cost rejected: {err}"))?;
+    if null_cost.cost.is_some() {
+        return Err(format!("expected None for null cost, got {:?}", null_cost.cost));
+    }
+
+    let empty_obj: ResponsesUsage = serde_json::from_str(
+        r#"{"input_tokens":5586,"output_tokens":19,"total_tokens":5605,"cost":{}}"#,
+    )
+    .map_err(|err| format!("empty object cost rejected: {err}"))?;
+    if empty_obj.cost.is_some() || empty_obj.input_tokens != 5586 || empty_obj.output_tokens != 19 {
+        return Err(format!("unexpected empty object cost usage: {empty_obj:?}"));
+    }
+
+    let zero_int: ResponsesUsage = serde_json::from_str(
+        r#"{"input_tokens":5586,"output_tokens":19,"total_tokens":5605,"cost":0}"#,
+    )
+    .map_err(|err| format!("zero int cost rejected: {err}"))?;
+    if zero_int.cost != Some(UsdAmount::from_nano_usd(0)) {
+        return Err(format!("expected Some(0) for cost 0, got {:?}", zero_int.cost));
+    }
+
+    let zero_float: ResponsesUsage = serde_json::from_str(
+        r#"{"input_tokens":5586,"output_tokens":19,"total_tokens":5605,"cost":0.0}"#,
+    )
+    .map_err(|err| format!("zero float cost rejected: {err}"))?;
+    if zero_float.cost != Some(UsdAmount::from_nano_usd(0)) {
+        return Err(format!("expected Some(0) for cost 0.0, got {:?}", zero_float.cost));
+    }
+
+    let positive: ResponsesUsage = serde_json::from_str(
+        r#"{"input_tokens":5586,"output_tokens":19,"total_tokens":5605,"cost":0.0123}"#,
+    )
+    .map_err(|err| format!("positive cost rejected: {err}"))?;
+    if positive.cost != Some(UsdAmount::from_nano_usd(12_300_000)) {
+        return Err(format!(
+            "expected Some(12_300_000) for cost 0.0123, got {:?}",
+            positive.cost
+        ));
+    }
+
+    for unavailable in [
+        r#"{"input_tokens":1,"output_tokens":1,"total_tokens":2,"cost":-0.5}"#,
+        r#"{"input_tokens":1,"output_tokens":1,"total_tokens":2,"cost":18446744073.709552}"#,
+        r#"{"input_tokens":1,"output_tokens":1,"total_tokens":2,"cost":1e20}"#,
+    ] {
+        let parsed: ResponsesUsage = serde_json::from_str(unavailable)
+            .map_err(|err| format!("unavailable boundary cost rejected ({unavailable}): {err}"))?;
+        if parsed.cost.is_some() {
+            return Err(format!(
+                "expected None for boundary cost ({unavailable}), got {:?}",
+                parsed.cost
+            ));
+        }
+    }
+
+    for unsupported in [
+        r#"{"cost":{"total":0.1}}"#,
+        r#"{"cost":"0.1"}"#,
+        r#"{"cost":true}"#,
+        r#"{"cost":[]}"#,
+    ] {
+        if serde_json::from_str::<ResponsesUsage>(unsupported).is_ok() {
+            return Err(format!(
+                "unsupported cost shape unexpectedly accepted: {unsupported}"
+            ));
+        }
+    }
+
+    let untrusted_source =
+        serde_json::from_str::<ResponsesUsage>(r#"{"cost":"untrusted_field_sentinel"}"#)
+            .expect_err("string cost must fail");
+    let untrusted_err = ResponsesError::InvalidPayload {
+        source: untrusted_source,
+        event: r#"{"type":"untrusted_type_sentinel","payload":"secret_body_sentinel"}"#.to_owned(),
+    };
+    let untrusted_rendered = untrusted_err.to_string();
+    if !untrusted_rendered.contains("data error at line ")
+        || untrusted_rendered.contains("untrusted_type_sentinel")
+        || untrusted_rendered.contains("untrusted_field_sentinel")
+        || untrusted_rendered.contains("secret_body_sentinel")
+    {
+        return Err(format!(
+            "InvalidPayload leaked untrusted type or field sentinel: {untrusted_rendered}"
+        ));
+    }
+
+    stats.wire_checks += 4;
+    *digest = fnv(*digest, b"responses_cost_and_redaction_v1");
+    Ok(())
+}
+
 fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditParityStats), String> {
     let clock = Clock::new();
     let types_mutation = match mutation {
@@ -961,16 +1274,28 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
         AuditParityMutation::AssistantTextIgnoresRunStart => {
             nanocode_types_core::sim::Mutation::AssistantTextIgnoresRunStart
         }
+        AuditParityMutation::ReportedUsdRejectsEmptyObject => {
+            nanocode_types_core::sim::Mutation::ReportedUsdRejectsEmptyObject
+        }
         _ => nanocode_types_core::sim::Mutation::None,
     };
+    let codex_mutation = match mutation {
+        AuditParityMutation::InvalidPayloadEchoesRawEvent => {
+            codex_client_sim::Mutation::InvalidPayloadEchoesRawEvent
+        }
+        _ => codex_client_sim::Mutation::None,
+    };
     nanocode_types_core::sim::mutate(types_mutation);
+    codex_client_sim::mutate(codex_mutation);
     let result = host::entered(seed, &clock, || {
         let (mut digest, mut stats) = run_checks_inner(seed, &clock, mutation)?;
+        check_responses_usage_cost_and_invalid_payload(seed, &clock, &mut stats, &mut digest)?;
         check_run_event_decoding(&mut stats, &mut digest)?;
         check_assistant_text_reset(&mut stats, &mut digest)?;
         Ok((digest, stats))
     });
     nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
+    codex_client_sim::mutate(codex_client_sim::Mutation::None);
     result
 }
 

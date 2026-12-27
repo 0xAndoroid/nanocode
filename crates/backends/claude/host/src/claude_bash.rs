@@ -666,6 +666,12 @@ impl Jobs {
         }
     }
     pub fn hold(self: &Arc<Self>) -> impl Future<Output = ()> + Send + use<> {
+        self.hold_until_steered(None)
+    }
+    pub fn hold_until_steered(
+        self: &Arc<Self>,
+        mut steered: Option<watch::Receiver<u64>>,
+    ) -> impl Future<Output = ()> + Send + use<> {
         let mut ended = self.ended.subscribe();
         let delivered = self.delivered.load(Ordering::SeqCst);
         let jobs = Arc::clone(self);
@@ -708,8 +714,18 @@ impl Jobs {
                 if changed || !(jobs.busy() || jobs.round.read(|notices| !notices.is_empty())) {
                     return;
                 }
-                if ended.changed().await.is_err() {
-                    return;
+                nanocode_sync::select! {
+                    result = ended.changed() => {
+                        if result.is_err() {
+                            return;
+                        }
+                    },
+                    _ = async {
+                        match &mut steered {
+                            Some(receiver) => receiver.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => return,
                 }
             }
         }

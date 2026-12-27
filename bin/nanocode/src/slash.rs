@@ -31,7 +31,7 @@ fn section(command: &str) -> &'static str {
         "/agents" | "/agent" | "/stop" | "/btw" | "/collapse" | "/split" | "/close" | "/zoom" => {
             SECTIONS[2]
         }
-        "/login" | "/provider" | "/fund" | "/account" | "/pass" => SECTIONS[5],
+        "/login" | "/provider" | "/wallet" | "/pass" => SECTIONS[5],
         "/image" | "/img" | "/images" | "/paste" | "/detach" | "/copy" | "/skills" | "/mcp" => {
             SECTIONS[4]
         }
@@ -46,7 +46,7 @@ const PROVIDERS: [(&str, &str); 8] = [
     ("antigravity", "Google's Antigravity subscription"),
     ("google-ai-plan", "your Google AI plan's quota"),
     ("vertex", "Vertex AI in a Google Cloud project"),
-    ("tempo", "Tempo ID, which pays for tools and tempo/ models"),
+    ("tempo", "open the local wallet for tools and tempo/ models"),
     ("opencode", "OpenCode sign-in"),
 ];
 

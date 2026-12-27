@@ -42,6 +42,11 @@ impl GateLogs {
     }
 
     #[must_use]
+    pub const fn store(&self) -> &SharedGates {
+        &self.gates
+    }
+
+    #[must_use]
     pub const fn facts(&self) -> &Arc<GateFacts> {
         &self.facts
     }

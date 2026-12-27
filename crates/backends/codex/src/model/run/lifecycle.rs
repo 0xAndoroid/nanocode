@@ -238,7 +238,8 @@ impl ModelRun {
         &mut self,
         next: &mut ModelSessionState,
         rejected: Option<String>,
-        installed: Option<InstalledCompaction>,
+        installed: InstalledCompaction,
+        meta: super::facts::CompactionFact,
         tail_turns: Vec<TailTurn>,
         idle: Option<&IdleInstall<'_>>,
     ) -> Result<()> {
@@ -259,7 +260,7 @@ impl ModelRun {
             }
         }
         let cut = self
-            .cut_facts(next, installed, tail_turns, idle.is_some())
+            .cut_facts(next, installed, meta, tail_turns, idle.is_some())
             .await;
         match cut {
             Err(error) if !authoritative => {
@@ -345,8 +346,15 @@ impl ModelRun {
                 )
                 .await?;
         }
-        self.persist_cut(&mut next, rejected, Some(installed), tail_turns, idle)
-            .await?;
+        self.persist_cut(
+            &mut next,
+            rejected,
+            installed,
+            summary.fact,
+            tail_turns,
+            idle,
+        )
+        .await?;
         *session = next;
         if !crate::sim::mutated(crate::sim::Mutation::InstallKeepsForce) {
             self.force_compaction = false;
@@ -375,7 +383,8 @@ impl ModelRun {
     async fn cut_facts(
         &mut self,
         session: &ModelSessionState,
-        installed: Option<InstalledCompaction>,
+        installed: InstalledCompaction,
+        meta: super::facts::CompactionFact,
         tail_turns: Vec<TailTurn>,
         idle: bool,
     ) -> Result<()> {
@@ -418,10 +427,11 @@ impl ModelRun {
                     ),
                 ]),
                 tool_output_tokens: self.fact_tool_tokens(),
-                installed,
+                installed: Some(installed),
                 tail_turns,
                 idle,
             },
+            meta,
         )
         .await
     }

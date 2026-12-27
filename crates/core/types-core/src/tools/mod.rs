@@ -427,6 +427,11 @@ impl<'de> Deserialize<'de> for ToolOutputContent {
             object.remove("type");
 
             let detail = object.remove("detail");
+            if object.contains_key("image_url")
+                && object.get("encoded_bytes").is_some_and(Value::is_u64)
+            {
+                object.remove("encoded_bytes");
+            }
             let reference: crate::responses::ImageReference =
                 serde_json::from_value(serde_json::Value::Object(object))
                     .map_err(serde::de::Error::custom)?;

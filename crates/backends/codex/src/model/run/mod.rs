@@ -10,6 +10,7 @@ pub(crate) mod responses;
 mod side;
 mod state;
 mod summary;
+mod title;
 mod tool_calls;
 mod turn;
 
@@ -23,6 +24,7 @@ use responses::*;
 pub(crate) use state::ContinuationPolicy;
 use state::*;
 pub(crate) use summary::{CompactionSnapshot, LiveHistory, Summary, SummaryPlace};
+pub(crate) use title::generate_title;
 use tool_calls::*;
 
 use std::{any::Any, collections::VecDeque, panic::AssertUnwindSafe, sync::Arc};

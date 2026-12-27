@@ -367,12 +367,18 @@ impl<'a> NestedToolResult<'a> {
         let structured = call.get("structured_result").unwrap_or(&Value::Null);
         let metadata = call.get("metadata");
         let host_truncated = call.get("event_truncated").and_then(Value::as_bool) == Some(true);
-        let text = output.and_then(Value::as_str);
-        let sanitized = preview::event_structured_result(text, structured);
-        let result = preview::event_value(
-            output.unwrap_or(&Value::Null),
-            metadata.is_some_and(preview::provider_media),
-        );
+        let provider_only = metadata.is_some_and(preview::provider_media);
+        let result = if output.is_none()
+            && call.get("output_from_structured") == Some(&Value::Bool(true))
+            && structured.is_object()
+        {
+            Cow::Owned(Value::String(
+                preview::event_value(structured, provider_only).to_string(),
+            ))
+        } else {
+            preview::event_value(output.unwrap_or(&Value::Null), provider_only)
+        };
+        let sanitized = preview::event_structured_result(result.as_str(), structured);
         let sanitized_metadata = metadata.map(|value| preview::event_value(value, false));
         Self {
             result: Text { text: result },

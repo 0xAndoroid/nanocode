@@ -221,6 +221,12 @@ impl<F> OpenAiBuilder<F> {
     }
 
     #[must_use]
+    pub fn reasoning_summary(mut self, summary: impl Into<Option<ReasoningSummary>>) -> Self {
+        self.config.reasoning_summary = summary.into();
+        self
+    }
+
+    #[must_use]
     pub const fn fast_mode(self, enabled: bool) -> Self {
         self.service_tier(ServiceTier::from_fast_mode(enabled))
     }
@@ -296,6 +302,12 @@ impl<F> OpenAiBuilder<F> {
         self.config.responses_history = ResponsesHistory::FullReplay;
         self.config.store_responses = false;
         self.config.websocket_warmup = false;
+        self
+    }
+
+    #[must_use]
+    pub const fn custom_model_function_tools(mut self) -> Self {
+        self.config.custom_model_function_tools = true;
         self
     }
 

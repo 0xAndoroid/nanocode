@@ -12,7 +12,7 @@ use nanocode_agent_core::{
 };
 use nanocode_durability::{
     Admission, BeginStep, Branches, CheckpointFormat, DurableAgentExt, DurableBackendRegistration,
-    DurableOwner, DurableSession, EncodedPayload, InitialAcquisition, InitialSettings,
+    DurableOwner, DurableSession, EncodedPayload, Error, InitialAcquisition, InitialSettings,
     JournalClaim, JournalSeed, OwnerWrite, PayloadReader, SessionRecord, SharedStore, StepState,
     StepStatus, agent_error,
 };
@@ -990,12 +990,13 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
     fn identified_steer_accepted(
         &self,
         message_id: String,
+        identity_json: String,
         input_json: String,
     ) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
             self.get()
                 .await?
-                .identified_steer_accepted(message_id, input_json)
+                .identified_steer_accepted(message_id, identity_json, input_json)
                 .await
         })
     }
@@ -1011,12 +1012,13 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
     fn steer_receipt(
         &self,
         message_id: String,
+        identity_json: String,
         input_json: String,
     ) -> PolicyFuture<'_, SteerReceiptStatus> {
         Box::pin(async move {
             self.get()
                 .await?
-                .steer_receipt(message_id, input_json)
+                .steer_receipt(message_id, identity_json, input_json)
                 .await
         })
     }
@@ -1563,18 +1565,49 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn identified_steer_accepted(
         &self,
         message_id: String,
+        identity_json: String,
         input_json: String,
     ) -> PolicyFuture<'_, bool> {
-        Box::pin(async move {
-            let input: Box<serde_json::value::RawValue> = serde_json::from_str(&input_json)
-                .map_err(|error| {
-                    nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
-                })?;
-            self.owner()
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(async move {
+                match steers::receipt(
+                    self.owner().await?,
+                    facts,
+                    message_id.clone(),
+                    identity_json,
+                    input_json,
+                )
                 .await?
-                .identified_steer_accepted(message_id, &input)
+                {
+                    SteerReceiptStatus::Accepted => Ok(true),
+                    SteerReceiptStatus::Different => {
+                        Err(agent_error(Error::SteerConflict { message_id }))
+                    }
+                    SteerReceiptStatus::Withdrawn => {
+                        Err(agent_error(Error::SteerWithdrawn { message_id }))
+                    }
+                    SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown => Ok(false),
+                }
+            });
+        }
+        Box::pin(async move {
+            let raw = |json: &str| {
+                serde_json::from_str::<Box<RawValue>>(json).map_err(|error| {
+                    nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
+                })
+            };
+            let owner = self.owner().await?;
+            let input = raw(&input_json)?;
+            match owner
+                .identified_steer_accepted(message_id.clone(), &input)
                 .await
-                .map_err(agent_error)
+            {
+                Err(Error::SteerConflict { .. }) if identity_json != input_json => owner
+                    .identified_steer_accepted(message_id, &raw(&identity_json)?)
+                    .await
+                    .map_err(agent_error),
+                result => result.map_err(agent_error),
+            }
         })
     }
 
@@ -1598,22 +1631,42 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn steer_receipt(
         &self,
         message_id: String,
+        identity_json: String,
         input_json: String,
     ) -> PolicyFuture<'_, SteerReceiptStatus> {
         if let Some(facts) = self.kept_facts() {
             return Box::pin(async move {
-                steers::receipt(self.owner().await?, facts, message_id, input_json).await
+                steers::receipt(
+                    self.owner().await?,
+                    facts,
+                    message_id,
+                    identity_json,
+                    input_json,
+                )
+                .await
             });
         }
         Box::pin(async move {
-            let input: Box<RawValue> = serde_json::from_str(&input_json).map_err(|error| {
-                nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
-            })?;
-            self.owner()
-                .await?
-                .steer_receipt(message_id, &input)
+            let raw = |json: &str| {
+                serde_json::from_str::<Box<RawValue>>(json).map_err(|error| {
+                    nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
+                })
+            };
+            let owner = self.owner().await?;
+            let status = owner
+                .steer_receipt(message_id.clone(), &raw(&input_json)?)
                 .await
-                .map_err(agent_error)
+                .map_err(agent_error)?;
+            if status == SteerReceiptStatus::Different && identity_json != input_json {
+                let legacy = owner
+                    .steer_receipt(message_id, &raw(&identity_json)?)
+                    .await
+                    .map_err(agent_error)?;
+                if legacy != SteerReceiptStatus::Different {
+                    return Ok(legacy);
+                }
+            }
+            Ok(status)
         })
     }
 
@@ -1640,18 +1693,23 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     .await
                     .map_err(agent_error);
             };
-            let accepted = self
-                .owner()
-                .await?
-                .accept_identified_steer(
-                    id.clone(),
-                    message_id.clone(),
-                    after,
-                    &raw(&identity_json)?,
-                    &input,
-                )
+            let owner = self.owner().await?;
+            let accepted = match owner
+                .accept_identified_steer(id.clone(), message_id.clone(), after, &input, &input)
                 .await
-                .map_err(agent_error)?;
+            {
+                Err(Error::SteerConflict { .. }) if identity_json != input_json => owner
+                    .accept_identified_steer(
+                        id.clone(),
+                        message_id.clone(),
+                        after,
+                        &raw(&identity_json)?,
+                        &input,
+                    )
+                    .await
+                    .map_err(agent_error)?,
+                result => result.map_err(agent_error)?,
+            };
             if let Some(facts) = self.kept_facts()
                 && facts.reconciles()
                 && accepted.is_some()
@@ -1677,17 +1735,31 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
                 })
             };
-            let steers = steers
-                .iter()
-                .map(|(message_id, identity_json, input_json)| {
-                    Ok((message_id.clone(), raw(identity_json)?, raw(input_json)?))
-                })
-                .collect::<nanocode_agent_core::Result<Vec<_>>>()?;
-            self.owner()
-                .await?
-                .carry_steers(id, &steers)
-                .await
-                .map_err(agent_error)
+            let owner = self.owner().await?;
+            let mut prepared = Vec::with_capacity(steers.len());
+            for (message_id, identity_json, input_json) in steers {
+                let input = raw(&input_json)?;
+                let mut identity = input.clone();
+                if identity_json != input_json {
+                    let status = owner
+                        .steer_receipt(message_id.clone(), &input)
+                        .await
+                        .map_err(agent_error)?;
+                    if status == SteerReceiptStatus::Different {
+                        let legacy = raw(&identity_json)?;
+                        if owner
+                            .steer_receipt(message_id.clone(), &legacy)
+                            .await
+                            .map_err(agent_error)?
+                            != SteerReceiptStatus::Different
+                        {
+                            identity = legacy;
+                        }
+                    }
+                }
+                prepared.push((message_id, identity, input));
+            }
+            owner.carry_steers(id, &prepared).await.map_err(agent_error)
         })
     }
     fn retained_steers(&self, id: String) -> PolicyFuture<'_, Vec<ClaudeSteer>> {

@@ -56,15 +56,20 @@ fn media_output(text: String, attachment: ToolOutputContent) -> ToolOutput {
     if crate::sim::mutated(crate::sim::Mutation::ReadImageDropped) {
         return ToolOutput::text(text);
     }
+    let file = matches!(attachment, ToolOutputContent::InputFile { .. });
     let mut output = ToolOutput::content(vec![
         ToolOutputContent::InputText { text: text.clone() },
         attachment,
     ])
-    .with_metadata(json!({"forward_file_attachments": !crate::sim::mutated(crate::sim::Mutation::NestedPdfHidden)}));
+    .with_metadata(json!({
+        "forward_file_attachments": file && !crate::sim::mutated(crate::sim::Mutation::NestedPdfHidden),
+    }));
     if !crate::sim::mutated(crate::sim::Mutation::ReadImageStructuredDropped) {
         output = output.with_structured_result(Value::String(text.clone()));
     }
-    output.event_text = Some(text);
+    if file {
+        output.event_text = Some(text);
+    }
     output
 }
 

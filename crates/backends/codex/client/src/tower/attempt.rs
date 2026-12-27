@@ -414,12 +414,11 @@ impl ResponsesAttempt {
 
     pub(crate) fn freeform_calls(
         &self,
-        gateway: Option<&crate::client::transport::ResponsesGateway>,
+        config: &crate::client::ModelConfig,
     ) -> Option<crate::client::transport::freeform::FreeformCalls> {
-        gateway.filter(|gateway| gateway.sends_custom_tools_as_functions(self.model))?;
-        Some(crate::client::transport::freeform::FreeformCalls::new(
-            self.canonical_input().iter(),
-        ))
+        config.sends_custom_tools_as_functions(self.model).then(|| {
+            crate::client::transport::freeform::FreeformCalls::new(self.canonical_input().iter())
+        })
     }
 
     #[must_use]

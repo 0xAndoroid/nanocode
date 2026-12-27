@@ -41,7 +41,8 @@ pub mod backend {
 }
 
 pub use crate::client::{
-    Model, PromptCacheRetention, PromptCacheTtl, ReasoningMode, Thinking, events::AgentEvents,
+    Model, PromptCacheRetention, PromptCacheTtl, ReasoningMode, ReasoningSummary, Thinking,
+    events::AgentEvents,
 };
 
 pub use crate::client::transport::anthropic::is_anthropic_model;

@@ -72,10 +72,16 @@ pub enum Mutation {
     SendingKept,
     UnansweredFlushRefused,
     FreshCutFenced,
+    CancelLeavesExecuting,
+    FamilyResolvePinsBound,
+    FamilyDescribedBypassesReplace,
+    FamilyResolveRereadsLive,
+    FamilyResolveLocksBeforeOpen,
+    FamilyBindMutatesInsideCas,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 71] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -141,6 +147,12 @@ impl Mutation {
         Self::SendingKept,
         Self::UnansweredFlushRefused,
         Self::FreshCutFenced,
+        Self::CancelLeavesExecuting,
+        Self::FamilyResolvePinsBound,
+        Self::FamilyDescribedBypassesReplace,
+        Self::FamilyResolveRereadsLive,
+        Self::FamilyResolveLocksBeforeOpen,
+        Self::FamilyBindMutatesInsideCas,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -210,14 +222,32 @@ impl Mutation {
             Self::SendingKept => "gates_sending_kept",
             Self::UnansweredFlushRefused => "gates_unanswered_flush_refused",
             Self::FreshCutFenced => "gates_fresh_cut_fenced",
+            Self::CancelLeavesExecuting => "gates_cancel_leaves_executing",
+            Self::FamilyResolvePinsBound => "gates_family_resolve_pins_bound",
+            Self::FamilyDescribedBypassesReplace => "gates_family_described_bypasses_replace",
+            Self::FamilyResolveRereadsLive => "gates_family_resolve_rereads_live",
+            Self::FamilyResolveLocksBeforeOpen => "gates_family_resolve_locks_before_open",
+            Self::FamilyBindMutatesInsideCas => "gates_family_bind_mutates_inside_cas",
         }
     }
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+static CONTEND_LOG_UPDATE: AtomicBool = AtomicBool::new(false);
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
+    if mutation == Mutation::None {
+        CONTEND_LOG_UPDATE.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn contend_log_update_once() {
+    CONTEND_LOG_UPDATE.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn take_log_contention() -> bool {
+    CONTEND_LOG_UPDATE.swap(false, Ordering::AcqRel)
 }
 
 pub fn mutated(mutation: Mutation) -> bool {

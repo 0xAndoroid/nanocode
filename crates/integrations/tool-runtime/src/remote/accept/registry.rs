@@ -826,7 +826,12 @@ impl Acceptor {
         let (outcome, result) = loop {
             let record = match self.requests.find(session_id, call_id).await {
                 Ok(Some(record)) => request.insert(record),
-                Ok(None) => break ("not_recorded", Err(CodeModeHostError::unsent(NOT_RECORDED))),
+                Ok(None) => {
+                    break (
+                        "not_recorded",
+                        Err(CodeModeHostError::unrecorded(NOT_RECORDED)),
+                    );
+                }
                 Err(error) => break ("ledger_error", Err(CodeModeHostError::new(error))),
             };
             if let Some(reply) = record.reply.take() {

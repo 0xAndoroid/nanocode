@@ -1,16 +1,18 @@
+#[cfg(unix)]
+use crate::browser_repl::{BrowserTool, Browsers};
 use crate::{
     Policy,
     session::LiveSnapshot,
     stream::{DesktopMode, InterruptReason},
 };
-#[cfg(target_os = "macos")]
-use nanocode_tool_contracts::{ToolOutput, ToolOutputContent};
 use nanocode_tool_contracts::{
     Tool, ToolContext, ToolDefinition, ToolError, ToolInput, ToolResult, json_schema,
 };
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
+use nanocode_tool_contracts::{ToolOutput, ToolOutputContent};
+#[cfg(unix)]
 use nanocode_types::ImageDetail;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use serde_json::{Value, json};
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
@@ -69,6 +71,10 @@ impl ComputerConfig {
 
     #[must_use]
     pub fn unavailable(&self) -> Option<String> {
+        #[cfg(unix)]
+        if Browsers::detect(self).is_some() {
+            return None;
+        }
         if cfg!(target_os = "macos") {
             None
         } else {
@@ -79,12 +85,16 @@ impl ComputerConfig {
 
 #[derive(Clone)]
 pub struct ComputerTools {
+    #[cfg(unix)]
+    browsers: Option<Browsers>,
     #[cfg(target_os = "macos")]
     server: Arc<crate::embedded::Server>,
 }
 
 impl ComputerTools {
     pub async fn connect(config: ComputerConfig) -> Result<Self, ToolError> {
+        #[cfg(unix)]
+        let browsers = Browsers::detect(&config);
         #[cfg(target_os = "macos")]
         {
             let session_config = crate::embedded::SessionConfig {
@@ -96,11 +106,16 @@ impl ComputerTools {
                 .await
                 .map_err(ToolError::from)?;
             Ok(Self {
+                browsers,
                 server: Arc::new(server),
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
+            #[cfg(unix)]
+            if browsers.is_some() {
+                return Ok(Self { browsers });
+            }
             let _ = config;
             Err("Native TURBO desktop control currently requires macOS ScreenCaptureKit.".into())
         }
@@ -131,24 +146,28 @@ impl ComputerTools {
     }
 
     pub fn tools(&self) -> impl Iterator<Item = DesktopTool> {
-        [
-            DesktopTool {
-                kind: ToolKind::Desktop,
-                #[cfg(target_os = "macos")]
-                server: Arc::clone(&self.server),
-            },
-            DesktopTool {
-                kind: ToolKind::Interrupt,
-                #[cfg(target_os = "macos")]
-                server: Arc::clone(&self.server),
-            },
-        ]
-        .into_iter()
+        let kinds = [ToolKind::Desktop, ToolKind::Interrupt]
+            .into_iter()
+            .filter(|_| cfg!(target_os = "macos"));
+        #[cfg(unix)]
+        let kinds = kinds.chain(
+            self.browsers
+                .iter()
+                .flat_map(Browsers::tools)
+                .map(ToolKind::Browser),
+        );
+        kinds.map(|kind| DesktopTool {
+            kind,
+            #[cfg(target_os = "macos")]
+            server: Arc::clone(&self.server),
+        })
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ToolKind {
+    #[cfg(unix)]
+    Browser(BrowserTool),
     Desktop,
     Interrupt,
 }
@@ -160,9 +179,9 @@ pub struct DesktopTool {
     server: Arc<crate::embedded::Server>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl DesktopTool {
-    fn convert_result(result: &Value, detail: ImageDetail) -> ToolOutput {
+    pub(crate) fn convert_result(result: &Value, detail: ImageDetail) -> ToolOutput {
         let is_error = result["isError"] == true;
         let mut items = Vec::new();
         if let Some(arr) = result["content"].as_array() {
@@ -212,6 +231,8 @@ impl DesktopTool {
 impl Tool for DesktopTool {
     fn definition(&self) -> ToolDefinition {
         match self.kind {
+            #[cfg(unix)]
+            ToolKind::Browser(ref tool) => tool.definition(),
             ToolKind::Desktop => ToolDefinition::Function {
                 name: "desktop".into(),
                 description: "Direct TURBO macOS desktop control (60fps ScreenCaptureKit, fused 1-RTT action+frame, zero blind sleeps, focus & policy gated).".into(),
@@ -262,6 +283,10 @@ impl Tool for DesktopTool {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
+        #[cfg(unix)]
+        if let ToolKind::Browser(tool) = &self.kind {
+            return Box::pin(tool.end_turn(session_id, turn_id));
+        }
         let session_id = session_id.to_owned();
         let turn_id = turn_id.to_owned();
         Box::pin(async move {
@@ -287,6 +312,10 @@ impl Tool for DesktopTool {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
+        #[cfg(unix)]
+        if let ToolKind::Browser(tool) = &self.kind {
+            return Box::pin(tool.execute(input, context));
+        }
         let session_id = context.session_id().to_owned();
         let turn_id = context.turn_id().map(str::to_owned);
         Box::pin(async move {
@@ -297,60 +326,62 @@ impl Tool for DesktopTool {
                     .map_err(|error| ToolError::from(error.to_string()))?;
                 let value: Value = serde_json::from_str(raw)
                     .map_err(|error| ToolError::from(error.to_string()))?;
-                match self.kind {
-                    ToolKind::Interrupt => {
-                        let reason = match value["reason"].as_str() {
-                            Some("user_pointer_move") => InterruptReason::UserPointerMove,
-                            Some("focus_lost") => InterruptReason::FocusLost,
-                            Some("user_voice_barge_in") => InterruptReason::UserVoiceBargeIn,
-                            Some("window_closed") => InterruptReason::WindowClosed,
-                            Some("caller_cancelled") => InterruptReason::CallerCancelled,
-                            _ => InterruptReason::UserEscape,
-                        };
-                        self.server.interrupt_now(reason);
-                        Ok(ToolOutput::text(format!("Interrupted ({}).", reason.name())))
+                if matches!(self.kind, ToolKind::Interrupt) {
+                    let reason = match value["reason"].as_str() {
+                        Some("user_pointer_move") => InterruptReason::UserPointerMove,
+                        Some("focus_lost") => InterruptReason::FocusLost,
+                        Some("user_voice_barge_in") => InterruptReason::UserVoiceBargeIn,
+                        Some("window_closed") => InterruptReason::WindowClosed,
+                        Some("caller_cancelled") => InterruptReason::CallerCancelled,
+                        _ => InterruptReason::UserEscape,
+                    };
+                    self.server.interrupt_now(reason);
+                    return Ok(ToolOutput::text(format!(
+                        "Interrupted ({}).",
+                        reason.name()
+                    )));
+                }
+                let action = value["action"]
+                    .as_str()
+                    .ok_or_else(|| ToolError::from("desktop requires action"))?;
+                let mut args = value.get("args").cloned().unwrap_or_else(|| json!({}));
+                if let Some(map) = args.as_object_mut() {
+                    if !session_id.is_empty() {
+                        map.entry("session_id".to_owned())
+                            .or_insert_with(|| session_id.into());
                     }
-                    ToolKind::Desktop => {
-                        let action = value["action"]
-                            .as_str()
-                            .ok_or_else(|| ToolError::from("desktop requires action"))?;
-                        let mut args = value.get("args").cloned().unwrap_or_else(|| json!({}));
-                        if let Some(map) = args.as_object_mut() {
-                            if !session_id.is_empty() {
-                                map.entry("session_id".to_owned())
-                                    .or_insert_with(|| session_id.into());
-                            }
-                            if let Some(turn_id) = turn_id {
-                                map.entry("turn_id".to_owned())
-                                    .or_insert_with(|| turn_id.into());
-                            }
-                            if matches!(
-                                action,
-                                "click" | "drag" | "press_key" | "type_text" | "paste" | "scroll"
-                            ) {
-                                map.entry("include_screenshot".to_owned())
-                                    .or_insert_with(|| true.into());
-                            }
-                        }
-                        let detail = match value["detail"].as_str() {
-                            Some("original") => ImageDetail::Original,
-                            Some("low") => ImageDetail::Low,
-                            Some("auto") => ImageDetail::Auto,
-                            _ => ImageDetail::High,
-                        };
-                        let res = self
-                            .server
-                            .call_tool(action, args)
-                            .await
-                            .map_err(|error| ToolError::from(error.message))?;
-                        Ok(Self::convert_result(&res, detail))
+                    if let Some(turn_id) = turn_id {
+                        map.entry("turn_id".to_owned())
+                            .or_insert_with(|| turn_id.into());
+                    }
+                    if matches!(
+                        action,
+                        "click" | "drag" | "press_key" | "type_text" | "paste" | "scroll"
+                    ) {
+                        map.entry("include_screenshot".to_owned())
+                            .or_insert_with(|| true.into());
                     }
                 }
+                let detail = match value["detail"].as_str() {
+                    Some("original") => ImageDetail::Original,
+                    Some("low") => ImageDetail::Low,
+                    Some("auto") => ImageDetail::Auto,
+                    _ => ImageDetail::High,
+                };
+                let res = self
+                    .server
+                    .call_tool(action, args)
+                    .await
+                    .map_err(|error| ToolError::from(error.message))?;
+                Ok(Self::convert_result(&res, detail))
             }
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (input, session_id, turn_id, InterruptReason::UserEscape);
-                Err("Native TURBO desktop control currently requires macOS ScreenCaptureKit.".into())
+                Err(
+                    "Native TURBO desktop control currently requires macOS ScreenCaptureKit."
+                        .into(),
+                )
             }
         })
     }

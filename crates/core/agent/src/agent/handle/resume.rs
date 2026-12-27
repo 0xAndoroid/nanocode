@@ -55,7 +55,7 @@ fn resume_turn<'a>(
             }
             Some(turns) => match super::begun(turns, &id, &prompt, false, None).await? {
                 super::Begun::Run(turn) => Some(turn),
-                super::Begun::AlreadyFinished(_) => return Ok(()),
+                super::Begun::AlreadyFinished { .. } => return Ok(()),
             },
             None => None,
         };

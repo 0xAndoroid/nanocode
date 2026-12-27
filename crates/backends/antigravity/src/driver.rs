@@ -1023,6 +1023,15 @@ impl LifecycleBackend for Driver {
         Box::pin(async move { inner.side_question(question).await })
     }
 
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.generate_title(content, model).await })
+    }
+
     fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {

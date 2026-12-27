@@ -95,9 +95,16 @@ pub(super) async fn receipt(
     owner: &DurableOwner,
     facts: &ClaudeFacts,
     message_id: String,
+    identity_json: String,
     input_json: String,
 ) -> AgentResult<SteerReceiptStatus> {
-    let journal = journaled(owner, &message_id, &input_json).await?;
+    let mut journal = journaled(owner, &message_id, &input_json).await?;
+    if journal == SteerReceiptStatus::Different && identity_json != input_json {
+        let legacy = journaled(owner, &message_id, &identity_json).await?;
+        if legacy != SteerReceiptStatus::Different {
+            journal = legacy;
+        }
+    }
     if !unheld(journal) {
         return Ok(journal);
     }
@@ -134,9 +141,16 @@ pub(super) async fn carry(
             }
             Some(Held::Placed(_) | Held::Unplaced(_) | Held::Withdrawn(_) | Held::Seen) | None => {}
         }
-        let journal = journaled(owner, &message_id, &identity_json).await?;
-        let identity = raw(&identity_json)?;
+        let mut journal = journaled(owner, &message_id, &input_json).await?;
         let input = raw(&input_json)?;
+        let mut identity = input.clone();
+        if journal == SteerReceiptStatus::Different && identity_json != input_json {
+            let legacy = journaled(owner, &message_id, &identity_json).await?;
+            if legacy != SteerReceiptStatus::Different {
+                journal = legacy;
+                identity = raw(&identity_json)?;
+            }
+        }
         if !unheld(journal) {
             let mut known = owner
                 .carry_steers(operation_id.clone(), &[(message_id, identity, input)])
@@ -146,7 +160,7 @@ pub(super) async fn carry(
             continue;
         }
         let accepted = owner
-            .accept_identified_steer_at(operation_id.clone(), message_id, 0, &identity, &input)
+            .accept_identified_steer_at(operation_id.clone(), message_id, 0, &input, &input)
             .await
             .map_err(agent_error)?;
         carried.push(accepted);

@@ -54,6 +54,10 @@ pub trait AgentOwner: Send + Sync + 'static {
 
     fn release(&self, key: usize);
 
+    fn attach_fork(&self, _parent: &str, agent: Agent) -> BackendFuture<Result<Agent>> {
+        Box::pin(async { Ok(agent) })
+    }
+
     fn reopen(&self, _session_id: &str) -> Option<BackendFuture<Result<(Agent, AgentEvents)>>> {
         None
     }
@@ -112,6 +116,7 @@ impl Drop for Admitted {
 async fn adopt_created(
     owner: std::sync::Weak<dyn AgentOwner>,
     create: impl FnOnce() -> BackendFuture<Result<(Agent, AgentEvents)>>,
+    fork_parent: Option<Arc<str>>,
 ) -> Result<(Agent, AgentEvents)> {
     let Some(owner) = owner.upgrade() else {
         return create().await;
@@ -119,6 +124,10 @@ async fn adopt_created(
     owner.admit()?;
     let admitted = Admitted(Arc::clone(&owner));
     let (agent, events) = create().await?;
+    let agent = match fork_parent {
+        Some(parent) => owner.attach_fork(&parent, agent).await?,
+        None => agent,
+    };
     let agent = adopt(agent, &owner).await?;
     drop(admitted);
     Ok((agent, events))
@@ -407,6 +416,9 @@ impl LifecycleBackend for Owned {
     fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
         self.0.backend().encode_durable_prompt(prompt)
     }
+    fn recordable_prompt(&self, prompt: Prompt) -> BackendFuture<Prompt> {
+        self.0.backend().recordable_prompt(prompt)
+    }
     fn harness_family(&self) -> crate::HarnessFamily {
         self.0.backend().harness_family()
     }
@@ -454,6 +466,14 @@ impl LifecycleBackend for Owned {
     }
     fn generate_title(&self, prompt: String) -> BackendFuture<Result<Option<String>>> {
         self.0.backend().generate_title(prompt)
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: crate::ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
+        self.0.backend().generate_title_with_model(content, model)
     }
     fn reopen(
         &self,
@@ -633,15 +653,21 @@ impl LifecycleBackend for Owned {
     }
     fn spawn(&self, options: SpawnOptions) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let inner = self.0.backend();
-        Box::pin(adopt_created(self.0.owner.clone(), move || {
-            inner.spawn(options)
-        }))
+        Box::pin(adopt_created(
+            self.0.owner.clone(),
+            move || inner.spawn(options),
+            None,
+        ))
     }
     fn fork(&self, request: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let inner = self.0.backend();
-        Box::pin(adopt_created(self.0.owner.clone(), move || {
-            inner.fork(request)
-        }))
+        let parent = (request.origin() == crate::Origin::Fork && !request.is_transient())
+            .then(|| Arc::clone(&self.0.session_id));
+        Box::pin(adopt_created(
+            self.0.owner.clone(),
+            move || inner.fork(request),
+            parent,
+        ))
     }
     fn flush(&self) -> BackendFuture<Result<()>> {
         self.0.backend().flush()

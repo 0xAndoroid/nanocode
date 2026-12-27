@@ -1,5 +1,6 @@
 const HOST = 'xyz.nanocode.browser';
-const PROTOCOL = 2;
+const PROTOCOL = 3;
+const pending = new Map();
 const COLORS = ['purple', 'blue', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red', 'grey'];
 const BINDING = '__nanocodeMutation';
 const LOG_LIMIT = 1000;
@@ -15,8 +16,8 @@ const viewports = new Map();
 const attached = new Set();
 const attaching = new Map();
 let port = null;
+let hostId = 0;
 
-const send = message => port?.postMessage(message);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const brand = () => {
@@ -36,8 +37,9 @@ const connect = () => {
     return;
   }
   port = next;
+  hostId++;
   next.onMessage.addListener(message => {
-    handle(message).catch(() => {});
+    handle(message, next).catch(error => console.error(error));
   });
   next.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
@@ -49,6 +51,9 @@ const connect = () => {
 };
 
 const release = () => {
+  for (const [tabId, tab] of tabs) {
+    if (!tab.kept && !tab.claimed) chrome.tabs.remove(tabId).catch(() => {});
+  }
   for (const tabId of attached) chrome.debugger.detach({ tabId }).catch(() => {});
   attached.clear();
   tabs.clear();
@@ -202,7 +207,7 @@ const nameSession = async (session, title) => {
   return { named: true, title: text };
 };
 
-const open = async (session, turn, input) => {
+const open = async (session, turn, input, origin) => {
   const group = await liveGroup(session);
   const title = String(input.title ?? '').trim() || names.get(session) || group?.title || 'nanocode';
   names.set(session, title);
@@ -222,13 +227,20 @@ const open = async (session, turn, input) => {
   } else {
     tab = await chrome.tabs.create({ windowId, url: 'about:blank', active: false });
   }
-  const groupId = await chrome.tabs.group(group ? { groupId: group.id, tabIds: [tab.id] } : { tabIds: [tab.id], createProperties: { windowId } });
-  if (!group) await chrome.tabGroups.update(groupId, { title, color: colorFor(session) });
-  else if (group.title !== title) await chrome.tabGroups.update(groupId, { title });
-  groups.set(session, { id: groupId, title });
   tabs.set(tab.id, { session, turn });
-  await attach(tab.id, session);
-  return { tab: tab.id, url: 'about:blank', title: '' };
+  try {
+    if (!origin || port !== origin) throw new Error('Browser host disconnected while opening tab');
+    const groupId = await chrome.tabs.group(group ? { groupId: group.id, tabIds: [tab.id] } : { tabIds: [tab.id], createProperties: { windowId } });
+    if (!group) await chrome.tabGroups.update(groupId, { title, color: colorFor(session) });
+    else if (group.title !== title) await chrome.tabGroups.update(groupId, { title });
+    groups.set(session, { id: groupId, title });
+    await attach(tab.id, session);
+    if (port !== origin) throw new Error('Browser host disconnected while attaching tab');
+    return { tab: tab.id, url: 'about:blank', title: '' };
+  } catch (error) {
+    await close(tab.id);
+    throw error;
+  }
 };
 
 const owned = (session, turn, tabId) => {
@@ -420,8 +432,13 @@ const claim = async (session, turn, tabId) => {
   if (known && known.session !== session) throw new Error('tab ' + tabId + ' belongs to another automation session');
   if (!known) tabs.set(tabId, { session, turn, claimed: true });
   else known.turn = turn;
-  await attach(tabId, session);
-  return { tab: tabId, url: tab.url, title: tab.title, claimed: !known || !!known.claimed };
+  try {
+    await attach(tabId, session);
+    return { tab: tabId, url: tab.url, title: tab.title, claimed: !known || !!known.claimed };
+  } catch (error) {
+    if (!known) tabs.delete(tabId);
+    throw error;
+  }
 };
 
 const history = async input => {
@@ -510,8 +527,20 @@ const sessionTabs = session => [...tabs].filter(([, tab]) => tab.session === ses
 const step = async ({ session, turn, input }) => {
   if (typeof session !== 'string' || !session) throw new Error('invalid browser session');
   switch (input?.action) {
-    case 'open':
-      return open(session, turn, input);
+    case 'open': {
+      const origin = port;
+      const previous = pending.get(session);
+      const opening = (previous ?? Promise.resolve()).catch(() => {}).then(() => open(session, turn, input, origin));
+      pending.set(session, opening);
+      try {
+        return await opening;
+      } finally {
+        if (pending.get(session) === opening) pending.delete(session);
+      }
+    }
+    case 'endTurn':
+      await endTurn(session, turn);
+      return { ended: true };
     case 'cdp':
       return cdp(owned(session, turn, input.tab), input);
     case 'state': {
@@ -562,25 +591,30 @@ const step = async ({ session, turn, input }) => {
 };
 
 const endTurn = async (session, turn) => {
+  await pending.get(session)?.catch(() => {});
   for (const [tabId, tab] of [...tabs]) {
-    if (tab.session !== session || tab.turn !== turn) continue;
-    if (tab.kept || tab.claimed) await detach(tabId);
-    else await close(tabId);
+    if (tab.session !== session || (turn !== undefined && tab.turn !== turn)) continue;
+    if (tab.kept || tab.claimed) {
+      if (turn === undefined) tabs.delete(tabId);
+      await detach(tabId);
+    } else await close(tabId);
   }
 };
 
-const handle = async message => {
+const handle = async (message, origin) => {
+  const send = reply => {
+    if (port === origin) origin.postMessage(reply);
+  };
   if (message.type === 'hello') {
     send({ type: 'hello', protocol: PROTOCOL, browser: { name: brand(), version: navigator.userAgentData?.brands?.find(entry => /Chrom|Brave|Edge/.test(entry.brand))?.version ?? '' }, extension: chrome.runtime.getManifest().version });
     return;
   }
-  if (message.type === 'disconnected') {
-    for (const [tabId, tab] of [...tabs]) if (!tab.kept && !tab.claimed) await close(tabId);
-    release();
-    return;
-  }
-  if (message.type === 'turn_ended') {
-    await endTurn(message.session, message.turn);
+  message.session = hostId + ':' + message.session;
+  if (message.type === 'session_ended') {
+    await endTurn(message.session);
+    groups.delete(message.session);
+    names.delete(message.session);
+    viewports.delete(message.session);
     return;
   }
   if (message.type !== 'call') return;

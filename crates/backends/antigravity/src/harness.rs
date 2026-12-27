@@ -56,7 +56,29 @@ pub struct AntigravityHarness {
     host_reinvokes_root: bool,
     steer_preempts_model: bool,
     tool_result_clearing: Option<(u32, u64)>,
-    connection: Arc<nanocode_sync::OnceCell<Connection>>,
+    connection: Arc<ConnectionCell>,
+}
+
+struct ConnectionCell {
+    cell: nanocode_sync::Atom<Arc<nanocode_sync::OnceCell<Connection>>>,
+}
+
+impl Default for ConnectionCell {
+    fn default() -> Self {
+        Self {
+            cell: nanocode_sync::Atom::new(Arc::new(nanocode_sync::OnceCell::new())),
+        }
+    }
+}
+
+impl ConnectionCell {
+    fn current(&self) -> Arc<nanocode_sync::OnceCell<Connection>> {
+        self.cell.read(Arc::clone)
+    }
+
+    fn reset(&self) {
+        self.cell.set(Arc::new(nanocode_sync::OnceCell::new()));
+    }
 }
 
 #[derive(Clone)]
@@ -177,6 +199,12 @@ impl AntigravityHarness {
     pub const fn tool_result_clearing(mut self, keep: u32, at_least_tokens: u64) -> Self {
         self.tool_result_clearing = Some((keep, at_least_tokens));
         self
+    }
+
+    pub fn reset_connection(&self) {
+        if !crate::sim::mutated(crate::sim::Mutation::SubscriptionHarnessResetSkipped) {
+            self.connection.reset();
+        }
     }
 
     pub fn selection(model: impl Into<String>) -> ModelSelection {
@@ -339,8 +367,8 @@ impl AntigravityHarness {
             .working_directory(&session)?
             .map_or(workspace, Arc::from);
         let mut fresh = false;
-        let connection = self
-            .connection
+        let cell = self.connection.current();
+        let connection = cell
             .get_or_try_init(|| async {
                 fresh = true;
                 let sender = match self.sender.clone() {

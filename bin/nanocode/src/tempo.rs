@@ -19,7 +19,7 @@ use nanocode_sync::{Atom, Signal, SingleFlight};
 use serde_json::Value;
 
 use nanocode_mpp::{
-    Listeners, accounts,
+    Listeners,
     charge::AutoswapConfig,
     error::Fault,
     events::{Deposit, Events},
@@ -38,6 +38,7 @@ use nanocode_mpp::{
     session::SessionProvider,
     store::{FileChannelStore, FileChannelStoreOptions, default_channel_database_path},
     tx::{CHAIN_ID, DEFAULT_RPC_URL, OUSD, PATH_USD, USDC, USDT0, machine_token},
+    wallet,
 };
 use nanocode_tempo::{Address, U256};
 
@@ -433,7 +434,7 @@ impl Payments {
         };
         let store = FileChannelStore::open(FileChannelStoreOptions {
             namespace,
-            path: None,
+            path: Some(default_channel_database_path()?.with_file_name("wallet-channels.db")),
             request_url: Some(service.to_owned()),
         })?;
         Ok((store, users))
@@ -760,34 +761,53 @@ struct Wallet {
     url: nanocode_http::Url,
     terms: Terms,
     payments: Payments,
-    loaded: Arc<Atom<Option<Payer>>>,
+    loaded: Arc<Atom<Option<Loaded>>>,
     loading: Arc<SingleFlight<std::result::Result<Payer, String>>>,
+}
+
+#[derive(Clone)]
+struct Loaded {
+    payer: Payer,
+    revision: [u8; 32],
 }
 
 impl Wallet {
     fn ready(&self) -> Option<Payer> {
-        self.loaded.read(Clone::clone)
+        self.loaded
+            .read(|slot| slot.as_ref().map(|loaded| loaded.payer.clone()))
     }
 
     async fn get(&self) -> std::result::Result<Payer, String> {
-        if let Some(wallet) = self.ready() {
-            return Ok(wallet);
-        }
         self.loading
             .run(|| async {
-                if let Some(wallet) = self.ready() {
-                    return Ok(wallet);
+                let current = self.loaded.read(Clone::clone);
+                if let Some(loaded) = current {
+                    let revision = nanocode_platform::spawn_blocking(wallet::Wallet::revision)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())?;
+                    if loaded.revision == revision {
+                        return Ok(loaded.payer);
+                    }
                 }
+                let (local, _) = nanocode_platform::spawn_blocking(wallet::Wallet::open)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                let revision = local.fingerprint().map_err(|error| error.to_string())?;
                 let fee = match self.terms.gas {
                     Gas::Challenge => None,
                     Gas::Token(token) => Some(token),
-                    Gas::Held => Some(self.held().await?),
+                    Gas::Held => Some(self.held(local.account()).await?),
                 };
                 let opening = self.clone();
-                let wallet = nanocode_platform::spawn_blocking(move || opening.open(fee))
+                let wallet = nanocode_platform::spawn_blocking(move || opening.open(&local, fee))
                     .await
                     .map_err(|error| error.to_string())??;
-                self.loaded.set(Some(wallet.clone()));
+                self.loaded.set(Some(Loaded {
+                    payer: wallet.clone(),
+                    revision,
+                }));
                 Ok(wallet)
             })
             .await
@@ -797,14 +817,8 @@ impl Wallet {
         self.get().await.map_err(Fault::Config)
     }
 
-    async fn held(&self) -> std::result::Result<Address, String> {
+    async fn held(&self, account: Address) -> std::result::Result<Address, String> {
         let host = self.url.host_str().unwrap_or_default().to_owned();
-        let account = nanocode_platform::spawn_blocking(accounts::default_active_account)
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| {
-                format!("{error}; sign in with Tempo ID with /login tempo to pay {host}")
-            })?;
         let client = self.payments.client()?;
         let mut held = (U256::ZERO, None);
         for token in HELD_TOKENS {
@@ -819,18 +833,13 @@ impl Wallet {
             .map_err(|error| format!("{error}"))
     }
 
-    fn open(&self, fee: Option<Address>) -> std::result::Result<Payer, String> {
-        let wallet = Payer::from_default_store()
-            .map_err(|error| {
-                let error = match error {
-                    Fault::Config(message) => message,
-                    error => error.to_string(),
-                };
-                format!(
-                    "{error}; sign in with Tempo ID with /login tempo to pay {}",
-                    self.url.host_str().unwrap_or_default()
-                )
-            })?
+    fn open(
+        &self,
+        local: &wallet::Wallet,
+        fee: Option<Address>,
+    ) -> std::result::Result<Payer, String> {
+        let wallet = Payer::from_wallet(local)
+            .map_err(|error| error.to_string())?
             .with_expected_chain_id(CHAIN_ID)
             .with_preferred_currency(self.terms.currency)
             .with_autoswap(AutoswapConfig::default())
@@ -852,6 +861,11 @@ impl Wallet {
     }
 
     fn noted<T>(&self, paid: std::result::Result<T, Fault>) -> std::result::Result<T, Fault> {
+        if let Err(Fault::SpendingLimitExceeded { .. }) = &paid {
+            notify(&self.payments.listeners, Some(
+                "Tempo spending limit reached. Run /wallet to see the remaining allowance or /wallet limit 150 to approve a new limit with your passkey.".to_owned()
+            ));
+        }
         if let Err(error) = &paid
             && error.is_insufficient_balance()
             && !*self.payments.short.set(true)
@@ -859,7 +873,7 @@ impl Wallet {
             notify(
                 &self.payments.listeners,
                 Some(format!(
-                    "the Tempo account holds too little to pay {} ({error}); /fund buys MACH by card, and nanocode pays with it once it arrives",
+                    "the Tempo account holds too little to pay {} ({error}). Use /wallet fund to buy MACH by card",
                     self.url.host_str().unwrap_or_default()
                 )),
             );
@@ -1218,7 +1232,7 @@ fn bar(change: i128, peak: i128) -> char {
     BARS[level.clamp(1, BARS.len() - 1)]
 }
 
-fn mach(amount: u128) -> String {
+pub(crate) fn mach(amount: u128) -> String {
     format!("{}.{:06}", amount / MACH, amount % MACH)
 }
 
@@ -1401,9 +1415,9 @@ impl Tempo {
     pub(crate) const NAME: &str = "tempo";
     pub(crate) const OUTPUT_TOKENS: u32 = 32_768;
     pub(crate) const PREFIX: &str = "tempo/";
-    pub(crate) const ABOUT: &str = "models the Tempo gateway serves (OpenAI, Anthropic, Workers AI, Vercel, OpenRouter), paid from your Tempo ID account";
+    pub(crate) const ABOUT: &str = "models the Tempo gateway serves (OpenAI, Anthropic, Workers AI, Vercel, OpenRouter), paid from your Tempo wallet";
     pub(crate) const BOUNDLESS: &str = "boundless";
-    pub(crate) const BOUNDLESS_ABOUT: &str = "models Boundless serves at api.inference.boundless.network, paid directly from your Tempo ID account";
+    pub(crate) const BOUNDLESS_ABOUT: &str = "models Boundless serves at api.inference.boundless.network, paid directly from your Tempo wallet";
 
     fn new(payments: &Payments, args: &GatewayArgs, identity: Arc<Identity>) -> Result<Self> {
         let terms = Terms::tempo(args)?;

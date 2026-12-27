@@ -463,7 +463,12 @@ async fn child(
     prompted: Option<u64>,
     reopened: bool,
 ) -> Result<(), String> {
-    let gates = Arc::new(GateFacts::new(config(memory)));
+    let mut config = config(memory);
+    let parent_extract = Arc::clone(&config.extract);
+    if shared.deferred {
+        config.extract = Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new()));
+    }
+    let gates = Arc::new(GateFacts::new(config));
     let openai = nanocode::OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
         .api_base_url(BASE_URL)
         .transport(ResponsesTransport::Https)
@@ -478,6 +483,9 @@ async fn child(
     let host = Arc::new(nanocode_sync::Slot::default());
     let (_runtime, parent) = match shared.deferred {
         true => {
+            gates
+                .bind(ROOT, &parent_extract)
+                .map_err(|error| format!("bind the Codex parent after Claude startup: {error}"))?;
             let (runtime, parent) = deferred_parent(&gates, &shared, openai).await?;
             (Some(runtime), parent)
         }

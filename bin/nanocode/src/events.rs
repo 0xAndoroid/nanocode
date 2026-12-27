@@ -5,9 +5,12 @@ use std::{
 };
 
 use nanocode::agent::events::{AgentEvent, AgentEventKind, TextDeltaRef};
+use nanocode_agent_host::tool_display::{
+    self, CodeStatus, ToolInputBody, cell_id_argument, patch_files, patch_text, yielded_cell,
+};
 use nanocode_observability::TUI_TARGET;
 use nanocode_tui::{
-    format::{escape_terminal_controls_inline, humanize_tool, shorten_home},
+    format::{escape_terminal_controls_inline, shorten_home},
     transcript::{CellKind, NoticeLevel, ToolBody, ToolCell, ToolStatus, Transcript},
 };
 use serde_json::Value;
@@ -1219,6 +1222,7 @@ impl EventMapper {
     }
 }
 
+#[derive(Default)]
 struct Outcome {
     text: String,
     raw: String,
@@ -1232,109 +1236,58 @@ struct Outcome {
 fn outcome(name: &str, payload: &Value) -> Outcome {
     let mut texts = Vec::new();
     collect_text(&payload["result"], &mut texts);
-    let raw = texts.concat();
-    outcome_from_raw(name, raw, &payload["structured_result"])
+    outcome_from_raw(name, joined(texts), &payload["structured_result"])
+}
+
+fn joined(mut texts: Vec<String>) -> String {
+    if texts.len() <= 1 {
+        return texts.pop().unwrap_or_default();
+    }
+    let mut raw = String::new();
+    for text in texts.iter().filter(|text| !text.is_empty()) {
+        if !raw.is_empty() && !raw.ends_with('\n') && !text.starts_with('\n') {
+            raw.push('\n');
+        }
+        raw.push_str(text);
+    }
+    raw
 }
 
 fn outcome_from_raw(name: &str, raw: String, structured: &Value) -> Outcome {
-    let mut outcome = Outcome {
-        text: String::new(),
-        raw: String::new(),
-        exit_code: None,
-        details: Vec::new(),
-        status: None,
-        session: None,
-        background: false,
-    };
-    let body = raw.as_str();
-    match name {
-        "exec_command" | "write_stdin" => {
-            if let Some(output) = structured.get("output").and_then(Value::as_str) {
-                outcome.text = output.to_owned();
-                outcome.exit_code = structured["exit_code"].as_i64();
-                if let Some(session) = structured["session_id"].as_i64() {
-                    outcome.details.push(format!("session {session}"));
-                    outcome.session = Some(session);
-                    outcome.background = true;
-                }
-            } else {
-                let (output, exit_code, session) = parse_shell_text(body);
-                outcome.exit_code = exit_code;
-                if let Some(session) = session {
-                    outcome.details.push(format!("session {session}"));
-                    outcome.session = Some(session);
-                    outcome.background = true;
-                }
-                if output.len() == body.len() {
-                    outcome.text = raw;
-                } else {
-                    outcome.text = output.to_owned();
-                }
-            }
-            return outcome;
-        }
-        "python" => {
-            outcome.text = raw;
-            return outcome;
-        }
-        "exec" | "code_mode" | "js" | "wait" => {
-            outcome.status = code_status(body);
-            let stripped = strip_code_header(body);
-            if stripped.len() == body.len() && !stripped.trim_start().starts_with('{') {
-                outcome.text = raw;
-            } else {
-                outcome.text = humanize(stripped);
-                outcome.raw = raw;
-            }
-            return outcome;
-        }
-        _ => {}
+    if name == "python" {
+        return Outcome {
+            text: raw,
+            ..Outcome::default()
+        };
     }
-    if let Some(output) = structured.get("output").and_then(Value::as_str) {
-        outcome.text = output.to_owned();
-        outcome.raw = raw;
-        return outcome;
-    }
-    let trimmed = body.trim();
-    if trimmed.starts_with('{')
-        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
-        && (map.contains_key("stdout")
-            || map.contains_key("stderr")
-            || map.contains_key("background"))
-    {
-        let parts = ["stdout", "stderr", "output"]
-            .into_iter()
-            .filter_map(|key| map.get(key).and_then(Value::as_str))
-            .filter(|text| !text.is_empty())
-            .map(|text| text.trim_end().to_owned())
-            .collect::<Vec<_>>();
-        outcome.text = parts.join("\n");
-        outcome.exit_code = map.get("exit_code").and_then(Value::as_i64);
-        if map.get("background").and_then(Value::as_bool) == Some(true) {
-            let task = map
-                .get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            outcome.details.push(format!("background task {task}"));
-            outcome.background = true;
-        }
-        if map.get("interrupted").and_then(Value::as_bool) == Some(true) {
-            outcome.details.push("interrupted".to_owned());
-        }
-        if map.get("truncated").and_then(Value::as_bool) == Some(true) {
-            outcome.details.push("output truncated".to_owned());
-        }
-        outcome.raw = raw;
-        return outcome;
-    }
-    let stripped = strip_code_header(body);
-    if stripped.len() == body.len() && !trimmed.starts_with('{') {
-        outcome.text = raw;
+    let parsed = tool_display::parse_tool_outcome(name, &raw, structured, false);
+    let status = parsed.code_status.map(|code| match code {
+        CodeStatus::Completed => ToolStatus::Completed,
+        CodeStatus::Failed => ToolStatus::Failed,
+        CodeStatus::Cancelled => ToolStatus::Cancelled,
+        CodeStatus::Yielded => ToolStatus::Yielded,
+    });
+    let (text, saved_raw) = if parsed.formatted {
+        let keep_raw = if matches!(name, "exec_command" | "write_stdin") {
+            String::new()
+        } else {
+            raw
+        };
+        (parsed.text, keep_raw)
+    } else if parsed.raw_preserved && !parsed.text.trim_start().starts_with('{') {
+        (raw, String::new())
     } else {
-        outcome.text = humanize(stripped);
-        outcome.raw = raw;
+        (humanize(&parsed.text), raw)
+    };
+    Outcome {
+        text,
+        raw: saved_raw,
+        exit_code: parsed.exit_code,
+        details: parsed.details,
+        status,
+        session: parsed.session_id,
+        background: parsed.background,
     }
-    outcome
 }
 
 fn arguments(payload: &Value) -> Value {
@@ -1346,420 +1299,44 @@ fn arguments(payload: &Value) -> Value {
     }
 }
 
-fn parse_shell_text(text: &str) -> (&str, Option<i64>, Option<i64>) {
-    let (header, output) = text.split_once("Output:\n").unwrap_or(("", text));
-    let mut exit_code = None;
-    let mut session = None;
-    for line in header.lines() {
-        if let Some(code) = line
-            .strip_prefix("Process exited with code ")
-            .and_then(|code| code.trim().parse::<i64>().ok())
-        {
-            exit_code = Some(code);
-        }
-        if let Some(id) = line
-            .strip_prefix("Process running with session ID ")
-            .and_then(|id| id.trim().parse::<i64>().ok())
-        {
-            session = Some(id);
-        }
-    }
-    (output, exit_code, session)
-}
-
-fn code_status(text: &str) -> Option<ToolStatus> {
-    let header = text.lines().next()?;
-    match header {
-        "Script completed" => Some(ToolStatus::Completed),
-        "Script failed" => Some(ToolStatus::Failed),
-        "Script terminated" => Some(ToolStatus::Cancelled),
-        header if header.starts_with("Script running with cell ID ") => Some(ToolStatus::Yielded),
-        _ => None,
-    }
-}
-
-fn yielded_cell(text: &str) -> Option<String> {
-    text.lines()
-        .next()?
-        .strip_prefix("Script running with cell ID ")
-        .map(|id| id.trim().to_owned())
-}
-
-fn cell_id_argument(arguments: &Value) -> Option<String> {
-    match &arguments["cell_id"] {
-        Value::String(id) => Some(id.clone()),
-        Value::Number(id) => Some(id.to_string()),
-        _ => None,
-    }
-}
-
-fn patch_text(arguments: &Value) -> String {
-    match arguments {
-        Value::String(patch) => patch.clone(),
-        other => other
-            .get("input")
-            .or_else(|| other.get("patch"))
-            .and_then(Value::as_str)
-            .map_or_else(|| other.to_string(), str::to_owned),
-    }
-}
-
-fn patch_files(patch: &str) -> Vec<String> {
-    patch
-        .lines()
-        .filter_map(|line| {
-            [
-                "*** Add File: ",
-                "*** Update File: ",
-                "*** Delete File: ",
-                "*** Move to: ",
-            ]
-            .into_iter()
-            .find_map(|prefix| line.strip_prefix(prefix))
-        })
-        .map(|path| path.trim().to_owned())
-        .collect()
-}
-
-fn first_line(text: &str) -> (String, bool) {
-    let trimmed = text.trim();
-    let mut lines = trimmed.lines();
-    let first = lines.next().unwrap_or_default().to_owned();
-    (first, lines.next().is_some())
-}
-
-fn visible_input(chars: &str) -> String {
-    chars
-        .chars()
-        .map(|character| match character {
-            '\n' => "⏎\n".to_owned(),
-            '\u{1b}' => "⎋".to_owned(),
-            character if character.is_control() && (character as u32) < 0x20 => {
-                format!("^{}", char::from(b'@' + character as u8))
-            }
-            character => character.to_string(),
-        })
-        .collect()
-}
-
-fn lines_patch(header: &str, path: &str, removed: &str, added: &str) -> String {
-    let mut patch = format!("*** {header}: {path}\n");
-    if header == "Update File" {
-        patch.push_str("@@\n");
-    }
-    for line in removed.lines() {
-        patch.push('-');
-        patch.push_str(line);
-        patch.push('\n');
-    }
-    for line in added.lines() {
-        patch.push('+');
-        patch.push_str(line);
-        patch.push('\n');
-    }
-    patch
-}
-
 pub fn tool_label(name: &str, arguments: &Value) -> String {
-    let mut cell = ToolCell::new(String::new(), name);
-    describe_tool(&mut cell, name, arguments);
-    if cell.title.is_empty() {
-        cell.name
-    } else {
-        format!("{} {}", cell.name, first_line(&cell.title).0)
+    if name == "python" {
+        return name.to_owned();
     }
+    tool_display::tool_label(name, arguments)
 }
 
 pub fn describe_tool(cell: &mut ToolCell, name: &str, arguments: &Value) {
-    let field = |key: &str| {
-        arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+    let summary = if name == "python" {
+        tool_display::ToolSummary {
+            name: name.to_owned(),
+            input: tool_display::extract_code(arguments),
+            input_body: ToolInputBody::Code,
+            language: name.to_owned(),
+            output_preview: true,
+            ..Default::default()
+        }
+    } else {
+        tool_display::describe_tool(name, arguments)
     };
-    let command = |cell: &mut ToolCell, text: String| {
-        let (first, more) = first_line(&text);
-        cell.name = "run".into();
-        cell.title = first;
-        if more {
-            cell.input = text;
-            cell.input_body = ToolBody::Code;
-            cell.language = "bash".into();
-        }
+    cell.name = summary.name;
+    cell.title = summary.title;
+    cell.input = summary.input;
+    cell.input_body = match summary.input_body {
+        ToolInputBody::Text => ToolBody::Text,
+        ToolInputBody::Code => ToolBody::Code,
+        ToolInputBody::Diff => ToolBody::Diff,
     };
-    let workdir = field("workdir");
-    match name {
-        "python" => {
-            cell.name = "python".into();
-            cell.input = match arguments {
-                Value::String(code) => code.clone(),
-                Value::Null => String::new(),
-                other => field("code").unwrap_or_else(|| other.to_string()),
-            };
-            cell.input_body = ToolBody::Code;
-            cell.language = "python".into();
-        }
-        "exec" | "code_mode" | "js" => {
-            cell.name = "code".into();
-            cell.input = match arguments {
-                Value::String(code) => code.clone(),
-                Value::Null => String::new(),
-                other => field("code").unwrap_or_else(|| other.to_string()),
-            };
-            cell.input_body = ToolBody::Code;
-            cell.language = "js".into();
-        }
-        "wait" => {
-            cell.name = "code".into();
-            let id = cell_id_argument(arguments).unwrap_or_default();
-            cell.title = if arguments["terminate"].as_bool() == Some(true) {
-                format!("cell {id} · terminate")
-            } else {
-                format!("cell {id} · wait")
-            };
-        }
-        "exec_command" => {
-            command(cell, field("cmd").unwrap_or_default());
-            if arguments["tty"].as_bool() == Some(true) {
-                cell.details.push("tty".into());
-            }
-        }
-        "Bash" | "shell" | "run_command" => {
-            command(
-                cell,
-                field("command")
-                    .or_else(|| field("cmd"))
-                    .unwrap_or_default(),
-            );
-            if arguments["run_in_background"].as_bool() == Some(true) {
-                cell.details.push("background".into());
-            }
-        }
-        "write_stdin" => {
-            let session = arguments
-                .get("session_id")
-                .map(Value::to_string)
-                .unwrap_or_default();
-            let chars = field("chars").unwrap_or_default();
-            if chars.is_empty() {
-                cell.name = "poll".into();
-                cell.title = format!("session {session}");
-            } else {
-                cell.name = "stdin".into();
-                cell.title = format!("session {session}");
-                cell.input = visible_input(&chars);
-            }
-        }
-        "TaskOutput" => {
-            cell.name = "task output".into();
-            cell.title = field("task_id").unwrap_or_default();
-        }
-        "TaskStop" => {
-            cell.name = "stop task".into();
-            cell.title = field("task_id").unwrap_or_default();
-        }
-        "apply_patch" => {
-            cell.name = "patch".into();
-            cell.input = patch_text(arguments);
-            cell.files = patch_files(&cell.input);
-            cell.title = cell.files.join(", ");
-            cell.input_body = ToolBody::Diff;
-        }
-        "Edit" => {
-            let path = field("file_path").unwrap_or_default();
-            cell.name = "edit".into();
-            cell.input = lines_patch(
-                "Update File",
-                &path,
-                &field("old_string").unwrap_or_default(),
-                &field("new_string").unwrap_or_default(),
-            );
-            cell.input_body = ToolBody::Diff;
-            if arguments["replace_all"].as_bool() == Some(true) {
-                cell.details.push("all occurrences".into());
-            }
-            cell.files = vec![path.clone()];
-            cell.title = path;
-        }
-        "MultiEdit" => {
-            let path = field("file_path").unwrap_or_default();
-            cell.name = "edit".into();
-            cell.input = arguments["edits"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|edit| {
-                    lines_patch(
-                        "Update File",
-                        &path,
-                        edit["old_string"].as_str().unwrap_or_default(),
-                        edit["new_string"].as_str().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            cell.input_body = ToolBody::Diff;
-            cell.files = vec![path.clone()];
-            cell.title = path;
-        }
-        "Write" => {
-            let path = field("file_path").unwrap_or_default();
-            let content = field("content").unwrap_or_default();
-            cell.name = "write".into();
-            cell.input = lines_patch("Add File", &path, "", &content);
-            cell.input_body = ToolBody::Diff;
-            cell.files = vec![path.clone()];
-            cell.title = path;
-        }
-        "Read" => {
-            cell.name = "read".into();
-            cell.title = field("file_path").unwrap_or_default();
-            cell.files = vec![cell.title.clone()];
-            cell.output_preview = false;
-            let offset = arguments["offset"].as_u64();
-            let limit = arguments["limit"].as_u64();
-            match (offset, limit) {
-                (Some(offset), Some(limit)) => cell.details.push(format!(
-                    "lines {offset}–{}",
-                    offset + limit.saturating_sub(1)
-                )),
-                (Some(offset), None) => cell.details.push(format!("from line {offset}")),
-                (None, Some(limit)) => cell.details.push(format!("first {limit} lines")),
-                (None, None) => {}
-            }
-            if let Some(pages) = field("pages") {
-                cell.details.push(format!("pages {pages}"));
-            }
-        }
-        "view_image" => {
-            cell.name = "view image".into();
-            cell.title = field("path").unwrap_or_default();
-            cell.files = vec![cell.title.clone()];
-            cell.output_preview = false;
-        }
-        "Glob" | "Grep" => {
-            cell.name = name.to_lowercase();
-            cell.title = field("pattern").unwrap_or_default();
-            cell.output_preview = false;
-            if let Some(path) = field("path") {
-                cell.title = format!("{} in {path}", cell.title);
-            }
-            for key in ["glob", "type", "output_mode"] {
-                if let Some(value) = field(key) {
-                    cell.details.push(format!("{key} {value}"));
-                }
-            }
-        }
-        "WebSearch" | "web_search" => {
-            cell.name = "search".into();
-            cell.title = field("query").unwrap_or_default();
-            cell.output_preview = false;
-        }
-        "WebFetch" => {
-            cell.name = "fetch".into();
-            cell.title = field("url").unwrap_or_default();
-            cell.output_preview = false;
-        }
-        "spawn_agent" => {
-            cell.name = "spawn agent".into();
-            cell.title = field("role").unwrap_or_default();
-            cell.input = field("task").unwrap_or_default();
-            for key in ["model", "thinking", "harness"] {
-                if let Some(value) = field(key) {
-                    cell.details.push(value);
-                }
-            }
-        }
-        "send_agent_message" => {
-            cell.name = "message agent".into();
-            cell.title = arguments
-                .get("agent_id")
-                .map(|id| {
-                    format!(
-                        "#{}",
-                        id.as_str().map_or_else(|| id.to_string(), str::to_owned)
-                    )
-                })
-                .unwrap_or_default();
-            cell.input = field("message").unwrap_or_default();
-            for key in ["purpose", "priority"] {
-                if let Some(value) = field(key) {
-                    cell.details.push(value);
-                }
-            }
-        }
-        "wait_agent" => cell.name = "wait for agents".into(),
-        "list_agents" => cell.name = "list agents".into(),
-        "close_agent" => cell.name = "close agent".into(),
-        "interrupt_agent" => cell.name = "interrupt agent".into(),
-        "submit_result" => {
-            cell.name = "submit result".into();
-            cell.input = match &arguments["output"] {
-                Value::String(text) => text.clone(),
-                Value::Null => String::new(),
-                other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
-            };
-        }
-        "runners" => {
-            cell.name = "runner".into();
-            cell.title = ["action", "name", "url", "address"]
-                .into_iter()
-                .filter_map(field)
-                .collect::<Vec<_>>()
-                .join(" ");
-        }
-        "update_plan" => {
-            cell.name = "plan".into();
-            cell.title = field("explanation").unwrap_or_default();
-            cell.input = steps(&arguments["plan"], "step");
-        }
-        "TodoWrite" => {
-            cell.name = "todos".into();
-            cell.input = steps(&arguments["todos"], "content");
-        }
-        name if name.starts_with("mcp__") => {
-            cell.name = humanize_tool(name);
-            if let Some(code) = field("code") {
-                cell.title = field("title").unwrap_or_default();
-                cell.input = code;
-                cell.input_body = ToolBody::Code;
-                cell.language = "js".into();
-            } else {
-                cell.title = compact(arguments);
-            }
-        }
-        _ => cell.title = compact(arguments),
-    }
-    if let Some(workdir) = workdir {
+    cell.language = summary.language;
+    cell.files = summary.files;
+    cell.details = summary.details;
+    cell.output_preview = summary.output_preview;
+    if let Some(workdir) = arguments.get("workdir").and_then(Value::as_str) {
         cell.details.push(format!(
             "in {}",
-            shorten_home(std::path::Path::new(&workdir))
+            shorten_home(std::path::Path::new(workdir))
         ));
     }
-}
-
-fn compact(arguments: &Value) -> String {
-    match arguments {
-        Value::Object(map) if map.is_empty() => String::new(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-fn steps(items: &Value, key: &str) -> String {
-    items
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|item| {
-            let marker = match item["status"].as_str() {
-                Some("completed") => "✓",
-                Some("in_progress") => "▸",
-                _ => "○",
-            };
-            format!("{marker} {}", item[key].as_str().unwrap_or_default())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub fn runner_routes(runtime: &nanocode::Nanocode) -> Vec<RunnerRoute> {
@@ -1794,25 +1371,65 @@ fn collect_text(value: &Value, texts: &mut Vec<String>) {
         Value::String(text) => texts.push(text.clone()),
         Value::Array(items) => items.iter().for_each(|item| collect_text(item, texts)),
         Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str);
             if let Some(Value::String(text)) = map.get("text") {
                 texts.push(crate::rex_mentions::prompt_display(text).to_owned());
-            } else if map
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.contains("image"))
-            {
-                let source = ["path", "image_url", "file_id"]
-                    .into_iter()
-                    .find_map(|key| map.get(key).and_then(Value::as_str))
-                    .unwrap_or("attached");
-                let name = source.rsplit('/').next().unwrap_or(source);
-                texts.push(format!("[image: {name}]"));
+            } else if kind.is_some_and(|kind| kind.contains("image")) {
+                texts.push(media_label("image", map, &["path", "image_url", "file_id"]));
+            } else if matches!(kind, Some("input_file" | "file" | "document")) {
+                if let Some(text) = map
+                    .get("source")
+                    .and_then(Value::as_object)
+                    .filter(|source| source.get("type").and_then(Value::as_str) == Some("text"))
+                    .and_then(|source| source.get("data").and_then(Value::as_str))
+                {
+                    texts.push(crate::rex_mentions::prompt_display(text).to_owned());
+                } else {
+                    let keys = ["filename", "path", "file_data", "file_url", "file_id"];
+                    texts.push(media_label("file", map, &keys));
+                }
+            } else if kind.is_some_and(|kind| kind.contains("audio")) {
+                texts.push(media_label("audio", map, &["path", "audio_url", "file_id"]));
+            } else if kind == Some("encrypted_content") {
+                texts.push("[encrypted content]".to_owned());
             } else {
                 map.values().for_each(|item| collect_text(item, texts));
             }
         }
         _ => {}
     }
+}
+
+fn media_label(kind: &str, map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+    let source = map.get("source").and_then(Value::as_object);
+    let name = keys
+        .iter()
+        .filter_map(|key| map.get(*key).and_then(Value::as_str))
+        .chain(source.into_iter().flat_map(|source| {
+            ["url", "file_id"]
+                .into_iter()
+                .filter_map(|key| source.get(key).and_then(Value::as_str))
+        }))
+        .find_map(media_name)
+        .or_else(|| {
+            source
+                .and_then(|source| source.get("media_type").and_then(Value::as_str))
+                .filter(|mime| !mime.is_empty())
+        })
+        .unwrap_or("attached");
+    format!("[{kind}: {name}]")
+}
+
+fn media_name(source: &str) -> Option<&str> {
+    let data = source
+        .split_at_checked(5)
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("data:"))
+        .map(|(_, rest)| rest);
+    let name = match data.or_else(|| source.strip_prefix("nanocode-blob:")) {
+        Some(rest) => rest.split([';', ',']).next().unwrap_or(rest),
+        None => source.rsplit('/').next().unwrap_or(source),
+    };
+    (!name.is_empty()).then_some(name)
 }
 
 pub fn humanize(text: &str) -> String {
@@ -1905,21 +1522,6 @@ fn agent_lines(value: &Value, lines: &mut Vec<String>) {
         Value::Array(items) => items.iter().for_each(|item| agent_lines(item, lines)),
         _ => {}
     }
-}
-
-fn strip_code_header(text: &str) -> &str {
-    let Some(rest) = text
-        .split_once('\n')
-        .filter(|(status, rest)| status.starts_with("Script ") && rest.starts_with("Wall time"))
-        .map(|(_, rest)| rest)
-    else {
-        return text;
-    };
-    let rest = rest
-        .strip_prefix("Wall time")
-        .and_then(|rest| rest.split_once('\n'))
-        .map_or(rest, |(_, rest)| rest);
-    rest.strip_prefix("Output:\n").unwrap_or(rest)
 }
 
 pub fn looks_like_diff(text: &str) -> bool {

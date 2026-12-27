@@ -433,7 +433,10 @@ impl Drop for LoggedTurn {
 
 enum Begun {
     Run(Arc<LoggedTurn>),
-    AlreadyFinished(Option<TurnResult>),
+    AlreadyFinished {
+        stored: Option<TurnResult>,
+        steered: bool,
+    },
 }
 
 async fn begun(
@@ -453,9 +456,10 @@ async fn begun(
             gate,
             backend_close: std::sync::OnceLock::new(),
         })),
-        super::backend::TurnAdmission::Finished { report } => {
-            Begun::AlreadyFinished(stored_result(id, &report)?)
-        }
+        super::backend::TurnAdmission::Finished { report } => Begun::AlreadyFinished {
+            stored: stored_result(id, &report)?,
+            steered: report.get("steered") == Some(&serde_json::Value::Bool(true)),
+        },
     })
 }
 
@@ -490,22 +494,6 @@ fn stored_result(
         usage,
         boundary: None,
     }))
-}
-
-async fn running(
-    turns: &Turns,
-    requests: &Requests,
-    id: &str,
-    prompt: &Prompt,
-    routed: bool,
-) -> Result<Arc<LoggedTurn>> {
-    match begun(turns, id, prompt, routed, None).await? {
-        Begun::Run(turn) => Ok(turn),
-        Begun::AlreadyFinished(_) => {
-            requests.clear_cancelled(id);
-            Err(finished(id))
-        }
-    }
 }
 
 fn finished(id: &str) -> NanocodeError {
@@ -1084,6 +1072,21 @@ impl Agent {
         self.backend.generate_title(prompt).await
     }
 
+    pub async fn generate_title_with_model(
+        &self,
+        content: impl Into<String>,
+        model: crate::ModelSelection,
+    ) -> Result<Option<String>> {
+        let content = content.into();
+        if content.trim().is_empty() {
+            return Err(NanocodeError::InvalidRequest(
+                "a title prompt must not be empty".to_owned(),
+            ));
+        }
+        model.validate()?;
+        self.backend.generate_title_with_model(content, model).await
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn with_interrupted_turns(self, turns: Vec<(String, serde_json::Value)>) -> Self {
@@ -1447,6 +1450,7 @@ impl Agent {
         });
         let (events, event_stream) = self.events.turn_channel(gate.clone());
         let events = events.with_turn_id(turn_id.clone());
+        let mut prompt = prompt;
         let mut healed_from: Option<resume::Resumed<'_>> = None;
         let mut pre_healed = false;
         let mut submit_healed = false;
@@ -1504,6 +1508,7 @@ impl Agent {
                     Err(resume::AdmitError { error, .. }) => return Err(error),
                 },
             };
+            prompt = self.recordable_prompt(prompt).await;
             let pinned = self
                 .owned
                 .as_ref()
@@ -1523,7 +1528,7 @@ impl Agent {
                 (Some(turns), Some(id)) => {
                     match begun(turns, id, &prompt, false, gate.clone()).await? {
                         Begun::Run(turn) => Some(turn),
-                        Begun::AlreadyFinished(stored) => {
+                        Begun::AlreadyFinished { stored, .. } => {
                             self.requests.clear_cancelled(id);
                             if gate.is_some() {
                                 return Err(finished(id));
@@ -1660,6 +1665,13 @@ impl Agent {
         }
     }
 
+    async fn recordable_prompt(&self, prompt: Prompt) -> Prompt {
+        match &self.turns {
+            Some(_) => self.backend.recordable_prompt(prompt).await,
+            None => prompt,
+        }
+    }
+
     fn durable_request_id(&self, request_id: Option<String>) -> Option<String> {
         match &self.turns {
             Some(_) => Some(request_id.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string())),
@@ -1741,6 +1753,7 @@ impl Agent {
         let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
+        let mut prompt = prompt;
         let mut healed_from: Option<resume::Resumed<'_>> = None;
         let mut pre_healed = false;
         let mut submit_healed = false;
@@ -1798,6 +1811,7 @@ impl Agent {
                     Err(resume::AdmitError { error, .. }) => return Err(error),
                 },
             };
+            prompt = self.recordable_prompt(prompt).await;
             let pinned = self
                 .owned
                 .as_ref()
@@ -1828,7 +1842,38 @@ impl Agent {
                     None
                 }
                 (Some(turns), Some(id)) => {
-                    Some(running(turns, &self.requests, id, &prompt, !submit_directly).await?)
+                    let target = pinned.as_ref().map_or(&self.backend, |(target, _)| target);
+                    match begun(turns, id, &prompt, !submit_directly, None).await {
+                        Ok(Begun::Run(turn)) => Some(turn),
+                        Ok(Begun::AlreadyFinished { steered, .. }) => {
+                            if !submit_directly && steered {
+                                match target.steer_receipt(id.clone(), prompt).await? {
+                                    SteerReceiptStatus::Accepted => {
+                                        self.requests.clear_cancelled(id);
+                                        return Ok(PromptRoute::Steered);
+                                    }
+                                    SteerReceiptStatus::Different => {
+                                        return Err(NanocodeError::InvalidRequest(format!(
+                                            "steering message `{id}` already has different input"
+                                        )));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.requests.clear_cancelled(id);
+                            return Err(finished(id));
+                        }
+                        Err(error) => {
+                            if !submit_directly
+                                && target.steer_receipt(id.clone(), prompt).await?
+                                    == SteerReceiptStatus::Accepted
+                            {
+                                self.requests.clear_cancelled(id);
+                                return Ok(PromptRoute::Steered);
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
                 _ => None,
             };
@@ -2057,7 +2102,21 @@ impl Agent {
     }
 
     pub async fn compact(&self) -> Result<()> {
-        let Some(ticket) = self.begin_compaction(None).await? else {
+        self.compact_focused(None).await
+    }
+
+    pub async fn compact_with(&self, instructions: impl Into<String>) -> Result<()> {
+        let instructions = instructions.into();
+        if instructions.trim().is_empty() {
+            return Err(NanocodeError::InvalidRequest(
+                "compaction instructions must not be empty".to_owned(),
+            ));
+        }
+        self.compact_focused(Some(instructions)).await
+    }
+
+    async fn compact_focused(&self, focus: Option<String>) -> Result<()> {
+        let Some(ticket) = self.begin_compaction(focus).await? else {
             return Ok(());
         };
         match &ticket.receipt().await.outcome {

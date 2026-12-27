@@ -384,24 +384,29 @@ pub(crate) fn decode(
     })
 }
 
-fn decode_after(
+fn decode_from_predecessor(
     session_key: u64,
+    seq: u64,
     row: &[u8],
     previous: &[u8],
     window: &[u8],
-) -> Result<PlainGate, WireError> {
+) -> Result<PlainGate, StoreError> {
+    let read = |base| {
+        decode(session_key, row, base)
+            .map_err(|error| invalid(format!("delta gate {seq} does not decode: {error}")))
+    };
     if row.first() == Some(&DELTA_WINDOW_MARK) {
-        return decode(session_key, row, window);
+        return read(window);
     }
-    let full = decode(session_key, row, previous);
-    if previous.len() > DELTA_WINDOW_MAX
-        && matches!(full, Err(WireError::Checksum { .. }))
-        && let Ok(bounded) = decode(session_key, row, window)
-        && bounded.record().is_ok()
+    if previous.len() <= DELTA_WINDOW_MAX
+        || crate::sim::mutated(crate::sim::Mutation::DeltaUnboundedPredecessor)
     {
-        return Ok(bounded);
+        return read(previous);
     }
-    full
+    assert_eq!(window.len(), DELTA_WINDOW_MAX);
+    let gate = read(window).or_else(|error| read(previous).map_err(|_| error))?;
+    gate.record()?;
+    Ok(gate)
 }
 
 #[must_use]
@@ -482,10 +487,10 @@ impl Undelta {
                 })?;
                 self.window.clear();
                 push_window(&mut self.window, &previous);
-                decode_after(self.session_key, body, &previous, &self.window)
+                decode_from_predecessor(self.session_key, seq, body, &previous, &self.window)
             }
             Previous::Plain(previous) if follows => {
-                decode_after(self.session_key, body, previous.plain(), &self.window)
+                decode_from_predecessor(self.session_key, seq, body, previous.plain(), &self.window)
             }
             _ => {
                 self.orphan = matches!(self.previous, Previous::None);
@@ -493,8 +498,7 @@ impl Undelta {
                     "delta gate {seq} arrived without its predecessor"
                 )));
             }
-        }
-        .map_err(|error| invalid(format!("delta gate {seq} does not decode: {error}")))?;
+        }?;
         self.chain += 1;
         if crate::sim::sections_verified() {
             assert!(

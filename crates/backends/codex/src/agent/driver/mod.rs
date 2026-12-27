@@ -756,14 +756,18 @@ impl AgentDriver {
                     let captured = match developer_checkpoint_ready
                         || crate::sim::mutated(crate::sim::Mutation::CaptureBehindFailedTurn)
                     {
-                        true => Ok(captured(
-                            latest_fork_checkpoint
-                                .as_ref()
-                                .map(|checkpoint| checkpoint.model().clone()),
-                            &self.spawner.config,
-                            requested,
-                            logical_turn_index,
-                        )),
+                        true => {
+                            captured(
+                                &self.execution,
+                                latest_fork_checkpoint
+                                    .as_ref()
+                                    .map(|checkpoint| checkpoint.model().clone()),
+                                &self.spawner.config,
+                                requested,
+                                logical_turn_index,
+                            )
+                            .await
+                        }
                         false => Err(unfinished_turn()),
                     };
                     drop(result.send(captured));
@@ -1463,7 +1467,7 @@ impl AgentDriver {
                                     &self.execution,
                                 );
                             }
-                            Some(command @ (Command::ChildSnapshot { .. } | Command::Fork { .. } | Command::Spawn { .. } | Command::SpawnBatch { .. })) => {
+                            Some(command @ (Command::ChildSnapshot { .. } | Command::Fork { .. } | Command::Spawn { .. } | Command::SpawnBatch { .. } | Command::GenerateTitle { .. })) => {
                                 if let Some(snapshot) =
                                     fork_snapshot_rx.borrow_and_update().clone()
                                 {
@@ -1580,12 +1584,13 @@ impl AgentDriver {
                                         .as_ref()
                                         .map(|checkpoint| checkpoint.model().clone())
                                 });
-                                drop(result.send(Ok(captured(
+                                drop(result.send(captured(
+                                    &self.execution,
                                     checkpoint,
                                     &self.spawner.config,
                                     requested,
                                     logical_turn_index,
-                                ))));
+                                ).await));
                             }
                             Some(Command::Shutdown) => {
                                 if let Some(cancel) = cancel.take() {
@@ -2109,20 +2114,28 @@ pub(super) const fn unfinished_turn() -> NanocodeError {
     NanocodeError::CompactionRefused(CompactionRefusal::UnfinishedTurn)
 }
 
-fn captured(
+async fn captured(
+    execution: &Execution,
     checkpoint: Option<ModelCheckpoint>,
     config: &Arc<ModelConfig>,
     requested: TurnDefaults,
     logical_turn: u64,
-) -> Option<Captured<Compactions>> {
-    checkpoint?.captured(
+) -> Result<Option<Captured<Compactions>>> {
+    let Some(checkpoint) = checkpoint else {
+        return Ok(None);
+    };
+    let captured = checkpoint.captured(
         Arc::clone(config),
         requested.model,
         requested.thinking,
         requested.service_tier,
         config.compaction_thinking,
         logical_turn,
-    )
+    );
+    if captured.is_some() {
+        execution.validate_compaction().await?;
+    }
+    Ok(captured)
 }
 
 async fn commit_developer_message(

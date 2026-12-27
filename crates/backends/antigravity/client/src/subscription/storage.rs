@@ -108,6 +108,12 @@ pub fn antigravity_account_subject(
     Ok(credentials.subject)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplaceOutcome {
+    Saved,
+    Conflict,
+}
+
 pub trait SubscriptionStorage: Send + Sync {
     fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Vec<u8>, String>>;
     fn write<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), String>>;
@@ -200,17 +206,17 @@ impl SubscriptionStore {
     pub(super) async fn replace(
         &self,
         expected: &SubscriptionCredentials,
-        credentials: SubscriptionCredentials,
+        credentials: &SubscriptionCredentials,
         binding: &SubjectBinding,
-    ) -> Result<SubscriptionCredentials, String> {
+    ) -> Result<ReplaceOutcome, String> {
         credentials.validate()?;
         if let SubjectBinding::Required(subject) = binding
             && credentials.subject.as_ref() != Some(subject)
         {
             return Err(super::ACCOUNT_CHANGED.into());
         }
-        let bytes = serde_json::to_vec(&credentials)
-            .map_err(|_| "could not encode Antigravity credentials")?;
+        let bytes = serde_json::to_vec(credentials)
+            .map_err(|error| format!("could not encode Antigravity credentials: {error}"))?;
         #[cfg(not(target_family = "wasm"))]
         if matches!(binding, SubjectBinding::Required(_)) && self.storage.is_none() {
             if let Some(current) =
@@ -220,18 +226,18 @@ impl SubscriptionStore {
                 if current.subject != credentials.subject {
                     return Err(super::ACCOUNT_CHANGED.into());
                 }
-                return self.load().await;
+                return Ok(ReplaceOutcome::Conflict);
             }
-            return Ok(credentials);
+            return Ok(ReplaceOutcome::Saved);
         }
         if self
             .storage()
             .compare_and_swap(&self.path, expected.clone(), bytes)
             .await?
         {
-            Ok(credentials)
+            Ok(ReplaceOutcome::Saved)
         } else {
-            self.load().await
+            Ok(ReplaceOutcome::Conflict)
         }
     }
 

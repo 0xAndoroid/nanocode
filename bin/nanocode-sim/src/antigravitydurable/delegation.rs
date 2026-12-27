@@ -178,25 +178,33 @@ impl nanocode::FunctionHandler for CheckHost {
     }
 }
 
-async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
-    let (store, _facts) = media.open(Store::Kv).await?;
+fn delegation_runtime(
+    wire: &Arc<DelegationWire>,
+    store: SessionStore,
+    facts: Option<Arc<GateFacts>>,
+) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
             "check_host",
             "Read the simulated tool's host context",
             json!({"type": "object", "properties": {}}),
-            Arc::new(CheckHost(Arc::clone(&wire))),
+            Arc::new(CheckHost(Arc::clone(wire))),
         ))
         .build()
         .map_err(|error| error.to_string())?;
-    let runtime = runtime(
-        Arc::new(DelegationSender(Arc::clone(&wire))),
+    runtime(
+        Arc::new(DelegationSender(Arc::clone(wire))),
         store,
-        None,
+        facts,
         tools,
         false,
-    )?;
+    )
+}
+
+async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
+    let (store, _facts) = media.open(Store::Kv).await?;
+    let runtime = delegation_runtime(&wire, store, None)?;
     let (parent, mut events) = runtime
         .spawn()
         .session_id(SESSION)
@@ -260,6 +268,94 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
         return Err(format!(
             "the compaction published no completed span: {compacting:?}"
         ));
+    }
+    Ok(())
+}
+
+async fn facts_runtime(wire: &Arc<DelegationWire>, media: &Media) -> Result<Nanocode, String> {
+    let (store, facts) = media.open(Store::GateLog).await?;
+    let facts = facts.ok_or("gatelog store returned no facts")?;
+    let runtime = delegation_runtime(wire, store, Some(Arc::clone(&facts)))?;
+    runtime
+        .subagents()
+        .ok_or("facts-only runtime lacked subagents")?
+        .keep_facts(SESSION, nanocode::gates::gate_children(&facts));
+    Ok(runtime)
+}
+
+async fn facts_child_status(runtime: &Nanocode) -> Result<nanocode_subagents::AgentStatus, String> {
+    let agents = runtime
+        .subagents()
+        .ok_or("facts-only runtime lacked subagents")?
+        .agents(SESSION)
+        .await
+        .map_err(|error| error.to_string())?;
+    let [child] = agents.as_slice() else {
+        return Err(format!(
+            "expected one facts-only child, found {}",
+            agents.len()
+        ));
+    };
+    Ok(child.status.clone())
+}
+
+async fn reopen_local_child(wire: &Arc<DelegationWire>, media: &Media) -> Result<(), String> {
+    let runtime = facts_runtime(wire, media).await?;
+    let (parent, _events) = runtime
+        .spawn()
+        .session_id(SESSION)
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    let result = parent
+        .prompt(PromptRequest::new("Delegate to a local child").request_id(TURN))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let before = facts_child_status(&runtime).await?;
+    if result.final_message != OUTPUT
+        || before
+            != (nanocode_subagents::AgentStatus::Completed {
+                output: json!(OUTPUT),
+            })
+    {
+        return Err(format!(
+            "local child before reopen: {before:?}, parent replied {:?}",
+            result.final_message
+        ));
+    }
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    let calls = wire.calls.load(Ordering::Acquire);
+    for resume in [false, true] {
+        let runtime = facts_runtime(wire, media).await?;
+        let (_parent, _events) = runtime
+            .open_session(SESSION)
+            .await
+            .map_err(|error| error.to_string())?;
+        runtime
+            .subagents()
+            .ok_or("facts-only runtime lacked subagents")?
+            .reopen_facts(SESSION, resume)
+            .await
+            .map_err(|error| error.to_string())?;
+        let after = facts_child_status(&runtime).await?;
+        if after != before {
+            return Err(format!(
+                "local child reopened with resume={resume}: {after:?}, expected {before:?}"
+            ));
+        }
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    if wire.calls.load(Ordering::Acquire) != calls {
+        return Err("reopening a completed local child called the model".to_owned());
     }
     Ok(())
 }
@@ -483,7 +579,23 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
             "facts-only cross-family delegation ended {ended:?} without a result"
         )),
     }
+    let local = Arc::new(DelegationWire::default());
+    let (ended, result) = epoch(
+        seed,
+        &clock,
+        "antigravity facts-only local delegation",
+        reopen_local_child(&local, &media),
+    );
+    wrong.extend(local.wrong.get().iter().cloned());
+    match (ended, result) {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => wrong.push(error),
+        (ended, _) => wrong.push(format!(
+            "facts-only local delegation ended {ended:?} without a result"
+        )),
+    }
     let calls = wire.calls.load(Ordering::Acquire)
+        + local.calls.load(Ordering::Acquire)
         + cross.calls.load(Ordering::Acquire)
         + cross.codex_calls.load(Ordering::Acquire);
     (calls, wrong)

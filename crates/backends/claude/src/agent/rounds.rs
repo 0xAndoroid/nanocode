@@ -202,6 +202,7 @@ pub(super) fn run_rounds<'a>(
                 ));
             }
             let replaying_boundary = cursor.recovered_code_index == Some(index);
+            let unsent_from = pending.len();
             if state
                 .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
                 .await?
@@ -226,6 +227,7 @@ pub(super) fn run_rounds<'a>(
                 && !conversation.messages.is_empty()
                 && !crate::sim::mutated(crate::sim::Mutation::StarveImageLoop)
             {
+                let steered = pending.len() - unsent_from;
                 let latch = conversation.fallback_latch.clone();
                 let boundary = state
                     .at_boundary(
@@ -247,6 +249,10 @@ pub(super) fn run_rounds<'a>(
                     emit_fallback(state, &request.events, &conversation.fallback_latch, None);
                 }
                 if boundary != AtBoundary::Unchanged {
+                    if crate::sim::mutated(crate::sim::Mutation::CompactionDropsSteer) {
+                        let keep = pending.len().saturating_sub(steered);
+                        pending.vec_mut().truncate(keep);
+                    }
                     pending.extend(state.tool_changes(&pending)?);
                     previous_message_id = conversation.previous_message_id.clone();
                     state.retain_pending(&mut cursor, &pending);
@@ -1183,6 +1189,13 @@ pub(super) fn run_rounds<'a>(
 
                 state.publish_round_boundary(conversation).await;
                 if interrupted {
+                    if !cancel.stopped()
+                        && !crate::sim::mutated(crate::sim::Mutation::CancelLeavesToolUnsettled)
+                        && !crate::sim::mutated(crate::sim::Mutation::InterruptedResultDropped)
+                        && let Some(turn) = cursor.operation.as_deref()
+                    {
+                        state.render_round(turn, &pending).await?;
+                    }
                     return Err(NanocodeError::TurnCancelled);
                 }
                 if state.refresh_dynamic_tools(&mut cursor, &mut pending)? {

@@ -608,6 +608,23 @@ impl Execution {
         self.policy.as_ref().and_then(|policy| policy.facts_store())
     }
 
+    pub(crate) async fn validate_compaction(&self) -> Result<()> {
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        if let Some(facts) = policy.facts().filter(|facts| facts.keeps_only_facts())
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionWithoutTemplate)
+            && facts
+                .read(|fold| fold.rendered_template().is_none())
+                .await?
+        {
+            return Err(NanocodeError::InvalidRequest(
+                "run a turn before compacting a session without a rendering template".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn admit<T: Serialize + ?Sized>(
         &self,
         operation_id: &str,

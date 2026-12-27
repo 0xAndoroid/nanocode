@@ -15,10 +15,6 @@ pub(super) fn prepare<'a>(
             None => std::env::current_dir()?,
         };
         let home = session_context.nanocode_home.clone();
-        let auth_mode = match (args.auth_mode.unwrap_or_default(), &args.account) {
-            (AuthModeArg::Auto, Some(_)) => AuthModeArg::Plan,
-            (mode, _) => mode,
-        };
         let gateway = host::gateway(&args.gateway)?;
         if args.cyber_access_program.is_some() && gateway.is_some() {
             return Err(
@@ -120,17 +116,7 @@ pub(super) fn prepare<'a>(
         {
             gateway.check(&model)?;
         }
-        let direct_native = route == host::Route::Native && gateway.is_none();
-        let resolved_auth = auth_mode::validate_and_resolve(
-            auth_mode,
-            &model,
-            direct_native,
-            args.account.as_deref(),
-            &args.google,
-            &home,
-            &std::env::vars().collect::<Vec<_>>(),
-        )
-        .map_err(login::name_command)?;
+        let resolved_auth = resolve_auth(args, &home, &model, route, gateway.as_ref())?;
         let mut clients = clients;
         let (embed, google_override) = auth_mode::apply(resolved_auth, &home, clients.embed)?;
         clients.embed = embed;
@@ -196,7 +182,7 @@ pub(super) fn prepare<'a>(
             gateway,
             google: args.google.clone(),
             google_override,
-            auth_mode,
+            auth_mode: args.effective_auth_mode(),
             clients,
             headless,
             cyber_access_program: args.cyber_access_program.map(Into::into),
@@ -264,6 +250,25 @@ pub(super) fn prepare<'a>(
             tab_notice,
         })
     })
+}
+
+pub(super) fn resolve_auth(
+    args: &SessionArgs,
+    home: &Path,
+    model: &ModelSelection,
+    route: host::Route,
+    gateway: Option<&host::Gateway>,
+) -> Result<auth_mode::ResolvedAuth> {
+    auth_mode::validate_and_resolve(
+        args.effective_auth_mode(),
+        model,
+        route == host::Route::Native && gateway.is_none(),
+        args.account.as_deref(),
+        &args.google,
+        home,
+        &std::env::vars().collect::<Vec<_>>(),
+    )
+    .map_err(login::name_command)
 }
 
 pub(super) fn build_session_context(

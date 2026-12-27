@@ -6,9 +6,23 @@ use nanocode_tui::{
     theme::Theme,
 };
 
-use crate::{host::Route, opencode_go::OpenCodeGo, openrouter::OpenRouter, tempo::Tempo};
+use crate::{
+    host::{HostConfig, ModelClients, Route},
+    opencode_go::OpenCodeGo,
+    openrouter::OpenRouter,
+    tempo::Tempo,
+};
 
-pub type Choices = Vec<Option<(Route, ModelSelection)>>;
+pub(crate) enum Choice {
+    Header,
+    BrowseTempo,
+    Select(Route, ModelSelection),
+}
+
+pub(crate) enum Menu<'a> {
+    Main(&'a HostConfig),
+    Tempo(&'a Tempo),
+}
 
 pub struct Group {
     pub title: String,
@@ -16,7 +30,7 @@ pub struct Group {
     pub models: Vec<(Route, ModelSelection, Option<String>)>,
 }
 
-pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
+pub fn catalog(clients: &ModelClients) -> Vec<Group> {
     let mut groups: Vec<Group> = nanocode_embed::models::catalog(&clients.embed)
         .into_iter()
         .map(|group| Group {
@@ -29,26 +43,18 @@ pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
                 .collect(),
         })
         .collect();
-    if let Some(tempo) = clients.tempo_models() {
-        let (offered, note) = tempo.groups();
-        let note = note.map(|note| format!("Tempo: {note}"));
-        if offered.is_empty() {
-            groups.push(Group {
-                title: format!("Tempo · {}", Tempo::ABOUT),
-                note,
-                models: Vec::new(),
-            });
-        }
-        for (provider, route, models) in offered {
-            groups.push(Group {
-                title: format!("Tempo · {provider} · $ per 1M input/output tokens"),
+    if clients.has_native_openai() && clients.codex_listing_url().is_some() {
+        groups.insert(
+            0,
+            Group {
+                title: family_label(&HarnessFamily::Codex).to_owned(),
                 note: None,
-                models: models
-                    .into_iter()
-                    .map(|(model, about)| (route, model, about))
+                models: HarnessFamily::Codex
+                    .models()
+                    .map(|model| (Route::Native, model, None))
                     .collect(),
-            });
-        }
+            },
+        );
     }
     if let Some(go) = clients.opencode_go_models() {
         let (models, note) = match go.group() {
@@ -81,71 +87,169 @@ pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
     groups
 }
 
-pub fn model_picker(
+pub(crate) fn tempo_catalog(tempo: &Tempo) -> Vec<Group> {
+    let (offered, note) = tempo.groups();
+    let mut groups = Vec::new();
+    if let Some(note) = note {
+        groups.push(Group {
+            title: "Tempo".to_owned(),
+            note: Some(note),
+            models: Vec::new(),
+        });
+    }
+    for (provider, route, models) in offered {
+        groups.push(Group {
+            title: format!("Tempo · {provider} · $ per 1M input/output tokens"),
+            note: None,
+            models: models
+                .into_iter()
+                .map(|(model, about)| (route, model, about))
+                .collect(),
+        });
+    }
+    groups
+}
+
+pub(crate) fn completions(clients: &ModelClients, partial: &str) -> Vec<(String, String)> {
+    let tempo = clients.tempo_models();
+    let browsing = partial.starts_with(Tempo::PREFIX);
+    let groups = match tempo {
+        Some(tempo) if browsing => tempo_catalog(tempo),
+        _ => catalog(clients),
+    };
+    let mut words = groups
+        .into_iter()
+        .flat_map(|group| group.models)
+        .map(|(route, model, about)| {
+            let name = model.display_name();
+            let detail = if name == model.as_str() {
+                about.unwrap_or_default()
+            } else {
+                name.to_owned()
+            };
+            (route.label(&model), detail)
+        })
+        .collect::<Vec<_>>();
+    if tempo.is_some() && !browsing {
+        words.push((
+            Tempo::PREFIX.to_owned(),
+            "Browse paid Tempo models".to_owned(),
+        ));
+    }
+    words
+}
+
+pub(crate) fn model_picker(
     current: &ModelSelection,
     route: Route,
-    gateway: Option<&crate::host::Gateway>,
-    clients: &crate::host::ModelClients,
-) -> (Picker, Choices) {
+    menu: Menu<'_>,
+) -> (Picker, Vec<Choice>) {
     let mut items = Vec::new();
     let mut choices = Vec::new();
-    let mut footer = vec!["type to filter · tab next group · enter select · esc cancel".to_owned()];
-    for group in catalog(clients) {
+    let groups = match menu {
+        Menu::Main(config) => {
+            let mut groups = catalog(&config.clients);
+            if let Some(gateway) = &config.gateway {
+                for group in &mut groups {
+                    group.models.retain(|(offered, model, _)| {
+                        *offered != Route::Native || gateway.serves(model)
+                    });
+                }
+            }
+            groups
+        }
+        Menu::Tempo(tempo) => tempo_catalog(tempo),
+    };
+    let mut footer = Vec::new();
+    for group in groups {
         footer.extend(group.note);
-        let models = group
-            .models
-            .into_iter()
-            .filter(|(offered, model, _)| {
-                *offered != Route::Native || gateway.is_none_or(|gateway| gateway.serves(model))
-            })
-            .collect::<Vec<_>>();
-        if models.is_empty() {
+        if group.models.is_empty() {
             continue;
         }
         items.push(PickerItem::header(group.title));
-        choices.push(None);
-        for (offered, model, about) in models {
-            let capabilities = model.capabilities(ModelTransport::Native);
-            let thinking = capabilities
-                .thinking()
-                .map(Thinking::as_str)
-                .collect::<Vec<_>>()
-                .join("/");
-            let name = model.display_name();
-            let antigravity = model.family().as_str() == nanocode::antigravity::FAMILY;
-            let known = antigravity
-                || model.as_codex().is_some_and(|model| !model.is_custom())
-                || model.as_claude().is_some();
-            let detail = [
-                (!antigravity && name != model.as_str()).then(|| name.to_owned()),
-                about,
-                known.then(|| format!("thinking {thinking}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            let mut item = PickerItem::choice(model.to_string())
-                .detail(detail)
-                .current(model == *current && offered == route);
-            let features = features(&model);
-            if !features.is_empty() {
-                item = item.badge(features);
-            }
-            items.push(item);
-            choices.push(Some((offered, model)));
+        choices.push(Choice::Header);
+        for (offered, model, about) in group.models {
+            let item = model_item(offered, &model, about);
+            items.push(item.current(model == *current && offered == route));
+            choices.push(Choice::Select(offered, model));
         }
     }
-    footer.push("/harness picks Codex or Claude".to_owned());
+    let (title, escape) = match menu {
+        Menu::Main(config) => {
+            if config.clients.tempo_models().is_some() {
+                items.push(PickerItem::header("More models"));
+                choices.push(Choice::Header);
+                items.push(tempo_item(route, current));
+                choices.push(Choice::BrowseTempo);
+            }
+            (
+                format!("Model · {} harness", family_label(&current.family())),
+                "cancel · /harness picks Codex or Claude",
+            )
+        }
+        Menu::Tempo(_) => {
+            if items.is_empty() {
+                items.push(PickerItem::choice("Retry loading Tempo models"));
+                choices.push(Choice::BrowseTempo);
+            }
+            ("Tempo models · paid with Tempo ID".to_owned(), "back")
+        }
+    };
+    footer.push(format!(
+        "type to filter · tab next group · enter select · esc {escape}"
+    ));
     (
-        Picker::new(
-            format!("Model · {} harness", family_label(&current.family())),
-            items,
-        )
-        .filterable()
-        .footer(footer.join(" · ")),
+        Picker::new(title, items)
+            .filterable()
+            .footer(footer.join(" · ")),
         choices,
     )
+}
+
+fn tempo_item(route: Route, current: &ModelSelection) -> PickerItem {
+    let item = PickerItem::choice("Browse Tempo models");
+    if matches!(route, Route::Tempo | Route::Boundless) {
+        item.detail(route.label(current)).current(true)
+    } else {
+        item.detail("Pay per token with Tempo ID")
+    }
+}
+
+fn model_item(route: Route, model: &ModelSelection, about: Option<String>) -> PickerItem {
+    let detail = match route {
+        Route::Tempo | Route::Boundless => about.unwrap_or_else(|| "price unavailable".to_owned()),
+        _ => model_detail(model, about),
+    };
+    let item = PickerItem::choice(model.to_string()).detail(detail);
+    let features = features(model);
+    if features.is_empty() {
+        item
+    } else {
+        item.badge(features)
+    }
+}
+
+fn model_detail(model: &ModelSelection, about: Option<String>) -> String {
+    let capabilities = model.capabilities(ModelTransport::Native);
+    let thinking = capabilities
+        .thinking()
+        .map(Thinking::as_str)
+        .collect::<Vec<_>>()
+        .join("/");
+    let name = model.display_name();
+    let antigravity = model.family().as_str() == nanocode::antigravity::FAMILY;
+    let known = antigravity
+        || model.as_codex().is_some_and(|model| !model.is_custom())
+        || model.as_claude().is_some();
+    [
+        (!antigravity && name != model.as_str()).then(|| name.to_owned()),
+        about,
+        known.then(|| format!("thinking {thinking}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 pub fn harness_picker(

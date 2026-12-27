@@ -21,10 +21,17 @@ pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeliveryState {
+    Unknown,
+    Unsent,
+    Unrecorded,
+}
+
 #[derive(Debug)]
 pub struct CodeModeHostError {
     message: Box<str>,
-    unsent: bool,
+    delivery: DeliveryState,
     refused: Box<[u64]>,
 }
 
@@ -33,7 +40,7 @@ impl CodeModeHostError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into().into_boxed_str(),
-            unsent: false,
+            delivery: DeliveryState::Unknown,
             refused: Box::default(),
         }
     }
@@ -42,7 +49,16 @@ impl CodeModeHostError {
     pub fn unsent(message: impl Into<String>) -> Self {
         Self {
             message: message.into().into_boxed_str(),
-            unsent: true,
+            delivery: DeliveryState::Unsent,
+            refused: Box::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn unrecorded(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into().into_boxed_str(),
+            delivery: DeliveryState::Unrecorded,
             refused: Box::default(),
         }
     }
@@ -51,7 +67,7 @@ impl CodeModeHostError {
     pub fn refused(message: impl Into<String>, ids: Vec<u64>) -> Self {
         Self {
             message: message.into().into_boxed_str(),
-            unsent: false,
+            delivery: DeliveryState::Unknown,
             refused: ids.into_boxed_slice(),
         }
     }
@@ -63,7 +79,15 @@ impl CodeModeHostError {
 
     #[must_use]
     pub const fn is_unsent(&self) -> bool {
-        self.unsent
+        matches!(
+            self.delivery,
+            DeliveryState::Unsent | DeliveryState::Unrecorded
+        )
+    }
+
+    #[must_use]
+    pub const fn is_unrecorded(&self) -> bool {
+        matches!(self.delivery, DeliveryState::Unrecorded)
     }
 
     #[must_use]

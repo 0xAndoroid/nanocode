@@ -378,11 +378,14 @@ impl State {
                 .or_else(|| Some(Arc::from(run.id().as_str()))),
             boundary: cut.boundary,
             low_effort: threshold,
-            focus: run.focus.as_deref(),
+            instructions: run.focus.as_deref().and_then(|text| {
+                (!crate::sim::mutated(crate::sim::Mutation::CompactionDropsInstructions)).then(
+                    || format!("{COMPACTION_INSTRUCTIONS}\n\n## Compact Instructions\n{text}"),
+                )
+            }),
         };
         if claude
             && !overflow
-            && request.focus.is_none()
             && !self.summary_refused.load(Ordering::SeqCst)
             && !self.holds_back_formats()
             && let Some((response, block)) = self
@@ -476,7 +479,10 @@ impl State {
         self.load_all(&[&messages]).await?;
         let operation = live.cursor.operation.clone().unwrap_or_default();
         let unpinned = match self.facts() {
-            Some(facts) => facts.read(|fold| fold.template().is_none()).await?,
+            Some(facts) => {
+                !crate::sim::mutated(crate::sim::Mutation::CompactionWithoutTemplate)
+                    && facts.read(|fold| fold.template().is_none()).await?
+            }
             None => false,
         };
         if unpinned || matches!(live.place, Place::Round { .. }) {

@@ -3073,6 +3073,7 @@ pub struct ClaudeClient {
     rate_limit:
         Arc<nanocode_sync::Atom<Option<(u64, nanocode_types_core::events::RateLimitObserved)>>>,
     rate_limit_seq: Arc<std::sync::atomic::AtomicU64>,
+    responses_api: bool,
 }
 
 struct Root {
@@ -3134,6 +3135,7 @@ impl ClaudeClient {
             account: None,
             rate_limit: Arc::default(),
             rate_limit_seq: Arc::default(),
+            responses_api: false,
         }
     }
 
@@ -3195,6 +3197,7 @@ impl ClaudeClient {
             account: None,
             rate_limit: Arc::default(),
             rate_limit_seq: Arc::default(),
+            responses_api: false,
         }
     }
 
@@ -3220,7 +3223,18 @@ impl ClaudeClient {
             account: None,
             rate_limit: Arc::default(),
             rate_limit_seq: Arc::default(),
+            responses_api: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_responses_api(mut self) -> Self {
+        self.responses_api = true;
+        self
+    }
+
+    const fn speaks_responses(&self, wire: &PreparedWire) -> bool {
+        self.responses_api || wire.openai
     }
 
     #[must_use]
@@ -3686,7 +3700,7 @@ impl ClaudeClient {
         wire: &PreparedWire,
         hedge: bool,
     ) -> Result<nanocode_http::types::header::HeaderMap, ClaudeError> {
-        if wire.openai {
+        if self.speaks_responses(wire) {
             return openai_responses::wire_headers(headers, hedge);
         }
         messages_headers(
@@ -3708,7 +3722,8 @@ impl ClaudeClient {
         let mut retried = false;
         let mut throttled = Vec::new();
 
-        let endpoint = if wire.openai {
+        let responses = self.speaks_responses(wire);
+        let endpoint = if responses {
             std::borrow::Cow::Owned(openai_responses::endpoint_url(
                 &self.endpoint,
                 &wire.model,
@@ -3717,7 +3732,7 @@ impl ClaudeClient {
         } else {
             std::borrow::Cow::Borrowed(&*self.endpoint)
         };
-        let openai_body = if wire.openai {
+        let openai_body = if responses {
             let resolved = if wire.planned() {
                 Some(wire.resolved().await?)
             } else {
@@ -3793,14 +3808,14 @@ impl ClaudeClient {
             } else {
                 wire.request_body()
             };
-            let adopted = if admit.is_some() || wire.openai || hedge || retried || !wire.streaming {
+            let adopted = if admit.is_some() || responses || hedge || retried || !wire.streaming {
                 None
             } else {
                 self.adopt_root_region(&body).await
             };
             if let Some(root) = self.root.as_ref().filter(|_| {
                 admit.is_none()
-                    && !wire.openai
+                    && !responses
                     && wire.agent
                     && wire.streaming
                     && !hedge
@@ -3825,11 +3840,11 @@ impl ClaudeClient {
                 root.sink
                     .store(Some(root_region::encode(&self.endpoint, &kept, bytes)));
             }
-            let gzip = !wire.openai
+            let gzip = !responses
                 && body
                     .as_bytes()
                     .is_some_and(|bytes| self.gzip_request_body(bytes.len()));
-            let anthropic_version = !wire.openai;
+            let anthropic_version = !responses;
             let layer = transport::Route {
                 layer: self.http_layer.as_deref(),
                 gated: admit.is_some(),
@@ -3966,7 +3981,7 @@ impl ClaudeClient {
         &self,
         wire: &PreparedWire,
     ) -> Result<MessageResponse, ClaudeError> {
-        if wire.openai {
+        if self.speaks_responses(wire) {
             let (response, credentials) = self.post(wire).await?;
             let mut stream =
                 openai_responses::stream_response(response, credentials, wire.model.clone())?;
@@ -4016,7 +4031,7 @@ impl ClaudeClient {
         response: HttpResponse,
         credentials: Vec<String>,
     ) -> Result<ClaudeStream, ClaudeError> {
-        if wire.openai {
+        if self.speaks_responses(wire) {
             return openai_responses::stream_response(response, credentials, wire.model.clone());
         }
         self.stream_response(response, credentials)

@@ -79,22 +79,90 @@ pub mod usd_number {
 }
 
 pub mod reported_usd_number {
-    use super::UsdAmount;
-    use serde::{Deserialize, Deserializer};
+    use std::fmt;
+
+    use super::{NANO_USD_PER_USD, UsdAmount};
+    use serde::{
+        Deserializer,
+        de::{self, IgnoredAny, MapAccess, Unexpected, Visitor},
+    };
 
     pub use super::usd_number::serialize;
+
+    fn from_non_negative_f64(usd: f64) -> Option<UsdAmount> {
+        if !usd.is_finite() || usd < 0.0 {
+            return None;
+        }
+        let scaled = (usd * 1e9).round();
+        #[allow(clippy::cast_precision_loss)]
+        if !scaled.is_finite() || scaled < 0.0 || scaled >= u64::MAX as f64 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let nano_usd = scaled as u64;
+        Some(UsdAmount::from_nano_usd(nano_usd))
+    }
+
+    struct ReportedUsdVisitor;
+
+    impl<'de> Visitor<'de> for ReportedUsdVisitor {
+        type Value = Option<UsdAmount>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a USD number, null, or an empty object")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(value
+                .checked_mul(NANO_USD_PER_USD)
+                .map(UsdAmount::from_nano_usd))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            if value < 0 {
+                return Ok(None);
+            }
+            #[allow(clippy::cast_sign_loss)]
+            Ok((value as u64)
+                .checked_mul(NANO_USD_PER_USD)
+                .map(UsdAmount::from_nano_usd))
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Ok(from_non_negative_f64(value))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            if !crate::sim::mutated(crate::sim::Mutation::ReportedUsdRejectsEmptyObject)
+                && map.next_entry::<IgnoredAny, IgnoredAny>()?.is_none()
+            {
+                Ok(None)
+            } else {
+                Err(de::Error::invalid_type(Unexpected::Map, &self))
+            }
+        }
+    }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<UsdAmount>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Ok(Option::<f64>::deserialize(deserializer)?
-            .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .map(|usd| {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let nano_usd = (usd * 1e9).round() as u64;
-                UsdAmount::from_nano_usd(nano_usd)
-            }))
+        deserializer.deserialize_any(ReportedUsdVisitor)
     }
 }
 

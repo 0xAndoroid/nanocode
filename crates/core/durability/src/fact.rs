@@ -513,6 +513,15 @@ pub trait DurableFold: Default + Serialize + DeserializeOwned {
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, Self::Decision>) -> Result<(), FoldError>;
 
+    fn replay_step(
+        &mut self,
+        seq: u64,
+        fact: Seen<'_, Self::Decision>,
+        _pending: &mut Option<(String, FoldError)>,
+    ) -> Result<(), FoldError> {
+        self.apply(seq, fact)
+    }
+
     fn request(&self) -> Result<Vec<u8>, FoldError>;
 
     fn pack(&self) -> Result<Option<Vec<u8>>, FoldError> {
@@ -1150,14 +1159,23 @@ impl<F: DurableFold> Folded<F> {
         let facts: Vec<(u64, StoredFact)> = facts.into_iter().collect();
         folded.state.prepare_replay(&facts);
         let outcome = (|| {
+            let mut pending = None;
             for (seq, fact) in &facts {
-                if *seq <= folded.seq && matches!(start, Start::Snapshot { .. }) {
+                if pending.is_none()
+                    && *seq <= folded.seq
+                    && matches!(start, Start::Snapshot { .. })
+                {
                     continue;
                 }
-                folded.replay(*seq, fact, &blob)?;
+                folded.replay(*seq, fact, &blob, &mut pending)?;
                 if start == Start::Empty {
                     start = Start::Replayed { stale: None };
                 }
+            }
+            if let Some((_, error)) = pending
+                && !crate::sim::mutated(crate::sim::Mutation::ArchivalPendingForgotten)
+            {
+                return Err(error);
             }
             Ok(())
         })();
@@ -1223,12 +1241,18 @@ impl<F: DurableFold> Folded<F> {
         seq: u64,
         fact: &StoredFact,
         blob: &impl Fn(&Digest) -> Result<&'b RawValue, FoldError>,
+        pending: &mut Option<(String, FoldError)>,
     ) -> Result<(), FoldError> {
         if seq <= self.seq {
             return Err(FoldError::OutOfOrder {
                 seq,
                 after: self.seq,
             });
+        }
+        if seq != self.seq + 1
+            && let Some((_, error)) = pending.take()
+        {
+            return Err(error);
         }
         self.values.observe(seq, fact)?;
         self.seq = seq;
@@ -1256,20 +1280,17 @@ impl<F: DurableFold> Folded<F> {
         )?;
         let seen: Result<Seen<'_, F::Decision>, std::convert::Infallible> =
             decoded.try_map(|value| Ok(*value), Ok);
-        match seen {
-            Ok(seen) => self.fold(seq, seen),
+        let fact = match seen {
+            Ok(seen) => seen,
             Err(never) => match never {},
-        }
-    }
-
-    fn fold(&mut self, seq: u64, fact: Seen<'_, F::Decision>) -> Result<(), FoldError> {
+        };
         if matches!(fact, Fact::Base(_)) && self.applied > 0 {
             return Err(FoldError::Decode {
                 seq,
                 reason: format!("a base follows {} folded facts", self.applied),
             });
         }
-        self.state.apply(seq, fact)?;
+        self.state.replay_step(seq, fact, pending)?;
         self.applied += 1;
         Ok(())
     }
@@ -1316,7 +1337,8 @@ impl<F: DurableFold> Folded<F> {
             !matches!(fact, Fact::Base(_)) || self.applied == 0,
             "a base is committed before any other fact"
         );
-        self.fold(seq, fact.seen())?;
+        self.state.apply(seq, fact.seen())?;
+        self.applied += 1;
         for (digest, json) in &fresh {
             sink.put_blob(digest, json)?;
             let marker = Fact::Marker(Marker::Blob {

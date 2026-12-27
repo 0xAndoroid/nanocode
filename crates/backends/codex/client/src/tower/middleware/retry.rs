@@ -15,7 +15,6 @@ use crate::client::{
     service::ResponsesService,
     service_error::{FailurePhase, ResponsesServiceError},
     telemetry::{AttemptRetrying, duration_ns, elapsed_ns},
-    transport::api_error_status,
 };
 
 use super::delay::{RetryDelay, RetryFuture};
@@ -166,10 +165,9 @@ impl ResponsesRetryPolicy {
             && request.previous_response_id().is_some()
             && !crate::sim::mutated(crate::sim::Mutation::CheckpointMissingNoFallback);
         let advice = failure.retry_advice;
-        if failure
-            .responses_error()
-            .is_some_and(|error| error.is_terminal_provider_error() || error.is_incomplete())
-        {
+        if failure.responses_error().is_some_and(|error| {
+            error.retry_refused() || error.is_terminal_provider_error() || error.is_incomplete()
+        }) {
             return None;
         }
         let server_deadline = failure
@@ -292,7 +290,7 @@ impl ResponsesRetryPolicy {
             )
         };
         let delay = if checkpoint_missing {
-            Duration::ZERO
+            server_delay.unwrap_or_default()
         } else if patient {
             request.patient_delay(server_delay.map_or_else(backoff, |delay| delay.max(backoff())))
         } else {
@@ -319,7 +317,12 @@ impl ResponsesRetryPolicy {
                 error_class,
                 delay_ns: duration_ns(delay),
                 server_requested_delay: advice.is_some_and(|advice| advice.server_delay.is_some()),
-                opens_new_socket: !checkpoint_missing,
+                opens_new_socket: self.standard_transport.is_some_and(|transport| {
+                    matches!(
+                        request.effective_transport(transport),
+                        ResponsesTransport::WebSocket
+                    )
+                }),
                 replay_mode: "full_history",
                 connection_generation: failure.connection_generation,
                 error: &message,
@@ -358,11 +361,7 @@ impl ResponsesRetryPolicy {
             delay_runtime,
             thread_id,
             stats,
-            if checkpoint_missing || patient {
-                None
-            } else {
-                server_deadline
-            },
+            if patient { None } else { server_deadline },
             delay,
         ))
     }
@@ -374,16 +373,9 @@ fn reconnectable(error: &ResponsesError) -> bool {
     if error.is_terminal_provider_error() || error.is_incomplete() {
         return false;
     }
-    match error {
-        ResponsesError::HttpRejected { status, .. }
-        | ResponsesError::HandshakeRejected { status, .. } => !matches!(status, 400 | 429),
-        ResponsesError::Api { event, .. }
-            if !matches!(api_error_status(event), Some(400..=499)) =>
-        {
-            true
-        }
-        _ => error.retry_advice().is_some(),
-    }
+    error
+        .retry_advice()
+        .is_some_and(|advice| advice.server_delay.is_none())
 }
 
 const fn reconnect_delay(reconnect: u32) -> Duration {

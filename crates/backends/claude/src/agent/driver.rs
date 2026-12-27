@@ -258,15 +258,14 @@ pub(super) fn route(
             .steering()
             .run(move |turns| {
                 Box::pin(async move {
-                    if let (Some(policy), Some(id)) = (&owner.policy, &request_id)
-                        && policy
-                            .identified_steer_accepted(
-                                id.clone(),
-                                serde_json::to_string(&prompt).map_err(provider_error)?,
-                            )
+                    if let (Some(policy), Some(id)) = (&owner.policy, &request_id) {
+                        let (identity, frozen) = owner.steer_identities(&prompt).await?;
+                        if policy
+                            .identified_steer_accepted(id.clone(), identity, frozen)
                             .await?
-                    {
-                        return Ok::<bool, NanocodeError>(true);
+                        {
+                            return Ok::<bool, NanocodeError>(true);
+                        }
                     }
                     let unfinished = match (&owner.policy, &request_id) {
                         (Some(policy), Some(id)) => policy.unfinished_operation(id.clone()).await?,
