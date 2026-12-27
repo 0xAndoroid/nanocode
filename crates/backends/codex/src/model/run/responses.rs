@@ -394,6 +394,10 @@ impl ModelRun {
                 call_index,
                 model: model.as_str(),
                 response_id: &response.id,
+                reported_model: response.reported_model.as_deref().filter(|name| {
+                    !name.trim().is_empty()
+                        && !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)
+                }),
                 attempt,
                 connection_generation,
                 status: &response.status,

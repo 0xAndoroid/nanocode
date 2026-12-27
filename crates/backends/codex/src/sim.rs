@@ -53,6 +53,7 @@ pub enum Mutation {
     ViewPdfDecodedAsImage,
     NestedPdfHidden,
     CompactionWithoutTemplate,
+    ReportedModelDropped,
     CompactionUsageDropped,
     CancelLeavesToolUnsettled,
 }
