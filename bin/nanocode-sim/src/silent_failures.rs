@@ -112,13 +112,17 @@ fn finish_chunk(parts: Vec<Value>, finish_reason: Option<&str>) -> Value {
 }
 
 fn agy_harness(sender: Arc<dyn Sender>) -> AntigravityHarness {
+    agy_route(sender, Route::GeminiApi)
+}
+
+fn agy_route(sender: Arc<dyn Sender>, route: Route) -> AntigravityHarness {
     AntigravityHarness::new()
         .direct_tools_for(|_| true)
         .endpoint(Endpoint {
             base_url: "http://silent.sim".to_owned(),
             auth: Auth::ApiKey("sim".to_owned()),
             user_agent: "sim".to_owned(),
-            route: Route::GeminiApi,
+            route,
             notice: None,
         })
         .sender(sender)
@@ -177,6 +181,14 @@ fn build_agy_runtime(
     sender: Arc<dyn Sender>,
     with_tool: bool,
 ) -> Result<Nanocode, String> {
+    agy_runtime(kv, agy_harness(sender), with_tool)
+}
+
+fn agy_runtime(
+    kv: &SimSql,
+    harness: AntigravityHarness,
+    with_tool: bool,
+) -> Result<Nanocode, String> {
     let mut tools_builder = agy_tools().into_builder();
     if with_tool {
         tools_builder = tools_builder.tool(MultimodalTool);
@@ -191,7 +203,7 @@ fn build_agy_runtime(
         .durability(store)
         .runner_management(false)
         .workspace(std::env::temp_dir())
-        .google(agy_harness(sender).model("gemini-4-neon"))
+        .google(harness.model("gemini-4-neon"))
         .for_backend::<Gemini>()
         .model("gemini-4-neon")
         .build()
@@ -828,8 +840,11 @@ async fn check_antigravity_fast_mode_and_routed_spawn(kv: SimSql) -> Result<(), 
         .build()
         .await
         .map_err(|error| format!("parent spawn: {error}"))?;
-    if parent.set_fast_mode(true).await.is_ok() {
-        return Err("NC-C1-05: Antigravity set_fast_mode(true) must be rejected".to_owned());
+    for enabled in [true, false] {
+        parent
+            .set_fast_mode(enabled)
+            .await
+            .map_err(|error| format!("NC-C1-05: Gemini API priority {enabled}: {error}"))?;
     }
     parent
         .set_thinking(Thinking::Low)
@@ -858,6 +873,20 @@ async fn check_antigravity_fast_mode_and_routed_spawn(kv: SimSql) -> Result<(), 
     ) {
         return Err("NC-C1-05: set_fast_mode on stopped agent must return AgentStopped".to_owned());
     }
+    let vertex = agy_route(ScriptedSender::new(Vec::new()), Route::VertexExpress);
+    let runtime = agy_runtime(&kv, vertex, false)?;
+    let (agent, _events) = runtime
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("Vertex spawn: {error}"))?;
+    if !matches!(
+        agent.set_fast_mode(true).await,
+        Err(nanocode::NanocodeError::InvalidRequest(_))
+    ) {
+        return Err("NC-C1-05: Vertex Express accepted Gemini priority".to_owned());
+    }
+    agent.shutdown().await.map_err(|error| error.to_string())?;
     Ok(())
 }
 

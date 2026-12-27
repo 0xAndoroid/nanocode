@@ -783,22 +783,23 @@ fn run(seed: u64, code: bool) -> Result<u64, String> {
     if code {
         clock.skip(until_tomorrow());
     }
-    match epoch(
+    let resumed = epoch(
         seed,
         clock,
         &format!("{label} resumed"),
         resumed(&lanes, &gates),
-    ) {
-        (Ended::Finished, Some(Ok(()))) => {}
-        (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
-        (ended, _) => return Err(format!("{label}: the resumed runtime ended {ended:?}")),
-    }
+    );
     let runs = lanes.runs.load(Ordering::Acquire);
     if runs != LANES.len() as u64 {
         return Err(format!(
             "{label}: {TOOL} ran {runs} times for {} sessions",
             LANES.len()
         ));
+    }
+    match resumed {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
+        (ended, _) => return Err(format!("{label}: the resumed runtime ended {ended:?}")),
     }
     for (lane, from) in lanes.lanes.iter().zip(resumed_from) {
         if code && lane.backend == Backend::Claude {

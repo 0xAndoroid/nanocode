@@ -161,6 +161,9 @@ tasks report through the tools' Code Mode notices, so the harness hears of them 
   `run_command` backgrounds itself after `WaitMsBeforeAsync`; background results, cancellations and timers come
   back as `<SYSTEM_MESSAGE>` messages, appended to the last tool result or sent as their own user turn when idle,
   and a turn stays open while a non-daemon task runs. Closing an agent ends the commands it started.
+- **Host tools.** A facts-only gate log can recover a host tool receipt without the original
+  timestamps. The harness omits its time header on direct host results in these sessions so live
+  and recovered calls send the same bytes. Built-in tools and Code Mode keep their own formats.
 - **Reminders.** The efficiency reminder after two rounds in a row of at most one effective call, as agy counts them.
   The harness appends no new efficiency reminder, and counts no rounds toward one, in a session that has the `exec` tool.
 - **Requests.** `streamGenerateContent?alt=sse`, agy's labels, headers and generation config per model, its JSON

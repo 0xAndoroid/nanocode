@@ -386,6 +386,7 @@ default_table='
 # handoff_flush_skipped: turnlog::thread_scope_sim removed; no gatelog equivalent exists.
 # session_reads_last_section: turnlog-only fold logic; gatelog does not use turnlog.
 1 canary_host_interrupt_pending_wire_drops canary:8 --scenario host_interrupt --mutation pending_wire_drops
+1 canary_host_interrupt_resumed_cache_ttl_upgraded canary:8 --scenario host_interrupt --mutation resumed_cache_ttl_upgraded
 1 canary_host_interrupt_boundary_unpinned canary:8 --scenario host_interrupt --mutation boundary_unpinned
 1 canary_host_interrupt_resumable_reread canary:8 --scenario host_interrupt --mutation resumable_reread
 1 canary_host_interrupt_recovered_turns_dropped canary:8 --scenario host_interrupt --mutation recovered_turns_dropped
@@ -528,6 +529,12 @@ default_table='
 1 canary_dispatcher_sleeps_after_acting canary:40 --scenario dispatcher --mutation dispatcher_sleeps_after_acting
 1 canary_dispatcher_sleeps_after_brief_block canary:100 --scenario dispatcher --mutation dispatcher_sleeps_after_brief_block
 1 canary_dispatcher_never_reaps canary:40 --scenario dispatcher --mutation dispatcher_never_reaps
+8 shard_pack pass --scenario shard_pack
+2 shard_pack_twice pass --scenario shard_pack --twice
+1 canary_shard_pack_pack_skips_compression canary:8 --scenario shard_pack --mutation pack_skips_compression
+1 canary_shard_pack_pack_corrupts_gate canary:8 --scenario shard_pack --mutation pack_corrupts_gate
+1 canary_shard_pack_live_after_ignores_floor canary:8 --scenario shard_pack --mutation live_after_ignores_floor
+1 canary_shard_pack_snapshot_write_dropped canary:8 --scenario shard_pack --mutation snapshot_write_dropped
 4 board_shards pass --scenario board_shards
 2 board_shards_twice pass --scenario board_shards --twice
 1 canary_board_shards_group_skips_seq canary:40 --scenario board_shards --mutation group_skips_seq
@@ -738,6 +745,7 @@ default_table='
 1 canary_write_set_runtime_gemini_prompt_twice canary:16 --scenario write_set --subject runtime --mutation runtime_gemini_prompt_twice
 1 canary_write_set_runtime_gemini_undispatched_unknown canary:16 --scenario write_set --subject runtime --mutation runtime_gemini_undispatched_unknown
 1 canary_write_set_runtime_gemini_compaction_spliced canary:16 --scenario write_set --subject runtime --mutation runtime_gemini_compaction_spliced
+1 canary_write_set_runtime_gemini_result_stamped canary:16 --scenario write_set --subject runtime --mutation runtime_gemini_result_stamped
 1 canary_write_set_runtime_gemini_round_spliced canary:16 --scenario write_set --subject runtime --mutation runtime_gemini_round_spliced
 1 canary_write_set_runtime_claude_prompt_twice canary:16 --scenario write_set --subject runtime --mutation runtime_claude_prompt_twice
 1 write_set_runtime_deferred pass --scenario write_set --subject runtime_deferred

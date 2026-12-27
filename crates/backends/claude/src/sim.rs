@@ -90,6 +90,7 @@ pub enum Mutation {
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
     FoldedCacheTtlDropped,
+    ResumedCacheTtlUpgraded,
     FoldedRequestedAtDropped,
     FoldedPrefixDropped,
     FoldedDateStrictTtlMatch,

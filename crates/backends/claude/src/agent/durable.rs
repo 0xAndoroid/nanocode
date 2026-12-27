@@ -1369,7 +1369,7 @@ impl State {
                 return Ok(cursor);
             }
         }
-        self.outlived_cache();
+        self.outlived_cache(operation);
         let mut template = self.request_template(speed, conversation.effort_pin);
         if self.lineage.depth > 0 {
             conversation.fallback_latch = FallbackLatch::Main;

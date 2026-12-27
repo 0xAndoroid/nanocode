@@ -54,6 +54,7 @@ pub enum Mutation {
     FactsRoundSpliced,
     ForkIdMinted,
     FactsResultFormatted,
+    FactsResultStamped,
     FactsForkOverHistory,
     FactsForkRequestsDropped,
     FactsChildUnrecorded,

@@ -2092,7 +2092,7 @@ fn check_codex_harness_parity(
     }
     if !headless_astra
         .host_instructions()
-        .contains("outside the deliverable directory")
+        .contains("Put scratch scripts in /tmp and remove temporary files before finishing.")
     {
         return Err(
             "headless Codex host instructions must warn against leaving scratch scripts in deliverable directories"

@@ -6389,7 +6389,7 @@ impl State {
             .then_some(crate::CacheTtl::OneHour)
     }
 
-    fn outlived_cache(&self) -> bool {
+    fn outlived_cache(&self, operation: Option<&str>) -> bool {
         let outlived = self.automatic_cache
             && !self.cache_one_hour_explicit
             && self.cache_ttl().is_none()
@@ -6403,6 +6403,14 @@ impl State {
                 }
             });
         if outlived {
+            if self
+                .facts()
+                .zip(operation)
+                .is_some_and(|(facts, turn)| facts.pins_model_request(turn))
+                && !crate::sim::mutated(crate::sim::Mutation::ResumedCacheTtlUpgraded)
+            {
+                return false;
+            }
             self.cache_one_hour.store(true, Ordering::SeqCst);
         }
         outlived
@@ -8974,7 +8982,7 @@ pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), S
     .map_err(|error| error.to_string())?
     .0;
     explicit_5m.requested_at.store(recorded, Ordering::SeqCst);
-    let explicit_5m_outlived = explicit_5m.outlived_cache();
+    let explicit_5m_outlived = explicit_5m.outlived_cache(None);
 
     let auto_sub = assemble::build_inner(ClaudeBuilder::new(Claude::new(
         sub_client,
@@ -8996,7 +9004,7 @@ pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), S
         return Err("API-key Claude main session must default to 5m cache TTL".to_owned());
     }
     auto_api.requested_at.store(recorded, Ordering::SeqCst);
-    let cold_resume_outlived = auto_api.outlived_cache();
+    let cold_resume_outlived = auto_api.outlived_cache(None);
 
     Ok((explicit_5m_outlived, cold_resume_outlived))
 }
@@ -9130,7 +9138,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     api_cache_state
         .requested_at
         .store(now_secs.saturating_sub(420), Ordering::SeqCst);
-    let api_outlived_cache_upgrades = api_cache_state.outlived_cache();
+    let api_outlived_cache_upgrades = api_cache_state.outlived_cache(None);
     let opus_48_max_tokens = model_max_tokens("claude-opus-4-8");
     let mut retarget_req =
         headless_state.request_template(Some(crate::Speed::Fast), EffortPin::Unpinned);

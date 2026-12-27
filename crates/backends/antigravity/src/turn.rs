@@ -1068,7 +1068,15 @@ impl Inner {
         events: &AgentEventPublisher,
         model_call_index: u64,
     ) -> Ran {
-        let created = Self::now();
+        let reconciles = self
+            .config
+            .facts
+            .as_ref()
+            .is_some_and(crate::facts::AntigravityFacts::reconciles_results);
+        let created = (!reconciles
+            || crate::sim::mutated(crate::sim::Mutation::FactsResultStamped)
+            || crate::sim::mutated(crate::sim::Mutation::FactsResultFormatted))
+        .then(Self::now);
         let nano = &self.config.nano;
         if !nano.handles(name) {
             return Ran {
@@ -1102,11 +1110,11 @@ impl Inner {
                     truncated: false,
                 };
             }
-            Ok(output) => (
-                "output",
-                output,
-                Wrap::new(with_header(created, Self::now(), ""), true),
-            ),
+            Ok(output) => {
+                let prefix =
+                    created.map_or_else(String::new, |start| with_header(start, Self::now(), ""));
+                ("output", output, Wrap::new(prefix, true))
+            }
             Err(output) => (
                 "error",
                 output,

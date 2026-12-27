@@ -812,9 +812,16 @@ pub fn report(
         twice,
         totals,
     );
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match mutation {
+        PromptCacheMutation::None if failed == 0 => ExitCode::SUCCESS,
+        PromptCacheMutation::None => ExitCode::FAILURE,
+        _ if failed > 0 => {
+            println!("MUTATION {} caught by {failed} seeds", mutation.name());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            println!("MUTATION {} NOT caught", mutation.name());
+            ExitCode::FAILURE
+        }
     }
 }

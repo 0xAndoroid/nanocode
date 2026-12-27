@@ -390,6 +390,7 @@ fn lived(
     let model = Arc::new(Model {
         backend: plan.backend,
         rounds: plan.rounds,
+        slow_reply: (case.host == Host::Direct).then_some(plan.earlier),
         ledger: Atom::new(Ledger {
             holds,
             ..Ledger::default()

@@ -202,7 +202,7 @@ pub fn check_full_exec_description_for_sim(headless: bool) -> Result<(), String>
     match exec_desc {
         Some(desc)
             if desc.contains(
-                "Runs raw JavaScript -- no Node, no file system, no network access, no console.",
+                "Send raw JavaScript source text (no JSON, quotes, or markdown fences); no Node, file system, network, or console.",
             ) =>
         {
             Ok(())

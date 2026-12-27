@@ -691,6 +691,7 @@ fn claude_runtime(
         .runner_management(false)
         .gates(facts)
         .tools(direct_tools(seed))
+        .workspace(std::env::temp_dir())
         .claude(harness)
         .build()
         .map_err(|e| format!("claude runtime: {e}"))

@@ -91,6 +91,7 @@ pub enum HostInterruptMutation {
     AntigravityFactsResumeExecutes,
     BlindRestart,
     PendingWireDrops,
+    ResumedCacheTtlUpgraded,
     BoundaryUnpinned,
     ResumableReread,
     RecoveredTurnsDropped,
@@ -102,7 +103,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -116,6 +117,7 @@ impl HostInterruptMutation {
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
         Self::PendingWireDrops,
+        Self::ResumedCacheTtlUpgraded,
         Self::BoundaryUnpinned,
         Self::ResumableReread,
         Self::RecoveredTurnsDropped,
@@ -142,6 +144,7 @@ impl HostInterruptMutation {
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
             Self::PendingWireDrops => "pending_wire_drops",
+            Self::ResumedCacheTtlUpgraded => "resumed_cache_ttl_upgraded",
             Self::BoundaryUnpinned => "boundary_unpinned",
             Self::ResumableReread => "resumable_reread",
             Self::RecoveredTurnsDropped => "recovered_turns_dropped",
@@ -193,6 +196,7 @@ impl HostInterruptMutation {
         nanocode::claude::sim::mutate(match self {
             Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
             Self::PendingWireDrops => ClaudeMutation::PendingWireDrops,
+            Self::ResumedCacheTtlUpgraded => ClaudeMutation::ResumedCacheTtlUpgraded,
             _ => ClaudeMutation::None,
         });
         nanocode_backend_antigravity::sim::mutate(match self {

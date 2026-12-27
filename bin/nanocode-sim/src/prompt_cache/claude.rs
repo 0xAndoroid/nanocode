@@ -894,9 +894,13 @@ fn check_folded_date_strict_ttl(
 ) -> Result<(), String> {
     let mut rng = Rng::derive(seed, "claude_folded_date_strict_ttl");
     let clock = Clock::new();
-    // SIMULATED_START_UNIX_SECS is 00:00:00 UTC on Day 1.
-    // Advance to 23:55:xx UTC on Day 1, then +10m to 00:05:xx UTC on Day 2 (inside 1h TTL).
-    clock.skip(Duration::from_secs(23 * 3600 + 55 * 60 + rng.below(30)));
+    let midnight = nanocode_platform::UNIX_EPOCH
+        + Duration::from_secs(crate::host::SIMULATED_START_UNIX_SECS + 86_400);
+    let offset = nanocode_platform::utc_offset_seconds(midnight);
+    let before_midnight = (23 * 3600 + 55 * 60 + rng.below(30))
+        .checked_add_signed(-i64::from(offset))
+        .expect("the first local midnight after a full UTC day lies after the start");
+    clock.skip(Duration::from_secs(before_midnight));
     let rollover_step = Duration::from_secs(10 * 60 + rng.below(30));
     let session_id = format!("sim-folded-date-{seed}");
 

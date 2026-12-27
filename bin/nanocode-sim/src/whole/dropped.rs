@@ -8,6 +8,7 @@ use nanocode_durability_core::Settle;
 use nanocode_sync::Atom;
 
 use super::ownership::{Observed, Trace};
+use crate::{executor::Clock, rng::PPM, sqlstore, steercarry::epoch};
 
 const SESSION: &str = "dropped-marker";
 
@@ -55,4 +56,32 @@ pub(super) async fn check() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn check_lost_reply(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let sql = sqlstore::SimSql::losing(seed, PPM, clock);
+    let (ended, result) = epoch(seed, clock, "lost cell journal reply", async {
+        let store = SharedStore::new(sql.store()).map_err(|error| error.to_string())?;
+        let sink = nanocode_agent_host::cell_journal_sink(store.clone());
+        sink.save(update(CELL_JOURNAL_VERSION)).await?;
+        let next = CellJournalUpdate {
+            seq: 1,
+            header: None,
+            ..update(CELL_JOURNAL_VERSION)
+        };
+        let before = sqlstore::journal_losses();
+        if sink.save(next).await.is_ok() || sqlstore::journal_losses() != before + 1 {
+            return Err("the warmed cell journal did not lose its commit reply".to_owned());
+        }
+        sink.save(update(CELL_JOURNAL_DROPPED))
+            .await
+            .map_err(|error| format!("cell_journal_keeps_head: drop after lost reply: {error}"))?;
+        let reopened = nanocode_agent_host::cell_journal_sink(store);
+        let cells = reopened.load(SESSION).await?;
+        if !matches!(cells.as_slice(), [cell] if cell.is_dropped()) {
+            return Err("cell_journal_keeps_head: the drop did not survive a reopen".to_owned());
+        }
+        Ok(())
+    });
+    result.ok_or_else(|| format!("lost cell journal reply check ended {ended:?}"))?
 }

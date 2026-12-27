@@ -879,7 +879,7 @@ pub(super) fn run_rounds<'a>(
             if state.system_resolver.is_some() {
                 cursor.template.system = state.current_system();
             }
-            if state.outlived_cache()
+            if state.outlived_cache(cursor.operation.as_deref())
                 && let Some(control) = &mut cursor.template.cache_control
             {
                 control.ttl = state.cache_ttl();
@@ -1714,7 +1714,7 @@ fn finish_turn_round<'a>(
                 }))
         {
             let held_steered = state.hold_turn(&request.key, cancel).await?;
-            if state.outlived_cache()
+            if state.outlived_cache(cursor.operation.as_deref())
                 && let Some(control) = &mut cursor.template.cache_control
             {
                 control.ttl = state.cache_ttl();
@@ -1854,7 +1854,7 @@ fn finish_turn_round<'a>(
         }
 
         state.hold_turn(&request.key, cancel).await?;
-        if state.outlived_cache()
+        if state.outlived_cache(cursor.operation.as_deref())
             && let Some(control) = &mut cursor.template.cache_control
         {
             control.ttl = state.cache_ttl();

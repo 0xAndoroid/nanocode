@@ -1314,7 +1314,28 @@ fn drop_spawned() {
 
 const JOURNAL_LOST_PPM_MAX: u64 = 1_000_000;
 
+fn initialize_cell_randomness() {
+    use nanocode_code_mode_engine::{CellTools, EmbeddedHost, Interrupt};
+
+    static INITIALIZE: std::sync::Once = std::sync::Once::new();
+    INITIALIZE.call_once(|| {
+        crate::host::entered(0, &Clock::new(), || {
+            EmbeddedHost::spawn()?.start_cell(
+                1,
+                "",
+                std::collections::HashMap::new(),
+                Arc::new(CellTools::encode(&[])?),
+                None,
+                None,
+                Interrupt::new(),
+            )
+        })
+        .expect("the embedded engine can start an empty cell");
+    });
+}
+
 pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
+    initialize_cell_randomness();
     if options.mutation == WireMutation::CloseByPrompt {
         nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CloseByPrompt);
     }
@@ -1422,6 +1443,9 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         deferred_start: options.deferred_start,
         kind: shape.store,
         sql: (shape.store == StoreKind::Sql).then(|| {
+            if shape.child_faults.cancel_unsent_once {
+                return SimSql::open(seed, &clock);
+            }
             let lost = Rng::derive(seed, "whole journal lost").range(0, JOURNAL_LOST_PPM_MAX);
             SimSql::losing(seed, lost, &clock)
         }),
@@ -1519,6 +1543,12 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         Some(outcome) => outcome.map(drop),
         None => Err("the run never ended".to_owned()),
     };
+    let verdict = verdict.and_then(|()| {
+        if shape.store == StoreKind::Sql {
+            dropped::check_lost_reply(seed, &clock)?;
+        }
+        Ok(())
+    });
     stats.world = world.counts();
     stats.failed_turns = u64::try_from(client.failed.borrow().len()).expect("a count fits in u64");
     stats.turns = shape.roots * shape.turns;

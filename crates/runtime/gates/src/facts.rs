@@ -2581,6 +2581,10 @@ impl GateFactLog {
 }
 
 impl FactLog for GateFactLog {
+    fn pins_model_request(&self, turn: &str) -> bool {
+        self.pins && self.running.read(|running| running.contains(turn))
+    }
+
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(self.pinned())
     }
@@ -2658,6 +2662,10 @@ struct GateReader {
 }
 
 impl FactLog for GateReader {
+    fn pins_model_request(&self, turn: &str) -> bool {
+        self.log.pins_model_request(turn)
+    }
+
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(self.log.pinned())
     }
