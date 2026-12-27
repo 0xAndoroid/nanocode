@@ -320,9 +320,12 @@ async fn real_program(sub: &mut Vp, argv: &[Vec<u8>]) -> Option<i32> {
     };
     let r = crate::exec::run_external_with(sub, argv, Vec::new(), opts).await;
     // A program a signal ended: so did this shell, for the caller's report (D1303).
-    if let (Some((sig, pid)), Sigs::Nested(n)) = (sub.core.fg_signal.take(), &sub.sigs) {
+    let pid = sub.core.fg_signal.take().map(|(_, pid)| pid);
+    if let Sigs::Nested(n) = &sub.sigs
+        && let Some(ExitStatus::Signaled(sig)) = sub.child_status
+    {
         n.died_of.set(Some(sig));
-        n.real_pid.set(Some(pid));
+        n.real_pid.set(pid);
     }
     let last = sub.status;
     Some(r.unwrap_or_else(|u| u.status(last)))

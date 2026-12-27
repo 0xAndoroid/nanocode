@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::fd::{Fd, FdObj, bad_fd};
-use crate::host::{DirEntry, ExtraMetadata, Metadata, OpenOptions};
+use crate::host::{DirEntry, ExitStatus, ExtraMetadata, Metadata, OpenOptions, SIGPIPE};
 use crate::signals::Gives;
 use crate::state::{R, Vp};
 
@@ -321,6 +321,7 @@ async fn run_with(
                 blocking::Replay::settle(&replay).await;
                 ctx.out.clear();
                 ctx.write_error = None;
+                ctx.vp.child_status = None;
             }
             Err(sig) => break Err(sig),
         }
@@ -340,13 +341,13 @@ async fn run_with(
                 .action(crate::builtins::trap::TrapKey::Signal(pipe))
                 .is_some_and(|a| a.is_empty());
             if ctx.write_error == Some(io::ErrorKind::BrokenPipe) && !ignored {
-                return Ok(128 + pipe);
+                return Ok(ctx.forward_status(ExitStatus::Signaled(pipe)));
             }
             Ok(status)
         }
         // The shell is ending, or the signal ended the utility as it would have ended
         // a program: what it had buffered is dropped with it.
-        Err(sig) => Ok(128 + sig),
+        Err(sig) => Ok(ctx.forward_status(ExitStatus::Signaled(sig))),
     }
 }
 
@@ -400,13 +401,17 @@ pub const STANDALONE_BUILTINS: &[&str] = &[
 /// A command started by [`UtilCtx::spawn`]; dropping it stops the command (its externals
 /// are abandoned: TERM, then KILL).
 pub struct UtilChild {
-    fut: LocalBoxFuture<'static, i32>,
-    status: Option<i32>,
+    fut: LocalBoxFuture<'static, ExitStatus>,
+    status: Option<ExitStatus>,
 }
 
 impl UtilChild {
     /// Its exit status, once it ended.
     pub fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<i32> {
+        self.poll_status(cx).map(ExitStatus::code)
+    }
+
+    pub fn poll_status(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
         if let Some(s) = self.status {
             return Poll::Ready(s);
         }
@@ -417,6 +422,10 @@ impl UtilChild {
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+
+    pub async fn wait_status(&mut self) -> ExitStatus {
+        std::future::poll_fn(|cx| self.poll_status(cx)).await
     }
 
     pub async fn wait(&mut self) -> i32 {
@@ -1093,6 +1102,11 @@ impl UtilCtx<'_> {
         })
     }
 
+    pub fn forward_status(&mut self, status: ExitStatus) -> i32 {
+        self.vp.child_status = Some(status);
+        status.code()
+    }
+
     /// Starts a command for a wrapper (`env`, `timeout`, `xargs`, `find -exec`): a
     /// standalone builtin ([`STANDALONE_BUILTINS`]), a utility or an external, with this
     /// context's descriptors and cwd and the environment changed by `env`. stdout is
@@ -1157,8 +1171,13 @@ impl UtilCtx<'_> {
                 fut: Box::pin(async move {
                     let mut sub = sub;
                     let r = run_wrapped(&mut sub, argv, Vec::new(), cleared).await;
-                    let last = sub.status;
-                    r.unwrap_or_else(|u| u.status(last))
+                    match r {
+                        Err(crate::state::Unwind::Exit(code)) if code == 128 + SIGPIPE => {
+                            ExitStatus::Signaled(SIGPIPE)
+                        }
+                        Err(u) => ExitStatus::Exited(u.status(sub.status)),
+                        Ok(code) => sub.child_status.unwrap_or(ExitStatus::Exited(code)),
+                    }
                 }),
                 status: None,
             }

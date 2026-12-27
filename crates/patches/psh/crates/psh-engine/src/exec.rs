@@ -2941,7 +2941,10 @@ pub(crate) async fn run_external_with(
     } else {
         match spawn_program(vp, program, argv, env, sig_ignore, &name).await {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => {
+                vp.child_status = None;
+                return r;
+            }
         }
     };
     let mut proc = ProcGuard {
@@ -3037,6 +3040,7 @@ pub(crate) async fn run_external_with(
                 if let Some(p) = proc.proc.borrow_mut().take() {
                     p.release();
                 }
+                vp.child_status = Some(crate::host::ExitStatus::Signaled(sig));
                 return Ok(128 + sig);
             }
         }
@@ -3079,6 +3083,7 @@ pub(crate) async fn run_external_with(
             crate::host::ExitStatus::Exited(_) => None,
         });
     }
+    vp.child_status = Some(st);
     Ok(st.code())
 }
 

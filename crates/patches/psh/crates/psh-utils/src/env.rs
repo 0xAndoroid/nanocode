@@ -163,7 +163,7 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         return 127;
     }
     let mut child = ctx.spawn(rest.to_vec(), env).await;
-    child.wait().await
+    ctx.forward_status(child.wait_status().await)
 }
 
 /// Replaces each `-S STRING` before the first operand with the words it splits into,

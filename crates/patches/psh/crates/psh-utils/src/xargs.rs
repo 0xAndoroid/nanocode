@@ -7,11 +7,12 @@
 //! a word. Commands go through the shell's dispatch (utilities, standalone builtins,
 //! programs), run with stdin from `/dev/null` (`/dev/tty` with `-o`; xargs's own stdin
 //! with `-a`), `-P` at once at most, and are stopped with xargs. Statuses as GNU's: 123
-//! when a command failed (1–125), 124 when one exited 255, 125 for a signal death, 126
+//! when a command failed, 124 when one exited 255, 125 for a signal death, 126
 //! and 127 when a command could not run. Written for psh after GNU's and BSD's manuals.
 
 use std::task::Poll;
 
+use psh_engine::host::ExitStatus;
 use psh_engine::util::{Held, STANDALONE_BUILTINS, SpawnEnv, UtilChild, UtilCtx};
 
 use crate::common;
@@ -542,7 +543,7 @@ impl Reader {
 struct Runner {
     children: Vec<UtilChild>,
     max: usize,
-    /// GNU's summary: 0, or 123 once a command failed with 1–125.
+    /// GNU's summary: 0, or 123 once a command failed.
     status: i32,
     /// A command that ended everything: 124, 125, 126, 127.
     fatal: Option<i32>,
@@ -552,19 +553,19 @@ struct Runner {
 }
 
 impl Runner {
-    /// Records a finished command's status; `Some` ends xargs with it.
-    async fn record(&mut self, ctx: &mut UtilCtx<'_>, name: &str, st: i32) {
+    /// Records a finished command's status.
+    async fn record(&mut self, ctx: &mut UtilCtx<'_>, name: &str, st: ExitStatus) {
         match st {
-            0 => {}
-            1..=125 => self.status = 123,
-            126 | 127 => self.fatal = Some(st),
-            255 => {
+            ExitStatus::Exited(0) => {}
+            ExitStatus::Exited(code @ (126 | 127)) => self.fatal = Some(code),
+            ExitStatus::Exited(255) => {
                 ctx.error(&format!("{name}: exited with status 255; aborting"))
                     .await;
                 self.fatal = Some(124);
             }
-            _ => {
-                ctx.error(&format!("{name}: terminated by signal {}", st - 128))
+            ExitStatus::Exited(_) => self.status = 123,
+            ExitStatus::Signaled(sig) => {
+                ctx.error(&format!("{name}: terminated by signal {sig}"))
                     .await;
                 self.fatal = Some(125);
             }
@@ -576,7 +577,7 @@ impl Runner {
         while self.children.len() > keep && self.fatal.is_none() {
             let (i, st) = std::future::poll_fn(|cx| {
                 for (i, c) in self.children.iter_mut().enumerate() {
-                    if let Poll::Ready(st) = c.poll_wait(cx) {
+                    if let Poll::Ready(st) = c.poll_status(cx) {
                         return Poll::Ready((i, st));
                     }
                 }
@@ -820,7 +821,7 @@ async fn launch(
         && ctx.search_path(&argv[0], &path).await.is_empty()
     {
         ctx.error(&format!("{name}: No such file or directory")).await;
-        runner.record(ctx, &name, 127).await;
+        runner.record(ctx, &name, ExitStatus::Exited(127)).await;
         return;
     }
     let env = SpawnEnv {
@@ -829,7 +830,7 @@ async fn launch(
     };
     let mut child = ctx.spawn(argv, env).await;
     if runner.max == 1 {
-        let st = child.wait().await;
+        let st = child.wait_status().await;
         runner.record(ctx, &name, st).await;
     } else {
         runner.children.push(child);
