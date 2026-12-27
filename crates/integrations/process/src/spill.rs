@@ -7,11 +7,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+struct SpillFile {
+    file: File,
+    path: PathBuf,
+    published: bool,
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        if !self.published
+            && let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            nanocode_trace::debug!(%error, "could not remove unpublished spill");
+        }
+    }
+}
+
 pub(super) struct Preview {
     directory: PathBuf,
     text: String,
     mode: Mode,
-    spill: Option<io::Result<(PathBuf, File)>>,
+    spill: Option<io::Result<SpillFile>>,
     notified: bool,
 }
 
@@ -65,7 +82,7 @@ impl Preview {
         }
     }
 
-    fn start_spill(directory: &Path, previous: &str) -> io::Result<(PathBuf, File)> {
+    fn start_spill(directory: &Path, previous: &str) -> io::Result<SpillFile> {
         let path = directory.join(format!(
             "nanocode-output-{}.log",
             nanocode_platform::uuid_v4()
@@ -77,9 +94,13 @@ impl Preview {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&path)?;
-        file.write_all(previous.as_bytes())?;
-        Ok((path, file))
+        let mut spill = SpillFile {
+            file: options.open(&path)?,
+            path,
+            published: false,
+        };
+        spill.file.write_all(previous.as_bytes())?;
+        Ok(spill)
     }
 
     pub(super) fn take_spill(&mut self) -> Option<SpilledOutput> {
@@ -168,29 +189,34 @@ impl Preview {
         text
     }
 
-    fn note(&self, text: &mut String) {
-        if let Some(spill) = &self.spill {
+    fn note(&mut self, text: &mut String) {
+        if let Some(spill) = &mut self.spill {
             text.push_str(&Self::record(spill).to_string());
         }
     }
 
-    fn record(spill: &io::Result<(PathBuf, File)>) -> Spill {
-        spill
-            .as_ref()
-            .map_err(ToString::to_string)
-            .and_then(|(path, file)| {
-                let bytes = file.metadata().map_err(|error| error.to_string())?.len();
-                Ok(Spill::Saved {
-                    path: path.clone(),
-                    bytes,
-                })
-            })
-            .unwrap_or_else(Spill::Failed)
+    fn record(spill: &mut io::Result<SpillFile>) -> Spill {
+        let spill = match spill {
+            Ok(spill) => spill,
+            Err(error) => return Spill::Failed(error.to_string()),
+        };
+        match spill.file.metadata() {
+            Ok(metadata) => {
+                spill.published = true;
+                Spill::Saved {
+                    path: spill.path.clone(),
+                    bytes: metadata.len(),
+                }
+            }
+            Err(error) => Spill::Failed(error.to_string()),
+        }
     }
 
-    pub(super) fn finish(self) -> (String, Option<Spill>) {
-        let spill = self.spill.as_ref().map(Self::record);
-        (self.text, spill)
+    pub(super) fn finish(mut self, output: Option<&dyn super::OutputSink>) -> (String, bool) {
+        if let (Some(spill), Some(output)) = (&mut self.spill, output) {
+            output.spilled(Self::record(spill));
+        }
+        (self.text, self.spill.is_some())
     }
 }
 
@@ -254,8 +280,8 @@ impl CaptureText for Preview {
         if matches!(self.mode, Mode::Bytes { .. }) {
             self.text = String::new();
         }
-        if let Ok((_, file)) = spill
-            && let Err(error) = file.write_all(overflow.as_bytes())
+        if let Ok(active) = spill
+            && let Err(error) = active.file.write_all(overflow.as_bytes())
         {
             *spill = Err(error);
             self.notified = false;
@@ -297,7 +323,7 @@ impl SpillOutput {
         };
         super::output_redactor(context, &[]).text(&mut text);
         let note = (offset == 0 && text.len() > limit).then(|| {
-            Preview::record(&Preview::start_spill(&context.temp_dir(), &text)).to_string()
+            Preview::record(&mut Preview::start_spill(&context.temp_dir(), &text)).to_string()
         });
         (text, note)
     }

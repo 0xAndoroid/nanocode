@@ -266,14 +266,7 @@ async fn collect<O: Pipe, E: Pipe>(
     stdout.rest(output, &mut spill)?;
     stderr.rest(output, &mut spill)?;
     let (stdout, truncated) = match spill {
-        Some(preview) => {
-            let (text, spill) = preview.finish();
-            let truncated = spill.is_some();
-            if let (Some(spill), Some(output)) = (spill, output) {
-                output.spilled(spill);
-            }
-            (text, truncated)
-        }
+        Some(preview) => preview.finish(output),
         None => (stdout.text, stdout.truncated || stderr.truncated),
     };
     Ok(ForegroundOutput {
