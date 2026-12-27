@@ -1739,18 +1739,23 @@ impl RenderContext<'_> {
                     NoticeLevel::Warning => ("⚠ ", theme.thinking_high()),
                     NoticeLevel::Error => ("✗ ", theme.thinking_max()),
                 };
-                let body = plain(
-                    &escape_terminal_controls(text),
-                    self.width.saturating_sub(2),
-                    Style::default().fg(color),
-                    false,
-                    &Part::Text,
-                );
-                out.prefixed(
-                    body,
-                    Span::styled(icon, Style::default().fg(color)),
-                    Span::raw("  "),
-                );
+                let style = Style::default().fg(color);
+                let indented = self.width.saturating_sub(2);
+                for (index, line) in escape_terminal_controls(text).split('\n').enumerate() {
+                    let wrapped_url = index > 0
+                        && line.len() > usize::from(indented)
+                        && (line.starts_with("https://") || line.starts_with("http://"))
+                        && line.bytes().all(url_byte);
+                    let (width, first, rest) = if wrapped_url {
+                        (self.width, Span::raw(""), Span::raw(""))
+                    } else if index == 0 {
+                        (indented, Span::styled(icon, style), Span::raw("  "))
+                    } else {
+                        (indented, Span::raw("  "), Span::raw("  "))
+                    };
+                    let body = plain_from(line, width, style, false, &Part::Text, index);
+                    out.prefixed(body, first, rest);
+                }
             }
             CellKind::Summary(text) => {
                 let label = format!(" {} ", escape_terminal_controls_inline(text));
