@@ -492,6 +492,7 @@ default_table='
 1 canary_antigravity_composite_miss_returns_unsent canary:8 --scenario antigravity_durable --mutation antigravity_composite_miss_returns_unsent
 1 canary_antigravity_composite_refusal_returns_unknown canary:8 --scenario antigravity_durable --mutation antigravity_composite_refusal_returns_unknown
 1 canary_antigravity_model_call_span_missing canary:8 --scenario antigravity_durable --mutation antigravity_model_call_span_missing
+1 canary_antigravity_model_call_context_window_missing canary:8 --scenario antigravity_durable --mutation antigravity_model_call_context_window_missing
 1 canary_antigravity_first_event_latency_missing canary:8 --scenario antigravity_durable --mutation antigravity_first_event_latency_missing
 1 canary_antigravity_subscription_cas_deadlocks canary:8 --scenario antigravity_durable --mutation antigravity_subscription_cas_deadlocks
 1 canary_antigravity_subscription_transient_latched canary:8 --scenario antigravity_durable --mutation antigravity_subscription_transient_latched
@@ -1026,6 +1027,7 @@ default_table='
 4 prompt_cache pass --scenario prompt_cache
 2 prompt_cache_codex_input_files pass --scenario prompt_cache --codex-input-files
 1 prompt_cache_twice pass --scenario prompt_cache --twice
+1 canary_prompt_cache_model_call_context_window_dropped canary:8 --scenario prompt_cache --mutation model_call_context_window_dropped
 1 canary_prompt_cache_gates_compaction_context_notice_dropped canary:8 --scenario prompt_cache --mutation gates_compaction_context_notice_dropped
 1 canary_prompt_cache_gatelog_reply_cancel_loses_thinking canary:8 --scenario prompt_cache --mutation gatelog_reply_cancel_loses_thinking
 1 canary_prompt_cache_tool_host_nested_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_nested_tools_unsorted

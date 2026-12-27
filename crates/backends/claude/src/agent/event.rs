@@ -55,6 +55,7 @@ pub(super) struct RunFinished<'a> {
 pub(super) struct ModelCallStarted<'a> {
     pub(super) call_index: u32,
     pub(super) model: &'a str,
+    pub(super) context_window: nanocode_agent_core::events::ModelCallContextWindow,
     pub(super) reasoning_mode: &'a str,
     pub(super) effort: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]

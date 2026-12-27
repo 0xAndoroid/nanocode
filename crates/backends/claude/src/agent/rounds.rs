@@ -255,7 +255,10 @@ pub(super) fn run_rounds<'a>(
                         &pending,
                         None,
                         cancel,
-                        Some(&request.events),
+                        Some(CallEvents {
+                            events: &request.events,
+                            threshold: cursor.threshold,
+                        }),
                         index,
                         ResponseContext {
                             origin: cursor.host_context(state),

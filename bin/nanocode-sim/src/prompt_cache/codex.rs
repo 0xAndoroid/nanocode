@@ -3247,6 +3247,7 @@ fn check_compaction_usage_reported(
             .model(Model::Sol62)
             .store(false)
             .websocket_warmup(false)
+            .context_window_tokens(u64::MAX)
             .auto_compact_token_limit(auto_limit)
             .host_transport(ArcSimWire(Arc::clone(&wire_run)))
             .build()
@@ -3258,7 +3259,7 @@ fn check_compaction_usage_reported(
             .tool(PingTool)
             .build()
             .map_err(|err| format!("compaction usage tools build: {err}"))?;
-        let (agent, _events) = openai
+        let (agent, events) = openai
             .into_builder()
             .workspace(sim_workspace())
             .tools(tools)
@@ -3406,6 +3407,8 @@ fn check_compaction_usage_reported(
             t3_call2_usage,
         )?;
 
+        let window = Model::Sol62.max_context_window_tokens();
+        super::check_context_windows(events, window, auto_limit, 4)?;
         drop(gate_log);
         drop(agent);
 

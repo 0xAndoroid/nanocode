@@ -119,6 +119,22 @@ impl AgentEventKind {
 }
 
 impl AgentEvent {
+    pub fn model_call_context_window(
+        &self,
+    ) -> Result<Option<super::ModelCallContextWindow>, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Payload {
+            context_window: Option<super::ModelCallContextWindow>,
+        }
+        if self.kind != AgentEventKind::ModelCallStarted
+            || crate::sim::mutated(crate::sim::Mutation::ModelCallContextWindowDropped)
+        {
+            return Ok(None);
+        }
+        self.decode_payload::<Payload>()
+            .map(|value| value.context_window)
+    }
+
     pub fn model_call_timing(&self) -> Result<Option<super::ModelCallTiming>, serde_json::Error> {
         #[derive(Deserialize)]
         struct Payload {

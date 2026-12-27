@@ -5385,6 +5385,11 @@ struct ResponseOutcome {
     time_to_first_event_ns: Option<u64>,
     time_to_first_output_ns: Option<u64>,
 }
+struct CallEvents<'a> {
+    events: &'a AgentEventPublisher,
+    threshold: u64,
+}
+
 struct ResponseContext<'a> {
     origin: Option<Arc<str>>,
     disable_tools: bool,
@@ -7039,7 +7044,7 @@ impl State {
         messages: &'a [HistoryMessage],
         tools: Option<Vec<ClaudeToolSpec>>,
         cancel: &'a Cancellation,
-        events: Option<&'a AgentEventPublisher>,
+        events: Option<CallEvents<'a>>,
         index: u32,
         context: ResponseContext<'a>,
     ) -> AgentFuture<'a, std::result::Result<ResponseOutcome, ResponseFailure>> {
@@ -7051,7 +7056,7 @@ impl State {
         messages: &[HistoryMessage],
         tools: Option<Vec<ClaudeToolSpec>>,
         cancel: &Cancellation,
-        events: Option<&AgentEventPublisher>,
+        events: Option<CallEvents<'_>>,
         index: u32,
         context: ResponseContext<'_>,
     ) -> std::result::Result<ResponseOutcome, ResponseFailure> {
@@ -7096,11 +7101,11 @@ impl State {
         messages: &[HistoryMessage],
         tools: Option<Vec<ClaudeToolSpec>>,
         cancel: &Cancellation,
-        events: Option<&AgentEventPublisher>,
+        events: Option<CallEvents<'_>>,
         index: u32,
         context: ResponseContext<'_>,
     ) -> std::result::Result<ResponseOutcome, ResponseFailure> {
-        let Some(events) = events else {
+        let Some(CallEvents { events, threshold }) = events else {
             return self
                 .request_response(messages, tools, cancel, None, index, context)
                 .await;
@@ -7120,6 +7125,10 @@ impl State {
             event::ModelCallStarted {
                 call_index,
                 model: &model,
+                context_window: nanocode_agent_core::events::ModelCallContextWindow {
+                    tokens: self.context_window_tokens,
+                    auto_compact_token_limit: Some(threshold),
+                },
                 reasoning_mode,
                 effort: &effort,
                 cache_ttl: cache.map(|ttl| ttl.unwrap_or(crate::CacheTtl::FiveMinutes)),

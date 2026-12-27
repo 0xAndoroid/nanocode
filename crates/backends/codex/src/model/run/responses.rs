@@ -97,6 +97,10 @@ impl ModelRun {
             ModelCallStarted {
                 call_index,
                 model: model.as_str(),
+                context_window: crate::events::ModelCallContextWindow {
+                    tokens: self.config.context_window_tokens,
+                    auto_compact_token_limit: self.auto_compact_token_limit(),
+                },
                 reasoning_mode: reasoning_mode.as_str(),
                 effort: thinking.as_str(),
                 previous_response_id,

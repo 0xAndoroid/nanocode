@@ -21,6 +21,7 @@ use nanocode_code_mode::contract::{ToolOutputBody, ToolOutputContent};
 pub(super) struct ModelCallStarted<'a> {
     pub(super) call_index: u32,
     pub(super) model: &'a str,
+    pub(super) context_window: crate::events::ModelCallContextWindow,
     pub(super) reasoning_mode: &'static str,
     pub(super) effort: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]

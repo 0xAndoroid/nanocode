@@ -626,6 +626,13 @@ impl Inner {
         let facts = request.facts();
         let effort_label = effort(&profile);
         let input_item_count = contents.len() + usize::from(extra.is_some());
+        let context_window = (!crate::sim::mutated(
+            crate::sim::Mutation::ModelCallContextWindowMissing,
+        ))
+        .then(|| nanocode_types::events::ModelCallContextWindow {
+            tokens: profile.context_window,
+            auto_compact_token_limit: Some(self.compaction_limit()),
+        });
         emit(
             events,
             AgentEventKind::ModelCallStarted,
@@ -635,6 +642,7 @@ impl Inner {
                 "model": profile.model,
                 "reasoning_mode": "standard",
                 "effort": effort_label,
+                "context_window": context_window,
             }),
         );
         let span = if crate::sim::mutated(crate::sim::Mutation::ModelCallSpanMissing) {

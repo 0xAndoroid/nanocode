@@ -2072,7 +2072,7 @@ fn check_compaction_effort_updates(
                 }
             });
 
-            let (agent, _events) = Claude::builder(
+            let (agent, events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_OPUS,
             )
@@ -2091,6 +2091,7 @@ fn check_compaction_effort_updates(
             run_prompt(&agent, PromptRequest::new(format!("ce2-{seed}"))).await?;
             run_prompt(&agent, PromptRequest::new(format!("ce3-{seed}"))).await?;
 
+            super::check_context_windows(events, 20_000, 9_500, 3)?;
             Ok(transport.captured())
         }
     })?;
