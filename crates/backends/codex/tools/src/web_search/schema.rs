@@ -27,5 +27,9 @@ fn generate_commands_schema() -> Value {
             tool_schema.insert(key.to_owned(), value);
         }
     }
-    Value::Object(tool_schema)
+    let mut schema = Value::Object(tool_schema);
+    let open = &mut schema["properties"]["open"];
+    open["minItems"] = Value::from(1);
+    open["description"] = Value::from("Omit unused command arrays instead of sending [].");
+    schema
 }
