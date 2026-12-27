@@ -165,12 +165,13 @@ pub enum CarryMutation {
     CodexCutUnsettled,
     CodexCutUngated,
     GatesCancelLeavesExecuting,
+    GatesRenderedLeavesExecuting,
     ClaudeCancelLeavesToolUnsettled,
     CodexCancelLeavesToolUnsettled,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 98] = [
+    const ALL: [Self; 99] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -267,13 +268,15 @@ impl CarryMutation {
         Self::CodexCutUnsettled,
         Self::CodexCutUngated,
         Self::GatesCancelLeavesExecuting,
+        Self::GatesRenderedLeavesExecuting,
         Self::ClaudeCancelLeavesToolUnsettled,
         Self::CodexCancelLeavesToolUnsettled,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|mutation| mutation.name() == name)
     }
 
@@ -381,6 +384,7 @@ impl CarryMutation {
             Self::CodexCutUnsettled => "codex_cut_unsettled",
             Self::CodexCutUngated => "codex_cut_ungated",
             Self::GatesCancelLeavesExecuting => "gates_cancel_leaves_executing",
+            Self::GatesRenderedLeavesExecuting => "gates_rendered_leaves_executing",
             Self::ClaudeCancelLeavesToolUnsettled => "claude_cancel_leaves_tool_unsettled",
             Self::CodexCancelLeavesToolUnsettled => "codex_cancel_leaves_tool_unsettled",
         }
@@ -506,6 +510,7 @@ impl CarryMutation {
             | Self::ClaudeCodeOnlyAnnouncesDirect
             | Self::ClaudePythonOnlyOffersDirect
             | Self::GatesCancelLeavesExecuting
+            | Self::GatesRenderedLeavesExecuting
             | Self::ClaudeCancelLeavesToolUnsettled
             | Self::CodexCancelLeavesToolUnsettled
             | Self::ClaudePromptImageUnbounded
@@ -534,6 +539,9 @@ impl CarryMutation {
             }
             Self::GatesCancelLeavesExecuting => {
                 nanocode_gates::sim::Mutation::CancelLeavesExecuting
+            }
+            Self::GatesRenderedLeavesExecuting => {
+                nanocode_gates::sim::Mutation::RenderedLeavesExecuting
             }
             _ => nanocode_gates::sim::Mutation::None,
         }
@@ -1719,6 +1727,7 @@ async fn carry_turn(
         | CarryMutation::ClaudeCodeOnlyAnnouncesDirect
         | CarryMutation::ClaudePythonOnlyOffersDirect
         | CarryMutation::GatesCancelLeavesExecuting
+        | CarryMutation::GatesRenderedLeavesExecuting
         | CarryMutation::ClaudeCancelLeavesToolUnsettled
         | CarryMutation::CodexCancelLeavesToolUnsettled
         | CarryMutation::ClaudePromptImageUnbounded
