@@ -609,6 +609,7 @@ pub enum Untracked {
     /// A directory with nothing tracked in it is one line.
     Normal,
     All,
+    Clean,
 }
 
 struct Rules {
@@ -674,6 +675,8 @@ impl Scan<'_, '_, '_> {
             self.rules.stack.push(rules(dir, &text));
             pushed = true;
         }
+        let clean = self.mode == Untracked::Clean;
+        let mut remaining = names.len();
         let mut any = false;
         for name in names {
             if name == b".git" {
@@ -727,10 +730,11 @@ impl Scan<'_, '_, '_> {
                     .is_some();
                 if tracked || (expands && !nested) {
                     any |= self.walk(&path, collect, false)?;
-                } else if nested || self.walk(&path, false, false)? {
+                } else if nested || self.walk(&path, clean, false)? {
                     any = true;
                     if collect && whole {
-                        let mut shown = path.clone();
+                        remaining -= usize::from(!nested);
+                        let mut shown = path;
                         shown.push(b'/');
                         self.found.push(shown);
                     }
@@ -741,6 +745,7 @@ impl Scan<'_, '_, '_> {
                 }
                 any = true;
                 if collect {
+                    remaining -= 1;
                     self.found.push(path);
                 } else {
                     break;
@@ -750,7 +755,7 @@ impl Scan<'_, '_, '_> {
         if pushed {
             self.rules.stack.pop();
         }
-        Ok(any)
+        Ok(if clean { remaining == 0 } else { any })
     }
 }
 
