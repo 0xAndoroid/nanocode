@@ -1043,7 +1043,7 @@ pub fn prefix_key_for_sim(
     Ok((key.to_string(), prefix.to_vec()))
 }
 
-fn transformed_prefix<'a>(
+const fn transformed_prefix<'a>(
     tool_specs: Vec<ToolDefinition>,
     system_prompt: &'a str,
     _model: Model,

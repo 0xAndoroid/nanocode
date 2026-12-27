@@ -1220,7 +1220,7 @@ impl CodexFold {
         }
     }
 
-    fn pristine(&self) -> bool {
+    const fn pristine(&self) -> bool {
         !self.unrooted
             && !self.prompted
             && self.template.is_none()
@@ -1462,7 +1462,7 @@ impl CodexFold {
         Ok(())
     }
 
-    fn discontinue(&mut self) {
+    const fn discontinue(&mut self) {
         if let Some(rendered) = &mut self.render {
             rendered.sent = None;
         }

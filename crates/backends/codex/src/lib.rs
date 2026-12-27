@@ -139,7 +139,7 @@ pub mod __private {
     pub fn model_contract(
         runtime: &nanocode_tool_host::runtime::ToolRuntime,
         session_id: &str,
-    ) -> (Vec<nanocode_tools::ToolDefinition>, Vec<(String, String)>) {
+    ) -> nanocode_tool_host::ModelContract {
         let (mut definitions, summaries) =
             nanocode_tool_host::__private::model_contract(runtime, session_id);
         sort_definitions(&mut definitions);
@@ -149,8 +149,7 @@ pub mod __private {
     pub fn try_model_contract(
         runtime: &nanocode_tool_host::runtime::ToolRuntime,
         session_id: &str,
-    ) -> std::result::Result<(Vec<nanocode_tools::ToolDefinition>, Vec<(String, String)>), String>
-    {
+    ) -> std::result::Result<nanocode_tool_host::ModelContract, String> {
         let (mut definitions, summaries) =
             nanocode_tool_host::__private::try_model_contract(runtime, session_id)?;
         sort_definitions(&mut definitions);

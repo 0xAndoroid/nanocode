@@ -101,7 +101,10 @@ impl ContextState {
         self.host_instructions = None;
     }
 
-    pub(crate) fn observe_persistent_mode(&mut self, current: Option<String>) -> Option<String> {
+    pub(crate) const fn observe_persistent_mode(
+        &mut self,
+        current: Option<String>,
+    ) -> Option<String> {
         std::mem::replace(&mut self.persistent_mode, current)
     }
 

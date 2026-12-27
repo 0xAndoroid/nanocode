@@ -285,7 +285,7 @@ impl UsageCost {
         }
     }
 
-    fn into_parts(self) -> (Option<EstimatedUsdCost>, CostStatus) {
+    const fn into_parts(self) -> (Option<EstimatedUsdCost>, CostStatus) {
         match self {
             Self::Unreported => (None, CostStatus::UsageNotReported),
             Self::Unpriced => (None, CostStatus::Unpriced),
@@ -541,10 +541,10 @@ mod tests {
             },
         ]);
         let structured = json!({
-            "image_url": large_url.clone(),
+            "image_url": large_url,
             "content": [{
                 "type": "input_image",
-                "image_url": large_url.clone(),
+                "image_url": large_url,
                 "detail": "auto",
             }],
         });
@@ -553,7 +553,7 @@ mod tests {
                 "calls": [{
                     "output": [{
                         "type": "input_image",
-                        "image_url": large_url.clone(),
+                        "image_url": large_url,
                         "detail": "auto",
                     }]
                 }]
