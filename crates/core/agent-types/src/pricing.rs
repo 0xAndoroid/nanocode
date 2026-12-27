@@ -159,44 +159,35 @@ pub fn estimate_gemini_cost(model: &str, tokens: GeminiTokens) -> Option<Estimat
 impl GeminiTokens {
     #[must_use]
     pub fn estimate_with_priority(self, model: &str, priority: Self) -> Option<EstimatedUsdCost> {
-        let GeminiTiers {
-            standard: rates,
-            priority: premium,
-        } = gemini_rates(model)?;
-        let cached = self.cached_input_tokens.min(self.input_tokens);
-        let priority_cached = priority.cached_input_tokens.min(priority.input_tokens);
-        let charge = |total: u64, fast: u64, standard_rate, priority_rate| {
-            let standard = total.checked_sub(fast)?;
-            Some(
-                UsdAmount::saturating_mul(standard, standard_rate)
-                    .saturating_add(UsdAmount::saturating_mul(fast, priority_rate)),
+        let rates = gemini_rates(model)?;
+        let normalize = |tokens: Self| {
+            let cached = tokens.cached_input_tokens.min(tokens.input_tokens);
+            (tokens.input_tokens - cached, cached, tokens.output_tokens)
+        };
+        let (input, cached, output) = normalize(self);
+        let fast = normalize(priority);
+        let standard = (
+            input.checked_sub(fast.0)?,
+            cached.checked_sub(fast.1)?,
+            output.checked_sub(fast.2)?,
+        );
+        let price = |(input, cached, output), rates: GeminiRates, tier| {
+            EstimatedUsdCost::new(
+                UsdAmount::saturating_mul(input, rates.input),
+                UsdAmount::saturating_mul(cached, rates.cached_input),
+                UsdAmount::default(),
+                UsdAmount::saturating_mul(output, rates.output),
+                tier,
             )
         };
-        Some(EstimatedUsdCost::new(
-            charge(
-                self.input_tokens - cached,
-                priority.input_tokens - priority_cached,
-                rates.input,
-                premium.input,
-            )?,
-            charge(
-                cached,
-                priority_cached,
-                rates.cached_input,
-                premium.cached_input,
-            )?,
-            UsdAmount::default(),
-            charge(
-                self.output_tokens,
-                priority.output_tokens,
-                rates.output,
-                premium.output,
-            )?,
-            if priority == Self::default() {
-                ServiceTier::Standard
-            } else {
-                ServiceTier::Priority
-            },
-        ))
+        if fast == (0, 0, 0) {
+            return Some(price(standard, rates.standard, ServiceTier::Standard));
+        }
+        let premium = price(fast, rates.priority, ServiceTier::Priority);
+        Some(if standard == (0, 0, 0) {
+            premium
+        } else {
+            premium.saturating_add(price(standard, rates.standard, ServiceTier::Standard))
+        })
     }
 }

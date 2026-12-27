@@ -1,5 +1,5 @@
 pub use nanocode_types_core::pricing::{
-    CostStatus, EstimatedUsdCost, ReportedCost, ServiceTier, UsdAmount, usd_number,
+    CostStatus, CostTier, EstimatedUsdCost, ReportedCost, ServiceTier, UsdAmount, usd_number,
 };
 use serde::{Deserialize, Serialize};
 

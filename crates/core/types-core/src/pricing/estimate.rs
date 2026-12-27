@@ -328,6 +328,30 @@ impl From<bool> for ServiceTier {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostTier {
+    Mixed,
+    #[serde(untagged)]
+    Single(ServiceTier),
+}
+
+impl Default for CostTier {
+    fn default() -> Self {
+        Self::Single(ServiceTier::default())
+    }
+}
+
+impl CostTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Single(tier) => tier.as_str(),
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EstimatedUsdCost {
     #[serde(rename = "usd")]
@@ -341,7 +365,7 @@ pub struct EstimatedUsdCost {
     #[serde(rename = "output_usd")]
     output: UsdAmount,
     #[serde(default)]
-    service_tier: ServiceTier,
+    service_tier: CostTier,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -355,6 +379,11 @@ pub struct ReportedCost {
 impl ReportedCost {
     #[must_use]
     pub fn as_cost(self, service_tier: ServiceTier) -> EstimatedUsdCost {
+        self.as_aggregate(CostTier::Single(service_tier))
+    }
+
+    #[must_use]
+    pub fn as_aggregate(self, service_tier: CostTier) -> EstimatedUsdCost {
         let input = self.input_usd.unwrap_or_default().min(self.usd);
         EstimatedUsdCost {
             amount: self.usd,
@@ -385,7 +414,7 @@ impl EstimatedUsdCost {
             cached_input,
             cache_write_input,
             output,
-            service_tier,
+            service_tier: CostTier::Single(service_tier),
         }
     }
 
@@ -415,13 +444,12 @@ impl EstimatedUsdCost {
     }
 
     #[must_use]
-    pub const fn service_tier(&self) -> ServiceTier {
+    pub const fn service_tier(&self) -> CostTier {
         self.service_tier
     }
 
     #[must_use]
     pub fn saturating_add(self, other: Self) -> Self {
-        debug_assert_eq!(self.service_tier, other.service_tier);
         Self {
             amount: self.amount.saturating_add(other.amount),
             input: self.input.saturating_add(other.input),
@@ -430,7 +458,11 @@ impl EstimatedUsdCost {
                 .cache_write_input
                 .saturating_add(other.cache_write_input),
             output: self.output.saturating_add(other.output),
-            service_tier: self.service_tier,
+            service_tier: if self.service_tier == other.service_tier {
+                self.service_tier
+            } else {
+                CostTier::Mixed
+            },
         }
     }
 }

@@ -8,8 +8,8 @@ use nanocode_agent_core::{
     Agent, AgentEvents, AgentHandle, AgentSessionContext, Capabilities, CostStatus,
     EstimatedUsdCost, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     ModelTransport, Mutability, NanocodeError, Origin, Persistence, ReportedCost,
-    ReportedTurnUsage, Result, ServiceTier, SessionCheckpoint, SpawnOptions, SteerPriority,
-    SteerReceiptStatus, Thinking, TurnResult, TurnUsage, UsdAmount,
+    ReportedTurnUsage, Result, SessionCheckpoint, SpawnOptions, SteerPriority, SteerReceiptStatus,
+    Thinking, TurnResult, TurnUsage, UsdAmount,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
         BackendTurn, BackendTurnKey, BuilderBackend, ContextBudget, LifecycleBackend,
@@ -446,12 +446,16 @@ fn spend_aside(session_id: &str, model: &str, usage: &Usage) {
     });
 }
 
-fn reported_cost(usd: UsdAmount) -> EstimatedUsdCost {
+fn reported_cost(usd: UsdAmount, estimate: Option<&EstimatedUsdCost>) -> EstimatedUsdCost {
     ReportedCost {
         usd,
         input_usd: None,
     }
-    .as_cost(ServiceTier::default())
+    .as_aggregate(
+        estimate
+            .map(EstimatedUsdCost::service_tier)
+            .unwrap_or_default(),
+    )
 }
 
 fn turn_usage(usage: &Usage) -> TurnUsage {
@@ -460,7 +464,10 @@ fn turn_usage(usage: &Usage) -> TurnUsage {
         .saturating_add(usage.cache_read_input_tokens)
         .saturating_add(usage.cache_creation_input_tokens);
     let (estimated_cost, cost_status) = match (usage.cost, &usage.estimated_cost) {
-        (Some(cost), _) => (Some(reported_cost(cost)), CostStatus::ReportedByProvider),
+        (Some(cost), estimate) => (
+            Some(reported_cost(cost, estimate.as_ref())),
+            CostStatus::ReportedByProvider,
+        ),
         (None, Some(estimate)) => (Some(estimate.clone()), CostStatus::EstimatedFromUsage),
         (None, None) => (None, CostStatus::Other),
     };

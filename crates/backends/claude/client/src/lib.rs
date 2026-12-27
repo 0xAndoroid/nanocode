@@ -2436,27 +2436,53 @@ pub struct CacheCreation {
 }
 
 impl Usage {
-    fn count_iterations(&mut self) {
+    fn count_iterations(&mut self) -> Result<(), ClaudeError> {
         let iterations = std::mem::take(&mut self.iterations);
-        if self.input_tokens
-            + self.cache_read_input_tokens
-            + self.cache_creation_input_tokens
-            + self.output_tokens
-            > 0
+        if self.input_tokens != 0
+            || self.cache_read_input_tokens != 0
+            || self.cache_creation_input_tokens != 0
+            || self.output_tokens != 0
         {
-            return;
+            return Ok(());
         }
+        let add = |total: u64, count| {
+            total
+                .checked_add(count)
+                .ok_or_else(|| ClaudeError::Protocol("usage iteration token overflow".into()))
+        };
+        let mut counts = UsageIteration {
+            cache_creation: self.cache_creation,
+            ..UsageIteration::default()
+        };
         for iteration in iterations {
-            self.input_tokens += iteration.input_tokens;
-            self.cache_read_input_tokens += iteration.cache_read_input_tokens;
-            self.cache_creation_input_tokens += iteration.cache_creation_input_tokens;
-            self.output_tokens += iteration.output_tokens;
+            counts.input_tokens = add(counts.input_tokens, iteration.input_tokens)?;
+            counts.cache_read_input_tokens = add(
+                counts.cache_read_input_tokens,
+                iteration.cache_read_input_tokens,
+            )?;
+            counts.cache_creation_input_tokens = add(
+                counts.cache_creation_input_tokens,
+                iteration.cache_creation_input_tokens,
+            )?;
+            counts.output_tokens = add(counts.output_tokens, iteration.output_tokens)?;
             if let Some(created) = iteration.cache_creation {
-                let total = self.cache_creation.get_or_insert_default();
-                total.ephemeral_5m_input_tokens += created.ephemeral_5m_input_tokens;
-                total.ephemeral_1h_input_tokens += created.ephemeral_1h_input_tokens;
+                let total = counts.cache_creation.get_or_insert_default();
+                total.ephemeral_5m_input_tokens = add(
+                    total.ephemeral_5m_input_tokens,
+                    created.ephemeral_5m_input_tokens,
+                )?;
+                total.ephemeral_1h_input_tokens = add(
+                    total.ephemeral_1h_input_tokens,
+                    created.ephemeral_1h_input_tokens,
+                )?;
             }
         }
+        self.input_tokens = counts.input_tokens;
+        self.cache_read_input_tokens = counts.cache_read_input_tokens;
+        self.cache_creation_input_tokens = counts.cache_creation_input_tokens;
+        self.output_tokens = counts.output_tokens;
+        self.cache_creation = counts.cache_creation;
+        Ok(())
     }
 
     #[must_use]
@@ -3950,14 +3976,14 @@ impl ClaudeClient {
                 .transpose()?
                 .ok_or(ClaudeError::IncompleteStream)?;
             let mut message = collect_stream(first, stream).await?;
-            message.usage.count_iterations();
+            message.usage.count_iterations()?;
             return Ok(message);
         }
         let mut response: MessageResponse = self.post(wire).await?.0.json().await?;
         for block in &mut response.content {
             self.decode_block(block);
         }
-        response.usage.count_iterations();
+        response.usage.count_iterations()?;
         Ok(response)
     }
 
@@ -6450,7 +6476,7 @@ impl MessageAccumulator {
                     self.message.usage.speed = Some(speed);
                 }
                 self.message.usage.iterations = usage.iterations;
-                self.message.usage.count_iterations();
+                self.message.usage.count_iterations()?;
             }
             StreamEvent::MessageStop => {
                 self.stopped = true;
