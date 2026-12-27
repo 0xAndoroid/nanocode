@@ -1257,6 +1257,7 @@ default_table='
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_cross_provider_parity_unpriced_as_zero canary --scenario cross_provider_parity --mutation unpriced_as_zero
 1 canary_cross_provider_parity_codex_served_tier_ignored canary --scenario cross_provider_parity --mutation codex_served_tier_ignored
+1 canary_cross_provider_parity_codex_tier_labels_reparsed canary --scenario cross_provider_parity --mutation codex_tier_labels_reparsed
 1 canary_cross_provider_parity_claude_served_speed_ignored canary --scenario cross_provider_parity --mutation claude_served_speed_ignored
 1 canary_cross_provider_parity_cache_write_details_dropped canary --scenario cross_provider_parity --mutation cache_write_details_dropped
 1 canary_cross_provider_parity_claude_openai_effort_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_effort_drift

@@ -26,7 +26,10 @@ const RESPONSES_WEBSOCKET_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 use crate::client::{
     EncodedRequest, ResponsesError,
-    attempt::{ResponsesAttempt, ResponsesAttemptKind, ResponsesOutput, ResponsesServiceResponse},
+    attempt::{
+        ResponsesAttempt, ResponsesAttemptKind, ResponsesOutput, ResponsesServiceResponse,
+        ServiceTierLabels,
+    },
     middleware::{DefaultResponsesService, ResponsesRetryPolicy},
     service_error::{FailurePhase, ResponsesServiceError},
     socket::{ConnectionMetadata, ReceivedText, ResponsesSocket, decode_event},
@@ -63,12 +66,14 @@ struct SentRequest {
     encode_ns: u64,
     send_ns: u64,
     sent_ns: Option<u64>,
+    service_tier: Option<Box<str>>,
 }
 
 enum Lead {
     Hedge(
         Box<(EstablishedConnection, Instant)>,
         VecDeque<ReceivedText>,
+        Option<Box<str>>,
     ),
     Primary(VecDeque<ReceivedText>),
 }
@@ -508,14 +513,15 @@ impl ResponsesService {
         let request = request.as_ref();
         let starts = stream::Starts::default();
         let progress = connection.restart_progress();
-        let (hedge, buffered) = match (request.kind, self.config.hedging.as_deref()) {
+        let (hedge, buffered, requested) = match (request.kind, self.config.hedging.as_deref()) {
             (ResponsesAttemptKind::Generation, Some(hedging))
                 if !request.observer.events.gated() =>
             {
-                self.hedge_websocket(connection, request, hedging, &starts, &progress)
+                let primary = sent.service_tier;
+                self.hedge_websocket(connection, request, hedging, &starts, &progress, primary)
                     .await?
             }
-            _ => (HedgeOutcome::Unneeded, VecDeque::new()),
+            _ => (HedgeOutcome::Unneeded, VecDeque::new(), sent.service_tier),
         };
         let generation = connection.generation;
         let span = nanocode_trace::Span::current();
@@ -532,6 +538,7 @@ impl ResponsesService {
                     generation,
                 )
             })?;
+        let mut service_tiers = ServiceTierLabels::default();
         let output = match request.kind {
             ResponsesAttemptKind::Warmup => ResponsesOutput::Warmup(
                 receive_warmup(socket, request, &credentials, &progress)
@@ -539,7 +546,10 @@ impl ResponsesService {
                     .map_err(|error| error.with_connection_generation(generation))?,
             ),
             ResponsesAttemptKind::Generation => {
-                let mut output = stream::receive(
+                let stream::ReceivedGeneration {
+                    mut output,
+                    reported_service_tier,
+                } = stream::receive(
                     &mut stream::Primed::new(buffered, socket),
                     request.freeform_calls(self.config.responses_gateway.as_deref()),
                     stream::StreamContext {
@@ -560,6 +570,10 @@ impl ResponsesService {
                 output.timing.send_ns = Some(sent.send_ns);
                 output.timing.request_sent_ns = sent.sent_ns;
                 output.hedge = hedge;
+                service_tiers = ServiceTierLabels {
+                    requested,
+                    reported: reported_service_tier,
+                };
                 ResponsesOutput::Generation(output)
             }
             ResponsesAttemptKind::Compaction => ResponsesOutput::Compaction(
@@ -593,6 +607,7 @@ impl ResponsesService {
             attempt: request.attempt,
             connection_generation: generation,
             server_reasoning_included: connection.server_reasoning_included,
+            service_tiers,
         })
     }
 
@@ -603,7 +618,9 @@ impl ResponsesService {
         hedging: &Hedging,
         starts: &stream::Starts,
         progress: &stream::ProgressDeadline,
-    ) -> Result<(HedgeOutcome, VecDeque<ReceivedText>), ResponsesServiceError> {
+        primary_service_tier: Option<Box<str>>,
+    ) -> Result<(HedgeOutcome, VecDeque<ReceivedText>, Option<Box<str>>), ResponsesServiceError>
+    {
         let call_index = required_call_index(request)?;
         let generation = connection.generation;
         let spare = connection.spare.take().filter(|(spare, connected_at)| {
@@ -670,6 +687,7 @@ impl ResponsesService {
                     .encode_websocket(None, generation + 1, &replay, true)
                     .await?;
                 replay.trace_encoded_input(encoded.json());
+                let service_tier = encoded.service_tier().map(Box::from);
                 let outcome = established.socket.send(encoded).await.map_err(|error| {
                     ResponsesServiceError::responses(error, FailurePhase::Send, generation + 1)
                 })?;
@@ -691,7 +709,11 @@ impl ResponsesService {
                 )
                 .await
                 .map_err(|error| error.with_connection_generation(generation + 1))?;
-                Ok(Lead::Hedge(Box::new((established, connected_at)), buffered))
+                Ok(Lead::Hedge(
+                    Box::new((established, connected_at)),
+                    buffered,
+                    service_tier,
+                ))
             })
         };
         let race = hedging.race_when(request.model().as_str(), Box::pin(primary), || {
@@ -706,9 +728,9 @@ impl ResponsesService {
                 if let Ok(Ok(spare)) = unused {
                     connection.spare = Some(spare);
                 }
-                Ok((hedged.outcome, buffered))
+                Ok((hedged.outcome, buffered, primary_service_tier))
             }
-            Lead::Hedge(established, buffered) => {
+            Lead::Hedge(established, buffered, service_tier) => {
                 let (established, connected_at) = *established;
                 connection.invalidate(ConnectionPurpose::Hedge);
                 connection.turn_state = None;
@@ -719,7 +741,7 @@ impl ResponsesService {
                     ConnectionPurpose::Hedge,
                     connected_at,
                 )?;
-                Ok((hedged.outcome, buffered))
+                Ok((hedged.outcome, buffered, service_tier))
             }
         }
     }
@@ -769,6 +791,7 @@ impl ResponsesService {
                 "OpenAI Responses API request"
             );
             request.trace_encoded_input(encoded.json());
+            let service_tier = encoded.service_tier().map(Box::from);
             request.observer.emit(
                 AgentEventKind::ApiEvent,
                 ApiEvent {
@@ -816,6 +839,7 @@ impl ResponsesService {
                         encode_ns: encode_duration_ns,
                         send_ns: send_duration_ns,
                         sent_ns: request.model_call_started_at.map(elapsed_ns),
+                        service_tier,
                     });
                 }
                 SendOutcome::Disconnected if reused => {
@@ -1502,6 +1526,7 @@ impl ResponsesService {
                         attempt: request.attempt,
                         connection_generation: connection.generation,
                         server_reasoning_included: connection.server_reasoning_included,
+                        service_tiers: ServiceTierLabels::default(),
                     });
                 }
                 let replaces_websocket = matches!(transport, ResponsesTransport::WebSocket)

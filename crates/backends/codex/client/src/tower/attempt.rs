@@ -616,11 +616,30 @@ impl ResponsesOutput {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServiceTierLabels {
+    pub(crate) requested: Option<Box<str>>,
+    pub(crate) reported: Option<Box<str>>,
+}
+
+impl ServiceTierLabels {
+    #[must_use]
+    pub fn requested(&self) -> Option<&str> {
+        self.requested.as_deref()
+    }
+
+    #[must_use]
+    pub fn reported(&self) -> Option<&str> {
+        self.reported.as_deref()
+    }
+}
+
 pub struct ResponsesServiceResponse {
     pub(crate) output: ResponsesOutput,
     pub(crate) attempt: u32,
     pub(crate) connection_generation: u32,
     pub(crate) server_reasoning_included: bool,
+    pub(crate) service_tiers: ServiceTierLabels,
 }
 
 impl ResponsesServiceResponse {
@@ -631,6 +650,10 @@ impl ResponsesServiceResponse {
             attempt: 1,
             connection_generation: 0,
             server_reasoning_included: false,
+            service_tiers: ServiceTierLabels {
+                requested: None,
+                reported: None,
+            },
         }
     }
 
@@ -665,6 +688,11 @@ impl ResponsesServiceResponse {
     #[must_use]
     pub const fn server_reasoning_included(&self) -> bool {
         self.server_reasoning_included
+    }
+
+    #[must_use]
+    pub const fn service_tiers(&self) -> &ServiceTierLabels {
+        &self.service_tiers
     }
 
     #[must_use]

@@ -284,6 +284,7 @@ impl ModelRun {
         let mut images_omitted = false;
         let mut audio_omitted = false;
         let mut files_omitted = false;
+        let mut service_tiers = ServiceTierLabels::default();
         let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) =
             recovered
         {
@@ -411,6 +412,7 @@ impl ModelRun {
             let attempt = success.attempt();
             let connection_generation = success.connection_generation();
             let server_reasoning_included = success.server_reasoning_included();
+            service_tiers = success.service_tiers().clone();
             let ResponsesOutput::Generation(mut response) = success.into_output() else {
                 span.record("status", "failed");
                 span.record("otel.status_code", "ERROR");
@@ -493,6 +495,15 @@ impl ModelRun {
             }
         }
         self.stats.last_response_id = transport_continuation_valid.then(|| response.id.clone());
+        let (requested_service_tier, reported_service_tier) =
+            if crate::sim::mutated(crate::sim::Mutation::TierLabelsReparsed) {
+                (
+                    Some(service_tier.as_str()),
+                    response.service_tier.map(ServiceTier::as_str),
+                )
+            } else {
+                (service_tiers.requested(), service_tiers.reported())
+            };
         self.events.emit(
             AgentEventKind::ModelCallCompleted,
             ModelCallCompleted {
@@ -509,6 +520,8 @@ impl ModelRun {
                 usage: response.usage.as_ref(),
                 hedge: response.hedge,
                 speed: service_tier.as_str(),
+                requested_service_tier,
+                reported_service_tier,
                 timing: ModelCallTiming::new(
                     replayed,
                     preparation_ns,

@@ -1577,6 +1577,10 @@ impl<'a> ResponseCreate<'a> {
         }
     }
 
+    pub(crate) fn service_tier(&self) -> Option<&str> {
+        self.template.service_tier()
+    }
+
     pub(crate) fn plan(&self) -> Result<Option<RequestPlan>, serde_json::Error> {
         let frame = serde_json::to_vec(self)?;
         let at = input_at(&frame)?;

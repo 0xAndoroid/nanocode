@@ -181,6 +181,11 @@ impl GenerationOutput {
     }
 }
 
+pub(crate) struct ReceivedGeneration {
+    pub(crate) output: GenerationOutput,
+    pub(crate) reported_service_tier: Option<Box<str>>,
+}
+
 pub struct CompactionOutput {
     pub id: String,
 
@@ -1133,7 +1138,7 @@ pub(crate) async fn receive<S>(
     stream: StreamContext<'_>,
     starts: &Starts,
     model_started_at: Option<Instant>,
-) -> Result<GenerationOutput, ResponsesServiceError>
+) -> Result<ReceivedGeneration, ResponsesServiceError>
 where
     S: ResponseEventSource,
 {
@@ -1497,7 +1502,8 @@ where
                 }
                 let code_calls = code_calls(&output_items);
                 let final_message = final_message(&output_items);
-                return Ok(GenerationOutput {
+                let reported_service_tier = response.service_tier.map(Box::<str>::from);
+                let output = GenerationOutput {
                     id: response.id,
                     reported_model: response.model,
                     status: response.status,
@@ -1516,10 +1522,13 @@ where
                         ..ResponseTiming::default()
                     },
                     hedge: HedgeOutcome::Unneeded,
-                    service_tier: response
-                        .service_tier
+                    service_tier: reported_service_tier
                         .as_deref()
                         .and_then(ServiceTier::from_reported),
+                };
+                return Ok(ReceivedGeneration {
+                    output,
+                    reported_service_tier,
                 });
             }
             StreamEvent::Failure | StreamEvent::Other => {}
@@ -2074,7 +2083,8 @@ mod tests {
         }
         send(r#"{"type":"response.completed","response":{"id":"r"}}"#, 3);
         drop(tx);
-        assert_eq!(run.now_or_never().unwrap().pipeline_stats.event_count, 3);
+        let received = run.now_or_never().unwrap();
+        assert_eq!(received.output.pipeline_stats.event_count, 3);
         assert!(events.try_recv().is_none());
     }
 

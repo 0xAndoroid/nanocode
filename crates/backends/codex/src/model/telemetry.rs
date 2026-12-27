@@ -70,6 +70,10 @@ pub(super) struct ModelCallCompleted<'a> {
     #[serde(skip_serializing_if = "HedgeOutcome::unneeded")]
     pub(super) hedge: HedgeOutcome,
     pub(super) speed: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) requested_service_tier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reported_service_tier: Option<&'a str>,
     pub(super) timing: ModelCallTiming,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub(super) tool_results: &'a [String],

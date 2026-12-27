@@ -15,6 +15,7 @@ pub use crate::client::openai::{
 #[doc(inline)]
 pub use attempt::{
     ResponsesAttempt, ResponsesAttemptKind, ResponsesOutput, ResponsesServiceResponse,
+    ServiceTierLabels,
 };
 #[doc(inline)]
 pub use call::{BoxError, Layer, Policy, Retry, Retrying, Service, ready};

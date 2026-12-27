@@ -75,6 +75,7 @@ pub enum CrossProviderParityMutation {
     CodexAnthropicFirstPartyRetarget,
     UnpricedAsZero,
     CodexServedTierIgnored,
+    CodexTierLabelsReparsed,
     ClaudeServedSpeedIgnored,
     CacheWriteDetailsDropped,
     CutCallKeepsResending,
@@ -98,6 +99,7 @@ impl CrossProviderParityMutation {
             "codex_anthropic_first_party_retarget" => Some(Self::CodexAnthropicFirstPartyRetarget),
             "unpriced_as_zero" => Some(Self::UnpricedAsZero),
             "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
+            "codex_tier_labels_reparsed" => Some(Self::CodexTierLabelsReparsed),
             "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
             "cache_write_details_dropped" => Some(Self::CacheWriteDetailsDropped),
             "cut_call_keeps_resending" => Some(Self::CutCallKeepsResending),
@@ -122,6 +124,7 @@ impl CrossProviderParityMutation {
             Self::CodexAnthropicFirstPartyRetarget => "codex_anthropic_first_party_retarget",
             Self::UnpricedAsZero => "unpriced_as_zero",
             Self::CodexServedTierIgnored => "codex_served_tier_ignored",
+            Self::CodexTierLabelsReparsed => "codex_tier_labels_reparsed",
             Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
             Self::CacheWriteDetailsDropped => "cache_write_details_dropped",
             Self::CutCallKeepsResending => "cut_call_keeps_resending",
@@ -144,6 +147,7 @@ impl CrossProviderParityMutation {
             "codex_anthropic_first_party_retarget",
             "unpriced_as_zero",
             "codex_served_tier_ignored",
+            "codex_tier_labels_reparsed",
             "claude_served_speed_ignored",
             "cache_write_details_dropped",
             "cut_call_keeps_resending",
@@ -3519,6 +3523,189 @@ async fn codex_pricing_turn(
         .ok_or("pricing probe lost reported tokens".to_owned())
 }
 
+const TIER_LABEL_MODEL: &str = "gpt-6-luna";
+
+#[derive(Clone, Copy)]
+enum TierReply {
+    Completed(Option<&'static str>),
+    Interrupted(Option<&'static str>),
+}
+
+impl TierReply {
+    const fn reported(self) -> Option<&'static str> {
+        match self {
+            Self::Completed(reported) | Self::Interrupted(reported) => reported,
+        }
+    }
+
+    fn sse(self, call: usize) -> String {
+        let id = format!("resp_tier_{call}");
+        let (ended, status, text) = match self {
+            Self::Completed(_) => ("response.completed", "completed", "done"),
+            Self::Interrupted(_) => ("response.incomplete", "incomplete", "partial"),
+        };
+        let item = json!({
+            "id": format!("msg_tier_{call}"), "type": "message", "role": "assistant",
+            "content": [{ "type": "output_text", "text": text }]
+        });
+        let mut response = json!({
+            "id": id, "model": TIER_LABEL_MODEL, "status": status,
+            "usage": { "input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100 },
+            "output": [item]
+        });
+        if let Self::Interrupted(_) = self {
+            response["incomplete_details"] = json!({ "reason": "interrupted" });
+        }
+        if let Some(reported) = self.reported() {
+            response["service_tier"] = json!(reported);
+        }
+        openai_sse(&[
+            json!({ "type": "response.created", "response": { "id": id, "model": TIER_LABEL_MODEL } }),
+            json!({ "type": "response.output_item.done", "item": item }),
+            json!({ "type": ended, "response": response }),
+        ])
+    }
+}
+
+struct TierLabelCase {
+    tier: nanocode::ServiceTier,
+    requested: Option<&'static str>,
+    replies: &'static [TierReply],
+}
+
+async fn check_codex_tier_labels(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    use TierReply::{Completed, Interrupted};
+    use nanocode::ServiceTier::{Fast, Standard};
+    let cases = [
+        TierLabelCase {
+            tier: Fast,
+            requested: Some("priority"),
+            replies: &[Completed(Some("default"))],
+        },
+        TierLabelCase {
+            tier: Fast,
+            requested: Some("priority"),
+            replies: &[Completed(Some("auto"))],
+        },
+        TierLabelCase {
+            tier: Fast,
+            requested: Some("priority"),
+            replies: &[Completed(None)],
+        },
+        TierLabelCase {
+            tier: Standard,
+            requested: None,
+            replies: &[Completed(Some("priority"))],
+        },
+        TierLabelCase {
+            tier: Standard,
+            requested: None,
+            replies: &[Completed(None)],
+        },
+        TierLabelCase {
+            tier: Fast,
+            requested: Some("priority"),
+            replies: &[Interrupted(Some("Default")), Completed(Some("priority"))],
+        },
+    ];
+    for TierLabelCase {
+        tier,
+        requested,
+        replies,
+    } in cases
+    {
+        let sender = Arc::new(ScriptedCodexSender::new(
+            replies
+                .iter()
+                .enumerate()
+                .map(|(call, reply)| reply.sse(call))
+                .collect(),
+        ));
+        let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+            .api_base_url("https://tiers.invalid/v1")
+            .raw_api_events(false)
+            .host_transport(ScriptedCodexHostTransport(Arc::clone(&sender)))
+            .transport(ResponsesTransport::Https)
+            .model(TIER_LABEL_MODEL.parse::<Model>()?)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let store = nanocode::session_store(SimSql::open(seed, clock).store())
+            .map_err(|error| error.to_string())?;
+        let runtime = Nanocode::builder(crate::context())
+            .runner_management(false)
+            .workspace(std::env::temp_dir())
+            .openai(CodexHarness::new(client).headless(true))
+            .durability(store)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let (agent, mut events) = runtime
+            .spawn()
+            .harness_model(ModelSelection::new(HarnessFamily::Codex, TIER_LABEL_MODEL))
+            .build()
+            .await
+            .map_err(|error| error.to_string())?;
+        if tier != Standard {
+            agent
+                .set_service_tier(tier)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let done = agent
+            .prompt(PromptRequest::new("Finish the tier label probe"))
+            .await
+            .map_err(|error| error.to_string())?
+            .result()
+            .await
+            .map_err(|error| error.to_string())?;
+        agent.shutdown().await.map_err(|error| error.to_string())?;
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| error.to_string())?;
+        if done.final_message() != "done" {
+            return Err(format!(
+                "tier label probe received {:?}",
+                done.final_message()
+            ));
+        }
+        let sent = sender.captured();
+        let completed = std::iter::from_fn(|| events.try_recv())
+            .filter(|event| event.kind == AgentEventKind::ModelCallCompleted)
+            .map(|event| event.decode_payload::<Value>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        if sent.len() != replies.len() || completed.len() != replies.len() {
+            return Err(format!(
+                "tier label probe {tier:?} sent {} requests and completed {} calls for {} replies",
+                sent.len(),
+                completed.len(),
+                replies.len()
+            ));
+        }
+        let requested = requested.map(Value::from);
+        for ((request, payload), reply) in sent.iter().zip(&completed).zip(replies) {
+            let body: Value = serde_json::from_str(&request.body)
+                .map_err(|error| format!("tier label probe request: {error}"))?;
+            let reported = reply.reported().map(Value::from);
+            let labels = [
+                ("requested_service_tier", body.get("service_tier")),
+                ("requested_service_tier", requested.as_ref()),
+                ("reported_service_tier", reported.as_ref()),
+            ];
+            for (field, expected) in labels {
+                if payload.get(field) != expected {
+                    return Err(format!(
+                        "{tier:?} request answered {:?}: model.call.completed {field} is {:?}, the wire carried {expected:?}",
+                        reply.reported(),
+                        payload.get(field)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 struct PricingCase {
     model: &'static str,
     reported: Option<f64>,
@@ -4180,6 +4367,9 @@ fn run_checks(
     if mutation == CrossProviderParityMutation::CodexServedTierIgnored {
         sim::mutate(Mutation::ServedTierIgnored);
     }
+    if mutation == CrossProviderParityMutation::CodexTierLabelsReparsed {
+        sim::mutate(Mutation::TierLabelsReparsed);
+    }
     if mutation == CrossProviderParityMutation::WithheldInputSilent {
         nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::WithheldInputSilent);
     }
@@ -4221,6 +4411,7 @@ fn run_checks_mutated(
                 check_withheld_tool_input(seed, &clock).await?;
                 check_eager_tool_turn(seed, &clock).await?;
                 check_codex_pricing(seed, &clock).await?;
+                check_codex_tier_labels(seed, &clock).await?;
                 check_chat_tool_boundary(seed, &clock).await?;
                 check_cut_call_resend(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;

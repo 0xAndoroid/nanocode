@@ -8,6 +8,7 @@ use super::ResponsesError;
 pub struct EncodedRequest {
     json: Arc<String>,
     responses_lite: bool,
+    service_tier: Option<Box<str>>,
     #[expect(
         dead_code,
         reason = "a WebSocket message holds its budget reservation until it is sent"
@@ -29,6 +30,7 @@ impl EncodedRequest {
             .map(|json| Self {
                 json: Arc::new(json),
                 responses_lite: false,
+                service_tier: None,
                 reservation: None,
             })
             .map_err(ResponsesError::EncodeRequest)
@@ -42,6 +44,7 @@ impl EncodedRequest {
             .map(|json| Self {
                 json: Arc::new(json),
                 responses_lite: request.responses_lite(),
+                service_tier: request.service_tier().map(Box::from),
                 reservation: None,
             })
             .map_err(ResponsesError::EncodeRequest)
@@ -55,6 +58,10 @@ impl EncodedRequest {
     #[must_use]
     pub const fn responses_lite(&self) -> bool {
         self.responses_lite
+    }
+
+    pub(crate) fn service_tier(&self) -> Option<&str> {
+        self.service_tier.as_deref()
     }
 
     #[must_use]
@@ -72,6 +79,7 @@ pub(crate) enum OutgoingRequest {
     Plan {
         plan: Arc<crate::client::responses::RequestPlan>,
         responses_lite: bool,
+        service_tier: Option<Box<str>>,
     },
 }
 
@@ -83,6 +91,7 @@ impl OutgoingRequest {
             Some(plan) => Ok(Self::Plan {
                 plan: Arc::new(plan),
                 responses_lite: request.responses_lite(),
+                service_tier: request.service_tier().map(Box::from),
             }),
             None => EncodedRequest::create(request).map(Self::Text),
         }
@@ -92,19 +101,22 @@ impl OutgoingRequest {
         self,
         reservation: nanocode_sync::Reservation,
     ) -> Result<EncodedRequest, ResponsesError> {
-        let (json, responses_lite) = match self {
-            Self::Text(encoded) => (encoded.json, encoded.responses_lite),
+        let (json, responses_lite, service_tier) = match self {
+            Self::Text(encoded) => (encoded.json, encoded.responses_lite, encoded.service_tier),
             Self::Plan {
                 plan,
                 responses_lite,
+                service_tier,
             } => (
                 Arc::new(plan.materialize().map_err(ResponsesError::EncodeRequest)?),
                 responses_lite,
+                service_tier,
             ),
         };
         Ok(EncodedRequest {
             json,
             responses_lite,
+            service_tier,
             reservation: Some(reservation),
         })
     }
@@ -120,6 +132,13 @@ impl OutgoingRequest {
         match self {
             Self::Text(encoded) => encoded.responses_lite(),
             Self::Plan { responses_lite, .. } => *responses_lite,
+        }
+    }
+
+    pub(crate) fn service_tier(&self) -> Option<&str> {
+        match self {
+            Self::Text(encoded) => encoded.service_tier(),
+            Self::Plan { service_tier, .. } => service_tier.as_deref(),
         }
     }
 

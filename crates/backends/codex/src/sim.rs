@@ -48,6 +48,7 @@ pub enum Mutation {
     LegacyRestoreSplicesLiveTools,
     ChildInheritsParentSessionCacheKey,
     ServedTierIgnored,
+    TierLabelsReparsed,
     ToolFileOmitted,
     InputFileUngated,
     EndAfterToolsKeepsSteers,

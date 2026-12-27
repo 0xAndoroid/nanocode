@@ -41,7 +41,8 @@ use crate::client::{
         ResponseHistory, ResponseItem, ToolDefinition, Usage,
     },
     tower::{
-        CodeCall, CodeCallKind, GenerationOutput as TurnResult, ResponsesOutput, STREAM_MAX_RETRIES,
+        CodeCall, CodeCallKind, GenerationOutput as TurnResult, ResponsesOutput,
+        STREAM_MAX_RETRIES, ServiceTierLabels,
     },
     transport::{ResponsesError, ResponsesTransport, TransportStats, TransportStatsSnapshot},
 };

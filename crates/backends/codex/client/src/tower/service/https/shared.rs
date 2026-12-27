@@ -11,7 +11,7 @@ use crate::client::{
     telemetry::{ApiEvent, ApiEventData, elapsed_ns},
     tower::{
         ResponsesAttempt, ResponsesAttemptKind, ResponsesOutput, ResponsesServiceError,
-        ResponsesServiceResponse,
+        ResponsesServiceResponse, ServiceTierLabels,
         service_error::FailurePhase,
         stream::{self, ResponseEventSource},
     },
@@ -210,6 +210,7 @@ async fn run_once(
         buffered,
         metadata,
         response_headers_ns,
+        requested_service_tier,
         mut response,
     } = opened;
     record_hedge(&span, hedge);
@@ -221,10 +222,14 @@ async fn run_once(
     connection.observe_turn_state(metadata.turn_state.as_deref());
     let send_duration_ns = elapsed_ns(send_started_at);
     span.record("request.send.duration_ns", send_duration_ns);
+    let mut service_tiers = ServiceTierLabels::default();
     let output = match request.kind {
         ResponsesAttemptKind::Generation => {
             let call_index = required_call_index(request).map_err(|error| (error, None))?;
-            let mut output = stream::receive(
+            let stream::ReceivedGeneration {
+                mut output,
+                reported_service_tier,
+            } = stream::receive(
                 &mut stream::Primed::new(buffered, &mut response),
                 request.freeform_calls(service.config.responses_gateway.as_deref()),
                 stream::StreamContext {
@@ -250,6 +255,10 @@ async fn run_once(
             output.timing.send_ns = Some(send_duration_ns);
             output.timing.response_headers_ns = response_headers_ns;
             output.hedge = hedge;
+            service_tiers = ServiceTierLabels {
+                requested: requested_service_tier,
+                reported: reported_service_tier,
+            };
             ResponsesOutput::Generation(output)
         }
         ResponsesAttemptKind::Compaction => {
@@ -294,6 +303,7 @@ async fn run_once(
         attempt: request.attempt,
         connection_generation: 0,
         server_reasoning_included: metadata.reasoning_included,
+        service_tiers,
     })
 }
 
@@ -338,6 +348,7 @@ struct Opened {
     buffered: VecDeque<ReceivedText>,
     metadata: HttpMetadata,
     response_headers_ns: Option<u64>,
+    requested_service_tier: Option<Box<str>>,
     response: ResponsesHttpStream,
 }
 
@@ -390,6 +401,9 @@ async fn open(
         buffered,
         metadata,
         response_headers_ns,
+        requested_service_tier: matches!(response, ResponsesHttpStream::Sse(_))
+            .then(|| encoded.service_tier().map(Box::from))
+            .flatten(),
         response,
     })
 }
