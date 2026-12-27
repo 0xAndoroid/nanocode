@@ -208,6 +208,9 @@ async fn two_tickets(stop: Stop) -> Result<(), String> {
         session.wire.hold_summary(1);
     }
     let turn = session.prompt(&tail, "mark-tail").await?;
+    if first.receipt().now_or_never().is_some() {
+        return Err("the first cut settled before the tail turn could install it".to_owned());
+    }
     let mut receipt = std::pin::pin!(first.receipt());
     let control = turn.control();
     let probe = Arc::new(Slot::default());

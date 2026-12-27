@@ -2616,7 +2616,7 @@ fn resumed_turn(seed: u64) -> Checked<u64> {
     })
 }
 
-fn resent_turn(seed: u64) -> Checked<u64> {
+fn resent_turn(seed: u64, reopen: bool) -> Checked<u64> {
     run(seed, "resent turn".to_owned(), |run| {
         let mut rng = Rng::derive(seed, "prepared_compaction resent turn");
         let wire = Wire::new(seed.is_multiple_of(2));
@@ -2624,6 +2624,12 @@ fn resent_turn(seed: u64) -> Checked<u64> {
         run.act("turns", async {
             let session = open(&wire, &medium, sonnet(), true).await?;
             session.turn("p0", "").await?;
+            let session = if reopen {
+                session.close().await?;
+                open(&wire, &medium, sonnet(), false).await?
+            } else {
+                session
+            };
             let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
             session.turn("p1", "").await?;
             let (release, resend) = (rng.below(12), rng.below(12));
@@ -2665,7 +2671,7 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 69] = [
+    let cases: [(&str, Checked<u64>); 70] = [
         ("reopened boundary", reopened_boundary(seed)),
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
@@ -2821,7 +2827,8 @@ pub(crate) fn run_checks(
         ),
         ("oversized rounds", oversized_rounds(seed)),
         ("resumed turn", resumed_turn(seed)),
-        ("resent turn", resent_turn(seed)),
+        ("resent turn", resent_turn(seed, false)),
+        ("resent turn after reopen", resent_turn(seed, true)),
         ("finished beside an install", finished_beside(seed)),
         ("transient fork", transient_fork(seed)),
         ("oversized fork", oversized_fork(seed)),
