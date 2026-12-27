@@ -26,6 +26,7 @@ mod mcp_config;
 mod models;
 mod naming;
 mod nvim;
+mod offline;
 mod opencode_console;
 mod opencode_go;
 mod openrouter;
@@ -300,6 +301,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     #[cfg(unix)]
     if let Some(code) = nanocode_process::read_outputs_if_requested() {
+        return code;
+    }
+    if let Some(code) = offline::supervise_if_requested() {
         return code;
     }
     let entered = std::time::Instant::now();

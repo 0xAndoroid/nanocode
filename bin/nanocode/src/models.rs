@@ -48,6 +48,15 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
         note: None,
         models: vec![(Route::Native, gemini, None)],
     });
+    groups.push(Group {
+        title: "Offline · local Metal inference".to_owned(),
+        note: None,
+        models: vec![(
+            Route::Offline,
+            crate::offline::model(),
+            Some("Qwen4-35B-A3B local".to_owned()),
+        )],
+    });
     if let Some(go) = clients.opencode_go_models() {
         let (models, note) = match go.group() {
             Ok(models) => (models, None),
