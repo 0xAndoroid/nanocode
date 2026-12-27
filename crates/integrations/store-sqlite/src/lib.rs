@@ -110,7 +110,7 @@ impl Synchronous {
     }
 }
 
-fn wal_frames(_wal: &Wal, frames: c_int) -> rusqlite::Result<()> {
+fn wal_frames(_wal: &mut Wal, frames: c_int) -> rusqlite::Result<()> {
     WAL_FRAMES.set(frames);
     WAL_COMMITS.set(WAL_COMMITS.get().wrapping_add(1));
     Ok(())
@@ -236,8 +236,8 @@ impl Sqlite {
         exclusive: bool,
     ) -> Result<Self, StoreError> {
         let fresh = !path.try_exists().map_err(io)?;
-        let connection = Connection::open(path).map_err(backend)?;
-        let current = configure_connection(&connection, fresh, synchronous, busy, exclusive)?;
+        let mut connection = Connection::open(path).map_err(backend)?;
+        let current = configure_connection(&mut connection, fresh, synchronous, busy, exclusive)?;
         let length = connection
             .limit(Limit::SQLITE_LIMIT_LENGTH)
             .map_err(backend)?;
@@ -343,7 +343,7 @@ impl Sqlite {
 }
 
 fn configure_connection(
-    connection: &Connection,
+    connection: &mut Connection,
     fresh: bool,
     synchronous: Synchronous,
     busy: Duration,
@@ -400,7 +400,7 @@ fn configure_connection(
         };
         settled(connection, &mut current, steady)?;
     }
-    connection.wal_hook(Some(wal_frames));
+    connection.wal_hook(Some(wal_frames)).map_err(backend)?;
     Ok(current)
 }
 
