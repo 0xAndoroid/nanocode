@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, ops::Range, process::ExitCode};
 
+use nanocode_agent_types::usage::{CostStatus, ReportedTurnUsage, TurnUsage};
 use nanocode_cost_fold::{
     Applied, CommitCost, Cost, CostError, CostEvent, Ledger, Placement, Step, Tokens,
     sim::{self as cost_sim, Mutation as CostRule},
@@ -32,14 +33,16 @@ pub enum CostMutation {
     RetriesCounted,
     RollupSkipsChild,
     OrphanSubagents,
+    CacheCountedTwice,
 }
 
 impl CostMutation {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::None,
         Self::RetriesCounted,
         Self::RollupSkipsChild,
         Self::OrphanSubagents,
+        Self::CacheCountedTwice,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -54,6 +57,7 @@ impl CostMutation {
             Self::RetriesCounted => "retries_counted",
             Self::RollupSkipsChild => "rollup_skips_child",
             Self::OrphanSubagents => "orphan_subagents",
+            Self::CacheCountedTwice => "cache_counted_twice",
         }
     }
 
@@ -72,6 +76,7 @@ impl CostMutation {
             Self::RetriesCounted => CostRule::RetriesCounted,
             Self::RollupSkipsChild => CostRule::RollupSkipsChild,
             Self::OrphanSubagents => CostRule::OrphanSubagents,
+            Self::CacheCountedTwice => CostRule::CacheCountedTwice,
         }
     }
 }
@@ -655,7 +660,51 @@ pub struct CostOutcome {
     shape: String,
 }
 
+fn check_reported_usage(seed: u64) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "reported_usage");
+    let output = rng.below(TOKENS_MAX);
+    let tokens = Tokens {
+        input: rng.below(TOKENS_MAX),
+        cache_read: rng.below(TOKENS_MAX),
+        cache_write: rng.below(TOKENS_MAX),
+        output,
+        reasoning: rng.below(output + 1),
+    };
+    let pi = nanocode_backend_pi::PiUsage {
+        input_tokens: tokens.input,
+        cached_input_tokens: tokens.cache_read,
+        cache_write_input_tokens: tokens.cache_write,
+        output_tokens: output,
+        reasoning_output_tokens: tokens.reasoning,
+    }
+    .to_turn_usage(None);
+    let inclusive = |total_tokens| {
+        TurnUsage::from_reported(ReportedTurnUsage {
+            input_tokens: tokens.input + tokens.cache_read + tokens.cache_write,
+            cached_input_tokens: tokens.cache_read,
+            cache_write_input_tokens: tokens.cache_write,
+            output_tokens: output,
+            reasoning_output_tokens: tokens.reasoning,
+            total_tokens,
+            estimated_cost: None,
+            cost_status: CostStatus::Other,
+        })
+    };
+    let expected = pi.total_tokens();
+    for usage in [pi, inclusive(expected), inclusive(0)] {
+        let step = Step::of("step", "agent", "turn", "model", &usage);
+        if step.tokens != tokens || step.tokens.total() != expected {
+            return Err(format!(
+                "cache_counted_twice: {:?} from {usage:?}, expected {tokens:?}",
+                step.tokens
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run(seed: u64, stats: &mut CostStats) -> Result<u64, String> {
+    check_reported_usage(seed)?;
     let mut rng = Rng::derive(seed, "cost");
     let world = generate(&mut rng);
     let log = schedule(&world, &mut rng);

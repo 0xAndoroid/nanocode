@@ -249,6 +249,8 @@ default_table='
 1 canary_executor_foreign_drive canary:40 --scenario executor --mutation foreign_drive
 1 canary_executor_unroused canary:40 --scenario executor --mutation unroused
 1 canary_executor_strands_blocked canary:40 --scenario executor --mutation strands_blocked
+2 cost pass --scenario cost
+1 canary_cost_cache_counted_twice canary:8 --scenario cost --mutation cache_counted_twice
 8 board pass --scenario board
 2 board_twice pass --scenario board --twice
 1 board_pinned_squatted_ids pass --scenario board --seed 1795147396000000556
