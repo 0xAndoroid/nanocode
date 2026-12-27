@@ -67,10 +67,11 @@ pub enum Mutation {
     MixedStartPinned,
     AbandonSkipped,
     AbandonUndrained,
+    RenderedLeavesExecuting,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 60] = [
+    pub const ALL: [Self; 61] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -131,6 +132,7 @@ impl Mutation {
         Self::MixedStartPinned,
         Self::AbandonSkipped,
         Self::AbandonUndrained,
+        Self::RenderedLeavesExecuting,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -195,6 +197,7 @@ impl Mutation {
             Self::MixedStartPinned => "gates_mixed_start_pinned",
             Self::AbandonSkipped => "gates_abandon_skipped",
             Self::AbandonUndrained => "gates_abandon_undrained",
+            Self::RenderedLeavesExecuting => "gates_rendered_leaves_executing",
         }
     }
 }

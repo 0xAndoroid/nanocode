@@ -360,6 +360,7 @@ default_table='
 1 canary_steer_carry_gates_native_uses_unreconciled canary:16 --scenario steer_carry --mutation gates_native_uses_unreconciled
 1 canary_steer_carry_gates_tool_table_dropped canary:8 --scenario steer_carry --mutation gates_tool_table_dropped
 1 canary_steer_carry_gates_steer_read_from_operations canary:4 --scenario steer_carry --mutation gates_steer_read_from_operations
+1 canary_steer_carry_gates_rendered_leaves_executing canary:4 --scenario steer_carry --mutation gates_rendered_leaves_executing
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_claude_python_only_offers_direct canary:8 --scenario steer_carry --mutation claude_python_only_offers_direct

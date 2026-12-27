@@ -166,10 +166,11 @@ pub enum CarryMutation {
     CodexNowKeepsOutput,
     CodexCutUnsettled,
     CodexCutUngated,
+    GatesRenderedLeavesExecuting,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 95] = [
+    const ALL: [Self; 96] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -265,6 +266,7 @@ impl CarryMutation {
         Self::CodexNowKeepsOutput,
         Self::CodexCutUnsettled,
         Self::CodexCutUngated,
+        Self::GatesRenderedLeavesExecuting,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -376,6 +378,7 @@ impl CarryMutation {
             Self::CodexNowKeepsOutput => "codex_now_keeps_output",
             Self::CodexCutUnsettled => "codex_cut_unsettled",
             Self::CodexCutUngated => "codex_cut_ungated",
+            Self::GatesRenderedLeavesExecuting => "gates_rendered_leaves_executing",
         }
     }
 
@@ -492,6 +495,7 @@ impl CarryMutation {
             | Self::CodexNowKeepsOutput
             | Self::CodexCutUnsettled
             | Self::CodexCutUngated
+            | Self::GatesRenderedLeavesExecuting
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::PythonOnlyNativeSearch
             | Self::PythonOnlyNoHint
@@ -518,6 +522,9 @@ impl CarryMutation {
             Self::GatesToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
             Self::GatesSteerReadFromOperations => {
                 nanocode_gates::sim::Mutation::SteerReadFromOperations
+            }
+            Self::GatesRenderedLeavesExecuting => {
+                nanocode_gates::sim::Mutation::RenderedLeavesExecuting
             }
             _ => nanocode_gates::sim::Mutation::None,
         }
@@ -1689,7 +1696,8 @@ async fn carry_turn(
         | CarryMutation::PiPythonOnlyNoImage
         | CarryMutation::AntigravityPythonOnlyStaleTools
         | CarryMutation::ClaudeCodeOnlyAnnouncesDirect
-        | CarryMutation::ClaudePythonOnlyOffersDirect => {
+        | CarryMutation::ClaudePythonOnlyOffersDirect
+        | CarryMutation::GatesRenderedLeavesExecuting => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {

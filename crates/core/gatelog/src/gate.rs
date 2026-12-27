@@ -1031,6 +1031,15 @@ impl Writer {
         self.resulted(call, block, status, view)
     }
 
+    pub fn rendered(&mut self, call: u64, block: u64) -> Result<(), WriterError> {
+        self.idle()?;
+        if !matches!(self.turn, Turn::Executing { .. }) {
+            return Err(WriterError::UnknownCall { call, block });
+        }
+        self.awaited(call, block)?;
+        self.finish_result()
+    }
+
     fn awaited(&mut self, call: u64, block: u64) -> Result<(), WriterError> {
         match &mut self.turn {
             Turn::Pending => {}
@@ -1072,6 +1081,10 @@ impl Writer {
             status,
             content,
         });
+        self.finish_result()
+    }
+
+    fn finish_result(&mut self) -> Result<(), WriterError> {
         let done = match &self.turn {
             Turn::Executing { waiting, .. } => waiting.is_empty(),
             Turn::Reconciling { unresolved, .. } => unresolved.is_empty(),
