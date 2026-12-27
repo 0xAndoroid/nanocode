@@ -1897,6 +1897,12 @@ fn derive_events(
                 ..
             },
         ) => {
+            if let Value::Inline(metadata) = &input.metadata
+                && serde_json::from_str::<Json>(metadata.get())
+                    .is_ok_and(|meta| meta["staged"] == true)
+            {
+                return Vec::new();
+            }
             let body = event_body(
                 "input.accepted",
                 &InputAcceptedPayload {

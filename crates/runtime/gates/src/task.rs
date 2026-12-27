@@ -254,8 +254,13 @@ impl GateTask {
     }
 
     pub async fn seen(&self, id: ClientId) -> Result<bool, GatesError> {
+        self.held_input(id, false).await
+    }
+
+    pub(crate) async fn held_input(&self, id: ClientId, steer: bool) -> Result<bool, GatesError> {
         owned!(self, |session| session.writer().map(|writer| {
-            writer.live().seen(&id)
+            (steer && writer.live().seen(&crate::input::proof_id(&id, true)))
+                || writer.live().seen(&id)
                 || writer
                     .pending()
                     .iter()
@@ -265,18 +270,7 @@ impl GateTask {
 
     pub(crate) async fn steer_read(&self, id: ClientId) -> Result<Option<bool>, GatesError> {
         owned!(self, |session| session.writer().map(|writer| {
-            let mut read = crate::open::SteerRead::new(id);
-            for entry in writer.live().iter() {
-                if let Some(answer) = read.feed(&entry.entry) {
-                    return answer;
-                }
-            }
-            for entry in writer.pending() {
-                if let Some(answer) = read.feed(entry) {
-                    return answer;
-                }
-            }
-            read.finish(writer.live().seen(&id))
+            crate::open::steer_status(writer.live(), writer.pending(), id)
         }))
     }
 

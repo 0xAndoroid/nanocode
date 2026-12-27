@@ -9,7 +9,7 @@ use nanocode_workspace_fs::{Manifest, Store};
 use crate::facts::{GateFactLog, GateFacts};
 use crate::roots::GateRoots;
 
-const ABANDONED: &str = "Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.";
+pub(crate) const ABANDONED: &str = "Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.";
 
 pub trait Tools: Send + Sync {
     fn effect(&self, tool: &str) -> EffectClass;

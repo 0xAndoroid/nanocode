@@ -742,6 +742,12 @@ impl Inner {
                     return Err(self.recover_failure(owner, id, error).await);
                 }
                 self.interrupt_calls(&mut state, &id).await?;
+                if self.facts_only()
+                    && turn.steered.load(Ordering::SeqCst) != 0
+                    && let Err(error) = self.sync_facts(&id, &state.contents).await
+                {
+                    return Err(self.recover_failure(owner, id, error).await);
+                }
                 let written = self
                     .write(&state, |payload| owner.cancel(id.clone(), Some(payload)))
                     .await?;
@@ -1310,6 +1316,21 @@ impl Inner {
                 );
             }
         }
+        if self.facts_only()
+            && let Some((steers, _)) = &guard.pending
+        {
+            for steer in steers {
+                if let Some(id) = &steer.id {
+                    self.fact_steer(
+                        &turn.id,
+                        id,
+                        steer.after.unwrap_or(state.progress.calls),
+                        &steer.prompt,
+                    )
+                    .await?;
+                }
+            }
+        }
         let (steers, notices) = guard.pending.take().unwrap_or_default();
         if !steers.is_empty() {
             self.config.nano.settle_preempt();
@@ -1371,11 +1392,6 @@ impl Inner {
         let Some(owner) = &self.config.durable else {
             return Ok(());
         };
-        for steer in steers {
-            if let Some(id) = &steer.id {
-                self.fact_steer(&turn.id, id, &steer.prompt).await?;
-            }
-        }
         let mut range: Option<(u32, u32)> = None;
         for steer in steers {
             let Some(index) = steer.index.filter(|_| steer.bound != Some(call)) else {

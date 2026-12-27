@@ -50,6 +50,41 @@ pub(crate) fn steer_id(message_id: &str) -> ClientId {
     client_id(InputClass::Steer, &[message_id.as_bytes()])
 }
 
+pub(crate) fn staged_id(steer: &ClientId, turn: &ClientId) -> ClientId {
+    client_id(InputClass::Steer, &[b"staged", steer, turn])
+}
+
+pub(crate) fn readmission_id(steer: &ClientId, turn: &ClientId) -> ClientId {
+    client_id(InputClass::Steer, &[b"readmission", steer, turn])
+}
+
+pub(crate) fn proof_id(steer: &ClientId, delivered: bool) -> ClientId {
+    client_id(
+        InputClass::Steer,
+        &[b"receipt", steer, &[u8::from(delivered)]],
+    )
+}
+
+pub(crate) fn awaiting_id(placement: &ClientId) -> ClientId {
+    client_id(InputClass::Steer, &[b"awaiting-answer", placement])
+}
+
+pub(crate) fn steer_key(bytes: &[u8]) -> Result<Option<ClientId>, String> {
+    let mut reader = Reader { bytes, at: 0 };
+    reader.text_slice()?;
+    reader.skip_maybe()?;
+    reader.var()?;
+    Ok(reader.maybe()?.as_deref().map(steer_id))
+}
+
+fn staged(metadata: &RawValue) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Stage {
+        staged: bool,
+    }
+    serde_json::from_str::<Stage>(metadata.get()).is_ok_and(|stage| stage.staged)
+}
+
 pub(crate) fn keyed_id(kind: &InputKind) -> Option<ClientId> {
     match kind {
         InputKind::Steer {
@@ -81,11 +116,20 @@ pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
         InputKind::Steer { message_id } => {
             put_maybe(&mut bytes, message_id.as_deref());
             match message_id {
-                Some(message) if nanocode_durability_core::pending_after(&input.metadata).is_some() => (
+                Some(message) if staged(&input.metadata) => (
                     InputClass::Steer,
-                    client_id(InputClass::Steer, &[message.as_bytes(), PENDING]),
+                    staged_id(&steer_id(message), &prompt_id(&input.turn)),
                     true,
                 ),
+                Some(message)
+                    if nanocode_durability_core::pending_after(&input.metadata).is_some() =>
+                {
+                    (
+                        InputClass::Steer,
+                        client_id(InputClass::Steer, &[message.as_bytes(), PENDING]),
+                        true,
+                    )
+                }
                 Some(message) => (
                     InputClass::Steer,
                     client_id(InputClass::Steer, &[message.as_bytes()]),

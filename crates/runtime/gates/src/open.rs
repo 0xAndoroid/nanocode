@@ -1239,58 +1239,114 @@ pub(crate) async fn steer_read(
     let live = resume
         .finish(head)
         .map_err(|error| GatesError::Facts(error.to_string()))?;
-    let mut read = SteerRead::new(steer);
-    for entry in live.iter() {
-        if let Some(answer) = read.feed(&entry.entry) {
-            return Ok(answer);
-        }
-    }
-    Ok(read.finish(live.seen(&steer)))
+    Ok(steer_status(&live, &[], steer))
 }
 
-pub(crate) struct SteerRead {
-    steer: ClientId,
-    held: bool,
-    open: bool,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Occurrence {
+    #[default]
+    Absent,
+    Staged,
+    Held,
+    Placed,
 }
 
-impl SteerRead {
-    pub(crate) const fn new(steer: ClientId) -> Self {
-        Self {
-            steer,
-            held: false,
-            open: false,
+pub(crate) enum Settlement {
+    Delivered,
+    Withdrawn,
+    Awaiting,
+    Unanswered,
+}
+
+impl Occurrence {
+    pub(crate) fn admit(&mut self, steer: &ClientId, prompt: Option<&ClientId>, id: &ClientId) {
+        if *self == Self::Staged
+            && prompt
+                .is_some_and(|turn| id == steer || *id == crate::input::readmission_id(steer, turn))
+        {
+            *self = Self::Placed;
+        } else if id == steer {
+            *self = Self::Held;
+        } else if *self == Self::Absent
+            && prompt.is_some_and(|turn| *id == crate::input::staged_id(steer, turn))
+        {
+            *self = Self::Staged;
         }
     }
 
-    pub(crate) fn feed(&mut self, entry: &Entry) -> Option<Option<bool>> {
-        match entry {
+    pub(crate) const fn settle(self, entry: &Entry) -> Option<Settlement> {
+        match (self, entry) {
+            (
+                Self::Held | Self::Placed,
+                Entry::Output { .. } | Entry::Close(Outcome::Completed),
+            )
+            | (Self::Placed, Entry::Close(Outcome::Cancelled)) => Some(Settlement::Delivered),
+            (Self::Held, Entry::Close(Outcome::Cancelled)) => Some(Settlement::Withdrawn),
+            (Self::Placed, Entry::Close(_)) => Some(Settlement::Awaiting),
+            (Self::Held, Entry::Close(_)) => Some(Settlement::Unanswered),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn steer_status(live: &LiveContext, pending: &[Entry], steer: ClientId) -> Option<bool> {
+    let placement = crate::input::proof_id(&steer, true);
+    let mut awaiting = live.seen(&crate::input::awaiting_id(&placement));
+    if !awaiting && live.seen(&placement) {
+        return Some(true);
+    }
+    let mut unread = live.seen(&crate::input::proof_id(&steer, false));
+    let mut occurrence = Occurrence::Absent;
+    let mut prompt = None;
+    let mut open = false;
+    let mut delivered = |item: &Entry| {
+        match item {
             Entry::Input {
                 class: InputClass::Steer,
                 id,
                 ..
-            } if *id == self.steer => self.held = true,
+            } => occurrence.admit(&steer, prompt.as_ref(), id),
             Entry::Input {
-                class: InputClass::Prompt | InputClass::Harness,
+                class: InputClass::Prompt,
+                id,
                 ..
-            } => self.open = true,
-            Entry::Output { .. } if self.held => return Some(Some(true)),
-            Entry::Close(outcome) if self.held => {
-                return Some(Some(*outcome == Outcome::Completed));
+            } => {
+                prompt = Some(*id);
+                open = true;
             }
-            Entry::Close(_) => self.open = false,
-            _ => {}
+            Entry::Input {
+                class: InputClass::Harness,
+                ..
+            } => open = true,
+            entry => {
+                if awaiting && matches!(entry, Entry::Output { .. }) {
+                    return true;
+                }
+                match occurrence.settle(entry) {
+                    Some(Settlement::Awaiting) => awaiting = true,
+                    Some(Settlement::Delivered) => return true,
+                    Some(Settlement::Withdrawn | Settlement::Unanswered) => unread = true,
+                    None => {}
+                }
+                if matches!(entry, Entry::Close(_)) {
+                    occurrence = Occurrence::Absent;
+                    open = false;
+                    prompt = None;
+                }
+            }
         }
-        None
+        false
+    };
+    if live.iter().any(|item| delivered(&item.entry)) || pending.iter().any(delivered) {
+        return Some(true);
     }
-
-    pub(crate) fn finish(self, seen: bool) -> Option<bool> {
-        let open = self.open && !crate::sim::mutated(crate::sim::Mutation::SteerOpenUnread);
-        if self.held || (open && !seen) {
-            return None;
-        }
-        Some(seen)
+    let seen = live.seen(&steer);
+    if occurrence != Occurrence::Absent
+        || (open && !seen && !crate::sim::mutated(crate::sim::Mutation::SteerOpenUnread))
+    {
+        return None;
     }
+    Some(seen && !unread && !awaiting)
 }
 
 fn decompress_chunks(

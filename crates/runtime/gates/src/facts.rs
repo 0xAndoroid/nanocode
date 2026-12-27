@@ -918,7 +918,25 @@ impl GateSession {
                         self.facts.clear_latest_round();
                     }
                 }
-                let framed = framed(&input, self.facts.unkeyed);
+                let mut framed = framed(&input, self.facts.unkeyed);
+                if let InputKind::Steer {
+                    message_id: Some(message),
+                } = &input.kind
+                    && framed.id == crate::input::steer_id(message)
+                    && self.writer()?.live().seen(&framed.id)
+                {
+                    let turn = crate::input::prompt_id(&input.turn);
+                    let staged = crate::input::staged_id(&framed.id, &turn);
+                    let writer = self.writer()?;
+                    if writer.live().seen(&staged)
+                        || writer
+                            .pending()
+                            .iter()
+                            .any(|entry| matches!(entry, Entry::Input { id, .. } if *id == staged))
+                    {
+                        framed.id = crate::input::readmission_id(&framed.id, &turn);
+                    }
+                }
                 if !framed.keyed {
                     self.facts.unkeyed += 1;
                 }
@@ -1045,6 +1063,33 @@ impl GateSession {
                     return Ok(());
                 }
                 if !crate::sim::mutated(crate::sim::Mutation::CancelLeavesExecuting) {
+                    if outcome == FactOutcome::Failed
+                        && self.facts.turn == turn
+                        && let nanocode_gatelog::Turn::Executing { waiting, .. } =
+                            self.writer()?.turn()
+                    {
+                        for call in waiting.clone() {
+                            let id = self
+                                .facts
+                                .id_of(call.call, call.block)
+                                .ok_or_else(|| {
+                                    GatesError::Facts(format!(
+                                        "missing call ID for {}:{}",
+                                        call.call, call.block
+                                    ))
+                                })?
+                                .to_owned();
+                            self.abandon_call(
+                                &id,
+                                extract,
+                                keys,
+                                crate::effects::ABANDONED.to_owned(),
+                            )?
+                            .ok_or_else(|| {
+                                GatesError::Facts(format!("missing gate key for {id}"))
+                            })?;
+                        }
+                    }
                     let waiting: Vec<(u64, u64)> = match self.writer()?.turn() {
                         nanocode_gatelog::Turn::Executing { waiting, .. } => {
                             let close_unsettled =
@@ -2195,7 +2240,7 @@ impl GateSession {
             seq,
             summary: touch.map(|(turn, prompt)| turn.committed(prompt, index::Delivery::Deferred)),
         };
-        Ok((receipt, next - 1))
+        Ok((receipt, self.log.last))
     }
 
     fn compaction(&self, fact: &StoredFact, extract: &dyn Extract) -> bool {
@@ -2644,10 +2689,8 @@ impl GateFactLog {
         else {
             return Ok(false);
         };
-        self.task()
-            .await
-            .map_err(stored)?
-            .seen(id)
+        let task = self.task().await.map_err(stored)?;
+        task.held_input(id, matches!(input, InputKind::Steer { .. }))
             .await
             .map_err(stored)
     }

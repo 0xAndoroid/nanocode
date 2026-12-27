@@ -76,6 +76,8 @@ pub struct Compaction {
     call: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     placed_steers: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawn: BTreeMap<String, (String, u64)>,
 }
 
 impl Compaction {
@@ -93,6 +95,16 @@ impl Compaction {
             turn,
             call,
             placed_steers,
+            withdrawn: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn retain_withdrawn(&mut self, fold: &AntigravityFold, window: Option<u64>) {
+        for (id, steer) in &fold.steers {
+            if steer.withdrawn && window.is_none_or(|turns| steer.age < turns) {
+                self.withdrawn
+                    .insert(id.clone(), (steer.input.clone(), steer.age));
+            }
         }
     }
 }
@@ -212,6 +224,10 @@ struct Steer {
     placed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     withdrawn: bool,
+    #[serde(default)]
+    age: u64,
+    #[serde(default)]
+    admitted: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,7 +465,8 @@ fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
         .filter(|content| content.role == "user")
         .flat_map(|content| content.parts.iter())
         .filter_map(|part| part.text.as_deref())
-        .filter_map(crate::durability::requested_text)
+        .filter_map(crate::prompts::request_text)
+        .map(str::to_owned)
 }
 
 impl DurableFold for AntigravityFold {
@@ -469,11 +486,15 @@ impl DurableFold for AntigravityFold {
                 turn,
                 status: TurnStatus::Finished { outcome, .. },
             }) => {
-                if outcome == nanocode_durability::facts::Outcome::Cancelled {
-                    for steer in self.steers.values_mut() {
-                        if !steer.placed && steer.turn.as_deref() == Some(turn.as_str()) {
-                            steer.withdrawn = true;
-                        }
+                for steer in self.steers.values_mut() {
+                    if outcome == nanocode_durability::facts::Outcome::Cancelled
+                        && !steer.placed
+                        && steer.turn.as_deref() == Some(turn.as_str())
+                    {
+                        steer.withdrawn = true;
+                    }
+                    if steer.withdrawn || steer.placed {
+                        steer.age += 1;
                     }
                 }
                 if self
@@ -526,10 +547,11 @@ impl AntigravityFold {
         self.open.as_deref()
     }
 
-    pub(crate) fn placed_steers(&self) -> Vec<String> {
+    pub(crate) fn placed_steers(&self, window: Option<u64>) -> Vec<String> {
         self.steers
             .iter()
-            .filter_map(|(id, steer)| steer.placed.then(|| id.clone()))
+            .filter(|(_, steer)| steer.placed && window.is_none_or(|turns| steer.age < turns))
+            .map(|(id, _)| id.clone())
             .collect()
     }
 
@@ -802,19 +824,14 @@ impl AntigravityFold {
                 {
                     let text = crate::driver::prompt_text(&prompt.instruction);
                     let revision = prompt.instruction_revision();
-                    let placed = requested(&self.contents).any(|held| held == text);
-                    if placed
-                        && let Some(revision) = revision
-                        && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
-                    {
-                        self.instruction_revision = Some(revision);
-                    }
                     self.steers.insert(
                         message_id.clone(),
                         Steer {
                             input: input.value.get().to_owned(),
-                            placed,
+                            placed: false,
                             withdrawn: false,
+                            age: 0,
+                            admitted: seq,
                             turn: Some(input.turn.clone()),
                             text,
                             revision,
@@ -880,27 +897,58 @@ impl AntigravityFold {
                 ));
             }
         };
+        let previous = self.before_placement();
         let request = crate::prompts::user_request(&text, time, settings.as_deref());
         self.contents.extend(before.iter().cloned());
         self.contents.push(Content::user(vec![Part::text(request)]));
         self.contents.extend(after.iter().cloned());
-        self.place();
+        self.place(previous);
         Ok(())
     }
 
-    fn place(&mut self) {
-        if self.steers.values().all(|steer| steer.placed) {
-            return;
+    fn before_placement(&self) -> Option<usize> {
+        self.steers
+            .values()
+            .any(|steer| !steer.placed && !steer.withdrawn)
+            .then(|| requested(&self.contents).count())
+    }
+
+    fn placements(&self, previous: Option<usize>, contents: &[Content]) -> Vec<String> {
+        let Some(previous) = previous else {
+            return Vec::new();
+        };
+        let mut added = requested(contents).skip(previous).collect::<Vec<_>>();
+        let mut pending = self
+            .steers
+            .iter()
+            .filter(|(_, steer)| !steer.placed && !steer.withdrawn)
+            .collect::<Vec<_>>();
+        pending.sort_unstable_by_key(|(_, steer)| steer.admitted);
+        let mut ids = Vec::new();
+        for (id, steer) in pending {
+            if let Some(at) = added.iter().position(|text| text == &steer.text) {
+                added.swap_remove(at);
+                ids.push(id.clone());
+            }
         }
-        let held = requested(&self.contents).collect::<BTreeSet<_>>();
-        for steer in self.steers.values_mut() {
-            if !steer.placed && held.contains(&steer.text) {
-                steer.placed = true;
-                if let Some(revision) = steer.revision
-                    && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
-                {
-                    self.instruction_revision = Some(revision);
-                }
+        ids
+    }
+
+    pub(crate) fn placing(&self, contents: &[Content]) -> Vec<(String, String)> {
+        self.placements(self.before_placement(), contents)
+            .into_iter()
+            .map(|id| (id.clone(), self.steers[&id].input.clone()))
+            .collect()
+    }
+
+    fn place(&mut self, previous: Option<usize>) {
+        for id in self.placements(previous, &self.contents) {
+            let steer = self.steers.get_mut(&id).expect("matched steer");
+            steer.placed = true;
+            if let Some(revision) = steer.revision
+                && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
+            {
+                self.instruction_revision = Some(revision);
             }
         }
     }
@@ -945,11 +993,27 @@ impl AntigravityFold {
             self.open = Some(turn);
         }
         self.prompted = None;
-        for (id, steer) in &mut self.steers {
-            if compaction.placed_steers.contains(id) || compaction.requests.contains(&steer.text) {
-                steer.placed = true;
-                steer.withdrawn = false;
+        self.steers.retain(|id, steer| {
+            if steer.withdrawn {
+                return false;
             }
+            if compaction.placed_steers.contains(id) {
+                steer.placed = true;
+                return true;
+            }
+            !steer.placed
+        });
+        for (id, (input, age)) in compaction.withdrawn {
+            self.steers.entry(id).or_insert(Steer {
+                input,
+                age,
+                admitted: seq,
+                placed: false,
+                withdrawn: true,
+                turn: None,
+                text: String::new(),
+                revision: None,
+            });
         }
         self.requests = compaction.requests;
         Ok(true)
@@ -1141,8 +1205,9 @@ impl AntigravityFold {
                         "antigravity contents arrived inside a tool round",
                     ));
                 }
+                let previous = self.before_placement();
                 self.contents.extend(contents.iter().cloned());
-                self.place();
+                self.place(previous);
                 Ok(())
             }
             AntigravityDecision::Splice {
@@ -1151,11 +1216,12 @@ impl AntigravityFold {
                 contents,
                 context_step,
             } => {
+                let previous = self.before_placement();
                 self.splice(seq, *from, *to, contents)?;
                 if let Some(step) = context_step {
                     self.counters.get_or_insert_default().context_step = *step;
                 }
-                self.place();
+                self.place(previous);
                 Ok(())
             }
             AntigravityDecision::Settings {
@@ -1181,9 +1247,10 @@ impl AntigravityFold {
                 reminder,
                 after,
             } => {
+                let previous = self.before_placement();
                 self.appended(seq, prefix.as_ref(), text, *reminder)?;
                 self.contents.extend(after.iter().cloned());
-                self.place();
+                self.place(previous);
                 Ok(())
             }
             AntigravityDecision::Compacting(compaction) => self.replace(
@@ -1287,9 +1354,7 @@ mod tests {
     #[test]
     fn cancelled_turn_withdraws_unplaced_steer_and_keeps_placed_steer() {
         let mut fold = AntigravityFold::default();
-        let prompt = serde_json::value::to_raw_value(&Prompt::new("unread steer")).expect("prompt");
-        let placed_prompt =
-            serde_json::value::to_raw_value(&Prompt::new("placed steer")).expect("prompt");
+        let prompt = serde_json::value::to_raw_value(&Prompt::new("placed steer")).expect("prompt");
         let null = serde_json::value::to_raw_value(&serde_json::Value::Null).expect("null");
         fold.contents.push(Content::user(vec![Part::text(
             crate::prompts::user_request("placed steer", "2026-12-25", None),
@@ -1301,7 +1366,7 @@ mod tests {
                 kind: InputKind::Steer {
                     message_id: Some("steer-placed".to_owned()),
                 },
-                value: placed_prompt.as_ref(),
+                value: prompt.as_ref(),
                 metadata: null.as_ref(),
                 hand: None,
                 first: None,
@@ -1310,8 +1375,10 @@ mod tests {
             }),
         )
         .expect("placed steer");
+        fold.backend(2, &AntigravityDecision::Contents(fold.contents.clone()))
+            .expect("new occurrence of the placed steer");
         fold.apply(
-            2,
+            3,
             Fact::Input(Input {
                 turn: "turn-1".to_owned(),
                 kind: InputKind::Steer {
@@ -1328,12 +1395,12 @@ mod tests {
         .expect("unread steer");
         fold.open = Some("turn-1".to_owned());
         fold.apply(
-            3,
+            4,
             Fact::Marker(Marker::Status {
                 turn: "turn-1".to_owned(),
                 status: TurnStatus::Finished {
                     outcome: Outcome::Cancelled,
-                    last: 2,
+                    last: 3,
                     result: null,
                     cost_usd: None,
                 },

@@ -206,21 +206,27 @@ impl AgentRuntime {
             return Ok(false);
         }
         let reopened = agent.reopen_unanswered().await?;
-        let Some(turns) = self.gate_turns(agent.session_id()).await? else {
+        let Some(mut turns) = self.gate_turns(agent.session_id()).await? else {
             return Ok(reopened);
         };
         agent.leave_interrupted_turns_to_host();
-        let rejected = turns.log().facts().rejected_input().is_some();
-        if rejected {
+        let stopped = || {
+            agent.is_stopped()
+                && !crate::gate_log::sim::mutated(
+                    crate::gate_log::sim::Mutation::StoppedAgentUnhealed,
+                )
+        };
+        let recover = turns.log().facts().rejected_input().is_some() || stopped();
+        if recover {
             agent.reopen().await?;
+            let Some(refreshed) = self.gate_turns(agent.session_id()).await? else {
+                return Ok(true);
+            };
+            turns = refreshed;
         }
-        let stopped = agent.is_stopped()
-            && !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::StoppedAgentUnhealed);
         let pending = TurnLog::pending(turns.log()).await.map_err(gate_error)?;
         let mut left = false;
-        if !stopped
-            && !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::RefusedPromptKept)
-        {
+        if !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::RefusedPromptKept) {
             for turn in &pending {
                 if turn.request_id != request_id && turn.state != TurnState::Running {
                     left |= agent.unfinished_request(&turn.request_id).await?;
@@ -234,15 +240,11 @@ impl AgentRuntime {
                 left = true;
             }
         }
-        let stopped = stopped
-            || (agent.is_stopped()
-                && !crate::gate_log::sim::mutated(
-                    crate::gate_log::sim::Mutation::StoppedAgentUnhealed,
-                ));
-        if left || stopped {
+        let refresh = left || stopped();
+        if refresh {
             agent.reopen().await?;
         }
-        Ok(reopened || rejected || left || stopped)
+        Ok(reopened || recover || refresh)
     }
 
     async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {

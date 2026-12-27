@@ -26,6 +26,26 @@ fn raw(value: &impl Serialize) -> Result<Box<RawValue>> {
         .map_err(|error| policy(format!("an antigravity fact does not encode: {error}")))
 }
 
+const fn steer_input(
+    turn: String,
+    id: String,
+    value: Box<RawValue>,
+    metadata: Box<RawValue>,
+) -> OwnedFact<AntigravityDecision> {
+    Fact::Input(Input {
+        turn,
+        kind: InputKind::Steer {
+            message_id: Some(id),
+        },
+        value,
+        metadata,
+        hand: None,
+        first: None,
+        session_id: None,
+        item_id: None,
+    })
+}
+
 fn decided(
     facts: &AntigravityFacts,
     turn: &str,
@@ -397,14 +417,33 @@ impl Inner {
         let only = facts.keeps_only_facts();
         let turn = turn.to_owned();
         facts
-            .commit_with(Arc::new(move |fold| {
+            .commit_batch_with(move |fold| {
                 let prompt = fold.prompted(&turn).filter(|_| only);
-                decision((fold.contents(), prompt), &sent, fold.ready())
-                    .and_then(|now| now.map(|now| decided_by(only, &turn, now)).transpose())
-                    .map_err(|error| FoldError::Encode(error.to_string()))
-            }))
+                let Some(now) = decision((fold.contents(), prompt), &sent, fold.ready())
+                    .map_err(|error| FoldError::Encode(error.to_string()))?
+                else {
+                    return Ok(Vec::new());
+                };
+                let mut batch = Vec::new();
+                if only {
+                    for (id, input) in fold.placing(&sent) {
+                        let value = RawValue::from_string(input)
+                            .map_err(|error| FoldError::Encode(error.to_string()))?;
+                        batch.push(steer_input(
+                            turn.clone(),
+                            id,
+                            value,
+                            RawValue::NULL.to_owned(),
+                        ));
+                    }
+                }
+                batch.push(
+                    decided_by(only, &turn, now)
+                        .map_err(|error| FoldError::Encode(error.to_string()))?,
+                );
+                Ok(batch)
+            })
             .await
-            .map(drop)
     }
 
     pub(crate) async fn fact_summary(
@@ -437,16 +476,18 @@ impl Inner {
         let settings = (self.config.model.clone(), self.thinking());
         let fast_mode = self.fast_mode();
         let turn = turn.to_owned();
+        let window = facts.resend_turns;
         facts
-            .compaction(move |fold| {
+            .commit_batch_with(move |fold| {
                 let call = within.then(|| fold.answered_call(&turn)).flatten();
-                let compaction = Compaction::new(
+                let mut compaction = Compaction::new(
                     requests.clone(),
                     settings.clone(),
                     fast_mode,
                     (within.then(|| turn.clone()), call),
-                    fold.placed_steers(),
+                    fold.placed_steers(window),
                 );
+                compaction.retain_withdrawn(fold, window);
                 let decision = match &tail {
                     Some(tail) => AntigravityDecision::CompactingTail(Box::new(
                         crate::fold::TailCompaction::new(compaction, tail.clone()),
@@ -558,6 +599,7 @@ impl Inner {
         &self,
         turn: &str,
         message_id: &str,
+        after: u32,
         prompt: &nanocode_agent_core::input::Prompt,
     ) -> Result<()> {
         let Some(facts) = self
@@ -568,31 +610,31 @@ impl Inner {
         else {
             return Ok(());
         };
-        if crate::sim::mutated(crate::sim::Mutation::FactsSteerUnwritten)
-            || matches!(
-                crate::steers::held(facts, message_id).await?,
-                Some(
-                    crate::steers::Held::Placed(_)
-                        | crate::steers::Held::Unplaced(_)
-                        | crate::steers::Held::Seen
-                )
-            )
-        {
+        if crate::sim::mutated(crate::sim::Mutation::FactsSteerUnwritten) {
             return Ok(());
         }
-        let fact = Fact::Input(Input {
-            turn: turn.to_owned(),
-            kind: InputKind::Steer {
-                message_id: Some(message_id.to_owned()),
-            },
-            value: raw(prompt)?,
-            metadata: raw(&Value::Null)?,
-            hand: None,
-            first: None,
-            session_id: None,
-            item_id: None,
-        });
-        facts.commit(fact).await.map(drop)
+        if matches!(
+            crate::steers::held(facts, message_id).await?,
+            Some(crate::steers::Held::Seen)
+        ) {
+            return Ok(());
+        }
+        let message_id = message_id.to_owned();
+        let turn = turn.to_owned();
+        let value = raw(prompt)?;
+        let metadata = raw(&json!({"staged": true,"accepted_after_model_call_index": after}))?;
+        facts
+            .commit_with(Arc::new(move |fold| match fold.steer(&message_id) {
+                None | Some(crate::fold::SteerReceipt::Withdrawn(_)) => Ok(Some(steer_input(
+                    turn.clone(),
+                    message_id.clone(),
+                    value.clone(),
+                    metadata.clone(),
+                ))),
+                Some(_) => Ok(None),
+            }))
+            .await
+            .map(drop)
     }
 
     pub(crate) async fn fact_model(

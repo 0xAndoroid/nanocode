@@ -26,6 +26,7 @@ pub(crate) type Decide = Arc<
 pub struct AntigravityFacts {
     jobs: mpsc::UnboundedSender<Job>,
     only: bool,
+    pub(crate) resend_turns: Option<u64>,
     reconciles: bool,
 }
 
@@ -189,6 +190,7 @@ impl AntigravityFacts {
     #[doc(hidden)]
     pub async fn open(log: Arc<dyn FactLog>, only: bool) -> Result<Self> {
         let reconciles = log.reconciles();
+        let resend_turns = log.resend_turns();
         let folded = fold_facts::<AntigravityFold>(&*log)
             .await
             .map_err(store_error)?;
@@ -199,6 +201,7 @@ impl AntigravityFacts {
         Ok(Self {
             jobs,
             only,
+            resend_turns,
             reconciles,
         })
     }
@@ -251,7 +254,7 @@ impl AntigravityFacts {
         replied.await.map_err(|_| stopped())
     }
 
-    pub(crate) async fn compaction(
+    pub(crate) async fn commit_batch_with(
         &self,
         build: impl Fn(
             &AntigravityFold,

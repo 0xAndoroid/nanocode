@@ -166,7 +166,7 @@ pub fn compaction_decision_for_sim(
         ),
         fold.fast_mode(),
         (turn, call),
-        fold.placed_steers(),
+        fold.placed_steers(None),
     ))
 }
 

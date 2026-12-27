@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use nanocode_gatelog::{ClientId, Committed, Content, Entry, Hash, InputClass, Turn, ValueKind};
 use serde_json::value::RawValue;
 
@@ -58,6 +60,92 @@ impl GateSession {
         Ok(ids)
     }
 
+    async fn receipt_window(&self) -> Result<Vec<(u64, ClientId)>, GatesError> {
+        use crate::input::{awaiting_id, proof_id, steer_key};
+        use crate::open::{Occurrence, Settlement};
+
+        let writer = self.writer()?;
+        let mut active = BTreeMap::<ClientId, Occurrence>::new();
+        let mut outcomes = BTreeMap::new();
+        let mut awaiting = BTreeMap::new();
+        let mut replaced = std::collections::BTreeSet::new();
+        let mut prompt = None;
+        for live in writer.live().iter() {
+            match &live.entry {
+                Entry::Input {
+                    class: InputClass::Prompt,
+                    id,
+                    ..
+                } => prompt = Some(*id),
+                Entry::Input {
+                    class: InputClass::Steer,
+                    id,
+                    content,
+                } => {
+                    let bytes = self.bytes(content).await?;
+                    if let Some(key) = steer_key(&bytes).map_err(GatesError::Facts)? {
+                        active
+                            .entry(key)
+                            .or_default()
+                            .admit(&key, prompt.as_ref(), id);
+                    }
+                }
+                Entry::Seen(ids) => {
+                    for &(turn, id) in ids {
+                        if writer.live().seen(&awaiting_id(&id)) {
+                            awaiting.insert(id, turn);
+                        }
+                    }
+                }
+                Entry::Output { .. } | Entry::Close(_) => {
+                    let closed = matches!(live.entry, Entry::Close(_));
+                    if !closed {
+                        for (placement, _) in std::mem::take(&mut awaiting) {
+                            replaced.insert(awaiting_id(&placement));
+                            outcomes.insert(placement, live.turn);
+                        }
+                    }
+                    active.retain(|key, occurrence| {
+                        match occurrence.settle(&live.entry) {
+                            Some(Settlement::Delivered) => {
+                                replaced.insert(proof_id(key, false));
+                                outcomes.insert(proof_id(key, true), live.turn);
+                            }
+                            Some(Settlement::Withdrawn) => {
+                                outcomes.insert(proof_id(key, false), live.turn);
+                            }
+                            Some(Settlement::Awaiting) => {
+                                replaced.insert(proof_id(key, false));
+                                awaiting.insert(proof_id(key, true), live.turn);
+                            }
+                            Some(Settlement::Unanswered) | None => return !closed,
+                        }
+                        false
+                    });
+                    if closed {
+                        prompt = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut ids = self.seen_window()?;
+        for (placement, turn) in awaiting {
+            outcomes.insert(placement, turn);
+            outcomes.insert(awaiting_id(&placement), turn);
+        }
+        if !outcomes.is_empty() {
+            for (id, turn) in outcomes {
+                if self.policy().seen.holds(turn, writer.ordinal()) {
+                    ids.push((turn, id));
+                }
+            }
+            ids.retain(|(_, id)| !replaced.contains(id));
+            sort_and_dedup_seen(&mut ids);
+        }
+        Ok(ids)
+    }
+
     pub fn prompts_seen(&self) -> Result<Vec<(u64, ClientId)>, GatesError> {
         let writer = self.writer()?;
         if crate::sim::mutated(crate::sim::Mutation::CompactionPromptsDropped) {
@@ -87,7 +175,8 @@ impl GateSession {
         summary: &[u8],
         retained: Vec<Entry>,
     ) -> Result<Committed, GatesError> {
-        self.prepare_compaction(template, summary, retained).await?;
+        self.prepare_compaction(template, summary, retained, self.seen_window()?)
+            .await?;
         self.flush().await
     }
 
@@ -96,8 +185,8 @@ impl GateSession {
         template: Hash,
         summary: &[u8],
         retained: Vec<Entry>,
+        seen: Vec<(u64, ClientId)>,
     ) -> Result<(), GatesError> {
-        let seen = self.seen_window()?;
         let prompts = self.prompts_seen()?;
         let missing = self.writer()?.carried_chunks();
         let bodies = if missing.is_empty() {
@@ -201,7 +290,8 @@ impl GateSession {
         }
         let mut retained = self.retained().await?;
         retained.extend(self.route()?);
-        self.prepare_compaction(template, &summary, retained)
+        let seen = self.receipt_window().await?;
+        self.prepare_compaction(template, &summary, retained, seen)
             .await?;
         self.flush_cut().await
     }
