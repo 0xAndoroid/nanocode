@@ -678,6 +678,11 @@ default_table='
 1 canary_credential_pool_failed_issue_not_cooled canary:8 --scenario credential_pool --mutation failed_issue_not_cooled
 1 canary_credential_pool_forgets_issuer canary:8 --scenario credential_pool --mutation forgets_issuer
 1 canary_credential_pool_retries_throttled canary:8 --scenario credential_pool --mutation retries_throttled
+1 canary_credential_pool_codex_login_symlink_followed canary:8 --scenario credential_pool --mutation codex_login_symlink_followed
+1 canary_credential_pool_claude_login_symlink_followed canary:8 --scenario credential_pool --mutation claude_login_symlink_followed
+1 canary_credential_pool_claude_code_login_symlink_followed canary:8 --scenario credential_pool --mutation claude_code_login_symlink_followed
+1 canary_credential_pool_codex_reload_symlink_followed canary:8 --scenario credential_pool --mutation codex_reload_symlink_followed
+1 canary_credential_pool_claude_reload_symlink_followed canary:8 --scenario credential_pool --mutation claude_reload_symlink_followed
 4 pg_pool pass --scenario pg_pool
 1 pg_pool_twice pass --scenario pg_pool --twice
 1 canary_pg_pool_waits_unbounded canary:8 --scenario pg_pool --mutation waits_unbounded

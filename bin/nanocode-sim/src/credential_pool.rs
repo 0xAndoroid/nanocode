@@ -1,3 +1,5 @@
+mod directory;
+
 use std::{
     future::Future,
     ops::Range,
@@ -17,6 +19,7 @@ use nanocode::claude::{
     transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
 use nanocode_backend_claude_client::sim::{self as client_sim, Mutation as ClientRule};
+use nanocode_backend_codex::client::sim as codex_sim;
 use nanocode_credential_pool::{
     Credential, CredentialFuture, Pool, UNHINTED_COOLDOWN,
     sim::{self as pool_sim, Mutation as Rule},
@@ -52,16 +55,26 @@ pub enum CredentialPoolMutation {
     FailedIssueNotCooled,
     ForgetsIssuer,
     RetriesThrottled,
+    CodexLoginSymlinkFollowed,
+    ClaudeLoginSymlinkFollowed,
+    ClaudeCodeLoginSymlinkFollowed,
+    CodexReloadSymlinkFollowed,
+    ClaudeReloadSymlinkFollowed,
 }
 
 impl CredentialPoolMutation {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 11] = [
         Self::None,
         Self::CoolKeepsActive,
         Self::CoolingFirst,
         Self::FailedIssueNotCooled,
         Self::ForgetsIssuer,
         Self::RetriesThrottled,
+        Self::CodexLoginSymlinkFollowed,
+        Self::ClaudeLoginSymlinkFollowed,
+        Self::ClaudeCodeLoginSymlinkFollowed,
+        Self::CodexReloadSymlinkFollowed,
+        Self::ClaudeReloadSymlinkFollowed,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -78,6 +91,11 @@ impl CredentialPoolMutation {
             Self::FailedIssueNotCooled => "failed_issue_not_cooled",
             Self::ForgetsIssuer => "forgets_issuer",
             Self::RetriesThrottled => "retries_throttled",
+            Self::CodexLoginSymlinkFollowed => "codex_login_symlink_followed",
+            Self::ClaudeLoginSymlinkFollowed => "claude_login_symlink_followed",
+            Self::ClaudeCodeLoginSymlinkFollowed => "claude_code_login_symlink_followed",
+            Self::CodexReloadSymlinkFollowed => "codex_reload_symlink_followed",
+            Self::ClaudeReloadSymlinkFollowed => "claude_reload_symlink_followed",
         }
     }
 
@@ -91,17 +109,20 @@ impl CredentialPoolMutation {
 
     const fn rule(self) -> Rule {
         match self {
-            Self::None | Self::RetriesThrottled => Rule::None,
             Self::CoolKeepsActive => Rule::CoolKeepsActive,
             Self::CoolingFirst => Rule::CoolingFirst,
             Self::FailedIssueNotCooled => Rule::FailedIssueNotCooled,
             Self::ForgetsIssuer => Rule::ForgetsIssuer,
+            _ => Rule::None,
         }
     }
 
     const fn client_rule(self) -> ClientRule {
         match self {
             Self::RetriesThrottled => ClientRule::RetriesThrottled,
+            Self::ClaudeLoginSymlinkFollowed => ClientRule::ExplicitLoginSymlinkFollowed,
+            Self::ClaudeCodeLoginSymlinkFollowed => ClientRule::ClaudeCodeLoginSymlinkFollowed,
+            Self::ClaudeReloadSymlinkFollowed => ClientRule::LoginReloadSymlinkFollowed,
             _ => ClientRule::None,
         }
     }
@@ -877,6 +898,15 @@ fn run_invariants(mutation: CredentialPoolMutation, digest: u64) -> Result<u64, 
 fn run_seed(seed: u64, mutation: CredentialPoolMutation) -> Outcome {
     pool_sim::mutate(mutation.rule());
     client_sim::mutate(mutation.client_rule());
+    codex_sim::mutate(match mutation {
+        CredentialPoolMutation::CodexLoginSymlinkFollowed => {
+            codex_sim::Mutation::ExplicitLoginSymlinkFollowed
+        }
+        CredentialPoolMutation::CodexReloadSymlinkFollowed => {
+            codex_sim::Mutation::LoginReloadSymlinkFollowed
+        }
+        _ => codex_sim::Mutation::None,
+    });
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let mut stats = CredentialPoolStats {
@@ -886,9 +916,11 @@ fn run_seed(seed: u64, mutation: CredentialPoolMutation) -> Outcome {
     let mut shape = String::new();
     let verdict = run_pool(seed, &clock, &mut stats, &mut shape)
         .and_then(|digest| run_client(seed, &clock, &mut stats, &mut shape, digest))
-        .and_then(|digest| run_invariants(mutation, digest));
+        .and_then(|digest| run_invariants(mutation, digest))
+        .and_then(|digest| directory::check(seed, &clock, digest));
     pool_sim::mutate(Rule::None);
     client_sim::mutate(ClientRule::None);
+    codex_sim::mutate(codex_sim::Mutation::None);
     let (digest, wrong) = match verdict {
         Ok(digest) => (digest, None),
         Err(message) => (0, Some(message)),

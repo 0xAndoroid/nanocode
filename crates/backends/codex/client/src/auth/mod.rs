@@ -252,6 +252,15 @@ impl OpenAiAuth {
         Self::managed_chatgpt(Arc::new(ChatGptHomeAuth::default()))
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn chatgpt_in(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::managed_chatgpt(Arc::new(ChatGptHomeAuth {
+            home: Some(path.into()),
+            ..ChatGptHomeAuth::default()
+        }))
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn managed_chatgpt(source: Arc<dyn OpenAiAuthSource>) -> Self {
@@ -337,10 +346,16 @@ impl From<&str> for OpenAiAuth {
 }
 
 #[cfg(not(target_family = "wasm"))]
+const CHATGPT_AUTH_FILE: &str = "auth.json";
+
+#[cfg(not(target_family = "wasm"))]
+const CHATGPT_ACCOUNTS_DIR: &str = "chatgpt-accounts";
+
+#[cfg(not(target_family = "wasm"))]
 pub fn chatgpt_auth_file() -> Result<std::path::PathBuf, nanocode_home::HomeError> {
     Ok(nanocode_home::AgentHome::from_env()?
         .nanocode_home()
-        .join("auth.json"))
+        .join(CHATGPT_AUTH_FILE))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -359,12 +374,14 @@ fn chatgpt_accounts_dir() -> std::io::Result<std::path::PathBuf> {
     Ok(nanocode_home::AgentHome::from_env()
         .map_err(std::io::Error::other)?
         .nanocode_home()
-        .join("chatgpt-accounts"))
+        .join(CHATGPT_ACCOUNTS_DIR))
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn chatgpt_accounts() -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
-    let entries = match std::fs::read_dir(chatgpt_accounts_dir()?) {
+fn chatgpt_accounts(
+    directory: &std::path::Path,
+) -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
+    let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -386,15 +403,38 @@ fn chatgpt_accounts() -> std::io::Result<Vec<(String, std::path::PathBuf)>> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
+fn load_chatgpt_home(home: Option<std::path::PathBuf>) -> Result<OpenAiAuth, OpenAiAuthError> {
     let unavailable =
         |error: &dyn fmt::Display| OpenAiAuthError::Unavailable(Arc::from(error.to_string()));
-    let path = chatgpt_auth_file().map_err(|error| unavailable(&error))?;
-    let accounts = chatgpt_accounts().map_err(|error| unavailable(&error))?;
-    let default = load_chatgpt_auth(&path);
+    let explicit =
+        home.is_some() && !crate::sim::mutated(crate::sim::Mutation::ExplicitLoginSymlinkFollowed);
+    let (home, hint) = match home {
+        Some(home) => (home, "check the selected ChatGPT credentials directory"),
+        None => (
+            nanocode_home::AgentHome::from_env()
+                .map_err(|error| unavailable(&error))?
+                .nanocode_home()
+                .to_path_buf(),
+            "sign in with /login codex",
+        ),
+    };
+    let path = home.join(CHATGPT_AUTH_FILE);
+    let directory = home.join(CHATGPT_ACCOUNTS_DIR);
+    if explicit && (path.is_symlink() || directory.is_symlink()) {
+        return Err(unavailable(
+            &"use the directory containing the original ChatGPT login files",
+        ));
+    }
+    let accounts = chatgpt_accounts(&directory).map_err(|error| unavailable(&error))?;
+    if explicit && accounts.iter().any(|(_, path)| path.is_symlink()) {
+        return Err(unavailable(
+            &"use original ChatGPT account files instead of symbolic links",
+        ));
+    }
+    let default = chatgpt::load_file(path.clone(), explicit);
     if accounts.is_empty() {
         return default.map_err(|error| {
-            OpenAiAuthError::LoginRequired(Arc::from(format!("{error}; sign in with /login codex")))
+            OpenAiAuthError::LoginRequired(Arc::from(format!("{error}; {hint}")))
         });
     }
     let mut members = Vec::with_capacity(accounts.len() + 1);
@@ -406,7 +446,7 @@ fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
         Err(_) => {}
     }
     for (name, path) in accounts {
-        match load_chatgpt_auth(path) {
+        match chatgpt::load_file(path, explicit) {
             Ok(auth) => members.push(auth),
             Err(error) => {
                 nanocode_trace::warn!(target: "nanocode_codex", account = %name, error = %error, "skipping a ChatGPT account login");
@@ -414,9 +454,9 @@ fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
         }
     }
     match members.len() {
-        0 => Err(OpenAiAuthError::LoginRequired(Arc::from(
-            "no ChatGPT login could be loaded; sign in with /login codex",
-        ))),
+        0 => Err(OpenAiAuthError::LoginRequired(Arc::from(format!(
+            "no ChatGPT login could be loaded; {hint}"
+        )))),
         1 => Ok(members.remove(0)),
         _ => OpenAiAuth::pool(members, nanocode_credential_pool::UNHINTED_COOLDOWN),
     }
@@ -425,6 +465,7 @@ fn load_chatgpt_home() -> Result<OpenAiAuth, OpenAiAuthError> {
 #[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 struct ChatGptHomeAuth {
+    home: Option<std::path::PathBuf>,
     loaded: nanocode_sync::OnceCell<OpenAiAuth>,
 }
 
@@ -433,7 +474,8 @@ impl ChatGptHomeAuth {
     async fn load(&self) -> Result<&OpenAiAuth, OpenAiAuthError> {
         self.loaded
             .get_or_try_init(|| async {
-                nanocode_platform::spawn_blocking(load_chatgpt_home)
+                let home = self.home.clone();
+                nanocode_platform::spawn_blocking(move || load_chatgpt_home(home))
                     .await
                     .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?
             })

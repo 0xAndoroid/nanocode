@@ -51,6 +51,7 @@ pub struct ModelClients {
     mcp_servers: Vec<(String, nanocode::tools::mcp::McpServer)>,
     models: Option<Served>,
     custom_claude_endpoint: bool,
+    subscriptions_only: bool,
     custom_openai: Option<CustomOpenAi>,
     unlisted: Option<nanocode::HarnessFamily>,
     tempo: Option<Tempo>,
@@ -245,6 +246,26 @@ impl ModelClients {
     pub fn claude(mut self, claude: impl Fn() -> ClaudeClient + Send + Sync + 'static) -> Self {
         self.claude = Some(std::sync::Arc::new(claude));
         self
+    }
+
+    pub(crate) fn subscriptions(mut self, directory: PathBuf) -> Self {
+        self.subscriptions_only = true;
+        let auth = nanocode::codex::OpenAiAuth::chatgpt_in(directory.clone());
+        self.openai(move || OpenAi::builder(auth.clone()))
+            .claude(move || ClaudeClient::subscription_in(directory.clone()))
+    }
+
+    pub(crate) fn check_auth_model(&self, route: Route, model: &ModelSelection) -> Result<()> {
+        if self.subscriptions_only
+            && !(route == Route::Native
+                && (model.as_claude().is_some()
+                    || model.as_codex().is_some_and(|model| !model.is_custom())))
+        {
+            return Err(
+                "--auth-home requires a native Codex or Claude model on its own harness".into(),
+            );
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -1333,11 +1354,12 @@ impl Host {
         let mut builder = Nanocode::builder()
             .openai(codex)
             .claude(claude)
-            .google(google.clone())
-            .pi(pi)
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
             .direct_code_tools(config.direct_tools.clone());
+        if !config.clients.subscriptions_only {
+            builder = builder.google(google.clone()).pi(pi);
+        }
         if !config.clients.mcp_servers.is_empty() {
             let mcp = config
                 .clients

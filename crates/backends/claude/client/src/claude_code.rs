@@ -28,6 +28,7 @@ const CLAIM_POLL: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 struct ClaudeCodeLogin {
     http: nanocode_http::Client,
+    directory: Option<PathBuf>,
 }
 
 fn nfc(path: &std::ffi::OsStr) -> String {
@@ -65,16 +66,15 @@ fn keychain_account() -> Option<String> {
     )
 }
 
-fn credentials_path(home: &nanocode_home::AgentHome) -> PathBuf {
-    let directory = match std::env::var_os(SECURE_STORAGE_DIR_ENV) {
+fn credentials_directory(home: &nanocode_home::AgentHome) -> PathBuf {
+    match std::env::var_os(SECURE_STORAGE_DIR_ENV) {
         Some(directory) if !directory.is_empty() => PathBuf::from(nfc(&directory)),
         Some(_) => home.user_home().map_or_else(
             || home.claude_home().to_path_buf(),
             |user| user.join(".claude"),
         ),
         None => home.claude_home().to_path_buf(),
-    };
-    directory.join(".credentials.json")
+    }
 }
 
 enum Store {
@@ -92,15 +92,18 @@ struct Login {
 }
 
 impl Login {
-    async fn load() -> Result<Self, ClaudeAuthUnavailable> {
-        let home = nanocode_home::AgentHome::from_env()
-            .map_err(|error| unavailable(&error.to_string()))?;
-        let path = credentials_path(&home);
-        let directory = path
-            .parent()
-            .map_or_else(|| home.claude_home().to_path_buf(), Path::to_path_buf);
+    async fn load(explicit: Option<&Path>) -> Result<Self, ClaudeAuthUnavailable> {
+        let directory = match explicit {
+            Some(directory) => directory.to_path_buf(),
+            None => {
+                let home = nanocode_home::AgentHome::from_env()
+                    .map_err(|error| unavailable(&error.to_string()))?;
+                credentials_directory(&home)
+            }
+        };
+        let path = directory.join(".credentials.json");
         let mut keychain = None;
-        if cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos") && explicit.is_none() {
             let service = keychain_service();
             let account = keychain_account();
             let mut command = nanocode_executor::process::Command::new("security");
@@ -125,16 +128,30 @@ impl Login {
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        let bytes = nanocode_executor::fs::read(&path).await.map_err(|error| {
-            let file = format!("{}: {error}", path.display());
-            unavailable(&match keychain {
-                Some(keychain) => format!(
-                    "no Claude Code login found ({keychain}; {file}); run `claude` to log in"
-                ),
-                None => format!("no Claude Code login found ({file}); run `claude` to log in"),
-            })
-        })?;
-        Self::parse(Store::File(path), &bytes, directory)
+        let selected = explicit.is_some();
+        nanocode_platform::spawn_blocking(move || {
+            if selected
+                && !crate::sim::mutated(crate::sim::Mutation::ClaudeCodeLoginSymlinkFollowed)
+                && path.is_symlink()
+            {
+                return Err(unavailable(
+                    "use the directory containing the original Claude Code login file",
+                ));
+            }
+            let bytes = std::fs::read(&path).map_err(|error| {
+                let file = format!("{}: {error}", path.display());
+                unavailable(&match keychain {
+                    Some(keychain) => format!(
+                        "no Claude Code login found ({keychain}; {file}); run `claude` to log in"
+                    ),
+                    None if selected => format!("cannot read Claude Code login ({file})"),
+                    None => format!("no Claude Code login found ({file}); run `claude` to log in"),
+                })
+            })?;
+            Self::parse(Store::File(path), &bytes, directory)
+        })
+        .await
+        .map_err(|error| unavailable(&format!("Claude Code login read task failed: {error}")))?
     }
 
     fn parse(
@@ -181,6 +198,12 @@ impl Login {
         ClaudeAccessToken::new(token, UNIX_EPOCH + Duration::from_millis(expires_at))
     }
 
+    fn refresh_token(&self) -> Option<&str> {
+        self.document["claudeAiOauth"]["refreshToken"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+    }
+
     async fn save(&self) -> Result<(), ClaudeAuthUnavailable> {
         let bytes = serde_json::to_vec(&self.document).map_err(|error| {
             unavailable(&format!(
@@ -197,7 +220,7 @@ impl Login {
                 })?;
                 write_keychain(service, account, &bytes).await?;
                 let (token, _) = self.access()?;
-                let saved = Self::load().await?;
+                let saved = Self::load(None).await?;
                 if saved.access()?.0 != token {
                     return Err(unavailable(
                         "the macOS keychain did not keep the refreshed Claude Code login",
@@ -311,9 +334,14 @@ impl ClaudeCodeLogin {
         &self,
         rejected: Option<&HeaderValue>,
     ) -> Result<ClaudeAccessToken, ClaudeAuthUnavailable> {
-        let login = Login::load().await?;
+        let login = Login::load(self.directory.as_deref()).await?;
         if login.usable(rejected)? {
             return login.token();
+        }
+        if self.directory.is_some() && login.refresh_token().is_none() {
+            return Err(unavailable(
+                "Claude Code access token is stale or rejected and has no refresh token",
+            ));
         }
         let refresh = self.clone();
         let directory = login.directory;
@@ -367,7 +395,7 @@ impl ClaudeCodeLogin {
         &self,
         rejected: Option<&HeaderValue>,
     ) -> Result<ClaudeAccessToken, ClaudeAuthUnavailable> {
-        let mut login = Login::load().await?;
+        let mut login = Login::load(self.directory.as_deref()).await?;
         if login.usable(rejected)? {
             nanocode_trace::info!(target: "nanocode_claude", "reused a Claude Code login refreshed by another process");
             return login.token();
@@ -380,9 +408,7 @@ impl ClaudeCodeLogin {
 
     async fn exchange(&self, login: &mut Login) -> Result<(), ClaudeAuthUnavailable> {
         let oauth = &login.document["claudeAiOauth"];
-        let refresh = oauth["refreshToken"]
-            .as_str()
-            .filter(|token| !token.is_empty())
+        let refresh = login.refresh_token()
             .ok_or_else(|| {
                 unavailable("Claude Code login expired and has no refresh token; run `claude` to log in again")
             })?
@@ -507,28 +533,41 @@ impl ClaudeClient {
 }
 
 impl ClaudeClient {
+    pub fn subscription_in(path: impl Into<PathBuf>) -> Self {
+        let http = Self::http_client();
+        let directory = path.into();
+        let login = signed_in(&http, Some(&directory));
+        Self::subscription(http, login)
+    }
+
     pub fn subscription_or_key(api_key: &str) -> Result<Self, ClaudeAuthUnavailable> {
         let http = Self::http_client();
         let login = Arc::new(crate::ClaudeAuthOrKey::new(
-            signed_in(&http),
+            signed_in(&http, None),
             Some(api_key),
         )?);
         Ok(Self::subscription(http, login))
     }
 }
 
-fn signed_in(http: &nanocode_http::Client) -> Arc<crate::home::HomeFirst> {
+fn signed_in(
+    http: &nanocode_http::Client,
+    directory: Option<&Path>,
+) -> Arc<crate::home::HomeFirst> {
     let claude_code = Arc::new(RefreshingClaudeAuth::new(
-        Arc::new(ClaudeCodeLogin { http: http.clone() }),
+        Arc::new(ClaudeCodeLogin {
+            http: http.clone(),
+            directory: directory.map(Path::to_path_buf),
+        }),
         REFRESH_MARGIN,
     ));
-    Arc::new(crate::home::HomeFirst::new(claude_code))
+    Arc::new(crate::home::HomeFirst::new(directory, claude_code))
 }
 
 impl Default for ClaudeClient {
     fn default() -> Self {
         let http = Self::http_client();
-        let login = signed_in(&http);
+        let login = signed_in(&http, None);
         Self::subscription(http, login)
     }
 }

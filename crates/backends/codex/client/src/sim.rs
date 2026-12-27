@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[repr(u8)]
 pub enum Mutation {
     None,
+    ExplicitLoginSymlinkFollowed,
+    LoginReloadSymlinkFollowed,
     UpstreamPromptMutated,
     TurnRateLimitUnclassified,
     AnthropicFirstPartyRetarget,

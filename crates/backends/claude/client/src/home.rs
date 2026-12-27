@@ -44,11 +44,27 @@ struct Entry {
 struct HomeHost {
     path: PathBuf,
     http: nanocode_http::Client,
+    explicit: bool,
 }
 
 impl HomeHost {
-    fn read(path: &Path) -> io::Result<BTreeMap<String, Entry>> {
-        Self::parse(Revisioned::new(path).read()?.bytes.as_deref())
+    fn store(path: &Path, explicit: bool) -> io::Result<Revisioned> {
+        let store = Revisioned::new(path);
+        if explicit && !crate::sim::mutated(crate::sim::Mutation::LoginReloadSymlinkFollowed) {
+            Self::check_links(path, store.current()?)?;
+        }
+        Ok(store)
+    }
+
+    fn check_links(path: &Path, current: u64) -> io::Result<()> {
+        if path.is_symlink()
+            || (current != 0 && path.with_added_extension(current.to_string()).is_symlink())
+        {
+            return Err(io::Error::other(
+                "use the directory containing the original Claude login files",
+            ));
+        }
+        Ok(())
     }
 
     fn parse(bytes: Option<&[u8]>) -> io::Result<BTreeMap<String, Entry>> {
@@ -60,6 +76,7 @@ impl HomeHost {
 
     fn swap(
         path: &Path,
+        explicit: bool,
         key: &str,
         expected: u64,
         payload: &str,
@@ -67,7 +84,7 @@ impl HomeHost {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Revisioned::new(path).update(|bytes| {
+        Self::store(path, explicit)?.update(|bytes| {
             let mut entries = Self::parse(bytes)?;
             let current = entries.get(key).map_or(0, |entry| entry.revision);
             if current != expected {
@@ -93,12 +110,14 @@ impl ClaudeSubscriptionHost for HomeHost {
         key: &'a str,
     ) -> ClaudeAuthFuture<'a, Result<ClaudeSubscriptionStoreValue, ClaudeSubscriptionHostError>>
     {
-        let path = self.path.clone();
+        let (path, explicit) = (self.path.clone(), self.explicit);
         Box::pin(async move {
-            let mut entries = nanocode_platform::spawn_blocking(move || Self::read(&path))
-                .await
-                .map_err(|_| ClaudeSubscriptionHostError)?
-                .map_err(|_| ClaudeSubscriptionHostError)?;
+            let mut entries = nanocode_platform::spawn_blocking(move || {
+                Self::parse(Self::store(&path, explicit)?.read()?.bytes.as_deref())
+            })
+            .await
+            .map_err(|_| ClaudeSubscriptionHostError)?
+            .map_err(|_| ClaudeSubscriptionHostError)?;
             Ok(entries
                 .remove(key)
                 .map_or_else(ClaudeSubscriptionStoreValue::default, |entry| {
@@ -117,9 +136,10 @@ impl ClaudeSubscriptionHost for HomeHost {
         payload: &'a str,
     ) -> ClaudeAuthFuture<'a, Result<ClaudeSubscriptionCommit, ClaudeSubscriptionHostError>> {
         let (path, key, payload) = (self.path.clone(), key.to_owned(), payload.to_owned());
+        let explicit = self.explicit;
         Box::pin(async move {
             nanocode_platform::spawn_blocking(move || {
-                Self::swap(&path, &key, expected_revision, &payload)
+                Self::swap(&path, explicit, &key, expected_revision, &payload)
             })
             .await
             .map_err(|_| ClaudeSubscriptionHostError)?
@@ -170,16 +190,29 @@ impl HomeHost {
     fn home() -> Result<Arc<Self>, ClaudeSubscriptionError> {
         let home =
             nanocode_home::AgentHome::from_env().map_err(|_| ClaudeSubscriptionError::Host)?;
-        nanocode_tls::install_default_rustls_crypto_provider();
-        Ok(Arc::new(Self {
-            path: home.nanocode_home().join(FILE),
-            http: nanocode_http::client(),
-        }))
+        Ok(Self::in_directory(home.nanocode_home(), false))
     }
 
-    fn signed_in_keys(path: &Path, known: Option<u64>) -> io::Result<Option<(u64, Vec<String>)>> {
+    fn in_directory(directory: &Path, explicit: bool) -> Arc<Self> {
+        nanocode_tls::install_default_rustls_crypto_provider();
+        Arc::new(Self {
+            path: directory.join(FILE),
+            http: nanocode_http::client(),
+            explicit,
+        })
+    }
+
+    fn signed_in_keys(
+        path: &Path,
+        known: Option<u64>,
+        explicit: bool,
+    ) -> io::Result<Option<(u64, Vec<String>)>> {
         let revisioned = Revisioned::new(path);
-        if known == Some(revisioned.current()?) {
+        let current = revisioned.current()?;
+        if explicit && !crate::sim::mutated(crate::sim::Mutation::ExplicitLoginSymlinkFollowed) {
+            Self::check_links(path, current)?;
+        }
+        if known == Some(current) {
             return Ok(None);
         }
         let revision = revisioned.read()?;
@@ -383,14 +416,19 @@ pub(crate) struct HomeFirst {
     home: Option<Arc<HomeHost>>,
     accounts: Atom<HomeAccounts>,
     fallback: Arc<dyn ClaudeAuthProvider>,
+    explicit: bool,
 }
 
 impl HomeFirst {
-    pub(crate) fn new(fallback: Arc<dyn ClaudeAuthProvider>) -> Self {
+    pub(crate) fn new(directory: Option<&Path>, fallback: Arc<dyn ClaudeAuthProvider>) -> Self {
         Self {
-            home: HomeHost::home().ok(),
+            home: match directory {
+                Some(directory) => Some(HomeHost::in_directory(directory, true)),
+                None => HomeHost::home().ok(),
+            },
             accounts: Atom::default(),
             fallback,
+            explicit: directory.is_some(),
         }
     }
 
@@ -399,17 +437,15 @@ impl HomeFirst {
         let Some(host) = &self.home else {
             return Ok(None);
         };
-        let (path, known) = (host.path.clone(), current.revision);
-        let scanned =
-            nanocode_platform::spawn_blocking(move || HomeHost::signed_in_keys(&path, known))
-                .await
-                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?
-                .map_err(|error| {
-                    ClaudeAuthUnavailable::new(format!(
-                        "{} is unreadable: {error}",
-                        host.path.display()
-                    ))
-                })?;
+        let (path, known, explicit) = (host.path.clone(), current.revision, self.explicit);
+        let scanned = nanocode_platform::spawn_blocking(move || {
+            HomeHost::signed_in_keys(&path, known, explicit)
+        })
+        .await
+        .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?
+        .map_err(|error| {
+            ClaudeAuthUnavailable::new(format!("{} is unreadable: {error}", host.path.display()))
+        })?;
         let Some((revision, keys)) = scanned else {
             return Ok(current.members.clone());
         };
@@ -440,7 +476,11 @@ impl ClaudeAuthProvider for HomeFirst {
                     Err(_) => {}
                 }
             }
-            self.fallback.headers().await.map_err(|error| {
+            let result = self.fallback.headers().await;
+            if self.explicit {
+                return result;
+            }
+            result.map_err(|error| {
                 ClaudeAuthUnavailable::new(format!(
                     "{}; sign in with /login claude or set ANTHROPIC_API_KEY",
                     error.reason()

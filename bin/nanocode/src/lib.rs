@@ -331,17 +331,24 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let gateway = session_gateway(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
-    let clients = match custom_endpoint::apply(clients, requested)
-        .and_then(opencode_go::apply)
-        .and_then(openrouter::apply)
-    {
+    let auth_home = match &cli.command {
+        Some(Command::Exec(args)) => args.auth_home.as_deref(),
+        _ => None,
+    };
+    let configured = match auth_home {
+        Some(home) => custom_endpoint::subscriptions(clients, requested, home),
+        None => custom_endpoint::apply(clients, requested)
+            .and_then(opencode_go::apply)
+            .and_then(openrouter::apply),
+    };
+    let clients = match configured {
         Ok(clients) => clients,
         Err(error) => {
             eprintln!("nanocode: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let (clients, mut closing) = match gateway {
+    let (clients, mut closing) = match gateway.filter(|_| auth_home.is_none()) {
         Some(gateway) => match tempo::apply(
             clients,
             &gateway,
@@ -783,6 +790,7 @@ async fn escalation_model(
         )
         .into());
     }
+    host.config.clients.check_auth_model(route, &model)?;
     Ok(model)
 }
 

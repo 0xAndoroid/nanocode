@@ -266,7 +266,13 @@ impl OAuthCallback {
 }
 
 pub fn load_chatgpt_auth(auth_file: impl Into<PathBuf>) -> Result<OpenAiAuth, ChatGptAuthError> {
-    let auth_file = auth_file.into();
+    load_file(auth_file.into(), false)
+}
+
+pub(super) fn load_file(
+    auth_file: PathBuf,
+    explicit: bool,
+) -> Result<OpenAiAuth, ChatGptAuthError> {
     let document = read_document(&auth_file)?;
     if let Some(access_token) = personal_access_token_from_document(&document, &auth_file)? {
         return chatgpt_access_token(access_token);
@@ -274,6 +280,7 @@ pub fn load_chatgpt_auth(auth_file: impl Into<PathBuf>) -> Result<OpenAiAuth, Ch
     let credentials = StoredCredentials::from_document(&document, &auth_file)?;
     let manager = ManagedAuthInner {
         auth_file,
+        explicit,
         issuer: Arc::from(AUTH_ISSUER),
         client: auth_client()?,
         state: Swap::from_pointee(ManagedState::new(credentials, document, 0)),
@@ -474,6 +481,7 @@ struct ManagedChatGptAuth {
 
 struct ManagedAuthInner {
     auth_file: PathBuf,
+    explicit: bool,
     issuer: Arc<str>,
     client: nanocode_http::Client,
     state: Swap<ManagedState>,
@@ -791,9 +799,12 @@ impl ManagedAuthInner {
     }
 
     async fn read_stored(&self) -> Result<(StoredCredentials, CodexAuthDocument), OpenAiAuthError> {
-        run_blocking(self.auth_file.clone(), read_stored_auth)
-            .await
-            .map_err(|error| auth_store_error(&error))
+        let explicit = self.explicit;
+        run_blocking(self.auth_file.clone(), move |path| {
+            read_stored_auth(path, explicit)
+        })
+        .await
+        .map_err(|error| auth_store_error(&error))
     }
 
     async fn refresh_claimed(&self) -> Result<(), OpenAiAuthError> {
@@ -860,9 +871,10 @@ impl ManagedAuthInner {
         next: StoredCredentials,
     ) -> Result<(), OpenAiAuthError> {
         let (saved, expected) = (next.clone(), current.auth_record.clone());
+        let explicit = self.explicit;
         let committed = run_blocking(self.auth_file.clone(), move |path| {
             let _lock = lock_auth_file(path)?;
-            let stored = read_stored_auth(path)?;
+            let stored = read_stored_auth(path, explicit)?;
             if stored.1 != expected {
                 return Ok(Commit::Changed(stored));
             }
@@ -1093,14 +1105,24 @@ fn rfc3339_utc(timestamp: i64) -> String {
 
 fn read_stored_auth(
     path: &Path,
+    explicit: bool,
 ) -> Result<(StoredCredentials, CodexAuthDocument), ChatGptAuthError> {
+    if explicit
+        && !crate::sim::mutated(crate::sim::Mutation::LoginReloadSymlinkFollowed)
+        && (path.is_symlink() || path.parent().is_some_and(Path::is_symlink))
+    {
+        return Err(ChatGptAuthError::InvalidStore {
+            path: path.to_path_buf(),
+            detail: "use the directory containing the original ChatGPT login files".into(),
+        });
+    }
     let document = read_document(path)?;
     let credentials = StoredCredentials::from_document(&document, path)?;
     Ok((credentials, document))
 }
 
 fn read_store(path: &Path) -> Result<StoredCredentials, ChatGptAuthError> {
-    read_stored_auth(path).map(|(credentials, _)| credentials)
+    read_stored_auth(path, false).map(|(credentials, _)| credentials)
 }
 
 fn read_document(path: &Path) -> Result<CodexAuthDocument, ChatGptAuthError> {

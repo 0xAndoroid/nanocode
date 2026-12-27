@@ -106,6 +106,7 @@ pub(super) fn prepare<'a>(
                 )
             }
         };
+        clients.check_auth_model(route, &model)?;
         if let Some(gateway) = &gateway
             && route == host::Route::Native
         {

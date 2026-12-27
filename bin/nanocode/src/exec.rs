@@ -105,6 +105,14 @@ fn run(
                 )
                 .boxed()
                 .await?;
+                if let Err(error) = host
+                    .config
+                    .clients
+                    .check_auth_model(ready.route, &ready.model)
+                {
+                    drop(ready.agent.shutdown().await);
+                    return Err(error);
+                }
                 let (asked, runs) = (
                     prepared.route.label(&prepared.model),
                     ready.route.label(&ready.model),
