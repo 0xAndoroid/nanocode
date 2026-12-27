@@ -1,6 +1,8 @@
 use super::*;
 use crate::agent::execution::ExecutionFuture;
+use crate::client::events::RunFailure;
 use crate::client::transport::layer::origin;
+use nanocode_agent_config::configuration::run_failure;
 
 impl ModelRun {
     fn start_timing(&mut self) {
@@ -212,7 +214,7 @@ impl ModelRun {
         self.events.emit(
             AgentEventKind::RunFailed,
             terminal_payload(
-                "cancelled",
+                ("cancelled", Some(run_failure(error))),
                 self.started_at.elapsed(),
                 &self.config,
                 self.model,
@@ -263,7 +265,7 @@ impl ModelRun {
         let message = error.to_string();
         self.events
             .emit(AgentEventKind::RunError, RunError { message: &message })?;
-        self.emit_terminal("failed")
+        self.emit_terminal("failed", Some(run_failure(error)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -469,7 +471,11 @@ impl ModelRun {
         Ok(())
     }
 
-    pub(crate) fn emit_terminal(&self, status: &'static str) -> Result<()> {
+    pub(crate) fn emit_terminal(
+        &self,
+        status: &'static str,
+        failure: Option<RunFailure>,
+    ) -> Result<()> {
         let usage = self.stats.turn_usage();
         let kind = if status == "completed" {
             AgentEventKind::RunCompleted
@@ -479,7 +485,7 @@ impl ModelRun {
         self.events.emit(
             kind,
             terminal_payload(
-                status,
+                (status, failure),
                 self.elapsed_before_attempt
                     .saturating_add(self.started_at.elapsed()),
                 &self.config,

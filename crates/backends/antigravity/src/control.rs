@@ -1,7 +1,8 @@
 use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_text};
 use crate::turn::{INTERRUPTED, effort};
+use nanocode_agent_config::configuration::run_failure;
 use nanocode_agent_core::{
-    ExecutionPolicyDisposition, NanocodeError, Result, TurnResult, TurnUsage,
+    CostStatus, ExecutionPolicyDisposition, NanocodeError, Result, TurnResult, TurnUsage,
     backend::{BackendPrompt, BackendPromptRoute, BackendTurn},
     events::{AgentEventKind, AgentEventPublisher},
     input::Prompt,
@@ -108,27 +109,27 @@ impl Inner {
         let (model, effort) = self.labels();
         let usage = result.as_ref().ok().and_then(TurnResult::usage);
         let cost = usage.and_then(TurnUsage::estimated_cost);
-        emit(
-            events,
-            kind,
-            json!({
-                "status": status,
-                "model": model,
-                "reasoning_mode": "standard",
-                "effort": effort,
-                "transport": TRANSPORT,
-                "orchestration": ORCHESTRATION,
-                "replayed": replayed,
-                "duration_ms": nanos / 1_000_000,
-                "duration_ns": nanos,
-                "final_message": result.as_ref().ok().map(TurnResult::final_message),
-                "usage": usage,
-                "error": result.as_ref().err().map(ToString::to_string),
-                "estimated_cost": cost,
-                "cost_usd": cost.map(|cost| cost.amount().as_f64()),
-                "cost_status": usage.map_or(nanocode_agent_core::CostStatus::Other, TurnUsage::cost_status),
-            }),
-        );
+        let mut payload = json!({
+            "status": status,
+            "model": model,
+            "reasoning_mode": "standard",
+            "effort": effort,
+            "transport": TRANSPORT,
+            "orchestration": ORCHESTRATION,
+            "replayed": replayed,
+            "duration_ms": nanos / 1_000_000,
+            "duration_ns": nanos,
+            "final_message": result.as_ref().ok().map(TurnResult::final_message),
+            "usage": usage,
+            "error": result.as_ref().err().map(ToString::to_string),
+            "estimated_cost": cost,
+            "cost_usd": cost.map(|cost| cost.amount().as_f64()),
+            "cost_status": usage.map_or(CostStatus::Other, TurnUsage::cost_status),
+        });
+        if let Err(error) = result {
+            payload["failure"] = json!(run_failure(error));
+        }
+        emit(events, kind, payload);
     }
 
     async fn replay(

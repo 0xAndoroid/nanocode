@@ -1024,6 +1024,10 @@ default_table='
 1 canary_audit_parity_run_terminal_rejects_null_usage canary:8 --scenario audit_parity --mutation run_terminal_rejects_null_usage
 1 canary_audit_parity_run_terminal_drops_duration_ms canary:8 --scenario audit_parity --mutation run_terminal_drops_duration_ms
 1 canary_audit_parity_run_notice_as_error canary:8 --scenario audit_parity --mutation run_notice_as_error
+1 canary_audit_parity_run_failure_kind_lost canary:8 --scenario audit_parity --mutation run_failure_kind_lost
+1 canary_audit_parity_provider_retry_veto_lost canary:8 --scenario audit_parity --mutation provider_retry_veto_lost
+1 canary_audit_parity_usage_limit_unclassified canary:8 --scenario audit_parity --mutation usage_limit_unclassified
+1 canary_audit_parity_limit_reset_cools_credential canary:8 --scenario audit_parity --mutation limit_reset_cools_credential
 1 canary_audit_parity_assistant_text_keeps_stale canary:8 --scenario audit_parity --mutation assistant_text_keeps_stale
 1 canary_audit_parity_assistant_text_ignores_run_start canary:8 --scenario audit_parity --mutation assistant_text_ignores_run_start
 1 canary_audit_parity_reported_usd_rejects_empty_object canary:8 --scenario audit_parity --mutation reported_usd_rejects_empty_object

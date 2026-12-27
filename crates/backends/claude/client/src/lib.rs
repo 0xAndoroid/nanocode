@@ -14,6 +14,7 @@ use std::{
 
 use nanocode_agent_types::{ClaudeTokens, EstimatedUsdCost, ServiceTier, UsdAmount};
 use nanocode_sync::{Stream, StreamExt, stream};
+use nanocode_types_core::events::{RunFailure, RunFailureKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -201,6 +202,49 @@ impl ClaudeError {
 }
 
 impl nanocode_agent_types::BackendFailure for ClaudeError {
+    fn run_failure(&self) -> RunFailure {
+        let kind = match self {
+            Self::Http {
+                status: 400 | 413,
+                body,
+                ..
+            } if serde_json::from_str::<serde_json::Value>(body).is_ok_and(|json| {
+                let error = &json["error"];
+                error["code"] == "context_length_exceeded"
+                    || error["type"] == "context_length_exceeded"
+                    || error["message"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("prompt is too long"))
+            }) =>
+            {
+                RunFailureKind::ContextWindowExceeded
+            }
+            Self::Http { status, .. } => RunFailureKind::from_http_status(*status),
+            Self::AuthUnavailable(_) => RunFailureKind::Auth,
+            Self::Transport(HttpError::Transport { timeout: true, .. }) => RunFailureKind::Timeout,
+            Self::Transport(HttpError::Interrupted { .. }) => RunFailureKind::Interrupted,
+            Self::Transport(_) | Self::IncompleteStream => RunFailureKind::Transport,
+            Self::StreamError { kind, message } => match kind.as_str() {
+                "context_length_exceeded" => RunFailureKind::ContextWindowExceeded,
+                "invalid_request_error" if message.starts_with("prompt is too long") => {
+                    RunFailureKind::ContextWindowExceeded
+                }
+                "rate_limit_error" => RunFailureKind::RateLimit,
+                "overloaded_error" => RunFailureKind::ServiceUnavailable,
+                "authentication_error" | "permission_error" => RunFailureKind::Auth,
+                "timeout_error" => RunFailureKind::Timeout,
+                "invalid_request_error" => RunFailureKind::RequestRejected,
+                _ => RunFailureKind::Provider,
+            },
+            Self::Json(_) | Self::Protocol(_) => RunFailureKind::Provider,
+        };
+        let delay = match self {
+            Self::Http { retry_after, .. } => *retry_after,
+            _ => None,
+        };
+        RunFailure::provider(kind, self.retryable(), delay)
+    }
+
     fn retryable(&self) -> bool {
         self.is_transient()
             && !matches!(

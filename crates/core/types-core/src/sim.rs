@@ -13,6 +13,8 @@ pub enum Mutation {
     AssistantTextIgnoresRunStart,
     UnknownCostStatusRefused,
     ReportedUsdRejectsEmptyObject,
+    RunFailureKindLost,
+    ProviderRetryVetoLost,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

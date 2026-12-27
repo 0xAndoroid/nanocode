@@ -1,6 +1,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use nanocode_http::layer::retry;
+use nanocode_types::events::RunFailureKind;
 
 use super::RetryAfter;
 
@@ -398,6 +399,34 @@ impl ResponsesError {
         })
     }
 
+    pub(crate) fn failure(&self) -> (RunFailureKind, Option<std::time::Duration>) {
+        let kind = match self {
+            Self::Authorization { .. } | Self::InvalidAuthorization { .. } => RunFailureKind::Auth,
+            Self::HandshakeRejected { status, body, .. }
+            | Self::HttpRejected { status, body, .. } => {
+                return super::api_error::failure(body, Some(*status));
+            }
+            Self::ContextWindowExceeded { .. } => RunFailureKind::ContextWindowExceeded,
+            Self::InvalidImageRequest { .. } | Self::InvalidToolSchema { .. } => {
+                RunFailureKind::RequestRejected
+            }
+            Self::HandshakeTimeout { .. }
+            | Self::SendTimeout { .. }
+            | Self::ReceiveTimeout { .. }
+            | Self::HttpRequest { timeout: true, .. } => RunFailureKind::Timeout,
+            Self::Send { .. }
+            | Self::Receive { .. }
+            | Self::Handshake { .. }
+            | Self::Closed { .. }
+            | Self::UnexpectedEnd
+            | Self::HttpRequest { .. } => RunFailureKind::Transport,
+            Self::Interrupted { .. } => RunFailureKind::Interrupted,
+            Self::Api { event, .. } => return super::api_error::failure(event, None),
+            _ => RunFailureKind::Provider,
+        };
+        (kind, None)
+    }
+
     pub(crate) fn is_stall(&self) -> bool {
         match self {
             Self::ReceiveTimeout { .. } => true,
@@ -439,7 +468,12 @@ impl ResponsesError {
             }
             | Self::HandshakeRejected {
                 status: 429, body, ..
-            } => Some(api_error_throttle(body).flatten().max(hinted)),
+            } => {
+                if crate::sim::mutated(crate::sim::Mutation::LimitResetCoolsCredential) {
+                    return Some(self.failure().1.max(hinted));
+                }
+                Some(api_error_throttle(body).flatten().max(hinted))
+            }
             Self::Api { event, .. } => api_error_throttle(event).map(|reset| reset.max(hinted)),
             _ => None,
         }

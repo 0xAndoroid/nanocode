@@ -7,7 +7,7 @@ use crate::request::Request;
 use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
     Result, SideAnswer, TurnResult, TurnUsage,
-    events::{AgentEventKind, AgentEventPublisher},
+    events::{AgentEventKind, AgentEventPublisher, RunFailure, RunFailureKind},
     input::{Prompt, PromptMessageRole},
 };
 use nanocode_backend_antigravity_client::{
@@ -190,7 +190,7 @@ impl ModelStream<'_> {
 pub(crate) struct ModelFailure {
     message: String,
     retryable: bool,
-    overflow: bool,
+    kind: RunFailureKind,
 }
 
 impl std::fmt::Display for ModelFailure {
@@ -202,6 +202,10 @@ impl std::fmt::Display for ModelFailure {
 impl std::error::Error for ModelFailure {}
 
 impl BackendFailure for ModelFailure {
+    fn run_failure(&self) -> RunFailure {
+        RunFailure::provider(self.kind, self.retryable(), None)
+    }
+
     fn retryable(&self) -> bool {
         self.retryable
     }
@@ -212,17 +216,25 @@ impl BackendFailure for ModelFailure {
 }
 
 fn model_error(error: &ClientError) -> NanocodeError {
-    if matches!(error, ClientError::Interrupted(_)) {
-        return NanocodeError::TurnStopped;
-    }
-    let overflow = error.is_context_overflow();
+    let kind = match error {
+        ClientError::Interrupted(_) => return NanocodeError::TurnStopped,
+        _ if error.is_context_overflow() => RunFailureKind::ContextWindowExceeded,
+        ClientError::Status { status, .. } => RunFailureKind::from_http_status(*status),
+        ClientError::Transport(_) => RunFailureKind::Transport,
+        ClientError::Auth(_) | ClientError::SubscriptionAuth(_) | ClientError::PlanAuth(_) => {
+            RunFailureKind::Auth
+        }
+        ClientError::Blocked(_) | ClientError::InvalidRequest(_) => RunFailureKind::RequestRejected,
+        ClientError::Decode(_) => RunFailureKind::Provider,
+    };
+    let overflow = kind == RunFailureKind::ContextWindowExceeded;
     let retryable = error.retryable();
     assert!(!(overflow && retryable));
     assert!(!matches!(error, ClientError::Interrupted(_)));
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
         message: error.to_string(),
         retryable,
-        overflow,
+        kind,
     })))
 }
 
@@ -234,7 +246,7 @@ fn is_context_overflow(error: &NanocodeError) -> bool {
         .0
         .as_any()
         .downcast_ref::<ModelFailure>()
-        .is_some_and(|failure| failure.overflow);
+        .is_some_and(|failure| failure.kind == RunFailureKind::ContextWindowExceeded);
     assert!(!overflow || !backend.0.retryable());
     assert!(matches!(error, NanocodeError::Response(_)));
     overflow

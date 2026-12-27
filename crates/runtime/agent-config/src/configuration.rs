@@ -5,12 +5,48 @@ use std::{
     sync::Arc,
 };
 
-use nanocode_agent_core::{AgentHandle, BackendId, ModelSelection, Result, backend::BackendFuture};
 #[cfg(nanocode_gates_only)]
 use crate::gates_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
+use nanocode_agent_core::{
+    AgentHandle, BackendId, ModelSelection, NanocodeError, Result,
+    backend::BackendFuture,
+    events::{RunFailure, RunFailureKind},
+};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
 use nanocode_tool_host::{Tools, ToolsBuildError, image::ImageHistory};
+
+#[must_use]
+pub fn run_failure(mut error: &NanocodeError) -> RunFailure {
+    use durability::{Error, StoreError};
+    use nanocode_tool_host::embedded::CodeModeHostError;
+    while let NanocodeError::Shutdown(source) = error {
+        error = source;
+    }
+    RunFailure::new(match error {
+        NanocodeError::TurnCancelled => RunFailureKind::Cancelled,
+        NanocodeError::TurnStopped | NanocodeError::AgentStopped => RunFailureKind::Interrupted,
+        NanocodeError::ExecutionPolicy { source, .. } | NanocodeError::Backend { source, .. }
+            if matches!(
+                source.downcast_ref::<Error>(),
+                Some(Error::Store(StoreError::Unanswered { .. }))
+            ) || source
+                .downcast_ref::<CodeModeHostError>()
+                .is_some_and(|error| !error.is_unsent()) =>
+        {
+            RunFailureKind::Uncertain
+        }
+        NanocodeError::ExecutionPolicy { .. }
+        | NanocodeError::ExecutionPolicyNotConfigured
+        | NanocodeError::ExecutionPolicyCapabilityUnsupported { .. }
+        | NanocodeError::ExecutionPolicyBranchUnsupported { .. }
+        | NanocodeError::ExecutionPolicyOwnerStopped
+        | NanocodeError::InvalidExecutionPolicy(_)
+        | NanocodeError::ExecutionPayload(_) => RunFailureKind::ExecutionPolicy,
+        NanocodeError::Response(error) => return error.run_failure(),
+        _ => RunFailureKind::Unknown,
+    })
+}
 
 pub type AgentResult = Result<(crate::Agent, crate::AgentEvents)>;
 pub type ToolsFactory =

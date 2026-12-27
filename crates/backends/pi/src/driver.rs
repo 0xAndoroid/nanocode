@@ -14,6 +14,7 @@ use crate::types::{
     default_context_window, default_max_output_tokens, estimate_messages_tokens,
     estimate_model_messages_tokens, has_preservable_reasoning,
 };
+use nanocode_agent_config::configuration::run_failure;
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
     ModelSelection, Mutability, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
@@ -1650,6 +1651,7 @@ impl Inner {
                 AgentEventKind::RunFailed,
                 json!({
                     "status": "cancelled",
+                    "failure": run_failure(&NanocodeError::TurnCancelled),
                     "model": self.model_name(),
                     "transport": provider.transport_label(),
                     "orchestration": FAMILY,
@@ -2516,6 +2518,7 @@ impl Inner {
                     &events,
                     AgentEventKind::RunFailed,
                     json!({
+                        "failure": run_failure(error),
                         "status": match error {
                             NanocodeError::TurnCancelled | NanocodeError::TurnStopped => "cancelled",
                             _ => "failed",
@@ -2566,6 +2569,7 @@ impl Inner {
                             AgentEventKind::RunFailed,
                             json!({
                                 "status": "cancelled",
+                                "failure": run_failure(&NanocodeError::TurnCancelled),
                                 "model": model,
                                 "transport": transport,
                                 "orchestration": FAMILY,

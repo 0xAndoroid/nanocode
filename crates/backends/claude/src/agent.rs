@@ -4,6 +4,7 @@ use crate::{
     StreamEvent, ThreadMode, ThreadRecovery, ThreadTurn, ToolDefinition, ToolResultContent, Usage,
     collect_stream,
 };
+use nanocode_agent_config::configuration::run_failure;
 use nanocode_agent_core::{
     Agent, AgentEvents, AgentHandle, AgentSessionContext, Capabilities, CostStatus,
     EstimatedUsdCost, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
@@ -5006,6 +5007,7 @@ async fn abandon_deferred(
         AgentEventKind::RunFailed,
         json!({
             "status": if cancelled || stopped { "cancelled" } else { "failed" },
+            "failure": run_failure(&error),
             "model": state.model(),
             "effort": state.thinking().as_str(),
             "transport": "messages_sse",
@@ -6601,6 +6603,7 @@ impl State {
             kind,
             event::RunFinished {
                 status,
+                failure: result.as_ref().err().map(run_failure),
                 model: &self.model,
                 reasoning_mode,
                 effort,

@@ -195,21 +195,21 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
             Err(_) => ("failed", AgentEventKind::RunFailed),
         };
 
-        state.emit(
-            &request.events,
-            kind,
-            json!({
-                "status":status,"model":state.model(),
-                "effort":state.thinking().as_str(),
-                "transport":"messages_sse","orchestration":"claude",
-                "replayed":true,"model_calls":0,"tool_calls":0,
-                "duration_ms":0,"duration_ns":0,
-                "final_message":result.as_ref().ok().map(TurnResult::final_message),
-                "usage":result.as_ref().ok().and_then(TurnResult::usage),
-                "error":result.as_ref().err().map(ToString::to_string),
-                "estimated_cost":null,"cost_usd":null,"cost_status":"other"
-            }),
-        );
+        let mut payload = json!({
+            "status":status,"model":state.model(),
+            "effort":state.thinking().as_str(),
+            "transport":"messages_sse","orchestration":"claude",
+            "replayed":true,"model_calls":0,"tool_calls":0,
+            "duration_ms":0,"duration_ns":0,
+            "final_message":result.as_ref().ok().map(TurnResult::final_message),
+            "usage":result.as_ref().ok().and_then(TurnResult::usage),
+            "error":result.as_ref().err().map(ToString::to_string),
+            "estimated_cost":null,"cost_usd":null,"cost_status":"other"
+        });
+        if let Err(error) = &result {
+            payload["failure"] = json!(run_failure(error));
+        }
+        state.emit(&request.events, kind, payload);
         return Ok(AdmittedTurn {
             request_id: Some(id),
             result: TurnSettled::Ready(result),

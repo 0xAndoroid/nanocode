@@ -3,6 +3,7 @@ pub use error::EventError;
 
 mod billing;
 mod data;
+mod failure;
 mod observed;
 mod payload;
 mod text;
@@ -21,6 +22,7 @@ pub use data::{
     RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal, TextDeltaRef, ToolCall, ToolEvent,
     ToolInputDelta, ToolNotification, ToolResultEvent, ToolStatus, TransportEvent,
 };
+pub use failure::{RunFailure, RunFailureKind};
 pub use observed::{MessagePhases, ModelRetries, Retry, Shown, Streaming};
 pub use payload::{EventPayload, exact_json, exact_raw_value};
 pub use text::{AssistantText, AssistantTextUpdate};
