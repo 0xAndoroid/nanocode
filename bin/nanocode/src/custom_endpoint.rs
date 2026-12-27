@@ -204,8 +204,11 @@ fn signed_in_to_chatgpt(key: &str) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    match nanocode::codex::auth::load_chatgpt_auth(&path) {
-        Ok(_) => Ok(true),
+    let ready = nanocode::codex::auth::load_chatgpt_auth(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|auth| auth.validate().map_err(|error| error.to_string()));
+    match ready {
+        Ok(()) => Ok(true),
         Err(error) => {
             eprintln!(
                 "nanocode: the ChatGPT sign-in in {} is unusable ({error}); using {key}",
