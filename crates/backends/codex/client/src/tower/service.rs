@@ -1377,7 +1377,7 @@ fn record_pipeline_stats(
         "response.inter_delta_stall_250ms.count",
         stats.inter_delta_stall_250ms_count,
     );
-    nanocode_trace::info!(
+    nanocode_trace::debug!(
         target: "nanocode_codex",
         stage = "responses.pipeline.completed",
         request.bytes = request_bytes,
