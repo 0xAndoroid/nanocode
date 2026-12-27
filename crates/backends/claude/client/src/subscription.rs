@@ -451,6 +451,13 @@ impl Token {
                 .is_some_and(|organization| organization != expected.organization)
     }
 
+    fn check_prior(&self, prior: Option<&ClaudeIdentity>) -> Result<()> {
+        if prior.is_some_and(|identity| self.mismatches_expected(identity)) {
+            return Err(ClaudeSubscriptionError::Invalid);
+        }
+        Ok(())
+    }
+
     fn proves_expected(&self, expected: &ClaudeIdentity) -> bool {
         self.expected_account.as_deref() == Some(expected.account.as_str())
             && self.expected_organization.as_deref() == Some(expected.organization.as_str())
@@ -936,6 +943,7 @@ impl ClaudeSubscription {
             expected_organization,
         };
 
+        token.check_prior(prior.as_ref())?;
         let next = self.save(claim, State::Validating { token, prior }).await?;
         let (revision, state) = self.load().await?;
         if revision != next {
@@ -1009,6 +1017,7 @@ impl ClaudeSubscription {
         resolution: &mut TokenResolution,
         expected: Option<&ClaudeIdentity>,
     ) -> std::result::Result<(), ResolveError> {
+        token.check_prior(prior.as_ref())?;
         if token.expires_at.saturating_sub(now()) <= self.inner.config.refresh_margin_millis {
             *resolution = TokenResolution::Refresh;
             self.refresh_token(revision, token, prior, expected).await
