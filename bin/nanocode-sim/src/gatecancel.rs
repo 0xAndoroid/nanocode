@@ -122,7 +122,13 @@ impl nanocode_gates::Tools for ExternalTools {
     }
 }
 
-fn claude_two_tool_sse(model: &str, id: &str, first: &str, second: &str) -> String {
+fn claude_two_tool_sse(
+    model: &str,
+    id: &str,
+    first: &str,
+    second: &str,
+    first_input: &str,
+) -> String {
     let list = [
         (
             "message_start",
@@ -134,7 +140,7 @@ fn claude_two_tool_sse(model: &str, id: &str, first: &str, second: &str) -> Stri
         ),
         (
             "content_block_delta",
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":first_input}}),
         ),
         (
             "content_block_stop",
@@ -177,6 +183,7 @@ impl HttpTransport for ClaudeWire {
                         &format!("gc{number}"),
                         &format!("toolu_hold_{number}"),
                         &format!("toolu_after_{number}"),
+                        "{}",
                     )
                 } else {
                     crate::server::events(
@@ -187,6 +194,14 @@ impl HttpTransport for ClaudeWire {
                         "tool_use",
                     )
                 }
+            } else if number == 2 {
+                claude_two_tool_sse(
+                    CLAUDE_MODEL,
+                    &format!("gc{number}"),
+                    "toolu_invalid",
+                    "toolu_valid",
+                    "[]",
+                )
             } else if !has_quick {
                 crate::server::events(
                     CLAUDE_MODEL,
@@ -574,9 +589,41 @@ async fn run_case(
             lane.hold_runs.load(Ordering::Acquire)
         ));
     }
-    if lane.quick_runs.load(Ordering::Acquire) != quick_after_turn1 + 1 {
+    let expected = match backend {
+        Backend::Claude => {
+            let body = lane
+                .bodies
+                .read(|bodies| bodies.get(bodies_before_turn2 + 1).cloned())
+                .ok_or_else(|| format!("{label}: no model request after mixed tools"))?;
+            let request: Value =
+                serde_json::from_str(&body).map_err(|error| format!("{label}: {error}"))?;
+            let results = request["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .filter(|block| block["type"] == "tool_result");
+            for (id, text) in [
+                ("toolu_invalid", "InputValidationError"),
+                ("toolu_valid", AFTER_OUTPUT),
+            ] {
+                let mut matching = results.clone().filter(|block| block["tool_use_id"] == id);
+                if !matching
+                    .next()
+                    .is_some_and(|block| block["content"].to_string().contains(text))
+                    || matching.next().is_some()
+                {
+                    return Err(format!("{label}: expected one {text} result for {id}"));
+                }
+            }
+            2
+        }
+        Backend::Codex => 1,
+    };
+    if lane.quick_runs.load(Ordering::Acquire) != quick_after_turn1 + expected {
         return Err(format!(
-            "{label}: quick tool ran {} times on turn 2, expected 1",
+            "{label}: quick tool ran {} times on turn 2, expected {expected}",
             lane.quick_runs.load(Ordering::Acquire) - quick_after_turn1
         ));
     }
@@ -586,6 +633,16 @@ async fn run_case(
         .await
         .map_err(|error| format!("{label}: final shutdown: {error}"))?;
     drop(rt);
+    if backend == Backend::Claude {
+        let log = facts(&gates).log(session);
+        let folded =
+            nanocode_durability_core::fold_facts::<nanocode::claude::durability::ClaudeFold>(&*log)
+                .await
+                .map_err(|error| format!("{label}: reopen after mixed tools: {error}"))?;
+        if folded.seq() == 0 {
+            return Err(format!("{label}: empty fold after mixed tools"));
+        }
+    }
     Ok(lane.issued.load(Ordering::Acquire))
 }
 
