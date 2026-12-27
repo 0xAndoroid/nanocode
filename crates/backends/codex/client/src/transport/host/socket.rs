@@ -38,7 +38,7 @@ impl ResponsesSocket {
         auth: &OpenAiAuthSnapshot,
         session_id: &str,
         thread_id: &str,
-        turn_state: Option<&str>,
+        routing: crate::client::transport::Routing<'_>,
         responses_lite: bool,
     ) -> Result<(Self, ConnectionMetadata), ResponsesError> {
         let request = HostConnectRequest::new_with_thread_id(
@@ -48,8 +48,9 @@ impl ResponsesSocket {
             auth.is_fedramp(),
             session_id,
             thread_id,
-            turn_state,
-        );
+            routing.turn_state,
+        )
+        .with_routing_hint(routing.hint);
         let request = if responses_lite {
             request
         } else {

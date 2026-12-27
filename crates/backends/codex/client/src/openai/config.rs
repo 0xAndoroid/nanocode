@@ -259,6 +259,24 @@ impl ModelConfig {
         prefixed_model_id(self.model_id_prefix.as_deref(), model)
     }
 
+    pub(crate) fn serves_chatgpt_plan(
+        &self,
+        auth: &crate::client::OpenAiAuthSnapshot,
+        transport: ResponsesTransport,
+    ) -> bool {
+        let plan = crate::client::OpenAiAuthMode::ChatGpt;
+        let official = match transport {
+            ResponsesTransport::WebSocket => self.websocket_url == plan.default_websocket_url(),
+            ResponsesTransport::Https => self.api_base_url == plan.default_api_base_url(),
+        };
+        official
+            && auth.mode() == plan
+            && self.auth.mode() == plan
+            && !self.auth.is_gateway_managed()
+            && self.responses_gateway.is_none()
+            && self.chat_gateway.is_none()
+    }
+
     #[doc(hidden)]
     pub fn retarget(&mut self, model: Model) {
         if let Some(gateway) = self.responses_gateway.as_deref()

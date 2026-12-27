@@ -40,7 +40,7 @@ pub(crate) async fn connect_socket(
     auth: &OpenAiAuthSnapshot,
     session_id: &str,
     thread_id: &str,
-    turn_state: Option<&str>,
+    routing: crate::client::transport::Routing<'_>,
 ) -> Result<(ResponsesSocket, ConnectionMetadata), ResponsesError> {
     let host = platform
         .host
@@ -52,7 +52,7 @@ pub(crate) async fn connect_socket(
         auth,
         session_id,
         thread_id,
-        turn_state,
+        routing,
         config.model.uses_responses_lite(),
     )
     .await

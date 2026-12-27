@@ -28,7 +28,7 @@ pub(crate) mod telemetry;
 mod wire;
 pub(crate) use wire::{
     BETA_FEATURES_HEADER, EXCLUDE_HEADER, EXCLUDE_STREAM_FIELDS_HEADER, EXCLUDED_FIELDS,
-    EXCLUDED_STREAM_FIELDS, OutgoingRequest, REMOTE_COMPACTION_V2_FEATURE,
+    EXCLUDED_STREAM_FIELDS, OutgoingRequest, REMOTE_COMPACTION_V2_FEATURE, ROUTING_HINT_HEADER,
 };
 
 use std::{fmt, str::FromStr};
@@ -51,13 +51,19 @@ pub use retry_after::RetryAfter;
 pub(crate) use retry_after::RetryReceipt;
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
-pub use socket::socket_headers_for_sim;
+pub use socket::{socket_handshake_for_sim, socket_headers_for_sim};
 pub use telemetry::TRANSPORT;
 pub use wire::EncodedRequest;
 
 pub(crate) enum SendOutcome {
     Sent,
     Disconnected,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Routing<'a> {
+    pub(crate) turn_state: Option<&'a str>,
+    pub(crate) hint: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

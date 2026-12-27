@@ -15,7 +15,7 @@ use crate::client::{
         service_error::FailurePhase,
         stream::{self, ResponseEventSource},
     },
-    transport::{OutgoingRequest, error::Credentials},
+    transport::{OutgoingRequest, Routing, error::Credentials},
 };
 
 use super::super::{
@@ -418,6 +418,7 @@ async fn send_with_auth_recovery(
     let (auth, result) = service
         .send_rotating(credentials, |auth, rotated| async move {
             attempt.admit_dispatch().await?;
+            let hint = service.routing_hint(attempt, &auth, ResponsesTransport::Https);
             service
                 .platform
                 .http()
@@ -425,7 +426,10 @@ async fn send_with_auth_recovery(
                     &service.config.api_base_url,
                     &auth,
                     &attempt.profile,
-                    if rotated { None } else { turn_state },
+                    Routing {
+                        turn_state: if rotated { None } else { turn_state },
+                        hint: hint.as_deref(),
+                    },
                     request,
                     &attempt.observer,
                 )

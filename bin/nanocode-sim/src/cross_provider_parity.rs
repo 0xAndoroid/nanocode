@@ -38,6 +38,15 @@ use nanocode_backend_claude_client::{
     sim::{self as claude_client_sim, Mutation as ClaudeClientRule},
     transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
+use nanocode_backend_codex::client::{
+    __private::apply_mode_defaults,
+    ContentItem, MessageRole, ModelConfig,
+    auth::{
+        OpenAiAuthError, OpenAiAuthFuture, OpenAiAuthMode, OpenAiAuthSnapshot, OpenAiAuthSource,
+    },
+    responses::{Continuation, RequestProfile, ResponsesInput, render_frame_for_sim},
+    transport::{ResponsesGateway, socket_handshake_for_sim},
+};
 use nanocode_gatelog::{AtRisk, Codec, SqlGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_http::types::{HeaderMap, HeaderValue, StatusCode};
@@ -76,6 +85,9 @@ pub enum CrossProviderParityMutation {
     UnpricedAsZero,
     CodexServedTierIgnored,
     CodexTierLabelsReparsed,
+    CodexRoutingHintDropped,
+    CodexRoutingHintUnscoped,
+    CodexRoutingFieldsNotFirst,
     ClaudeServedSpeedIgnored,
     CacheWriteDetailsDropped,
     CutCallKeepsResending,
@@ -100,6 +112,9 @@ impl CrossProviderParityMutation {
             "unpriced_as_zero" => Some(Self::UnpricedAsZero),
             "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
             "codex_tier_labels_reparsed" => Some(Self::CodexTierLabelsReparsed),
+            "codex_routing_hint_dropped" => Some(Self::CodexRoutingHintDropped),
+            "codex_routing_hint_unscoped" => Some(Self::CodexRoutingHintUnscoped),
+            "codex_routing_fields_not_first" => Some(Self::CodexRoutingFieldsNotFirst),
             "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
             "cache_write_details_dropped" => Some(Self::CacheWriteDetailsDropped),
             "cut_call_keeps_resending" => Some(Self::CutCallKeepsResending),
@@ -125,6 +140,9 @@ impl CrossProviderParityMutation {
             Self::UnpricedAsZero => "unpriced_as_zero",
             Self::CodexServedTierIgnored => "codex_served_tier_ignored",
             Self::CodexTierLabelsReparsed => "codex_tier_labels_reparsed",
+            Self::CodexRoutingHintDropped => "codex_routing_hint_dropped",
+            Self::CodexRoutingHintUnscoped => "codex_routing_hint_unscoped",
+            Self::CodexRoutingFieldsNotFirst => "codex_routing_fields_not_first",
             Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
             Self::CacheWriteDetailsDropped => "cache_write_details_dropped",
             Self::CutCallKeepsResending => "cut_call_keeps_resending",
@@ -148,6 +166,9 @@ impl CrossProviderParityMutation {
             "unpriced_as_zero",
             "codex_served_tier_ignored",
             "codex_tier_labels_reparsed",
+            "codex_routing_hint_dropped",
+            "codex_routing_hint_unscoped",
+            "codex_routing_fields_not_first",
             "claude_served_speed_ignored",
             "cache_write_details_dropped",
             "cut_call_keeps_resending",
@@ -3567,6 +3588,245 @@ impl TierReply {
     }
 }
 
+async fn codex_tier_turn(
+    seed: u64,
+    clock: &Arc<Clock>,
+    client: OpenAi,
+    tier: nanocode::ServiceTier,
+) -> Result<Vec<Value>, String> {
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder(crate::context())
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .openai(CodexHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, TIER_LABEL_MODEL))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    if tier != nanocode::ServiceTier::Standard {
+        agent
+            .set_service_tier(tier)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let done = agent
+        .prompt(PromptRequest::new("Finish the tier probe"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    if done.final_message() != "done" {
+        return Err(format!("tier probe received {:?}", done.final_message()));
+    }
+    std::iter::from_fn(|| events.try_recv())
+        .filter(|event| event.kind == AgentEventKind::ModelCallCompleted)
+        .map(|event| event.decode_payload::<Value>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+const ROUTING_HINT_HEADER: &str = "x-codex-routing-hint";
+const PLAN_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+
+struct PlanLogin;
+
+impl OpenAiAuthSource for PlanLogin {
+    fn validate(&self) -> Result<(), OpenAiAuthError> {
+        Ok(())
+    }
+
+    fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>> {
+        let mode = OpenAiAuthMode::ChatGpt;
+        let signed = OpenAiAuthSnapshot::new(mode, "plan-token", Some("plan-account"), false, 0);
+        Box::pin(async move { Ok(signed) })
+    }
+
+    fn recover_unauthorized(
+        &self,
+        _rejected: &OpenAiAuthSnapshot,
+    ) -> OpenAiAuthFuture<'_, Result<(), OpenAiAuthError>> {
+        Box::pin(async { Err(OpenAiAuthError::AccountChanged) })
+    }
+}
+
+fn plan_login() -> OpenAiAuth {
+    OpenAiAuth::managed_chatgpt(Arc::new(PlanLogin))
+}
+
+fn routing_fields_not_first(mutation: CrossProviderParityMutation, frame: String) -> String {
+    if mutation == CrossProviderParityMutation::CodexRoutingFieldsNotFirst {
+        frame.replacen(r#""stream":true,"#, "", 1)
+    } else {
+        frame
+    }
+}
+
+fn check_codex_routing_handshake(mutation: CrossProviderParityMutation) -> Result<(), String> {
+    use nanocode::ServiceTier::{Fast, Standard};
+    let model = TIER_LABEL_MODEL.parse::<Model>()?;
+    let plan = || {
+        let mut config = ModelConfig::for_sim(model);
+        config.auth = plan_login();
+        apply_mode_defaults(&mut config, OpenAiAuthMode::ChatGpt);
+        config
+    };
+    let key = ModelConfig::for_sim(model);
+    let mut moved = plan();
+    moved.websocket_url = "wss://plan.invalid/backend-api/codex/responses".to_owned();
+    let mut host_login = plan();
+    host_login.auth = OpenAiAuth::host_managed_chatgpt();
+    let profile = RequestProfile::new("sim-routing", "routing-key", Arc::default());
+    let routes = [
+        ("plan", plan(), Fast, Some("model=gpt-6-luna;tier=priority")),
+        ("plan", plan(), Standard, Some("model=gpt-6-luna")),
+        ("key", key, Fast, None),
+        ("plan login on another endpoint", moved, Fast, None),
+        ("host-managed login", host_login, Fast, None),
+    ];
+    for (route, config, tier, expected) in routes {
+        let headers = socket_handshake_for_sim(&config, &profile, model, tier)
+            .map_err(|error| format!("{route} handshake: {error}"))?;
+        let hint = headers
+            .get(ROUTING_HINT_HEADER)
+            .map(|value| value.to_str().map_err(|error| error.to_string()))
+            .transpose()?;
+        if hint != expected {
+            return Err(format!(
+                "{route} {tier:?} handshake sent {ROUTING_HINT_HEADER} {hint:?}, the official client sends {expected:?}"
+            ));
+        }
+    }
+    let history = [ResponseItem::message(
+        MessageRole::User,
+        [ContentItem::input_text("hi")],
+    )];
+    let input = ResponsesInput::new(profile.prefix(), &history, None);
+    let continued = Continuation {
+        previous_response_id: "resp-1",
+        sent: 0,
+    };
+    let frames = [
+        (
+            Fast,
+            Some(continued),
+            r#"{"type":"response.create","model":"gpt-6-luna","stream":true,"service_tier":"priority","previous_response_id":"resp-1","input":"#,
+        ),
+        (
+            Standard,
+            None,
+            r#"{"type":"response.create","model":"gpt-6-luna","stream":true,"input":"#,
+        ),
+    ];
+    for (tier, continuation, expected) in frames {
+        let frame = render_frame_for_sim(
+            &plan(),
+            ResponsesTransport::WebSocket,
+            model,
+            tier,
+            input,
+            continuation,
+            &profile,
+        )
+        .map_err(|error| format!("plan frame: {error}"))?;
+        let frame = routing_fields_not_first(mutation, frame);
+        if !frame.starts_with(expected) {
+            return Err(format!(
+                "plan {tier:?} frame starts {:?}, the official client starts {expected:?}",
+                frame.get(..expected.len())
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn check_codex_routing_requests(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: CrossProviderParityMutation,
+) -> Result<(), String> {
+    let model = TIER_LABEL_MODEL.parse::<Model>()?;
+    let routes = [
+        (
+            "plan",
+            OpenAi::builder(plan_login()).model(model),
+            Some("model=gpt-6-luna;tier=priority"),
+            Some(PLAN_RESPONSES_URL),
+        ),
+        (
+            "key",
+            OpenAi::builder(OpenAiAuth::api_key("sk-sim")).model(model),
+            None,
+            None,
+        ),
+        (
+            "gateway",
+            OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+                .model(model)
+                .responses_gateway(ResponsesGateway::openrouter()),
+            None,
+            None,
+        ),
+        (
+            "plan login on another endpoint",
+            OpenAi::builder(plan_login())
+                .model(model)
+                .api_base_url("https://plan.invalid/backend-api/codex"),
+            None,
+            None,
+        ),
+    ];
+    for (route, openai, expected, endpoint) in routes {
+        let sender = Arc::new(ScriptedCodexSender::new(vec![
+            TierReply::Completed(None).sse(0),
+        ]));
+        let client = openai
+            .raw_api_events(false)
+            .host_transport(ScriptedCodexHostTransport(Arc::clone(&sender)))
+            .transport(ResponsesTransport::Https)
+            .build()
+            .map_err(|error| format!("{route} client: {error}"))?;
+        codex_tier_turn(seed, clock, client, nanocode::ServiceTier::Fast).await?;
+        let sent = sender.captured();
+        let [request] = sent.as_slice() else {
+            return Err(format!("{route} route sent {} requests", sent.len()));
+        };
+        let hint = request
+            .headers
+            .iter()
+            .find(|(name, _)| name == ROUTING_HINT_HEADER)
+            .map(|(_, value)| value.as_str());
+        if hint != expected {
+            return Err(format!(
+                "{route} request sent {ROUTING_HINT_HEADER} {hint:?}, the official client sends {expected:?}"
+            ));
+        }
+        if endpoint.is_some_and(|endpoint| request.endpoint != endpoint) {
+            return Err(format!("{route} request went to {}", request.endpoint));
+        }
+        let body = routing_fields_not_first(mutation, request.body.clone());
+        let start = r#"{"model":"gpt-6-luna","stream":true,"service_tier":"priority","input":"#;
+        if endpoint.is_some() && !body.starts_with(start) {
+            return Err(format!(
+                "{route} body starts {:?}, the official client starts {start:?}",
+                body.get(..start.len())
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct TierLabelCase {
     tier: nanocode::ServiceTier,
     requested: Option<&'static str>,
@@ -3629,51 +3889,8 @@ async fn check_codex_tier_labels(seed: u64, clock: &Arc<Clock>) -> Result<(), St
             .model(TIER_LABEL_MODEL.parse::<Model>()?)
             .build()
             .map_err(|error| error.to_string())?;
-        let store = nanocode::session_store(SimSql::open(seed, clock).store())
-            .map_err(|error| error.to_string())?;
-        let runtime = Nanocode::builder(crate::context())
-            .runner_management(false)
-            .workspace(std::env::temp_dir())
-            .openai(CodexHarness::new(client).headless(true))
-            .durability(store)
-            .build()
-            .map_err(|error| error.to_string())?;
-        let (agent, mut events) = runtime
-            .spawn()
-            .harness_model(ModelSelection::new(HarnessFamily::Codex, TIER_LABEL_MODEL))
-            .build()
-            .await
-            .map_err(|error| error.to_string())?;
-        if tier != Standard {
-            agent
-                .set_service_tier(tier)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        let done = agent
-            .prompt(PromptRequest::new("Finish the tier label probe"))
-            .await
-            .map_err(|error| error.to_string())?
-            .result()
-            .await
-            .map_err(|error| error.to_string())?;
-        agent.shutdown().await.map_err(|error| error.to_string())?;
-        runtime
-            .shutdown()
-            .await
-            .map_err(|error| error.to_string())?;
-        if done.final_message() != "done" {
-            return Err(format!(
-                "tier label probe received {:?}",
-                done.final_message()
-            ));
-        }
+        let completed = codex_tier_turn(seed, clock, client, tier).await?;
         let sent = sender.captured();
-        let completed = std::iter::from_fn(|| events.try_recv())
-            .filter(|event| event.kind == AgentEventKind::ModelCallCompleted)
-            .map(|event| event.decode_payload::<Value>())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
         if sent.len() != replies.len() || completed.len() != replies.len() {
             return Err(format!(
                 "tier label probe {tier:?} sent {} requests and completed {} calls for {} replies",
@@ -4362,6 +4579,16 @@ fn run_checks(
         CrossProviderParityMutation::CutCallKeepsResending => {
             sim::mutate(Mutation::CutCallKeepsResending)
         }
+        CrossProviderParityMutation::CodexRoutingHintDropped => {
+            nanocode_backend_codex::client::sim::mutate(
+                nanocode_backend_codex::client::sim::Mutation::RoutingHintDropped,
+            );
+        }
+        CrossProviderParityMutation::CodexRoutingHintUnscoped => {
+            nanocode_backend_codex::client::sim::mutate(
+                nanocode_backend_codex::client::sim::Mutation::RoutingHintUnscoped,
+            );
+        }
         _ => {}
     }
     if mutation == CrossProviderParityMutation::CodexServedTierIgnored {
@@ -4397,6 +4624,7 @@ fn run_checks_mutated(
         check_model_selection_matrix(&mut digest, &mut stats)?;
         check_claude_served_speed()?;
         check_eager_tool_wire()?;
+        check_codex_routing_handshake(mutation)?;
 
         let async_result: RefCell<Option<Result<(u64, u64, u64, u64, u64), String>>> =
             RefCell::new(None);
@@ -4412,6 +4640,7 @@ fn run_checks_mutated(
                 check_eager_tool_turn(seed, &clock).await?;
                 check_codex_pricing(seed, &clock).await?;
                 check_codex_tier_labels(seed, &clock).await?;
+                check_codex_routing_requests(seed, &clock, mutation).await?;
                 check_chat_tool_boundary(seed, &clock).await?;
                 check_cut_call_resend(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;

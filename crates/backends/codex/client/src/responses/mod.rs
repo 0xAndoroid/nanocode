@@ -6,7 +6,9 @@ pub(crate) use request::{
     AUDIO, CreatePolicy, FILES, Media, PlanSource, RequestPlan, ResponseCreate,
 };
 #[doc(hidden)]
-pub use request::{Continuation, render_json_for_sim, render_local_compaction_json_for_sim};
+pub use request::{
+    Continuation, render_frame_for_sim, render_json_for_sim, render_local_compaction_json_for_sim,
+};
 
 pub use request::{
     DEFAULT_FUNCTION_NAMESPACE, RenderTemplate, RequestProfile, ResponseHistory, ResponsesInput,

@@ -132,7 +132,7 @@ impl ResponsesHttp {
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
         profile: &RequestProfile,
-        turn_state: Option<&str>,
+        routing: super::Routing<'_>,
         request: &OutgoingRequest,
         observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
@@ -191,7 +191,7 @@ impl ResponsesHttp {
         }
         if self.host.is_some() {
             return self
-                .send_host(api_base_url, auth, profile, turn_state, request)
+                .send_host(api_base_url, auth, profile, routing, request)
                 .await;
         }
         let endpoint = format!("{}/responses", api_base_url.trim_end_matches('/'));
@@ -256,10 +256,17 @@ impl ResponsesHttp {
         {
             builder = builder.header(gateway_header.name(), gateway_header.value());
         }
-        if let Some(turn_state) =
-            turn_state.and_then(|value| header::HeaderValue::from_bytes(value.as_bytes()).ok())
+        if let Some(turn_state) = routing
+            .turn_state
+            .and_then(|value| header::HeaderValue::from_bytes(value.as_bytes()).ok())
         {
             builder = builder.header(TURN_STATE_HEADER, turn_state);
+        }
+        if let Some(hint) = routing
+            .hint
+            .and_then(|value| header::HeaderValue::from_bytes(value.as_bytes()).ok())
+        {
+            builder = builder.header(super::ROUTING_HINT_HEADER, hint);
         }
         let request = builder.build().map_err(map_http_error)?;
         if let Some(layer) = &self.layer {
@@ -676,7 +683,7 @@ impl ResponsesHttp {
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
         profile: &RequestProfile,
-        turn_state: Option<&str>,
+        routing: super::Routing<'_>,
         request: &OutgoingRequest,
         _observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
@@ -708,7 +715,7 @@ impl ResponsesHttp {
             )
             .await;
         }
-        self.send_host(api_base_url, auth, profile, turn_state, request)
+        self.send_host(api_base_url, auth, profile, routing, request)
             .await
     }
 }
@@ -719,7 +726,7 @@ impl ResponsesHttp {
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
         profile: &crate::client::responses::RequestProfile,
-        turn_state: Option<&str>,
+        routing: super::Routing<'_>,
         request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let session_id = profile.session_id();
@@ -729,8 +736,9 @@ impl ResponsesHttp {
             .as_deref()
             .ok_or(ResponsesError::HostUnavailable)?;
         let endpoint = format!("{}/responses", api_base_url.trim_end_matches('/'));
-        let turn_state =
-            turn_state.filter(|value| header::HeaderValue::from_bytes(value.as_bytes()).is_ok());
+        let turn_state = routing
+            .turn_state
+            .filter(|value| header::HeaderValue::from_bytes(value.as_bytes()).is_ok());
         let headers = self.gateway.as_deref().map_or_else(Vec::new, |gateway| {
             gateway
                 .headers()
@@ -748,6 +756,7 @@ impl ResponsesHttp {
             thread_id,
             turn_state,
         )
+        .with_routing_hint(routing.hint)
         .with_headers(&headers);
         if !request.responses_lite() {
             connect = connect.without_responses_lite();

@@ -126,6 +126,7 @@ pub struct HostConnectRequest<'a> {
     session_id: &'a str,
     thread_id: &'a str,
     turn_state: Option<&'a str>,
+    routing_hint: Option<&'a str>,
     headers: &'a [super::GatewayHeader],
     responses_lite: bool,
     plain_headers: bool,
@@ -169,6 +170,7 @@ impl<'a> HostConnectRequest<'a> {
             session_id,
             thread_id,
             turn_state,
+            routing_hint: None,
             headers: &[],
             responses_lite: true,
             plain_headers: false,
@@ -178,6 +180,11 @@ impl<'a> HostConnectRequest<'a> {
     #[must_use]
     pub const fn without_responses_lite(mut self) -> Self {
         self.responses_lite = false;
+        self
+    }
+
+    pub(crate) const fn with_routing_hint(mut self, routing_hint: Option<&'a str>) -> Self {
+        self.routing_hint = routing_hint;
         self
     }
 
@@ -236,6 +243,11 @@ impl<'a> HostConnectRequest<'a> {
         self.turn_state
     }
 
+    #[must_use]
+    pub const fn routing_hint(&self) -> Option<&'a str> {
+        self.routing_hint
+    }
+
     fn common_headers(&self) -> Result<HeaderMap, HostError> {
         let mut headers = HeaderMap::new();
         if self.sends_bearer_token() {
@@ -269,6 +281,12 @@ impl<'a> HostConnectRequest<'a> {
             .and_then(|state| HeaderValue::from_str(state).ok())
         {
             headers.insert(TURN_STATE_HEADER, turn_state);
+        }
+        if let Some(routing_hint) = self
+            .routing_hint
+            .and_then(|hint| HeaderValue::from_str(hint).ok())
+        {
+            headers.insert(super::ROUTING_HINT_HEADER, routing_hint);
         }
         headers.insert(
             super::EXCLUDE_HEADER,

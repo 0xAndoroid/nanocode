@@ -41,7 +41,7 @@ use crate::client::{
     },
     transport::OutgoingRequest,
     transport::{
-        SendOutcome,
+        Routing, SendOutcome,
         error::Credentials,
         platform::{self, ServiceFuture},
     },
@@ -1095,12 +1095,7 @@ impl ResponsesService {
         );
         let mut credentials = Credentials::new();
         let result = self
-            .connect_with_auth_recovery(
-                request.profile.session_id(),
-                request.profile.thread_id(),
-                turn_state,
-                &mut credentials,
-            )
+            .connect_with_auth_recovery(request, turn_state, &mut credentials)
             .instrument(connect_span.clone())
             .await;
         let elapsed = started_at.elapsed();
@@ -1162,22 +1157,40 @@ impl ResponsesService {
         })
     }
 
+    pub(crate) fn routing_hint(
+        &self,
+        request: &ResponsesAttempt,
+        auth: &OpenAiAuthSnapshot,
+        transport: ResponsesTransport,
+    ) -> Option<String> {
+        CreatePolicy::new(
+            transport,
+            request.model(),
+            request.thinking(),
+            request.service_tier(),
+        )
+        .routing_hint(&self.config, auth, &request.profile)
+    }
+
     async fn connect_with_auth_recovery(
         &self,
-        session_id: &str,
-        thread_id: &str,
+        request: &ResponsesAttempt,
         turn_state: Option<&str>,
         credentials: &mut Credentials,
     ) -> Result<(ResponsesSocket, ConnectionMetadata, OpenAiAuthSnapshot), ResponsesError> {
         let (auth, result) = self
             .send_rotating(credentials, |auth, rotated| async move {
+                let hint = self.routing_hint(request, &auth, ResponsesTransport::WebSocket);
                 platform::connect_socket(
                     &self.platform,
                     &self.config,
                     &auth,
-                    session_id,
-                    thread_id,
-                    if rotated { None } else { turn_state },
+                    request.profile.session_id(),
+                    request.profile.thread_id(),
+                    Routing {
+                        turn_state: if rotated { None } else { turn_state },
+                        hint: hint.as_deref(),
+                    },
                 )
                 .await
             })

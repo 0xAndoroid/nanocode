@@ -102,7 +102,7 @@ impl ResponsesSocket {
         auth: &OpenAiAuthSnapshot,
         session_id: &str,
         thread_id: &str,
-        turn_state: Option<&str>,
+        routing: super::Routing<'_>,
         responses_lite: bool,
     ) -> Result<nanocode_http::types::Request<()>, ResponsesError> {
         let mut request =
@@ -165,8 +165,19 @@ impl ResponsesSocket {
                 })?,
             );
         }
-        if let Some(turn_state) = turn_state.and_then(|state| HeaderValue::from_str(state).ok()) {
+        if let Some(turn_state) = routing
+            .turn_state
+            .and_then(|state| HeaderValue::from_str(state).ok())
+        {
             request.headers_mut().insert(TURN_STATE_HEADER, turn_state);
+        }
+        if let Some(hint) = routing
+            .hint
+            .and_then(|hint| HeaderValue::from_str(hint).ok())
+        {
+            request
+                .headers_mut()
+                .insert(super::ROUTING_HINT_HEADER, hint);
         }
         request.headers_mut().insert(
             super::EXCLUDE_HEADER,
@@ -196,7 +207,7 @@ impl ResponsesSocket {
         auth: &OpenAiAuthSnapshot,
         session_id: &str,
         thread_id: &str,
-        turn_state: Option<&str>,
+        routing: super::Routing<'_>,
         responses_lite: bool,
     ) -> Result<(Self, ConnectionMetadata), ResponsesError> {
         let request = Self::build_connect_request(
@@ -204,7 +215,7 @@ impl ResponsesSocket {
             auth,
             session_id,
             thread_id,
-            turn_state,
+            routing,
             responses_lite,
         )?;
         let (socket, response) = timeout(CONNECT_TIMEOUT, connect_deflate(request))
@@ -596,8 +607,40 @@ pub fn socket_headers_for_sim(
         &auth,
         "sess",
         "thread",
-        None,
+        super::Routing {
+            turn_state: None,
+            hint: None,
+        },
         responses_lite,
+    )?;
+    Ok(request.headers().clone())
+}
+
+#[doc(hidden)]
+pub fn socket_handshake_for_sim(
+    config: &crate::client::ModelConfig,
+    profile: &crate::client::responses::RequestProfile,
+    model: crate::client::Model,
+    service_tier: crate::client::pricing::ServiceTier,
+) -> Result<nanocode_http::types::HeaderMap, ResponsesError> {
+    let auth = OpenAiAuthSnapshot::new(config.auth.mode(), "tok", Some("account"), false, 0);
+    let hint = crate::client::responses::CreatePolicy::new(
+        crate::client::ResponsesTransport::WebSocket,
+        model,
+        config.thinking,
+        service_tier.effective_for_model(model),
+    )
+    .routing_hint(config, &auth, profile);
+    let request = ResponsesSocket::build_connect_request(
+        &config.websocket_url,
+        &auth,
+        profile.session_id(),
+        profile.thread_id(),
+        super::Routing {
+            turn_state: None,
+            hint: hint.as_deref(),
+        },
+        model.uses_responses_lite(),
     )?;
     Ok(request.headers().clone())
 }

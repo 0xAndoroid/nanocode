@@ -1473,6 +1473,9 @@ struct WireCreate<'a> {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<&'static str>,
     model: &'a str,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_response_id: Option<&'a str>,
     input: &'a RequestInput<'a>,
@@ -1482,7 +1485,6 @@ struct WireCreate<'a> {
     parallel_tool_calls: bool,
     reasoning: ReasoningControls<'a>,
     store: bool,
-    stream: bool,
     include: [&'static str; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u64>,
@@ -1493,8 +1495,6 @@ struct WireCreate<'a> {
     prompt_cache_options: Option<PromptCacheOptionsWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<TextControls<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    service_tier: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     generate: Option<bool>,
     client_metadata: ClientMetadata<'a>,
@@ -1515,6 +1515,8 @@ impl Serialize for ResponseCreate<'_> {
         WireCreate {
             kind: template.websocket.then_some("response.create"),
             model: &template.model,
+            stream: true,
+            service_tier: template.service_tier.as_deref(),
             previous_response_id: self.previous_response_id,
             input: &self.input,
             tools: self.tools.as_deref(),
@@ -1527,7 +1529,6 @@ impl Serialize for ResponseCreate<'_> {
                 context: template.lite.then_some("all_turns"),
             },
             store: template.store,
-            stream: true,
             include: ["reasoning.encrypted_content"],
             max_output_tokens: template.max_output_tokens,
             prompt_cache_key: &template.prompt_cache_key,
@@ -1540,7 +1541,6 @@ impl Serialize for ResponseCreate<'_> {
                 format: template.format.as_deref(),
             }
             .present(),
-            service_tier: template.service_tier.as_deref(),
             generate: self.generate,
             client_metadata: ClientMetadata {
                 session_id: &template.session_id,
@@ -1764,6 +1764,28 @@ impl CreatePolicy {
         self.hedge = true;
         self
     }
+
+    pub(crate) fn routing_hint(
+        self,
+        config: &ModelConfig,
+        auth: &crate::client::OpenAiAuthSnapshot,
+        profile: &RequestProfile,
+    ) -> Option<String> {
+        use crate::sim::{Mutation, mutated};
+        if mutated(Mutation::RoutingHintDropped) {
+            return None;
+        }
+        if !config.serves_chatgpt_plan(auth, self.transport)
+            && !mutated(Mutation::RoutingHintUnscoped)
+        {
+            return None;
+        }
+        let model = profile.wire_model(config, self.model);
+        Some(match self.service_tier.request_value(self.model) {
+            Some(service_tier) => format!("model={model};tier={service_tier}"),
+            None => format!("model={model}"),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -1852,6 +1874,20 @@ pub fn render_json_for_sim(
     let create = ResponseCreate::render(config, policy, canonical, continuation, profile, None)?;
     let body = create.encode()?;
     serde_json::from_str(&body)
+}
+
+#[doc(hidden)]
+pub fn render_frame_for_sim(
+    config: &ModelConfig,
+    transport: crate::client::ResponsesTransport,
+    model: crate::client::Model,
+    service_tier: ServiceTier,
+    canonical: ResponsesInput<'_>,
+    continuation: Option<Continuation<'_>>,
+    profile: &RequestProfile,
+) -> Result<String, serde_json::Error> {
+    let policy = CreatePolicy::new(transport, model, Thinking::Medium, service_tier);
+    ResponseCreate::render(config, policy, canonical, continuation, profile, None)?.encode()
 }
 
 #[doc(hidden)]
