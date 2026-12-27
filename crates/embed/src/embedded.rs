@@ -181,7 +181,6 @@ impl Session {
             plan.config,
             &plan.model,
             plan.launch.thinking,
-            host::EmbedHooks::default(),
             true,
             plan.no_tools,
         )

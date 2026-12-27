@@ -112,40 +112,6 @@ pub struct ClaudeQuotaEvidence {
     pub seven_day_valid: bool,
 }
 
-pub async fn run(
-    harness: QuotaHarness,
-    account: Option<&str>,
-    home: &Path,
-    json: bool,
-) -> Result<()> {
-    let report = fetch(harness, account, home).await?;
-    let mut out = std::io::stdout().lock();
-    if json {
-        serde_json::to_writer(&mut out, &report)?;
-        std::io::Write::write_all(&mut out, b"\n")?;
-    } else {
-        use std::io::Write as _;
-        writeln!(out, "provider: {}", report.provider)?;
-        writeln!(out, "account: {}", report.account)?;
-        for bucket in &report.buckets {
-            let pct = bucket
-                .remaining_fraction
-                .map_or_else(|| "n/a".to_owned(), |f| format!("{:.1}%", f * 100.0));
-            let status = bucket.status.as_deref().unwrap_or("unknown");
-            let reset = bucket
-                .resets_at
-                .map_or_else(|| "n/a".to_owned(), |ts| ts.to_string());
-            writeln!(
-                out,
-                "  {}: remaining={pct} status={status} resets_at={reset}",
-                bucket.bucket_id
-            )?;
-        }
-    }
-    std::io::Write::flush(&mut out)?;
-    Ok(())
-}
-
 pub(crate) fn account_label(account: Option<&str>) -> &str {
     account
         .map(str::trim)

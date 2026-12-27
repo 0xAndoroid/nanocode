@@ -17,7 +17,7 @@ use nanocode_agent_host::GateLogs;
 use super::{CommandPolicy, SessionContext, SessionSettings};
 use crate::{
     auth_mode,
-    config::{AuthMode, GoogleOptions, Harness},
+    config::{AuthMode, Harness},
     host::{self, EmbedClients, EmbedHostConfig, PiEndpointConfig, Result, Subagents},
 };
 
@@ -338,8 +338,7 @@ impl OpenOptions {
             _ => return Err("select plan or api-key authentication".into()),
         };
         let cache_ttl = resolve_cache_ttl(self.cache_ttl, model, auth_mode)?;
-        let google = GoogleOptions::default();
-        let (clients, google_override) = self.clients(auth_mode, model, &google)?;
+        let (clients, google_override) = self.clients(auth_mode, model)?;
         Ok(EmbedHostConfig {
             subagents: if settings.no_subagents == Some(true) {
                 Subagents::Off
@@ -352,30 +351,14 @@ impl OpenOptions {
             gates: Some(gates),
             replace: self.hand.is_some(),
             tool_providers: self.tool_providers.clone(),
-            runners: Vec::new(),
-            runner_servers: Vec::new(),
-            gateway: None,
-            google,
             google_override,
-            auth_mode,
             system_prompt,
             clients,
             headless: true,
             cyber_access_program: self.cyber_access_program,
             cache_ttl,
             context_window: self.context_window,
-            max_output_tokens: None,
-            compact_instructions: false,
-            codex_direct: false,
-            direct_tools: Vec::new(),
-            codesign: true,
-            skip_finish_check: true,
             image_elision: self.image_elision,
-            no_reasoning_replay: false,
-            tool_output_token_limit: None,
-            lean_tool_arguments: false,
-            working_state: None,
-            hedge: nanocode::hedge::HedgePolicy::DEFAULT,
         })
     }
 
@@ -383,7 +366,6 @@ impl OpenOptions {
         &self,
         mode: AuthMode,
         model: &ModelSelection,
-        google: &GoogleOptions,
     ) -> Result<(EmbedClients, Option<nanocode::antigravity::GoogleConfig>)> {
         let antigravity = model.family().as_str() == nanocode::antigravity::FAMILY;
         let pi = model.family().as_str() == nanocode::pi::FAMILY;
@@ -406,7 +388,7 @@ impl OpenOptions {
             model,
             true,
             self.account.as_deref(),
-            google,
+            None,
             &self.home,
             &env,
         )?;

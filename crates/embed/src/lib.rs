@@ -6,7 +6,6 @@ pub mod embedded;
 pub mod host;
 pub mod identity;
 pub mod login;
-pub mod models;
 pub mod quota;
 #[doc(hidden)]
 pub mod sim;

@@ -1,8 +1,186 @@
-pub use nanocode_embed::config::{
-    AuthMode as AuthModeArg, GatewayKind as GatewayArg, GoogleAuth as GoogleAuthArg,
-    GoogleOptions as GoogleArgs, Harness as HarnessArg, RemoteOptions as RemoteArgs,
-    RunnerMode as RunnerModeArg,
-};
+pub use nanocode_embed::config::{AuthMode as AuthModeArg, Harness as HarnessArg};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatewayArg {
+    Openrouter,
+    Vercel,
+    Cloudflare,
+    CloudflareGateway,
+}
+
+impl GatewayArg {
+    pub const ALL: [Self; 4] = [
+        Self::Openrouter,
+        Self::Vercel,
+        Self::Cloudflare,
+        Self::CloudflareGateway,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Openrouter => "openrouter",
+            Self::Vercel => "vercel",
+            Self::Cloudflare => "cloudflare",
+            Self::CloudflareGateway => "cloudflare-gateway",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GoogleAuthArg {
+    Auto,
+    Antigravity,
+    GoogleAiPlan,
+    ApiKey,
+    Vertex,
+    VertexExpress,
+    Gateway,
+}
+
+impl GoogleAuthArg {
+    pub const ALL: [Self; 7] = [
+        Self::Auto,
+        Self::Antigravity,
+        Self::GoogleAiPlan,
+        Self::ApiKey,
+        Self::Vertex,
+        Self::VertexExpress,
+        Self::Gateway,
+    ];
+
+    pub const fn method(self) -> Option<nanocode::antigravity::AuthMethod> {
+        use nanocode::antigravity::AuthMethod;
+        match self {
+            Self::Auto => None,
+            Self::Antigravity => Some(AuthMethod::Antigravity),
+            Self::GoogleAiPlan => Some(AuthMethod::GoogleAiPlan),
+            Self::ApiKey => Some(AuthMethod::ApiKey),
+            Self::Vertex => Some(AuthMethod::Vertex),
+            Self::VertexExpress => Some(AuthMethod::VertexExpress),
+            Self::Gateway => Some(AuthMethod::Gateway),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GoogleArgs {
+    pub auth: Option<GoogleAuthArg>,
+    pub project: Option<String>,
+    pub location: Option<String>,
+}
+
+impl GoogleArgs {
+    pub fn or(self, root: Self) -> Self {
+        Self {
+            auth: self.auth.or(root.auth),
+            project: self.project.or(root.project),
+            location: self.location.or(root.location),
+        }
+    }
+
+    pub async fn resolved_config(
+        &self,
+        home: &Path,
+    ) -> std::result::Result<nanocode::antigravity::GoogleConfig, String> {
+        let mut config = self.config();
+        let lookup = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        if config.method.is_some()
+            || config.project.is_some()
+            || config.location.is_some()
+            || [
+                "AGY_LLM_GATEWAY_URL",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+            ]
+            .iter()
+            .any(|name| lookup(name).is_some())
+            || lookup("GOOGLE_GENAI_USE_VERTEXAI").is_some_and(|value| {
+                matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            })
+        {
+            return Ok(config);
+        }
+        let plan = home.join(nanocode::antigravity::PLAN_STATE_FILE);
+        match nanocode_platform::spawn_blocking(move || std::fs::symlink_metadata(plan))
+            .await
+            .map_err(|error| format!("could not check the saved Google AI plan sign-in: {error}"))?
+        {
+            Ok(_) => {
+                config.method = Some(nanocode::antigravity::AuthMethod::GoogleAiPlan);
+                return Ok(config);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not check the saved Google AI plan sign-in: {error}"
+                ));
+            }
+        }
+        let path = home.join(nanocode::antigravity::SUBSCRIPTION_STATE_FILE);
+        match nanocode_platform::spawn_blocking(move || std::fs::symlink_metadata(path))
+            .await
+            .map_err(|error| format!("could not check saved Antigravity subscription: {error}"))?
+        {
+            Ok(_) => config.method = Some(nanocode::antigravity::AuthMethod::Antigravity),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not check saved Antigravity subscription: {error}"
+                ));
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn config(&self) -> nanocode::antigravity::GoogleConfig {
+        nanocode::antigravity::GoogleConfig {
+            method: self.auth.and_then(GoogleAuthArg::method),
+            project: self.project.clone(),
+            location: self.location.clone(),
+            state: None,
+            subject: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RunnerModeArg {
+    #[default]
+    Alongside,
+    Replace,
+}
+
+impl RunnerModeArg {
+    pub const ALL: [Self; 2] = [Self::Alongside, Self::Replace];
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteArgs {
+    pub runner_connect: Option<String>,
+    pub runner_host: Option<SocketAddr>,
+    pub runner_token: Option<String>,
+    pub runner_name: Option<String>,
+    pub runner_workspace: Option<PathBuf>,
+    pub runner_mode: Option<RunnerModeArg>,
+    pub runner_call_timeout_ms: Option<u64>,
+    pub runner_connect_timeout_ms: Option<u64>,
+    pub tab: bool,
+}
+
+impl RemoteArgs {
+    pub fn replaces_workspace(&self) -> bool {
+        self.tab || self.runner_mode == Some(RunnerModeArg::Replace)
+    }
+}
 use std::{
     ffi::OsStr,
     io::Write,

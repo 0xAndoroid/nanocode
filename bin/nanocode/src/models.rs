@@ -1,5 +1,7 @@
-use nanocode::{HarnessFamily, ModelSelection, ModelTransport, ServiceTier, Thinking};
-pub use nanocode_embed::models::{family_label, features};
+use nanocode::{
+    HarnessFamily, ModelSelection, ModelTransport, ServiceTier, Thinking,
+    antigravity::{AntigravityHarness, DEFAULT_MODEL},
+};
 use nanocode_tui::{
     effort::{EffortDial, Level},
     picker::{Picker, PickerItem},
@@ -31,31 +33,21 @@ pub struct Group {
 }
 
 pub fn catalog(clients: &ModelClients) -> Vec<Group> {
-    let mut groups: Vec<Group> = nanocode_embed::models::catalog(&clients.embed)
-        .into_iter()
-        .map(|group| Group {
-            title: group.title,
-            note: group.note,
-            models: group
-                .models
-                .into_iter()
-                .map(|(model, about)| (Route::Native, model, about))
-                .collect(),
-        })
-        .collect();
-    if clients.has_native_openai() && clients.codex_listing_url().is_some() {
-        groups.insert(
-            0,
-            Group {
-                title: family_label(&HarnessFamily::Codex).to_owned(),
-                note: None,
-                models: HarnessFamily::Codex
-                    .models()
-                    .map(|model| (Route::Native, model, None))
-                    .collect(),
-            },
-        );
+    let mut groups = Vec::new();
+    for family in HarnessFamily::builtin() {
+        groups.push(builtin_group(&family, clients));
+        if family == HarnessFamily::Codex
+            && let Some(listed) = codex_listed_group(clients)
+        {
+            groups.push(listed);
+        }
     }
+    let gemini = AntigravityHarness::selection(DEFAULT_MODEL);
+    groups.push(Group {
+        title: family_label(&gemini.family()).to_owned(),
+        note: None,
+        models: vec![(Route::Native, gemini, None)],
+    });
     if let Some(go) = clients.opencode_go_models() {
         let (models, note) = match go.group() {
             Ok(models) => (models, None),
@@ -85,6 +77,26 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
         });
     }
     groups
+}
+
+fn codex_listed_group(clients: &ModelClients) -> Option<Group> {
+    if !clients.has_native_openai() {
+        return None;
+    }
+    let url = clients.codex_listing_url()?;
+    let (models, note) = match clients.codex_models() {
+        Some(Ok(served)) => (served.to_vec(), None),
+        Some(Err(note)) => (Vec::new(), Some(note)),
+        None => (Vec::new(), None),
+    };
+    Some(Group {
+        title: format!("Codex · listed by {}", listing_host(url)),
+        note,
+        models: models
+            .into_iter()
+            .map(|model| (Route::Native, ModelSelection::Codex(model), None))
+            .collect(),
+    })
 }
 
 pub(crate) fn tempo_catalog(tempo: &Tempo) -> Vec<Group> {
@@ -137,6 +149,77 @@ pub(crate) fn completions(clients: &ModelClients, partial: &str) -> Vec<(String,
         ));
     }
     words
+}
+
+fn builtin_group(family: &HarnessFamily, clients: &ModelClients) -> Group {
+    let mut title = family_label(family).to_owned();
+    let (models, note) = match family {
+        family if *family == HarnessFamily::Codex && clients.has_native_openai() => {
+            (family.models().collect(), None)
+        }
+        family if *family == HarnessFamily::Codex => match clients.codex_models() {
+            Some(Ok(served)) => {
+                if let Some(url) = clients.codex_listing_url() {
+                    title = format!("{title} · listed by {}", listing_host(url));
+                }
+                (
+                    served.iter().copied().map(ModelSelection::Codex).collect(),
+                    None,
+                )
+            }
+            Some(Err(note)) => (Vec::new(), Some(note)),
+            None => (family.models().collect(), None),
+        },
+        family if *family == HarnessFamily::Claude && clients.has_custom_claude_endpoint() => {
+            title.push_str(" · built-in catalogue");
+            (
+                family.models().collect(),
+                Some("The configured Anthropic endpoint may serve other models.".to_owned()),
+            )
+        }
+        _ => (family.models().collect(), None),
+    };
+    Group {
+        title,
+        note,
+        models: models
+            .into_iter()
+            .map(|model| (Route::Native, model, None))
+            .collect(),
+    }
+}
+
+fn listing_host(url: &str) -> String {
+    if let Ok(url) = nanocode_http::Url::parse(url)
+        && let Some(host) = url.host_str()
+    {
+        return url
+            .port()
+            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+    }
+    "configured endpoint".to_owned()
+}
+
+pub(crate) fn family_label(family: &HarnessFamily) -> &'static str {
+    if *family == HarnessFamily::Claude {
+        "Claude"
+    } else if family.as_str() == nanocode::antigravity::FAMILY {
+        "Antigravity"
+    } else {
+        "Codex"
+    }
+}
+
+pub fn features(model: &ModelSelection) -> String {
+    let capabilities = model.capabilities(ModelTransport::Native);
+    let mut features = Vec::new();
+    for tier in capabilities
+        .service_tiers()
+        .filter(|tier| *tier != ServiceTier::Standard)
+    {
+        features.push(tier.as_str());
+    }
+    features.join(" · ")
 }
 
 pub(crate) fn model_picker(

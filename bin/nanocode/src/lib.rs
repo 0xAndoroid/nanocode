@@ -584,7 +584,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             #[cfg(unix)]
             Some(Command::Update) => update::update().await,
             Some(Command::Setup(args)) => setup::setup(args, &home).await,
-            Some(Command::Quota(args)) => quota::run(
+            Some(Command::Quota(args)) => run_quota(
                 args.harness,
                 args.account.as_deref().or(cli.session.account.as_deref()),
                 &home,
@@ -1232,6 +1232,40 @@ pub(crate) fn leave_commands() -> std::io::Result<bool> {
 #[cfg(not(unix))]
 pub(crate) const fn leave_commands() -> std::io::Result<bool> {
     Ok(false)
+}
+
+async fn run_quota(
+    harness: quota::QuotaHarness,
+    account: Option<&str>,
+    home: &Path,
+    json: bool,
+) -> Result<()> {
+    let report = quota::fetch(harness, account, home).await?;
+    let mut out = std::io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut out, &report)?;
+        std::io::Write::write_all(&mut out, b"\n")?;
+    } else {
+        use std::io::Write as _;
+        writeln!(out, "provider: {}", report.provider)?;
+        writeln!(out, "account: {}", report.account)?;
+        for bucket in &report.buckets {
+            let pct = bucket
+                .remaining_fraction
+                .map_or_else(|| "n/a".to_owned(), |f| format!("{:.1}%", f * 100.0));
+            let status = bucket.status.as_deref().unwrap_or("unknown");
+            let reset = bucket
+                .resets_at
+                .map_or_else(|| "n/a".to_owned(), |ts| ts.to_string());
+            writeln!(
+                out,
+                "  {}: remaining={pct} status={status} resets_at={reset}",
+                bucket.bucket_id
+            )?;
+        }
+    }
+    std::io::Write::flush(&mut out)?;
+    Ok(())
 }
 
 #[cfg(test)]

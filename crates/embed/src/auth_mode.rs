@@ -19,7 +19,7 @@ use nanocode::{
 };
 
 use crate::{
-    config::{AuthMode, GoogleAuth, GoogleOptions},
+    config::AuthMode,
     host::{self, EmbedClients, Result},
     identity::SlotIdentity,
     quota::{PlanError, QuotaHarness},
@@ -97,7 +97,7 @@ pub fn validate_and_resolve(
     model: &ModelSelection,
     direct_native: bool,
     account: Option<&str>,
-    google: &GoogleOptions,
+    google_auth: Option<AuthMethod>,
     home: &Path,
     env: &[(String, String)],
 ) -> Result<ResolvedAuth> {
@@ -248,14 +248,14 @@ pub fn validate_and_resolve(
             }
             if family.as_str() == nanocode::antigravity::FAMILY {
                 if let Some(name) = account {
-                    if matches!(google.auth, Some(GoogleAuth::GoogleAiPlan)) {
+                    if matches!(google_auth, Some(AuthMethod::GoogleAiPlan)) {
                         return Err(
                             "--account is only supported for Antigravity subscription logins, not google-ai-plan"
                                 .into(),
                         );
                     }
-                    if let Some(other) = google.auth
-                        && !matches!(other, GoogleAuth::Auto | GoogleAuth::Antigravity)
+                    if let Some(other) = google_auth
+                        && other != AuthMethod::Antigravity
                     {
                         return Err(format!(
                             "--auth-mode plan forbids --google-auth {other:?}; use $NANOCODE_HOME subscription credentials only"
@@ -283,8 +283,8 @@ pub fn validate_and_resolve(
                     let name = accounts.into_iter().find(|name| name != "default")?;
                     antigravity_account_file_in(home, Some(&name)).ok()
                 };
-                let (method, state) = match google.auth {
-                    Some(GoogleAuth::GoogleAiPlan) => {
+                let (method, state) = match google_auth {
+                    Some(AuthMethod::GoogleAiPlan) => {
                         if !plan_path.is_file() {
                             return Err(format!(
                                 "--auth-mode plan: no Google AI plan login found at {}; run `nc login google-ai-plan`",
@@ -294,7 +294,7 @@ pub fn validate_and_resolve(
                         }
                         (AuthMethod::GoogleAiPlan, plan_path)
                     }
-                    Some(GoogleAuth::Antigravity) => {
+                    Some(AuthMethod::Antigravity) => {
                         if sub_path.is_file() {
                             (AuthMethod::Antigravity, sub_path)
                         } else if let Some(named) = first_named_sub() {
@@ -308,7 +308,7 @@ pub fn validate_and_resolve(
                             .into());
                         }
                     }
-                    None | Some(GoogleAuth::Auto) => {
+                    None => {
                         if plan_path.is_file() {
                             (AuthMethod::GoogleAiPlan, plan_path)
                         } else if sub_path.is_file() {
@@ -552,7 +552,6 @@ mod tests {
         let codex = HarnessFamily::Codex.default_model();
         let agy = nanocode::antigravity::AntigravityHarness::selection("gemini-4-neon");
         let pi = nanocode::pi::PiHarness::selection("claude-sonnet-4-6");
-        let google = GoogleOptions::default();
 
         assert!(matches!(
             validate_and_resolve(
@@ -560,7 +559,7 @@ mod tests {
                 &agy,
                 true,
                 None,
-                &google,
+                None,
                 &home,
                 &env_of(&[("GEMINI_API_KEY", "AIza-test")]),
             ),
@@ -573,7 +572,7 @@ mod tests {
                 &pi,
                 true,
                 None,
-                &google,
+                None,
                 &home,
                 &env_of(&[("ANTHROPIC_API_KEY", "sk-ant-test")]),
             )
@@ -581,8 +580,7 @@ mod tests {
         );
 
         assert!(
-            validate_and_resolve(AuthMode::ApiKey, &claude, true, None, &google, &home, &[],)
-                .is_err()
+            validate_and_resolve(AuthMode::ApiKey, &claude, true, None, None, &home, &[],).is_err()
         );
 
         for forbidden in [
@@ -597,7 +595,7 @@ mod tests {
                 &claude,
                 true,
                 None,
-                &google,
+                None,
                 &home,
                 &env_of(&[("ANTHROPIC_API_KEY", "sk-ant-valid"), forbidden]),
             );
@@ -609,7 +607,7 @@ mod tests {
             &claude,
             true,
             None,
-            &google,
+            None,
             &home,
             &env_of(&[("ANTHROPIC_API_KEY", "sk-ant-valid")]),
         )
@@ -632,7 +630,7 @@ mod tests {
                 &codex,
                 true,
                 None,
-                &google,
+                None,
                 &home,
                 &env_of(&[("OPENAI_API_KEY", "sk-openai-valid"), forbidden]),
             );
@@ -644,7 +642,7 @@ mod tests {
             &codex,
             true,
             None,
-            &google,
+            None,
             &home,
             &env_of(&[("OPENAI_API_KEY", "sk-openai-valid")]),
         )
@@ -667,7 +665,6 @@ mod tests {
         let codex = HarnessFamily::Codex.default_model();
         let agy = nanocode::antigravity::AntigravityHarness::selection("gemini-4-neon");
         let pi = nanocode::pi::PiHarness::selection("claude-sonnet-4-6");
-        let google = GoogleOptions::default();
 
         let keys_env = env_of(&[
             ("ANTHROPIC_API_KEY", "sk-ant-test"),
@@ -676,39 +673,22 @@ mod tests {
         ]);
 
         assert!(
-            validate_and_resolve(
-                AuthMode::Plan,
-                &claude,
-                true,
-                None,
-                &google,
-                &home,
-                &keys_env,
-            )
-            .is_err()
-        );
-
-        assert!(
-            validate_and_resolve(
-                AuthMode::Plan,
-                &codex,
-                true,
-                None,
-                &google,
-                &home,
-                &keys_env,
-            )
-            .is_err()
-        );
-
-        assert!(
-            validate_and_resolve(AuthMode::Plan, &agy, true, None, &google, &home, &keys_env,)
+            validate_and_resolve(AuthMode::Plan, &claude, true, None, None, &home, &keys_env,)
                 .is_err()
         );
 
         assert!(
-            validate_and_resolve(AuthMode::Plan, &pi, true, None, &google, &home, &keys_env,)
+            validate_and_resolve(AuthMode::Plan, &codex, true, None, None, &home, &keys_env,)
                 .is_err()
+        );
+
+        assert!(
+            validate_and_resolve(AuthMode::Plan, &agy, true, None, None, &home, &keys_env,)
+                .is_err()
+        );
+
+        assert!(
+            validate_and_resolve(AuthMode::Plan, &pi, true, None, None, &home, &keys_env,).is_err()
         );
 
         write_claude_home(&home, &["claude", "claude/work"], "secret-token-value");
@@ -718,7 +698,7 @@ mod tests {
                 &claude,
                 true,
                 Some("work"),
-                &google,
+                None,
                 &home,
                 &keys_env,
             )
@@ -733,7 +713,7 @@ mod tests {
                 &claude,
                 true,
                 Some("missing"),
-                &google,
+                None,
                 &home,
                 &keys_env,
             )
@@ -749,7 +729,7 @@ mod tests {
 
         std::fs::write(home.join(SUBSCRIPTION_STATE_FILE), b"{}").expect("write sub file");
         let resolved_agy =
-            validate_and_resolve(AuthMode::Plan, &agy, true, None, &google, &home, &keys_env)
+            validate_and_resolve(AuthMode::Plan, &agy, true, None, None, &home, &keys_env)
                 .expect("antigravity subscription");
         assert_eq!(
             resolved_agy,
@@ -759,17 +739,13 @@ mod tests {
             }
         );
 
-        let api_key_google = GoogleOptions {
-            auth: Some(GoogleAuth::ApiKey),
-            ..GoogleOptions::default()
-        };
         assert!(
             validate_and_resolve(
                 AuthMode::Plan,
                 &agy,
                 true,
                 None,
-                &api_key_google,
+                Some(AuthMethod::ApiKey),
                 &home,
                 &keys_env,
             )
@@ -783,7 +759,6 @@ mod tests {
     fn antigravity_named_accounts_resolve_in_plan_and_auto_and_fail_in_api_key() {
         let home = temp_home("agy-multi");
         let agy = nanocode::antigravity::AntigravityHarness::selection("gemini-4-neon");
-        let google = GoogleOptions::default();
         let accounts_dir = home.join(nanocode::antigravity::SUBSCRIPTION_ACCOUNTS_DIR);
         std::fs::create_dir_all(&accounts_dir).expect("create accounts dir");
 
@@ -807,7 +782,7 @@ mod tests {
             &agy,
             true,
             Some("gemini2"),
-            &google,
+            None,
             &home,
             &[],
         )
@@ -826,7 +801,7 @@ mod tests {
                 &agy,
                 true,
                 Some("gemini9"),
-                &google,
+                None,
                 &home,
                 &[],
             )
@@ -839,7 +814,7 @@ mod tests {
                 &agy,
                 true,
                 Some("gemini0"),
-                &google,
+                None,
                 &home,
                 &env_of(&[("GEMINI_API_KEY", "AIza-test")]),
             )

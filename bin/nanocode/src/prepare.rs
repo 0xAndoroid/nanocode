@@ -264,7 +264,7 @@ pub(super) fn resolve_auth(
         model,
         route == host::Route::Native && gateway.is_none(),
         args.account.as_deref(),
-        &args.google,
+        args.google.auth.and_then(cli::GoogleAuthArg::method),
         home,
         &std::env::vars().collect::<Vec<_>>(),
     )
