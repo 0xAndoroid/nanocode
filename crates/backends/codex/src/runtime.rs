@@ -207,6 +207,9 @@ impl RuntimeBackend for CodexHarness {
                 .codesign(codesign)
                 .workspace(workspace.to_path_buf());
             builder.model_explicit = spec.parent.is_none() && spec.checkpoint.is_none();
+            if let Some(service_tier) = spec.options.selected_service_tier() {
+                builder = builder.service_tier(service_tier);
+            }
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);
             }

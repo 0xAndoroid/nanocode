@@ -385,6 +385,8 @@ pub struct SpawnOptions {
     pub stateless_http: bool,
     #[doc(hidden)]
     pub session_id: Option<String>,
+    #[doc(hidden)]
+    pub service_tier: Option<crate::ServiceTier>,
 }
 
 impl SpawnOptions {
@@ -399,6 +401,7 @@ impl SpawnOptions {
             provider: None,
             stateless_http: false,
             session_id: None,
+            service_tier: None,
         }
     }
 
@@ -528,6 +531,17 @@ impl SpawnOptions {
     #[must_use]
     pub const fn selected_reasoning_mode(&self) -> Option<crate::ReasoningMode> {
         self.reasoning_mode
+    }
+
+    #[must_use]
+    pub const fn service_tier(mut self, service_tier: crate::ServiceTier) -> Self {
+        self.service_tier = Some(service_tier);
+        self
+    }
+
+    #[must_use]
+    pub const fn selected_service_tier(&self) -> Option<crate::ServiceTier> {
+        self.service_tier
     }
 
     #[doc(hidden)]

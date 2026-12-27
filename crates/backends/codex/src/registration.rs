@@ -144,6 +144,9 @@ impl<F> CodexBuilder<F> {
                         .unwrap_or_default(),
                 ),
         );
+        if let Some(service_tier) = request.options.selected_service_tier() {
+            builder = builder.service_tier(service_tier);
+        }
         if let Some(checkpoint) = request.checkpoint {
             builder = builder.resume(checkpoint)?;
         }

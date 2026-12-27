@@ -109,6 +109,10 @@ const MUTATIONS: &[(&str, &[Broken])] = &[
         &[Broken::Embed(Embed::LostHandUnnamed)],
     ),
     (
+        "launch_tier_after_start",
+        &[Broken::Embed(Embed::LaunchTierAfterStart)],
+    ),
+    (
         "ended_hand_connected",
         &[Broken::CodeMode(CodeMode::EndedHandConnected)],
     ),
@@ -209,6 +213,22 @@ async fn installed_after_a_lost_hand(harness: Harness) -> Checked {
     let stored = prompt(harness, &stage.last())?;
     stage.close(session).await?;
     same_prompt("an install without a connected hand", &stored, &live)
+}
+
+async fn launch_tier_reaches_the_first_handshake() -> Checked {
+    let stage = Stage::new(Harness::Codex, Shape::PythonOnly)?;
+    let machine = Machine::new("machine")?;
+    let hand = machine.serve(ONE).await?;
+    nanocode_backend_codex::sim::forget_preconnect();
+    let session = stage.open_on_plan(&hand, "fast").await?;
+    let hint = stage.first_handshake_hint()?;
+    stage.close(session).await?;
+    let expected = "model=gpt-6.3-astra;tier=priority";
+    require(hint.as_deref() == Some(expected), || {
+        format!(
+            "a plan session opened with fast would send x-codex-routing-hint {hint:?} on its first handshake, the official client sends {expected:?}"
+        )
+    })
 }
 
 async fn control(stage: &Stage, session: &mut Session, machine: &Machine) -> Checked {
@@ -2109,6 +2129,9 @@ async fn check() -> Vec<String> {
     }
     if let Err(error) = prepare_serial_turn_heals_stopped().await {
         wrong.push(format!("prepare serial turn heals stopped: {error}"));
+    }
+    if let Err(error) = launch_tier_reaches_the_first_handshake().await {
+        wrong.push(format!("the launch tier: {error}"));
     }
     for (name, outcome) in [
         (

@@ -169,6 +169,7 @@ default_table='
 1 canary_session_hand_start_without_hand canary --scenario session_hand --mutation start_without_hand
 1 canary_session_hand_start_names_no_hand canary --scenario session_hand --mutation start_names_no_hand
 1 canary_session_hand_lost_hand_unnamed canary --scenario session_hand --mutation lost_hand_unnamed
+1 canary_session_hand_launch_tier_after_start canary --scenario session_hand --mutation launch_tier_after_start
 1 canary_session_hand_ended_hand_connected canary --scenario session_hand --mutation ended_hand_connected
 1 canary_session_hand_ended_only_by_failure canary --scenario session_hand --mutation ended_only_by_failure
 1 canary_session_hand_ended_only_by_disconnect canary --scenario session_hand --mutation ended_only_by_disconnect

@@ -3661,7 +3661,7 @@ impl OpenAiAuthSource for PlanLogin {
     }
 }
 
-fn plan_login() -> OpenAiAuth {
+pub(crate) fn plan_login() -> OpenAiAuth {
     OpenAiAuth::managed_chatgpt(Arc::new(PlanLogin))
 }
 

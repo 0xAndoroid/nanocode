@@ -128,6 +128,28 @@ pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
 
+const NO_PRECONNECT: u8 = u8::MAX;
+
+static FIRST_PRECONNECT_TIER: AtomicU8 = AtomicU8::new(NO_PRECONNECT);
+
+pub(crate) fn preconnected(service_tier: crate::ServiceTier) {
+    if FIRST_PRECONNECT_TIER.load(Ordering::SeqCst) == NO_PRECONNECT {
+        FIRST_PRECONNECT_TIER.store(service_tier as u8, Ordering::SeqCst);
+    }
+}
+
+pub fn forget_preconnect() {
+    FIRST_PRECONNECT_TIER.store(NO_PRECONNECT, Ordering::SeqCst);
+}
+
+pub fn first_preconnect_tier() -> Option<crate::ServiceTier> {
+    use crate::ServiceTier::{Fast, Priority, Standard, Ultrafast};
+    let seen = FIRST_PRECONNECT_TIER.load(Ordering::SeqCst);
+    [Standard, Priority, Fast, Ultrafast]
+        .into_iter()
+        .find(|service_tier| *service_tier as u8 == seen)
+}
+
 static INPUT_FILES_RELEASED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

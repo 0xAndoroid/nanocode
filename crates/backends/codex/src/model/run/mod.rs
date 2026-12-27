@@ -611,6 +611,7 @@ impl ModelRun {
             Arc::clone(&self.transport_stats),
         )
         .with_transport_fallback(&self.transport_fallback);
+        crate::sim::preconnected(self.service_tier);
         self.client
             .preconnect(factory.connect(self.model, self.thinking, self.service_tier))
     }

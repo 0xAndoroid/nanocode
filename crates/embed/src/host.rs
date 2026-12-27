@@ -1283,17 +1283,38 @@ impl EmbedHost {
         thinking: Thinking,
         provider: Option<&str>,
     ) -> Result<(Agent, AgentEvents)> {
+        self.started(model, thinking, provider, None).await
+    }
+
+    pub async fn start_at_tier(
+        &self,
+        model: &ModelSelection,
+        thinking: Thinking,
+        tier: ServiceTier,
+    ) -> Result<(Agent, AgentEvents)> {
+        let launch = (tier != ServiceTier::Standard).then_some(tier);
+        self.started(model, thinking, None, launch).await
+    }
+
+    async fn started(
+        &self,
+        model: &ModelSelection,
+        thinking: Thinking,
+        provider: Option<&str>,
+        tier: Option<ServiceTier>,
+    ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(model).await?;
         self.replacement_hand().await?;
         let spawn = match provider {
             Some(provider) => self.runtime.spawn().provider(provider),
             None => self.runtime.spawn(),
         };
-        Ok(spawn
-            .harness_model(model.clone())
-            .thinking(thinking)
-            .build()
-            .await?)
+        let spawn = spawn.harness_model(model.clone()).thinking(thinking);
+        let spawn = match tier {
+            Some(tier) => spawn.service_tier(tier),
+            None => spawn,
+        };
+        Ok(spawn.build().await?)
     }
 
     pub async fn fork_side(&self, parent: &Agent) -> Result<(Agent, AgentEvents)> {

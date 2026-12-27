@@ -7,6 +7,10 @@ use std::{
 };
 
 use nanocode::{HandEnvironment, Turn, hand::HandEvent};
+use nanocode_backend_codex::client::{
+    __private::apply_mode_defaults, ModelConfig, auth::OpenAiAuthMode, responses::RequestProfile,
+    transport::socket_handshake_for_sim,
+};
 use nanocode_embed::{
     embedded::{
         AttemptDecision, CloseCompaction, Error, Hand, OpenOptions, Session, SessionSettings,
@@ -20,6 +24,7 @@ use nanocode_sync::{Atom, Signal, oneshot, watch};
 use serde_json::{Value, json};
 
 use crate::{
+    cross_provider_parity::plan_login,
     mocks::{
         BASE_URL, WireResponse, claude_client_with_timeout, codex_output_sse, gemini_harness,
         pi_anthropic_harness_at, scripted,
@@ -552,6 +557,12 @@ pub(super) enum Shape {
     Direct,
 }
 
+#[derive(Clone, Copy)]
+enum Login {
+    Key,
+    Plan,
+}
+
 pub(super) struct Stage {
     home: Directory,
     wire: Arc<Wire>,
@@ -713,7 +724,7 @@ impl Stage {
             .unwrap_or_default()
     }
 
-    fn clients(&self) -> Checked<EmbedClients> {
+    fn clients(&self, login: Login) -> Checked<EmbedClients> {
         let wire = Arc::clone(&self.wire);
         let script = scripted(move |_, body| reply(Arc::clone(&wire), body));
         let mut clients = EmbedClients::new();
@@ -724,11 +735,16 @@ impl Stage {
             }
             Harness::Codex => {
                 clients = clients.openai(move || {
-                    nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                        .api_base_url(BASE_URL)
-                        .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                        .http_layer(script.clone())
-                        .store(false)
+                    match login {
+                        Login::Key => nanocode::OpenAi::builder(
+                            nanocode::codex::OpenAiAuth::api_key("sk-sim"),
+                        )
+                        .api_base_url(BASE_URL),
+                        Login::Plan => nanocode::OpenAi::builder(plan_login()),
+                    }
+                    .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                    .http_layer(script.clone())
+                    .store(false)
                 });
             }
             Harness::Pi => {
@@ -749,6 +765,38 @@ impl Stage {
     }
 
     pub(super) async fn open(&self, hand: &Served, resume: Option<String>) -> Checked<Session> {
+        self.launch(hand, resume, Login::Key, None).await
+    }
+
+    pub(super) async fn open_on_plan(&self, hand: &Served, tier: &str) -> Checked<Session> {
+        self.launch(hand, None, Login::Plan, Some(tier.to_owned()))
+            .await
+    }
+
+    pub(super) fn first_handshake_hint(&self) -> Checked<Option<String>> {
+        let tier = nanocode_backend_codex::sim::first_preconnect_tier()
+            .ok_or("the session did not preconnect")?;
+        let model = nanocode::codex::Model::Astra63;
+        let mut config = ModelConfig::for_sim(model);
+        config.auth = plan_login();
+        apply_mode_defaults(&mut config, OpenAiAuthMode::ChatGpt);
+        let profile = RequestProfile::new("sim-launch", "launch-key", Arc::default());
+        let headers = socket_handshake_for_sim(&config, &profile, model, tier)
+            .map_err(|error| format!("the first handshake: {error}"))?;
+        headers
+            .get("x-codex-routing-hint")
+            .map(|value| value.to_str().map(str::to_owned))
+            .transpose()
+            .map_err(|error| error.to_string())
+    }
+
+    async fn launch(
+        &self,
+        hand: &Served,
+        resume: Option<String>,
+        login: Login,
+        tier: Option<String>,
+    ) -> Checked<Session> {
         let harness = self.wire.harness;
         let mcp = nanocode::tools::mcp::Mcp::builder()
             .server(
@@ -764,6 +812,7 @@ impl Stage {
             model: harness.model(),
             provider: (harness == Harness::Pi).then(|| "anthropic".to_owned()),
             auth_mode: Some("api-key".to_owned()),
+            tier,
             resume_session_id: resume,
             instructions: Some("You keep the ledger.".to_owned()),
             settings: SessionSettings {
@@ -776,7 +825,7 @@ impl Stage {
             mcp: Some(mcp),
             ..OpenOptions::default()
         };
-        nanocode_embed::sim::open(options, self.clients()?)
+        nanocode_embed::sim::open(options, self.clients(login)?)
             .await
             .map_err(|error| format!("open: {error}"))
     }

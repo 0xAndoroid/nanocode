@@ -2069,6 +2069,11 @@ impl<B> SpawnBuilder<'_, B> {
         self
     }
 
+    pub fn service_tier(mut self, service_tier: nanocode_agent_core::ServiceTier) -> Self {
+        self.options = self.options.service_tier(service_tier);
+        self
+    }
+
     pub fn instructions(mut self, instructions: impl Into<Arc<str>>) -> Self {
         self.settings.instructions = Some(instructions.into());
         self

@@ -502,7 +502,14 @@ async fn open_agent(
                 .boxed()
                 .await?
         }
-        None => host.start(model, launch.thinking).boxed().await?,
+        None if crate::sim::mutated(crate::sim::Mutation::LaunchTierAfterStart) => {
+            host.start(model, launch.thinking).boxed().await?
+        }
+        None => {
+            host.start_at_tier(model, launch.thinking, launch.tier)
+                .boxed()
+                .await?
+        }
     };
     drop(events);
     agent.leave_interrupted_turns_to_host();

@@ -18,6 +18,7 @@ pub enum Mutation {
     StartWithoutHand,
     StartNamesNoHand,
     LostHandUnnamed,
+    LaunchTierAfterStart,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
