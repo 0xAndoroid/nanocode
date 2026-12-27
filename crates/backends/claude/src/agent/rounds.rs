@@ -113,13 +113,28 @@ pub(super) fn run_rounds<'a>(
         let mut consecutive_empty_pause_turns: u32 = 0;
         for index in cursor.index..u32::MAX {
             let replaying_boundary = cursor.recovered_code_index == Some(index);
+            let compaction_ready = index > 0
+                && (cursor
+                    .unresolved
+                    .as_ref()
+                    .is_none_or(|(at, _)| *at != index)
+                    || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
+                && conversation.allows_auto_compaction()
+                && !conversation.messages.is_empty()
+                && conversation.active_context_tokens >= cursor.threshold;
+            let recovering_compaction = replaying_boundary
+                && compaction_ready
+                && !crate::sim::mutated(crate::sim::Mutation::CompactionSkippedOnResume)
+                && state.compaction_started(&cursor, index).await?;
+            let compact_due = compaction_ready && (!replaying_boundary || recovering_compaction);
             let unsent_from = pending.len();
-            if state
-                .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
-                .await?
+            if !recovering_compaction
+                && state
+                    .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
+                    .await?
             {
                 state.retain_pending(&mut cursor, &pending);
-                if !replaying_boundary {
+                if !replaying_boundary && !compact_due {
                     state
                         .defer_cursor(&mut cursor, conversation, journal)
                         .await?;
@@ -128,17 +143,7 @@ pub(super) fn run_rounds<'a>(
             if cancel.is_cancelled() && state.policy.is_none() {
                 return Err(NanocodeError::TurnCancelled);
             }
-            if !replaying_boundary
-                && index > 0
-                && (cursor
-                    .unresolved
-                    .as_ref()
-                    .is_none_or(|(at, _)| *at != index)
-                    || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
-                && conversation.allows_auto_compaction()
-                && !conversation.messages.is_empty()
-                && conversation.active_context_tokens >= cursor.threshold
-            {
+            if compact_due {
                 let steered = if crate::sim::mutated(crate::sim::Mutation::CompactionDropsSteer) {
                     Vec::new()
                 } else {
@@ -160,6 +165,11 @@ pub(super) fn run_rounds<'a>(
                 state.load_all(&[&conversation.messages]).await?;
                 pending = conversation.packed_messages();
                 pending.extend(steered);
+                if recovering_compaction {
+                    state
+                        .consume_steering(request, &mut cursor, &mut pending, false)
+                        .await?;
+                }
                 pending.extend(state.tool_changes(&pending));
                 previous_message_id = conversation.previous_message_id.clone();
                 state.retain_pending(&mut cursor, &pending);

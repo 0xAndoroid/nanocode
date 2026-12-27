@@ -351,6 +351,7 @@ default_table='
 1 canary_steer_carry_gates_cancel_leaves_executing canary:4 --scenario steer_carry --mutation gates_cancel_leaves_executing
 1 canary_steer_carry_gates_rendered_leaves_executing canary:4 --scenario steer_carry --mutation gates_rendered_leaves_executing
 1 canary_claude_cancel_leaves_tool_unsettled canary:4 --scenario steer_carry --mutation claude_cancel_leaves_tool_unsettled
+1 canary_claude_compaction_skipped_on_resume canary:4 --scenario steer_carry --mutation claude_compaction_skipped_on_resume
 1 canary_codex_cancel_leaves_tool_unsettled canary:4 --scenario steer_carry --mutation codex_cancel_leaves_tool_unsettled
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking

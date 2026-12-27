@@ -195,6 +195,11 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
             Ok(())
         })
     }
+    #[doc(hidden)]
+    fn compaction_started(&self, _id: String, _step: String) -> PolicyFuture<'_, bool> {
+        Box::pin(std::future::ready(Ok(false)))
+    }
+
     fn continuation(&self, id: String) -> PolicyFuture<'_, Option<Value>>;
     fn continuation_paged(&self, id: String) -> PolicyFuture<'_, Option<ClaudeContinuation>> {
         Box::pin(async move { Ok(self.continuation(id).await?.map(ClaudeContinuation::whole)) })

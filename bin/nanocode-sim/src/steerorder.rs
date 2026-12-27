@@ -1,3 +1,5 @@
+pub(crate) mod compact;
+
 use std::{
     collections::BTreeSet,
     sync::{

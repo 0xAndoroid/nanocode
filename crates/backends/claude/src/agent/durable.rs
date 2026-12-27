@@ -1529,6 +1529,15 @@ impl State {
         Ok(())
     }
 
+    pub(super) async fn compaction_started(&self, cursor: &Cursor, index: u32) -> Result<bool> {
+        let (Some(policy), Some(operation)) = (&self.policy, &cursor.operation) else {
+            return Ok(false);
+        };
+        policy
+            .compaction_started(operation.clone(), format!("compact-{index}"))
+            .await
+    }
+
     pub(super) fn persists(&self, cursor: &Cursor) -> bool {
         self.policy.is_some() && cursor.operation.is_some()
     }

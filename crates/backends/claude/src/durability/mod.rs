@@ -1057,6 +1057,10 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         Box::pin(async move { self.get().await?.bind_steers(id, steers, boundary).await })
     }
 
+    fn compaction_started(&self, id: String, step: String) -> PolicyFuture<'_, bool> {
+        Box::pin(async move { self.get().await?.compaction_started(id, step).await })
+    }
+
     fn continuation(&self, id: String) -> PolicyFuture<'_, Option<Value>> {
         #[cfg(nanocode_gates_only)]
         {
@@ -1826,6 +1830,19 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .map_err(agent_error)
         })
     }
+    fn compaction_started(&self, id: String, step: String) -> PolicyFuture<'_, bool> {
+        Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(false);
+            }
+            let operation = self.session().await?.operation(id).await.map_err(agent_error)?;
+            Ok(operation.is_some_and(|operation| {
+                operation.steps.contains_key(&step)
+                    || operation.steps.contains_key(&format!("{step}-server"))
+            }))
+        })
+    }
+
     fn continuation(&self, id: String) -> PolicyFuture<'_, Option<Value>> {
         #[cfg(nanocode_gates_only)]
         {
