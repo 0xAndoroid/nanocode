@@ -48,13 +48,12 @@ async fn run(wire: &Arc<Wire>, media: &Media, store: Store) -> Result<(), String
             tools(wire, None),
             true,
         )?;
-        let (agent, events) = if index == 0 {
+        let (agent, mut events) = if index == 0 {
             rt.spawn().session_id(SESSION).build().await
         } else {
             rt.open_session(SESSION).await
         }
         .map_err(|e| format!("tier open {index}: {e}"))?;
-        drop(events);
         if let Some(tier) = tier {
             agent
                 .set_service_tier(tier)
@@ -83,6 +82,12 @@ async fn run(wire: &Arc<Wire>, media: &Media, store: Store) -> Result<(), String
             .usage()
             .and_then(nanocode::TurnUsage::estimated_cost)
             .ok_or("missing tier cost")?;
+        crate::cross_provider_parity::check_billing(
+            &mut events,
+            done.usage(),
+            1,
+            cost.service_tier(),
+        )?;
         if cost.amount().nano_usd() != amount {
             return Err(format!(
                 "tier request {index} cost {cost:?}, expected {amount} nano USD"

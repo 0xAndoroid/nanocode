@@ -5374,7 +5374,6 @@ impl From<NanocodeError> for ResponseFailure {
     }
 }
 struct ResponseOutcome {
-    hedge: HedgeOutcome,
     message: crate::MessageResponse,
     record: Option<crate::durability_rt::EncodedPayload>,
     upgrade: Option<durable::CodeOnlyUpgrade>,
@@ -7060,42 +7059,42 @@ impl State {
         index: u32,
         context: ResponseContext<'_>,
     ) -> std::result::Result<ResponseOutcome, ResponseFailure> {
-        let template = context.template;
-        let origin = nanocode_http::layer::origin::Origin {
+        nanocode_http::layer::origin::Origin {
             context: context.origin.clone(),
             session: Some(Arc::from(self.session_id.as_str())),
-        };
-        let mut outcome = origin
-            .scope(self.observed_response(messages, tools, cancel, events, index, context))
-            .await;
-        if let Ok(outcome) = &mut outcome {
-            if outcome.hedge.dispatched() {
-                let usage = &mut outcome.message.usage;
-                usage.hedge_input_tokens = usage
-                    .input_tokens
-                    .saturating_add(usage.cache_read_input_tokens)
-                    .saturating_add(usage.cache_creation_input_tokens);
-            }
-            let usage = &outcome.message.usage;
-            let estimate = self.estimate_cost(template, usage);
-            outcome.message.usage.estimated_cost = if outcome.hedge.dispatched() {
-                let duplicate = crate::Usage {
-                    input_tokens: usage.input_tokens,
-                    cache_read_input_tokens: usage.cache_read_input_tokens,
-                    cache_creation_input_tokens: usage.cache_creation_input_tokens,
-                    cache_creation: usage.cache_creation,
-                    ..crate::Usage::default()
-                };
-                match (estimate, self.estimate_cost(template, &duplicate)) {
-                    (Some(estimate), Some(duplicate)) => Some(estimate.saturating_add(duplicate)),
-                    (estimate, _) => estimate,
-                }
-            } else {
-                estimate
-            };
         }
-        outcome
+        .scope(self.observed_response(messages, tools, cancel, events, index, context))
+        .await
     }
+
+    fn price_response(
+        &self,
+        template: Option<&MessagesRequest>,
+        usage: &mut Usage,
+        hedge: HedgeOutcome,
+    ) {
+        let estimate = self.estimate_cost(template, usage);
+        usage.estimated_cost = if hedge.dispatched() {
+            usage.hedge_input_tokens = usage
+                .input_tokens
+                .saturating_add(usage.cache_read_input_tokens)
+                .saturating_add(usage.cache_creation_input_tokens);
+            let duplicate = crate::Usage {
+                input_tokens: usage.input_tokens,
+                cache_read_input_tokens: usage.cache_read_input_tokens,
+                cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                cache_creation: usage.cache_creation,
+                ..crate::Usage::default()
+            };
+            match (estimate, self.estimate_cost(template, &duplicate)) {
+                (Some(estimate), Some(duplicate)) => Some(estimate.saturating_add(duplicate)),
+                (estimate, _) => estimate,
+            }
+        } else {
+            estimate
+        };
+    }
+
     async fn observed_response(
         &self,
         messages: &[HistoryMessage],

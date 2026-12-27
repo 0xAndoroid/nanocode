@@ -1,4 +1,5 @@
 use super::*;
+use nanocode_types::events::{ModelCallBilling, ModelCallCost};
 use serde_json::json;
 
 #[allow(clippy::too_many_arguments)]
@@ -33,6 +34,15 @@ fn emit_model_call_completed(
             dispatch_ns: dispatch,
         },
     );
+    let reported = response
+        .usage
+        .cost
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ReportedCallPriceIgnored));
+    let cost = match (reported, &response.usage.estimated_cost) {
+        (Some(amount), _) => ModelCallCost::ReportedByProvider(amount.nano_usd()),
+        (None, Some(estimate)) => ModelCallCost::EstimatedFromUsage(estimate.amount().nano_usd()),
+        (None, None) => ModelCallCost::Unpriced,
+    };
     let input_tokens = response
         .usage
         .input_tokens
@@ -71,6 +81,10 @@ fn emit_model_call_completed(
                 ),
                 total_tokens: input_tokens.saturating_add(response.usage.output_tokens),
             },
+            billing: (!timing.replayed).then(|| ModelCallBilling {
+                service_tier: ServiceTier::from_fast_mode(response.usage.served_fast(speed)),
+                cost,
+            }),
             speed: match speed {
                 Some(crate::Speed::Fast) => "fast",
                 Some(crate::Speed::Standard) | None => "standard",
@@ -234,7 +248,7 @@ pub(super) fn request_response<'a>(
         let started = nanocode_platform::now();
         let elapsed_ns =
             || u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
-        let completed = |response: &crate::MessageResponse,
+        let completed = |response: &mut crate::MessageResponse,
                          attempt: u32,
                          first_event: u64,
                          first_output: Option<u64>,
@@ -244,6 +258,7 @@ pub(super) fn request_response<'a>(
                          hedge: HedgeOutcome,
                          speed: Option<crate::Speed>,
                          tool_results: &[String]| {
+            state.price_response(context.template, &mut response.usage, hedge);
             emit_model_call_completed(
                 state,
                 events,
@@ -365,10 +380,11 @@ pub(super) fn request_response<'a>(
                     .map_err(durable::recovery_error)?,
             ),
             Step::Replay(value) => {
-                let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
+                let mut response =
+                    serde_json::from_value(value).map_err(durable::recovery_error)?;
                 let carried = intact_tool_results(&sent);
                 completed(
-                    &response,
+                    &mut response,
                     0,
                     0,
                     None,
@@ -383,7 +399,6 @@ pub(super) fn request_response<'a>(
                     &carried,
                 );
                 return Ok(ResponseOutcome {
-                    hedge: HedgeOutcome::Unneeded,
                     message: response,
                     record: None,
                     upgrade: None,
@@ -436,10 +451,11 @@ pub(super) fn request_response<'a>(
             if let Some(effect) = &replacement_effect
                 && let Step::Replay(value) = effect.begin_model(&wire, Vec::new()).await?
             {
-                let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
+                let mut response =
+                    serde_json::from_value(value).map_err(durable::recovery_error)?;
                 let carried = intact_tool_results(&sent);
                 completed(
-                    &response,
+                    &mut response,
                     0,
                     0,
                     None,
@@ -454,7 +470,6 @@ pub(super) fn request_response<'a>(
                     &carried,
                 );
                 return Ok(ResponseOutcome {
-                    hedge: HedgeOutcome::Unneeded,
                     message: response,
                     record: None,
                     upgrade: Some(upgrade.clone()),
@@ -813,7 +828,7 @@ pub(super) fn request_response<'a>(
                         }
                     }
                     completed(
-                        &response,
+                        &mut response,
                         attempt,
                         first_event.unwrap_or_default(),
                         first_output,
@@ -837,7 +852,6 @@ pub(super) fn request_response<'a>(
                     );
                     let response_duration_ns = elapsed_ns();
                     return Ok(ResponseOutcome {
-                        hedge,
                         message: response,
                         record,
                         upgrade,

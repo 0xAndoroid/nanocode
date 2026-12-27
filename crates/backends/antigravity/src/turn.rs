@@ -20,6 +20,7 @@ use nanocode_durability::{BeginStep, EncodedPayload, OwnerWrite, StepRecovery, a
 use nanocode_http::layer::origin::Origin;
 use nanocode_tool_host::ToolContext;
 use nanocode_trace::{Instrument as _, Span, field::Empty, info_span};
+use nanocode_types::events::{ModelCallBilling, ModelCallCost};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -417,6 +418,31 @@ impl crate::driver::Usage {
     }
 }
 
+fn call_billing(
+    model: &str,
+    usage: nanocode_backend_antigravity_client::Usage,
+    priority: bool,
+) -> ModelCallBilling {
+    let mut call = crate::driver::Usage::default();
+    call.add(usage, priority);
+    let totals = reported(model, call);
+    let cost = match totals.estimated_cost() {
+        Some(estimate) => ModelCallCost::EstimatedFromUsage(estimate.amount().nano_usd()),
+        None if totals.cost_status() == CostStatus::UsageNotReported => {
+            ModelCallCost::UsageNotReported
+        }
+        None => ModelCallCost::Unpriced,
+    };
+    ModelCallBilling {
+        service_tier: if priority {
+            nanocode_agent_core::ServiceTier::Priority
+        } else {
+            nanocode_agent_core::ServiceTier::Standard
+        },
+        cost,
+    }
+}
+
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
@@ -772,6 +798,7 @@ impl Inner {
             "call_index": call,
             "model_call_index": call,
             "model": profile.model,
+            "billing": call_billing(&profile.model, usage, priority),
             "attempt": reported_attempt,
             "connection_generation": 0,
             "status": finish_status,

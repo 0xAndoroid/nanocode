@@ -11,6 +11,7 @@ pub enum Mutation {
     ModelCallContextWindowDropped,
     AssistantTextKeepsStale,
     AssistantTextIgnoresRunStart,
+    UnknownCostStatusRefused,
     ReportedUsdRejectsEmptyObject,
 }
 

@@ -209,7 +209,6 @@ pub(super) fn run_rounds<'a>(
                         state.estimate_cost(Some(&cursor.template), usage)
                     });
                     break Ok(ResponseOutcome {
-                        hedge: HedgeOutcome::Unneeded,
                         message,
                         record: None,
                         upgrade: None,

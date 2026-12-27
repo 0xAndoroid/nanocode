@@ -48,6 +48,8 @@ pub enum Mutation {
     LegacyRestoreSplicesLiveTools,
     ChildInheritsParentSessionCacheKey,
     ServedTierIgnored,
+    CallBillingLost,
+    CallBillingReplayed,
     ToolFileOmitted,
     InputFileUngated,
     ViewPdfDecodedAsImage,

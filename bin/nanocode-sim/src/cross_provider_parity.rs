@@ -69,6 +69,9 @@ pub enum CrossProviderParityMutation {
     CodexAnthropicFirstPartyRetarget,
     UnpricedAsZero,
     CodexServedTierIgnored,
+    CallBillingLost,
+    ClaudeReportedCallPriceIgnored,
+    UnknownCostStatusRefused,
     ClaudeServedSpeedIgnored,
 }
 
@@ -84,6 +87,9 @@ impl CrossProviderParityMutation {
             "codex_anthropic_freeform_drift" => Some(Self::CodexAnthropicFreeformDrift),
             "codex_anthropic_first_party_retarget" => Some(Self::CodexAnthropicFirstPartyRetarget),
             "unpriced_as_zero" => Some(Self::UnpricedAsZero),
+            "call_billing_lost" => Some(Self::CallBillingLost),
+            "claude_reported_call_price_ignored" => Some(Self::ClaudeReportedCallPriceIgnored),
+            "unknown_cost_status_refused" => Some(Self::UnknownCostStatusRefused),
             "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
             "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
             _ => None,
@@ -101,6 +107,9 @@ impl CrossProviderParityMutation {
             Self::CodexAnthropicFreeformDrift => "codex_anthropic_freeform_drift",
             Self::CodexAnthropicFirstPartyRetarget => "codex_anthropic_first_party_retarget",
             Self::UnpricedAsZero => "unpriced_as_zero",
+            Self::CallBillingLost => "call_billing_lost",
+            Self::ClaudeReportedCallPriceIgnored => "claude_reported_call_price_ignored",
+            Self::UnknownCostStatusRefused => "unknown_cost_status_refused",
             Self::CodexServedTierIgnored => "codex_served_tier_ignored",
             Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
         }
@@ -117,6 +126,9 @@ impl CrossProviderParityMutation {
             "codex_anthropic_first_party_retarget",
             "unpriced_as_zero",
             "codex_served_tier_ignored",
+            "call_billing_lost",
+            "claude_reported_call_price_ignored",
+            "unknown_cost_status_refused",
             "claude_served_speed_ignored",
         ]
         .join("|")
@@ -497,7 +509,17 @@ fn make_openai_final_sse(model: &str, text: &str) -> String {
     ])
 }
 
-fn make_anthropic_tool_turn_sse(model: &str, sig: &str, call_id: &str, tag: &str) -> String {
+fn make_anthropic_tool_turn_sse(
+    model: &str,
+    sig: &str,
+    call_id: &str,
+    tag: &str,
+    reported_usd: Option<f64>,
+) -> String {
+    let mut usage = json!({ "output_tokens": 30 });
+    if let Some(usd) = reported_usd {
+        usage["cost"] = json!(usd);
+    }
     anthropic_sse(&[
         (
             "message_start",
@@ -572,7 +594,7 @@ fn make_anthropic_tool_turn_sse(model: &str, sig: &str, call_id: &str, tag: &str
             json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": "tool_use", "stop_sequence": null },
-                "usage": { "output_tokens": 30 }
+                "usage": usage
             }),
         ),
         ("message_stop", json!({ "type": "message_stop" })),
@@ -1613,7 +1635,7 @@ async fn run_claude_openai_e2e_one(
     };
 
     let rt1 = build_runtime(Arc::clone(&transport_1)).await?;
-    let (agent1, events1) = rt1
+    let (agent1, mut events1) = rt1
         .spawn()
         .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
         .thinking(Thinking::Max)
@@ -1621,7 +1643,6 @@ async fn run_claude_openai_e2e_one(
         .build()
         .await
         .map_err(|error| format!("spawn claude->{model}: {error}"))?;
-    drop(events1);
 
     let turn1 = agent1
         .prompt(PromptRequest::new("Run probe tool and summarize"))
@@ -1630,6 +1651,12 @@ async fn run_claude_openai_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 claude->{model}: {error}"))?;
+    check_billing(
+        &mut events1,
+        turn1.usage(),
+        2,
+        nanocode::ServiceTier::Standard,
+    )?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "claude->{model} turn1 final_message={:?} expected {:?}",
@@ -2755,13 +2782,12 @@ async fn codex_pricing_turn(
         .durability(store)
         .build()
         .map_err(|error| error.to_string())?;
-    let (agent, events) = runtime
+    let (agent, mut events) = runtime
         .spawn()
         .harness_model(ModelSelection::new(HarnessFamily::Codex, model))
         .build()
         .await
         .map_err(|error| error.to_string())?;
-    drop(events);
     if tier != nanocode::ServiceTier::Standard {
         agent
             .set_service_tier(tier)
@@ -2783,9 +2809,110 @@ async fn codex_pricing_turn(
     if done.final_message() != "done" {
         return Err(format!("pricing probe received {:?}", done.final_message()));
     }
+    let served_tier = tier.served(served.and_then(nanocode::ServiceTier::from_reported));
+    check_billing(&mut events, done.usage(), 1, served_tier)?;
     done.usage()
         .cloned()
         .ok_or("pricing probe lost reported tokens".to_owned())
+}
+
+fn check_billing_wire() -> Result<(), String> {
+    use nanocode_types_core::events::{AgentEvent, AgentEventKind, EventPayload, ModelCallCost};
+
+    for (status, amount, expected) in [
+        (
+            "estimated_from_usage",
+            Some(7),
+            ModelCallCost::EstimatedFromUsage(7),
+        ),
+        (
+            "reported_by_provider",
+            Some(0),
+            ModelCallCost::ReportedByProvider(0),
+        ),
+        ("unpriced", None, ModelCallCost::Unpriced),
+        ("usage_not_reported", None, ModelCallCost::UsageNotReported),
+        ("settled_in_credits", None, ModelCallCost::Other),
+        ("settled_in_credits", Some(9), ModelCallCost::Other),
+    ] {
+        let mut billing = json!({ "cost_status": status });
+        if let Some(amount) = amount {
+            billing["cost_nano_usd"] = json!(amount);
+        }
+        let cost: ModelCallCost = serde_json::from_value(billing.clone())
+            .map_err(|error| format!("unknown_cost_status_refused: {billing}: {error}"))?;
+        billing["service_tier"] = json!("priority");
+        let event = AgentEvent {
+            protocol_version: 1,
+            request_id: Arc::from("pricing"),
+            seq: 1,
+            kind: AgentEventKind::ModelCallCompleted,
+            payload: EventPayload::encode(&json!({ "billing": billing }))
+                .map_err(|error| error.to_string())?,
+        };
+        let decoded = event
+            .model_call_billing()
+            .map_err(|error| error.to_string())?
+            .ok_or("missing call billing")?;
+        if cost != expected
+            || decoded.cost != expected
+            || decoded.service_tier != nanocode::ServiceTier::Priority
+        {
+            return Err(format!(
+                "call billing {billing} decoded to {decoded:?} and {cost:?}"
+            ));
+        }
+        if expected == ModelCallCost::Other {
+            if cost.nano_usd().is_some() || cost.status() != nanocode::CostStatus::Other {
+                return Err(format!("unknown status produced a charge: {billing}"));
+            }
+        } else if serde_json::to_value(decoded).map_err(|error| error.to_string())? != billing {
+            return Err(format!("call billing changed during round trip: {billing}"));
+        }
+    }
+    for invalid in [
+        json!({"cost_status": "estimated_from_usage"}),
+        json!({"cost_status": "unpriced", "cost_nano_usd": 9}),
+    ] {
+        if serde_json::from_value::<ModelCallCost>(invalid.clone()).is_ok() {
+            return Err(format!("accepted invalid charge: {invalid}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_billing(
+    events: &mut nanocode::AgentEvents,
+    usage: Option<&nanocode::TurnUsage>,
+    expected: usize,
+    tier: nanocode::ServiceTier,
+) -> Result<(), String> {
+    let usage = usage.ok_or("pricing probe lost reported tokens")?;
+    let mut calls = Vec::new();
+    while let Some(event) = events.try_recv() {
+        if let Some(billing) = event.model_call_billing().map_err(|e| e.to_string())? {
+            calls.push(billing);
+        }
+    }
+    let status = match usage.cost_status() {
+        nanocode::CostStatus::Other => nanocode::CostStatus::Unpriced,
+        status => status,
+    };
+    let amount: Option<u64> = calls.iter().map(|bill| bill.cost.nano_usd()).sum();
+    if calls.len() != expected
+        || calls
+            .iter()
+            .any(|bill| bill.service_tier != tier || bill.cost.status() != status)
+        || amount
+            != usage
+                .estimated_cost()
+                .map(|price| price.amount().nano_usd())
+    {
+        return Err(format!(
+            "call_billing_lost: {calls:?} disagrees with {expected} calls at {tier:?} for {usage:?}"
+        ));
+    }
+    Ok(())
 }
 
 struct PricingCase {
@@ -2887,6 +3014,73 @@ async fn check_codex_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(), String
     Ok(())
 }
 
+async fn check_claude_mixed_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    use nanocode_types_core::events::{AgentEventKind, ModelCallCost};
+
+    let model = "claude-haiku-5-5";
+    let transport = ScriptedClaudeTransport::new(vec![
+        make_anthropic_tool_turn_sse(model, "sig", "toolu_probe", "pricing", Some(0.0)),
+        make_anthropic_final_sse(model, "done"),
+    ]);
+    let client =
+        ClaudeClient::official(ClaudeClient::http_client(), "sk-ant-sim").with_transport(transport);
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder()
+        .tools(build_probe_tools("pricing")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .claude(ClaudeHarness::new(client).direct_tools_for(|_| true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    let done = agent
+        .prompt(PromptRequest::new("Run probe and summarize"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let usage = done.usage().ok_or("Claude pricing probe lost usage")?;
+    let mut calls = Vec::new();
+    let mut terminal = Value::Null;
+    while let Some(event) = events.try_recv() {
+        if let Some(billing) = event.model_call_billing().map_err(|e| e.to_string())? {
+            calls.push(billing.cost);
+        }
+        if event.kind == AgentEventKind::RunCompleted {
+            terminal = event.decode_payload().map_err(|e| e.to_string())?;
+        }
+    }
+    let expected = [
+        ModelCallCost::ReportedByProvider(0),
+        ModelCallCost::EstimatedFromUsage(12_600),
+    ];
+    if calls != expected
+        || usage.cost_status() != nanocode::CostStatus::EstimatedFromUsage
+        || usage.estimated_cost().map(|cost| cost.amount().nano_usd()) != Some(38_200)
+        || terminal["cost_status"] != "estimated_from_usage"
+        || terminal["estimated_cost"] != json!(usage.estimated_cost())
+    {
+        return Err(format!(
+            "claude_reported_call_price_ignored: {calls:?}, turn {usage:?}, event {terminal}"
+        ));
+    }
+    Ok(())
+}
+
 fn check_claude_served_speed() -> Result<(), String> {
     use nanocode_backend_claude_client::{Speed, Usage};
     for (requested, reported, fast) in [
@@ -2932,7 +3126,7 @@ async fn run_codex_anthropic_e2e_one(
     );
 
     let sender_1 = Arc::new(ScriptedCodexSender::new(vec![
-        make_anthropic_tool_turn_sse(model, &sig, &call_id, &tag),
+        make_anthropic_tool_turn_sse(model, &sig, &call_id, &tag, None),
         make_anthropic_final_sse(model, &first_reply),
     ]));
     let sender_2 = Arc::new(ScriptedCodexSender::new(vec![make_anthropic_final_sse(
@@ -3012,7 +3206,7 @@ async fn run_codex_anthropic_e2e_one(
     };
 
     let rt1 = build_runtime(Arc::clone(&sender_1)).await?;
-    let (agent1, events1) = rt1
+    let (agent1, mut events1) = rt1
         .spawn()
         .harness_model(ModelSelection::new(HarnessFamily::Codex, model))
         .thinking(Thinking::Max)
@@ -3020,7 +3214,6 @@ async fn run_codex_anthropic_e2e_one(
         .build()
         .await
         .map_err(|error| format!("spawn codex->{model}: {error}"))?;
-    drop(events1);
 
     let turn1 = agent1
         .prompt(PromptRequest::new("Run probe tool and confirm"))
@@ -3029,6 +3222,12 @@ async fn run_codex_anthropic_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 codex->{model}: {error}"))?;
+    check_billing(
+        &mut events1,
+        turn1.usage(),
+        2,
+        nanocode::ServiceTier::Standard,
+    )?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "codex->{model} turn1 final_message={:?} expected {:?}",
@@ -3196,7 +3395,20 @@ fn run_checks(
     if mutation == CrossProviderParityMutation::CodexServedTierIgnored {
         sim::mutate(Mutation::ServedTierIgnored);
     }
+    if mutation == CrossProviderParityMutation::CallBillingLost {
+        sim::mutate(Mutation::CallBillingLost);
+    }
+    if mutation == CrossProviderParityMutation::UnknownCostStatusRefused {
+        nanocode_types_core::sim::mutate(
+            nanocode_types_core::sim::Mutation::UnknownCostStatusRefused,
+        );
+    }
+    if mutation == CrossProviderParityMutation::ClaudeReportedCallPriceIgnored {
+        nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::ReportedCallPriceIgnored);
+    }
     let checked = run_checks_mutated(seed, mutation);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
     sim::mutate(Mutation::None);
     claude_client_sim::mutate(ClaudeClientRule::None);
     checked
@@ -3214,6 +3426,7 @@ fn run_checks_mutated(
         check_claude_openai_wire(seed, mutation, &mut digest, &mut stats)?;
         check_codex_anthropic_wire(seed, mutation, &mut digest, &mut stats)?;
         check_model_selection_matrix(&mut digest, &mut stats)?;
+        check_billing_wire()?;
         check_claude_served_speed()?;
 
         let async_result: RefCell<Option<Result<(u64, u64, u64, u64, u64), String>>> =
@@ -3226,6 +3439,7 @@ fn run_checks_mutated(
             let outcome = async {
                 let mut inner_digest = 0xcbf29ce484222325_u64;
                 check_codex_pricing(seed, &clock).await?;
+                check_claude_mixed_pricing(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
                 inner_digest = fnv(inner_digest, &d1.to_le_bytes());
 
