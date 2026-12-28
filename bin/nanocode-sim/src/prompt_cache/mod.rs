@@ -41,6 +41,7 @@ pub enum PromptCacheMutation {
     ClaudeOpenAiIndexShiftedMessageId,
     ClaudeOpenAiForkChangesCacheKey,
     ClaudeCompactionDropsEffortUpdates,
+    ClaudeCompactionLowersTopLevelEffort,
     ClaudeCompactionDropsSteer,
     ClaudeCompactionRewritesCachedMedia,
     ClaudeCompactionDropsInstructions,
@@ -127,6 +128,7 @@ impl PromptCacheMutation {
         Self::ClaudeOpenAiIndexShiftedMessageId,
         Self::ClaudeOpenAiForkChangesCacheKey,
         Self::ClaudeCompactionDropsEffortUpdates,
+        Self::ClaudeCompactionLowersTopLevelEffort,
         Self::ClaudeCompactionDropsSteer,
         Self::ClaudeCompactionRewritesCachedMedia,
         Self::ClaudeCompactionDropsInstructions,
@@ -223,6 +225,9 @@ impl PromptCacheMutation {
             Self::ClaudeOpenAiIndexShiftedMessageId => "claude_openai_index_shifted_message_id",
             Self::ClaudeOpenAiForkChangesCacheKey => "claude_openai_fork_changes_cache_key",
             Self::ClaudeCompactionDropsEffortUpdates => "claude_compaction_drops_effort_updates",
+            Self::ClaudeCompactionLowersTopLevelEffort => {
+                "claude_compaction_lowers_top_level_effort"
+            }
             Self::ClaudeCompactionDropsSteer => "claude_compaction_drops_steer",
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
             Self::ClaudeCompactionDropsInstructions => "claude_compaction_drops_instructions",
@@ -423,6 +428,11 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionDropsEffortUpdates => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::CompactionDropsEffortUpdates,
+                );
+            }
+            Self::ClaudeCompactionLowersTopLevelEffort => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionLowersTopLevelEffort,
                 );
             }
             Self::ClaudeCompactionRewritesCachedMedia => {

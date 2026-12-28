@@ -9476,6 +9476,14 @@ fn decode_claude_durable_prompt(input: Value) -> Result<Prompt> {
         .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn test_runtime() -> nanocode_executor::Runtime {
+    nanocode_executor::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
 #[cfg(test)]
 mod durable_prompt_tests {
     use super::*;
@@ -9579,11 +9587,7 @@ mod durable_prompt_tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn effort_matrix_emits_wire_parameters_for_all_five_models() {
-        let runtime = nanocode_executor::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async {
+        test_runtime().block_on(async {
             let client = crate::ClaudeClient::new(
                 nanocode_http::Client::new(),
                 "https://api.anthropic.com/v1/messages",

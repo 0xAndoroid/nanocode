@@ -488,23 +488,15 @@ pub(super) fn summarize_locked<'a>(
                 }
             }
         } else if matches!(mode, CompactionMode::Automatic) {
-            if template.effort_updates
-                && !crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates)
-            {
-                inline_effort_low = true;
-            } else {
+            if crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates) {
                 template.effort_updates = false;
-                if let Some(output_config) = &mut template.output_config {
-                    output_config.effort = Some(crate::Effort::Low);
-                } else if !matches!(
-                    recovery_thinking(&template.model),
-                    RecoveryThinking::Disabled
-                ) {
-                    template.output_config = Some(crate::OutputConfig {
-                        effort: Some(crate::Effort::Low),
-                        format: None,
-                    });
-                }
+            }
+            inline_effort_low = template.effort_updates;
+            if !inline_effort_low
+                && crate::sim::mutated(crate::sim::Mutation::CompactionLowersTopLevelEffort)
+                && let Some(output_config) = &mut template.output_config
+            {
+                output_config.effort = Some(crate::Effort::Low);
             }
         }
         let prompt = instructions

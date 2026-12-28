@@ -2017,15 +2017,10 @@ fn check_openai_fork_cache_key(
     Ok(())
 }
 
-// 13. claude_compaction_drops_effort_updates (CompactionDropsEffortUpdates)
-fn check_compaction_effort_updates(
-    seed: u64,
-    stats: &mut PromptCacheStats,
-    digest: &mut u64,
-) -> Result<(), String> {
+fn compaction_effort_wires(seed: u64, subscription: bool) -> Result<Vec<CapturedRequest>, String> {
     let clock = Clock::new();
 
-    let wires = run_sync(seed, "claude_compaction_effort", &clock, {
+    run_sync(seed, "claude_compaction_effort", &clock, {
         let clock = Arc::clone(&clock);
         async move {
             let turn_idx = Arc::new(AtomicU64::new(0));
@@ -2072,16 +2067,19 @@ fn check_compaction_effort_updates(
                 }
             });
 
-            let (agent, events) = Claude::builder(
-                sim_client(Arc::clone(&transport), "http://claude.sim")?,
-                MODEL_OPUS,
-            )
-            .thinking(Thinking::High)
-            .map_err(|err| format!("thinking high: {err}"))?
-            .context_window_tokens(20_000)
-            .auto_compact_window_tokens(10_000)
-            .build()
-            .map_err(|err| format!("build opus agent: {err}"))?;
+            let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
+            let client = if subscription {
+                client.subscription_compatibility()
+            } else {
+                client
+            };
+            let (agent, events) = Claude::builder(client, MODEL_OPUS)
+                .thinking(Thinking::High)
+                .map_err(|err| format!("thinking high: {err}"))?
+                .context_window_tokens(20_000)
+                .auto_compact_window_tokens(10_000)
+                .build()
+                .map_err(|err| format!("build opus agent: {err}"))?;
 
             run_prompt(&agent, PromptRequest::new(format!("ce1-{seed}"))).await?;
             agent
@@ -2094,8 +2092,15 @@ fn check_compaction_effort_updates(
             super::check_context_windows(events, 20_000, 9_500, 3)?;
             Ok(transport.captured())
         }
-    })?;
+    })
+}
 
+fn check_compaction_effort_updates(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let wires = compaction_effort_wires(seed, false)?;
     let compact_req = wires
         .iter()
         .filter_map(|w| parse_wire(&w.body, "ce_req").ok())
@@ -2140,6 +2145,59 @@ fn check_compaction_effort_updates(
     stats.claude_checks += 1;
     stats.compactions += 1;
     stats.cache_hits += 1;
+    Ok(())
+}
+
+fn check_subscription_compaction_effort(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let wires = compaction_effort_wires(seed, true)?;
+    let requests = wires
+        .iter()
+        .map(|wire| parse_wire(&wire.body, "subscription compaction effort"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let previous_prompt = format!("ce2-{seed}");
+    let previous = requests
+        .iter()
+        .find(|request| messages_contain_text(request, &previous_prompt))
+        .ok_or_else(|| "missing subscription request before compaction".to_owned())?;
+    let previous_effort = previous
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str);
+    if previous_effort != Some("medium") {
+        return Err(format!(
+            "subscription turn effort is {previous_effort:?}, expected medium"
+        ));
+    }
+
+    let mut saw_fallback = false;
+    for request in &requests {
+        let server = request.get("compaction").is_some();
+        let fallback = !server
+            && messages_contain_text(request, &previous_prompt)
+            && messages_contain_text(request, "summary");
+        saw_fallback |= fallback;
+        if (server || fallback)
+            && request
+                .pointer("/output_config/effort")
+                .and_then(Value::as_str)
+                != previous_effort
+        {
+            return Err(format!(
+                "subscription compaction changed effort from {previous_effort:?} to {:?}",
+                request.pointer("/output_config/effort")
+            ));
+        }
+    }
+    if !saw_fallback {
+        return Err("missing subscription fallback compaction request".to_owned());
+    }
+
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
     Ok(())
 }
 
@@ -2902,6 +2960,7 @@ pub fn run(
     check_openai_message_id_stability(seed, stats, digest)?;
     check_openai_fork_cache_key(seed, stats, digest)?;
     check_compaction_effort_updates(seed, stats, digest)?;
+    check_subscription_compaction_effort(seed, stats, digest)?;
     check_compaction_keeps_steer(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;

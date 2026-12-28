@@ -104,6 +104,7 @@ pub enum Mutation {
     TurnThinkingStrippedByMidTurnUser,
     OpenAiForkChangesCacheKey,
     CompactionDropsEffortUpdates,
+    CompactionLowersTopLevelEffort,
     CompactionRewritesCachedMedia,
     CompactionDropsInstructions,
     ToolSchemaKeysUncanonicalized,
