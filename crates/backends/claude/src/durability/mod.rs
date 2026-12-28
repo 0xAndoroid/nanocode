@@ -221,13 +221,16 @@ impl DurableAgentExt for ClaudeBuilder {
                     "claude.open.hydrate",
                     preloaded = false
                 );
-                let reader = PayloadReader::from(&owner);
-                let value = if crate::sim::mutated(crate::sim::Mutation::DecodeColdCheckpoint) {
-                    value
-                } else {
-                    reader.load_payload(value).await.map_err(agent_error)?
-                };
+                    let value = if crate::sim::mutated(crate::sim::Mutation::DecodeColdCheckpoint) {
+                        value
+                    } else {
+                        PayloadReader::from(&owner)
+                            .load_payload(value)
+                            .await
+                            .map_err(agent_error)?
+                    };
                 let decoded: Value = span.in_scope(|| value.decode()).map_err(agent_error)?;
+                let reader = PayloadReader::from(&owner);
                 match format::deferrable(&decoded).map_err(agent_error)? {
                     Some(messages) if defers => {
                         let head = format::hydrate_head(reader, &decoded, &mut read)
