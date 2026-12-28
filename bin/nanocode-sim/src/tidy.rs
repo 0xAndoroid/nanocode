@@ -62,6 +62,12 @@ const ALLOWED: &[Allowed] = &[
         why: "a native unit test builds the current_thread runtime that build_inner's session owner is spawned on; unit tests install no host",
     },
     Allowed {
+        path: "crates/backends/claude/src/durability/extract.rs",
+        call: "nanocode_executor::Builder",
+        uses: 1,
+        why: "a native unit test builds the current_thread runtime that the gate log's session actor is spawned on; unit tests install no host",
+    },
+    Allowed {
         path: "crates/core/sync/src/backoff.rs",
         call: "Instant::now",
         uses: 2,
