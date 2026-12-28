@@ -1799,7 +1799,7 @@ fn simulate(seed: u64, mutation: AcpMutation) -> AcpOutcome {
 }
 
 pub fn run_seed(seed: u64, mutation: AcpMutation) -> AcpOutcome {
-    std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
+    let outcome = std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
         nanocode_agent_host::sim::mutate(nanocode_agent_host::sim::Mutation::None);
         let message = panic
             .downcast_ref::<String>()
@@ -1812,7 +1812,9 @@ pub fn run_seed(seed: u64, mutation: AcpMutation) -> AcpOutcome {
             stats: AcpStats::default(),
             shape: String::new(),
         }
-    })
+    });
+    while !crate::host::spawned().is_empty() {}
+    outcome
 }
 
 pub fn judge(
