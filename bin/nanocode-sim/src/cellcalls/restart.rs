@@ -199,6 +199,16 @@ pub(super) fn run(closes_on_restart: bool) -> Result<(), String> {
     if !matches!(poll(fresh.as_mut()), Poll::Ready(Ok(value)) if value == "replacement") {
         return Err("new call did not return the replacement runtime's reply".to_owned());
     }
+    let mut stale = pin!(client.call(request("stale")));
+    assert!(poll(stale.as_mut()).is_pending());
+    client.replace_epoch_for_sim();
+    assert!(poll(driver.as_mut()).is_pending());
+    if matches!(next(&mut requests), Ok(RemoteFrame::Request { .. })) {
+        return Err("a call admitted before a restart reached the replacement runtime".to_owned());
+    }
+    if !matches!(poll(stale.as_mut()), Poll::Ready(Err(issue)) if issue.is_unsent()) {
+        return Err("a call admitted before a restart was not reported as unsent".to_owned());
+    }
     continuity(&client, driver, requests, &replies, &gate)
 }
 

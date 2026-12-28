@@ -725,6 +725,7 @@ default_table='
 1 canary_cell_calls_deadline_counts_offline canary:8 --scenario cell_calls --mutation deadline_counts_offline
 1 canary_cell_calls_supersede_skips_hold canary:8 --scenario cell_calls --mutation supersede_skips_hold
 1 canary_cell_calls_supersede_skips_reset canary:8 --scenario cell_calls --mutation supersede_skips_reset
+1 canary_cell_calls_stale_admission_dispatches canary:8 --scenario cell_calls --mutation stale_admission_dispatches
 1 canary_cell_calls_cells_ungated canary:8 --scenario cell_calls --mutation cells_ungated
 1 canary_cell_calls_python_timeout_no_advice canary:8 --scenario cell_calls --mutation python_timeout_no_advice
 4 nested_meta pass --scenario nested_meta

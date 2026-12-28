@@ -80,10 +80,11 @@ pub enum CellCallsMutation {
     DeadlineCountsOffline,
     SupersedeSkipsHold,
     SupersedeSkipsReset,
+    StaleAdmissionDispatches,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::None,
         Self::CrossResults,
         Self::NestedEndsFirst,
@@ -106,6 +107,7 @@ impl CellCallsMutation {
         Self::DeadlineCountsOffline,
         Self::SupersedeSkipsHold,
         Self::SupersedeSkipsReset,
+        Self::StaleAdmissionDispatches,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -138,6 +140,7 @@ impl CellCallsMutation {
             Self::DeadlineCountsOffline => "deadline_counts_offline",
             Self::SupersedeSkipsHold => "supersede_skips_hold",
             Self::SupersedeSkipsReset => "supersede_skips_reset",
+            Self::StaleAdmissionDispatches => "stale_admission_dispatches",
         }
     }
 
@@ -264,6 +267,7 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::SkipCallbackRetire => CodeModeMutation::SkipCallbackRetire,
         CellCallsMutation::ForceRemote10sYield => CodeModeMutation::ForceRemote10sYield,
         CellCallsMutation::PythonTimeoutNoAdvice => CodeModeMutation::PythonTimeoutNoAdvice,
+        CellCallsMutation::StaleAdmissionDispatches => CodeModeMutation::StaleAdmissionDispatches,
         _ => CodeModeMutation::None,
     }
 }
@@ -1135,9 +1139,12 @@ fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     let dispatch = seed.is_multiple_of(2);
     let context = cell_context(&format!("cell-severed-{seed}"), "severed-exec");
     let mut counted = Counted(0);
-    let execution = block(CodeModeExecutors::new().execute_on(
+    let name: Arc<str> = Arc::from("severed");
+    let executors = CodeModeExecutors::new();
+    executors.insert(Arc::clone(&name), Arc::clone(&host));
+    let execution = block(executors.execute_on(
         HandRoute {
-            name: Arc::from("severed"),
+            name,
             host: Some(host),
         },
         if dispatch {

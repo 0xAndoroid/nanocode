@@ -528,6 +528,11 @@ struct WorkOrigin {
     sent: Arc<Signal>,
 }
 
+struct Admitted {
+    epoch: Arc<Epoch>,
+    sent: Arc<Signal>,
+}
+
 #[derive(Clone)]
 struct CallbackWork {
     observer: Arc<Observer>,
@@ -603,8 +608,7 @@ impl Client {
         &self,
         id: u64,
         operation: &RemoteOperation,
-        epoch: &Arc<Epoch>,
-    ) -> Result<Option<Arc<Signal>>, CodeModeHostError> {
+    ) -> Result<Option<Admitted>, CodeModeHostError> {
         let operation = match operation {
             RemoteOperation::Guarded { operation, .. } => operation.as_ref(),
             other => other,
@@ -627,19 +631,28 @@ impl Client {
             _ => return Ok(None),
         };
         self.attachments.modify(|all| {
+            let epoch = self.epoch();
             let entry = all
                 .entry(session.clone())
-                .or_insert_with(|| Attachment::new(Arc::clone(epoch)));
-            if entry.sealed || !Arc::ptr_eq(&entry.epoch, epoch) {
+                .or_insert_with(|| Attachment::new(Arc::clone(&epoch)));
+            if entry.sealed {
                 return Err(CodeModeHostError::unsent(
                     "old hand attachment unavailable; nothing was dispatched",
                 ));
+            }
+            if !Arc::ptr_eq(&entry.epoch, &epoch) {
+                entry.epoch = Arc::clone(&epoch);
+                entry.dispatched.clear();
+                entry.last = None;
             }
             if let Some(work) = &work {
                 entry.dispatched.insert(id, work.clone());
                 entry.last = Some(work.clone());
             }
-            Ok(work.as_ref().map(|work| Arc::clone(&work.sent)))
+            Ok(work.as_ref().map(|work| Admitted {
+                epoch,
+                sent: Arc::clone(&work.sent),
+            }))
         })
     }
 }
@@ -1286,6 +1299,10 @@ impl RemoteClient {
         )
     }
 
+    pub fn replace_epoch_for_sim(&self) {
+        self.client.clear_callbacks();
+    }
+
     #[must_use]
     pub fn activity(&self) -> RemoteActivity {
         RemoteActivity(Arc::downgrade(&self.client))
@@ -1631,7 +1648,7 @@ impl Client {
     ) -> Result<(), CodeModeHostError> {
         let confirmed = waiter.as_ref().is_some_and(|(_, waiter)| waiter.confirmed);
         let attachment = self.epoch();
-        let sent = if let Frame::Request { id, operation, .. } = &frame.0 {
+        let admitted = if let Frame::Request { id, operation, .. } = &frame.0 {
             if confirmed
                 && let Some(session) = scoped(operation)
                 && self.attachments.read(|all| {
@@ -1641,7 +1658,7 @@ impl Client {
             {
                 return Err(error(HAND_RESTARTED));
             }
-            self.register_work(*id, operation, &attachment)?
+            self.register_work(*id, operation)?
         } else {
             None
         };
@@ -1684,7 +1701,12 @@ impl Client {
                     self.close_origins(session_id, Some(call_id), &epoch);
                     Some(epoch)
                 }
-                _ => None,
+                _ => admitted
+                    .as_ref()
+                    .filter(|_| {
+                        !crate::sim::mutated(crate::sim::Mutation::StaleAdmissionDispatches)
+                    })
+                    .map(|admitted| Arc::clone(&admitted.epoch)),
             },
             _ => None,
         };
@@ -1698,8 +1720,8 @@ impl Client {
                 epoch,
             })
             .map_err(error);
-        if let Some(sent) = sent {
-            sent.fire();
+        if let Some(admitted) = admitted {
+            admitted.sent.fire();
         }
         result
     }
@@ -2507,6 +2529,13 @@ async fn drive(
                                         .upgrade()
                                         .is_none_or(|client| !Arc::ptr_eq(&epoch, &client.epoch()))
                                 {
+                                    if frames.iter().any(|(frame, _)| {
+                                        matches!(frame, Frame::Request { operation, .. } if works(operation).is_some())
+                                    }) {
+                                        let mut unsent = waiters.into_iter().collect();
+                                        fail_pending(&mut unsent, HAND_RESTARTED, RESTART_UNSENT);
+                                        continue;
+                                    }
                                     let ids: Vec<u64> = waiters.iter().map(|(id, _)| *id).collect();
                                     pending.extend(waiters);
                                     Client::refuse(&ids, HAND_RESTARTED, &mut pending);
