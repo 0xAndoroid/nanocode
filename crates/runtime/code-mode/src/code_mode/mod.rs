@@ -293,6 +293,7 @@ struct CellObservationState {
     updates: mpsc::UnboundedReceiver<CellUpdate>,
 
     replay: VecDeque<CellUpdate>,
+    replayed_calls: Vec<NestedToolCall>,
     buffered: ObservationBuffer,
     receipts: Vec<Arc<dyn ToolReceipt>>,
     streamed: usize,
@@ -351,7 +352,7 @@ enum CellUpdate {
     },
     Content(ToolOutputContent),
     Yielded,
-    Replayed,
+    Replayed(Vec<NestedToolCall>),
     Completed,
     Terminated,
     ScriptFailed {
@@ -816,7 +817,16 @@ impl CodeModeRuntime {
         };
         let record = revived_record(journals, &journal, metadata, stored.clone());
         journals.register(&record);
+        let completed = if journal.finished
+            && journal.origin_call_id == context.call_id
+            && !crate::sim::mutated(crate::sim::Mutation::DropReplayedCalls)
+        {
+            completed_calls(&journal)
+        } else {
+            Vec::new()
+        };
         let plan = ReplayPlan {
+            completed,
             entries: journal.entries,
             calls: journal.calls,
             fallback: restored.fallback.clone(),
@@ -1510,6 +1520,54 @@ fn revived_record(
     })
 }
 
+fn completed_calls(journal: &CellJournal) -> Vec<NestedToolCall> {
+    let mut counts = HashMap::new();
+    let mut pending = HashMap::new();
+    let mut completed = BTreeMap::new();
+    for entry in &journal.entries {
+        match entry {
+            JournalEntry::Call {
+                id, name, input, ..
+            } => {
+                let count = counts.entry(name).or_insert(0_u64);
+                *count += 1;
+                if *count <= LOGGED_NESTED_CALLS_PER_TOOL {
+                    pending.insert(*id, (name, input));
+                }
+            }
+            JournalEntry::Result {
+                id,
+                encoded,
+                success,
+            } => {
+                if let Some((name, input)) = pending.remove(id)
+                    && let Ok(result) = serde_json::from_str(encoded)
+                {
+                    let output = serde_json::from_str(encoded)
+                        .unwrap_or_else(|_| ToolOutputBody::Text(encoded.clone()));
+                    completed.insert(
+                        *id,
+                        NestedToolCall {
+                            call_id: format!("{}/code-{id}", journal.origin_call_id),
+                            name: name.clone(),
+                            input: input.clone(),
+                            output,
+                            structured_result: result,
+                            success: *success,
+                            started_after_ns: 0,
+                            duration_ns: 0,
+                            metadata: None,
+                            settled_after_script: false,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    completed.into_values().collect()
+}
+
 fn finish_cell_span(
     span: &nanocode_trace::Span,
     execution: &CodeModeExecution,
@@ -1850,6 +1908,7 @@ impl LiveCell {
             CellObservationState {
                 updates,
                 replay: VecDeque::new(),
+                replayed_calls: Vec::new(),
                 buffered: ObservationBuffer::default(),
                 receipts: Vec::new(),
                 streamed: 0,
@@ -2387,6 +2446,11 @@ async fn observe_cell(
         observer,
     )
     .await;
+    if !observation.replayed_calls.is_empty() {
+        let mut replayed = std::mem::take(&mut observation.replayed_calls);
+        replayed.append(&mut execution.nested_calls);
+        execution.nested_calls = replayed;
+    }
     for notice in cell.tools.session_notices(&cell.session_id) {
         execution
             .notifications
@@ -2686,7 +2750,10 @@ async fn observe_updates(
                     stream_output(&cell.origin_call_id, observation, observer);
                 }
             }
-            Some(CellUpdate::Replayed) => replaying = false,
+            Some(CellUpdate::Replayed(calls)) => {
+                replaying = false;
+                observation.replayed_calls = calls;
+            }
             Some(CellUpdate::Yielded) if terminating => {}
             Some(CellUpdate::Yielded) => {
                 return yielded_observation(
@@ -3652,7 +3719,10 @@ impl EmbeddedHost {
                             if let Some(record) = record.as_deref() {
                                 record.update(|status| status.life = status.life.replayed());
                             }
-                            let _ = updates.send(CellUpdate::Replayed);
+                            let completed = plan.as_mut().map_or_else(Vec::new, |plan| {
+                                std::mem::take(&mut plan.completed)
+                            });
+                            let _ = updates.send(CellUpdate::Replayed(completed));
                             if let Some(plan) = plan.take() {
                                 self.resume_replayed(cell_id, &plan, held, &mut calls)?;
                             }

@@ -13,7 +13,7 @@ use serde_json::{Value, value::RawValue};
 use nanocode_cell_journal::{JournalEntry, SharedJournal};
 use nanocode_sync::{Atom, Inbox, OnceCell, Set, mpsc, oneshot};
 
-use crate::embedded::HostFuture;
+use crate::embedded::{HostFuture, NestedToolCall};
 use nanocode_tool_contracts::CellGate;
 
 pub const CELL_JOURNAL_VERSION: u32 = 1;
@@ -1467,6 +1467,7 @@ impl CellLife {
 }
 
 pub(super) struct ReplayPlan {
+    pub(super) completed: Vec<NestedToolCall>,
     pub(super) entries: Vec<JournalEntry>,
     pub(super) calls: Vec<JournaledCall>,
     pub(super) fallback: Option<String>,

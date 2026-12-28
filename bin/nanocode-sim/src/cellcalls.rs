@@ -91,10 +91,11 @@ pub enum CellCallsMutation {
     BeginTurnDrainsLate,
     FinishedAdvancesReturned,
     ConcurrentLoadSkipsWait,
+    DropReplayedCalls,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 33] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -127,6 +128,7 @@ impl CellCallsMutation {
         Self::BeginTurnDrainsLate,
         Self::FinishedAdvancesReturned,
         Self::ConcurrentLoadSkipsWait,
+        Self::DropReplayedCalls,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -169,6 +171,7 @@ impl CellCallsMutation {
             Self::BeginTurnDrainsLate => "begin_turn_drains_late",
             Self::FinishedAdvancesReturned => "finished_advances_returned",
             Self::ConcurrentLoadSkipsWait => "concurrent_load_skips_wait",
+            Self::DropReplayedCalls => "drop_replayed_calls",
         }
     }
 
@@ -387,6 +390,7 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::BeginTurnDrainsLate => CodeModeMutation::BeginTurnDrainsLate,
         CellCallsMutation::FinishedAdvancesReturned => CodeModeMutation::FinishedAdvancesReturned,
         CellCallsMutation::ConcurrentLoadSkipsWait => CodeModeMutation::ConcurrentLoadSkipsWait,
+        CellCallsMutation::DropReplayedCalls => CodeModeMutation::DropReplayedCalls,
         _ => CodeModeMutation::None,
     }
 }
@@ -682,6 +686,90 @@ fn stored_cells(
         .into_iter()
         .map(|journal| (journal.script, journal.finished))
         .collect())
+}
+
+#[derive(Default)]
+struct RecoveryObserver {
+    nested_updates: u64,
+}
+
+impl CodeModeObserver for RecoveryObserver {
+    fn update(&mut self, update: CodeModeUpdate<'_>) {
+        if matches!(
+            update,
+            CodeModeUpdate::NestedCallStarted { .. } | CodeModeUpdate::NestedCallCompleted(_)
+        ) {
+            self.nested_updates += 1;
+        }
+    }
+}
+
+fn finished_recovery(seed: u64, clock: &Clock) -> Result<(), String> {
+    let session = format!("cell-recover-{seed}");
+    let call_id = format!("{session}-exec");
+    let context = || cell_context(&session, &call_id);
+    let store = Arc::new(nanocode_gatelog::MemoryGates::new());
+    let calls = Arc::new(AtomicU64::new(0));
+    let tools = || Arc::new(CountedTool(Arc::clone(&calls))) as Arc<dyn CodeModeToolset>;
+    let open = || {
+        let mut runtime = CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)));
+        runtime.set_journals(CellJournals::with_sink(gate_journals(&store)));
+        runtime
+    };
+    let mut spawned = Vec::new();
+    let original = {
+        let runtime = open();
+        let mut exec = std::pin::pin!(runtime.execute(
+            "text(await tools.t({ marker: 7 }))",
+            tools(),
+            context(),
+        ));
+        spin(&mut exec, &mut spawned, clock)
+            .ok_or_else(|| "finished_recovery: the first exec did not finish".to_owned())?
+    };
+    let [expected] = original.nested_calls.as_slice() else {
+        return Err("finished_recovery: the uninterrupted exec must report one call".to_owned());
+    };
+    for _ in 0..2 {
+        spawned.clear();
+        let runtime = open();
+        let mut observer = RecoveryObserver::default();
+        let recovered = {
+            let mut exec =
+                std::pin::pin!(runtime.recover_with_updates(tools(), context(), &mut observer));
+            spin(&mut exec, &mut spawned, clock)
+                .flatten()
+                .ok_or_else(|| "finished_recovery: the reopened exec did not finish".to_owned())?
+        };
+        let [nested] = recovered.nested_calls.as_slice() else {
+            return Err(format!(
+                "finished_recovery: expected exactly one recovered nested call, got {}",
+                recovered.nested_calls.len()
+            ));
+        };
+        if observer.nested_updates != 0 {
+            return Err("finished_recovery: replay emitted live nested events".to_owned());
+        }
+        if !recovered.success
+            || recovered.cell.as_ref().is_some_and(|cell| cell.running)
+            || !format!("{:?}", recovered.output).contains("ran")
+        {
+            return Err(
+                "finished_recovery: replay did not return the finished cell output".to_owned(),
+            );
+        }
+        if nested.call_id != expected.call_id
+            || nested.name != expected.name
+            || nested.input != expected.input
+            || nested.structured_result != expected.structured_result
+            || nested.success != expected.success
+            || format!("{:?}", nested.output) != format!("{:?}", expected.output)
+            || calls.load(Ordering::SeqCst) != 1
+        {
+            return Err("finished_recovery: recovered call changed or ran again".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn finished_reopen(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
@@ -1801,6 +1889,12 @@ fn runtime_checks(seed: u64, mutation: CellCallsMutation) -> Result<(), String> 
     let overlapped = nested_concurrency(seed, mutation);
     let idle = clocked(seed, |clock| idle_catalog(seed, mutation, clock));
     let reopened = clocked(seed, |clock| finished_reopen(seed, mutation, clock));
+    let recovered = clocked(seed, |clock| {
+        mutate_code_mode(code_mode_mutation(mutation));
+        let checked = finished_recovery(seed, clock);
+        mutate_code_mode(CodeModeMutation::None);
+        checked
+    });
     let registry = clocked(seed, |clock| idle_registry(seed, mutation, clock));
     let shared = clocked(seed, |clock| shared_registry(seed, mutation, clock));
     let ungated = mutation == CellCallsMutation::CellsUngated;
@@ -1821,6 +1915,7 @@ fn runtime_checks(seed: u64, mutation: CellCallsMutation) -> Result<(), String> 
         .and_then(|()| overlapped)
         .and_then(|()| idle)
         .and_then(|()| reopened)
+        .and_then(|()| recovered)
         .and_then(|()| registry)
         .and_then(|()| shared)
         .and_then(|()| remote_yield)

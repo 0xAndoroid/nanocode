@@ -656,6 +656,7 @@ default_table='
 1 canary_cell_calls_late_drain canary:8 --scenario cell_calls --mutation begin_turn_drains_late
 1 canary_cell_calls_term_offset canary:8 --scenario cell_calls --mutation finished_advances_returned
 1 canary_cell_calls_load_wait canary:8 --scenario cell_calls --mutation concurrent_load_skips_wait
+1 canary_cell_calls_drop_replayed canary:8 --scenario cell_calls --mutation drop_replayed_calls
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written
