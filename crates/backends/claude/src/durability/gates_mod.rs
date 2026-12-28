@@ -1184,6 +1184,13 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         })
     }
 
+    fn shutdown_for_drop(&self) -> PolicyFuture<'_, ()> {
+        Box::pin(async move {
+            self.facts.close_without_snapshot().await?;
+            Ok(())
+        })
+    }
+
     fn checkpoint(&self, _state: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }

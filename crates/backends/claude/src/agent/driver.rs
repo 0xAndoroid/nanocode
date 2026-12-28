@@ -184,6 +184,14 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
 }
 
 pub(super) fn shutdown(this: &Driver) -> BackendFuture<Result<()>> {
+    shutdown_inner(this, false)
+}
+
+pub(super) fn shutdown_for_drop(this: &Driver) -> BackendFuture<Result<()>> {
+    shutdown_inner(this, true)
+}
+
+fn shutdown_inner(this: &Driver, skip_close_snapshot: bool) -> BackendFuture<Result<()>> {
     let state = this.state.clone();
     Box::pin(async move {
         let first_shutdown = state.life.close();
@@ -228,7 +236,7 @@ pub(super) fn shutdown(this: &Driver) -> BackendFuture<Result<()>> {
                         let mut conversation = state.lend_conversation().await?;
                         end_session(Arc::clone(&state), &mut conversation).await?;
                     }
-                    state.release_local().await
+                    state.release_local(skip_close_snapshot).await
                 })
             })
             .await

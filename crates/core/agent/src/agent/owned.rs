@@ -76,7 +76,7 @@ impl Agent {
 
     pub(super) async fn close_agent(&self, disconnect: bool) -> Result<()> {
         if let Some(shared) = &self.owned {
-            shared.close(disconnect);
+            shared.close(disconnect, true);
         } else if let Some(sender) = self.hands.sender.take() {
             let backend = Arc::clone(&self.backend);
             let hands = Arc::clone(&self.hands);
@@ -453,7 +453,7 @@ impl Shared {
         receive.await.map_err(|_| NanocodeError::AgentStopped)?
     }
 
-    fn close(self: &Arc<Self>, disconnect: bool) {
+    fn close(self: &Arc<Self>, disconnect: bool, snapshot: bool) {
         let Some(sender) = self.hands.sender.take() else {
             return;
         };
@@ -464,8 +464,10 @@ impl Shared {
             let backend = shared.backend();
             let stopped = if disconnect {
                 backend.disconnect().await
-            } else {
+            } else if snapshot {
                 backend.shutdown().await
+            } else {
+                backend.shutdown_for_drop().await
             };
             let ended = shared.hands.finish(HandAction::End).await;
             if let Some(owner) = shared.owner.upgrade() {
@@ -571,7 +573,7 @@ struct Owned(Arc<Shared>);
 impl Drop for Owned {
     fn drop(&mut self) {
         if !mutated(Mutation::DroppedSessionCompacts) {
-            self.0.close(false);
+            self.0.close(false, false);
         }
     }
 }
@@ -884,11 +886,15 @@ impl LifecycleBackend for Owned {
         self.0.backend().flush()
     }
     fn disconnect(&self) -> BackendFuture<Result<()>> {
-        self.0.close(true);
+        self.0.close(true, true);
         Box::pin(closed(self.0.hands.closed.clone()))
     }
     fn shutdown(&self) -> BackendFuture<Result<()>> {
-        self.0.close(false);
+        self.0.close(false, true);
+        Box::pin(closed(self.0.hands.closed.clone()))
+    }
+    fn shutdown_for_drop(&self) -> BackendFuture<Result<()>> {
+        self.0.close(false, false);
         Box::pin(closed(self.0.hands.closed.clone()))
     }
     fn snapshot(&self, gates: u64, bytes: u64) -> BackendFuture<Result<bool>> {

@@ -9734,7 +9734,7 @@ impl LifecycleBackend for Driver {
             let release = async move {
                 state.wait_idle().await;
 
-                let _ = state.release_local().await;
+                let _ = state.release_local(false).await;
             };
             spawn_task(Box::pin(release));
             Ok(())
@@ -9771,6 +9771,9 @@ impl LifecycleBackend for Driver {
     }
     fn shutdown(&self) -> BackendFuture<Result<()>> {
         driver::shutdown(self)
+    }
+    fn shutdown_for_drop(&self) -> BackendFuture<Result<()>> {
+        driver::shutdown_for_drop(self)
     }
     fn snapshot(&self, gates: u64, bytes: u64) -> BackendFuture<Result<bool>> {
         let state = self.state.clone();
@@ -9821,11 +9824,11 @@ impl State {
         policy.snapshot().await
     }
 
-    async fn release_local(&self) -> Result<()> {
+    async fn release_local(&self, skip_close_snapshot: bool) -> Result<()> {
         for shutdown in &self.adapter_shutdown {
             shutdown().await;
         }
-        if let Some(facts) = self.facts() {
+        if !skip_close_snapshot && let Some(facts) = self.facts() {
             let budget = facts.close_wire_budget().await.ok().flatten();
             if budget == Some(0) {
                 facts.mark_skip_close_snapshot();
@@ -9846,7 +9849,11 @@ impl State {
             }
         }
         if let Some(policy) = &self.policy {
-            policy.shutdown().await?;
+            if skip_close_snapshot {
+                policy.shutdown_for_drop().await?;
+            } else {
+                policy.shutdown().await?;
+            }
         }
         Ok(())
     }

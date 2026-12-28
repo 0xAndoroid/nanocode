@@ -1298,6 +1298,15 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         })
     }
 
+    fn shutdown_for_drop(&self) -> PolicyFuture<'_, ()> {
+        Box::pin(async move {
+            match self.acquired() {
+                Some(policy) => policy.shutdown_for_drop().await,
+                None => Ok(()),
+            }
+        })
+    }
+
     fn snapshot_due(&self, gates: u64, bytes: u64) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
             match self.acquired() {
@@ -2584,6 +2593,18 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         Box::pin(async move {
             if let Some(facts) = &self.facts {
                 facts.close().await?;
+            }
+            match self.durable.opened() {
+                Some(owner) => owner.shutdown().await.map_err(agent_error),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn shutdown_for_drop(&self) -> PolicyFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(facts) = &self.facts {
+                facts.close_without_snapshot().await?;
             }
             match self.durable.opened() {
                 Some(owner) => owner.shutdown().await.map_err(agent_error),

@@ -425,6 +425,9 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     }
     fn release(&self, id: String) -> PolicyFuture<'_, ()>;
     fn shutdown(&self) -> PolicyFuture<'_, ()>;
+    fn shutdown_for_drop(&self) -> PolicyFuture<'_, ()> {
+        self.shutdown()
+    }
     fn checkpoint(&self, state: Value) -> PolicyFuture<'_, ()>;
 
     fn snapshot_due(&self, _gates: u64, _bytes: u64) -> PolicyFuture<'_, bool> {

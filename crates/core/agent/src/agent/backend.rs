@@ -831,6 +831,11 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn shutdown(&self) -> BackendFuture<Result<()>>;
 
+    /// Shut down an implicitly dropped agent without doing an extra close snapshot.
+    fn shutdown_for_drop(&self) -> BackendFuture<Result<()>> {
+        self.shutdown()
+    }
+
     fn snapshot(&self, _gates: u64, _bytes: u64) -> BackendFuture<Result<bool>> {
         Box::pin(async { Ok(false) })
     }

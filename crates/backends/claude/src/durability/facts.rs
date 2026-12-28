@@ -847,6 +847,19 @@ impl ClaudeFacts {
         self.run(|owner| Box::pin(owner.close())).await?
     }
 
+    pub(crate) async fn close_without_snapshot(&self) -> Result<()> {
+        if self.jobs.get().is_none() {
+            return Ok(());
+        }
+        self.run(|owner| {
+            Box::pin(async move {
+                owner.skip_close_snapshot = true;
+                owner.close().await
+            })
+        })
+        .await?
+    }
+
     pub(crate) async fn snapshot_due(&self, gates: u64, bytes: u64) -> Result<bool> {
         if self.jobs.get().is_none() {
             return Ok(false);
