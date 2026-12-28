@@ -4,8 +4,9 @@ use std::{
     collections::HashMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::Duration,
@@ -131,37 +132,61 @@ fn response(step: usize, call: Option<(&str, Value)>) -> String {
     .collect()
 }
 
+fn read_request(socket: &TcpStream) -> Option<Vec<u8>> {
+    let mut reader = BufReader::new(socket);
+    let mut lines = reader.by_ref().lines().map(Result::unwrap);
+    lines.next()?;
+    let mut size = None;
+    for header in lines {
+        if header.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = header.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            size = Some(value.trim().parse().unwrap());
+        }
+    }
+    let mut body = vec![0; size.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    if body.starts_with(&[0x1f, 0x8b]) {
+        let size = u32::from_le_bytes(body.last_chunk().copied().unwrap());
+        let (status, decoded) =
+            nanocode_compression::inflate::inflate_all(31, &body, size as usize).unwrap();
+        assert_eq!(
+            status,
+            nanocode_compression::inflate::InflateStatus::StreamEnd
+        );
+        body = decoded;
+    }
+    Some(body)
+}
+
 fn serve_model(
     listener: TcpListener,
     replies: impl IntoIterator<Item = String>,
     mut capture: impl FnMut(Vec<u8>),
 ) {
+    let (send, requests) = mpsc::channel();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let send = send.clone();
+            std::thread::spawn(move || {
+                let request = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let socket = socket.unwrap();
+                    read_request(&socket).map(|body| (socket, body))
+                }));
+                if let Some(request) = request.transpose() {
+                    let _ = send.send(request);
+                }
+            });
+        }
+    });
     for reply in replies {
-        let (mut socket, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&socket);
-        let mut size = None;
-        for header in reader.by_ref().lines().map(Result::unwrap) {
-            if header.is_empty() {
-                break;
-            }
-            if let Some((key, value)) = header.split_once(':')
-                && key.eq_ignore_ascii_case("content-length")
-            {
-                size = Some(value.trim().parse().unwrap());
-            }
-        }
-        let mut body = vec![0; size.unwrap()];
-        reader.read_exact(&mut body).unwrap();
-        if body.starts_with(&[0x1f, 0x8b]) {
-            let size = u32::from_le_bytes(body.last_chunk().copied().unwrap());
-            let (status, decoded) =
-                nanocode_compression::inflate::inflate_all(31, &body, size as usize).unwrap();
-            assert_eq!(
-                status,
-                nanocode_compression::inflate::InflateStatus::StreamEnd
-            );
-            body = decoded;
-        }
+        let (mut socket, body) = requests
+            .recv()
+            .unwrap()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         write!(
             socket,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
