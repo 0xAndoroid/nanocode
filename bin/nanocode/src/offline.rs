@@ -48,8 +48,8 @@ const ENV_SUP_CONCURRENT: &str = "NANOCODE_OFFLINE_SUP_CONCURRENT";
 const ENV_SUP_ANE: &str = "NANOCODE_OFFLINE_SUP_ANE";
 const ENV_SUP_DFLASH: &str = "NANOCODE_OFFLINE_SUP_DFLASH";
 
-const DEFAULT_GRACE_SECS: u64 = 120;
-const DEFAULT_IDLE_RELEASE_SECS: u64 = 300;
+const DEFAULT_GRACE_SECS: u64 = 0;
+const DEFAULT_IDLE_RELEASE_SECS: u64 = 1_800;
 const DEFAULT_MAX_CONCURRENT: u32 = 8;
 const DEFAULT_ANE: &str = "off";
 const DEFAULT_DFLASH: &str = "on";
@@ -183,6 +183,10 @@ struct ServerRecord {
     engine_pid: Option<u32>,
     context_window: Option<u64>,
     started_at_ms: u64,
+    #[serde(default)]
+    server_bin_mtime_secs: Option<u64>,
+    #[serde(default)]
+    metallib_mtime_secs: Option<u64>,
 }
 
 enum WorkerEvent<T> {
@@ -730,9 +734,13 @@ async fn ensure_server(
     )
     .await?;
 
+    let server_bin_mtime = file_mtime_secs(&engine.server_bin).ok();
+    let metallib_mtime = file_mtime_secs(&engine.metallib).ok();
     let record_path = run_dir.join(SERVER_FILE);
     if let Some(existing) = read_server_record(&record_path) {
-        if let Some(window) = probe_ready_model(existing.port).await {
+        let binary_matches = existing.server_bin_mtime_secs == server_bin_mtime
+            && existing.metallib_mtime_secs == metallib_mtime;
+        if binary_matches && let Some(window) = probe_ready_model(existing.port).await {
             return Ok((existing.base_url, window.or(existing.context_window)));
         }
         cleanup_stale_server(&existing);
@@ -759,6 +767,8 @@ async fn ensure_server(
         engine_pid,
         context_window: window,
         started_at_ms: now_millis(),
+        server_bin_mtime_secs: server_bin_mtime,
+        metallib_mtime_secs: metallib_mtime,
     };
     write_server_record(&record_path, &record)?;
     Ok((base_url, window))
@@ -772,7 +782,7 @@ fn spawn_supervisor(
 ) -> std::result::Result<u32, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("offline: cannot locate nanocode binary: {error}"))?;
-    let grace_secs = env_u64(ENV_GRACE_SECS, DEFAULT_GRACE_SECS);
+    let grace_secs = resolve_grace_secs();
     let idle_release_secs = resolve_idle_release_secs();
     let max_concurrent = env_u32(ENV_MAX_CONCURRENT, DEFAULT_MAX_CONCURRENT);
     let ane = env_on_off(ENV_ANE, DEFAULT_ANE);
@@ -907,7 +917,7 @@ struct SupervisorConfig {
     server_bin: PathBuf,
     metallib: PathBuf,
     model_dir: PathBuf,
-    grace: Duration,
+    grace: Option<Duration>,
     idle_release_secs: u64,
     max_concurrent: u32,
     ane: String,
@@ -936,7 +946,7 @@ impl SupervisorConfig {
             server_bin,
             metallib,
             model_dir,
-            grace: Duration::from_secs(grace_secs),
+            grace: (grace_secs > 0).then(|| Duration::from_secs(grace_secs)),
             idle_release_secs,
             max_concurrent,
             ane: env_on_off(ENV_SUP_ANE, DEFAULT_ANE),
@@ -979,7 +989,11 @@ fn run_supervisor() -> std::result::Result<(), String> {
             idle_since = None;
             continue;
         }
-        if idle_since.get_or_insert_with(Instant::now).elapsed() < config.grace {
+        let Some(grace) = config.grace else {
+            idle_since = None;
+            continue;
+        };
+        if idle_since.get_or_insert_with(Instant::now).elapsed() < grace {
             continue;
         }
         if try_shutdown_idle(
@@ -1259,6 +1273,15 @@ fn now_millis() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+fn resolve_grace_secs() -> u64 {
+    if let Ok(value) = std::env::var(ENV_GRACE_SECS)
+        && let Some(secs) = parse_duration_secs(&value)
+    {
+        return secs;
+    }
+    DEFAULT_GRACE_SECS
+}
+
 fn resolve_idle_release_secs() -> u64 {
     if let Ok(value) = std::env::var(ENV_IDLE_RELEASE_SECS)
         && let Some(secs) = parse_duration_secs(&value)
@@ -1278,7 +1301,11 @@ fn parse_duration_secs(raw: &str) -> Option<u64> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+    if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("never")
+        || trimmed.eq_ignore_ascii_case("forever")
+    {
         return Some(0);
     }
     if let Ok(secs) = trimmed.parse::<u64>() {
