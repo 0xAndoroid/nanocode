@@ -3556,6 +3556,7 @@ fn check_reasoning_summary_opt_in(
         Model::Terra,
         Model::Luna,
         Model::DaybreakBlue,
+        Model::DaybreakRed,
     ];
     let mut rng = Rng::derive(seed, "codex-check-reasoning-summary");
     let model = GPT6_MODELS[rng.pick(GPT6_MODELS.len())];

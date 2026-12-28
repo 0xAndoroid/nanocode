@@ -311,6 +311,7 @@ impl ModelSelection {
                                 | Model::Terra
                                 | Model::Luna
                                 | Model::DaybreakBlue
+                                | Model::DaybreakRed
                         ),
                         matches!(transport, ModelTransport::Native)
                             && matches!(
@@ -419,6 +420,9 @@ impl ModelSelection {
             Model::DaybreakBlue => {
                 Some("Latest frontier agentic coding model for broad defensive cybersecurity work.")
             }
+            Model::DaybreakRed => Some(
+                "Latest frontier agentic coding model for authorized offensive cybersecurity work.",
+            ),
             _ => None,
         }
     }
@@ -678,7 +682,10 @@ pub fn is_openai_model(model: &str) -> bool {
         || name.starts_with("o4")
         || name.starts_with("codex")
         || name.starts_with("chatgpt-")
-        || matches!(name, "sol" | "terra" | "luna" | "astra" | "daybreak-blue")
+        || matches!(
+            name,
+            "sol" | "terra" | "luna" | "astra" | "daybreak-blue" | "daybreak-red"
+        )
 }
 
 pub fn is_anthropic_model(model: &str) -> bool {
@@ -718,6 +725,7 @@ fn display_name(model: &ModelSelection) -> &'static str {
         (Some(Model::Kimi), _, _) => "Kimi K3",
         (Some(Model::Mimo), _, _) => "MiMo V2.6 Pro",
         (Some(Model::DaybreakBlue), _, _) => "GPT Daybreak Blue",
+        (Some(Model::DaybreakRed), _, _) => "GPT Daybreak Red",
         (_, Some(ClaudeModel::Opus56), _) => "Claude Opus 5.6",
         (_, Some(ClaudeModel::Sonnet56), _) => "Claude Sonnet 5.6",
         (_, Some(ClaudeModel::Opus55), _) => "Claude Opus 5.5",

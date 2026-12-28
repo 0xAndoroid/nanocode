@@ -53,6 +53,9 @@ pub enum Model {
     #[serde(rename = "gpt-daybreak-blue-latest", alias = "daybreak-blue")]
     DaybreakBlue,
 
+    #[serde(rename = "gpt-daybreak-red-latest", alias = "daybreak-red")]
+    DaybreakRed,
+
     #[serde(untagged)]
     Custom(CustomModel),
 }
@@ -132,7 +135,7 @@ impl<'de> Deserialize<'de> for CustomModel {
 }
 
 impl Model {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Astra63,
         Self::Astra62,
         Self::Sol62,
@@ -140,6 +143,8 @@ impl Model {
         Self::Sol,
         Self::Terra,
         Self::Luna,
+        Self::DaybreakBlue,
+        Self::DaybreakRed,
     ];
 
     #[must_use]
@@ -152,6 +157,7 @@ impl Model {
             | Self::Sol
             | Self::Terra
             | Self::DaybreakBlue
+            | Self::DaybreakRed
             | Self::Glm53
             | Self::Kimi
             | Self::Mimo
@@ -174,6 +180,7 @@ impl Model {
             Self::Kimi => "kimi-k3",
             Self::Mimo => "mimo-v2.6-pro",
             Self::DaybreakBlue => "gpt-daybreak-blue-latest",
+            Self::DaybreakRed => "gpt-daybreak-red-latest",
             Self::Custom(model) => model.as_str(),
         }
     }
@@ -195,9 +202,12 @@ impl Model {
             }
             Self::Terra => !matches!(thinking, Thinking::Persistent),
             Self::Astra63 => !matches!(thinking, Thinking::None),
-            Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::DaybreakBlue => {
-                !matches!(thinking, Thinking::None | Thinking::Persistent)
-            }
+            Self::Astra62
+            | Self::Sol62
+            | Self::Astra
+            | Self::Sol
+            | Self::DaybreakBlue
+            | Self::DaybreakRed => !matches!(thinking, Thinking::None | Thinking::Persistent),
         }
     }
 
@@ -267,6 +277,7 @@ impl Model {
                 | Self::Terra
                 | Self::Luna
                 | Self::DaybreakBlue
+                | Self::DaybreakRed
         )
     }
 
@@ -281,6 +292,7 @@ impl Model {
                 | Self::Sol
                 | Self::Terra
                 | Self::DaybreakBlue
+                | Self::DaybreakRed
         )
     }
 
@@ -346,6 +358,7 @@ impl Model {
             "kimi-k3" | "kimi" => Some(Self::Kimi),
             "mimo-v2.6-pro" | "mimo" => Some(Self::Mimo),
             "gpt-daybreak-blue-latest" | "daybreak-blue" => Some(Self::DaybreakBlue),
+            "gpt-daybreak-red-latest" | "daybreak-red" => Some(Self::DaybreakRed),
             _ => None,
         }
     }
