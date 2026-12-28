@@ -39,6 +39,21 @@ async fn interruptible<T>(
     }
 }
 
+async fn settling<T>(
+    interrupt: &nanocode_sync::Atom<Interrupt>,
+    work: impl Future<Output = T>,
+) -> T {
+    let entered = *interrupt.get() == Interrupt::Enabled;
+    if entered {
+        interrupt.set(Interrupt::Settling);
+    }
+    let output = work.await;
+    if entered && *interrupt.get() == Interrupt::Settling {
+        interrupt.set(Interrupt::Enabled);
+    }
+    output
+}
+
 impl ModelRun {
     fn start_timing(&mut self) {
         self.started_at = Instant::now();
@@ -1458,7 +1473,7 @@ impl ModelRun {
             if steer.model_call_index.is_none()
                 && let (Some(steps), Some(index)) = (&self.execution_steps, steer.durable_index)
             {
-                steps.bind_steer(index, model_call_index).await?;
+                settling(&self.interrupt, steps.bind_steer(index, model_call_index)).await?;
             }
             if trace_content_enabled()
                 && let Ok(content) = serde_json::to_string(&steer.prompt)
@@ -1483,6 +1498,7 @@ impl ModelRun {
                     message_id: steer.message_id.as_deref(),
                 },
             )?;
+            self.check_interrupt()?;
         }
         Ok(())
     }

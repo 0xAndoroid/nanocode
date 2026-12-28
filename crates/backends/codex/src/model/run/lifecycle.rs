@@ -169,7 +169,7 @@ impl ModelRun {
         })
     }
 
-    fn check_interrupt(&self) -> Result<()> {
+    pub(super) fn check_interrupt(&self) -> Result<()> {
         if *self.interrupt.get() == Interrupt::Latched {
             return Err(NanocodeError::TurnCancelled);
         }
