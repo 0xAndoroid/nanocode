@@ -465,6 +465,8 @@ pub fn copy<'a, 'v>(
                 ctx.error(&msg).await;
                 return false;
             }
+            let is_source = |m: Metadata| same(&sm, &m);
+            let mut same_target = dfollow.is_some_and(is_source);
             if let Some(suffix) = &o.backup {
                 let mut b = dst.clone();
                 b.extend_from_slice(suffix);
@@ -472,12 +474,19 @@ pub fn copy<'a, 'v>(
                     fail(ctx, "cannot backup", &dst, &e).await;
                     return false;
                 }
+                same_target = same_target && ctx.stat(&dst, true).await.is_ok_and(is_source);
             } else if o.remove_first || o.link || o.symlink || sm.kind == FileKind::Symlink {
                 // Links replace the name; a symlink is never written through.
                 if let Err(e) = ctx.remove_file(&dst).await {
                     fail(ctx, "cannot remove", &dst, &e).await;
                     return false;
                 }
+                same_target = false;
+            }
+            if same_target {
+                let msg = format!("'{}' and '{}' are the same file", s(&src), s(&dst));
+                ctx.error(&msg).await;
+                return false;
             }
         }
         let r = if o.link {
