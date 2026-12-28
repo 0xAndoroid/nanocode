@@ -570,7 +570,9 @@ struct Owned(Arc<Shared>);
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        self.0.close(false);
+        if !mutated(Mutation::DroppedSessionCompacts) {
+            self.0.close(false);
+        }
     }
 }
 
