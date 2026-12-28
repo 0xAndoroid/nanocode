@@ -36,6 +36,7 @@ use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
+mod continued;
 mod delivered;
 mod fenced;
 mod forked;
@@ -100,10 +101,11 @@ pub enum HostInterruptMutation {
     FencedLogReused,
     ResumedBeforeClose,
     ForkTurnsUnhooked,
+    SubmitDropsPendingOutput,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -126,6 +128,7 @@ impl HostInterruptMutation {
         Self::FencedLogReused,
         Self::ResumedBeforeClose,
         Self::ForkTurnsUnhooked,
+        Self::SubmitDropsPendingOutput,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -153,6 +156,7 @@ impl HostInterruptMutation {
             Self::FencedLogReused => "fenced_log_reused",
             Self::ResumedBeforeClose => "resumed_before_close",
             Self::ForkTurnsUnhooked => "fork_turns_unhooked",
+            Self::SubmitDropsPendingOutput => "submit_drops_pending_output",
         }
     }
 
@@ -183,6 +187,7 @@ impl HostInterruptMutation {
         nanocode_backend_codex::sim::mutate(match self {
             Self::CodexIdentifiedRefused => CodexMutation::IdentifiedRefused,
             Self::CodexNudgeReplyReplaces => CodexMutation::NudgeReplyReplacesFinal,
+            Self::SubmitDropsPendingOutput => CodexMutation::SubmitDropsPendingOutput,
             _ => CodexMutation::None,
         });
         client::sim::mutate(match self {
@@ -1252,6 +1257,17 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
                     failed.join("; ")
                 ));
             }
+        }
+    }
+    for follow_up in continued::FOLLOW_UPS {
+        let (failed, calls) = continued::simulate_case(seed, follow_up);
+        stats.model_calls += calls;
+        digest = fnv(digest, format!("continued {follow_up:?} {calls}").as_bytes());
+        if !failed.is_empty() {
+            wrong.push(format!(
+                "submitted child, follow-up {follow_up:?}: {}",
+                failed.join("; ")
+            ));
         }
     }
     if mutation == HostInterruptMutation::None {

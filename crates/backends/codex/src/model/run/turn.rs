@@ -836,14 +836,14 @@ impl ModelRun {
             .ok_or(NanocodeError::InvalidAttemptState {
                 detail: "completed turn did not have a model session",
             })?;
-        if self.stats.last_response_id.is_some() {
+        if self.stats.last_response_id.is_some() && !session.preserve_inherited_delta {
             session.conversation.commit()?;
         } else {
             session.conversation.commit_tail();
         }
         Ok(Self::checkpoint_from_session(
             session,
-            false,
+            session.preserve_inherited_delta,
             self.global_instructions.clone(),
         ))
     }
@@ -1056,6 +1056,9 @@ impl ModelRun {
         resumed: bool,
         fork_snapshots: &watch::Sender<Option<ModelCheckpoint>>,
     ) -> Result<String> {
+        if !crate::sim::mutated(crate::sim::Mutation::ResumedDeltaReplayed) {
+            session.preserve_inherited_delta = false;
+        }
         let TurnSteering {
             receiver: steers,
             retained: retained_steers,
@@ -1466,6 +1469,8 @@ impl ModelRun {
                     model_call_index = call_index,
                     "turn ended after its tool batch at its owner's request"
                 );
+                session.preserve_inherited_delta =
+                    !crate::sim::mutated(crate::sim::Mutation::SubmitDropsPendingOutput);
                 return Ok(String::new());
             }
             if let Some(notice) = self
