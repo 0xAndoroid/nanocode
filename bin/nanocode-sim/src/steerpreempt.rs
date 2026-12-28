@@ -350,7 +350,7 @@ impl CodeModeHost for Hand {
         context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
-            if !self.entered.is_fired() {
+            if !self.interrupted.is_fired() {
                 self.entered.fire();
                 self.interrupted.wait().await;
                 return Err(CodeModeHostError::new("running cell interrupted"));
@@ -379,7 +379,7 @@ impl CodeModeHost for Hand {
     }
 }
 
-async fn first_hand_cell(embedded: bool, next_turn: bool) -> Result<(), String> {
+async fn first_hand_cell(embedded: bool, next_turn: bool, running: bool) -> Result<(), String> {
     let hand = Arc::new(Hand::default());
     let executors = CodeModeExecutors::new();
     executors.insert("hand", hand.clone());
@@ -403,14 +403,17 @@ async fn first_hand_cell(embedded: bool, next_turn: bool) -> Result<(), String> 
             ToolContext::new("", SESSION, call, &[], usize::MAX),
         )
     };
-    let mut first = cell("first");
-    nanocode_sync::select! {
-        () = hand.entered.wait() => {}
-        _ = &mut first => return Err("the first Hand cell finished before preempt".to_owned()),
+    let mut first = running.then(|| cell("first"));
+    match &mut first {
+        Some(first) => nanocode_sync::select! {
+            () = hand.entered.wait() => {}
+            _ = first => return Err("the first Hand cell finished before preempt".to_owned()),
+        },
+        None => drop(runtime.render_specs(SESSION, None)?),
     }
     control.preempt_turn().await;
     if !hand.interrupted.is_fired() {
-        return Err("preempt missed the running first Hand cell".to_owned());
+        return Err("preempt missed the selected Hand".to_owned());
     }
     executors.select(SESSION, Some(ExecutorSelection::Local));
     if next_turn {
@@ -418,7 +421,9 @@ async fn first_hand_cell(embedded: bool, next_turn: bool) -> Result<(), String> 
     } else {
         control.settle_preempt();
     }
-    if first.await.map_err(|error| error.to_string())?.success {
+    if let Some(first) = first
+        && first.await.map_err(|error| error.to_string())?.success
+    {
         return Err("the first Hand cell completed despite preemption".to_owned());
     }
     executors.select_prompt_hand(SESSION, Some("hand"));
@@ -445,12 +450,20 @@ pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     }
     for embedded in [false, true] {
         for next_turn in [false, true] {
-            let label =
-                format!("steer_preempt first Hand cell embedded={embedded} next_turn={next_turn}");
-            match epoch(seed, clock, &label, first_hand_cell(embedded, next_turn)) {
-                (Ended::Finished, Some(Ok(()))) => {}
-                (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
-                (ended, _) => return Err(format!("{label}: ended {ended:?} without a result")),
+            for running in [true, false] {
+                let label = format!(
+                    "steer_preempt first Hand cell embedded={embedded} next_turn={next_turn} running={running}"
+                );
+                match epoch(
+                    seed,
+                    clock,
+                    &label,
+                    first_hand_cell(embedded, next_turn, running),
+                ) {
+                    (Ended::Finished, Some(Ok(()))) => {}
+                    (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
+                    (ended, _) => return Err(format!("{label}: ended {ended:?} without a result")),
+                }
             }
         }
     }
