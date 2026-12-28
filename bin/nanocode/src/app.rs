@@ -1521,6 +1521,7 @@ impl App {
             .as_ref()
             .is_none_or(|agent| agent.session_id() != ready.agent.session_id())
         {
+            self.mapper.reset_usage();
             self.rewinds.clear();
             self.unseen = Unseen::Nothing;
             self.boundary = (ready.history.as_ref().is_none_or(Vec::is_empty)

@@ -448,6 +448,12 @@ impl EventMapper {
         self.names.clear();
     }
 
+    pub(crate) fn reset_usage(&mut self) {
+        self.usage = Usage::default();
+        self.last = Usage::default();
+        self.session = Usage::default();
+    }
+
     pub fn set_runners(&mut self, runners: Vec<RunnerRoute>) {
         self.runners = runners;
     }
