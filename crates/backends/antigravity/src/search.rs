@@ -40,13 +40,7 @@ impl WebSearch for GoogleSearch {
                         "tools",
                         Json::Array(vec![Json::object([(
                             "googleSearch",
-                            Json::object([(
-                                "enhancedContent",
-                                Json::object([(
-                                    "imageSearch",
-                                    Json::object([("maxResultCount", Json::int(5))]),
-                                )]),
-                            )]),
+                            Json::Object(Vec::new()),
                         )])]),
                     ),
                     (
