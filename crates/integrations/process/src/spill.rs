@@ -24,6 +24,28 @@ impl Drop for SpillFile {
     }
 }
 
+pub(super) struct Unpublished {
+    output: SpilledOutput,
+    file: Option<SpillFile>,
+}
+
+impl Unpublished {
+    pub(super) fn publish(self) -> SpilledOutput {
+        if let Some(mut file) = self.file {
+            file.published = true;
+        }
+        self.output
+    }
+}
+
+impl std::ops::Deref for Unpublished {
+    type Target = SpilledOutput;
+
+    fn deref(&self) -> &SpilledOutput {
+        &self.output
+    }
+}
+
 pub(super) struct Preview {
     directory: PathBuf,
     text: String,
@@ -103,15 +125,23 @@ impl Preview {
         Ok(spill)
     }
 
-    pub(super) fn take_spill(&mut self) -> Option<SpilledOutput> {
+    pub(super) fn take_spill(&mut self) -> Option<Unpublished> {
         let Mode::Bytes { limit, ref mut cut } = self.mode else {
             return None;
         };
         let cut = cut.take()?;
-        let mut note = String::new();
-        self.note(&mut note);
+        let (note, file) = match self.spill.take() {
+            Some(spill) => match Self::saved(&spill) {
+                saved @ Spill::Saved { .. } => (saved.to_string(), spill.ok()),
+                failed @ Spill::Failed(_) => (failed.to_string(), None),
+            },
+            None => (String::new(), None),
+        };
         *self = Self::bytes(limit, std::mem::take(&mut self.directory));
-        Some(SpilledOutput { cut, note })
+        Some(Unpublished {
+            output: SpilledOutput { cut, note },
+            file,
+        })
     }
 
     pub(super) fn take(&mut self, finished: bool) -> String {
@@ -196,18 +226,23 @@ impl Preview {
     }
 
     fn record(spill: &mut io::Result<SpillFile>) -> Spill {
+        let saved = Self::saved(spill);
+        if let (Ok(spill), Spill::Saved { .. }) = (spill, &saved) {
+            spill.published = true;
+        }
+        saved
+    }
+
+    fn saved(spill: &io::Result<SpillFile>) -> Spill {
         let spill = match spill {
             Ok(spill) => spill,
             Err(error) => return Spill::Failed(error.to_string()),
         };
         match spill.file.metadata() {
-            Ok(metadata) => {
-                spill.published = true;
-                Spill::Saved {
-                    path: spill.path.clone(),
-                    bytes: metadata.len(),
-                }
-            }
+            Ok(metadata) => Spill::Saved {
+                path: spill.path.clone(),
+                bytes: metadata.len(),
+            },
             Err(error) => Spill::Failed(error.to_string()),
         }
     }

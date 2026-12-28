@@ -742,12 +742,13 @@ impl ShellSessions {
             let (result, spilled) = initial
                 .await
                 .unwrap_or_else(|_| (session.stopped(started_at), None));
-            if let Some(spill) = spill {
-                *spill = spilled;
-            }
             drop(busy);
             cancellation.session = None;
             self.delivered(&session, &result, None).await;
+            let spilled = spilled.map(spill::Unpublished::publish);
+            if let Some(spill) = spill {
+                *spill = spilled;
+            }
             result
         })
     }
@@ -886,13 +887,14 @@ impl ShellSessions {
                 })
                 .await
                 .unwrap_or_else(|_| (session.stopped(started_at), None));
-            if let Some(spill) = spill {
-                *spill = spilled;
-            }
             drop(busy);
             self.delivered(&session, &result, read.as_ref()).await;
             if let Some(work) = read {
                 work.consumed();
+            }
+            let spilled = spilled.map(spill::Unpublished::publish);
+            if let Some(spill) = spill {
+                *spill = spilled;
             }
             result
         })
@@ -1309,7 +1311,7 @@ impl SessionState {
         max_output_tokens: Option<usize>,
         output_unit: OutputUnit,
         started_at: Instant,
-    ) -> (ExecCommandResult, Option<SpilledOutput>) {
+    ) -> (ExecCommandResult, Option<spill::Unpublished>) {
         if self.tracked && self.terminal_returned {
             return (
                 ExecCommandResult::failed(
@@ -1414,7 +1416,7 @@ impl SessionState {
         max_output_tokens: Option<usize>,
         output_unit: OutputUnit,
         finished: bool,
-        spill: &mut Option<SpilledOutput>,
+        spill: &mut Option<spill::Unpublished>,
     ) -> Result<(String, Option<usize>), nanocode_sync::Stopped> {
         let mut captured = match self.output.take(finished).await? {
             output::Chunk::Bounded(chunk) => chunk,
@@ -2204,6 +2206,75 @@ mod wait_floor_tests {
             .collect::<Vec<_>>();
         std::fs::remove_dir_all(&scratch).expect("scratch removed");
         assert_eq!(saved, ["123456789"], "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_spill_file_is_kept_only_for_a_delivered_result() {
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let scratch =
+            std::env::temp_dir().join(format!("nanocode-spill-{}", nanocode_platform::uuid_v4()));
+        std::fs::create_dir(&scratch).expect("scratch directory");
+        let context = Arc::new(SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            vec![("TMPDIR".into(), scratch.clone().into())],
+            SessionShell::System(selection::default_shell_path().into()),
+            Some(Arc::new(|_, _| Ok(()))),
+        ));
+        let saved = || {
+            std::fs::read_dir(&scratch)
+                .expect("scratch entries")
+                .map(|entry| entry.expect("entry").path())
+                .collect::<Vec<_>>()
+        };
+        let command = || {
+            ExecCommand::new(
+                "printf 123456789".to_owned(),
+                None,
+                None,
+                Some(false),
+                false,
+                Some(10_000),
+                None,
+            )
+        };
+        let (cancelled, delivered, note) = run_async(async {
+            let sessions =
+                ShellSessions::with_environment(context, Arc::new(std::env::vars_os().collect()))
+                    .output_limit(4);
+            let mut spill = None;
+            let mut call = sessions.execute_with_spill(command(), &scratch, &mut spill);
+            let woken = Arc::new(Woken(std::sync::atomic::AtomicBool::new(false)));
+            let waker = std::task::Waker::from(Arc::clone(&woken));
+            let mut polls = std::task::Context::from_waker(&waker);
+            while saved().is_empty() {
+                woken.0.store(false, Ordering::SeqCst);
+                assert!(
+                    call.as_mut().poll(&mut polls).is_pending(),
+                    "the call returned before it could be cancelled"
+                );
+                while !woken.0.load(Ordering::SeqCst) {
+                    nanocode_platform::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            drop(call);
+            let cancelled = saved();
+            sessions
+                .execute_with_spill(command(), &scratch, &mut spill)
+                .await;
+            sessions.terminate_all().await;
+            (cancelled, saved(), spill.expect("spilled output").note)
+        });
+        std::fs::remove_dir_all(&scratch).expect("scratch removed");
+        assert_eq!(cancelled, Vec::<PathBuf>::new());
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(note, format!("Full output: {}", delivered[0].display()));
     }
 
     #[cfg(unix)]
