@@ -1487,6 +1487,7 @@ impl Inner {
         state.push(Content::user(parts));
         state.progress = Progress {
             instruction_revision: prompt.instruction_revision(),
+            words_before_tools: prompt.words_before_tools().map(str::to_owned),
             ..Progress::default()
         };
         state.operation = self.config.durable.as_ref().map(|_| id.to_owned());
@@ -2007,6 +2008,12 @@ impl Inner {
             return Err(error);
         }
         let message = visible(&parts);
+        if !message.trim().is_empty() {
+            state.progress.words_before_tools = None;
+            state.progress.refuse_before_words = None;
+        } else if called {
+            state.progress.refuse_before_words = state.progress.words_before_tools.take();
+        }
         if !message.is_empty() {
             state.progress.message = message.clone();
             emit(
@@ -2243,6 +2250,33 @@ impl Inner {
                     wrapped: None,
                     truncated: false,
                 },
+                None if state.progress.refuse_before_words.is_some() => {
+                    let notice = state
+                        .progress
+                        .refuse_before_words
+                        .clone()
+                        .unwrap_or_default();
+                    batch.pending.start(&call_id, &call.name, None);
+                    emit(
+                        events,
+                        AgentEventKind::ToolCall,
+                        json!({
+                            "call_id": call_id,
+                            "tool": call.name,
+                            "arguments": call.args,
+                            "model_call_index": call_index,
+                        }),
+                    );
+                    Ran {
+                        key: "error",
+                        body: notice,
+                        parts: Vec::new(),
+                        mask_images: false,
+                        full: None,
+                        wrapped: None,
+                        truncated: false,
+                    }
+                }
                 None => {
                     self.resolve_call(&mut batch, call, context, recover && !unstarted)
                         .await?
@@ -2283,6 +2317,11 @@ impl Inner {
             {
                 object.insert("truncated".to_owned(), Value::Bool(true));
             }
+            if state.progress.refuse_before_words.is_some()
+                && let Some(object) = event.as_object_mut()
+            {
+                object.insert("refused_before_words".to_owned(), Value::Bool(true));
+            }
             batch.pending.complete(&call_id);
             emit(events, AgentEventKind::ToolResult, event);
             state
@@ -2295,6 +2334,7 @@ impl Inner {
                 self.persist(state).await?;
             }
         }
+        state.progress.refuse_before_words = None;
         let ends = Self::ends_after_tools(state, turn);
         let mut responses = std::mem::take(&mut state.progress.responses);
         if !ends || crate::sim::mutated(crate::sim::Mutation::EndAfterToolsReminds) {

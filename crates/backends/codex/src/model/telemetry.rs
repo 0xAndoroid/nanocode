@@ -217,6 +217,8 @@ pub(super) struct ToolResultEvent<'a> {
     pub(super) cell: Option<&'a nanocode_code_mode::code_mode::CodeModeCell>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) truncated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) refused_before_words: bool,
 }
 
 #[derive(Serialize)]
@@ -604,6 +606,7 @@ mod tests {
             metadata: Some(raw_meta.as_ref()),
             cell: None,
             truncated: false,
+            refused_before_words: false,
         };
         let top_val = serde_json::to_value(&top_event).unwrap();
         let top_str = serde_json::to_string(&top_val).unwrap();
@@ -642,6 +645,7 @@ mod tests {
             metadata: None,
             cell: None,
             truncated: true,
+            refused_before_words: false,
         };
         let nested_val = serde_json::to_value(&nested_event).unwrap();
         let nested_str = serde_json::to_string(&nested_val).unwrap();

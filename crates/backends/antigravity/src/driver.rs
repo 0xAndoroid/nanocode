@@ -94,6 +94,10 @@ pub(crate) struct Progress {
     pub(crate) responses: Vec<Part>,
     #[serde(default)]
     pub(crate) message: String,
+    #[serde(skip)]
+    pub(crate) words_before_tools: Option<String>,
+    #[serde(skip)]
+    pub(crate) refuse_before_words: Option<String>,
 }
 
 #[derive(Clone, Default)]

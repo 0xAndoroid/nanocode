@@ -59,6 +59,7 @@ pub(super) struct CompletedToolCall {
     pub(super) metadata: Option<Box<RawValue>>,
     pub(super) response_items: Vec<ResponseItem>,
     pub(super) truncated: bool,
+    pub(super) refused_before_words: bool,
 }
 
 enum ToolStep {
@@ -121,6 +122,7 @@ impl TryFrom<CompletedToolCallRecord> for CompletedToolCall {
             metadata: record.metadata,
             response_items: record.response_items,
             truncated: record.truncated,
+            refused_before_words: false,
         })
     }
 }
@@ -355,6 +357,7 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
                             .filter(|raw| raw.get().len() <= preview::RESULT_BYTES),
                         cell: None,
                         truncated: false,
+                        refused_before_words: false,
                     },
                 )
             }
@@ -711,6 +714,7 @@ pub(super) struct ToolBatch {
     pub(super) history: Option<Arc<SharedHistory>>,
     pub(super) turn_id: String,
     pub(super) context: Option<ResultContext>,
+    pub(super) refuse_before_words: Option<String>,
 }
 
 impl ModelRun {
@@ -726,6 +730,7 @@ impl ModelRun {
             history,
             turn_id,
             mut context,
+            refuse_before_words,
         } = batch;
         self.active_tool_batch_started_at = Some(Instant::now());
         let mut prepared = Vec::with_capacity(calls.len());
@@ -765,6 +770,7 @@ impl ModelRun {
         let sequential = prepared
             .iter()
             .any(|(call, _)| !tools.supports_parallel_tool_calls(&qualified_tool_name(call)));
+        let refuse_before_words = refuse_before_words.as_deref();
         let execution_iter = prepared.into_iter().map(|(call, active)| {
             let history = history.clone();
             let events = events.clone();
@@ -814,6 +820,14 @@ impl ModelRun {
                             &mut completed.response_items,
                         );
                         (Ok(completed), persist)
+                    }
+                    ToolStep::Run { .. } if refuse_before_words.is_some() => {
+                        let mut refused = Self::expired_tool_call(
+                            &active,
+                            refuse_before_words.unwrap_or_default().to_owned(),
+                        );
+                        refused.refused_before_words = true;
+                        (Ok(refused), true)
                     }
                     ToolStep::Run { recover } => {
                         let mut call = call;
@@ -1109,6 +1123,7 @@ impl ModelRun {
                     .filter(|raw| raw.get().len() <= preview::RESULT_BYTES),
                 cell: completed.cell.as_ref(),
                 truncated: completed.truncated,
+                refused_before_words: completed.refused_before_words,
             },
         )?;
         Ok(())
@@ -1153,6 +1168,7 @@ impl ModelRun {
                 metadata: None,
                 cell: None,
                 truncated: false,
+                refused_before_words: false,
             },
         )?;
         Ok(output)
@@ -1186,6 +1202,7 @@ impl ModelRun {
             metadata: None,
             response_items: vec![response_item],
             truncated: false,
+            refused_before_words: false,
         }
     }
 
@@ -1206,6 +1223,7 @@ impl ModelRun {
             structured_result,
             metadata: None,
             truncated: false,
+            refused_before_words: false,
         }
     }
 
@@ -1235,6 +1253,7 @@ impl ModelRun {
             metadata: None,
             response_items: vec![response_item],
             truncated: false,
+            refused_before_words: false,
         }
     }
 
@@ -1315,6 +1334,7 @@ impl ModelRun {
                 metadata: None,
                 response_items,
                 truncated: false,
+                refused_before_words: false,
             });
         }
         let code_mode_entrypoint = code_cell(&call);
@@ -1404,6 +1424,7 @@ impl ModelRun {
                 structured_result,
                 metadata: execution.metadata,
                 truncated: false,
+                refused_before_words: false,
             });
         }
         if matches!(call.kind, CodeCallKind::ToolSearch) {
@@ -1460,6 +1481,7 @@ impl ModelRun {
                 structured_result,
                 metadata: execution.metadata,
                 truncated: false,
+                refused_before_words: false,
             });
         }
         let context = ToolContext::new(
@@ -1612,6 +1634,7 @@ impl ModelRun {
             metadata,
             response_items: outputs,
             truncated: execution.truncated,
+            refused_before_words: false,
         })
     }
 }

@@ -4494,6 +4494,7 @@ struct PendingSteer {
 struct Steered {
     messages: Vec<HistoryMessage>,
     revision: Option<u64>,
+    words_before_tools: Option<String>,
     through: u32,
 }
 
@@ -8945,6 +8946,9 @@ impl State {
 
     fn read_steers(cursor: &mut Cursor, pending: &mut history::History, steered: Steered) {
         cursor.instruction_revision = steered.revision;
+        if let Some(notice) = steered.words_before_tools {
+            cursor.words_before_tools = Some(notice);
+        }
         cursor.steers = cursor.steers.max(steered.through);
         pending.extend(steered.messages);
     }
@@ -8962,6 +8966,7 @@ impl State {
         let mut steered = Steered {
             messages: Vec::new(),
             revision: None,
+            words_before_tools: None,
             through: 0,
         };
         let mut consumed = false;
@@ -8998,6 +9003,9 @@ impl State {
             let steer = turn.pending.pop_front().expect("pending steer");
             if let Some(revision) = steer.prompt.instruction_revision() {
                 turn.revision = Some(revision);
+            }
+            if let Some(notice) = steer.prompt.words_before_tools() {
+                steered.words_before_tools = Some(notice.to_owned());
             }
             steered.revision = turn.revision;
             steered

@@ -956,6 +956,16 @@ pub(super) fn run_rounds<'a>(
                 .extend(tool_calls.iter().map(|(id, _, _, _)| (*id).clone()));
 
             state.publish_boundary(fork_snapshot);
+            let refuse_before_words = if !text.trim().is_empty() {
+                cursor.words_before_tools = None;
+                None
+            } else if !tool_calls.is_empty()
+                && !crate::sim::mutated(crate::sim::Mutation::WordsBeforeToolsSkipped)
+            {
+                cursor.words_before_tools.take()
+            } else {
+                None
+            };
             let mut results = vec![None; tool_calls.len()];
             let mut delivered = vec![false; tool_calls.len()];
             let mut interrupted = false;
@@ -971,7 +981,11 @@ pub(super) fn run_rounds<'a>(
             );
             if state.policy.is_some() {
                 for (number, batch) in batches.into_iter().enumerate() {
-                    if number > 0 && !replaying_boundary && !cancel.is_cancelled() {
+                    if number > 0
+                        && !replaying_boundary
+                        && !cancel.is_cancelled()
+                        && refuse_before_words.is_none()
+                    {
                         state
                             .steers_between(request, steer_boundary, &mut read_between)
                             .await?;
@@ -985,13 +999,14 @@ pub(super) fn run_rounds<'a>(
                             .take()
                             .expect("a tool input is dispatched once");
                         let cursor = &cursor;
+                        let refuse = refuse_before_words.as_deref();
                         let writes = std::mem::take(&mut writes);
                         calls.push(async move {
                             (
                                 position,
                                 state
                                     .durable_tool(
-                                        (cursor, cancel),
+                                        (cursor, cancel, refuse),
                                         (id, name, input, *cell),
                                         *handler,
                                         &request.events,
@@ -1019,7 +1034,7 @@ pub(super) fn run_rounds<'a>(
                         interrupted = true;
                         break;
                     }
-                    if number > 0 && !replaying_boundary {
+                    if number > 0 && !replaying_boundary && refuse_before_words.is_none() {
                         state
                             .steers_between(request, steer_boundary, &mut read_between)
                             .await?;
@@ -1032,6 +1047,7 @@ pub(super) fn run_rounds<'a>(
                             .take()
                             .expect("a tool input is dispatched once");
                         let cursor = &cursor;
+                        let refuse = refuse_before_words.as_deref();
                         calls.push(async move {
                             let result = if cancel.is_cancelled() {
                                 None
@@ -1039,7 +1055,7 @@ pub(super) fn run_rounds<'a>(
                                 Some(
                                     state
                                         .durable_tool(
-                                            (cursor, cancel),
+                                            (cursor, cancel, refuse),
                                             (id, name, input, *cell),
                                             *handler,
                                             &request.events,
@@ -1102,7 +1118,11 @@ pub(super) fn run_rounds<'a>(
                 batched = true;
                 let mut results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
                 super::async_tools::expand(&mut results);
-                if state.escalation.is_some() && !conversation.escalated && !skips {
+                if state.escalation.is_some()
+                    && !conversation.escalated
+                    && !skips
+                    && refuse_before_words.is_none()
+                {
                     for result in &results {
                         conversation.tool_error_streak = match result {
                             ContentBlock::ToolResult {
@@ -1335,6 +1355,7 @@ fn prepare_turn_prompt<'a>(
 ) -> AgentFuture<'a, Result<()>> {
     Box::pin(async move {
         cursor.instruction_revision = request.prompt.instruction_revision();
+        cursor.words_before_tools = request.prompt.words_before_tools().map(str::to_owned);
         let submitted = prompt
             .iter()
             .flat_map(|m| m.content.iter())

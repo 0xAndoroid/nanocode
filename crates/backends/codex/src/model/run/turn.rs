@@ -176,6 +176,7 @@ impl ModelRun {
     ) -> Result<ModelTurnEnd> {
         self.execution_steps = execution_steps;
         self.instruction_revision = task.instruction_revision();
+        self.words_before_tools = task.words_before_tools().map(str::to_owned);
         self.thinking = thinking;
         self.service_tier = service_tier;
         self.start_timing();
@@ -521,6 +522,9 @@ impl ModelRun {
             .restore_execution(requested_workspace.as_deref(), logical_turn)
             .await?;
         let resumed = restored.is_some();
+        if resumed {
+            self.words_before_tools = None;
+        }
         if !matches!(restored, Some((_, ExecutionPhase::Generate))) {
             let compactions = Arc::clone(&self.compactions);
             let cancelled = async { drop((&mut *cancel).await) };
@@ -1123,6 +1127,30 @@ impl ModelRun {
                     }
                 )
             });
+            let has_words = final_message
+                .as_deref()
+                .is_some_and(|message| !message.trim().is_empty())
+                || output_items.iter().any(|item| {
+                    matches!(
+                        item,
+                        ResponseItem::Message {
+                            role: MessageRole::Assistant,
+                            content,
+                            ..
+                        } if content.iter().any(|part| matches!(
+                            part,
+                            ContentItem::OutputText { text, .. } if !text.trim().is_empty()
+                        ))
+                    )
+                });
+            let refuse_before_words = if has_words {
+                self.words_before_tools = None;
+                None
+            } else if !code_calls.is_empty() {
+                self.words_before_tools.take()
+            } else {
+                None
+            };
             let end_turn = resolve_commentary_end_turn(
                 end_turn,
                 !code_calls.is_empty(),
@@ -1378,6 +1406,7 @@ impl ModelRun {
                         history,
                         turn_id: session.factory.profile().turn_id(),
                         context,
+                        refuse_before_words,
                     },
                 );
                 let tool_control = session.tools.control();
@@ -1503,6 +1532,9 @@ impl ModelRun {
             }
             if let Some(revision) = steer.prompt.instruction_revision() {
                 self.instruction_revision = Some(revision);
+            }
+            if let Some(notice) = steer.prompt.words_before_tools() {
+                self.words_before_tools = Some(notice.to_owned());
             }
             conversation.append(prompt_messages(&steer.prompt, user_content));
             self.stats.steers += 1;

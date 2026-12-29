@@ -139,6 +139,7 @@ pub(crate) struct ModelRun {
     host_context: Option<Arc<str>>,
 
     instruction_revision: Option<u64>,
+    words_before_tools: Option<String>,
     global_instructions: Option<Arc<str>>,
     force_compaction: bool,
     turn_compaction: TurnCompaction,
@@ -450,6 +451,7 @@ impl ModelRun {
             context_source,
             host_context,
             instruction_revision: None,
+            words_before_tools: None,
             global_instructions,
             force_compaction: false,
             turn_compaction: TurnCompaction::default(),
@@ -546,6 +548,7 @@ impl ModelRun {
             context_source,
             host_context,
             instruction_revision: None,
+            words_before_tools: None,
             global_instructions,
             force_compaction: false,
             turn_compaction: TurnCompaction::default(),

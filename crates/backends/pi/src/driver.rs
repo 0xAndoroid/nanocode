@@ -2160,6 +2160,9 @@ impl Inner {
 
         let accepted_turn_id = events.turn_id().unwrap_or(events.request_id()).to_owned();
         let mut steer_index: u64 = 0;
+        let mut words_before_tools = (!resuming_turn)
+            .then(|| prompt.prompt.words_before_tools().map(str::to_owned))
+            .flatten();
         let prompt_content = if resuming_turn {
             None
         } else {
@@ -2214,6 +2217,9 @@ impl Inner {
                 self.persist_checkpoint().await?;
             }
             for (id, steer) in &prompt.carried_steers {
+                if let Some(notice) = steer.words_before_tools() {
+                    words_before_tools = Some(notice.to_owned());
+                }
                 self.steer_accepted(&events, &accepted_turn_id, steer_index, Some(id), steer);
                 steer_index += 1;
             }
@@ -2349,6 +2355,9 @@ impl Inner {
                 let Some(mut steer) = self.next_steer() else {
                     break;
                 };
+                if let Some(notice) = steer.prompt.words_before_tools() {
+                    words_before_tools = Some(notice.to_owned());
+                }
                 let content = prompt_to_contents(&mut steer.prompt).await;
                 self.record_user_message(content, true).await?;
                 self.persist_checkpoint().await?;
@@ -2545,6 +2554,15 @@ impl Inner {
                 release.wait().await;
             }
 
+            let refuse_before_words = if !text.trim().is_empty() {
+                words_before_tools = None;
+                None
+            } else if !tool_calls.is_empty() {
+                words_before_tools.take()
+            } else {
+                None
+            };
+
             if tool_calls.is_empty() {
                 if matches!(stop_lower.as_deref(), Some("pauseturn" | "pause_turn")) {
                     continue;
@@ -2615,7 +2633,7 @@ impl Inner {
                     let call = &tool_calls[idx];
                     let is_extractable_tool = specs.iter().any(|spec| spec.name == call.name)
                         || crate::tools::HAND_TOOLS.contains(&call.name.as_str());
-                    if is_extractable_tool {
+                    if is_extractable_tool && refuse_before_words.is_none() {
                         if let Some(seq) = model_out_seq {
                             self.commit_pi_fact(Fact::Intent(Intent {
                                 turn: prompt.request_id.clone(),
@@ -2652,6 +2670,7 @@ impl Inner {
                 let session_settings = &self.config.session_context.settings;
                 let model_call_index = u64::from(self.model_calls.load(Ordering::Acquire));
                 let batch_events = &events;
+                let refuse_notice = refuse_before_words.as_deref();
                 let batch_results = join_in_order(batch.clone().map(|idx| {
                     let call = &tool_calls[idx];
                     let route = tool_routes
@@ -2662,7 +2681,14 @@ impl Inner {
                     let turn_id = turn_id.as_str();
                     async move {
                         let tool_started = nanocode_platform::now();
-                        let outcome = if let Some(text) =
+                        let outcome = if let Some(notice) = refuse_notice {
+                            Some((
+                                vec![PiContent::Text {
+                                    text: notice.to_owned(),
+                                }],
+                                true,
+                            ))
+                        } else if let Some(text) =
                             nanocode_tool_host::__private::python_only_refusal(
                                 &call.name,
                                 session_settings,
@@ -2758,20 +2784,22 @@ impl Inner {
                     };
 
                     pending.complete(&call.id);
-                    emit_event(
-                        &events,
-                        AgentEventKind::ToolResult,
-                        json!({
-                            "call_id": call.id,
-                            "tool": call.name,
-                            "status": if is_error { "failed" } else { "completed" },
-                            "duration_ns": tool_duration_ns,
-                            "result": result_content.iter().filter_map(|block| match block {
-                                PiContent::Text { text } => Some(text.as_str()),
-                                _ => None,
-                            }).collect::<String>(),
-                        }),
-                    );
+                    let mut result_event = json!({
+                        "call_id": call.id,
+                        "tool": call.name,
+                        "status": if is_error { "failed" } else { "completed" },
+                        "duration_ns": tool_duration_ns,
+                        "result": result_content.iter().filter_map(|block| match block {
+                            PiContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        }).collect::<String>(),
+                    });
+                    if refuse_before_words.is_some()
+                        && let Some(object) = result_event.as_object_mut()
+                    {
+                        object.insert("refused_before_words".to_owned(), Value::Bool(true));
+                    }
+                    emit_event(&events, AgentEventKind::ToolResult, result_event);
 
                     if is_error {
                         let preview = result_content
@@ -2846,7 +2874,7 @@ impl Inner {
             })
             .await?;
 
-            if cancelled_at.is_none() {
+            if cancelled_at.is_none() && refuse_before_words.is_none() {
                 if round_all_errors && !round_error_sig.is_empty() {
                     if last_tool_error.as_deref() == Some(round_error_sig.as_str()) {
                         consecutive_tool_errors += 1;

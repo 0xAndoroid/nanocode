@@ -1344,6 +1344,9 @@ impl Inner {
             {
                 state.progress.instruction_revision = Some(revision);
             }
+            if let Some(notice) = steer.prompt.words_before_tools() {
+                state.progress.words_before_tools = Some(notice.to_owned());
+            }
             state.requests.push(text.clone());
             parts.push(Part::text(crate::prompts::user_request(
                 &text,

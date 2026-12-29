@@ -617,6 +617,8 @@ pub(super) struct Cursor {
     pub(super) refusal_recovered: bool,
     #[serde(default)]
     pub(super) refusal_continuations: u32,
+    #[serde(skip)]
+    pub(super) words_before_tools: Option<String>,
 }
 impl Cursor {
     pub(super) fn host_context(&self, state: &State) -> Option<Arc<str>> {
@@ -1583,6 +1585,7 @@ impl State {
             thinking_only_nudged: false,
             refusal_recovered: false,
             refusal_continuations: 0,
+            words_before_tools: None,
         };
 
         #[cfg(not(target_family = "wasm"))]
@@ -2149,7 +2152,7 @@ impl State {
     #[inline(never)]
     pub(super) fn durable_tool<'a>(
         &'a self,
-        control: (&'a Cursor, &'a Cancellation),
+        control: (&'a Cursor, &'a Cancellation, Option<&'a str>),
         call: (&'a str, &'a str, super::history::ToolInput, bool),
         handler: Option<&'a Handler>,
         events: &'a AgentEventPublisher,
@@ -2160,7 +2163,7 @@ impl State {
 
     async fn durable_tool_inner(
         &self,
-        control: (&Cursor, &Cancellation),
+        control: (&Cursor, &Cancellation, Option<&str>),
         call: (&str, &str, super::history::ToolInput, bool),
         handler: Option<&Handler>,
         events: &AgentEventPublisher,
@@ -2178,7 +2181,7 @@ impl State {
             tasks: Option<Value>,
             discovered: &'a HashSet<String>,
         }
-        let (cursor, cancel) = control;
+        let (cursor, cancel, refuse_before_words) = control;
         let (
             id,
             name,
@@ -2243,6 +2246,67 @@ impl State {
             self.discovered
                 .update(|discovered| discovered.extend(receipt.discovered.iter().cloned()));
             return Ok((receipt.result, None));
+        }
+        if let Some(notice) = refuse_before_words {
+            let input_value = input.to_value();
+            drop(input);
+            let call = |arguments| event::ToolCall {
+                call_id: id,
+                tool: name,
+                arguments,
+                model_call_index: index,
+                mcp_dispatch: false,
+                parent_call_id: None,
+            };
+            let emitted_shared = shared.as_ref().is_some_and(|recorded| {
+                self.emit_shared(
+                    events,
+                    AgentEventKind::ToolCall,
+                    call(std::borrow::Cow::Owned(event::spliced_arguments())),
+                    recorded,
+                )
+            });
+            if !emitted_shared {
+                self.emit(
+                    events,
+                    AgentEventKind::ToolCall,
+                    call(std::borrow::Cow::Borrowed(&input_value)),
+                );
+            }
+            let content = ToolResultContent::Text(notice.to_owned());
+            self.emit(
+                events,
+                AgentEventKind::ToolResult,
+                event::ToolResult::new(
+                    event::Call {
+                        call_id: id,
+                        tool: name,
+                        status: "failed",
+                        duration_ns: 0,
+                    },
+                    &content,
+                    false,
+                    None,
+                    None,
+                )
+                .refused_before_words(),
+            );
+            let result = ContentBlock::tool_result_content(id, content, true);
+            let mut deferred = None;
+            if let Some(effect) = &effect {
+                let completion = effect.completion(&Completed {
+                    result: &result,
+                    tasks: self.task_snapshot()?,
+                    discovered: &self.discovered.get(),
+                })?;
+                match timing {
+                    crate::durability_rt::ResultTiming::NextCommit => deferred = Some(completion),
+                    crate::durability_rt::ResultTiming::Now => {
+                        self.policy_writes(effect, vec![completion]).await?;
+                    }
+                }
+            }
+            return Ok((result, deferred));
         }
         let recovered = match handler {
             Some(_) if interrupted => {

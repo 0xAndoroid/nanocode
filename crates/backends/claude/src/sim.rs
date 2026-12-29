@@ -221,6 +221,7 @@ pub enum Mutation {
     RemovedSteerContinues,
     TurnLatchLeaksAcrossTurns,
     FallbackRetriesRefusingModel,
+    WordsBeforeToolsSkipped,
 }
 
 type Loan = (

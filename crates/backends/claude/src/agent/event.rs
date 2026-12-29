@@ -310,6 +310,8 @@ pub(super) struct ToolResult<'a> {
     status: &'static str,
     duration_ns: u64,
     started_after_ns: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    refused_before_words: bool,
 }
 
 pub(super) struct Call<'a> {
@@ -345,7 +347,13 @@ impl<'a> ToolResult<'a> {
             status: call.status,
             duration_ns: call.duration_ns,
             started_after_ns: None,
+            refused_before_words: false,
         }
+    }
+
+    pub(super) const fn refused_before_words(mut self) -> Self {
+        self.refused_before_words = true;
+        self
     }
 }
 
