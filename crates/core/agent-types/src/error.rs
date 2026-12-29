@@ -13,6 +13,14 @@ pub enum ExecutionPolicyDisposition {
     Fatal,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum CompactionRecovery {
+    #[default]
+    None,
+
+    ReplaceRejectedImages,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompactionRefusal {
     TicketOpen,

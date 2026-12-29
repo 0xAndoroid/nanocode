@@ -1,6 +1,8 @@
 use crate::client::ResponseError;
 pub use crate::client::transport::ResponsesError;
-pub use nanocode_agent_core::{ExecutionPolicyDisposition, NanocodeError, Result};
+pub use nanocode_agent_core::{
+    CompactionRecovery, ExecutionPolicyDisposition, NanocodeError, Result,
+};
 
 #[derive(Debug)]
 pub(crate) struct CompactionStalled;

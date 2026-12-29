@@ -13,8 +13,8 @@ pub use agent::{
     TurnResult, WeakAgent,
 };
 pub use error::{
-    BackendError, BackendFailure, CompactionRefusal, ExecutionPolicyDisposition, NanocodeError,
-    Result,
+    BackendError, BackendFailure, CompactionRecovery, CompactionRefusal,
+    ExecutionPolicyDisposition, NanocodeError, Result,
 };
 pub use harness::{
     CacheTtlOption, ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection,

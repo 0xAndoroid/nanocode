@@ -57,7 +57,7 @@ pub use model::developer_context_for_sim;
 
 pub use agent::{CodexBuilder, ExecutionEnvironment};
 
-pub use error::{ExecutionPolicyDisposition, NanocodeError, Result};
+pub use error::{CompactionRecovery, ExecutionPolicyDisposition, NanocodeError, Result};
 pub use nanocode_tool_host::deadline::Deadline;
 pub use nanocode_tool_host::tool;
 
