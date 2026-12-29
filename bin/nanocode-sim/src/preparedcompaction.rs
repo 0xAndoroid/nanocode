@@ -914,6 +914,7 @@ fn script(seed: u64, name: &str, after: &[Shape], flight: bool) -> Checked<u64> 
             searches: false,
             window: None,
             user_settings: None,
+            fallback: nanocode::claude::RefusalFallbackScope::ReturnOnce,
         },
         server: rng.pick(2) == 0,
         store: [Store::Gates, Store::Sql][rng.pick(2)],
@@ -1109,6 +1110,7 @@ fn cached(seed: u64, name: &str, reopen: Option<Reopen>, running: bool) -> Check
         searches: false,
         window: None,
         user_settings: None,
+        fallback: nanocode::claude::RefusalFallbackScope::ReturnOnce,
     };
     let server = rng.pick(2) == 0;
     let store = match (reopen, rng.pick(2)) {
@@ -1218,6 +1220,7 @@ const fn sonnet() -> Options {
         searches: false,
         window: None,
         user_settings: None,
+        fallback: nanocode::claude::RefusalFallbackScope::ReturnOnce,
     }
 }
 
@@ -1240,6 +1243,7 @@ async fn stopped(session: &Session) -> bool {
 
 fn untouched(
     seed: u64,
+    options: Options,
     name: &str,
     status: &str,
     asks: &[&str],
@@ -1251,7 +1255,7 @@ fn untouched(
             let wire = Wire::new(server);
             let medium = run.medium(Store::Gates, false);
             run.act("turns", async {
-                let session = open(&wire, &medium, sonnet(), true).await?;
+                let session = open(&wire, &medium, options, true).await?;
                 session.turn("p0", &format!("{TOOLS}1")).await?;
                 let ticket = beside(&session, &wire, compacts).await?;
                 for (index, asks) in asks.iter().enumerate() {
@@ -1294,6 +1298,7 @@ fn paid(receipt: &CompactionReceipt, wire: &Wire, exact: bool) -> Checked {
 fn stale_history(seed: u64) -> Checked<u64> {
     untouched(
         seed,
+        sonnet(),
         "stale history",
         "stale",
         &[UNSIGNED],
@@ -1304,6 +1309,10 @@ fn stale_history(seed: u64) -> Checked<u64> {
 fn stale_model(seed: u64) -> Checked<u64> {
     untouched(
         seed,
+        Options {
+            fallback: nanocode::claude::RefusalFallbackScope::Session,
+            ..sonnet()
+        },
         "stale model",
         "stale",
         &[REFUSE, REFUSE],

@@ -32,6 +32,8 @@ use crate::{
     steercarry::epoch,
 };
 
+const OPUS56_MODEL: &str = "claude-opus-5-6";
+const OPUS5_MODEL: &str = "claude-opus-5";
 const FABLE_MODEL: &str = "claude-fable-5-2";
 const FABLE_FALLBACK: &str = "claude-opus-5";
 const MAIN_MODEL: &str = "claude-sonnet-4-6";
@@ -50,6 +52,8 @@ pub enum RefusalFallbackMutation {
     RefusalUntyped,
     CompactionKeepsLatch,
     TailRefusalUnlatches,
+    TurnLatchLeaksAcrossTurns,
+    FallbackRetriesRefusingModel,
 }
 
 impl RefusalFallbackMutation {
@@ -64,6 +68,8 @@ impl RefusalFallbackMutation {
             "served_fallback_course_marks_answered" => {
                 Some(Self::ServedFallbackCourseMarksAnswered)
             }
+            "turn_latch_leaks_across_turns" => Some(Self::TurnLatchLeaksAcrossTurns),
+            "fallback_retries_refusing_model" => Some(Self::FallbackRetriesRefusingModel),
             _ => None,
         }
     }
@@ -77,12 +83,15 @@ impl RefusalFallbackMutation {
             Self::TailRefusalUnlatches => "tail_refusal_unlatches",
             Self::ServedFallbackCourseUnsynced => "served_fallback_course_unsynced",
             Self::ServedFallbackCourseMarksAnswered => "served_fallback_course_marks_answered",
+            Self::TurnLatchLeaksAcrossTurns => "turn_latch_leaks_across_turns",
+            Self::FallbackRetriesRefusingModel => "fallback_retries_refusing_model",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RefusalFallbackStats {
+    pub bounce_checks: u64,
     pub single_refusal_reopens: u64,
     pub crash_settled_replays: u64,
     pub compactions: u64,
@@ -90,6 +99,7 @@ pub struct RefusalFallbackStats {
 
 impl RefusalFallbackStats {
     pub const fn add(&mut self, other: &Self) {
+        self.bounce_checks += other.bounce_checks;
         self.single_refusal_reopens += other.single_refusal_reopens;
         self.crash_settled_replays += other.crash_settled_replays;
         self.compactions += other.compactions;
@@ -113,6 +123,12 @@ fn apply_mutation(mutation: RefusalFallbackMutation) {
         }
         RefusalFallbackMutation::TailRefusalUnlatches => {
             nanocode::claude::sim::Mutation::TailRefusalUnlatches
+        }
+        RefusalFallbackMutation::TurnLatchLeaksAcrossTurns => {
+            nanocode::claude::sim::Mutation::TurnLatchLeaksAcrossTurns
+        }
+        RefusalFallbackMutation::FallbackRetriesRefusingModel => {
+            nanocode::claude::sim::Mutation::FallbackRetriesRefusingModel
         }
         RefusalFallbackMutation::None => nanocode::claude::sim::Mutation::None,
     });
@@ -149,7 +165,10 @@ impl nanocode_gates::Tools for ProbeEffects {
     }
 }
 
-struct ProbeTool(Arc<AtomicU64>);
+struct ProbeTool {
+    runs: Arc<AtomicU64>,
+    held: Arc<Atom<Option<Arc<Signal>>>>,
+}
 
 impl FunctionHandler for ProbeTool {
     fn call<'a>(
@@ -159,19 +178,38 @@ impl FunctionHandler for ProbeTool {
         _context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            self.0.fetch_add(1, Ordering::AcqRel);
+            self.runs.fetch_add(1, Ordering::AcqRel);
+            if let Some(held) = Option::clone(&self.held.get()) {
+                self.held.set(None);
+                held.fire();
+                nanocode_platform::sleep(Duration::from_millis(5)).await;
+            }
             Ok(Value::String("probe-ran-locally".to_owned()))
         })
     }
 }
 
-fn holds_returned(gate: &Encoded) -> bool {
-    const NEEDLE: &[u8] = b"\"fallback_latch\":\"returned\"";
-    gate.bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+fn gate_contains(gate: &Encoded, needle: &[u8]) -> bool {
+    gate.bytes.windows(needle.len()).any(|w| w == needle)
         || gate
             .plain_chunks()
             .iter()
-            .any(|chunk| chunk.body.windows(NEEDLE.len()).any(|w| w == NEEDLE))
+            .any(|chunk| chunk.body.windows(needle.len()).any(|w| w == needle))
+}
+
+fn holds_returned(gate: &Encoded) -> bool {
+    gate_contains(gate, b"\"fallback_latch\":\"returned\"")
+}
+
+fn holds_latched_tool_intent(gate: &Encoded) -> bool {
+    gate_contains(gate, b"\"latched\"") && gate_contains(gate, b"toolu_latch_")
+}
+
+fn refusal_sse_category(id: &str, model: &str, category: &str) -> String {
+    anthropic_refusal_sse(id, model, None, 16, 1).replace(
+        "\"category\":\"cyber\"",
+        &format!("\"category\":\"{category}\""),
+    )
 }
 
 fn open_facts(
@@ -195,6 +233,8 @@ enum MockMode {
     TextOnly,
     ToolOnFallback,
     ToolRounds,
+    TurnBoundChain,
+    CrashWhileLatched,
 }
 
 struct MockClaude {
@@ -202,7 +242,7 @@ struct MockClaude {
     seed: u64,
     rounds: AtomicU64,
     log: ClaudeLog,
-    held: Atom<Option<Arc<Signal>>>,
+    held: Arc<Atom<Option<Arc<Signal>>>>,
 }
 
 impl MockClaude {
@@ -212,7 +252,7 @@ impl MockClaude {
             seed,
             rounds: AtomicU64::new(0),
             log: ClaudeLog::default(),
-            held: Atom::new(None),
+            held: Arc::new(Atom::new(None)),
         })
     }
 
@@ -239,6 +279,17 @@ impl MockClaude {
         let tool = |tool_id: &str| anthropic_tool_use_sse(&id, model, tool_id, PROBE_TOOL, 120, 25);
         let refusal = || anthropic_refusal_sse(&id, model, None, 16, 1);
         let sse = match self.mode {
+            MockMode::TextOnly if current_turn_contains(&parsed, "REFUSE-BOUNCE") => {
+                let bounced = models(&self.log.asking("REFUSE-BOUNCE"))
+                    .iter()
+                    .filter(|asked| *asked == OPUS5_MODEL)
+                    .count();
+                match model {
+                    OPUS5_MODEL => refusal_sse_category(&id, model, "cyber"),
+                    FALLBACK_MODEL if bounced > 1 => answer("bounced"),
+                    _ => refusal_sse_category(&id, model, "frontier_llm"),
+                }
+            }
             MockMode::TextOnly => {
                 if every_model_refuses || (current_refuses && model != FABLE_FALLBACK) {
                     refusal()
@@ -247,7 +298,9 @@ impl MockClaude {
                 }
             }
             MockMode::ToolRounds => {
-                if current_turn_contains(&parsed, "PROBE") {
+                if current_turn_contains(&parsed, "PROBE-ONCE") {
+                    self.rounds.store(1, Ordering::Release);
+                } else if current_turn_contains(&parsed, "PROBE") {
                     self.rounds.store(TOOL_ROUNDS, Ordering::Release);
                 }
                 let left = self.rounds.load(Ordering::Acquire);
@@ -273,6 +326,63 @@ impl MockClaude {
                     answer("settled-done")
                 }
             }
+            MockMode::TurnBoundChain => {
+                let msgs = parsed.get("messages").and_then(Value::as_array);
+                let in_chain = msgs
+                    .and_then(|msgs| {
+                        msgs.iter()
+                            .rev()
+                            .find(|m| m["role"] == "user" && !m.to_string().contains("tool_result"))
+                    })
+                    .is_some_and(|m| m.to_string().contains("CHAIN-LATCH"));
+                let tool_count = msgs.map_or(0, |msgs| {
+                    msgs.iter()
+                        .filter(|m| m.to_string().contains("tool_result"))
+                        .count()
+                });
+                if every_model_refuses {
+                    refusal()
+                } else if in_chain {
+                    match (tool_count, model) {
+                        (0, OPUS56_MODEL) => refusal_sse_category(&id, model, "frontier_llm"),
+                        (0, OPUS5_MODEL) => refusal_sse_category(&id, model, "cyber"),
+                        (0, FALLBACK_MODEL) => tool(&format!("toolu_chain_0_{call}")),
+                        (1, OPUS56_MODEL) => refusal_sse_category(&id, model, "cyber"),
+                        (1, FALLBACK_MODEL) => tool(&format!("toolu_chain_1_{call}")),
+                        _ => answer(&format!("chain-done-{call}")),
+                    }
+                } else if current_refuses && model != FALLBACK_MODEL {
+                    refusal()
+                } else {
+                    answer(&format!("reply-{call}"))
+                }
+            }
+            MockMode::CrashWhileLatched => {
+                let msgs = parsed.get("messages").and_then(Value::as_array);
+                let turn_refuses = msgs
+                    .and_then(|msgs| {
+                        msgs.iter()
+                            .rev()
+                            .find(|m| m["role"] == "user" && !m.to_string().contains("tool_result"))
+                    })
+                    .is_some_and(|m| m.to_string().contains("REFUSE"));
+                let tool_count = msgs.map_or(0, |msgs| {
+                    msgs.iter()
+                        .filter(|m| m.to_string().contains("tool_result"))
+                        .count()
+                });
+                if turn_refuses && tool_count == 0 && model != FALLBACK_MODEL {
+                    refusal()
+                } else if turn_refuses && tool_count == 0 && model == FALLBACK_MODEL {
+                    tool(&format!("toolu_first_{}", self.seed))
+                } else if turn_refuses && tool_count == 1 && model != FALLBACK_MODEL {
+                    refusal()
+                } else if turn_refuses && tool_count == 1 && model == FALLBACK_MODEL {
+                    tool(&format!("toolu_latch_{}", self.seed))
+                } else {
+                    answer("latched-resumed-done")
+                }
+            }
         };
         WireResponse::SseWithId(sse, "req_refusal_fb")
     }
@@ -290,6 +400,34 @@ impl Opened {
         mock: &Arc<MockClaude>,
         tool_runs: Option<Arc<AtomicU64>>,
     ) -> Result<Self, String> {
+        Self::open_with_scope(
+            session_id,
+            fresh,
+            model,
+            codesign,
+            nanocode::claude::RefusalFallbackScope::ReturnOnce,
+            facts,
+            mock,
+            tool_runs,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "simulator helper passes explicit open parameters"
+    )]
+    async fn open_with_scope(
+        session_id: &str,
+        fresh: bool,
+        model: nanocode::ClaudeModel,
+        codesign: bool,
+        scope: nanocode::claude::RefusalFallbackScope,
+        facts: Arc<GateFacts>,
+        mock: &Arc<MockClaude>,
+        tool_runs: Option<Arc<AtomicU64>>,
+    ) -> Result<Self, String> {
+        let held = Arc::clone(&mock.held);
         let mock = Arc::clone(mock);
         let client = claude_client(scripted(move |_, body| Arc::clone(&mock).respond(body)))?;
         let tools = match tool_runs {
@@ -302,7 +440,7 @@ impl Opened {
                         PROBE_TOOL,
                         "probe external effect",
                         json!({"type": "object"}),
-                        Arc::new(ProbeTool(runs)),
+                        Arc::new(ProbeTool { runs, held }),
                     ))
                     .build()
                     .map_err(|e| format!("tools: {e}"))?
@@ -312,7 +450,9 @@ impl Opened {
                 .build()
                 .map_err(|e| format!("tools: {e}"))?,
         };
-        let mut harness = nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true);
+        let mut harness = nanocode::ClaudeHarness::new(client)
+            .direct_tools_for(|_| true)
+            .configure(move |claude| Ok(claude.refusal_fallback_scope(scope)));
         if codesign {
             harness = harness.codesign(true);
         }
@@ -449,6 +589,42 @@ async fn settled(ticket: &CompactionTicket) -> Result<Option<RefusalFallback>, S
         })
 }
 
+async fn check_refusal_never_returns_to_a_model_that_refused(
+    seed: u64,
+    stats: &mut RefusalFallbackStats,
+) -> Result<u64, String> {
+    let session = format!("0190f5a2-7c1e-7000-86f1-{seed:012x}");
+    let gates = Arc::new(MemoryGates::new());
+    let mock = MockClaude::new(MockMode::TextOnly, seed);
+    let opened = Opened::open(
+        &session,
+        true,
+        nanocode::ClaudeModel::Opus56,
+        false,
+        open_facts(gates as SharedGates, None, Arc::new(AtomicU64::new(0))),
+        &mock,
+        None,
+    )
+    .await?;
+    let prompt = format!("REFUSE-BOUNCE {seed}");
+    let ended = opened.turn("bounce", &prompt, None).await;
+    opened.close().await?;
+    let asked = models(&mock.asking(&prompt));
+    let chain = [OPUS56_MODEL, OPUS5_MODEL, FALLBACK_MODEL];
+    if asked.len() < chain.len()
+        || asked.iter().zip(chain).any(|(asked, hop)| asked != hop)
+        || asked[chain.len()..]
+            .iter()
+            .any(|model| model != FALLBACK_MODEL)
+    {
+        return Err(format!(
+            "a refusal fell back to a model that had already refused the request: asked {asked:?}, ended {ended:?}"
+        ));
+    }
+    stats.bounce_checks += 1;
+    Ok(fnv(FNV_OFFSET, asked.join(",").as_bytes()))
+}
+
 async fn check_single_refusal_reopen_returns_to_main(
     seed: u64,
     stats: &mut RefusalFallbackStats,
@@ -463,8 +639,7 @@ async fn check_single_refusal_reopen_returns_to_main(
     let f2 = format!("bravo REFUSE-{seed}");
     let f3 = format!("charlie-benign-{seed}");
     let f4 = format!("delta REFUSE-{seed}");
-    let f5 = format!("echo-latched-{seed}");
-    let f6 = format!("foxtrot-reopened-latched-{seed}");
+    let f5 = format!("echo-fresh-main-{seed}");
 
     let open = |fresh| {
         Opened::open(
@@ -488,71 +663,140 @@ async fn check_single_refusal_reopen_returns_to_main(
     };
     first.turn("f1", &f1, Some(&[Main])).await?;
     first
-        .turn("f2", &f2, Some(&[Main, serving, Returned]))
+        .turn("f2", &f2, Some(&[Main, serving.clone(), Returned]))
         .await?;
     first.close().await?;
 
-    let f1_models = models(&mock.asking(&f1));
-    if f1_models != [FABLE_MODEL] {
+    if models(&mock.asking(&f1)) != [FABLE_MODEL] {
         return Err(format!(
-            "benign turn f1 ran on {f1_models:?}, expected [{FABLE_MODEL}]"
+            "benign turn f1 ran on {:?}, expected [{FABLE_MODEL}]",
+            models(&mock.asking(&f1))
         ));
     }
-    let f2_models = models(&mock.asking(&f2));
-    if f2_models != [FABLE_MODEL, FABLE_FALLBACK] {
+    if models(&mock.asking(&f2)) != [FABLE_MODEL, FABLE_FALLBACK] {
         return Err(format!(
-            "first refusal f2 ran on {f2_models:?}, expected [{FABLE_MODEL}, {FABLE_FALLBACK}]"
+            "first refusal f2 ran on {:?}, expected [{FABLE_MODEL}, {FABLE_FALLBACK}]",
+            models(&mock.asking(&f2))
         ));
     }
 
     let second = open(false).await?;
-    let latched = |category| Latched {
-        model: FABLE_FALLBACK.into(),
-        category,
-    };
-    second.turn("f3", &f3, Some(&[Returned])).await?;
+    second.turn("f3", &f3, Some(&[Main])).await?;
     second
-        .turn("f4", &f4, Some(&[Returned, latched(Some("cyber".into()))]))
+        .turn("f4", &f4, Some(&[Main, serving, Returned]))
         .await?;
-    second.turn("f5", &f5, Some(&[latched(None)])).await?;
+    second.turn("f5", &f5, Some(&[Main])).await?;
+    second
+        .refused_turn("f6", &format!("golf REFUSE-EVERYWHERE-{seed}"))
+        .await?;
     second.close().await?;
 
-    let f3_models = models(&mock.asking(&f3));
-    if f3_models != [FABLE_MODEL] {
+    if models(&mock.asking(&f3)) != [FABLE_MODEL] {
         return Err(format!(
-            "benign turn f3 after single refusal + reopen ran on {f3_models:?}, expected [{FABLE_MODEL}]"
+            "turn f3 after single refusal + reopen ran on {:?}, expected [{FABLE_MODEL}]",
+            models(&mock.asking(&f3))
         ));
     }
-    let f4_models = models(&mock.asking(&f4));
-    if f4_models != [FABLE_MODEL, FABLE_FALLBACK] {
+    if models(&mock.asking(&f4)) != [FABLE_MODEL, FABLE_FALLBACK] {
         return Err(format!(
-            "second refusal f4 ran on {f4_models:?}, expected [{FABLE_MODEL}, {FABLE_FALLBACK}]"
+            "second-turn refusal f4 ran on {:?}, expected [{FABLE_MODEL}, {FABLE_FALLBACK}]",
+            models(&mock.asking(&f4))
         ));
     }
     let f5_bodies = mock.asking(&f5);
-    let f5_models = models(&f5_bodies);
-    if f5_models != [FABLE_FALLBACK] {
+    if models(&f5_bodies) != [FABLE_MODEL] {
         return Err(format!(
-            "post-second-refusal turn f5 ran on {f5_models:?}, expected [{FABLE_FALLBACK}]"
+            "turn f5 after refused turn ran on {:?}, expected [{FABLE_MODEL}]",
+            models(&f5_bodies)
         ));
     }
 
-    let third = open(false).await?;
-    third.turn("f6", &f6, Some(&[latched(None)])).await?;
-    third
-        .refused_turn("f7", &format!("golf REFUSE-EVERYWHERE-{seed}"))
+    let chain_session = format!("0190f5a2-7c1e-7000-8604-{seed:012x}");
+    let chain_gates = Arc::new(MemoryGates::new());
+    let chain_mock = MockClaude::new(MockMode::TurnBoundChain, seed);
+    let chain_runs = Arc::new(AtomicU64::new(0));
+    let chain_recovered = Arc::new(AtomicU64::new(0));
+    let open_chain = |fresh| {
+        Opened::open(
+            &chain_session,
+            fresh,
+            nanocode::ClaudeModel::Opus56,
+            false,
+            open_facts(
+                Arc::clone(&chain_gates) as SharedGates,
+                None,
+                Arc::clone(&chain_recovered),
+            ),
+            &chain_mock,
+            Some(Arc::clone(&chain_runs)),
+        )
+    };
+    let c1 = format!("opus56 CHAIN-LATCH-{seed}");
+    let c2 = format!("opus56-next-same-session-{seed}");
+    let c3 = format!("opus56-next-after-reopen-{seed}");
+    let chain = open_chain(true).await?;
+    let before_o1 = chain_mock.log.requests().len();
+    chain
+        .turn(
+            "o1",
+            &c1,
+            Some(&[
+                Main,
+                Serving {
+                    model: OPUS5_MODEL.into(),
+                    category: Some("frontier_llm".into()),
+                },
+                Serving {
+                    model: FALLBACK_MODEL.into(),
+                    category: Some("cyber".into()),
+                },
+                Returned,
+                Latched {
+                    model: FALLBACK_MODEL.into(),
+                    category: Some("cyber".into()),
+                },
+                Main,
+            ]),
+        )
         .await?;
-    third.close().await?;
-    let f6_bodies = mock.asking(&f6);
-    let f6_models = models(&f6_bodies);
-    if f6_models != [FABLE_FALLBACK] {
+    let after_o1 = chain_mock.log.requests().len();
+    chain.turn("o2", &c2, Some(&[Main])).await?;
+    chain.close().await?;
+
+    let c1_models = models(&chain_mock.log.requests()[before_o1..after_o1]);
+    let want_c1 = [
+        OPUS56_MODEL,
+        OPUS5_MODEL,
+        FALLBACK_MODEL,
+        OPUS56_MODEL,
+        FALLBACK_MODEL,
+        FALLBACK_MODEL,
+    ];
+    if c1_models != want_c1 {
         return Err(format!(
-            "turn f6 after latch + reopen ran on {f6_models:?}, expected [{FABLE_FALLBACK}]"
+            "Opus 5.6 two-hop + second-refusal turn ran on {c1_models:?}, expected {want_c1:?}"
+        ));
+    }
+    let c2_bodies = chain_mock.asking(&c2);
+    if models(&c2_bodies) != [OPUS56_MODEL] {
+        return Err(format!(
+            "next turn after same-turn latch ran on {:?}, expected [{OPUS56_MODEL}]",
+            models(&c2_bodies)
+        ));
+    }
+    let reopened_chain = open_chain(false).await?;
+    reopened_chain.turn("o3", &c3, Some(&[Main])).await?;
+    reopened_chain.close().await?;
+    let c3_bodies = chain_mock.asking(&c3);
+    if models(&c3_bodies) != [OPUS56_MODEL] {
+        return Err(format!(
+            "reopened turn after same-turn latch ran on {:?}, expected [{OPUS56_MODEL}]",
+            models(&c3_bodies)
         ));
     }
 
     stats.single_refusal_reopens += 1;
-    let wire = [f5_bodies, f6_bodies];
+    let wire = [f5_bodies, c2_bodies, c3_bodies];
     Ok(fnv(
         FNV_OFFSET,
         &serde_json::to_vec(&wire).map_err(|e| e.to_string())?,
@@ -570,15 +814,16 @@ async fn check_compaction_returns_to_main(
     let recovered = Arc::new(AtomicU64::new(0));
     let runs = Arc::new(AtomicU64::new(0));
     let session = |kind: u8| format!("0190f5a2-7c1e-7000-86{kind:02x}-{seed:012x}");
-    let open = |id: String, fresh| {
+    let open_scope = |id: String, fresh, scope| {
         let (gates, mock) = (Arc::clone(&gates), Arc::clone(&mock));
         let (recovered, runs) = (Arc::clone(&recovered), Arc::clone(&runs));
         async move {
-            Opened::open(
+            Opened::open_with_scope(
                 &id,
                 fresh,
                 nanocode::ClaudeModel::Sonnet46,
                 false,
+                scope,
                 open_facts(gates as SharedGates, None, recovered),
                 &mock,
                 Some(runs),
@@ -586,6 +831,8 @@ async fn check_compaction_returns_to_main(
             .await
         }
     };
+    let open =
+        |id: String, fresh| open_scope(id, fresh, nanocode::claude::RefusalFallbackScope::Session);
     let ran = |needle: &str, expected: &str| match models(&mock.asking(needle)) {
         ran if ran == [expected] => Ok(()),
         ran => Err(format!("{needle} ran on {ran:?}, expected [{expected}]")),
@@ -601,11 +848,28 @@ async fn check_compaction_returns_to_main(
     let refused = |id: &str| format!("{id} REFUSE-{seed}");
     let benign = |id: &str| format!("{id}-benign-{seed}");
 
+    let turn_bound = open_scope(
+        session(4),
+        true,
+        nanocode::claude::RefusalFallbackScope::ReturnOnce,
+    )
+    .await?;
+    turn_bound
+        .turn("tb1", &refused("tb1"), Some(&[Main, serving(), Returned]))
+        .await?;
+    let tb_after = turn_bound.compacted().await?;
+    if tb_after != Some(Main) {
+        return Err(format!(
+            "turn-bound idle compaction after refused turn reported {tb_after:?}, expected Main"
+        ));
+    }
+    turn_bound.close().await?;
+
     let first = open(session(2), true).await?;
-    let served = [Main, serving(), Returned];
-    first.turn("c1", &refused("c1"), Some(&served)).await?;
-    let latches = [Returned, latched(Some("cyber"))];
-    first.turn("c2", &refused("c2"), Some(&latches)).await?;
+    let latches_first = [Main, latched(Some("cyber"))];
+    first
+        .turn("c1", &refused("c1"), Some(&latches_first))
+        .await?;
     first
         .turn("c3", &benign("c3"), Some(&[latched(None)]))
         .await?;
@@ -623,8 +887,9 @@ async fn check_compaction_returns_to_main(
     let second = open(session(2), false).await?;
     second.turn("c5", &benign("c5"), Some(&[Main])).await?;
     ran(&benign("c5"), MAIN_MODEL)?;
-    second.turn("c6", &refused("c6"), Some(&served)).await?;
-    second.turn("c7", &refused("c7"), Some(&latches)).await?;
+    second
+        .turn("c6", &refused("c6"), Some(&latches_first))
+        .await?;
     second
         .0
         .agent
@@ -658,21 +923,38 @@ async fn check_compaction_returns_to_main(
         ));
     }
 
-    let third = open(session(3), true).await?;
-    third.turn("d1", &benign("d1"), Some(&[Main])).await?;
+    let third_tb = open_scope(
+        session(5),
+        true,
+        nanocode::claude::RefusalFallbackScope::ReturnOnce,
+    )
+    .await?;
+    third_tb
+        .turn("tbd1", &benign("tbd1"), Some(&[Main]))
+        .await?;
     let held = Arc::new(Signal::new());
     mock.held.set(Some(Arc::clone(&held)));
-    let ticket = third.begin_compaction().await?;
-    third.turn("d2", &refused("d2"), Some(&served)).await?;
-    mock.held.set(None);
-    held.fire();
+    let ticket = third_tb.begin_compaction().await?;
+    third_tb
+        .turn(
+            "tbd2",
+            &format!("tbd2 PROBE-ONCE REFUSE-{seed}"),
+            Some(&[Main, serving(), Returned]),
+        )
+        .await?;
     let after = settled(&ticket).await?;
     if after != Some(Returned) {
         return Err(format!(
-            "a compaction that kept a refused request reports {after:?}, expected Returned"
+            "a mid-turn compaction that kept a refused request reports {after:?}, expected Returned"
         ));
     }
-    third.turn("d3", &refused("d3"), Some(&latches)).await?;
+    third_tb.close().await?;
+
+    let third = open(session(3), true).await?;
+    third.turn("d1", &benign("d1"), Some(&[Main])).await?;
+    third
+        .turn("d3", &refused("d3"), Some(&latches_first))
+        .await?;
     third
         .turn("d4", "EXHAUST", Some(&[latched(None), Main]))
         .await?;
@@ -812,6 +1094,112 @@ fn check_crash_after_served_tool_intent_replays_settled(
     Ok(fnv(FNV_OFFSET, wire.as_bytes()))
 }
 
+fn check_crash_while_latched_keeps_course_for_turn_only(
+    seed: u64,
+    clock: &Arc<Clock>,
+    stats: &mut RefusalFallbackStats,
+) -> Result<u64, String> {
+    use RefusalFallback::{Latched, Main};
+
+    let session = format!("0190f5a2-7c1e-7000-8605-{seed:012x}");
+    let gates = Arc::new(MemoryGates::new());
+    let crashed = Arc::new(AtomicBool::new(false));
+    let crash_gates = CrashAfterGates::new(
+        Arc::clone(&gates),
+        Arc::clone(&crashed),
+        holds_latched_tool_intent,
+    );
+    let mock = MockClaude::new(MockMode::CrashWhileLatched, seed);
+    let tool_runs = Arc::new(AtomicU64::new(0));
+    let recovered = Arc::new(AtomicU64::new(0));
+    let prompt = format!("latch-cut REFUSE-{seed}");
+    let next_prompt = format!("after-latch-cut-{seed}");
+
+    let (ended, first_out) = epoch(seed, clock, "refusal_fallback_latch_crash", async {
+        let opened = Opened::open(
+            &session,
+            true,
+            nanocode::ClaudeModel::Opus56,
+            false,
+            open_facts(
+                Arc::clone(&crash_gates) as SharedGates,
+                None,
+                Arc::clone(&recovered),
+            ),
+            &mock,
+            Some(Arc::clone(&tool_runs)),
+        )
+        .await?;
+        opened.turn("l1", &prompt, None).await?;
+        opened.close().await?;
+        Ok(())
+    });
+    if !crashed.load(Ordering::Acquire) || !matches!(ended, Ended::Stuck | Ended::Crashed) {
+        return Err(format!(
+            "crash-while-latched did not cut after latched tool intent (crashed={}, ended={ended:?}, out={first_out:?})",
+            crashed.load(Ordering::Acquire)
+        ));
+    }
+    let before_reopen = mock.log.requests().len();
+    let (reopen_ended, reopen_out) = epoch(seed, clock, "refusal_fallback_latch_reopen", async {
+        let opened = Opened::open(
+            &session,
+            true,
+            nanocode::ClaudeModel::Opus56,
+            false,
+            open_facts(
+                Arc::clone(&gates) as SharedGates,
+                Some("latch-probe-ok".to_owned()),
+                Arc::clone(&recovered),
+            ),
+            &mock,
+            Some(Arc::clone(&tool_runs)),
+        )
+        .await?;
+        let answer = opened
+            .turn(
+                "l1",
+                &prompt,
+                Some(&[
+                    Latched {
+                        model: FALLBACK_MODEL.into(),
+                        category: None,
+                    },
+                    Main,
+                ]),
+            )
+            .await?;
+        opened.turn("l2", &next_prompt, Some(&[Main])).await?;
+        opened.close().await?;
+        Ok(answer)
+    });
+    let answer = match reopen_out {
+        Some(Ok(answer)) => answer,
+        other => {
+            return Err(format!(
+                "reopen after latched crash failed (ended={reopen_ended:?}, out={other:?})"
+            ));
+        }
+    };
+    if answer != "latched-resumed-done" {
+        return Err(format!(
+            "resumed latched turn answered {answer:?}, expected \"latched-resumed-done\""
+        ));
+    }
+    let requests = mock.log.requests();
+    let resumed_models = models(&requests[before_reopen..]);
+    if resumed_models != [FALLBACK_MODEL, OPUS56_MODEL] {
+        return Err(format!(
+            "resumed latched turn + next turn ran on {resumed_models:?}, expected [{FALLBACK_MODEL}, {OPUS56_MODEL}]"
+        ));
+    }
+    stats.crash_settled_replays += 1;
+    Ok(fnv(
+        FNV_OFFSET,
+        requests[before_reopen].to_string().as_bytes(),
+    ))
+}
+
 pub(crate) fn run_seed(
     seed: u64,
     mutation: RefusalFallbackMutation,
@@ -823,6 +1211,22 @@ pub(crate) fn run_seed(
         let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
 
         let result: Result<(), String> = (|| {
+            let (ended, out) = epoch(
+                seed,
+                &clock,
+                "refusal_fallback_bounce",
+                check_refusal_never_returns_to_a_model_that_refused(seed, &mut stats),
+            );
+            let d0 = match out {
+                Some(Ok(d)) => d,
+                other => {
+                    return Err(format!(
+                        "refusal_fallback_bounce did not finish cleanly (ended={ended:?}, out={other:?})"
+                    ));
+                }
+            };
+            digest = fnv(digest, &d0.to_le_bytes());
+
             clock.skip(Duration::from_secs(seed % 3_600));
             let (ended, out) = epoch(
                 seed,
@@ -843,6 +1247,10 @@ pub(crate) fn run_seed(
             let d2 =
                 check_crash_after_served_tool_intent_replays_settled(seed, &clock, &mut stats)?;
             digest = fnv(digest, &d2.to_le_bytes());
+
+            let d2b =
+                check_crash_while_latched_keeps_course_for_turn_only(seed, &clock, &mut stats)?;
+            digest = fnv(digest, &d2b.to_le_bytes());
 
             let (ended, out) = epoch(
                 seed,

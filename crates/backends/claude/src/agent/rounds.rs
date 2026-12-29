@@ -4,7 +4,7 @@ use nanocode_agent_core::compaction::{AtBoundary, RefusalTrigger, TurnRefusal};
 use nanocode_agent_core::events::RefusalFallback;
 use serde_json::json;
 
-fn emit_fallback(
+pub(super) fn emit_fallback(
     state: &State,
     events: &AgentEventPublisher,
     latch: &FallbackLatch,
@@ -177,6 +177,7 @@ pub(super) fn run_rounds<'a>(
         let mut consecutive_empty_pause_turns: u32 = 0;
         let mut batched = false;
         let mut sent = None;
+        let mut refused_by = Vec::new();
         for index in cursor.index..u32::MAX {
             if request.events.attempt_gate().is_some() && state.async_cells.is_some() {
                 while let Some(held) =
@@ -566,10 +567,17 @@ pub(super) fn run_rounds<'a>(
                 cursor.model_step_offset = 1;
                 cursor.model_receipt_start = Some(index.saturating_add(2));
             }
+            if response.stop_reason == Some(StopReason::Refusal) {
+                refused_by.push(cursor.template.model.clone());
+            } else {
+                refused_by.clear();
+            }
             if response.stop_reason == Some(StopReason::Refusal)
                 && state.refusal_fallback_scope != RefusalFallbackScope::Off
                 && let Some(fallback) =
                     refusal_fallback(&cursor.template.model, response.stop_details.as_ref())
+                && (refused_by.iter().all(|model| model != fallback)
+                    || crate::sim::mutated(crate::sim::Mutation::FallbackRetriesRefusingModel))
             {
                 if cancel.is_cancelled() {
                     return Err(NanocodeError::TurnCancelled);
@@ -2127,6 +2135,24 @@ fn finish_turn_round<'a>(
             .saturating_add(response.usage.cache_read_input_tokens)
             .saturating_add(response.usage.cache_creation_input_tokens)
             .saturating_add(response.usage.output_tokens);
+        if let Some(was_on_fallback) = state.release_turn_fallback(conversation) {
+            if was_on_fallback {
+                let main = state.standing_model(conversation);
+                state.retarget_template_model(&mut cursor.template, &main);
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::ServedFallbackCourseUnsynced) {
+                state
+                    .sync_returned_course(
+                        cursor.operation.as_deref().unwrap_or_default(),
+                        (&cursor.template, cursor.wire_profile.as_ref()),
+                        conversation,
+                    )
+                    .await?;
+            }
+            if was_on_fallback && !crate::sim::mutated(crate::sim::Mutation::StickyFallbackEvent) {
+                emit_fallback(state, &request.events, &conversation.fallback_latch, None);
+            }
+        }
         Ok(TurnEnd::Done(TurnResult::from_backend(
             request.request_id.clone(),
             if caller_accepts_empty {

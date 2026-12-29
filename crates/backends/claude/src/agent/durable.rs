@@ -1496,6 +1496,7 @@ impl State {
         };
         if resumed_calls.is_none() {
             self.outlived_cache(operation);
+            self.release_turn_fallback(conversation);
         }
         if self.lineage.depth > 0 {
             conversation.fallback_latch = FallbackLatch::Main;
@@ -1634,6 +1635,16 @@ impl State {
             cursor.usage = total.clone();
         }
         Ok(cursor)
+    }
+
+    pub(super) fn standing_model(&self, conversation: &Conversation) -> String {
+        if conversation.escalated
+            && let Some(escalation) = &self.escalation
+        {
+            escalation.model.clone()
+        } else {
+            self.model()
+        }
     }
 
     pub(super) fn standing_template(

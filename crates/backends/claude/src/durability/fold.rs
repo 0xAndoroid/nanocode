@@ -5595,6 +5595,11 @@ impl ClaudeFold {
                             (
                                 crate::agent::FallbackLatch::Serving { .. },
                                 crate::agent::FallbackLatch::Returned
+                            ) | (
+                                crate::agent::FallbackLatch::Serving { .. }
+                                    | crate::agent::FallbackLatch::Returned
+                                    | crate::agent::FallbackLatch::Latched(_),
+                                crate::agent::FallbackLatch::Main
                             )
                         )
                         && self.course.escalated == course.escalated

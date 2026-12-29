@@ -736,6 +736,7 @@ pub(super) struct Options {
     pub(super) searches: bool,
     pub(super) window: Option<u64>,
     pub(super) user_settings: Option<bool>,
+    pub(super) fallback: nanocode::claude::RefusalFallbackScope,
 }
 
 pub(super) struct Session {
@@ -814,6 +815,7 @@ pub(super) async fn open(
     let claude = nanocode::ClaudeHarness::new(client)
         .direct_tools_for(|_| true)
         .configure(move |builder| {
+            let builder = builder.refusal_fallback_scope(options.fallback);
             let builder = match options.window {
                 Some(window) => builder.context_window_tokens(window),
                 None => builder,

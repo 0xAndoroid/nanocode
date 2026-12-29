@@ -172,6 +172,23 @@ impl Opened {
         gates: &Arc<MemoryGates>,
         mock: &Arc<MockClaude>,
     ) -> Result<Self, String> {
+        Self::open_with_scope(
+            session_id,
+            fresh,
+            nanocode::claude::RefusalFallbackScope::ReturnOnce,
+            gates,
+            mock,
+        )
+        .await
+    }
+
+    async fn open_with_scope(
+        session_id: &str,
+        fresh: bool,
+        scope: nanocode::claude::RefusalFallbackScope,
+        gates: &Arc<MemoryGates>,
+        mock: &Arc<MockClaude>,
+    ) -> Result<Self, String> {
         let facts = open_facts(gates);
         let mock = Arc::clone(mock);
         let client = claude_client(scripted_sync(move |_, body| mock.respond(&body)))?;
@@ -183,7 +200,10 @@ impl Opened {
             .runner_management(false)
             .tools(tools)
             .gates(Arc::clone(&facts))
-            .claude(nanocode::ClaudeHarness::new(client))
+            .claude(
+                nanocode::ClaudeHarness::new(client)
+                    .configure(move |claude| Ok(claude.refusal_fallback_scope(scope))),
+            )
             .build()
             .map_err(|e| format!("runtime: {e}"))?;
         let (agent, _events) = if fresh {
@@ -404,7 +424,7 @@ async fn check_refusal_reopen_and_restore(
     let a = format!("safe-alpha-{seed}");
     let b = format!("bravo REFUSE-{seed}");
     let c = format!("charlie REFUSE-{seed}");
-    let d = format!("delta-latched-{seed}");
+    let d = format!("delta REFUSE-{seed}");
     let e = format!("echo-restored-{seed}");
 
     let first = Opened::open(&session, true, &gates, &mock).await?;
@@ -431,9 +451,9 @@ async fn check_refusal_reopen_and_restore(
     second.close().await?;
 
     let d_models = models(&mock.asking(&d));
-    if d_models != [FALLBACK_MODEL] {
+    if d_models != [MAIN_MODEL, FALLBACK_MODEL] {
         return Err(format!(
-            "latched turn ran on {d_models:?}, expected [{FALLBACK_MODEL}]"
+            "third refused turn ran on {d_models:?}, expected [{MAIN_MODEL}, {FALLBACK_MODEL}]"
         ));
     }
 
@@ -443,18 +463,18 @@ async fn check_refusal_reopen_and_restore(
         .map_err(|err| format!("replay: {err}"))?;
     let found = refusal(&replay).map_err(|err| format!("refusal scan: {err}"))?;
     let Some(found) = found else {
-        return Err("refusal scan missed latched refusal episode".to_owned());
+        return Err("refusal scan missed the refusal episode".to_owned());
     };
-    if found.turn != "r2" || !found.latched || found.trigger != Trigger::Prompt {
+    if found.turn != "r2" || found.latched || found.trigger != Trigger::Prompt {
         return Err(format!("refusal scan returned unexpected {found:?}"));
     }
 
     let outcome = rewind_before(&gates, &session, &found.turn)
         .await
         .map_err(|err| format!("refusal rewind: {err:?}"))?;
-    if outcome.dropped != ["r2", "r3", "r4"] || !outcome.was_latched || outcome.latched {
+    if outcome.dropped != ["r2", "r3", "r4"] || outcome.was_latched || outcome.latched {
         return Err(format!(
-            "refusal rewind dropped {:?} latch=({}, {}), expected [r2, r3, r4] (true, false)",
+            "refusal rewind dropped {:?} latch=({}, {}), expected [r2, r3, r4] (false, false)",
             outcome.dropped, outcome.was_latched, outcome.latched
         ));
     }
@@ -494,7 +514,8 @@ async fn check_plain_rewind_latch_transitions(
     let p6 = format!("plain-six-{seed}");
     let p7 = format!("plain-seven-{seed}");
 
-    let s1 = Opened::open(&session, true, &gates, &mock).await?;
+    let scope = nanocode::claude::RefusalFallbackScope::Session;
+    let s1 = Opened::open_with_scope(&session, true, scope, &gates, &mock).await?;
     s1.turn("p1", &p1).await?;
     s1.turn("p2", &p2).await?;
     s1.turn("p3", &p3).await?;
@@ -512,7 +533,7 @@ async fn check_plain_rewind_latch_transitions(
         ));
     }
 
-    let s2 = Opened::open(&session, false, &gates, &mock).await?;
+    let s2 = Opened::open_with_scope(&session, false, scope, &gates, &mock).await?;
     s2.turn("p6", &p6).await?;
     s2.close().await?;
     let p6_models = models(&mock.asking(&p6));
@@ -522,17 +543,17 @@ async fn check_plain_rewind_latch_transitions(
         ));
     }
 
-    let release = rewind_before(&gates, &session, "p3")
+    let release = rewind_before(&gates, &session, "p2")
         .await
         .map_err(|e| format!("plain latch release rewind: {e:?}"))?;
-    if release.dropped != ["p3", "p4", "p6"] || !release.was_latched || release.latched {
+    if release.dropped != ["p2", "p3", "p4", "p6"] || !release.was_latched || release.latched {
         return Err(format!(
-            "plain rewind of latching turn p3 gave dropped={:?} latch=({}, {}), expected [p3, p4, p6] (true, false)",
+            "plain rewind of latching turn p2 gave dropped={:?} latch=({}, {}), expected [p2, p3, p4, p6] (true, false)",
             release.dropped, release.was_latched, release.latched
         ));
     }
 
-    let s3 = Opened::open(&session, false, &gates, &mock).await?;
+    let s3 = Opened::open_with_scope(&session, false, scope, &gates, &mock).await?;
     s3.turn("p7", &p7).await?;
     s3.close().await?;
     let p7_bodies = mock.asking(&p7);

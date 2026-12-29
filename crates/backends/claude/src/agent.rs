@@ -2985,23 +2985,79 @@ enum RecoveryThinking {
 
 const FABLE_REFUSAL_FALLBACK: &str = "claude-opus-5";
 
+#[derive(Clone, Copy)]
+enum RefusalCategory {
+    Cyber,
+    Bio,
+    FrontierLlm,
+}
+
+impl RefusalCategory {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "cyber" => Some(Self::Cyber),
+            "bio" => Some(Self::Bio),
+            "frontier_llm" => Some(Self::FrontierLlm),
+            _ => None,
+        }
+    }
+}
+
+const fn catalog_refusal_fallback(
+    model: nanocode_agent_core::ClaudeModel,
+    category: RefusalCategory,
+) -> Option<&'static str> {
+    use nanocode_agent_core::ClaudeModel as M;
+    match (model, category) {
+        (M::Sonnet55, RefusalCategory::Cyber | RefusalCategory::FrontierLlm) => {
+            Some("claude-sonnet-5")
+        }
+        (M::Sonnet55, RefusalCategory::Bio) => None,
+        (
+            M::Fable55 | M::Fable52 | M::Fable51,
+            RefusalCategory::Cyber | RefusalCategory::Bio | RefusalCategory::FrontierLlm,
+        ) => Some(FABLE_REFUSAL_FALLBACK),
+        (
+            M::Opus56
+            | M::Sonnet56
+            | M::Opus55
+            | M::Haiku55
+            | M::Mythos52
+            | M::Mythos51
+            | M::Opus46
+            | M::Sonnet46
+            | M::Haiku45,
+            RefusalCategory::Bio | RefusalCategory::FrontierLlm,
+        ) => Some("claude-opus-5"),
+        (
+            M::Opus56
+            | M::Sonnet56
+            | M::Opus55
+            | M::Haiku55
+            | M::Mythos52
+            | M::Mythos51
+            | M::Opus46
+            | M::Sonnet46
+            | M::Haiku45,
+            RefusalCategory::Cyber,
+        ) => Some("claude-opus-4-8"),
+    }
+}
+
 pub(crate) fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str> {
     if crate::openai_responses::is_openai_model(model) {
         return None;
     }
-    let category = details?.get("category")?.as_str()?;
-    let fallback = match (model, category) {
-        ("claude-opus-5-6" | "claude-sonnet-5-6", _) => return None,
-        ("claude-opus-5-5", "bio" | "frontier_llm") => "claude-opus-5",
-        ("claude-opus-5-5" | "claude-opus-5", "cyber") => "claude-opus-4-8",
-        ("claude-sonnet-5-5", "cyber" | "frontier_llm") => "claude-sonnet-5",
-        ("claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5", _) => return None,
-        (id, "bio" | "frontier_llm" | "cyber") if id.starts_with("claude-fable-") => {
-            FABLE_REFUSAL_FALLBACK
-        }
-        (_, "bio" | "frontier_llm") => "claude-opus-5",
-        (_, "cyber") => "claude-opus-4-8",
-        _ => return None,
+    let category = RefusalCategory::parse(details?.get("category")?.as_str()?)?;
+    let fallback = match model.parse::<nanocode_agent_core::ClaudeModel>() {
+        Ok(known) => catalog_refusal_fallback(known, category)?,
+        Err(_) => match (model, category) {
+            ("claude-opus-5", RefusalCategory::Cyber) => "claude-opus-4-8",
+            ("claude-opus-5", RefusalCategory::Bio | RefusalCategory::FrontierLlm) => return None,
+            (id, _) if id.starts_with("claude-fable-") => FABLE_REFUSAL_FALLBACK,
+            (_, RefusalCategory::Bio | RefusalCategory::FrontierLlm) => "claude-opus-5",
+            (_, RefusalCategory::Cyber) => "claude-opus-4-8",
+        },
     };
     (fallback != model).then_some(fallback)
 }
@@ -7341,6 +7397,18 @@ impl State {
                 .is_ok_and(nanocode_agent_core::ClaudeModel::supports_effort_updates)
     }
 
+    fn release_turn_fallback(&self, conversation: &mut Conversation) -> Option<bool> {
+        if self.refusal_fallback_scope != RefusalFallbackScope::ReturnOnce
+            || conversation.fallback_latch.is_main()
+            || crate::sim::mutated(crate::sim::Mutation::TurnLatchLeaksAcrossTurns)
+        {
+            return None;
+        }
+        let was_on_fallback = conversation.fallback_latch.model().is_some();
+        conversation.fallback_latch = FallbackLatch::Main;
+        Some(was_on_fallback)
+    }
+
     pub(super) fn retarget_template_model(&self, template: &mut MessagesRequest, model: &str) {
         model.clone_into(&mut template.model);
         template.effort_updates = self.effort_updates_for(model);
@@ -8098,6 +8166,28 @@ impl State {
                     AgentEventKind::RunError,
                     json!({"error":notice,"source":"lifecycle_hook","observational":true}),
                 );
+            }
+        }
+        let turn_settled = result
+            .as_ref()
+            .err()
+            .is_none_or(|error| error.execution_policy_disposition().is_none())
+            && !(matches!(result, Err(NanocodeError::TurnCancelled)) && self.life.closing());
+        if turn_settled && let Some(was_on_fallback) = self.release_turn_fallback(conversation) {
+            if let (Some(facts), Some(turn)) = (self.facts(), request.request_id.as_deref())
+                && facts.facts_only()
+                && !crate::sim::mutated(crate::sim::Mutation::ServedFallbackCourseUnsynced)
+                && let Err(error) = facts
+                    .decide(
+                        turn,
+                        crate::durability::ClaudeDecision::Course(self.course(conversation)),
+                    )
+                    .await
+            {
+                result = Err(error);
+            }
+            if was_on_fallback && !crate::sim::mutated(crate::sim::Mutation::StickyFallbackEvent) {
+                rounds::emit_fallback(self, events, &conversation.fallback_latch, None);
             }
         }
         if let Err(error) = self.settle(conversation, &request, &result).await {

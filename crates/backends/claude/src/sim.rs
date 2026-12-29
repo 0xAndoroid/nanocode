@@ -219,6 +219,8 @@ pub enum Mutation {
     QueuedPromptWritten,
     LateEndKeepsSteers,
     RemovedSteerContinues,
+    TurnLatchLeaksAcrossTurns,
+    FallbackRetriesRefusingModel,
 }
 
 type Loan = (

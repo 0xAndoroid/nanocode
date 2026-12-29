@@ -62,10 +62,7 @@ fn decided(decision: &RawValue) -> Option<Decided> {
 
 impl ClaudeFold {
     pub const fn latched(&self) -> bool {
-        matches!(
-            self.course().fallback_latch,
-            FallbackLatch::Latched(_) | FallbackLatch::Serving { .. }
-        )
+        on_fallback(&self.course().fallback_latch)
     }
 
     pub fn rewound(
@@ -165,6 +162,25 @@ const fn fresh_tasks() -> Option<Value> {
     None
 }
 
+const fn on_fallback(latch: &FallbackLatch) -> bool {
+    matches!(
+        latch,
+        FallbackLatch::Latched(_) | FallbackLatch::Serving { .. }
+    )
+}
+
+fn coursed(course: ClaudeCourse, latch: &mut FallbackLatch, fell_back: &mut bool) {
+    *fell_back |= on_fallback(&course.fallback_latch);
+    *latch = course.fallback_latch;
+}
+
+fn ended_turn(episode: &mut Option<Refusal>, fell_back: &mut bool, latch: &FallbackLatch) {
+    if !*fell_back {
+        *episode = None;
+    }
+    *fell_back = on_fallback(latch);
+}
+
 pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
     let live = replay.prompt_turns();
     let rewound = |turn: &str| {
@@ -174,17 +190,13 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
     let mut prompt: Option<String> = None;
     let mut trigger = Trigger::Prompt;
     let mut latch = FallbackLatch::Main;
+    let mut fell_back = false;
     let mut episode: Option<Refusal> = None;
     let mut latest: Option<Refusal> = None;
-    let mut coursed = |course: ClaudeCourse, episode: &mut Option<Refusal>| {
-        if course.fallback_latch.is_main() {
-            *episode = None;
-        }
-        latch = course.fallback_latch;
-    };
     replay.visit(|_, fact: Resolved<'_>| match fact {
         Fact::Input(input) => match &input.kind {
             InputKind::Prompt => {
+                ended_turn(&mut episode, &mut fell_back, &latch);
                 prompt = Some(input.turn.clone());
                 trigger = Trigger::Prompt;
             }
@@ -192,7 +204,7 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
             InputKind::AgentMessage(_) => trigger = Trigger::AgentMessage,
             InputKind::Harness => {
                 if let Some(course) = decided(input.value).and_then(|decided| decided.course) {
-                    coursed(course, &mut episode);
+                    coursed(course, &mut latch, &mut fell_back);
                 }
             }
             InputKind::Edit { .. } => {}
@@ -203,13 +215,14 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
                 return;
             };
             if let Some(course) = course {
-                coursed(course, &mut episode);
+                coursed(course, &mut latch, &mut fell_back);
             }
             let Some(installed) = compacted else {
                 return;
             };
-            (episode, latest) = (None, None);
+            (episode, latest, fell_back) = (None, None, false);
             for tail in installed.tail_turns {
+                ended_turn(&mut episode, &mut fell_back, &FallbackLatch::Main);
                 if let Some(refused) = tail.refusal
                     && !rewound(&tail.request_id)
                     && !crate::sim::mutated(crate::sim::Mutation::TailRefusalUnread)
@@ -219,14 +232,15 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
                         trigger: refused.trigger,
                         latched: false,
                     };
-                    if episode.is_none() && refused.fallback {
-                        episode = Some(refusal.clone());
+                    if refused.fallback {
+                        fell_back = true;
+                        episode.get_or_insert_with(|| refusal.clone());
                     }
                     latest = Some(refusal);
                 }
                 prompt = Some(tail.request_id);
             }
-            coursed(installed.lasting.course, &mut episode);
+            coursed(installed.lasting.course, &mut latch, &mut fell_back);
         }
         Fact::ModelOut(out) => {
             let Ok(stopped) = serde_json::from_str::<Stopped>(out.response.get()) else {
@@ -243,22 +257,16 @@ pub fn refusal(replay: &Replay) -> Result<Option<Refusal>, FoldError> {
                 trigger,
                 latched: false,
             };
-            if episode.is_none()
-                && refusal_fallback(&stopped.model, stopped.stop_details.as_ref()).is_some()
-            {
-                episode = Some(refused.clone());
+            if refusal_fallback(&stopped.model, stopped.stop_details.as_ref()).is_some() {
+                fell_back = true;
+                episode.get_or_insert_with(|| refused.clone());
             }
             latest = Some(refused);
         }
         _ => {}
     })?;
-    let latched = matches!(
-        latch,
-        FallbackLatch::Latched(_) | FallbackLatch::Serving { .. }
-    );
-    let chosen = match latch.is_main() {
-        true => latest,
-        false => episode.or(latest),
-    };
+    ended_turn(&mut episode, &mut fell_back, &latch);
+    let latched = on_fallback(&latch);
+    let chosen = episode.or(latest);
     Ok(chosen.map(|refused| Refusal { latched, ..refused }))
 }
