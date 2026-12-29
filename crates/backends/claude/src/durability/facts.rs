@@ -22,7 +22,7 @@ pub struct ClaudeFacts {
     jobs: std::sync::OnceLock<mpsc::UnboundedSender<Job>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     facts_only: bool,
-    reconciles: bool,
+    log: Arc<dyn FactLog>,
 }
 
 const SYNCED_PAGE_LEN: usize = 4096;
@@ -562,7 +562,6 @@ impl ClaudeFacts {
         #[cfg(not(target_family = "wasm"))]
         nanocode_platform::Handle::try_current()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-        let reconciles = log.reconciles();
         let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
         if let Some(folded) = folded.as_mut()
             && index_live
@@ -576,7 +575,7 @@ impl ClaudeFacts {
             folded.state_mut().index();
         }
         let owner = Owner {
-            log,
+            log: Arc::clone(&log),
             folded,
             empty,
             generation: Arc::clone(&generation),
@@ -594,7 +593,7 @@ impl ClaudeFacts {
             jobs: std::sync::OnceLock::new(),
             generation,
             facts_only,
-            reconciles,
+            log,
         })
     }
 
@@ -617,8 +616,12 @@ impl ClaudeFacts {
         self.facts_only
     }
 
-    pub(crate) const fn reconciles(&self) -> bool {
-        self.reconciles
+    pub(crate) fn reconciles(&self) -> bool {
+        self.log.reconciles()
+    }
+
+    pub(crate) fn pins_model_request(&self, turn: &str) -> bool {
+        self.log.pins_model_request(turn)
     }
 
     pub(crate) async fn compaction(

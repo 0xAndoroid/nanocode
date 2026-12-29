@@ -49,6 +49,8 @@ pub enum Mutation {
     ChildInheritsParentSessionCacheKey,
     ServedTierIgnored,
     TierLabelsReparsed,
+    CallBillingLost,
+    CallBillingReplayed,
     ToolFileOmitted,
     InputFileUngated,
     EndAfterToolsKeepsSteers,
@@ -113,8 +115,13 @@ pub enum Mutation {
     FinishedSettlesPrompt,
     SplitHistorySync,
     CompactionWithoutTemplate,
+    ReportedModelDropped,
     CompactionUsageDropped,
     CancelLeavesToolUnsettled,
+    SubmitDropsPendingOutput,
+    ResumedDeltaReplayed,
+    CompactionUnbounded,
+    TitleThinkingIgnored,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -190,6 +190,7 @@ pub enum AntigravityMutation {
     CompositeMissReturnsUnsent,
     CompositeRefusalReturnsUnknown,
     ModelCallSpanMissing,
+    ModelCallContextWindowMissing,
     FirstEventLatencyMissing,
     SubscriptionCasDeadlocks,
     SubscriptionTransientLatched,
@@ -204,7 +205,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 122] = [
+    const ALL: [Self; 123] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -316,6 +317,7 @@ impl AntigravityMutation {
         Self::CompositeMissReturnsUnsent,
         Self::CompositeRefusalReturnsUnknown,
         Self::ModelCallSpanMissing,
+        Self::ModelCallContextWindowMissing,
         Self::FirstEventLatencyMissing,
         Self::SubscriptionCasDeadlocks,
         Self::SubscriptionTransientLatched,
@@ -450,6 +452,7 @@ impl AntigravityMutation {
             Self::CompositeMissReturnsUnsent => "antigravity_composite_miss_returns_unsent",
             Self::CompositeRefusalReturnsUnknown => "antigravity_composite_refusal_returns_unknown",
             Self::ModelCallSpanMissing => "antigravity_model_call_span_missing",
+            Self::ModelCallContextWindowMissing => "antigravity_model_call_context_window_missing",
             Self::FirstEventLatencyMissing => "antigravity_first_event_latency_missing",
             Self::SubscriptionCasDeadlocks => "antigravity_subscription_cas_deadlocks",
             Self::SubscriptionTransientLatched => "antigravity_subscription_transient_latched",
@@ -551,6 +554,7 @@ impl AntigravityMutation {
             Self::UnsentCellMoved => Production::UnsentCellMoved,
             Self::UnsentCellAnyOutcome => Production::UnsentCellAnyOutcome,
             Self::ModelCallSpanMissing => Production::ModelCallSpanMissing,
+            Self::ModelCallContextWindowMissing => Production::ModelCallContextWindowMissing,
             Self::SubscriptionHarnessResetSkipped => Production::SubscriptionHarnessResetSkipped,
             Self::FirstEventLatencyMissing
             | Self::SubscriptionCasDeadlocks
@@ -836,6 +840,7 @@ impl AntigravityMutation {
             | Self::CompositeMissReturnsUnsent
             | Self::CompositeRefusalReturnsUnknown
             | Self::ModelCallSpanMissing
+            | Self::ModelCallContextWindowMissing
             | Self::FirstEventLatencyMissing
             | Self::SubscriptionCasDeadlocks
             | Self::SubscriptionTransientLatched

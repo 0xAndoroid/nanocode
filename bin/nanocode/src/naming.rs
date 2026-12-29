@@ -1,11 +1,18 @@
+mod state;
+
 use crate::app::{App, AppEvent};
 use crate::host::Route;
 use crate::tempo::Tempo;
 use nanocode::agent::input::PromptMessageRole;
 use nanocode::antigravity::FAMILY;
-use nanocode::{Agent, ClaudeModel, Model, ModelSelection, NanocodeError, SessionTitle};
+use nanocode::{
+    Agent, ClaudeModel, Model, ModelSelection, ModelTransport, NanocodeError, SessionTitle,
+};
 use nanocode_sync::{mpsc::UnboundedSender, watch};
 use nanocode_tui::transcript::NoticeLevel;
+
+pub(crate) use state::{Naming, TitleUpdate};
+use state::{Opened, TitleTiming};
 
 fn title_model(model: &ModelSelection, route: Route) -> ModelSelection {
     let native = matches!(route, Route::Native) && model.family().as_str() != FAMILY;
@@ -21,45 +28,29 @@ fn title_model(model: &ModelSelection, route: Route) -> ModelSelection {
     }
 }
 
-pub(crate) enum Naming {
-    Chosen {
-        title: String,
-    },
-    Reading {
-        session: String,
-        prompt: Option<String>,
-    },
-    Untitled {
-        session: String,
-    },
-    Generating {
-        session: String,
-    },
-    Titled {
-        session: String,
-        title: String,
-    },
-    Unsupported {
-        session: String,
-    },
-}
-
-pub(crate) enum TitleUpdate {
-    Read(Result<Option<String>, NanocodeError>),
-    Generated(Result<Option<String>, NanocodeError>),
-    Renamed(Result<Option<String>, String>),
-}
-
-impl Naming {
-    fn session(&self) -> Option<&str> {
-        match self {
-            Self::Chosen { .. } => None,
-            Self::Reading { session, .. }
-            | Self::Untitled { session }
-            | Self::Generating { session }
-            | Self::Titled { session, .. }
-            | Self::Unsupported { session } => Some(session),
+const fn title_timing(route: Route) -> TitleTiming {
+    match route {
+        Route::Offline => TitleTiming::BetweenTurns,
+        Route::Native | Route::Tempo | Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => {
+            TitleTiming::WithTheTurn
         }
+    }
+}
+
+async fn title_of(
+    agent: &Agent,
+    content: String,
+    model: ModelSelection,
+    route: Route,
+) -> Result<Option<String>, NanocodeError> {
+    let lowest = model.capabilities(ModelTransport::Native).thinking().next();
+    match lowest.filter(|_| route == Route::Offline && model.as_codex().is_some()) {
+        Some(thinking) => {
+            agent
+                .generate_title_with_thinking(content, model, thinking)
+                .await
+        }
+        None => agent.generate_title_with_model(content, model).await,
     }
 }
 
@@ -99,29 +90,15 @@ impl App {
         }
     }
 
-    pub(crate) fn read_title(&mut self, agent: &Agent) {
+    pub(crate) fn read_title(&mut self, agent: &Agent, first_prompt: Option<&String>) {
         let session = agent.session_id().to_owned();
-        let (naming, chosen) = match self.naming.take() {
-            Some(Naming::Chosen { title }) => (
-                Naming::Titled {
-                    session: session.clone(),
-                    title: title.clone(),
-                },
-                Some(title),
-            ),
-            Some(naming) if naming.session() == Some(session.as_str()) => {
-                self.naming = Some(naming);
-                return;
-            }
-            _ => (
-                Naming::Reading {
-                    session: session.clone(),
-                    prompt: None,
-                },
-                None,
-            ),
+        let timing = title_timing(self.route);
+        let first_prompt = first_prompt.map(String::as_str);
+        let chosen = match Naming::open(&mut self.naming, &session, first_prompt, timing) {
+            Opened::Kept => return,
+            Opened::Read => None,
+            Opened::Choose(title) => Some(title),
         };
-        self.naming = Some(naming);
         let agent = agent.clone();
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
@@ -137,30 +114,32 @@ impl App {
     }
 
     pub(crate) fn name_session(&mut self, agent: &Agent, prompt: &str) {
-        let session = agent.session_id();
-        match self.naming.as_mut() {
-            Some(Naming::Reading {
-                session: reading,
-                prompt: pending,
-            }) if reading == session => {
-                pending.get_or_insert_with(|| prompt.to_owned());
-            }
-            Some(Naming::Untitled { session: untitled }) if untitled == session => {
-                self.generate_title(agent.clone(), prompt.to_owned());
-            }
-            _ => {}
+        let timing = title_timing(self.route);
+        if let Some(naming) = self.naming.as_mut()
+            && let Some(prompt) = naming.prompted(agent.session_id(), prompt, timing)
+        {
+            self.generate_title(agent.clone(), prompt);
         }
     }
 
-    fn generate_title(&mut self, agent: Agent, prompt: String) {
+    pub(crate) fn name_settled_session(&mut self) {
+        if !matches!(self.naming, Some(Naming::Waiting { .. })) || self.answering() {
+            return;
+        }
+        if let (Some(agent), Some(naming)) = (self.agent.clone(), self.naming.as_mut())
+            && let Some(prompt) = naming.settled(agent.session_id())
+        {
+            self.generate_title(agent, prompt);
+        }
+    }
+
+    fn generate_title(&self, agent: Agent, prompt: String) {
         let session = agent.session_id().to_owned();
-        self.naming = Some(Naming::Generating {
-            session: session.clone(),
-        });
-        let model = title_model(&self.model, self.route);
+        let route = self.route;
+        let model = title_model(&self.model, route);
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
-            let result = match agent.generate_title_with_model(prompt, model).await {
+            let result = match title_of(&agent, prompt, model, route).await {
                 Ok(Some(title)) => agent.set_title(SessionTitle::Generated(title)).await,
                 outcome => outcome,
             };
@@ -185,7 +164,8 @@ impl App {
             self.flash("naming the session…");
         }
         let session = agent.session_id().to_owned();
-        let model = title_model(&self.model, self.route);
+        let route = self.route;
+        let model = title_model(&self.model, route);
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
             let result = async {
@@ -202,7 +182,7 @@ impl App {
                         })
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    agent.generate_title_with_model(transcript, model).await?
+                    title_of(&agent, transcript, model, route).await?
                 } else {
                     Some(title)
                 };
@@ -220,20 +200,16 @@ impl App {
         });
     }
 
-    pub(crate) fn title_update(&mut self, session: String, update: TitleUpdate) {
+    pub(crate) fn title_update(&mut self, session: &str, update: TitleUpdate) {
         if self
             .naming
             .as_ref()
-            .is_none_or(|naming| naming.session() != Some(session.as_str()))
+            .is_none_or(|naming| naming.session() != Some(session))
         {
             return;
         }
         let Some(previous) = self.naming.take() else {
             return;
-        };
-        let pending = match &previous {
-            Naming::Reading { prompt, .. } => prompt.clone(),
-            _ => None,
         };
         let titled = matches!(
             update,
@@ -241,41 +217,18 @@ impl App {
                 | TitleUpdate::Generated(Ok(Some(_)))
                 | TitleUpdate::Renamed(Ok(Some(_)))
         );
-        self.naming = Some(match update {
-            TitleUpdate::Read(Ok(Some(title)))
-            | TitleUpdate::Generated(Ok(Some(title)))
-            | TitleUpdate::Renamed(Ok(Some(title))) => Naming::Titled { session, title },
-            TitleUpdate::Read(Ok(None)) | TitleUpdate::Generated(Ok(None)) => {
-                Naming::Untitled { session }
-            }
-            TitleUpdate::Renamed(Ok(None)) => {
-                self.flash("the session was not renamed");
-                previous
-            }
-            TitleUpdate::Read(Err(NanocodeError::UnsupportedCapability { .. }))
-            | TitleUpdate::Generated(Err(NanocodeError::UnsupportedCapability { .. })) => {
-                Naming::Unsupported { session }
-            }
-            TitleUpdate::Read(Err(error)) => {
-                self.flash(format!("session title: {error}"));
-                Naming::Unsupported { session }
-            }
-            TitleUpdate::Renamed(Err(error)) => {
-                self.flash(format!("session title: {error}"));
-                previous
-            }
-            TitleUpdate::Generated(Err(error)) => {
-                nanocode_trace::warn!(target: "nanocode", %error, "session title generation failed");
-                Naming::Untitled { session }
-            }
-        });
+        let updated = previous.updated(update);
+        self.naming = Some(updated.naming);
+        if let Some(notice) = updated.notice {
+            self.flash(notice);
+        }
         if titled
             && let (Some(titles), Some(title)) = (&self.rex_tab_titles, self.title())
             && titles.send(title.to_owned()).is_err()
         {
             self.flash("Conversation renamed, but the Rex tab writer stopped");
         }
-        if let (Some(prompt), Some(agent)) = (pending, self.agent.clone())
+        if let (Some(prompt), Some(agent)) = (updated.held_prompt, self.agent.clone())
             && self.naming.as_ref().and_then(Naming::session) == Some(agent.session_id())
         {
             self.name_session(&agent, &prompt);

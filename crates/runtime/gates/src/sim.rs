@@ -40,6 +40,8 @@ pub enum Mutation {
     SnapshotUnpriced,
     SnapshotReadsTip,
     SnapshotDuePriced,
+    CellsUnreplayed,
+    CellsRedispatched,
     SteerReadFromOperations,
     TakeoverUnclaimed,
     BlobsCopied,
@@ -79,10 +81,13 @@ pub enum Mutation {
     FamilyResolveLocksBeforeOpen,
     FamilyBindMutatesInsideCas,
     RenderedLeavesExecuting,
+    EventAnchorDropped,
+    EventsRenumbered,
+    EventsPlacedWritten,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 77] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -116,6 +121,8 @@ impl Mutation {
         Self::SnapshotUnpriced,
         Self::SnapshotReadsTip,
         Self::SnapshotDuePriced,
+        Self::CellsUnreplayed,
+        Self::CellsRedispatched,
         Self::SteerReadFromOperations,
         Self::TakeoverUnclaimed,
         Self::BlobsCopied,
@@ -155,6 +162,9 @@ impl Mutation {
         Self::FamilyResolveLocksBeforeOpen,
         Self::FamilyBindMutatesInsideCas,
         Self::RenderedLeavesExecuting,
+        Self::EventAnchorDropped,
+        Self::EventsRenumbered,
+        Self::EventsPlacedWritten,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -192,6 +202,8 @@ impl Mutation {
             Self::SnapshotUnpriced => "gates_snapshot_unpriced",
             Self::SnapshotReadsTip => "gates_snapshot_reads_tip",
             Self::SnapshotDuePriced => "gates_snapshot_due_priced",
+            Self::CellsUnreplayed => "gates_cells_unreplayed",
+            Self::CellsRedispatched => "gates_cells_redispatched",
             Self::SteerReadFromOperations => "gates_steer_read_from_operations",
             Self::TakeoverUnclaimed => "gates_takeover_unclaimed",
             Self::BlobsCopied => "gates_blobs_copied",
@@ -231,6 +243,9 @@ impl Mutation {
             Self::FamilyResolveLocksBeforeOpen => "gates_family_resolve_locks_before_open",
             Self::FamilyBindMutatesInsideCas => "gates_family_bind_mutates_inside_cas",
             Self::RenderedLeavesExecuting => "gates_rendered_leaves_executing",
+            Self::EventAnchorDropped => "gates_event_anchor_dropped",
+            Self::EventsRenumbered => "gates_events_renumbered",
+            Self::EventsPlacedWritten => "gates_events_placed_written",
         }
     }
 }

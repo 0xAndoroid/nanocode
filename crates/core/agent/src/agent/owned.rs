@@ -688,6 +688,17 @@ impl LifecycleBackend for Owned {
     ) -> BackendFuture<Result<Option<String>>> {
         self.0.backend().generate_title_with_model(content, model)
     }
+
+    fn generate_title_with_thinking(
+        &self,
+        content: String,
+        model: crate::ModelSelection,
+        thinking: crate::Thinking,
+    ) -> BackendFuture<Result<Option<String>>> {
+        self.0
+            .backend()
+            .generate_title_with_thinking(content, model, thinking)
+    }
     fn reopen(
         &self,
         _events: nanocode_types::events::AgentEventPublisher,

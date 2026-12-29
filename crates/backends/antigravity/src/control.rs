@@ -1,5 +1,6 @@
 use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_text};
 use crate::turn::{effort, is_rate_limited};
+use nanocode_agent_config::configuration::run_failure;
 use nanocode_agent_core::{
     ExecutionPolicyDisposition, NanocodeError, Result, SteerPriority, TurnResult, TurnUsage,
     backend::{BackendPrompt, BackendPromptRoute, BackendTurn},
@@ -150,6 +151,7 @@ impl Inner {
             "cost_status": usage.map_or(nanocode_agent_core::CostStatus::Other, TurnUsage::cost_status),
         });
         if let Err(error) = result {
+            payload["failure"] = json!(run_failure(error));
             payload["reason_code"] = json!(error.failure_reason());
         }
         if result.as_ref().is_err_and(is_rate_limited) {

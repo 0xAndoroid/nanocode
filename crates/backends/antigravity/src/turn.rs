@@ -8,7 +8,10 @@ use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
     Result, SideAnswer, TurnResult, TurnUsage,
     compaction::{Round, SummaryUsage},
-    events::{AgentEventKind, AgentEventPublisher, OpenToolCalls, WithheldToolInput},
+    events::{
+        AgentEventKind, AgentEventPublisher, OpenToolCalls, RunFailure, RunFailureKind,
+        WithheldToolInput,
+    },
     input::{Prompt, PromptMessageRole},
 };
 use nanocode_backend_antigravity_client::{
@@ -22,6 +25,7 @@ use nanocode_http::layer::origin::Origin;
 use nanocode_sync::Atom;
 use nanocode_tool_host::ToolContext;
 use nanocode_trace::{Instrument as _, Span, field::Empty, info_span};
+use nanocode_types::events::{ModelCallBilling, ModelCallCost};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -301,6 +305,7 @@ impl ModelStream<'_> {
 pub struct ModelFailure {
     error: ClientError,
     retryable: bool,
+    kind: RunFailureKind,
     transient: bool,
 }
 
@@ -325,6 +330,10 @@ impl std::fmt::Display for ModelFailure {
 impl std::error::Error for ModelFailure {}
 
 impl BackendFailure for ModelFailure {
+    fn run_failure(&self) -> RunFailure {
+        RunFailure::provider(self.kind, self.retryable(), None)
+    }
+
     fn retryable(&self) -> bool {
         self.retryable
     }
@@ -335,10 +344,18 @@ impl BackendFailure for ModelFailure {
 }
 
 fn model_error(error: ClientError) -> NanocodeError {
-    if matches!(error, ClientError::Interrupted(_)) {
-        return NanocodeError::TurnStopped;
-    }
-    let overflow = error.is_context_overflow();
+    let kind = match &error {
+        ClientError::Interrupted(_) => return NanocodeError::TurnStopped,
+        _ if error.is_context_overflow() => RunFailureKind::ContextWindowExceeded,
+        ClientError::Status { status, .. } => RunFailureKind::from_http_status(*status),
+        ClientError::Transport(_) | ClientError::IncompleteStream(_) => RunFailureKind::Transport,
+        ClientError::Auth(_) | ClientError::SubscriptionAuth(_) | ClientError::PlanAuth(_) => {
+            RunFailureKind::Auth
+        }
+        ClientError::Blocked(_) | ClientError::InvalidRequest(_) => RunFailureKind::RequestRejected,
+        ClientError::Decode(_) => RunFailureKind::Provider,
+    };
+    let overflow = kind == RunFailureKind::ContextWindowExceeded;
     let retryable = error.retryable();
     let transient = error.retryable() || matches!(error, ClientError::IncompleteStream(_));
     assert!(!(overflow && retryable));
@@ -347,6 +364,7 @@ fn model_error(error: ClientError) -> NanocodeError {
         error,
         retryable,
         transient,
+        kind,
     })))
 }
 
@@ -577,6 +595,31 @@ fn event_usage(usage: &nanocode_backend_antigravity_client::Usage) -> Value {
         "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
         "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
     })
+}
+
+fn call_billing(
+    model: &str,
+    usage: nanocode_backend_antigravity_client::Usage,
+    priority: bool,
+) -> ModelCallBilling {
+    let mut call = crate::driver::Usage::default();
+    call.add(usage, priority);
+    let totals = reported(model, call);
+    let cost = match totals.estimated_cost() {
+        Some(estimate) => ModelCallCost::EstimatedFromUsage(estimate.amount().nano_usd()),
+        None if totals.cost_status() == CostStatus::UsageNotReported => {
+            ModelCallCost::UsageNotReported
+        }
+        None => ModelCallCost::Unpriced,
+    };
+    ModelCallBilling {
+        service_tier: if priority {
+            nanocode_agent_core::ServiceTier::Priority
+        } else {
+            nanocode_agent_core::ServiceTier::Standard
+        },
+        cost,
+    }
 }
 
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
@@ -827,6 +870,13 @@ impl Inner {
         let facts = request.facts();
         let effort_label = effort(&profile);
         if published {
+            let context_window = (!crate::sim::mutated(
+                crate::sim::Mutation::ModelCallContextWindowMissing,
+            ))
+            .then(|| nanocode_types::events::ModelCallContextWindow {
+                tokens: profile.context_window,
+                auto_compact_token_limit: self.compaction_trigger(),
+            });
             emit(
                 events,
                 AgentEventKind::ModelCallStarted,
@@ -836,6 +886,7 @@ impl Inner {
                     "model": profile.model,
                     "reasoning_mode": "standard",
                     "effort": effort_label,
+                    "context_window": context_window,
                 }),
             );
         }
@@ -986,6 +1037,7 @@ impl Inner {
             "call_index": call,
             "model_call_index": call,
             "model": profile.model,
+            "billing": call_billing(&profile.model, usage, priority),
             "attempt": reported_attempt,
             "connection_generation": 0,
             "status": finish_status,
@@ -1279,7 +1331,13 @@ impl Inner {
         events: &AgentEventPublisher,
         model_call_index: u64,
     ) -> Ran {
-        let created = (!self.facts_only()
+        let reconciles = self
+            .config
+            .facts
+            .as_ref()
+            .is_some_and(crate::facts::AntigravityFacts::reconciles_results);
+        let created = (!reconciles
+            || crate::sim::mutated(crate::sim::Mutation::FactsResultStamped)
             || crate::sim::mutated(crate::sim::Mutation::FactsResultFormatted))
         .then(Self::now);
         let nano = &self.config.nano;

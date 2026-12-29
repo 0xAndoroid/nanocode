@@ -1495,7 +1495,7 @@ impl State {
             _ => None,
         };
         if resumed_calls.is_none() {
-            self.outlived_cache();
+            self.outlived_cache(operation);
         }
         if self.lineage.depth > 0 {
             conversation.fallback_latch = FallbackLatch::Main;

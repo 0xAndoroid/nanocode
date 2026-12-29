@@ -2,6 +2,7 @@ pub mod cells;
 mod compact;
 mod continuation;
 mod effects;
+mod events;
 mod extract;
 mod facts;
 mod input;
@@ -17,6 +18,7 @@ mod writer;
 pub use compact::Window;
 pub use continuation::continuation_id;
 pub use effects::{GateEffects, Tools, Workspace};
+pub use events::{EVENT_SLOTS, Followed, OpenCall};
 pub use extract::{
     Decided, Extract, Extracted, Intended, Messages, PromptSettlement, Summarized, Used, used,
 };

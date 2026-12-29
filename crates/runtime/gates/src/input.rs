@@ -85,6 +85,22 @@ fn staged(metadata: &RawValue) -> bool {
     serde_json::from_str::<Stage>(metadata.get()).is_ok_and(|stage| stage.staged)
 }
 
+pub(crate) fn pending_steer_id(message_id: &str) -> ClientId {
+    client_id(InputClass::Steer, &[message_id.as_bytes(), PENDING])
+}
+
+pub(crate) fn placed(
+    class: InputClass,
+    bytes: Vec<u8>,
+    first: impl FnOnce(Option<u64>) -> u64,
+) -> Vec<u8> {
+    let Ok((mut input, _)) = unframed(class, &bytes) else {
+        return bytes;
+    };
+    input.first = Some(first(input.first));
+    framed(&input, 0).bytes
+}
+
 pub(crate) fn keyed_id(kind: &InputKind) -> Option<ClientId> {
     match kind {
         InputKind::Steer {

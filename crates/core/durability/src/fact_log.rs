@@ -483,6 +483,10 @@ pub trait FactLog: Send + Sync {
         self.pin()
     }
 
+    fn pins_model_request(&self, _turn: &str) -> bool {
+        false
+    }
+
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
     }

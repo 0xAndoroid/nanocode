@@ -499,23 +499,35 @@ async fn resumed(
             .open_session(lane.session)
             .await
             .map_err(|error| format!("{:?} reopen: {error}", lane.backend))?;
-        drop(events);
         if !agent.interrupted_requests().iter().any(|id| id == TURN) {
             return Err(format!(
                 "{:?} reopened without {TURN} among its interrupted turns",
                 lane.backend
             ));
         }
-        agents.push(agent);
+        agents.push((agent, events));
     }
-    for (lane, agent) in lanes.lanes.iter().zip(&agents) {
+    for (lane, (agent, _)) in lanes.lanes.iter().zip(&agents) {
         agent
             .resume_interrupted_turns()
             .await
             .map_err(|error| format!("{:?} resume: {error}", lane.backend))?;
     }
-    for agent in &agents {
+    for (agent, events) in &mut agents {
         agent.requests_settled().await;
+        while let Some(event) = events.try_recv() {
+            if event
+                .model_call_billing()
+                .map_err(|error| error.to_string())?
+                .is_some()
+                && event
+                    .model_call_timing()
+                    .map_err(|error| error.to_string())?
+                    .is_some_and(|timing| timing.replayed)
+            {
+                return Err("call_billing_replayed: recovered model call charged again".to_owned());
+            }
+        }
     }
     for lane in &lanes.lanes {
         let held = closed(&facts, lane.session).await?;
@@ -866,16 +878,12 @@ fn run(seed: u64, mode: Mode) -> Result<u64, String> {
     if mode == Mode::Cell {
         clock.skip(until_tomorrow());
     }
-    match epoch(
+    let resumed = epoch(
         seed,
         clock,
         &format!("{label} resumed"),
         resumed(&lanes, &gates),
-    ) {
-        (Ended::Finished, Some(Ok(()))) => {}
-        (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
-        (ended, _) => return Err(format!("{label}: the resumed runtime ended {ended:?}")),
-    }
+    );
     let runs = lanes.runs.load(Ordering::Acquire);
     let expected_runs = match mode {
         Mode::OpenRound => (LANES.len() * 2) as u64,
@@ -886,6 +894,11 @@ fn run(seed: u64, mode: Mode) -> Result<u64, String> {
             "{label}: {TOOL} ran {runs} times for {} sessions, expected {expected_runs}",
             LANES.len()
         ));
+    }
+    match resumed {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
+        (ended, _) => return Err(format!("{label}: the resumed runtime ended {ended:?}")),
     }
     for (lane, from) in lanes.lanes.iter().zip(resumed_from) {
         match mode {

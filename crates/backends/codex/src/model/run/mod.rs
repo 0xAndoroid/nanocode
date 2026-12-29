@@ -96,6 +96,19 @@ enum Interrupt {
     Latched,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+enum TurnCompaction {
+    #[default]
+    Ready,
+    AwaitingRelief,
+}
+
+impl TurnCompaction {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 pub(crate) struct ModelRun {
     pub(crate) compactions: Arc<crate::agent::compactions::Compactions>,
     interrupt: Arc<nanocode_sync::Atom<Interrupt>>,
@@ -128,6 +141,7 @@ pub(crate) struct ModelRun {
     instruction_revision: Option<u64>,
     global_instructions: Option<Arc<str>>,
     force_compaction: bool,
+    turn_compaction: TurnCompaction,
     pending_developer_messages: Vec<ResponseItem>,
     execution_steps: Option<ExecutionSteps>,
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
@@ -438,6 +452,7 @@ impl ModelRun {
             instruction_revision: None,
             global_instructions,
             force_compaction: false,
+            turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
             before_tool_call: None,
@@ -533,6 +548,7 @@ impl ModelRun {
             instruction_revision: None,
             global_instructions,
             force_compaction: false,
+            turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
             before_tool_call: None,

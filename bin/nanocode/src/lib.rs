@@ -27,6 +27,7 @@ mod mcp_config;
 mod models;
 mod naming;
 mod nvim;
+mod offline;
 mod opencode_console;
 mod opencode_go;
 mod openrouter;
@@ -385,6 +386,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     if let Some(code) = nanocode_process::read_outputs_if_requested() {
         return code;
     }
+    if let Some(code) = offline::supervise_if_requested() {
+        return code;
+    }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();
     let redaction = cli_redaction_context();
@@ -430,7 +434,26 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let gateway = session_gateway(&cli);
     let auth_mode = session_auth_mode(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
-    let clients = if auth_mode == AuthModeArg::Auto
+    let auth_home = match &cli.command {
+        Some(Command::Exec(args)) => args.auth_home.as_deref(),
+        _ => None,
+    };
+    let clients = if let Some(directory) = auth_home {
+        if auth_mode == AuthModeArg::ApiKey {
+            report_error_in(
+                &redaction,
+                "--auth-home requires subscription auth, not --auth-mode api-key",
+            );
+            return ExitCode::FAILURE;
+        }
+        match custom_endpoint::subscriptions(clients, requested, directory) {
+            Ok(clients) => clients,
+            Err(error) => {
+                report_error_in(&redaction, error);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if auth_mode == AuthModeArg::Auto
         && !matches!(cli.command, Some(Command::Hand(_) | Command::Quota(_)))
     {
         match custom_endpoint::apply(clients, requested, &home)
@@ -450,7 +473,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         .as_ref()
         .is_some_and(|args| args.no_tempo_tools && !wants_tempo_model(&cli));
     let (clients, mut closing) = match (&gateway, auth_mode, tempo_disabled) {
-        (Some(gateway), AuthModeArg::Auto, false) => match tempo::apply(
+        (Some(gateway), AuthModeArg::Auto, false) if auth_home.is_none() => match tempo::apply(
             clients,
             gateway,
             matches!(cli.command, Some(Command::Exec(_) | Command::Acp(_))),
@@ -922,6 +945,7 @@ async fn escalation_model(
         )
         .into());
     }
+    host.config.clients.check_auth_model(route, &model)?;
     Ok(model)
 }
 

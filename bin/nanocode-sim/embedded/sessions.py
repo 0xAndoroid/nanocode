@@ -974,7 +974,7 @@ held, _ = listener.accept()
 print('x' * 9000)
 """
         for remote in (False, True):
-            settings = dict(tool_timeout_max_ms=10000, tool_output_max_chars=220)
+            settings = dict(tool_timeout_max_ms=5000, tool_output_max_chars=220)
             if remote:
                 settings['hand'] = settings.copy()
             with self.subTest(remote=remote), self.session(mcp=['-c', server], **settings):

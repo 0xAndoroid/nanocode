@@ -10,13 +10,16 @@ use nanocode_agent_core::backend::{
     BackendFuture, DurableTurns, TurnAdmission, TurnEnding, TurnMarks,
 };
 use crate::durability::facts::{
-    Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Intent as FactIntent,
-    IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
+    Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Marker, ModelOut,
+    Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
 use nanocode_gatelog::Block;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_gates::cells::GateCells;
-use nanocode_gates::{AppendReceipt, Extract, GateFactLog, GatesError, TurnIndex, prompt_id};
+use nanocode_gates::{
+    AppendReceipt, Decided, EVENT_SLOTS, Extract, GateFactLog, GatesError, TurnIndex, prompt_id,
+    used,
+};
 use nanocode_sync::{Actor, Atom, OnceCell, Stopped};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::CellJournalSink;
@@ -28,6 +31,7 @@ use crate::{
     SessionEvent,
     durability::StoreError,
     events::AgentEventKind,
+    gate_events::{Arrival, Cursor as EventCursor, Key, Publishing, RESULT_SLOT, key, run_end},
     input::Prompt,
     log_common::{logged, raw},
     session_log::{
@@ -83,7 +87,7 @@ impl TurnFacts for GateFactBridge {
     }
 
     fn running<'a>(&'a self, turn: &'a str) -> HostFuture<'a, Result<bool, StoreError>> {
-        Box::pin(async move { Ok(self.0.acked_open(turn)) })
+        Box::pin(async move { Ok(self.0.running(turn) || self.0.acked_open(turn)) })
     }
 
     fn started(&self, turn: &str) {
@@ -154,6 +158,7 @@ pub mod sim {
         RefusedPromptKept,
         StoppedAgentUnhealed,
         ForkTurnsUnhooked,
+        PublishedUnplaced,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -215,7 +220,7 @@ struct Start {
 struct State {
     store: Arc<dyn TurnFacts>,
     turns: Vec<TurnRecord>,
-    seq: u64,
+    cursor: Arc<Atom<EventCursor>>,
     edits: HashMap<String, HashMap<String, String>>,
     marks: Marks,
 }
@@ -254,6 +259,8 @@ pub struct GateLog {
     state: OnceCell<Actor<State>>,
     sync_state: Option<Arc<Slot<State>>>,
     facts: Arc<GateFactLog>,
+    cursor: Arc<Atom<EventCursor>>,
+    publishing: OnceCell<Actor<Publishing>>,
     session_id: Arc<str>,
     resumed: bool,
     acknowledges: bool,
@@ -334,7 +341,7 @@ fn prompt_input<V>(
         value: encode(raw(prompt)?),
         metadata: encode(record.metadata.clone()),
         hand: record.hand.clone(),
-        first: Some(record.first_seq),
+        first: None,
         session_id: None,
         item_id: None,
     })
@@ -377,8 +384,8 @@ fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> b
     });
 }
 
-fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
-    let TurnIndex { turns, seq, steers } = index;
+fn rebuilt(index: TurnIndex) -> Result<Vec<TurnRecord>, StoreError> {
+    let TurnIndex { turns, steers, .. } = index;
     let steered = steers
         .into_iter()
         .map(|steer| {
@@ -392,7 +399,7 @@ fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
                 steer.first_seq,
             )
         });
-    let turns = turns
+    turns
         .into_iter()
         .map(|held| {
             let prompt: Prompt = serde_json::from_str(held.prompt.get())
@@ -422,14 +429,12 @@ fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
             Ok(record)
         })
         .chain(steered)
-        .collect::<Result<_, StoreError>>()?;
-    Ok((turns, seq))
+        .collect()
 }
 
 impl State {
-    const fn next(&mut self) -> u64 {
-        self.seq += 1;
-        self.seq
+    fn next(&self) -> u64 {
+        self.cursor.update(EventCursor::unlogged)
     }
 
     fn retire(&mut self) {
@@ -472,8 +477,10 @@ impl State {
             submission.metadata,
             seq,
         )?;
-        if self.store.seen(prompt_id(&submission.request_id)).await? {
-            if self.store.running(&submission.request_id).await? {
+        let seen = self.store.seen(prompt_id(&submission.request_id)).await?;
+        let running = self.store.running(&submission.request_id).await?;
+        if seen || running {
+            if running {
                 record.state = TurnState::Running;
                 self.store.started(&submission.request_id);
                 self.turns.push(record.clone());
@@ -810,6 +817,8 @@ impl GateLog {
             state: OnceCell::new(),
             sync_state: None,
             facts,
+            cursor: Arc::default(),
+            publishing: OnceCell::new(),
             session_id: Arc::from(session_id),
             resumed: false,
             acknowledges: false,
@@ -840,6 +849,8 @@ impl GateLog {
             state: OnceCell::new(),
             sync_state: None,
             facts,
+            cursor: Arc::default(),
+            publishing: OnceCell::new(),
             session_id: Arc::from(session_id),
             resumed: true,
             acknowledges: false,
@@ -850,10 +861,11 @@ impl GateLog {
     }
 
     pub fn new_sync(facts: Arc<GateFactLog>, sync_store: Arc<dyn TurnFacts>) -> Self {
+        let cursor = Arc::<Atom<EventCursor>>::default();
         let state = State {
             store: sync_store,
             turns: Vec::new(),
-            seq: 0,
+            cursor: Arc::clone(&cursor),
             edits: HashMap::new(),
             marks: Arc::default(),
         };
@@ -862,6 +874,8 @@ impl GateLog {
             state: OnceCell::new(),
             sync_state: Some(Arc::new(Slot::new(Some(state)))),
             facts,
+            cursor,
+            publishing: OnceCell::new(),
             session_id: Arc::from("sync"),
             resumed: false,
             acknowledges: false,
@@ -882,14 +896,16 @@ impl GateLog {
         let mut log = Self::open(facts, session_id).await?;
         log.mode = LogMode::SyncDurable;
         log.state().await?;
+
         Ok(log)
     }
 
     async fn state(&self) -> Result<&Actor<State>, StoreError> {
         self.state
             .get_or_try_init(|| async {
-                let (turns, seq) = if self.resumed {
-                    (Vec::new(), 0)
+                self.publishing().await?;
+                let turns = if self.resumed {
+                    Vec::new()
                 } else {
                     rebuilt(self.facts.turn_index().await?)?
                 };
@@ -900,11 +916,22 @@ impl GateLog {
                 let state = State {
                     store,
                     turns,
-                    seq,
+                    cursor: Arc::clone(&self.cursor),
                     edits: HashMap::new(),
                     marks: Arc::clone(&self.marks),
                 };
                 Actor::spawn(state)
+                    .map_err(|error| StoreError::NotCommitted(error.to_string()))
+            })
+            .await
+    }
+
+    async fn publishing(&self) -> Result<&Actor<Publishing>, StoreError> {
+        self.publishing
+            .get_or_try_init(|| async {
+                let (publishing, cursor) = Publishing::open(&self.facts).await?;
+                self.cursor.update(|held| *held = held.later(cursor));
+                Actor::spawn(publishing)
                     .map_err(|error| StoreError::NotCommitted(error.to_string()))
             })
             .await
@@ -1078,61 +1105,63 @@ impl GateLog {
         }
 
         let encoded = crate::log_common::encoded_live(&recording)?;
-        let mut notices: Vec<(Option<String>, RecordedContextNotice)> = Vec::new();
-        for (event, request_id) in recording.events.iter().zip(recording.request_ids) {
+        let mut arrivals = Vec::with_capacity(encoded.len());
+        let mut notices = Vec::new();
+        for (event, (live, request_id)) in recording.events.iter().zip(encoded) {
+            let mut key = key(event, request_id.as_deref());
             if let SessionEvent::Agent { event, .. } = event
                 && event.kind == AgentEventKind::ContextNotice
                 && let Ok(notice) = event.decode_payload::<RecordedContextNotice>()
             {
-                let turn = request_id.clone().or_else(|| {
-                    (!event.request_id.is_empty()).then(|| event.request_id.to_string())
-                });
-                notices.push((turn, notice));
+                let turn = match request_id.clone() {
+                    Some(turn) => Some(turn),
+                    None if !event.request_id.is_empty() => Some(event.request_id.to_string()),
+                    None => self.running().await.map_err(|error| error.to_string())?,
+                };
+                if let Some(turn) = turn {
+                    key = Some(Key::Notice);
+                    notices.push(Fact::Marker(Marker::ContextNotice {
+                        turn,
+                        role: notice.role,
+                        text: notice.text,
+                        after_model_call_index: notice.after_model_call_index,
+                    }));
+                }
             }
+            arrivals.push(Arrival::new(key, request_id, live));
         }
-        let at = now();
-        let state = self.state().await.map_err(|error| error.to_string())?;
-        let need_fallback = notices.iter().any(|(turn, _)| turn.is_none());
-        let (first, encoded, fallback_turn) = state
-            .run(move |state| {
-                Box::pin(async move {
-                    let first = state.seq + 1;
-                    state.seq += encoded.len() as u64;
-                    let fallback_turn = if need_fallback {
-                        state
-                            .turns
-                            .iter()
-                            .rev()
-                            .find(|turn| turn.state == TurnState::Running)
-                            .map(|turn| turn.request_id.clone())
-                    } else {
-                        None
-                    };
-                    (first, encoded, fallback_turn)
-                })
-            })
-            .await
-            .map_err(|error| stopped(error).to_string())?;
-        for (turn, notice) in notices {
-            let Some(turn) = turn.or_else(|| fallback_turn.clone()) else {
-                continue;
-            };
-            let fact = Fact::Marker(Marker::ContextNotice {
-                turn,
-                role: notice.role,
-                text: notice.text,
-                after_model_call_index: notice.after_model_call_index,
-            });
+        for fact in notices {
             self.facts
                 .append_at_tip(Box::new(move |_unseen, sink| sink.append(fact)))
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok(encoded
-            .into_iter()
-            .zip(first..)
-            .map(|((live, request_id), seq)| logged(seq, request_id.as_deref(), at, live))
-            .collect())
+        let publishing = self.publishing().await.map_err(|error| error.to_string())?;
+        let (facts, cursor) = (Arc::clone(&self.facts), Arc::clone(&self.cursor));
+        publishing
+            .run(move |publishing| {
+                Box::pin(async move { publishing.publish(&facts, &cursor, arrivals).await })
+            })
+            .await
+            .map_err(|error| stopped(error).to_string())?
+            .map_err(|error| error.to_string())
+    }
+
+    async fn running(&self) -> Result<Option<String>, StoreError> {
+        self.state()
+            .await?
+            .run(|state| {
+                Box::pin(async move {
+                    state
+                        .turns
+                        .iter()
+                        .rev()
+                        .find(|turn| turn.state == TurnState::Running)
+                        .map(|turn| turn.request_id.clone())
+                })
+            })
+            .await
+            .map_err(stopped)
     }
 }
 
@@ -1156,12 +1185,6 @@ impl EventLog for GateLog {
 // with model.call.completed usage parsed from each backend's ModelOut response
 // (Claude, Codex/OpenAI Responses, Gemini/Antigravity), and assistant.message
 // derived from ModelOut content blocks.
-//
-// Cursors: each gate fact at sequence `s` produces sub-cursors `s * SUB + i`
-// (i in 0..SUB-1). This gives every derived event its own stable cursor that
-// survives compaction and pagination at any page boundary.
-
-const SUB: u64 = 1 << 16;
 
 #[derive(Serialize)]
 struct StoredAgentEvent<'a, T> {
@@ -1238,16 +1261,6 @@ struct InputAcceptedPayload<'a> {
 #[derive(Serialize)]
 struct RunStartedPayload<'a> {
     request_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    orchestration: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    transport: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    websocket_url: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -1356,6 +1369,12 @@ struct ParsedUsage {
     usage: ModelCallUsage,
     model: Option<String>,
     stop_reason: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct Responded {
+    #[serde(default)]
+    id: Option<String>,
 }
 
 fn parse_usage(response: &RawValue) -> ParsedUsage {
@@ -1601,7 +1620,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
         if let Some(codex_model) = Model::known(model_str) {
             if matches!(
                 codex_model,
-                Model::Custom(_) | Model::DaybreakBlue | Model::Sol60
+                Model::Custom(_) | Model::DaybreakBlue | Model::DaybreakRed | Model::Sol60
             ) {
                 return None;
             }
@@ -1783,20 +1802,42 @@ fn instruction(value: &RawValue) -> Option<&RawValue> {
         .map(|prompt| prompt.instruction)
 }
 
-fn arguments(
-    paging: &Paging,
-    extract: &dyn Extract,
-    call_id: &str,
-    model_out: u64,
-) -> Option<Box<RawValue>> {
-    let (_, response) = paging.outputs.iter().find(|(seq, _)| *seq == model_out)?;
-    let extracted = extract.blocks(response).ok()?;
-    let input = extracted.blocks.iter().find_map(|block| match block {
-        Block::ToolUse { id, input, .. } if id == call_id => Some(input),
-        _ => None,
-    })?;
-    let bytes = extract.arguments(input).ok()?;
-    RawValue::from_string(String::from_utf8(bytes).ok()?).ok()
+struct Use {
+    call_id: String,
+    tool: String,
+    arguments: Option<Box<RawValue>>,
+}
+
+fn uses(extract: &dyn Extract, fact: &StoredFact) -> Vec<Use> {
+    let Fact::ModelOut(ModelOut {
+        response: Value::Inline(response),
+        ..
+    }) = fact
+    else {
+        return Vec::new();
+    };
+    let Ok(extracted) = extract.blocks(response) else {
+        return Vec::new();
+    };
+    let blocks = &extracted.blocks;
+    (0..blocks.len())
+        .filter_map(|at| {
+            let used = used(extract, blocks, at)?;
+            let arguments = match &blocks[at] {
+                Block::ToolUse { input, .. } => extract
+                    .arguments(input)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .and_then(|json| RawValue::from_string(json).ok()),
+                _ => None,
+            };
+            Some(Use {
+                call_id: used.id,
+                tool: used.tool,
+                arguments,
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -1846,49 +1887,40 @@ fn expand_code_output(output: &RawValue) -> Result<Option<Box<RawValue>>, StoreE
 }
 
 fn derive_events(
-    seq: u64,
+    entry: u64,
     fact: &StoredFact,
+    uses: &[Use],
     paging: &Paging,
-    extract: &dyn Extract,
-) -> Vec<Result<LoggedEvent, StoreError>> {
+) -> Vec<(Key, Result<LoggedEvent, StoreError>)> {
     let at = now();
-    let base = seq.saturating_mul(SUB);
+    let base = entry * EVENT_SLOTS;
     match fact {
         Fact::Input(input @ Input {
             turn,
             kind: InputKind::Prompt,
             ..
         }) => {
-            let cursor0 = seq.saturating_mul(SUB);
-            let cursor1 = cursor0.saturating_add(1);
-            let mut events = Vec::with_capacity(2);
-            let body = event_body(
-                "input.accepted",
-                &InputAcceptedPayload {
-                    kind: "prompt",
-                    request_id: turn,
-                    session_id: input.session_id.as_deref(),
-                    input: match &input.value {
-                        Value::Inline(value) => instruction(value),
-                        Value::Blob(_) => None,
-                    },
-                    item_id: input.item_id.as_deref(),
+            let accepted = event_body("input.accepted", &InputAcceptedPayload {
+                kind: "prompt",
+                request_id: turn,
+                session_id: input.session_id.as_deref(),
+                input: match &input.value {
+                    Value::Inline(value) => instruction(value),
+                    Value::Blob(_) => None,
                 },
-            );
-            events.push(body.map(|body| logged(cursor0, Some(turn), at, body)));
-            let started_body = event_body(
-                "run.started",
-                &RunStartedPayload {
-                    request_id: turn,
-                    model: None,
-                    orchestration: None,
-                    transport: None,
-                    effort: None,
-                    websocket_url: None,
-                },
-            );
-            events.push(started_body.map(|body| logged(cursor1, Some(turn), at, body)));
-            events
+                item_id: input.item_id.as_deref(),
+            });
+            let started = event_body("run.started", &RunStartedPayload { request_id: turn });
+            vec![
+                (
+                    Key::Accepted(turn.clone()),
+                    accepted.map(|body| logged(base, Some(turn), at, body)),
+                ),
+                (
+                    Key::Started(turn.clone()),
+                    started.map(|body| logged(base + RESULT_SLOT, Some(turn), at, body)),
+                ),
+            ]
         }
         Fact::Input(
             input @ Input {
@@ -1897,6 +1929,7 @@ fn derive_events(
                 ..
             },
         ) => {
+            let request_id = message_id.as_deref().unwrap_or(turn);
             if let Value::Inline(metadata) = &input.metadata
                 && serde_json::from_str::<Json>(metadata.get())
                     .is_ok_and(|meta| meta["staged"] == true)
@@ -1907,7 +1940,7 @@ fn derive_events(
                 "input.accepted",
                 &InputAcceptedPayload {
                     kind: "steer",
-                    request_id: message_id.as_deref().unwrap_or(turn),
+                    request_id,
                     session_id: input.session_id.as_deref(),
                     input: match &input.value {
                         Value::Inline(value) => instruction(value),
@@ -1916,7 +1949,10 @@ fn derive_events(
                     item_id: input.item_id.as_deref(),
                 },
             );
-            vec![body.map(|body| logged(base, Some(turn), at, body))]
+            vec![(
+                Key::Accepted(request_id.to_owned()),
+                body.map(|body| logged(base, Some(turn), at, body)),
+            )]
         }
         Fact::ModelOut(model_out @ ModelOut {
             turn, response, ..
@@ -1925,8 +1961,11 @@ fn derive_events(
                 Value::Inline(v) => v,
                 _ => return Vec::new(),
             };
+            let stride = RESULT_SLOT / (uses.len() as u64 + 2).next_power_of_two();
             let parsed = parse_usage(response_json);
-            let mut events = Vec::new();
+            let responded: Responded =
+                serde_json::from_str(response_json.get()).unwrap_or_default();
+            let mut events = Vec::with_capacity(uses.len() + 2);
 
             let timing = if model_out.replayed {
                 Some(TimingPayload { replayed: true })
@@ -1934,7 +1973,7 @@ fn derive_events(
                 None
             };
             let payload = ModelCallPayload {
-                call_index: Some(seq),
+                call_index: Some(entry),
                 model: parsed.model.as_deref(),
                 status: parsed.stop_reason.as_deref(),
                 usage: parsed.usage,
@@ -1945,52 +1984,34 @@ fn derive_events(
                 timing,
             };
             let body = event_body("model.call.completed", &payload);
-            events.push(body.map(|body| logged(base, Some(turn), at, body)));
+            events.push((
+                Key::ModelCall(responded.id.filter(|id| !id.is_empty())),
+                body.map(|body| logged(base, Some(turn), at, body)),
+            ));
 
             if let Some(text) = extract_text(response_json) {
-                let msg_payload = AssistantMessagePayload {
+                let body = event_body("assistant.message", &AssistantMessagePayload {
                     text: &text,
-                    model_call_index: seq,
-                };
-                let msg_body = event_body("assistant.message", &msg_payload);
-                events.push(
-                    msg_body.map(|body| logged(base.saturating_add(1), Some(turn), at, body)),
-                );
+                    model_call_index: entry,
+                });
+                events.push((
+                    Key::message(&text),
+                    body.map(|body| logged(base + stride, Some(turn), at, body)),
+                ));
             }
-
+            for (slot, called) in (2..).zip(uses) {
+                let body = event_body("tool.call", &ToolCallPayload {
+                    call_id: &called.call_id,
+                    tool: &called.tool,
+                    arguments: called.arguments.as_deref(),
+                    parent_call_id: None,
+                });
+                events.push((
+                    Key::Call(called.call_id.clone()),
+                    body.map(|body| logged(base + slot * stride, Some(turn), at, body)),
+                ));
+            }
             events
-        }
-        Fact::Intent(FactIntent {
-            turn,
-            call_id,
-            tool,
-            target,
-            ..
-        }) => {
-            let used = match target {
-                IntentTarget::ToolUse(used) => arguments(paging, extract, call_id, used.model_out),
-                IntentTarget::Nested { .. } => None,
-            };
-            let (input, parent_call_id) = match target {
-                IntentTarget::Nested { parent, input } => {
-                    let v = match input {
-                        Value::Inline(v) => Some(v.as_ref()),
-                        _ => None,
-                    };
-                    (v, Some(parent.as_str()))
-                }
-                IntentTarget::ToolUse(_) => (used.as_deref(), None),
-            };
-            let body = event_body(
-                "tool.call",
-                &ToolCallPayload {
-                    call_id,
-                    tool,
-                    arguments: input,
-                    parent_call_id,
-                },
-            );
-            vec![body.map(|body| logged(base, turn.as_deref(), at, body))]
         }
         Fact::EffectResult(FactEffectResult {
             call_id, output, duration_ns, status, tool, structured_result,
@@ -2002,10 +2023,9 @@ fn derive_events(
             let called = paging.calls.get(call_id);
             let turn = paging.turn_of(fact);
             let mut events = Vec::new();
-            let mut offset: u64 = 0;
             let expanded = match expand_code_output(output_value) {
                 Ok(value) => value,
-                Err(error) => return vec![Err(error)],
+                Err(error) => return vec![(Key::Nested, Err(error))],
             };
             let output_value = expanded.as_deref().unwrap_or(output_value);
             if output_value.get().contains("_nanocode_code")
@@ -2013,90 +2033,76 @@ fn derive_events(
                 && let Some(code) = parsed.metadata.and_then(|meta| meta.code)
             {
                 let parent_id = code.origin_call_id.as_deref().unwrap_or(call_id.as_str());
-                // Reserve SUB - 1 for run.completed when this fact is the turn's last fact.
-                let max_nested = usize::try_from((SUB - 2) / 2).unwrap_or(0);
-                for nested in code.calls.iter().take(max_nested) {
-                    if paging.calls.contains_key(nested.call_id.as_str()) {
-                        continue;
-                    }
-                    let call_body = event_body(
-                        "tool.call",
-                        &ToolCallPayload {
-                            call_id: nested.call_id.as_str(),
-                            tool: nested.name.as_str(),
-                            arguments: nested.input,
-                            parent_call_id: Some(parent_id),
-                        },
-                    );
-                    events.push(
-                        call_body
-                            .map(|body| logged(base.saturating_add(offset), turn, at, body)),
-                    );
+                let nested = code
+                    .calls
+                    .iter()
+                    .filter(|nested| !paging.calls.contains_key(nested.call_id.as_str()));
+                for (slot, nested) in (base..base + RESULT_SLOT).step_by(2).zip(nested) {
+                    let call_body = event_body("tool.call", &ToolCallPayload {
+                        call_id: nested.call_id.as_str(),
+                        tool: nested.name.as_str(),
+                        arguments: nested.input,
+                        parent_call_id: Some(parent_id),
+                    });
+                    events.push((
+                        Key::Nested,
+                        call_body.map(|body| logged(slot, turn, at, body)),
+                    ));
                     let result_body = raw(&TextResult {
                         text: nested.output,
                     })
                     .and_then(|result_raw| {
-                        event_body(
-                            "tool.result",
-                            &ToolResultPayload {
-                                call_id: nested.call_id.as_str(),
-                                result: &result_raw,
-                                duration_ns: nested.duration_ns,
-                                started_after_ns: nested.started_after_ns,
-                                status: nested
-                                    .success
-                                    .map(|ok| if ok { "completed" } else { "failed" }),
-                                tool: Some(nested.name.as_str()),
-                                structured_result: nested
-                                    .structured_result
-                                    .filter(|v| v.get() != "null"),
-                                parent_call_id: Some(parent_id),
-                            },
-                        )
+                        event_body("tool.result", &ToolResultPayload {
+                            call_id: nested.call_id.as_str(),
+                            result: &result_raw,
+                            duration_ns: nested.duration_ns,
+                            started_after_ns: nested.started_after_ns,
+                            status: nested
+                                .success
+                                .map(|ok| if ok { "completed" } else { "failed" }),
+                            tool: Some(nested.name.as_str()),
+                            structured_result: nested
+                                .structured_result
+                                .filter(|v| v.get() != "null"),
+                            parent_call_id: Some(parent_id),
+                        })
                     });
-                    events.push(
-                        result_body
-                            .map(|body| logged(base.saturating_add(offset + 1), turn, at, body)),
-                    );
-                    offset = offset.saturating_add(2);
+                    events.push((
+                        Key::Nested,
+                        result_body.map(|body| logged(slot + 1, turn, at, body)),
+                    ));
                 }
             }
-            let body = event_body(
-                "tool.result",
-                &ToolResultPayload {
-                    call_id,
-                    result: output_value,
-                    duration_ns: *duration_ns,
-                    started_after_ns: None,
-                    status: status.as_deref().or_else(|| succeeded(output_value)),
-                    tool: tool
-                        .as_deref()
-                        .or_else(|| called.map(|called| called.tool.as_str())),
-                    structured_result: structured_result.as_deref(),
-                    parent_call_id: None,
-                },
-            );
-            events.push(
-                body.map(|body| logged(base.saturating_add(offset), turn, at, body)),
-            );
+            let body = event_body("tool.result", &ToolResultPayload {
+                call_id,
+                result: output_value,
+                duration_ns: *duration_ns,
+                started_after_ns: None,
+                status: status.as_deref().or_else(|| succeeded(output_value)),
+                tool: tool
+                    .as_deref()
+                    .or_else(|| called.map(|called| called.tool.as_str())),
+                structured_result: structured_result.as_deref(),
+                parent_call_id: None,
+            });
+            events.push((
+                Key::Result(call_id.clone()),
+                body.map(|body| logged(base + RESULT_SLOT, turn, at, body)),
+            ));
             events
         }
         Fact::Marker(Marker::Status {
             turn,
-            status: TurnStatus::Finished { last, outcome, result, cost_usd },
+            status: TurnStatus::Finished { outcome, result, cost_usd, .. },
         }) => {
             let status_str = match outcome {
                 FactOutcome::Completed => "completed",
                 FactOutcome::Failed => "failed",
                 FactOutcome::Cancelled => "cancelled",
             };
-            let event_type = match outcome {
-                FactOutcome::Failed => "run.failed",
-                _ => "run.completed",
-            };
-            let event_cursor = last.saturating_mul(SUB).saturating_add(SUB - 1);
+            let failed = matches!(outcome, FactOutcome::Failed);
             let body = event_body(
-                event_type,
+                if failed { "run.failed" } else { "run.completed" },
                 &RunCompletedPayload {
                     request_id: turn,
                     status: status_str,
@@ -2104,7 +2110,18 @@ fn derive_events(
                     error: finished_error(result),
                 },
             );
-            vec![body.map(|body| logged(event_cursor, Some(turn), at, body))]
+            let last = if paging.open.is_some() {
+                paging.last
+            } else {
+                entry
+            };
+            vec![(
+                Key::Ended {
+                    turn: turn.clone(),
+                    failed,
+                },
+                body.map(|body| logged(run_end(last), Some(turn), at, body)),
+            )]
         }
         Fact::Marker(Marker::ContextNotice {
             turn, role, text, after_model_call_index,
@@ -2115,43 +2132,59 @@ fn derive_events(
                         .ok()
                         .and_then(|ordinal| ordinal.checked_sub(1))
                         .and_then(|ordinal| paging.outputs.get(ordinal))
-                        .map_or(index, |(model_seq, _)| *model_seq)
+                        .copied()
+                        .unwrap_or(index)
                 } else {
                     index
                 }
             });
-            let body = event_body(
-                "context.notice",
-                &ContextNoticePayload {
-                    role, text,
-                    after_model_call_index: mapped_after,
-                },
-            );
-            vec![body.map(|body| logged(base, Some(turn), at, body))]
-        }
-        Fact::Marker(Marker::RunConfig {
-            turn, model, orchestration, transport, effort, websocket_url,
-        }) => {
-            let body = event_body(
-                "run.started",
-                &RunStartedPayload {
-                    request_id: turn,
-                    model: model.as_deref(),
-                    orchestration: orchestration.as_deref(),
-                    transport: transport.as_deref(),
-                    effort: effort.as_deref(),
-                    websocket_url: websocket_url.as_deref(),
-                },
-            );
-            vec![body.map(|body| logged(base, Some(turn), at, body))]
+            let body = event_body("context.notice", &ContextNoticePayload {
+                role,
+                text,
+                after_model_call_index: mapped_after,
+            });
+            vec![(
+                Key::Notice,
+                body.map(|body| logged(base, Some(turn), at, body)),
+            )]
         }
         _ => Vec::new(),
     }
 }
 
+pub(crate) async fn paged(
+    facts: &GateFactLog,
+    request_id: Option<&str>,
+    after: u64,
+    limit: usize,
+    max_bytes: Option<usize>,
+) -> Result<LogPage, StoreError> {
+    let query = Query {
+        wanted: request_id.map(str::to_owned),
+        after,
+        limit,
+        max_bytes,
+    };
+    let extract = facts.extract();
+    let paging = facts
+        .events_from(
+            after / EVENT_SLOTS,
+            request_id,
+            Paging::default(),
+            move |page, entry, fact| page.visited(&query, &*extract, entry, fact),
+        )
+        .await?;
+    let next_cursor = paging.events.last().map_or(after, |event| event.seq);
+    Ok(LogPage {
+        events: paging.events,
+        next_cursor,
+        has_more: paging.has_more,
+    })
+}
+
 impl GateLog {
     pub async fn page(&self, after: u64, limit: usize) -> Result<LogPage, StoreError> {
-        self.paged(None, after, limit, None).await
+        paged(&self.facts, None, after, limit, None).await
     }
 
     pub async fn page_bounded(
@@ -2160,7 +2193,15 @@ impl GateLog {
         limit: usize,
         max_bytes: usize,
     ) -> Result<LogPage, StoreError> {
-        self.paged(None, after, limit, Some(max_bytes)).await
+        paged(&self.facts, None, after, limit, Some(max_bytes)).await
+    }
+
+    pub async fn compacted_through(&self) -> Result<u64, StoreError> {
+        let entries = self.facts.compacted_events().await?;
+        Ok(match entries {
+            0 => 0,
+            entries => (entries + 1) * EVENT_SLOTS - 1,
+        })
     }
 
     pub async fn turn_page(
@@ -2169,7 +2210,7 @@ impl GateLog {
         after: u64,
         limit: usize,
     ) -> Result<LogPage, StoreError> {
-        self.paged(Some(request_id), after, limit, None).await
+        paged(&self.facts, Some(request_id), after, limit, None).await
     }
 
     pub async fn turn_page_bounded(
@@ -2179,8 +2220,7 @@ impl GateLog {
         limit: usize,
         max_bytes: usize,
     ) -> Result<LogPage, StoreError> {
-        self.paged(Some(request_id), after, limit, Some(max_bytes))
-            .await
+        paged(&self.facts, Some(request_id), after, limit, Some(max_bytes)).await
     }
 
     async fn compacted_away(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
@@ -2208,53 +2248,11 @@ impl GateLog {
         let wanted = request_id.to_owned();
         let found = self
             .facts
-            .visit_from(0, Some(request_id), Archived::default(), move |held, _, fact| {
-                held.visited(&wanted, fact)
+            .events_from(0, Some(request_id), Archived::default(), move |held, entry, fact| {
+                held.visited(&wanted, entry, fact)
             })
             .await?;
-        if found.prompt.as_ref().is_some_and(|prompt| prompt.first.is_none()) {
-            let wanted = request_id.to_owned();
-            let index = self
-                .facts
-                .fold_turns(TurnIndex::default(), |index, fact| index.apply(fact, None))
-                .await?;
-            let (turns, _) = rebuilt(index)?;
-            return Ok(turns.into_iter().find(|record| record.request_id == wanted));
-        }
         found.record(request_id)
-    }
-
-    async fn paged(
-        &self,
-        request_id: Option<&str>,
-        after: u64,
-        limit: usize,
-        max_bytes: Option<usize>,
-    ) -> Result<LogPage, StoreError> {
-        let query = Query {
-            wanted: request_id.map(str::to_owned),
-            after,
-            through: (after.saturating_add(1) / SUB).saturating_sub(1),
-            limit,
-            max_bytes,
-        };
-        self.facts.task().await.map_err(refused)?;
-        let extract = self.facts.extract();
-        let paging = self
-            .facts
-            .visit_from(
-                query.through,
-                request_id,
-                Paging::default(),
-                move |page, seq, fact| page.visited(&query, &*extract, seq, fact),
-            )
-            .await?;
-        let next_cursor = paging.events.last().map_or(after, |event| event.seq);
-        Ok(LogPage {
-            events: paging.events,
-            next_cursor,
-            has_more: paging.has_more,
-        })
     }
 }
 
@@ -2262,7 +2260,7 @@ struct Prompted {
     prompt: Box<RawValue>,
     metadata: Box<RawValue>,
     hand: Option<String>,
-    first: Option<u64>,
+    first: u64,
 }
 
 #[derive(Default)]
@@ -2270,12 +2268,20 @@ struct Archived {
     prompt: Option<Prompted>,
     state: Option<TurnState>,
     note: Option<String>,
-    last: Option<u64>,
+    last: u64,
     error: Option<String>,
 }
 
 impl Archived {
-    fn visited(&mut self, wanted: &str, fact: &StoredFact) -> ControlFlow<()> {
+    fn visited(
+        &mut self,
+        wanted: &str,
+        entry: Option<u64>,
+        fact: &StoredFact,
+    ) -> ControlFlow<()> {
+        if let Some(entry) = entry.filter(|_| logs(fact)) {
+            self.last = entry;
+        }
         match fact {
             Fact::Input(Input {
                 turn,
@@ -2290,17 +2296,16 @@ impl Archived {
                     prompt: value.to_owned(),
                     metadata: metadata.to_owned(),
                     hand: hand.clone(),
-                    first: *first,
+                    first: first.or(entry.map(|entry| entry * EVENT_SLOTS)).unwrap_or_default(),
                 });
             }
             Fact::Marker(Marker::Status { turn, status })
                 if turn == wanted && self.prompt.is_some() =>
             {
                 match status {
-                    TurnStatus::Finished { outcome, last, result, .. } => {
+                    TurnStatus::Finished { outcome, result, .. } => {
                         self.state = Some(state_of(outcome));
                         self.note = None;
-                        self.last = Some(*last);
                         self.error = finished_error(result);
                         return ControlFlow::Break(());
                     }
@@ -2330,17 +2335,17 @@ impl Archived {
             prompt,
             hand,
             metadata,
-            first.unwrap_or_default(),
+            first,
         )?;
         record.state = self.state.unwrap_or(TurnState::Running);
         record.note = self.note;
-        if let Some(last) = self.last {
+        if self.state.is_some() {
             let mut fields = Map::new();
             if let Some(error) = self.error {
                 fields.insert("error".to_owned(), Json::String(error));
             }
             let body = result_body(&record, record.state, &fields)?;
-            record.last_seq = Some(last);
+            record.last_seq = Some(run_end(self.last));
             record.result = Some(body);
         }
         Ok(Some(record))
@@ -2350,7 +2355,6 @@ impl Archived {
 struct Query {
     wanted: Option<String>,
     after: u64,
-    through: u64,
     limit: usize,
     max_bytes: Option<usize>,
 }
@@ -2363,13 +2367,16 @@ struct TurnCost {
 }
 
 #[derive(Default)]
-struct Paging {
+pub(crate) struct Paging {
     events: Vec<LoggedEvent>,
     bytes: usize,
     has_more: bool,
     calls: HashMap<String, Called>,
-    outputs: Vec<(u64, Box<RawValue>)>,
+    outputs: Vec<u64>,
     answering: Option<String>,
+    open: Option<String>,
+    compacting: bool,
+    last: u64,
     session_model: Option<String>,
     turn_models: HashMap<String, String>,
     costs: HashMap<String, TurnCost>,
@@ -2385,28 +2392,12 @@ impl Paging {
         &mut self,
         query: &Query,
         extract: &dyn Extract,
-        seq: u64,
+        entry: Option<u64>,
         fact: &StoredFact,
     ) -> ControlFlow<()> {
-        self.track_session_model(fact);
         let wanted = query.wanted.as_deref();
-        if wanted.is_some_and(|wanted| self.turn_of(fact) != Some(wanted)) {
-            return ControlFlow::Continue(());
-        }
-        self.track(seq, fact);
-        let derived = if reach(seq, fact) <= query.through {
-            Vec::new()
-        } else {
-            derive_events(seq, fact, self, extract)
-        };
-        self.settle(fact);
-        for result in derived {
-            let Ok(event) = result else {
-                continue;
-            };
-            if event.seq <= query.after
-                || wanted.is_some_and(|wanted| event.request_id.as_deref() != Some(wanted))
-            {
+        for (_, event) in self.derived(wanted, query.after, extract, entry, fact) {
+            if event.seq <= query.after {
                 continue;
             }
             let size = event.event.get().len();
@@ -2424,6 +2415,58 @@ impl Paging {
         ControlFlow::Continue(())
     }
 
+    pub(crate) fn derived(
+        &mut self,
+        wanted: Option<&str>,
+        after: u64,
+        extract: &dyn Extract,
+        entry: Option<u64>,
+        fact: &StoredFact,
+    ) -> Vec<(Key, LoggedEvent)> {
+        self.track_session_model(fact);
+        let compacted = matches!(fact, Fact::ModelOut(_)) && std::mem::take(&mut self.compacting);
+        self.compacting |= matches!(fact, Fact::Decision(Decision::Backend(body))
+            if extract.decided(body) == Decided::Compaction);
+        if let Some(entry) = entry.filter(|_| logs(fact)) {
+            self.last = entry;
+            self.open = self.turn_of(fact).map(str::to_owned).or_else(|| self.open.take());
+        }
+        if wanted.is_some_and(|wanted| self.turn_of(fact) != Some(wanted)) {
+            return Vec::new();
+        }
+        let uses = if compacted {
+            self.calls.clear();
+            Vec::new()
+        } else {
+            uses(extract, fact)
+        };
+        self.track(entry, fact, &uses);
+        let derived = match entry {
+            Some(entry) if finishes(fact) || (entry + 1) * EVENT_SLOTS > after => {
+                derive_events(entry, fact, &uses, self)
+            }
+            _ => Vec::new(),
+        };
+        self.settle(fact);
+        derived
+            .into_iter()
+            .filter(|(key, _)| !compacted || matches!(key, Key::ModelCall(_)))
+            .filter_map(|(key, event)| event.ok().map(|event| (key, event)))
+            .collect()
+    }
+
+    pub(crate) fn open(&self) -> Option<&str> {
+        self.open.as_deref()
+    }
+
+    pub(crate) const fn last(&self) -> u64 {
+        self.last
+    }
+
+    pub(crate) fn called(&self, call_id: &str) -> bool {
+        self.calls.contains_key(call_id)
+    }
+
     fn track_session_model(&mut self, fact: &StoredFact) {
         match fact {
             Fact::Decision(Decision::Route { model }) => {
@@ -2438,7 +2481,7 @@ impl Paging {
         }
     }
 
-    fn track(&mut self, seq: u64, fact: &StoredFact) {
+    fn track(&mut self, entry: Option<u64>, fact: &StoredFact, uses: &[Use]) {
         match fact {
             Fact::Marker(Marker::RunConfig {
                 turn,
@@ -2457,7 +2500,13 @@ impl Paging {
                     self.outputs.clear();
                     self.answering = Some(turn.clone());
                 }
-                self.outputs.push((seq, response.clone()));
+                self.outputs.extend(entry);
+                for called in uses {
+                    self.calls.insert(called.call_id.clone(), Called {
+                        turn: Some(turn.clone()),
+                        tool: called.tool.clone(),
+                    });
+                }
                 if !*replayed {
                     let entry = self.costs.entry(turn.clone()).or_default();
                     entry.calls += 1;
@@ -2483,21 +2532,8 @@ impl Paging {
                 entry.calls += 1;
                 entry.unpriced = true;
             }
-            Fact::Intent(FactIntent {
-                turn,
-                call_id,
-                tool,
-                ..
-            }) => {
-                self.calls.insert(
-                    call_id.clone(),
-                    Called {
-                        turn: turn.clone(),
-                        tool: tool.clone(),
-                    },
-                );
-            }
             Fact::Input(_)
+            | Fact::Intent(_)
             | Fact::ModelOut(_)
             | Fact::EffectResult(_)
             | Fact::Decision(_)
@@ -2523,6 +2559,7 @@ impl Paging {
             }) => {
                 self.costs.remove(turn);
                 self.turn_models.remove(turn);
+                self.open = None;
             }
             _ => {}
         }
@@ -2537,7 +2574,7 @@ impl Paging {
                 | Marker::ContextNotice { turn, .. }
                 | Marker::RunConfig { turn, .. },
             ) => Some(turn),
-            Fact::Intent(FactIntent { turn, .. }) => turn.as_deref(),
+            Fact::Intent(intent) => intent.turn.as_deref(),
             Fact::EffectResult(FactEffectResult { call_id, .. })
                 if !sim::mutated(sim::Mutation::ResultsUnattributed) =>
             {
@@ -2550,14 +2587,26 @@ impl Paging {
     }
 }
 
-fn reach(seq: u64, fact: &StoredFact) -> u64 {
-    match fact {
-        Fact::Marker(Marker::Status {
-            status: TurnStatus::Finished { last, .. },
+const fn logs(fact: &StoredFact) -> bool {
+    matches!(
+        fact,
+        Fact::Input(Input {
+            kind: InputKind::Prompt | InputKind::Steer { .. },
             ..
-        }) => seq.max(*last),
-        _ => seq,
-    }
+        }) | Fact::ModelOut(_)
+            | Fact::EffectResult(_)
+            | Fact::Marker(Marker::ContextNotice { .. })
+    )
+}
+
+const fn finishes(fact: &StoredFact) -> bool {
+    matches!(
+        fact,
+        Fact::Marker(Marker::Status {
+            status: TurnStatus::Finished { .. },
+            ..
+        })
+    )
 }
 
 impl TurnLog for GateLog {

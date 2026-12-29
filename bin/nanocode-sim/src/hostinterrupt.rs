@@ -37,6 +37,7 @@ use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 mod appends;
+mod continued;
 mod delivered;
 mod fenced;
 mod forked;
@@ -95,6 +96,7 @@ pub enum HostInterruptMutation {
     AntigravityFactsResumeExecutes,
     BlindRestart,
     PendingWireDrops,
+    ResumedCacheTtlUpgraded,
     BoundaryUnpinned,
     FirstStartUnpinned,
     MixedStartPinned,
@@ -108,10 +110,11 @@ pub enum HostInterruptMutation {
     TakenLogReopened,
     SendingKept,
     ForkTurnsUnhooked,
+    SubmitDropsPendingOutput,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 29] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -126,6 +129,7 @@ impl HostInterruptMutation {
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
         Self::PendingWireDrops,
+        Self::ResumedCacheTtlUpgraded,
         Self::BoundaryUnpinned,
         Self::FirstStartUnpinned,
         Self::MixedStartPinned,
@@ -139,6 +143,7 @@ impl HostInterruptMutation {
         Self::TakenLogReopened,
         Self::SendingKept,
         Self::ForkTurnsUnhooked,
+        Self::SubmitDropsPendingOutput,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -158,6 +163,7 @@ impl HostInterruptMutation {
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
             Self::PendingWireDrops => "pending_wire_drops",
+            Self::ResumedCacheTtlUpgraded => "resumed_cache_ttl_upgraded",
             Self::BoundaryUnpinned => "boundary_unpinned",
             Self::FirstStartUnpinned => "first_start_unpinned",
             Self::MixedStartPinned => "mixed_start_pinned",
@@ -171,6 +177,7 @@ impl HostInterruptMutation {
             Self::TakenLogReopened => "taken_log_reopened",
             Self::SendingKept => "sending_kept",
             Self::ForkTurnsUnhooked => "fork_turns_unhooked",
+            Self::SubmitDropsPendingOutput => "submit_drops_pending_output",
         }
     }
 
@@ -202,6 +209,7 @@ impl HostInterruptMutation {
         nanocode_backend_codex::sim::mutate(match self {
             Self::CodexIdentifiedRefused => CodexMutation::IdentifiedRefused,
             Self::CodexNudgeReplyReplaces => CodexMutation::NudgeReplyReplacesFinal,
+            Self::SubmitDropsPendingOutput => CodexMutation::SubmitDropsPendingOutput,
             _ => CodexMutation::None,
         });
         client::sim::mutate(match self {
@@ -218,6 +226,7 @@ impl HostInterruptMutation {
         nanocode::claude::sim::mutate(match self {
             Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
             Self::PendingWireDrops => ClaudeMutation::PendingWireDrops,
+            Self::ResumedCacheTtlUpgraded => ClaudeMutation::ResumedCacheTtlUpgraded,
             _ => ClaudeMutation::None,
         });
         nanocode_backend_antigravity::sim::mutate(match self {
@@ -1280,6 +1289,17 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
                     failed.join("; ")
                 ));
             }
+        }
+    }
+    for follow_up in continued::FOLLOW_UPS {
+        let (failed, calls) = continued::simulate_case(seed, follow_up);
+        stats.model_calls += calls;
+        digest = fnv(digest, format!("continued {follow_up:?} {calls}").as_bytes());
+        if !failed.is_empty() {
+            wrong.push(format!(
+                "submitted child, follow-up {follow_up:?}: {}",
+                failed.join("; ")
+            ));
         }
     }
     if mutation == HostInterruptMutation::None {

@@ -1420,6 +1420,7 @@ impl RenderTemplate {
                     | crate::client::Model::Luna
                     | crate::client::Model::Astra
                     | crate::client::Model::DaybreakBlue
+                    | crate::client::Model::DaybreakRed
                     | crate::client::Model::Sol60
             ),
         })

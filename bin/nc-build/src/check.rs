@@ -996,7 +996,13 @@ pub fn main(args: &[String]) -> u8 {
             Some(base) => changed(base)?,
             None => Vec::new(),
         };
-        Ok((scope_of(options.full, &changed, &graph)?, reported))
+        let mut planned = scope_of(options.full, &changed, &graph)?;
+        planned.scenarios.retain(|name| match name.as_str() {
+            "dns" => cfg!(target_os = "linux"),
+            "alloc" | "capture" | "egress" | "shell_stop" => cfg!(unix),
+            _ => true,
+        });
+        Ok((planned, reported))
     });
     let (planned, target) = match planned.and_then(|(planned, reported)| {
         let target = if options.plan {

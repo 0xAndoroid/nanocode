@@ -29,7 +29,7 @@ use nanocode_http::{
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, FileHost, ProcessFuture, ShellExecutor, WriteStdin,
 };
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Signal};
 use serde_json::{Value, json};
 
 use crate::{
@@ -58,6 +58,7 @@ pub enum ColdResumeWireMutation {
     ClaudeFoldedDateRefreshed,
     CodexStoreFalseKeepsContinuation,
     CodexContinuationUnrestored,
+    CodexResumedDeltaReplayed,
     CodexFactsCacheKeyUnrestored,
     CodexCompactionKeepsReasoning,
     CodexCheckpointMissingNoFallback,
@@ -82,6 +83,7 @@ impl ColdResumeWireMutation {
             "claude_folded_date_refreshed" => Some(Self::ClaudeFoldedDateRefreshed),
             "codex_store_false_keeps_continuation" => Some(Self::CodexStoreFalseKeepsContinuation),
             "codex_continuation_unrestored" => Some(Self::CodexContinuationUnrestored),
+            "codex_resumed_delta_replayed" => Some(Self::CodexResumedDeltaReplayed),
             "codex_facts_cache_key_unrestored" => Some(Self::CodexFactsCacheKeyUnrestored),
             "codex_compaction_keeps_reasoning" => Some(Self::CodexCompactionKeepsReasoning),
             "codex_checkpoint_missing_no_fallback" => Some(Self::CodexCheckpointMissingNoFallback),
@@ -105,6 +107,7 @@ impl ColdResumeWireMutation {
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexStoreFalseKeepsContinuation => "codex_store_false_keeps_continuation",
             Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
+            Self::CodexResumedDeltaReplayed => "codex_resumed_delta_replayed",
             Self::CodexFactsCacheKeyUnrestored => "codex_facts_cache_key_unrestored",
             Self::CodexCompactionKeepsReasoning => "codex_compaction_keeps_reasoning",
             Self::CodexCheckpointMissingNoFallback => "codex_checkpoint_missing_no_fallback",
@@ -118,6 +121,7 @@ impl ColdResumeWireMutation {
         concat!(
             "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|",
             "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
+            "codex_resumed_delta_replayed|",
             "codex_facts_cache_key_unrestored|codex_compaction_keeps_reasoning|codex_checkpoint_missing_no_fallback|",
             "codex_checkpoint_missing_reuses_socket|pi_cache_state_unrestored|",
             "context_step_repeated|context_step_window_ignored|gates_preloaded_tools_unbound|",
@@ -181,6 +185,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
     nanocode_backend_codex::sim::mutate(match mutation {
         ColdResumeWireMutation::CodexContinuationUnrestored => {
             nanocode_backend_codex::sim::Mutation::ContinuationUnrestored
+        }
+        ColdResumeWireMutation::CodexResumedDeltaReplayed => {
+            nanocode_backend_codex::sim::Mutation::ResumedDeltaReplayed
         }
         ColdResumeWireMutation::CodexFactsCacheKeyUnrestored => {
             nanocode_backend_codex::sim::Mutation::FactsCacheKeyUnrestored
@@ -569,8 +576,12 @@ impl nanocode::FunctionHandler for SpilledTool {
     }
 }
 
+fn ledger_payload(seed: u64) -> String {
+    format!("spilled-ledger-{seed}-{}", "X".repeat(2048))
+}
+
 fn direct_tools(seed: u64) -> Tools {
-    let payload = format!("spilled-ledger-{seed}-{}", "X".repeat(2048));
+    let payload = ledger_payload(seed);
     Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -805,6 +816,7 @@ fn claude_runtime(
         .runner_management(false)
         .gates(facts)
         .tools(direct_tools(seed))
+        .workspace(std::env::temp_dir())
         .claude(harness)
         .build()
         .map_err(|e| format!("claude runtime: {e}"))
@@ -1200,17 +1212,19 @@ struct CodexMock {
     captured: Atom<Vec<Value>>,
     calls: AtomicU64,
     tool_on_call: AtomicU64,
+    hang: Option<(u64, Arc<Signal>)>,
     reject_next_previous_id: AtomicBool,
     compact_after_tool: AtomicBool,
     seed: u64,
 }
 
 impl CodexMock {
-    fn new(seed: u64, tool_on_call: u64) -> Arc<Self> {
+    fn new(seed: u64, tool_on_call: u64, hang: Option<(u64, Arc<Signal>)>) -> Arc<Self> {
         Arc::new(Self {
             captured: Atom::new(Vec::new()),
             calls: AtomicU64::new(0),
             tool_on_call: AtomicU64::new(tool_on_call),
+            hang,
             reject_next_previous_id: AtomicBool::new(false),
             compact_after_tool: AtomicBool::new(false),
             seed,
@@ -1253,6 +1267,12 @@ impl nanocode::http::Layer for CodexLayer {
                 ));
             }
             let call = self.0.calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Some((at, hung)) = &self.0.hang
+                && call == *at
+            {
+                hung.fire();
+                return std::future::pending().await;
+            }
             let id = format!("resp_crw_{}_{call}", self.0.seed);
             let compact_after_tool = self.0.compact_after_tool.swap(false, Ordering::AcqRel);
             let compacting = String::from_utf8_lossy(&body).contains(COMPACTION_TRIGGER);
@@ -1354,6 +1374,16 @@ async fn build_codex_agent(
         mock,
         stored,
     )?;
+    open_or_spawn_codex(seed, &runtime, session_id, fresh, stored).await
+}
+
+async fn open_or_spawn_codex(
+    seed: u64,
+    runtime: &Nanocode,
+    session_id: &str,
+    fresh: bool,
+    stored: bool,
+) -> Result<Agent, String> {
     let (agent, _events) = if fresh {
         runtime
             .spawn()
@@ -1430,7 +1460,7 @@ async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Re
     let mut digest = FNV_OFFSET;
     let session = format!("0190f5a2-7c1e-7000-8010-{seed:012x}");
     let gates = MeteredGates::new();
-    let mock = CodexMock::new(seed, 1);
+    let mock = CodexMock::new(seed, 1, None);
     let sentinel = format!("CODEX_PRE_COMPACT_SENTINEL_{seed}");
 
     let w1 = build_codex_agent(seed, &session, true, &gates, &mock, false).await?;
@@ -1633,11 +1663,78 @@ async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Re
     Ok(digest)
 }
 
+async fn check_codex_resumed_delta(
+    seed: u64,
+    stats: &mut ColdResumeWireStats,
+) -> Result<u64, String> {
+    let session = format!("0190f5a2-7c1e-7000-8012-{seed:012x}");
+    let gates = MeteredGates::new();
+    let hung = Arc::new(Signal::new());
+    let mock = CodexMock::new(seed, 1, Some((2, Arc::clone(&hung))));
+    let facts = open_gate_facts(&gates, codex_extract());
+    let runtime = codex_runtime(seed, true, Arc::clone(&facts), &mock, true)?;
+    let first = open_or_spawn_codex(seed, &runtime, &session, true, true).await?;
+    nanocode_sync::select! {
+        () = hung.wait() => {},
+        result = run_prompt(&first, "ledger", "read the ledger") => {
+            return Err(format!("codex ledger turn ended before the second call: {result:?}"));
+        },
+    }
+    facts.ack().await.map_err(|e| format!("ledger ack: {e}"))?;
+    let second = build_codex_agent(seed, &session, false, &gates, &mock, true).await?;
+    run_prompt(&second, "ledger", "read the ledger").await?;
+    run_prompt(&second, "next", "after restore").await?;
+    let bodies = mock.bodies();
+    let [_, interrupted, resumed, next] = bodies.as_slice() else {
+        return Err(format!(
+            "codex ledger restore expected 4 requests, got {}",
+            bodies.len()
+        ));
+    };
+    let output = &resumed["input"];
+    if resumed["store"] != true
+        || resumed["previous_response_id"] != format!("resp_crw_{seed}_1")
+        || output != &interrupted["input"]
+        || output.as_array().map(Vec::len) != Some(1)
+        || output[0]["type"] != "function_call_output"
+        || output[0]["call_id"] != format!("call_crw_{seed}_1")
+        || output[0]["output"] != ledger_payload(seed)
+    {
+        return Err(
+            "codex resumed request did not continue with just the ledger output".to_owned(),
+        );
+    }
+    if next["store"] != true || next["previous_response_id"] != format!("resp_crw_{seed}_3") {
+        return Err("codex next prompt did not continue the resumed response".to_owned());
+    }
+    let input = next["input"]
+        .as_array()
+        .ok_or("codex next prompt missing input")?;
+    if input.len() != 1
+        || input[0]["type"] != "message"
+        || input[0]["role"] != "user"
+        || input[0]["content"] != json!([{"type": "input_text", "text": "after restore"}])
+    {
+        let items: Vec<_> = input
+            .iter()
+            .map(|item| item.get("role").unwrap_or(&item["type"]))
+            .collect();
+        return Err(format!(
+            "codex after restore expected only the new prompt, got {}",
+            json!(items)
+        ));
+    }
+    stats.cold_resumes += 1;
+    stats.codex_stateful_checks += 1;
+    let digest = fnv(FNV_OFFSET, canonical_json(resumed).as_bytes());
+    Ok(fnv(digest, canonical_json(next).as_bytes()))
+}
+
 async fn check_codex_stateful(seed: u64, stats: &mut ColdResumeWireStats) -> Result<u64, String> {
     let mut digest = FNV_OFFSET;
     let session = format!("0190f5a2-7c1e-7000-8011-{seed:012x}");
     let gates = MeteredGates::new();
-    let mock = CodexMock::new(seed, 0);
+    let mock = CodexMock::new(seed, 0, None);
     let turn1_marker = format!("CODEX_STATEFUL_T1_{seed}");
 
     let w1 = build_codex_agent(seed, &session, true, &gates, &mock, true).await?;
@@ -2501,7 +2598,7 @@ async fn check_compaction_rejected(
 async fn check_inherited_compaction(seed: u64, codex: bool) -> Result<(), String> {
     let gates = MeteredGates::new();
     let claude = ClaudeMock::new(0, 0, format!("inherited-summary-{seed}"));
-    let openai = CodexMock::new(seed, 0);
+    let openai = CodexMock::new(seed, 0, None);
     let runtime = |fresh| {
         let extract = if codex {
             codex_extract()
@@ -2612,6 +2709,8 @@ fn run_seed(
                 digest = fnv(digest, &d2.to_le_bytes());
                 let d3 = check_codex_stateful(seed, &mut stats).await?;
                 digest = fnv(digest, &d3.to_le_bytes());
+                let delta = check_codex_resumed_delta(seed, &mut stats).await?;
+                digest = fnv(digest, &delta.to_le_bytes());
                 check_checkpoint_missing_reconnects()?;
                 let d4 = check_antigravity(seed, &mut stats).await?;
                 digest = fnv(digest, &d4.to_le_bytes());

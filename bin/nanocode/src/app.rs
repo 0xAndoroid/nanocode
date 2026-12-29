@@ -731,6 +731,7 @@ impl App {
                 }
             }
             metrics.wakeup();
+            self.name_settled_session();
             let now = Instant::now();
             if self.autoscroll_at.is_some_and(|at| at <= now) {
                 self.autoscroll_at = None;
@@ -990,6 +991,10 @@ impl App {
             Unseen::Done(_) => ProgramStatus::Done,
             Unseen::Failed(_) => ProgramStatus::Error,
         }
+    }
+
+    pub(crate) fn answering(&self) -> bool {
+        self.awaiting_terminal || self.animating()
     }
 
     fn animating(&self) -> bool {
@@ -1428,7 +1433,7 @@ impl App {
                 Redraw::Immediate
             }
             AppEvent::Title { session, update } => {
-                self.title_update(session, update);
+                self.title_update(&session, update);
                 Redraw::Immediate
             }
             AppEvent::AgentStopped { root, id, result } => {
@@ -1521,6 +1526,7 @@ impl App {
             .as_ref()
             .is_none_or(|agent| agent.session_id() != ready.agent.session_id())
         {
+            self.mapper.reset_usage();
             self.rewinds.clear();
             self.unseen = Unseen::Nothing;
             self.boundary = (ready.history.as_ref().is_none_or(Vec::is_empty)
@@ -1563,7 +1569,7 @@ impl App {
         self.turn = TurnState::Idle;
         self.awaiting_terminal = false;
         self.events = Some((self.generation, ready.events));
-        self.read_title(&ready.agent);
+        self.read_title(&ready.agent, ready.prompts.first());
         self.agent = Some(ready.agent);
         if let Some(side) = self.reload_side.take() {
             self.restore_side(side);
@@ -3780,6 +3786,7 @@ impl App {
         Ok(match self.route {
             _ if *family == self.model.family() => (self.route, self.model.clone()),
             Route::Tempo => (Route::Tempo, crate::host::on_harness(&self.model, family)),
+            Route::Offline => (Route::Offline, crate::host::on_harness(&self.model, family)),
             Route::Native | Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => (
                 Route::Native,
                 self.host.config.clients.default_model(Some(family))?,

@@ -352,6 +352,7 @@ impl Shell {
             in_subst: false,
             ignores: 0,
             program: false,
+            child_status: None,
             funcs: Rc::new(Default::default()),
             frames: Vec::new(),
             loops: 0,

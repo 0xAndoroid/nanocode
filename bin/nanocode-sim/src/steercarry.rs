@@ -39,7 +39,6 @@ const SIDE_QUESTION: &str = "SIDEQUESTION which ledger";
 const CUSTOM_MODEL: &str = "sim-custom";
 const LONG_RESULT: &str = "held ledger line ";
 const LONG_RESULT_REPEATS: usize = nanocode_backend_codex::client::session::TOOL_OUTPUT_TOKEN_LIMIT;
-const CONTINUED: &str = "\"previous_response_id\"";
 pub(crate) const HELD_IMAGE: &str = concat!(
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ",
     "AAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -83,6 +82,7 @@ pub enum CarryMutation {
     CodexSettingsUnrestored,
     CodexResultUntruncated,
     CodexFactsRoundUnreplayed,
+    CallBillingReplayed,
     CodexFoldedSettingsOverride,
     CodexFactsSteerReceiptsUnsupported,
     CodexFactsSteerUnwritten,
@@ -171,7 +171,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 99] = [
+    const ALL: &[Self] = &[
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -186,6 +186,7 @@ impl CarryMutation {
         Self::CodexSettingsUnrestored,
         Self::CodexResultUntruncated,
         Self::CodexFactsRoundUnreplayed,
+        Self::CallBillingReplayed,
         Self::CodexFoldedSettingsOverride,
         Self::CodexFactsSteerReceiptsUnsupported,
         Self::CodexFactsSteerUnwritten,
@@ -296,6 +297,7 @@ impl CarryMutation {
             Self::CodexSettingsUnrestored => "codex_settings_unrestored",
             Self::CodexResultUntruncated => "codex_result_untruncated",
             Self::CodexFactsRoundUnreplayed => "codex_facts_round_unreplayed",
+            Self::CallBillingReplayed => "call_billing_replayed",
             Self::CodexFoldedSettingsOverride => "codex_folded_settings_override",
             Self::CodexFactsSteerReceiptsUnsupported => "codex_facts_steer_receipts_unsupported",
             Self::CodexFactsSteerUnwritten => "codex_facts_steer_unwritten",
@@ -430,6 +432,7 @@ impl CarryMutation {
             | Self::CodexSettingsUnrestored
             | Self::CodexResultUntruncated
             | Self::CodexFactsRoundUnreplayed
+            | Self::CallBillingReplayed
             | Self::CodexFoldedSettingsOverride
             | Self::CodexFactsSteerReceiptsUnsupported
             | Self::CodexFactsSteerUnwritten
@@ -662,6 +665,7 @@ impl CarryMutation {
             Self::CodexFactsRoundUnreplayed => {
                 nanocode_backend_codex::sim::Mutation::FactsRoundUnreplayed
             }
+            Self::CallBillingReplayed => nanocode_backend_codex::sim::Mutation::CallBillingReplayed,
             Self::CodexFoldedSettingsOverride => {
                 nanocode_backend_codex::sim::Mutation::FoldedSettingsOverride
             }
@@ -839,16 +843,21 @@ struct Wire {
     long: AtomicBool,
     image: AtomicBool,
     unkeyed: AtomicU64,
+    dispatches: AtomicU64,
 }
 
 impl Wire {
     async fn reply(&self, body: &[u8]) -> Option<bool> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         let failing = self.failing.load(Ordering::Acquire);
+        let hanging = self.hang.swap(false, Ordering::AcqRel);
         self.bodies.update(|bodies| {
-            bodies.push((String::from_utf8_lossy(body).into_owned(), !failing));
+            bodies.push((
+                String::from_utf8_lossy(body).into_owned(),
+                !failing && !hanging,
+            ));
         });
-        if self.hang.swap(false, Ordering::AcqRel) {
+        if hanging {
             std::future::pending::<()>().await;
         }
         (!failing).then(|| self.script.update(VecDeque::pop_front).unwrap_or(false))
@@ -871,6 +880,7 @@ impl nanocode::FunctionHandler for Hold {
         _input: Value,
         context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        self.0.dispatches.fetch_add(1, Ordering::AcqRel);
         if context.effect_key().is_none() {
             self.0.unkeyed.fetch_add(1, Ordering::AcqRel);
         }
@@ -1543,11 +1553,18 @@ async fn lifecycle(case: &Case, wire: &Arc<Wire>, media: &Media) -> Result<(), S
         store,
         None,
         false,
-        false,
+        case.store == Store::StoredCodex,
         None,
         Some(Arc::clone(&facts)),
     )?;
-    let agent = open(&runtime, case.backend, true, false, None).await?;
+    let agent = open(
+        &runtime,
+        case.backend,
+        true,
+        case.store == Store::StoredCodex,
+        None,
+    )
+    .await?;
     wire.plan(&[false]);
     match agent
         .route_prompt_request(PromptRequest::new("OTHERTURN routed").request_id(ROUTED_REQUEST))
@@ -1679,6 +1696,7 @@ async fn carry_turn(
         | CarryMutation::CodexSettingsUnrestored
         | CarryMutation::CodexResultUntruncated
         | CarryMutation::CodexFactsRoundUnreplayed
+        | CarryMutation::CallBillingReplayed
         | CarryMutation::CodexFoldedSettingsOverride
         | CarryMutation::CodexFactsSteerReceiptsUnsupported
         | CarryMutation::CodexFactsSteerUnwritten
@@ -1765,29 +1783,50 @@ async fn plain_turn(agent: &nanocode::Agent, wire: &Wire) -> Result<(), String> 
         .map_err(|error| format!("other turn result: {error}"))
 }
 
-async fn steer_inputs(store: &impl nanocode_durability_core::StateStore) -> Result<usize, String> {
-    let logs = nanocode_durability_core::StateStore::facts(store)
-        .ok_or("a facts-only store serves no fact logs")?;
-    let replay = logs
+async fn check_steer_inputs(
+    facts: &nanocode_gates::GateFacts,
+    turn: &str,
+    pending: bool,
+    placed: bool,
+) -> Result<(), String> {
+    use nanocode_durability_core::{Fact, FactLogs, InputKind, Value, pending_after};
+
+    let replay = facts
         .scoped(SESSION, true)
         .replay()
         .await
         .map_err(|error| format!("steer facts unreadable: {error}"))?;
-    Ok(replay
-        .facts
-        .iter()
-        .filter(|(_, fact)| match fact {
-            nanocode_durability_core::Fact::Input(input) => {
-                input.kind
-                    == nanocode_durability_core::InputKind::Steer {
-                        message_id: Some(STEER_ID.to_owned()),
-                    }
-                    && !matches!(&input.metadata, nanocode_durability_core::Value::Inline(meta)
-                        if nanocode_durability_core::pending_after(meta).is_some())
-            }
-            _ => false,
-        })
-        .count())
+    let kind = InputKind::Steer {
+        message_id: Some(STEER_ID.to_owned()),
+    };
+    let mut counts = (0, 0);
+    for (_, fact) in &replay.facts {
+        let Fact::Input(input) = fact else { continue };
+        if input.kind != kind {
+            continue;
+        }
+        if input.turn != turn {
+            return Err(format!(
+                "a steer survived in {}, expected {turn}",
+                input.turn
+            ));
+        }
+        let Value::Inline(metadata) = &input.metadata else {
+            return Err("missing inline steer metadata".to_owned());
+        };
+        if pending_after(metadata).is_some() {
+            counts.0 += 1;
+        } else {
+            counts.1 += 1;
+        }
+    }
+    let expected = (usize::from(pending), usize::from(placed));
+    if counts != expected {
+        return Err(format!(
+            "{turn} held {counts:?} pending and placed steer inputs, expected {expected:?}"
+        ));
+    }
+    Ok(())
 }
 
 async fn read(store: &SessionStore) -> Result<Option<bool>, String> {
@@ -1813,11 +1852,12 @@ enum Store {
     PrunedKv,
     FactsGated,
     FactsExplicit,
+    StoredCodex,
 }
 
 impl Store {
     const fn facts_only(self) -> bool {
-        self.compacts()
+        self.compacts() || matches!(self, Self::StoredCodex)
     }
 
     const fn compacts(self) -> bool {
@@ -2011,12 +2051,13 @@ impl Media {
         }
     }
 
-    fn extract(&self) -> Arc<dyn nanocode_gates::Extract> {
+    fn extract(&self, store: Store) -> Arc<dyn nanocode_gates::Extract> {
         let tools = vec!["python".to_owned()];
         match self.backend {
             Backend::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools)),
             Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-                false, tools,
+                store == Store::StoredCodex,
+                tools,
             )),
             Backend::Gemini => {
                 Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(tools))
@@ -2028,7 +2069,7 @@ impl Media {
         let opened = self.open(store).await?;
         if let Some(facts) = &opened.1 {
             facts
-                .bind(SESSION, &self.extract())
+                .bind(SESSION, &self.extract(store))
                 .map_err(|error| format!("bind the session's extractor: {error}"))?;
         }
         Ok(opened)
@@ -2036,7 +2077,7 @@ impl Media {
 
     async fn open(&self, store: Store) -> Result<Opened, String> {
         match store {
-            Store::FactsGated | Store::FactsExplicit => {
+            Store::FactsGated | Store::FactsExplicit | Store::StoredCodex => {
                 let facts = Arc::new(nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
                     store: Arc::clone(&self.gates) as nanocode_gates::SharedGates,
                     policy: nanocode_gates::Policy {
@@ -2081,7 +2122,6 @@ struct Run {
 struct Seen {
     stage: Atom<Stage>,
     first_read: Atom<Option<Option<bool>>>,
-    written: Atom<usize>,
     refused: Atom<Option<String>>,
     explicit_from: Atom<Option<usize>>,
 }
@@ -2101,7 +2141,7 @@ async fn epoch_work(
         store.clone(),
         None,
         !case.store.facts_only(),
-        false,
+        case.store == Store::StoredCodex,
         None,
         gated.clone(),
     )?;
@@ -2120,7 +2160,7 @@ async fn epoch_work(
         &runtime,
         case.backend,
         at == Stage::Fresh || case.store.facts_only(),
-        false,
+        case.store == Store::StoredCodex,
         reopened.then_some(OPEN_THINKING),
     )
     .await?;
@@ -2129,27 +2169,27 @@ async fn epoch_work(
             .steer_receipt(STEER_ID.to_owned(), Prompt::new(STEER_TEXT))
             .await
             .map_err(|error| format!("steer_receipt: {error}"))?;
-        let held = match &gated {
-            Some(facts) => {
-                steer_inputs(&nanocode_gates::GateStateStore::new(Arc::clone(facts))).await?
-            }
-            None => 0,
-        };
-        let written = *seen.written.get();
-        let carried = written == 0 && at == Stage::Carrying && case.crash == Crash::WhileHolding;
-        if held != usize::from(carried) {
-            return Err(format!(
-                "after compaction the gate log held the steer {held} times (written {written}, carried {carried})"
-            ));
+        let carried = case.first == First::Unread && case.crash == Crash::WhileHolding;
+        if case.store.compacts() {
+            let facts = gated
+                .as_ref()
+                .ok_or("missing gate facts after compaction")?;
+            check_steer_inputs(
+                facts,
+                NEXT_REQUEST,
+                carried && case.backend == Backend::Gemini,
+                carried,
+            )
+            .await?;
         }
-        let held = written + held;
-        let expected = match held {
-            0 => nanocode::SteerReceiptStatus::Absent,
-            _ => nanocode::SteerReceiptStatus::Accepted,
+        let expected = if case.first != First::Unread || carried {
+            nanocode::SteerReceiptStatus::Accepted
+        } else {
+            nanocode::SteerReceiptStatus::Absent
         };
         if receipt != expected {
             return Err(format!(
-                "a reopened facts-only session answered {receipt:?} for a steer its log holds {held} times"
+                "a reopened facts-only session answered {receipt:?} for the steer, expected {expected:?}"
             ));
         }
     }
@@ -2174,10 +2214,15 @@ async fn epoch_work(
                 cancelled_gate(&*media.gates, expected).await?;
             }
             if case.backend == Backend::Codex && case.first == First::Read {
-                codex::check(facts, wire).await?;
+                codex::check(facts, wire, case.store == Store::StoredCodex).await?;
             }
-            seen.written
-                .set(steer_inputs(&nanocode_gates::GateStateStore::new(Arc::clone(facts))).await?);
+            check_steer_inputs(
+                facts,
+                FIRST_REQUEST,
+                case.backend != Backend::Gemini || case.first != First::Unread,
+                case.first != First::Unread,
+            )
+            .await?;
         }
         seen.first_read.set(Some(read(&store).await?));
         seen.stage.set(Stage::BetweenTurns);
@@ -2185,7 +2230,7 @@ async fn epoch_work(
             return Ok(());
         }
     }
-    if false && *seen.stage.get() == Stage::BetweenTurns {
+    if case.store == Store::StoredCodex && *seen.stage.get() == Stage::BetweenTurns {
         wire.plan(&[false]);
         agent
             .side_question(SIDE_QUESTION)
@@ -2287,7 +2332,6 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     let seen = Seen {
         stage: Atom::new(Stage::Fresh),
         first_read: Atom::new(None),
-        written: Atom::new(0),
         refused: Atom::new(None),
         explicit_from: Atom::new(None),
     };
@@ -2436,6 +2480,24 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         }
     }
     if case.store.facts_only() {
+        if case.backend == Backend::Claude && case.first == First::Read {
+            let expected = 1 + u64::from(case.crash == Crash::WhileHolding);
+            let dispatched = wire.dispatches.load(Ordering::Acquire);
+            if dispatched != expected {
+                run.wrong.push(format!(
+                    "Claude dispatched {TOOL} {dispatched} times for {expected} calls"
+                ));
+            }
+            if wire.bodies.read(|bodies| {
+                bodies
+                    .iter()
+                    .any(|(body, _)| body.contains(FACTS_TURN) && body.contains(STEER_MARK))
+            }) {
+                run.wrong.push(
+                    "Claude carried a read steer into a new turn after compaction".to_owned(),
+                );
+            }
+        }
         let ends = case.backend.ends_prompt();
         let marks = [
             STEER_MARK.to_owned(),
@@ -2499,29 +2561,10 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 pair[1].0, pair[0].0
             ));
         }
-        let side = wire.bodies.read(|bodies| {
-            bodies
-                .iter()
-                .filter(|(body, _)| body.contains(SIDE_QUESTION) && body.contains(CONTINUED))
-                .count()
-        });
-        if side > 0 {
-            run.wrong.push(format!(
-                "{side} side questions of a stored facts-only session continued its main response"
-            ));
-        }
-        let restarted = wire.bodies.read(|bodies| {
-            bodies
-                .iter()
-                .filter(|(body, _)| !body.contains(SIDE_QUESTION))
-                .skip(1)
-                .filter(|(body, _)| !body.contains(CONTINUED))
-                .count()
-        });
-        if false && case.first == First::Read && restarted > 0 {
-            run.wrong.push(format!(
-                "{restarted} requests of a stored facts-only session sent its whole history instead of continuing"
-            ));
+        if case.store == Store::StoredCodex
+            && let Err(error) = wire.bodies.read(|bodies| check_continuation(bodies))
+        {
+            run.wrong.push(error);
         }
         let opened = seen.explicit_from.get().unwrap_or(usize::MAX);
         let summary =
@@ -2647,6 +2690,51 @@ struct Outcome {
     wrong: Option<String>,
 }
 
+fn check_continuation(bodies: &[(String, bool)]) -> Result<(), String> {
+    let mut previous = None;
+    let mut side = 0;
+    for (index, (body, answered)) in bodies.iter().enumerate() {
+        let request: Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
+        let actual = request.get("previous_response_id");
+        if body.contains(SIDE_QUESTION) {
+            side += 1;
+            if actual.is_some() {
+                return Err("a side question continued the main Codex response".to_owned());
+            }
+        } else {
+            if actual != previous.as_ref() {
+                return Err(format!(
+                    "Codex request {index} continued {actual:?}, expected {previous:?}"
+                ));
+            }
+            if *answered {
+                previous = Some(Value::String(format!("resp_carry{}", index + 1)));
+            }
+        }
+    }
+    if side != 1 {
+        return Err(format!("expected one Codex side question, saw {side}"));
+    }
+    Ok(())
+}
+
+fn check_codex_envelope() -> Result<(), String> {
+    use nanocode_gates::Extract;
+    let extract = nanocode_backend_codex::durability::CodexExtract::new(true, Vec::new());
+    let response = json!({"id":"resp_carry", "model":CUSTOM_MODEL, "status":"completed",
+        "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}, "output":[]});
+    let raw = serde_json::value::to_raw_value(&response).map_err(|e| e.to_string())?;
+    let blocks = extract.blocks(&raw)?.blocks;
+    let actual: Value =
+        serde_json::from_str(extract.response(&blocks)?.get()).map_err(|e| e.to_string())?;
+    if actual != response {
+        return Err(format!(
+            "the Codex gate log changed the response envelope: {actual}"
+        ));
+    }
+    Ok(())
+}
+
 fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     nanocode_durability::sim::mutate(mutation.durability());
     nanocode::claude::sim::mutate(mutation.claude());
@@ -2664,6 +2752,11 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    if nanocode_gatelog::formats::codex_turns_written()
+        && let Err(error) = check_codex_envelope()
+    {
+        wrong.push(error);
+    }
     let mut cases = Vec::new();
     for backend in BACKENDS {
         for first in FIRSTS {
@@ -2718,6 +2811,13 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
             store: Store::FactsExplicit,
         });
     }
+    cases.push(Case {
+        batch: false,
+        backend: Backend::Codex,
+        first: First::Read,
+        crash: Crash::BetweenTurns,
+        store: Store::StoredCodex,
+    });
     for case in &cases {
         let (run, calls) = simulate_case(seed, case, mutation);
         stats.cases += 1;
@@ -2838,7 +2938,11 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     if mutation == CarryMutation::ClaudeFoldedDateRefreshed {
         nanocode::claude::sim::mutate(mutation.claude());
     }
+    if mutation == CarryMutation::CallBillingReplayed {
+        nanocode_backend_codex::sim::mutate(mutation.codex());
+    }
     let gatetools = crate::gatetools::check(seed);
+    nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     match gatetools {
         Ok(calls) => {
@@ -2901,8 +3005,14 @@ pub fn judge(
     })
 }
 
-pub fn replay(seed: u64, mutation: CarryMutation) -> String {
+pub fn replay(seed: u64, mutation: CarryMutation, gatelog: bool) -> String {
     let mut command = format!("nanocode-sim --scenario steer_carry --seed {seed}");
+    if gatelog {
+        command.push_str(" --policy gatelog");
+    }
+    if nanocode_gatelog::formats::codex_turns_written() {
+        command.push_str(" --codex-turns");
+    }
     if mutation != CarryMutation::None {
         command.push_str(" --mutation ");
         command.push_str(mutation.name());

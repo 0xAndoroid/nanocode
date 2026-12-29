@@ -717,6 +717,7 @@ dependencies = [
  "nanocode-compression",
  "nanocode-computer",
  "nanocode-computer-repl",
+ "nanocode-digest",
  "nanocode-embed",
  "nanocode-executor",
  "nanocode-home",

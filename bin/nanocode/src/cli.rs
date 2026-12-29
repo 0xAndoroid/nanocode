@@ -690,6 +690,12 @@ const ESCALATION: Group = Group::named(
     ],
 );
 
+const EXEC_AUTH: Group = Group::new(&[
+    Argument::value("auth_home", "DIR", Parser::Path)
+        .long("auth-home")
+        .help("Use the subscription logins and refresh state in this absolute directory while keeping sessions in --home (native Codex and Claude models only)"),
+]);
+
 const EXEC_OUTPUT: Group = Group::named(
     "ExecOutputArgs",
     &[Argument::flag("json")
@@ -1133,7 +1139,7 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             .about(
                 "Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr",
             )
-            .groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
+            .groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_AUTH, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
         arguments::Command::new("models")
             .about("List models per harness with thinking levels and speed tiers")
             .groups(&[Group::new(&[Argument::flag("all")
@@ -1270,6 +1276,7 @@ pub struct SessionArgs {
     pub name: Option<String>,
     pub ephemeral: bool,
     pub home: Option<PathBuf>,
+    pub auth_home: Option<PathBuf>,
     pub no_mouse: bool,
     pub no_alt_screen: bool,
     pub vim: bool,
@@ -1364,6 +1371,7 @@ impl SessionArgs {
             name: matches.text("name"),
             ephemeral: matches.flag("ephemeral"),
             home: matches.path("home"),
+            auth_home: matches.path("auth_home"),
             no_mouse: matches.flag("no_mouse"),
             no_alt_screen: matches.flag("no_alt_screen"),
             vim: matches.flag("vim"),
@@ -1420,6 +1428,7 @@ impl SessionArgs {
             name: self.name.or(root.name),
             ephemeral: self.ephemeral || root.ephemeral,
             home: self.home.or(root.home),
+            auth_home: self.auth_home.or(root.auth_home),
             no_mouse: self.no_mouse || root.no_mouse,
             no_alt_screen: self.no_alt_screen || root.no_alt_screen,
             vim: self.vim || root.vim,

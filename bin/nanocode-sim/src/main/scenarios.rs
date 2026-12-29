@@ -51,6 +51,7 @@ scenarios! {
     "host_interrupt" => HostInterrupt,
     "steer_carry" => SteerCarry,
     "antigravity_durable" => AntigravityDurable,
+    "event_cursor" => EventCursor,
     "inbox_stress" => InboxStress,
     #[cfg(unix)]
     "capture" => Capture,
@@ -84,6 +85,7 @@ scenarios! {
     "durable" => Durable,
     "scale" => Scale,
     "hand_auto" => HandAuto,
+    "naming" => Naming,
     "nested_meta" => NestedMeta,
     "gc_unwind" => GcUnwind,
     "interp_drop" => InterpDrop,

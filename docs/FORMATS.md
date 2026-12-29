@@ -148,10 +148,36 @@ See commit message for the full field list.
 All carry serde(default) so existing facts deserialise unchanged.
 Writers populate them in a follow-up change.
 
+## Gate log event cursors
+
+GateLog::page returns the events a session's gate log holds. GateLog::record numbers the events a host publishes.
+Both use one numbering, so a client resumes from the last seq it read on either path.
+
+- A logged event's seq is its gate log entry's position times 2^18 (EVENT_SLOTS), plus its slot in that entry.
+  The position counts every entry the session logged.
+- page(after) returns every logged event past after, in seq order. A logged event keeps its seq across turns, reopens and compactions.
+- record gives a logged event the seq that page returns. It publishes logged events in log order.
+  An event that outruns its entry waits for it. The log supplies an event that a later one would pass.
+- Any other published event (a delta, a lifecycle notice, a tool call inside a Code Mode cell) takes a seq between two logged events.
+  page never returns it. A client that resumes from it reads every logged event after it.
+  A nested Code Mode call reaches page with its cell's result, under a seq of its own.
+- The gap after an entry holds 65,535 such events. Later ones take seq 0, which names no position.
+
+A compaction removes the events before it. The open turn's inputs stay, under their old seqs, and the compaction's own model call follows them.
+A cursor from before the compaction still works: page returns what the log holds after it.
+GateLog::compacted_through returns the highest removed seq, or 0. A client whose cursor is below it reloads the session's state.
+
+A crash loses the events of entries that no gate held. The rerun reuses their seqs, so a host that restarts after a crash sends its clients back to compacted_through or 0.
+Cursors that builds before this numbering returned name no position in it. Their clients start from 0.
+
+A compaction gate stores the position it continues from as an Id value, events:<count>, and an input it carries stores its seq in the frame's existing first field.
+Both fit gatelog 1: no writer used the Id kind before, every fold ignores it, and v1.0.0 opens, runs and compacts such a session.
+The mutations gates_event_anchor_dropped, gates_events_renumbered, gates_events_placed_written and published_unplaced break the numbering, and nanocode-sim's event_cursor catches each.
+
 ## ContextNotice and RunConfig event formats (unreleased)
 
 - The gate log context.notice event (context_notice 1, crates/runtime/agent/src/gate_log.rs): a Marker::ContextNotice fact that carries the role, text and optional after_model_call_index of a context notice the agent runtime injected into the conversation. The gate log emits it as a context.notice agent event. Writers emit it only once context_notice names a released build; it is unwritten by default.
-- The gate log run.started configuration event (run_config 1, crates/runtime/agent/src/gate_log.rs): a Marker::RunConfig fact that records the model, orchestration, transport, effort and websocket_url of a turn when it starts. The gate log emits it as a run.started agent event. Writers emit it only once run_config names a released build; it is unwritten by default.
+- The gate log run.started configuration event (run_config 1, crates/runtime/agent/src/gate_log.rs): a Marker::RunConfig fact that records the model, orchestration, transport, effort and websocket_url of a turn when it starts. No gate entry holds it yet, so the event page leaves it out. Writers emit it only once run_config names a released build; it is unwritten by default.
 
 
 ## Session record families

@@ -249,6 +249,7 @@ async fn run_live_turn(
     media: &Media,
     first_ms: u64,
     second_ms: u64,
+    limit: Option<u64>,
 ) -> Result<Vec<AgentEvent>, String> {
     let sender = TelemetrySender::new(ReplyPlan::ToolThenText {
         first_ms,
@@ -278,6 +279,10 @@ async fn run_live_turn(
         .build()
         .await
         .map_err(|error| format!("open: {error}"))?;
+    agent
+        .set_auto_compact_token_limit(limit)
+        .await
+        .map_err(|error| format!("set compact limit: {error}"))?;
     let mut turn_spans = TurnSpans::default();
     let handle = agent
         .prompt(PromptRequest::new(PROMPT).request_id("antigravity-telemetry"))
@@ -342,6 +347,32 @@ async fn run_failed_call(media: &Media, delay_ms: u64) -> Result<(), String> {
         .map_err(|error| format!("shutdown failed-call agent: {error}"))?;
     if outcome.is_ok() {
         return Err("expected failed Antigravity call to return an error".to_owned());
+    }
+    Ok(())
+}
+
+fn check_context_windows(events: &[AgentEvent], limit: Option<u64>) -> Result<(), String> {
+    let profile = nanocode_backend_antigravity::Profile::for_model(MODEL);
+    let window = nanocode_agent_core::events::ModelCallContextWindow {
+        tokens: profile.context_window,
+        auto_compact_token_limit: Some(limit.unwrap_or(profile.compaction_limit)),
+    };
+    let mut starts = 0;
+    for event in events {
+        let actual = event
+            .model_call_context_window()
+            .map_err(|error| format!("decode call context window: {error}"))?;
+        let started = event.kind == AgentEventKind::ModelCallStarted;
+        starts += usize::from(started);
+        if actual != started.then_some(window) {
+            return Err(format!(
+                "antigravity_model_call_context_window_missing: {:?} reported {actual:?}, window {window:?}",
+                event.kind
+            ));
+        }
+    }
+    if starts != 2 {
+        return Err(format!("expected 2 ModelCallStarted events, got {starts}"));
     }
     Ok(())
 }
@@ -530,6 +561,10 @@ fn check_failed_spans(spans: &[RecordedSpan], delay_ms: u64) -> Result<(), Strin
 
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     let mut rng = Rng::derive(seed, "antigravity telemetry");
+    let profile = nanocode_backend_antigravity::Profile::for_model(MODEL);
+    let limit = seed
+        .is_multiple_of(2)
+        .then_some(profile.compaction_limit / 2);
     let first_ms = DELAY_MIN_MS + rng.below(DELAY_RANGE_MS);
     let second_ms = DELAY_MIN_MS + rng.below(DELAY_RANGE_MS);
     let fail_ms = DELAY_MIN_MS + rng.below(DELAY_RANGE_MS);
@@ -545,13 +580,16 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
             seed,
             &clock,
             "antigravity telemetry live",
-            run_live_turn(&media, first_ms, second_ms),
+            run_live_turn(&media, first_ms, second_ms, limit),
         )
     });
     match (ended, result) {
         (Ended::Finished, Some(Ok(events))) => {
             calls += 2;
             if let Err(error) = check_live_spans(&events, &spans, first_ms, second_ms) {
+                wrong.push(error);
+            }
+            if let Err(error) = check_context_windows(&events, limit) {
                 wrong.push(error);
             }
         }

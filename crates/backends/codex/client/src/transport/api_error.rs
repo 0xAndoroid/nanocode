@@ -2,6 +2,7 @@ use super::{RetryAfter, RetryReceipt};
 use std::collections::HashMap;
 
 use nanocode_http::layer::retry;
+use nanocode_types::events::RunFailureKind;
 use serde::Deserialize;
 
 pub(super) fn retryable_api_error(event: &str) -> Option<(&'static str, Option<RetryAfter>)> {
@@ -90,6 +91,79 @@ pub(super) fn api_error_code_message(event: &str) -> Option<(String, String)> {
         .or(event.detail.as_deref())?
         .to_owned();
     Some((code, message))
+}
+
+pub(super) fn failure(
+    event: &str,
+    status: Option<u16>,
+) -> (RunFailureKind, Option<std::time::Duration>) {
+    use serde_json::Value;
+    let fallback = status.map_or(RunFailureKind::Provider, RunFailureKind::from_http_status);
+    let Ok(event) = serde_json::from_str::<Value>(event) else {
+        return (fallback, None);
+    };
+    let details = [&event["error"], &event["response"]["error"]];
+    let limit = details.into_iter().chain([&event]).find(|detail| {
+        ["code", "type"]
+            .into_iter()
+            .any(|key| detail[key].as_str().is_some_and(is_usage_limit))
+    });
+    if let Some(detail) = limit
+        && !crate::sim::mutated(crate::sim::Mutation::UsageLimitUnclassified)
+    {
+        let reset = limit_reset(detail).or_else(|| limit_reset(&event));
+        return (RunFailureKind::UsageLimit, reset);
+    }
+    if status.is_some() {
+        return (fallback, None);
+    }
+    let error = details
+        .into_iter()
+        .find(|detail| detail.is_object())
+        .unwrap_or(&Value::Null);
+    let code = [&event["code"], &error["code"], &error["type"]]
+        .into_iter()
+        .find_map(Value::as_str);
+    let kind = match code {
+        Some("rate_limit_exceeded" | "turn_rate_limit_exceeded") => RunFailureKind::RateLimit,
+        Some(
+            "server_is_overloaded"
+            | "slow_down"
+            | "policy_capacity_unavailable"
+            | "server_error"
+            | "websocket_connection_limit_reached",
+        ) => RunFailureKind::ServiceUnavailable,
+        Some("context_length_exceeded") => RunFailureKind::ContextWindowExceeded,
+        Some("invalid_api_key" | "authentication_error") => RunFailureKind::Auth,
+        Some("invalid_request_error") => RunFailureKind::RequestRejected,
+        _ => [&event["status"], &event["status_code"]]
+            .into_iter()
+            .find_map(Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok())
+            .map_or(RunFailureKind::Provider, RunFailureKind::from_http_status),
+    };
+    (kind, None)
+}
+
+fn limit_reset(detail: &serde_json::Value) -> Option<std::time::Duration> {
+    let millis = |field: &str| detail[field].as_u64()?.checked_mul(1_000);
+    let now = nanocode_platform::unix_millis();
+    millis("resets_in_seconds")
+        .filter(|delay| now.checked_add(*delay).is_some())
+        .or_else(|| millis("resets_at")?.checked_sub(now))
+        .map(std::time::Duration::from_millis)
+}
+
+fn is_usage_limit(code: &str) -> bool {
+    matches!(
+        code,
+        "usage_limit_reached"
+            | "insufficient_quota"
+            | "credit_balance_exhausted"
+            | "api_key_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "organization_spend_limit_exceeded"
+    )
 }
 
 pub(super) fn api_error_status(event: &str) -> Option<u16> {
@@ -194,13 +268,7 @@ pub(super) fn is_terminal_response_failure(code: &str) -> bool {
     matches!(
         code,
         "context_length_exceeded"
-            | "insufficient_quota"
             | "usage_not_included"
-            | "usage_limit_reached"
-            | "credit_balance_exhausted"
-            | "api_key_spend_limit_exceeded"
-            | "project_spend_limit_exceeded"
-            | "organization_spend_limit_exceeded"
             | "flex_unavailable"
             | "content_policy_violation"
             | "inference_hook_denied"
@@ -213,7 +281,7 @@ pub(super) fn is_terminal_response_failure(code: &str) -> bool {
             | "misalignment_policy_violation"
             | "invalid_prompt"
             | "bio_policy"
-    )
+    ) || is_usage_limit(code)
 }
 
 pub(super) fn api_error_is_terminal(event: &str) -> bool {

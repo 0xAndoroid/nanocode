@@ -40,13 +40,12 @@ impl PersistentTurnBudget {
 }
 
 pub(crate) fn prefixed_model_id(prefix: Option<&str>, model: Model) -> Cow<'static, str> {
-    let name = match model {
-        Model::Glm53 => "glm-5.3",
-        _ => model.as_str(),
-    };
-    match prefix {
-        Some(prefix) => Cow::Owned(format!("{prefix}/{name}")),
-        None => Cow::Borrowed(model.as_str()),
+    match (prefix, model) {
+        (Some(prefix), Model::Glm53) => Cow::Owned(format!("{prefix}/glm-5.3")),
+        (Some(prefix), Model::DaybreakBlue) => Cow::Owned(format!("{prefix}/gpt-6-sol")),
+        (Some(prefix), _) => Cow::Owned(format!("{prefix}/{}", model.as_str())),
+        (None, Model::DaybreakBlue) => Cow::Borrowed("gpt-6-sol"),
+        (None, _) => Cow::Borrowed(model.as_str()),
     }
 }
 
@@ -339,6 +338,11 @@ impl ModelConfig {
             .find(|(configured, _)| *configured == model)
             .map(|(_, program)| *program)
             .or(self.cyber_access_program)
+            .or(match model {
+                Model::DaybreakBlue => Some(CyberAccessProgram::DaybreakBlue),
+                Model::DaybreakRed => Some(CyberAccessProgram::DaybreakRed),
+                _ => None,
+            })
     }
 
     #[must_use]
@@ -383,7 +387,7 @@ impl ModelConfig {
             Model::Astra | Model::Terra => ASTRA_SYSTEM_PROMPT,
             Model::Glm53 | Model::Kimi | Model::Mimo => GLM_SYSTEM_PROMPT,
             Model::Custom(_) => UNKNOWN_MODEL_SYSTEM_PROMPT,
-            Model::Sol | Model::DaybreakBlue => SOL_SYSTEM_PROMPT,
+            Model::Sol | Model::DaybreakBlue | Model::DaybreakRed => SOL_SYSTEM_PROMPT,
             Model::Sol60 => SOL_6_SYSTEM_PROMPT,
             Model::Luna => LUNA_SYSTEM_PROMPT,
             _ => ASTRA_SYSTEM_PROMPT,

@@ -111,14 +111,16 @@ pub(super) fn prepare<'a>(
                 )
             }
         };
+        clients.check_auth_model(route, &model)?;
         if let Some(gateway) = &gateway
             && route == host::Route::Native
         {
             gateway.check(&model)?;
         }
-        let resolved_auth = resolve_auth(args, &home, &model, route, gateway.as_ref())?;
+        let auth_home = args.auth_home.as_deref().unwrap_or(&home);
+        let resolved_auth = resolve_auth(args, auth_home, &model, route, gateway.as_ref())?;
         let mut clients = clients;
-        let (embed, google_override) = auth_mode::apply(resolved_auth, &home, clients.embed)?;
+        let (embed, google_override) = auth_mode::apply(resolved_auth, auth_home, clients.embed)?;
         clients.embed = embed;
         let defaulted = requested_model.is_none()
             && requested_harness.is_none()
@@ -148,6 +150,12 @@ pub(super) fn prepare<'a>(
         model
             .capabilities(nanocode::ModelTransport::Native)
             .check_service_tier(tier)?;
+        let clients = if route == host::Route::Offline {
+            let server = crate::offline::ensure_ready(notify).await?;
+            clients.offline(server)
+        } else {
+            clients
+        };
         let (store, gates) = if args.ephemeral {
             (None, None)
         } else {
@@ -171,7 +179,10 @@ pub(super) fn prepare<'a>(
             session_context,
             store,
             gates,
-            subagents: match (args.no_subagents, args.subagents) {
+            subagents: match (
+                args.no_subagents,
+                args.subagents || route == host::Route::Offline,
+            ) {
                 (true, _) => host::Subagents::Off,
                 (false, false) => host::Subagents::NativeModels,
                 (false, true) => host::Subagents::AllModels,
@@ -193,7 +204,11 @@ pub(super) fn prepare<'a>(
                 .transpose()
                 .map_err(|error| format!("--max-output-tokens: {error}"))?,
             compact_instructions: args.compact_instructions,
-            codex_direct: args.codex_orchestration == Some(cli::CodexOrchestrationArg::Direct),
+            codex_direct: match args.codex_orchestration {
+                Some(cli::CodexOrchestrationArg::Direct) => true,
+                Some(cli::CodexOrchestrationArg::CodeMode) => false,
+                None => route == host::Route::Offline,
+            },
             direct_tools: args
                 .direct_tools
                 .iter()
@@ -211,7 +226,13 @@ pub(super) fn prepare<'a>(
                 .map_err(|error| format!("--tool-output-token-limit: {error}"))?,
             lean_tool_arguments: args.lean_tool_arguments,
             working_state: working_state_policy(args)?,
-            hedge: hedge_policy(args)?,
+            hedge: {
+                let mut policy = hedge_policy(args)?;
+                if route == host::Route::Offline && args.hedge_cap_percent.is_none() {
+                    policy.cap_percent = 0;
+                }
+                policy
+            },
         };
         let host = nanocode_trace::Instrument::instrument(
             Host::build(config, &model, thinking),

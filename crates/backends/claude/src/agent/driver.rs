@@ -150,6 +150,7 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
         });
         if let Err(error) = &result {
             payload["reason_code"] = json!(error.failure_reason());
+            payload["failure"] = json!(run_failure(error));
         }
         state.emit(&request.events, kind, payload);
         return Ok(AdmittedTurn {

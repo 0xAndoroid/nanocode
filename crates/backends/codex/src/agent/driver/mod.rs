@@ -15,6 +15,7 @@ use control::{
     TurnDefaults, begin_shutdown, cancel_queued_turn, handle_idle_command, model_change_locked,
     queued_execution_operation, queued_prompt, spawn_summary,
 };
+use nanocode_agent_config::configuration::run_failure;
 use nanocode_agent_core::{
     CompactionRefusal,
     backend::TurnBegun,
@@ -1773,6 +1774,12 @@ impl AgentDriver {
                     }
                 }
             };
+            let committed_failure = match &outcome {
+                Err(error) if terminal_failure_committed && execution_operation.is_some() => {
+                    Some(run_failure(error))
+                }
+                _ => None,
+            };
             let outcome = match outcome {
                 Err(NanocodeError::TurnStopped) => Err(NanocodeError::TurnStopped),
                 outcome => {
@@ -1796,7 +1803,8 @@ impl AgentDriver {
                 Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped) => "cancelled",
                 Err(_) => "failed",
             };
-            let emitted = model.emit_terminal_with_error(terminal, outcome.as_ref().err());
+            let emitted =
+                model.emit_terminal_with_error(terminal, outcome.as_ref().err(), committed_failure);
             let outcome = match outcome {
                 Err(error)
                     if matches!(

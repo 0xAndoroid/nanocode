@@ -191,6 +191,19 @@ pub(super) fn verify_boundaries(seed: u64) -> Result<(), String> {
         let mixed = vec![input(NEXT_ID, InputKind::Prompt), start()];
         check("mixed inputs", &pinned, MAIN_ID, mixed, 0).await?;
         check("mixed running", &pinned, NEXT_ID, vec![start()], 0).await?;
+        check("first start", &pinned, MAIN_ID, vec![start()], 1).await?;
+        let placed = pinned.log("placed start");
+        placed.note_running(MAIN_ID);
+        let first = start();
+        placed
+            .append_at_tip(Box::new(move |_, sink| sink.append(first)))
+            .await
+            .map_err(|error| format!("place first start: {error}"))?;
+        placed
+            .events_from(0, None, (), |(), _, _| std::ops::ControlFlow::Continue(()))
+            .await
+            .map_err(|error| format!("read first start: {error}"))?;
+        check("placed start", &pinned, MAIN_ID, Vec::new(), 1).await?;
         let answered = vec![start(), output(MAIN_ID)?];
         check("same turn", &pinned, MAIN_ID, answered, 0).await?;
         pinned
@@ -472,6 +485,7 @@ fn lived(
     let model = Arc::new(Model {
         backend: plan.backend,
         rounds: plan.rounds,
+        slow_reply: (case.host == Host::Direct).then_some(plan.earlier),
         ledger: Atom::new(Ledger {
             holds,
             ..Ledger::default()

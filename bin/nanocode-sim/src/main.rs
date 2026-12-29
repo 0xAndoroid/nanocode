@@ -35,6 +35,7 @@ mod durable;
 #[cfg(unix)]
 mod egress;
 mod endaftertools;
+mod eventcursor;
 mod executor;
 mod external;
 mod faults;
@@ -73,6 +74,9 @@ mod mcp_events;
 mod memory;
 mod mocks;
 mod mpp;
+mod naming;
+#[path = "../../nanocode/src/naming/state.rs"]
+mod naming_state;
 mod nestedmeta;
 mod network;
 mod partitions;
@@ -179,6 +183,7 @@ use crate::{
     hostinterrupt::{HostInterruptMutation, HostInterruptStats},
     httpd::WireMutation,
     httpserver::{HttpServerMutation, HttpServerStats},
+    eventcursor::{EventCursorMutation, EventCursorStats},
     inboxstress::{InboxStressMutation, InboxStressStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
     lease::{LeaseMutation, LeaseStats},
@@ -188,6 +193,7 @@ use crate::{
     mcp_events::{McpEventsSimMutation, McpEventsStats},
     memory::{MemoryMutation, MemoryStats},
     mpp::{MppMutation, MppStats},
+    naming::{NamingMutation, NamingStats},
     nestedmeta::{NestedMetaMutation, NestedMetaStats},
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
@@ -260,9 +266,8 @@ struct Args {
     log_query: LogQueryMutation,
     long_thread: LongThreadMutation,
     request_close: RequestCloseMutation,
-
+    explicit_gatelog: bool,
     host_interrupt: HostInterruptMutation,
-    host_interrupt_gatelog: bool,
     tasks: TasksMutation,
     board: BoardMutation,
     controlplane: ControlplaneMutation,
@@ -279,6 +284,7 @@ struct Args {
     board_steer: BoardSteerMutation,
     steer_carry: CarryMutation,
     antigravity_durable: AntigravityMutation,
+    event_cursor: EventCursorMutation,
     inbox_stress: InboxStressMutation,
     board_brief: BoardBriefMutation,
     workspace_fs: WorkspaceFsMutation,
@@ -292,6 +298,7 @@ struct Args {
     durable: DurableMutation,
     scale: ScaleConfig,
     hand_auto: HandAutoMutation,
+    naming: NamingMutation,
     nested_meta: NestedMetaMutation,
     gc_unwind: GcUnwindMutation,
     interp_drop: InterpDropMutation,
@@ -343,7 +350,7 @@ fn usage() -> ExitCode {
         ""
     };
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario {}] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario {}] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]{alloc_help}
        mpp: [--mutation {}]
@@ -378,6 +385,7 @@ fn usage() -> ExitCode {
        durable: [--mutation {}]
        scale: [--load uniform|skewed] [--nodes 1,2,..,10] [--mutation {}]
        hand_auto: [--mutation {}]
+       naming: [--mutation {}]
        nested_meta: [--mutation {}]
        gc_unwind: [--mutation {}]
        interp_drop: [--mutation {}]
@@ -434,6 +442,7 @@ fn usage() -> ExitCode {
         DurableMutation::names(),
         ScaleMutation::names(),
         HandAutoMutation::names(),
+        NamingMutation::names(),
         NestedMetaMutation::names(),
         GcUnwindMutation::names(),
         InterpDropMutation::names(),
@@ -506,9 +515,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut log_query = LogQueryMutation::None;
     let mut long_thread = LongThreadMutation::None;
     let mut request_close = RequestCloseMutation::None;
+    let mut explicit_gatelog = false;
 
     let mut host_interrupt = HostInterruptMutation::None;
-    let mut host_interrupt_gatelog = false;
     let mut tasks = TasksMutation::None;
     let mut board = BoardMutation::None;
     let mut controlplane = ControlplaneMutation::None;
@@ -525,6 +534,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut board_steer = BoardSteerMutation::None;
     let mut steer_carry = CarryMutation::None;
     let mut antigravity_durable = AntigravityMutation::None;
+    let mut event_cursor = EventCursorMutation::None;
     let mut inbox_stress = InboxStressMutation::None;
     let mut board_brief = BoardBriefMutation::None;
     let mut workspace_fs = WorkspaceFsMutation::None;
@@ -538,6 +548,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut durable = DurableMutation::None;
     let mut scale = ScaleConfig::default();
     let mut hand_auto = HandAutoMutation::None;
+    let mut naming = NamingMutation::None;
     let mut nested_meta = NestedMetaMutation::None;
     let mut gc_unwind = GcUnwindMutation::None;
     let mut interp_drop = InterpDropMutation::None;
@@ -610,12 +621,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--children" => whole.children = ChildMode::parse(rest.next()?)?,
             "--child-cancel-unsent-once" => whole.child_cancel_unsent_once = true,
             "--policy" => {
-                let name = rest.next()?;
-                if scenario == Scenario::HostInterrupt && name == "gatelog" {
-                    host_interrupt_gatelog = true;
-                } else {
-                    turns.policy = PolicyKind::parse(name)?;
-                }
+                turns.policy = PolicyKind::parse(rest.next()?)?;
+                explicit_gatelog = turns.policy == PolicyKind::Gatelog;
             }
             "--row-limit" => turns.row_limit = Some(rest.next()?.parse().ok()?),
             "--reopen-row-limit" => turns.reopen_row_limit = Some(rest.next()?.parse().ok()?),
@@ -708,6 +715,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::AntigravityDurable, Some(name)) => {
             antigravity_durable = AntigravityMutation::parse(name)?;
         }
+        (Scenario::EventCursor, Some(name)) => event_cursor = EventCursorMutation::parse(name)?,
         (Scenario::InboxStress, Some(name)) => inbox_stress = InboxStressMutation::parse(name)?,
         (Scenario::Board, Some(name)) => board = BoardMutation::parse(name)?,
         (Scenario::Controlplane, Some(name)) => {
@@ -743,6 +751,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             workspace_crash = WorkspaceCrashMutation::parse(name)?
         }
         (Scenario::HandAuto, Some(name)) => hand_auto = HandAutoMutation::parse(name)?,
+        (Scenario::Naming, Some(name)) => naming = NamingMutation::parse(name)?,
         (Scenario::NestedMeta, Some(name)) => nested_meta = NestedMetaMutation::parse(name)?,
         (Scenario::GcUnwind, Some(name)) => gc_unwind = GcUnwindMutation::parse(name)?,
         (Scenario::InterpDrop, Some(name)) => interp_drop = InterpDropMutation::parse(name)?,
@@ -824,8 +833,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
         log_query,
         long_thread,
         request_close,
+        explicit_gatelog,
         host_interrupt,
-        host_interrupt_gatelog,
         tasks,
         board,
         controlplane,
@@ -842,6 +851,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         board_steer,
         steer_carry,
         antigravity_durable,
+        event_cursor,
         inbox_stress,
         board_brief,
         workspace_fs,
@@ -855,6 +865,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         durable,
         scale,
         hand_auto,
+        naming,
         nested_meta,
         gc_unwind,
         interp_drop,
@@ -933,10 +944,13 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
         return hostinterrupt::replay(seed, args.host_interrupt);
     }
     if args.scenario == Scenario::SteerCarry {
-        return steercarry::replay(seed, args.steer_carry);
+        return steercarry::replay(seed, args.steer_carry, args.explicit_gatelog);
     }
     if args.scenario == Scenario::AntigravityDurable {
         return antigravitydurable::replay(seed, args.antigravity_durable);
+    }
+    if args.scenario == Scenario::EventCursor {
+        return eventcursor::replay(seed, args.event_cursor);
     }
     if args.scenario == Scenario::InboxStress {
         return inboxstress::replay(seed, args.inbox_stress);
@@ -1008,6 +1022,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::HandAuto {
         return handauto::replay(seed, args.hand_auto);
+    }
+    if args.scenario == Scenario::Naming {
+        return naming::replay(seed, args.naming);
     }
     if args.scenario == Scenario::NestedMeta {
         return nestedmeta::replay(seed, args.nested_meta);
@@ -1419,6 +1436,7 @@ fn mutations() -> ExitCode {
     add("board_steer", BoardSteerMutation::names());
     add("steer_carry", CarryMutation::names());
     add("antigravity_durable", AntigravityMutation::names());
+    add("event_cursor", EventCursorMutation::names());
     add("inbox_stress", InboxStressMutation::names());
     add("board_brief", BoardBriefMutation::names());
     add("workspace_fs", WorkspaceFsMutation::names());
@@ -1432,6 +1450,7 @@ fn mutations() -> ExitCode {
     add("durable", DurableMutation::names());
     add("scale", ScaleMutation::names());
     add("hand_auto", HandAutoMutation::names());
+    add("naming", NamingMutation::names());
     add("nested_meta", NestedMetaMutation::names());
     add("gc_unwind", GcUnwindMutation::names());
     add("interp_drop", InterpDropMutation::names());
@@ -1511,6 +1530,7 @@ struct Totals {
     host_interrupt_totals: HostInterruptStats,
     steer_carry_totals: CarryStats,
     antigravity_durable_totals: AntigravityStats,
+    event_cursor_totals: EventCursorStats,
     inbox_stress_totals: InboxStressStats,
     tasks_totals: TasksStats,
     board_totals: BoardStats,
@@ -1539,6 +1559,7 @@ struct Totals {
     durable_totals: DurableStats,
     scale_totals: ScaleStats,
     hand_auto_totals: HandAutoStats,
+    naming_totals: NamingStats,
     nested_meta_totals: NestedMetaStats,
     gc_unwind_totals: GcUnwindStats,
     interp_drop_totals: InterpDropStats,
@@ -1588,6 +1609,7 @@ impl Totals {
         self.steer_carry_totals.add(&other.steer_carry_totals);
         self.antigravity_durable_totals
             .add(&other.antigravity_durable_totals);
+        self.event_cursor_totals.add(&other.event_cursor_totals);
         self.inbox_stress_totals.add(&other.inbox_stress_totals);
         self.tasks_totals.add(&other.tasks_totals);
         self.board_totals.add(&other.board_totals);
@@ -1618,6 +1640,7 @@ impl Totals {
         self.durable_totals.add(&other.durable_totals);
         self.scale_totals.add(&other.scale_totals);
         self.hand_auto_totals.add(&other.hand_auto_totals);
+        self.naming_totals.add(&other.naming_totals);
         self.nested_meta_totals.add(&other.nested_meta_totals);
         self.gc_unwind_totals.add(&other.gc_unwind_totals);
         self.interp_drop_totals.add(&other.interp_drop_totals);
@@ -1737,7 +1760,7 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.host_interrupt_totals,
-            args.host_interrupt_gatelog,
+            args.explicit_gatelog,
         ),
         Scenario::SteerCarry => steercarry::judge(
             seed,
@@ -1752,6 +1775,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.antigravity_durable_totals,
+        ),
+        Scenario::EventCursor => eventcursor::judge(
+            seed,
+            args.event_cursor,
+            args.twice,
+            args.options.verbose,
+            &mut totals.event_cursor_totals,
         ),
         Scenario::InboxStress => inboxstress::judge(
             seed,
@@ -1956,6 +1986,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.hand_auto_totals,
+        ),
+        Scenario::Naming => naming::judge(
+            seed,
+            args.naming,
+            args.twice,
+            args.options.verbose,
+            &mut totals.naming_totals,
         ),
         Scenario::NestedMeta => nestedmeta::judge(
             seed,
@@ -2353,6 +2390,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::SteerCarry && args.steer_carry != CarryMutation::None)
         || (args.scenario == Scenario::AntigravityDurable
             && args.antigravity_durable != AntigravityMutation::None)
+        || (args.scenario == Scenario::EventCursor
+            && args.event_cursor != EventCursorMutation::None)
         || (args.scenario == Scenario::InboxStress
             && args.inbox_stress != InboxStressMutation::None)
         || (args.scenario == Scenario::BoardBrief && args.board_brief != BoardBriefMutation::None)
@@ -2367,6 +2406,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::WorkspaceCrash
             && args.workspace_crash != WorkspaceCrashMutation::None)
         || (args.scenario == Scenario::HandAuto && args.hand_auto != HandAutoMutation::None)
+        || (args.scenario == Scenario::Naming && args.naming != NamingMutation::None)
         || (args.scenario == Scenario::NestedMeta && args.nested_meta != NestedMetaMutation::None)
         || (args.scenario == Scenario::GcUnwind && args.gc_unwind != GcUnwindMutation::None)
         || (args.scenario == Scenario::InterpDrop && args.interp_drop != InterpDropMutation::None)
@@ -2463,6 +2503,7 @@ fn main() -> ExitCode {
         host_interrupt_totals,
         steer_carry_totals,
         antigravity_durable_totals,
+        event_cursor_totals,
         inbox_stress_totals,
         tasks_totals,
         board_totals,
@@ -2491,6 +2532,7 @@ fn main() -> ExitCode {
         durable_totals,
         scale_totals,
         hand_auto_totals,
+        naming_totals,
         nested_meta_totals,
         gc_unwind_totals,
         interp_drop_totals,
@@ -2609,6 +2651,16 @@ fn main() -> ExitCode {
             args.twice,
             args.antigravity_durable,
             &antigravity_durable_totals,
+        );
+    }
+    if args.scenario == Scenario::EventCursor {
+        return eventcursor::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.event_cursor,
+            &event_cursor_totals,
         );
     }
     if args.scenario == Scenario::InboxStress {
@@ -2879,6 +2931,16 @@ fn main() -> ExitCode {
             args.twice,
             args.hand_auto,
             &hand_auto_totals,
+        );
+    }
+    if args.scenario == Scenario::Naming {
+        return naming::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.naming,
+            &naming_totals,
         );
     }
     if args.scenario == Scenario::NestedMeta {

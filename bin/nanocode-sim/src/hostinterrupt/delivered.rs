@@ -107,6 +107,7 @@ enum Served {
 pub(super) struct Model {
     pub(super) backend: Backend,
     pub(super) rounds: u64,
+    pub(super) slow_reply: Option<u64>,
     pub(super) ledger: Atom<Ledger>,
     pub(super) store: Atom<Option<SessionStore>>,
 }
@@ -159,6 +160,11 @@ impl Model {
         body: &str,
     ) -> Served {
         self.ledger.update(|ledger| {
+            if self.slow_reply.is_some() && answered.is_some() && body.contains(r#""ttl":"1h""#) {
+                ledger
+                    .differs
+                    .push("a pinned Claude request upgraded the cache TTL".to_owned());
+            }
             if let Some(at) = ledger
                 .delivered
                 .iter()
@@ -254,7 +260,14 @@ impl Sender for Wire {
                 .0
                 .served(digest, bytes, events, answered, &conversation, &text)
             {
-                Served::Claimed(events) | Served::Provided(events) => Ok(streamed(events)),
+                Served::Claimed(events) | Served::Provided(events) => {
+                    if self.0.slow_reply.is_some_and(|at| {
+                        self.0.ledger.read(|ledger| ledger.provided.len() as u64 == at)
+                    }) {
+                        nanocode_platform::sleep(Duration::from_secs(5 * 60 + 1)).await;
+                    }
+                    Ok(streamed(events))
+                }
                 Served::Held => {
                     let store = self.0.store.read(Clone::clone);
                     if let Some(store) = store {

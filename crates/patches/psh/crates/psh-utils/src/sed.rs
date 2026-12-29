@@ -491,6 +491,9 @@ async fn edit_in_place(
     if let End::Fail(s) = end {
         return Err(s);
     }
+    if reader.status != 0 {
+        return Ok((end, reader.status));
+    }
     let (dir, base) = match path.iter().rposition(|&b| b == b'/') {
         Some(k) => (path[..k + 1].to_vec(), path[k + 1..].to_vec()),
         None => (Vec::new(), path.clone()),

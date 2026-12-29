@@ -71,6 +71,7 @@ serde.workspace = true
 nanocode-executor.workspace = true
 nanocode-trace.workspace = true
 nanocode-compression.workspace = true
+nanocode-digest.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nanocode-psh-embedded.workspace = true

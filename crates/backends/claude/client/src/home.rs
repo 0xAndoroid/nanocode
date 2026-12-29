@@ -37,8 +37,9 @@ const MAX_CALLBACK_BYTES: usize = 16 * 1024;
 const SIGNED_IN: &str = "<!doctype html><title>nanocode</title><p>Signed in to Claude. You can close this tab and return to nanocode.</p>";
 const FAILED: &str = "<!doctype html><title>nanocode</title><p>Claude sign-in failed. Return to nanocode for details.</p>";
 
-static SUBSCRIPTIONS: LazyLock<Atom<BTreeMap<(PathBuf, String), WeakClaudeSubscription>>> =
-    LazyLock::new(Atom::default);
+type Subscriptions = BTreeMap<(PathBuf, String, bool), WeakClaudeSubscription>;
+
+static SUBSCRIPTIONS: LazyLock<Atom<Subscriptions>> = LazyLock::new(Atom::default);
 
 #[derive(Default, Deserialize, Serialize)]
 struct Entry {
@@ -50,11 +51,31 @@ pub(crate) struct HomeHost {
     path: PathBuf,
     http: nanocode_http::Client,
     pin: Option<ClaudeIdentity>,
+    explicit: bool,
 }
 
 impl HomeHost {
-    fn read(path: &Path) -> io::Result<BTreeMap<String, Entry>> {
-        Self::parse(Revisioned::new(path).read()?.bytes.as_deref())
+    fn store(path: &Path, explicit: bool) -> io::Result<Revisioned> {
+        let store = Revisioned::new(path);
+        if explicit && !crate::sim::mutated(crate::sim::Mutation::LoginReloadSymlinkFollowed) {
+            Self::check_links(path, store.current()?)?;
+        }
+        Ok(store)
+    }
+
+    fn check_links(path: &Path, current: u64) -> io::Result<()> {
+        if path.is_symlink()
+            || (current != 0 && path.with_added_extension(current.to_string()).is_symlink())
+        {
+            return Err(io::Error::other(
+                "use the directory containing the original Claude login files",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read(path: &Path, explicit: bool) -> io::Result<BTreeMap<String, Entry>> {
+        Self::parse(Self::store(path, explicit)?.read()?.bytes.as_deref())
     }
 
     fn parse(bytes: Option<&[u8]>) -> io::Result<BTreeMap<String, Entry>> {
@@ -66,6 +87,7 @@ impl HomeHost {
 
     fn swap(
         path: &Path,
+        explicit: bool,
         key: &str,
         expected: u64,
         payload: &str,
@@ -73,7 +95,7 @@ impl HomeHost {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Revisioned::new(path).update(|bytes| {
+        Self::store(path, explicit)?.update(|bytes| {
             let mut entries = Self::parse(bytes)?;
             let current = entries.get(key).map_or(0, |entry| entry.revision);
             if current != expected {
@@ -99,12 +121,13 @@ impl ClaudeSubscriptionHost for HomeHost {
         key: &'a str,
     ) -> ClaudeAuthFuture<'a, Result<ClaudeSubscriptionStoreValue, ClaudeSubscriptionHostError>>
     {
-        let path = self.path.clone();
+        let (path, explicit) = (self.path.clone(), self.explicit);
         Box::pin(async move {
-            let mut entries = nanocode_platform::spawn_blocking(move || Self::read(&path))
-                .await
-                .map_err(|_| ClaudeSubscriptionHostError)?
-                .map_err(|_| ClaudeSubscriptionHostError)?;
+            let mut entries =
+                nanocode_platform::spawn_blocking(move || Self::read(&path, explicit))
+                    .await
+                    .map_err(|_| ClaudeSubscriptionHostError)?
+                    .map_err(|_| ClaudeSubscriptionHostError)?;
             Ok(entries
                 .remove(key)
                 .map_or_else(ClaudeSubscriptionStoreValue::default, |entry| {
@@ -123,9 +146,10 @@ impl ClaudeSubscriptionHost for HomeHost {
         payload: &'a str,
     ) -> ClaudeAuthFuture<'a, Result<ClaudeSubscriptionCommit, ClaudeSubscriptionHostError>> {
         let (path, key, payload) = (self.path.clone(), key.to_owned(), payload.to_owned());
+        let explicit = self.explicit;
         Box::pin(async move {
             nanocode_platform::spawn_blocking(move || {
-                Self::swap(&path, &key, expected_revision, &payload)
+                Self::swap(&path, explicit, &key, expected_revision, &payload)
             })
             .await
             .map_err(|_| ClaudeSubscriptionHostError)?
@@ -192,12 +216,7 @@ impl ClaudeSubscriptionHost for HomeHost {
 
 impl HomeHost {
     pub(crate) fn at(home: &Path) -> Arc<Self> {
-        let http = Self::http();
-        Arc::new(Self {
-            path: home.join(FILE),
-            http,
-            pin: None,
-        })
+        Self::in_directory(home, false)
     }
 
     fn http() -> nanocode_http::Client {
@@ -205,9 +224,26 @@ impl HomeHost {
         nanocode_http::client()
     }
 
-    fn signed_in_keys(path: &Path, known: Option<u64>) -> io::Result<Option<(u64, Vec<String>)>> {
+    pub(crate) fn in_directory(directory: &Path, explicit: bool) -> Arc<Self> {
+        Arc::new(Self {
+            path: directory.join(FILE),
+            http: Self::http(),
+            pin: None,
+            explicit,
+        })
+    }
+
+    fn signed_in_keys(
+        path: &Path,
+        known: Option<u64>,
+        explicit: bool,
+    ) -> io::Result<Option<(u64, Vec<String>)>> {
         let revisioned = Revisioned::new(path);
-        if known == Some(revisioned.current()?) {
+        let current = revisioned.current()?;
+        if explicit && !crate::sim::mutated(crate::sim::Mutation::ExplicitLoginSymlinkFollowed) {
+            Self::check_links(path, current)?;
+        }
+        if known == Some(current) {
             return Ok(None);
         }
         let revision = revisioned.read()?;
@@ -233,7 +269,7 @@ impl HomeHost {
                 Some(pin.clone()),
             );
         }
-        let id = (self.path.clone(), key);
+        let id = (self.path.clone(), key, self.explicit);
         SUBSCRIPTIONS.modify(|live| {
             if let Some(shared) = live.get(&id).and_then(WeakClaudeSubscription::upgrade) {
                 return Ok(shared);
@@ -463,9 +499,9 @@ pub(crate) struct HomeFirst {
 }
 
 impl HomeFirst {
-    pub(crate) fn new(home: &Path, fallback: Arc<dyn ClaudeAuthProvider>) -> Self {
+    pub(crate) fn new(home: Arc<HomeHost>, fallback: Arc<dyn ClaudeAuthProvider>) -> Self {
         Self {
-            home: HomeHost::at(home),
+            home,
             accounts: Atom::default(),
             fallback,
         }
@@ -477,17 +513,15 @@ impl HomeFirst {
         only: Option<(&str, &Opened)>,
     ) -> Result<Option<Arc<HomeMembers>>, ClaudeAuthUnavailable> {
         let current = accounts.get();
-        let (path, known) = (host.path.clone(), current.revision);
-        let scanned =
-            nanocode_platform::spawn_blocking(move || HomeHost::signed_in_keys(&path, known))
-                .await
-                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?
-                .map_err(|error| {
-                    ClaudeAuthUnavailable::new(format!(
-                        "{} is unreadable: {error}",
-                        host.path.display()
-                    ))
-                })?;
+        let (path, known, explicit) = (host.path.clone(), current.revision, host.explicit);
+        let scanned = nanocode_platform::spawn_blocking(move || {
+            HomeHost::signed_in_keys(&path, known, explicit)
+        })
+        .await
+        .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?
+        .map_err(|error| {
+            ClaudeAuthUnavailable::new(format!("{} is unreadable: {error}", host.path.display()))
+        })?;
         let Some((revision, mut keys)) = scanned else {
             return Ok(current.members.clone());
         };
@@ -516,7 +550,7 @@ impl HomeFirst {
 }
 
 pub fn claude_home_accounts(home: &Path) -> io::Result<Vec<String>> {
-    let entries = HomeHost::read(&home.join(FILE))?;
+    let entries = HomeHost::read(&home.join(FILE), false)?;
     let mut accounts = Vec::new();
     for (key, entry) in entries {
         let Some(payload) = entry.payload.as_deref() else {
@@ -538,7 +572,7 @@ pub fn claude_home_accounts(home: &Path) -> io::Result<Vec<String>> {
 
 pub fn claude_home_identity(home: &Path, account: &str) -> io::Result<Option<ClaudeIdentity>> {
     let key = account_key(account).map_err(io::Error::other)?;
-    let Some(payload) = HomeHost::read(&home.join(FILE))?
+    let Some(payload) = HomeHost::read(&home.join(FILE), false)?
         .remove(&key)
         .and_then(|entry| entry.payload)
     else {
@@ -704,6 +738,7 @@ fn held_provider(
             path: home.join(FILE),
             http: http.unwrap_or_else(HomeHost::http),
             pin: Some(identity.clone()),
+            explicit: false,
         }),
         key: Some(key),
         accounts: Atom::default(),
@@ -747,7 +782,11 @@ impl ClaudeAuthProvider for HomeFirst {
                     Err(_) => {}
                 }
             }
-            self.fallback.headers().await.map_err(|error| {
+            let result = self.fallback.headers().await;
+            if self.home.explicit {
+                return result;
+            }
+            result.map_err(|error| {
                 ClaudeAuthUnavailable::new(format!(
                     "{}; sign in with /login claude or set ANTHROPIC_API_KEY",
                     error.reason()

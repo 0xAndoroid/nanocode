@@ -312,6 +312,7 @@ impl ResponsesGateway {
                 | Model::Astra62
                 | Model::Astra
                 | Model::DaybreakBlue
+                | Model::DaybreakRed
                 | Model::Sol60
                 | Model::Custom(_)
         ) || matches!(self.provider, Provider::Vercel)

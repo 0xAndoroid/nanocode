@@ -896,6 +896,7 @@ pub fn mv(git: &Git<'_>, io: &mut Io<'_>, args: &[String]) -> Res<i32> {
 
 /// git clean: the untracked files go, and with -d the directories nothing tracks.
 pub fn clean(git: &Git<'_>, io: &mut Io<'_>, args: &[String]) -> Res<i32> {
+    use Untracked::{Clean, Normal};
     let (mut force, mut dry, mut dirs, mut quiet) = (false, false, false, false);
     let mut paths = Vec::new();
     for (i, arg) in args.iter().enumerate() {
@@ -938,46 +939,42 @@ pub fn clean(git: &Git<'_>, io: &mut Io<'_>, args: &[String]) -> Res<i32> {
         .map_err(|p| Error::Fatal(format!("{p}: '{p}' is outside repository")))?;
     let work = Work::new(&git.repo, &root)?;
     let env = env_of(git);
-    let others = untracked(&work, Untracked::Normal, &spec, &env)?;
+    let mode = if dirs { Clean } else { Normal };
+    let others = untracked(&work, mode, &spec, &env)?;
     work.answered()?;
     let fs = git.repo.fs;
     let mut emptied: Vec<Vec<u8>> = Vec::new();
+    let mut covered: Option<Vec<u8>> = None;
     for path in others {
-        let shown = quote_path(&shown_plain(&path, &git.prefix));
-        let shown = String::from_utf8_lossy(&shown).into_owned();
+        if dirs && paths.is_empty() && !path.starts_with(&git.prefix) {
+            continue;
+        }
+        let shown = (!quiet && covered.as_deref().is_none_or(|dir| !path.starts_with(dir)))
+            .then(|| quote_path(&shown_plain(&path, &git.prefix)));
+        let shown = shown.as_deref().map(String::from_utf8_lossy);
         if let Some(dir) = path.strip_suffix(b"/") {
-            if !dirs {
+            if !dirs || git.prefix.starts_with(&path) {
                 continue;
             }
             if fs
                 .stat_opt(&join(&join(&root, dir), b".git"), false)?
                 .is_some()
             {
-                if !quiet {
+                if let Some(shown) = shown {
                     writeln!(io.out, "Skipping repository {shown}")?;
                 }
                 continue;
             }
-            // Every file under it, then the directories from the deepest up.
-            let mut stack = vec![dir.to_vec()];
-            while let Some(at) = stack.pop() {
-                let full = join(&root, &at);
-                for name in fs.list(&full)? {
-                    let child = join(&at, &name);
-                    match fs.stat_opt(&join(&root, &child), false)? {
-                        Some(meta) if meta.kind == psh_engine::host::FileKind::Dir => {
-                            stack.push(child);
-                        }
-                        Some(_) if !dry => git.op(Op::Remove(join(&root, &child))),
-                        _ => {}
-                    }
-                }
-                emptied.push(at);
+            if !dry {
+                emptied.push(join(&root, dir));
+            }
+            if shown.is_some() {
+                covered = Some(path);
             }
         } else if !dry {
             git.op(Op::Remove(join(&root, &path)));
         }
-        if !quiet {
+        if let Some(shown) = shown {
             writeln!(
                 io.out,
                 "{} {shown}",
@@ -985,13 +982,8 @@ pub fn clean(git: &Git<'_>, io: &mut Io<'_>, args: &[String]) -> Res<i32> {
             )?;
         }
     }
-    if !dry {
-        crate::order::sort_by(&mut emptied, |a, b| {
-            b.len().cmp(&a.len()).then_with(|| a.cmp(b))
-        });
-        for dir in emptied {
-            git.op(Op::Rmdir(join(&root, &dir)));
-        }
+    while let Some(dir) = emptied.pop() {
+        git.op(Op::Rmdir(dir));
     }
     Ok(0)
 }

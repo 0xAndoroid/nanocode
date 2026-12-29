@@ -1,3 +1,5 @@
+mod host_tokens;
+
 use std::{
     collections::VecDeque, ops::Range, path::Path, process::ExitCode, sync::Arc, time::Duration,
 };
@@ -21,7 +23,8 @@ use nanocode_agent_core::{
     events::{
         AgentEvent, AgentEventData, AgentEventKind, AssistantDelta, AssistantEvent,
         AssistantMessage, AssistantText, EventPayload, ModelCallCompleted, ModelCallFailed,
-        ModelCallStarted, ModelEvent, RunEvent, RunStarted, RunStatus, TransportEvent,
+        ModelCallStarted, ModelEvent, RunEvent, RunFailureKind, RunStarted, RunStatus,
+        TransportEvent,
     },
 };
 use nanocode_backend_claude_client::{
@@ -33,7 +36,7 @@ use nanocode_backend_codex::{
     client::{
         Model, OpenAiAuth, ResponsesError, sim as codex_client_sim,
         transport::{
-            ResponsesTransport,
+            ResponsesTransport, RetryAfter,
             host::{
                 ConnectedHost, HostConnectRequest, HostConnectionMetadata, HostError,
                 HostFuture as TransportFuture, HostHttpBody, HostHttpResponse, HostTransport,
@@ -93,10 +96,19 @@ pub enum AuditParityMutation {
     RunTerminalRejectsNullUsage,
     RunTerminalDropsDurationMs,
     RunNoticeAsError,
+    RunFailureKindLost,
+    ProviderRetryVetoLost,
+    UsageLimitUnclassified,
+    LimitResetCoolsCredential,
     AssistantTextKeepsStale,
     AssistantTextIgnoresRunStart,
     ReportedUsdRejectsEmptyObject,
     InvalidPayloadEchoesRawEvent,
+    HostTokensEmptyRefreshRejected,
+    MissingRefreshSelectsHostTokens,
+    HostTokenReloadUnchecked,
+    ExpiredHostTokenSelected,
+    HostTokenAccountIgnored,
 }
 
 impl AuditParityMutation {
@@ -123,10 +135,19 @@ impl AuditParityMutation {
         Self::RunTerminalRejectsNullUsage,
         Self::RunTerminalDropsDurationMs,
         Self::RunNoticeAsError,
+        Self::RunFailureKindLost,
+        Self::ProviderRetryVetoLost,
+        Self::UsageLimitUnclassified,
+        Self::LimitResetCoolsCredential,
         Self::AssistantTextKeepsStale,
         Self::AssistantTextIgnoresRunStart,
         Self::ReportedUsdRejectsEmptyObject,
         Self::InvalidPayloadEchoesRawEvent,
+        Self::HostTokensEmptyRefreshRejected,
+        Self::MissingRefreshSelectsHostTokens,
+        Self::HostTokenReloadUnchecked,
+        Self::ExpiredHostTokenSelected,
+        Self::HostTokenAccountIgnored,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -156,10 +177,19 @@ impl AuditParityMutation {
             "run_terminal_rejects_null_usage" => Some(Self::RunTerminalRejectsNullUsage),
             "run_terminal_drops_duration_ms" => Some(Self::RunTerminalDropsDurationMs),
             "run_notice_as_error" => Some(Self::RunNoticeAsError),
+            "run_failure_kind_lost" => Some(Self::RunFailureKindLost),
+            "provider_retry_veto_lost" => Some(Self::ProviderRetryVetoLost),
+            "usage_limit_unclassified" => Some(Self::UsageLimitUnclassified),
+            "limit_reset_cools_credential" => Some(Self::LimitResetCoolsCredential),
             "assistant_text_keeps_stale" => Some(Self::AssistantTextKeepsStale),
             "assistant_text_ignores_run_start" => Some(Self::AssistantTextIgnoresRunStart),
             "reported_usd_rejects_empty_object" => Some(Self::ReportedUsdRejectsEmptyObject),
             "invalid_payload_echoes_raw_event" => Some(Self::InvalidPayloadEchoesRawEvent),
+            "host_tokens_empty_refresh_rejected" => Some(Self::HostTokensEmptyRefreshRejected),
+            "missing_refresh_selects_host_tokens" => Some(Self::MissingRefreshSelectsHostTokens),
+            "host_token_reload_unchecked" => Some(Self::HostTokenReloadUnchecked),
+            "expired_host_token_selected" => Some(Self::ExpiredHostTokenSelected),
+            "host_token_account_ignored" => Some(Self::HostTokenAccountIgnored),
             _ => None,
         }
     }
@@ -189,10 +219,19 @@ impl AuditParityMutation {
             Self::RunTerminalRejectsNullUsage => "run_terminal_rejects_null_usage",
             Self::RunTerminalDropsDurationMs => "run_terminal_drops_duration_ms",
             Self::RunNoticeAsError => "run_notice_as_error",
+            Self::RunFailureKindLost => "run_failure_kind_lost",
+            Self::ProviderRetryVetoLost => "provider_retry_veto_lost",
+            Self::UsageLimitUnclassified => "usage_limit_unclassified",
+            Self::LimitResetCoolsCredential => "limit_reset_cools_credential",
             Self::AssistantTextKeepsStale => "assistant_text_keeps_stale",
             Self::AssistantTextIgnoresRunStart => "assistant_text_ignores_run_start",
             Self::ReportedUsdRejectsEmptyObject => "reported_usd_rejects_empty_object",
             Self::InvalidPayloadEchoesRawEvent => "invalid_payload_echoes_raw_event",
+            Self::HostTokensEmptyRefreshRejected => "host_tokens_empty_refresh_rejected",
+            Self::MissingRefreshSelectsHostTokens => "missing_refresh_selects_host_tokens",
+            Self::HostTokenReloadUnchecked => "host_token_reload_unchecked",
+            Self::ExpiredHostTokenSelected => "expired_host_token_selected",
+            Self::HostTokenAccountIgnored => "host_token_account_ignored",
         }
     }
 
@@ -559,6 +598,13 @@ fn decode_run_event(kind: AgentEventKind, payload: Value) -> Result<RunEvent, St
         kind,
         payload: EventPayload::encode(&payload).map_err(|error| error.to_string())?,
     };
+    if event
+        .run_failure()
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("legacy run event invented a failure".to_owned());
+    }
     match event
         .data()
         .map_err(|error| format!("decode {kind:?}: {error}"))?
@@ -609,8 +655,11 @@ fn check_run_event_decoding(stats: &mut AuditParityStats, digest: &mut u64) -> R
     }
     check_claude_run_events()?;
     check_run_error_and_notice()?;
+    check_failure_kinds()?;
+    check_provider_retry()?;
+    check_usage_limit()?;
     check_pi_and_codex_run_events()?;
-    stats.wire_checks += 13;
+    stats.wire_checks += 15;
     *digest = fnv(*digest, b"run_event_decoding");
     Ok(())
 }
@@ -672,6 +721,205 @@ fn check_claude_run_events() -> Result<(), String> {
     .is_ok()
     {
         return Err("partial EventUsage object unexpectedly decoded".to_owned());
+    }
+    Ok(())
+}
+
+fn check_provider_retry() -> Result<(), String> {
+    use nanocode_agent::configuration::run_failure;
+    use nanocode_agent_core::{BackendFailure, NanocodeError};
+    let claude = nanocode::claude::ClaudeError::Http {
+        reset_at: None,
+        status: 429,
+        body: "timeout".to_owned(),
+        retry_after: Some(Duration::from_micros(1501)),
+        should_retry: None,
+    };
+    let retry = claude.run_failure();
+    if retry.kind != RunFailureKind::RateLimit
+        || retry.provider_retryable != Some(true)
+        || retry.retry_after_ms != Some(2)
+    {
+        return Err(format!("lost provider delay: {retry:?}"));
+    }
+    let codex = nanocode::codex::ResponseError::from(ResponsesError::HttpRejected {
+        reset_at: None,
+        status: 503,
+        body: "rate limit".to_owned(),
+        retry_after: RetryAfter::from_delay(Duration::from_secs(3)),
+        should_retry: Some(false),
+    });
+    let veto = run_failure(&NanocodeError::from(codex));
+    if veto.kind != RunFailureKind::ServiceUnavailable
+        || veto.provider_retryable != Some(false)
+        || veto.retry_after_ms.is_some()
+    {
+        return Err(format!("ignored retry veto: {veto:?}"));
+    }
+    Ok(())
+}
+
+fn check_limit_cooldowns(reset_secs: u64) -> Result<(), String> {
+    use codex_client_sim::throttled_for;
+    let generic = rejected_429(json!({"resets_in_seconds":reset_secs}));
+    let top = rejected_429(json!({"type":"usage_limit_reached","resets_in_seconds":reset_secs}));
+    let nested = json!({"error":{"type":"usage_limit_reached","resets_in_seconds":reset_secs}});
+    let unknown = ResponsesError::api_event(
+        json!({"type":"error","resets_in_seconds":reset_secs}).to_string(),
+    );
+    let expected = Some(Some(Duration::from_secs(reset_secs)));
+    if throttled_for(&generic) != Some(None)
+        || throttled_for(&top) != Some(None)
+        || throttled_for(&unknown).is_some()
+    {
+        return Err("reporting a reset changed credential cooldowns".to_owned());
+    }
+    if throttled_for(&ResponsesError::api_event(nested.to_string())) != expected
+        || throttled_for(&rejected_429(nested)) != expected
+    {
+        return Err("lost the credential cooldown on a nested usage limit".to_owned());
+    }
+    if failure(top).limit_resets_after_ms != Some(reset_secs * 1_000) {
+        return Err("top-level quota reset was lost".to_owned());
+    }
+    Ok(())
+}
+
+fn rejected_429(body: Value) -> ResponsesError {
+    ResponsesError::HttpRejected {
+        reset_at: None,
+        status: 429,
+        body: body.to_string(),
+        retry_after: None,
+        should_retry: None,
+    }
+}
+
+fn failure(error: ResponsesError) -> nanocode_agent_core::events::RunFailure {
+    use nanocode_agent::configuration::run_failure;
+    use nanocode_agent_core::NanocodeError;
+    run_failure(&NanocodeError::from(nanocode::codex::ResponseError::from(
+        error,
+    )))
+}
+
+fn check_usage_limit() -> Result<(), String> {
+    const RESET_SECS: u64 = 14_400;
+    check_limit_cooldowns(RESET_SECS)?;
+    let limit = failure(ResponsesError::api_event(
+        json!({
+            "type": "response.failed", "status": 429,
+            "error": {"type":"generic","resets_in_seconds":1},
+            "response": {"error":{"type":"usage_limit_reached","resets_in_seconds":RESET_SECS}}
+        })
+        .to_string(),
+    ));
+    let wire = serde_json::to_value(limit).map_err(|error| error.to_string())?;
+    if wire
+        != json!({"kind":"usage_limit","provider_retryable":false,"limit_resets_after_ms":RESET_SECS * 1_000})
+    {
+        return Err(format!("unexpected usage limit wire shape: {wire}"));
+    }
+    let now = nanocode_platform::system_time()
+        .duration_since(nanocode_platform::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    let dated = failure(rejected_429(json!({
+        "error":{"type":"usage_limit_reached","resets_in_seconds":"bad","resets_at":now + RESET_SECS}
+    })));
+    if dated.kind != RunFailureKind::UsageLimit
+        || !dated
+            .limit_resets_after_ms
+            .is_some_and(|reset| reset > 0 && reset <= RESET_SECS * 1_000)
+    {
+        return Err(format!(
+            "dated usage limit lost its kind or reset: {dated:?}"
+        ));
+    }
+    for error in [
+        rejected_429(json!({"error":{"code":"credit_balance_exhausted","resets_at":"bad"}})),
+        rejected_429(json!({"error":{"type":"insufficient_quota","resets_in_seconds":u64::MAX}})),
+        ResponsesError::api_event(json!({"type":"usage_limit_reached","status":429}).to_string()),
+        ResponsesError::api_event(
+            json!({
+                "type":"response.failed","code":"generic",
+                "response":{"error":{"code":"project_spend_limit_exceeded"}}
+            })
+            .to_string(),
+        ),
+    ] {
+        let limit = failure(error);
+        if limit.kind != RunFailureKind::UsageLimit
+            || limit.provider_retryable != Some(false)
+            || limit.limit_resets_after_ms.is_some()
+        {
+            return Err(format!("exhausted allowance misreported: {limit:?}"));
+        }
+    }
+    let rate = failure(rejected_429(
+        json!({"error":{"code":"rate_limit_exceeded","resets_in_seconds":RESET_SECS}}),
+    ));
+    if rate.kind != RunFailureKind::RateLimit || rate.limit_resets_after_ms.is_some() {
+        return Err(format!("rate limit misreported as a usage limit: {rate:?}"));
+    }
+    Ok(())
+}
+
+fn check_failure_kinds() -> Result<(), String> {
+    use nanocode_agent::configuration::run_failure;
+    use nanocode_agent_core::{BackendFailure, NanocodeError};
+    use nanocode_tool_host::embedded::CodeModeHostError;
+    let claude = nanocode::claude::ClaudeError::Http {
+        reset_at: None,
+        status: 400,
+        body: r#"{"error":{"type":"invalid_request_error","message":"prompt is too long"}}"#
+            .to_owned(),
+        retry_after: None,
+        should_retry: Some(false),
+    };
+    let codex = nanocode::codex::ResponseError::from(ResponsesError::HttpRejected {
+        reset_at: None,
+        status: 401,
+        body: "rate limit".to_owned(),
+        retry_after: None,
+        should_retry: None,
+    });
+    let replay = NanocodeError::ReplayedExecutionFailed("HTTP 429".to_owned());
+    let uncertain = NanocodeError::execution_policy("host", CodeModeHostError::new("unsent"));
+    let unsent = NanocodeError::execution_policy("host", CodeModeHostError::unsent("unknown"));
+    let unanswered =
+        nanocode::durability::agent_store_error(nanocode::durability::StoreError::Unanswered {
+            call: "append",
+            scope: "test".to_owned(),
+            within_ms: 1,
+        });
+    for (actual, expected) in [
+        (
+            claude.run_failure().kind,
+            RunFailureKind::ContextWindowExceeded,
+        ),
+        (
+            run_failure(&NanocodeError::from(codex)).kind,
+            RunFailureKind::Auth,
+        ),
+        (run_failure(&replay).kind, RunFailureKind::Unknown),
+        (run_failure(&uncertain).kind, RunFailureKind::Uncertain),
+        (run_failure(&unanswered).kind, RunFailureKind::Uncertain),
+        (run_failure(&unsent).kind, RunFailureKind::ExecutionPolicy),
+        (
+            run_failure(&NanocodeError::TurnCancelled).kind,
+            RunFailureKind::Cancelled,
+        ),
+        (
+            RunFailureKind::from_http_status(529),
+            RunFailureKind::ServiceUnavailable,
+        ),
+    ] {
+        if actual != expected {
+            return Err(format!(
+                "expected {expected:?} failure, received {actual:?}"
+            ));
+        }
     }
     Ok(())
 }
@@ -1075,7 +1323,7 @@ fn check_responses_usage_cost_and_invalid_payload(
                 .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
                 .build()
                 .map_err(|err| format!("empty tools build: {err}"))?;
-            let (agent, _events) = CodexBuilder::new(openai, crate::context())
+            let (agent, mut events) = CodexBuilder::new(openai, crate::context())
                 .workspace(std::env::temp_dir())
                 .tools(empty_tools)
                 .build()
@@ -1127,6 +1375,20 @@ fn check_responses_usage_cost_and_invalid_payload(
                 }
                 Err(err) => err.to_string(),
             };
+            let mut failed = None;
+            while let Some(event) = events.try_recv() {
+                let failure = event.run_failure().map_err(|error| error.to_string())?;
+                if event.kind == AgentEventKind::RunFailed {
+                    failed = failure;
+                } else if failure.is_some() {
+                    return Err(format!("unexpected failure on {:?}", event.kind));
+                }
+            }
+            if failed.map(|f| f.kind) != Some(RunFailureKind::Provider) {
+                return Err(format!(
+                    "malformed response lost its failure kind: {failed:?}"
+                ));
+            }
             if err_text.contains("private_field_sentinel")
                 || err_text.contains("secret_tool_schema_sentinel")
             {
@@ -1265,6 +1527,12 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
         AuditParityMutation::RunTerminalDropsDurationMs => {
             nanocode_types_core::sim::Mutation::RunTerminalDropsDurationMs
         }
+        AuditParityMutation::RunFailureKindLost => {
+            nanocode_types_core::sim::Mutation::RunFailureKindLost
+        }
+        AuditParityMutation::ProviderRetryVetoLost => {
+            nanocode_types_core::sim::Mutation::ProviderRetryVetoLost
+        }
         AuditParityMutation::RunNoticeAsError => {
             nanocode_types_core::sim::Mutation::RunNoticeAsError
         }
@@ -1280,8 +1548,29 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
         _ => nanocode_types_core::sim::Mutation::None,
     };
     let codex_mutation = match mutation {
+        AuditParityMutation::HostTokensEmptyRefreshRejected => {
+            codex_client_sim::Mutation::HostTokensEmptyRefreshRejected
+        }
+        AuditParityMutation::MissingRefreshSelectsHostTokens => {
+            codex_client_sim::Mutation::MissingRefreshSelectsHostTokens
+        }
+        AuditParityMutation::HostTokenReloadUnchecked => {
+            codex_client_sim::Mutation::HostTokenReloadUnchecked
+        }
+        AuditParityMutation::ExpiredHostTokenSelected => {
+            codex_client_sim::Mutation::ExpiredHostTokenSelected
+        }
+        AuditParityMutation::HostTokenAccountIgnored => {
+            codex_client_sim::Mutation::HostTokenAccountIgnored
+        }
         AuditParityMutation::InvalidPayloadEchoesRawEvent => {
             codex_client_sim::Mutation::InvalidPayloadEchoesRawEvent
+        }
+        AuditParityMutation::UsageLimitUnclassified => {
+            codex_client_sim::Mutation::UsageLimitUnclassified
+        }
+        AuditParityMutation::LimitResetCoolsCredential => {
+            codex_client_sim::Mutation::LimitResetCoolsCredential
         }
         _ => codex_client_sim::Mutation::None,
     };
@@ -1292,6 +1581,9 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
         check_responses_usage_cost_and_invalid_payload(seed, &clock, &mut stats, &mut digest)?;
         check_run_event_decoding(&mut stats, &mut digest)?;
         check_assistant_text_reset(&mut stats, &mut digest)?;
+        host_tokens::check(seed, &clock)?;
+        stats.wire_checks += 1;
+        digest = fnv(digest, b"host_tokens");
         Ok((digest, stats))
     });
     nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);

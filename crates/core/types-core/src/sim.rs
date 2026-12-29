@@ -8,9 +8,13 @@ pub enum Mutation {
     RunTerminalRejectsNullUsage,
     RunTerminalDropsDurationMs,
     RunNoticeAsError,
+    ModelCallContextWindowDropped,
     AssistantTextKeepsStale,
     AssistantTextIgnoresRunStart,
+    UnknownCostStatusRefused,
     ReportedUsdRejectsEmptyObject,
+    RunFailureKindLost,
+    ProviderRetryVetoLost,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

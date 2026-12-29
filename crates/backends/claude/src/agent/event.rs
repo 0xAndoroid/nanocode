@@ -69,6 +69,8 @@ pub(super) struct RunFinished<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reason_code: Option<nanocode_types::events::RunFailureReason>,
     pub(super) status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) failure: Option<nanocode_agent_core::events::RunFailure>,
     pub(super) model: &'a str,
     pub(super) reasoning_mode: &'a str,
     pub(super) effort: &'a str,
@@ -90,6 +92,7 @@ pub(super) struct RunFinished<'a> {
 pub(super) struct ModelCallStarted<'a> {
     pub(super) call_index: u32,
     pub(super) model: &'a str,
+    pub(super) context_window: nanocode_agent_core::events::ModelCallContextWindow,
     pub(super) reasoning_mode: &'a str,
     pub(super) effort: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +113,8 @@ pub(super) struct ModelCallCompleted<'a> {
     pub(super) time_to_dispatch_ns: Option<u64>,
     pub(super) tool_calls: usize,
     pub(super) usage: ModelCallUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) billing: Option<nanocode_types::events::ModelCallBilling>,
     pub(super) speed: &'static str,
     pub(super) timing: CallTiming,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -621,7 +626,7 @@ mod tests {
     fn interrupted_mcp_stays_live_only() {
         use super::super::{
             AgentEventKind, AgentEventPublisher, Claude, ClaudeNestedToolUpdate, LiveNestedCalls,
-            NestedToolRoute, assemble, durable_prompt_tests::test_runtime,
+            NestedToolRoute, assemble, test_runtime,
         };
         let runtime = test_runtime();
         let _guard = runtime.enter();
@@ -704,6 +709,7 @@ mod tests {
         let finished = RunFinished {
             status: "completed",
             reason_code: None,
+            failure: None,
             model: "claude-opus-4-6",
             reasoning_mode: "adaptive",
             effort: "high",

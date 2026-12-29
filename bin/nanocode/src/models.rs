@@ -32,6 +32,22 @@ pub struct Group {
     pub models: Vec<(Route, ModelSelection, Option<String>)>,
 }
 
+const ANTIGRAVITY_MODELS: [&str; 13] = [
+    DEFAULT_MODEL,
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-helium",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+];
+
 pub fn catalog(clients: &ModelClients) -> Vec<Group> {
     let mut groups = Vec::new();
     for family in HarnessFamily::builtin() {
@@ -46,7 +62,19 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
     groups.push(Group {
         title: family_label(&gemini.family()).to_owned(),
         note: None,
-        models: vec![(Route::Native, gemini, None)],
+        models: ANTIGRAVITY_MODELS
+            .into_iter()
+            .map(|model| (Route::Native, AntigravityHarness::selection(model), None))
+            .collect(),
+    });
+    groups.push(Group {
+        title: "Offline · local Metal inference".to_owned(),
+        note: None,
+        models: vec![(
+            Route::Offline,
+            crate::offline::model(),
+            Some("Qwen4-35B-A3B local".to_owned()),
+        )],
     });
     if let Some(go) = clients.opencode_go_models() {
         let (models, note) = match go.group() {

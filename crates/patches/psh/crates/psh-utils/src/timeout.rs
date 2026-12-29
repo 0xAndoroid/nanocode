@@ -137,12 +137,12 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     let mut child = ctx.spawn(command, SpawnEnv::default()).await;
     // 0 (or inf) means no limit.
     if secs == 0.0 || secs.is_infinite() {
-        return child.wait().await;
+        return ctx.forward_status(child.wait_status().await);
     }
     let done = {
         let mut timer = Box::pin(ctx.sleep(Duration::from_secs_f64(secs)));
         std::future::poll_fn(|cx| {
-            if let Poll::Ready(s) = child.poll_wait(cx) {
+            if let Poll::Ready(s) = child.poll_status(cx) {
                 return Poll::Ready(Some(s));
             }
             match timer.as_mut().poll(cx) {
@@ -153,7 +153,7 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         .await
     };
     if let Some(status) = done {
-        return status;
+        return ctx.forward_status(status);
     }
     if verbose {
         ctx.error(&format!("sending signal {sig_name} to command '{shown}'"))

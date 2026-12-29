@@ -214,9 +214,12 @@ impl AntigravityFacts {
         self.reconciles
     }
 
+    pub(crate) const fn reconciles_results(&self) -> bool {
+        self.only && self.reconciles
+    }
+
     pub(crate) fn proves_undispatched(&self) -> bool {
-        self.only
-            && self.reconciles
+        self.reconciles_results()
             && !crate::sim::mutated(crate::sim::Mutation::FactsUndispatchedUnknown)
     }
 

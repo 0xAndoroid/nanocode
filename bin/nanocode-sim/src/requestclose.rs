@@ -47,6 +47,8 @@ const RESULT_A: &str = "found-alpha";
 const RESULT_B: &str = "found-bravo";
 const ADDENDUM: &str = "one more detail";
 const COMPLETION_MARK: &str = "<subagent_completion";
+const WAIT_READ_FIRST_CHILD_DELAY: Duration = Duration::from_millis(50);
+const WAIT_READ_SECOND_CHILD_DELAY: Duration = Duration::from_millis(350);
 const EPOCHS_MAX: u64 = 6;
 const CRASH_AFTER: Duration = Duration::from_secs(600);
 const DRIVES_MAX: u64 = 400;
@@ -274,9 +276,15 @@ impl Wire {
             if messages.len() > 1 {
                 return say("child finished");
             }
+            if mark == CHILD_A && self.waits.load(Ordering::Acquire) {
+                nanocode_platform::sleep(WAIT_READ_FIRST_CHILD_DELAY).await;
+            }
             if mark == CHILD_B {
                 while !self.released.load(Ordering::Acquire) {
                     nanocode_platform::sleep(Duration::from_millis(5)).await;
+                }
+                if self.waits.load(Ordering::Acquire) {
+                    nanocode_platform::sleep(WAIT_READ_SECOND_CHILD_DELAY).await;
                 }
             }
             return python(&format!(

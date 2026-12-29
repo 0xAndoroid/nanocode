@@ -153,6 +153,7 @@ pub(super) enum Command {
     GenerateTitle {
         content: String,
         model: Model,
+        thinking: Thinking,
         result: oneshot::Sender<Result<Option<String>>>,
     },
     Shutdown,

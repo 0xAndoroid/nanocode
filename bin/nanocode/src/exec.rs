@@ -108,6 +108,14 @@ fn run(
                 )
                 .boxed()
                 .await?;
+                if let Err(error) = host
+                    .config
+                    .clients
+                    .check_auth_model(ready.route, &ready.model)
+                {
+                    drop(ready.agent.shutdown().await);
+                    return Err(error);
+                }
                 let (asked, runs) = (
                     prepared.route.label(&prepared.model),
                     ready.route.label(&ready.model),
@@ -157,6 +165,9 @@ fn run(
                 agent
                     .set_title(nanocode::SessionTitle::Chosen(title))
                     .await?;
+            }
+            if args.json && resume.is_some() && host.config.gates.is_some() {
+                stream_interrupted(&agent).await?;
             }
             for pending in pending {
                 eprintln!("nanocode: resuming interrupted turn {}", pending.id);
@@ -241,6 +252,42 @@ fn run(
         flushed?;
         Ok(())
     })
+}
+
+async fn stream_interrupted(agent: &nanocode::Agent) -> Result<()> {
+    let requests = agent.interrupted_requests();
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut stderr = std::io::stderr();
+    for request in requests {
+        writeln!(stderr, "nanocode: resuming interrupted turn {request}")?;
+    }
+    let mut events = agent.subscribe();
+    let mut recovery = std::pin::pin!(agent.resume_interrupted_turns());
+    let mut printer = stream::Printer::new(std::io::BufWriter::new(std::io::stdout()), false);
+    let outcome = loop {
+        let event = match events.try_recv() {
+            Some(event) => event,
+            None => {
+                printer.flush()?;
+                nanocode_sync::select! {
+                    result = recovery.as_mut() => break result,
+                    next = events.recv() => match next {
+                        Some(event) => event,
+                        None => break recovery.await,
+                    },
+                }
+            }
+        };
+        printer.json(&event)?;
+    };
+    while let Some(event) = events.try_recv() {
+        printer.json(&event)?;
+    }
+    printer.flush()?;
+    outcome?;
+    Ok(())
 }
 
 struct Signals {

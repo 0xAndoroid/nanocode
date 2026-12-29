@@ -47,6 +47,8 @@ struct CurrentExecution {
     warmup_cost: Option<crate::client::pricing::EstimatedUsdCost>,
     context_window_tokens: u64,
     force_compaction: bool,
+    #[serde(default, skip_serializing_if = "TurnCompaction::is_default")]
+    turn_compaction: TurnCompaction,
     tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_response_id: Option<String>,
@@ -311,6 +313,7 @@ impl ModelRun {
         session.host_binding = saved.host_binding;
         session.prefix_settings = saved.prefix_settings;
         self.force_compaction = saved.force_compaction;
+        self.turn_compaction = saved.turn_compaction;
         self.instruction_revision = saved.instruction_revision;
         let restored_continuation =
             (!prefix_changed && !history_changed && self.config.store_responses)
@@ -510,6 +513,7 @@ impl ModelRun {
             warmup_cost: self.stats.warmup_usage.cost.estimated().cloned(),
             context_window_tokens: self.config.context_window_tokens,
             force_compaction: cut.is_none() && self.force_compaction,
+            turn_compaction: self.turn_compaction,
             tool_call_indices: self.tool_call_indices.clone(),
             previous_response_id: session
                 .conversation

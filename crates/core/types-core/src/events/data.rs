@@ -605,6 +605,14 @@ pub struct ModelCallStarted {
     pub cache_ttl: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelCallContextWindow {
+    pub tokens: u64,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_compact_token_limit: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ModelCallCompleted {
     pub call_index: u32,

@@ -131,6 +131,22 @@ impl AgentEventKind {
 }
 
 impl AgentEvent {
+    pub fn model_call_context_window(
+        &self,
+    ) -> Result<Option<super::ModelCallContextWindow>, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Payload {
+            context_window: Option<super::ModelCallContextWindow>,
+        }
+        if self.kind != AgentEventKind::ModelCallStarted
+            || crate::sim::mutated(crate::sim::Mutation::ModelCallContextWindowDropped)
+        {
+            return Ok(None);
+        }
+        self.decode_payload::<Payload>()
+            .map(|value| value.context_window)
+    }
+
     pub fn model_call_timing(&self) -> Result<Option<super::ModelCallTiming>, serde_json::Error> {
         #[derive(Deserialize)]
         struct Payload {
@@ -145,6 +161,18 @@ impl AgentEvent {
             model_elapsed_ns: Option<u64>,
         }
         serde_json::from_str::<Payload>(self.payload.get()).map(|value| value.model_elapsed_ns)
+    }
+
+    pub fn model_call_reported_model(&self) -> Result<Option<String>, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Payload {
+            reported_model: Option<String>,
+        }
+        if self.kind != AgentEventKind::ModelCallCompleted {
+            return Ok(None);
+        }
+        self.decode_payload::<Payload>()
+            .map(|value| value.reported_model)
     }
 
     fn decode_run_error(&self) -> Result<super::RunEvent, serde_json::Error> {

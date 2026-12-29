@@ -3,7 +3,13 @@ use serde_json::Value;
 
 use super::{FIRST_REQUEST, LONG_RESULT, LONG_RESULT_REPEATS, SESSION, Wire};
 
-pub(super) async fn check(facts: &nanocode_gates::GateFacts, wire: &Wire) -> Result<(), String> {
+pub(super) async fn check(
+    facts: &nanocode_gates::GateFacts,
+    wire: &Wire,
+    stored: bool,
+) -> Result<(), String> {
+    use nanocode_backend_codex::client::{FunctionOutputBody, session::truncated_output};
+
     let replay = facts
         .log(SESSION)
         .replay()
@@ -29,14 +35,28 @@ pub(super) async fn check(facts: &nanocode_gates::GateFacts, wire: &Wire) -> Res
             results.len()
         ));
     }
+    use nanocode_gates::Extract;
+    let extract =
+        nanocode_backend_codex::durability::CodexExtract::new(stored, vec![super::TOOL.to_owned()]);
+    let mut held = Vec::new();
     for response in responses {
         let response = response.map_err(|error| format!("Codex model response: {error}"))?;
+        let raw = serde_json::value::to_raw_value(&response).map_err(|error| error.to_string())?;
+        let blocks = extract.blocks(&raw)?.blocks;
+        held.extend(
+            (0..blocks.len()).filter_map(|at| extract.intended(&blocks, at).map(|call| call.block)),
+        );
         if response["status"] != "completed" || response["usage"]["total_tokens"] != 2 {
             return Err(format!(
                 "Codex recovered {} with status {} and usage {} instead of completed and 2 tokens",
                 response["id"], response["status"], response["usage"]
             ));
         }
+    }
+    if held != [0] {
+        return Err(format!(
+            "Codex hold targets provider blocks {held:?}, expected [0]"
+        ));
     }
     let bodies = wire.bodies.get();
     let (body, _) = bodies.get(1).ok_or("missing Codex tool follow-up")?;
@@ -56,6 +76,20 @@ pub(super) async fn check(facts: &nanocode_gates::GateFacts, wire: &Wire) -> Res
             "Codex sent {} bytes, expected the truncated ledger",
             sent.len()
         ));
+    }
+    let original = FunctionOutputBody::Text(LONG_RESULT.repeat(LONG_RESULT_REPEATS).into());
+    let model = super::codex_model(stored);
+    let budget = model.tool_output_token_budget();
+    let limit = if model.truncates_tool_output_by_bytes() {
+        nanocode_backend_codex::client::session::with_serialization_allowance(budget)
+    } else {
+        nanocode_backend_codex::client::session::TOOL_OUTPUT_TOKEN_LIMIT
+    };
+    let Some(FunctionOutputBody::Text(expected)) = truncated_output(&original, limit) else {
+        return Err("the held Codex tool result did not exceed the token budget".to_owned());
+    };
+    if sent != expected.as_ref() {
+        return Err("the Codex tool result did not match the model's token budget".to_owned());
     }
     for result in results {
         let result = result.map_err(|error| format!("Codex hold result: {error}"))?;

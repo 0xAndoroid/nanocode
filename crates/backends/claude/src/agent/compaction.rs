@@ -353,7 +353,8 @@ impl State {
                 template.effort_updates = false;
             }
             if !template.effort_updates
-                && crate::sim::mutated(crate::sim::Mutation::CompactionLowersEffort)
+                && (crate::sim::mutated(crate::sim::Mutation::CompactionLowersEffort)
+                    || crate::sim::mutated(crate::sim::Mutation::CompactionLowersTopLevelEffort))
                 && let Some(config) = &mut template.output_config
             {
                 config.effort = Some(crate::Effort::Low);

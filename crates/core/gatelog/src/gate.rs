@@ -573,18 +573,22 @@ impl Writer {
         self.send_inner(Kind::Reply, Turn::Replied { seq }, None, restore_entries)
     }
 
-    fn carried(&self) -> impl Iterator<Item = &Entry> {
-        self.pending.entries.iter().filter(|entry| match entry {
-            Entry::Input { class, .. } => *class != InputClass::Harness,
-            Entry::Value { .. } => !sim::mutated(Mutation::CompactionValuesDropped),
-            _ => false,
-        })
+    fn carried(&self) -> impl Iterator<Item = (usize, &Entry)> {
+        self.pending
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| match entry {
+                Entry::Input { class, .. } => *class != InputClass::Harness,
+                Entry::Value { .. } => !sim::mutated(Mutation::CompactionValuesDropped),
+                _ => false,
+            })
     }
 
     #[must_use]
     pub fn carried_chunks(&self) -> Vec<Hash> {
         let mut missing = Vec::new();
-        for entry in self.carried() {
+        for (_, entry) in self.carried() {
             let Some(Content::Chunks { chunks, .. }) = entry.content() else {
                 continue;
             };
@@ -645,8 +649,22 @@ impl Writer {
         template: Hash,
         summary: &[u8],
         retained: Vec<Entry>,
+        seen: (Vec<(u64, ClientId)>, Vec<(u64, ClientId)>),
+        bodies: &[ChunkRow],
+    ) -> Result<&Encoded, WriterError> {
+        self.compact_carrying(template, summary, retained, seen, bodies, |_, _, bytes| {
+            bytes
+        })
+    }
+
+    pub fn compact_carrying(
+        &mut self,
+        template: Hash,
+        summary: &[u8],
+        retained: Vec<Entry>,
         (seen, prompts): (Vec<(u64, ClientId)>, Vec<(u64, ClientId)>),
         bodies: &[ChunkRow],
+        carry: impl Fn(usize, InputClass, Vec<u8>) -> Vec<u8>,
     ) -> Result<&Encoded, WriterError> {
         self.idle()?;
         let then = match self.turn {
@@ -661,10 +679,16 @@ impl Writer {
         };
         let carried = self
             .carried()
-            .map(|entry| {
+            .map(|(index, entry)| {
                 let bytes = match entry.content() {
                     Some(content) => self.carried_bytes(content, bodies)?,
                     None => None,
+                };
+                let bytes = match (entry, bytes) {
+                    (Entry::Input { class, .. }, Some(bytes)) => {
+                        Some(carry(index, *class, bytes))
+                    }
+                    (_, bytes) => bytes,
                 };
                 Ok((entry.clone(), bytes))
             })

@@ -131,10 +131,11 @@ pub enum Mutation {
     GeminiUndispatchedUnknown,
     GeminiCompactionSpliced,
     GeminiRoundSpliced,
+    GeminiResultStamped,
     ClaudePromptTwice,
 }
 
-pub const ALL: [Mutation; 22] = [
+pub const ALL: [Mutation; 23] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -156,6 +157,7 @@ pub const ALL: [Mutation; 22] = [
     Mutation::GeminiUndispatchedUnknown,
     Mutation::GeminiCompactionSpliced,
     Mutation::GeminiRoundSpliced,
+    Mutation::GeminiResultStamped,
     Mutation::ClaudePromptTwice,
 ];
 
@@ -175,6 +177,7 @@ impl Mutation {
             Self::GeminiUndispatchedUnknown => "runtime_gemini_undispatched_unknown",
             Self::GeminiCompactionSpliced => "runtime_gemini_compaction_spliced",
             Self::GeminiRoundSpliced => "runtime_gemini_round_spliced",
+            Self::GeminiResultStamped => "runtime_gemini_result_stamped",
             Self::ClaudePromptTwice => "runtime_claude_prompt_twice",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
@@ -198,7 +201,8 @@ impl Mutation {
             | Self::ResumeForgetsUsage
             | Self::ResumeDropsUsage
             | Self::ResumeDropsRevision
-            | Self::FinalAnswerAsked => Invariant::D5,
+            | Self::FinalAnswerAsked
+            | Self::GeminiResultStamped => Invariant::D5,
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
             Self::PromptsDropped => Invariant::D2,
@@ -234,6 +238,7 @@ impl Mutation {
             | Self::GeminiPromptTwice
             | Self::GeminiUndispatchedUnknown
             | Self::GeminiCompactionSpliced
+            | Self::GeminiResultStamped
             | Self::GeminiRoundSpliced
             | Self::ClaudePromptTwice => nanocode_gates::sim::Mutation::None,
         }
@@ -262,6 +267,7 @@ impl Mutation {
             | Self::GeminiPromptTwice
             | Self::GeminiUndispatchedUnknown
             | Self::GeminiCompactionSpliced
+            | Self::GeminiResultStamped
             | Self::GeminiRoundSpliced => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -288,6 +294,7 @@ impl Mutation {
             | Self::GeminiPromptTwice
             | Self::GeminiUndispatchedUnknown
             | Self::GeminiCompactionSpliced
+            | Self::GeminiResultStamped
             | Self::GeminiRoundSpliced
             | Self::ClaudePromptTwice => nanocode_durability::sim::Mutation::None,
         }
@@ -306,6 +313,9 @@ impl Mutation {
             }
             Self::GeminiCompactionSpliced => {
                 nanocode_backend_antigravity::sim::Mutation::FactsCompactionSpliced
+            }
+            Self::GeminiResultStamped => {
+                nanocode_backend_antigravity::sim::Mutation::FactsResultStamped
             }
             Self::GeminiRoundSpliced => nanocode_backend_antigravity::sim::Mutation::FactsRoundSpliced,
             _ => nanocode_backend_antigravity::sim::Mutation::None,

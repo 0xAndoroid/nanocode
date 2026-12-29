@@ -19,18 +19,28 @@ pub struct Tokens {
 impl Tokens {
     #[must_use]
     pub const fn of(usage: &TurnUsage) -> Self {
-        Self {
+        let mut tokens = Self {
             input: usage.input_tokens(),
             cache_read: usage.cached_input_tokens(),
             cache_write: usage.cache_write_input_tokens(),
             output: usage.output_tokens(),
             reasoning: usage.reasoning_output_tokens(),
+        };
+        if tokens.total() != usage.total_tokens()
+            && let Some(cached) = tokens.cache_read.checked_add(tokens.cache_write)
+            && let Some(uncached) = tokens.input.checked_sub(cached)
+        {
+            tokens.input = uncached;
         }
+        tokens
     }
 
     #[must_use]
     pub const fn total(self) -> u64 {
-        self.input.saturating_add(self.output)
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.output)
     }
 
     const fn add(&mut self, other: Self) {
@@ -70,12 +80,16 @@ impl Step {
         model: impl Into<String>,
         usage: &TurnUsage,
     ) -> Self {
+        let mut tokens = Tokens::of(usage);
+        if mutated(Mutation::CacheCountedTwice) {
+            tokens.input = usage.input_tokens();
+        }
         Self {
             key: key.into(),
             agent: agent.into(),
             turn: turn.into(),
             model: model.into(),
-            tokens: Tokens::of(usage),
+            tokens,
             model_nano_usd: usage.estimated_cost().map(|cost| cost.amount().nano_usd()),
             placement: None,
         }

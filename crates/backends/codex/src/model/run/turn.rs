@@ -1,6 +1,7 @@
 use super::facts::StoppedCall;
 use super::*;
 use crate::agent::execution::ExecutionFuture;
+use crate::client::events::RunFailure;
 use crate::client::transport::layer::origin;
 use nanocode_agent_core::compaction::{PreparedCompaction as _, Round};
 
@@ -179,6 +180,7 @@ impl ModelRun {
         self.service_tier = service_tier;
         self.start_timing();
         self.stats = RunStats::default();
+        self.turn_compaction = TurnCompaction::default();
         if let Some(tools) = &self.active_tools {
             tools.begin_turn();
         }
@@ -375,6 +377,7 @@ impl ModelRun {
         &self,
         status: &'static str,
         error: Option<&NanocodeError>,
+        committed_failure: Option<RunFailure>,
     ) -> Result<()> {
         let usage = self.stats.turn_usage();
         let kind = if status == "completed" {
@@ -392,6 +395,11 @@ impl ModelRun {
             &self.stats,
             &usage,
         );
+        if matches!(error, Some(NanocodeError::ReplayedExecutionFailed(_)))
+            && let Some(failure) = committed_failure
+        {
+            payload.failure = Some(failure);
+        }
         if let Some(error) = error.and_then(crate::error::ErrorExt::responses_error)
             && error.is_rate_limited()
         {
@@ -1123,6 +1131,7 @@ impl ModelRun {
                 &mut commentary_only_loops,
             );
             let previous_history = session.conversation.shared_history();
+            let delta_start = session.conversation.managed.delta_start();
             session
                 .conversation
                 .managed
@@ -1136,10 +1145,27 @@ impl ModelRun {
                 .map_err(|_| NanocodeError::MalformedResponse {
                     detail: "completed turn did not have a response ID",
                 })?;
+            if resumed
+                && crate::sim::mutated(crate::sim::Mutation::ResumedDeltaReplayed)
+                && let Some(id) = &self.stats.last_response_id
+            {
+                session
+                    .conversation
+                    .managed
+                    .resume_continuation(id, delta_start)
+                    .map_err(|error| NanocodeError::InvalidExecutionPolicy(error.to_string()))?;
+            }
             session.conversation.reasoning.reconcile_history_repair(
                 previous_history.iter(),
                 session.conversation.managed.history(),
             );
+            if self.turn_compaction == TurnCompaction::AwaitingRelief
+                && self
+                    .auto_compact_token_limit()
+                    .is_some_and(|limit| session.conversation.active_context_tokens() < limit)
+            {
+                self.turn_compaction = TurnCompaction::Ready;
+            }
             let checked_final = if code_calls.is_empty() && end_turn == Some(false) {
                 None
             } else {
@@ -1413,6 +1439,9 @@ impl ModelRun {
                     model_call_index = call_index,
                     "turn ended after its tool batch at its owner's request"
                 );
+                if crate::sim::mutated(crate::sim::Mutation::SubmitDropsPendingOutput) {
+                    session.conversation.managed.clear_delta();
+                }
                 return Ok(String::new());
             }
             if let Some(notice) = self

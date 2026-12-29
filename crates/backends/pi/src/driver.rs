@@ -23,6 +23,7 @@ use crate::types::{
     estimate_model_messages_tokens, has_preservable_reasoning,
 };
 use history::{History, LocalHistory, Replacement, Write};
+use nanocode_agent_config::configuration::run_failure;
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ExecutionPolicyDisposition, ForkRequest,
     HarnessFamily, Lineage, ModelSelection, Mutability, NanocodeError, Persistence, Result,
@@ -2064,6 +2065,7 @@ impl Inner {
                     json!({ "message": error.to_string() }),
                 );
                 let mut payload = json!({
+                    "failure": run_failure(error),
                     "reason_code": error.failure_reason(),
                     "status": match error {
                         NanocodeError::TurnCancelled | NanocodeError::TurnStopped => "cancelled",
@@ -3086,6 +3088,7 @@ impl Inner {
                                 AgentEventKind::RunFailed,
                                 json!({
                                     "status": "cancelled",
+                                    "failure": run_failure(&NanocodeError::TurnCancelled),
                                     "reason_code": NanocodeError::TurnCancelled.failure_reason(),
                                     "model": model,
                                     "transport": transport,

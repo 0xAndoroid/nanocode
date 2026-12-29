@@ -7,7 +7,7 @@ use nanocode::{
     ClaudeHarness, ClaudeModel, CodexHarness, HarnessFamily, Model, ModelSelection, Nanocode,
     OpenAi, Runner, RunnerServerConfig, Thinking,
     agent::{Agent, AgentEvents},
-    antigravity::{AntigravityHarness, DEFAULT_MODEL, FAMILY, GoogleBuilder},
+    antigravity::{AntigravityHarness, FAMILY, GoogleBuilder},
     claude::ClaudeClient,
     durability::SessionStore,
     pi::PiBuilder,
@@ -52,6 +52,7 @@ pub struct ModelClients {
     mcp_servers: Vec<(String, nanocode::tools::mcp::McpServer)>,
     models: Option<Served>,
     custom_claude_endpoint: bool,
+    subscriptions_only: bool,
     unlisted: Option<HarnessFamily>,
     warm_up: Option<Arc<dyn Fn() -> WarmUp + Send + Sync>>,
     status: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
@@ -61,6 +62,7 @@ pub struct ModelClients {
     tempo: Option<Tempo>,
     opencode_go: Option<OpenCodeGo>,
     openrouter: Option<OpenRouter>,
+    offline: Option<crate::offline::OfflineServer>,
 }
 
 #[derive(Clone)]
@@ -77,6 +79,7 @@ pub enum Route {
     Boundless,
     OpenCodeGo,
     OpenRouter,
+    Offline,
 }
 
 impl Route {
@@ -87,6 +90,7 @@ impl Route {
             Self::Boundless => Some(Tempo::BOUNDLESS),
             Self::OpenCodeGo => Some(OpenCodeGo::NAME),
             Self::OpenRouter => Some(OpenRouter::NAME),
+            Self::Offline => Some(crate::offline::PROVIDER_NAME),
         }
     }
 
@@ -97,6 +101,7 @@ impl Route {
             Some(Tempo::BOUNDLESS) => Ok(Self::Boundless),
             Some(OpenCodeGo::NAME) => Ok(Self::OpenCodeGo),
             Some(OpenRouter::NAME) => Ok(Self::OpenRouter),
+            Some(crate::offline::PROVIDER_NAME) => Ok(Self::Offline),
             Some(other) => Err(format!("this build does not route models through {other}").into()),
         }
     }
@@ -108,6 +113,7 @@ impl Route {
             Self::Boundless => format!("{}{}/{model}", Tempo::PREFIX, Tempo::BOUNDLESS),
             Self::OpenCodeGo => format!("{}{model}", OpenCodeGo::PREFIX),
             Self::OpenRouter => format!("{}{model}", OpenRouter::PREFIX),
+            Self::Offline => crate::offline::MODEL_ID.to_owned(),
         }
     }
 }
@@ -134,6 +140,9 @@ pub fn follows_harness(route: Route, model: &ModelSelection, family: &HarnessFam
                 && model
                     .as_codex()
                     .is_none_or(|model| !Model::ALL.contains(&model))
+        }
+        Route::Offline => {
+            *family == nanocode::HarnessFamily::Codex || *family == nanocode::HarnessFamily::Claude
         }
         Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => false,
     }
@@ -248,6 +257,26 @@ impl ModelClients {
     pub fn claude(mut self, claude: impl Fn() -> ClaudeClient + Send + Sync + 'static) -> Self {
         self.embed = self.embed.claude(claude);
         self
+    }
+
+    pub(crate) fn subscriptions(mut self, directory: PathBuf) -> Self {
+        self.subscriptions_only = true;
+        let auth = nanocode::codex::OpenAiAuth::chatgpt_in(directory.clone());
+        self.openai(move || OpenAi::builder(auth.clone()))
+            .claude(move || ClaudeClient::subscription_in(directory.clone()))
+    }
+
+    pub(crate) fn check_auth_model(&self, route: Route, model: &ModelSelection) -> Result<()> {
+        if self.subscriptions_only
+            && !(route == Route::Native
+                && (model.as_claude().is_some()
+                    || model.as_codex().is_some_and(|model| !model.is_custom())))
+        {
+            return Err(
+                "--auth-home requires a native Codex or Claude model on its own harness".into(),
+            );
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -535,17 +564,27 @@ impl ModelClients {
         self.openrouter.as_ref()
     }
 
+    #[must_use]
+    pub(crate) fn offline(mut self, server: crate::offline::OfflineServer) -> Self {
+        self.offline = Some(server);
+        self
+    }
+
     pub(crate) const fn serves_route(&self, route: Route) -> bool {
         match route {
             Route::Native => true,
             Route::Tempo | Route::Boundless => self.tempo.is_some(),
             Route::OpenCodeGo => self.opencode_go.is_some(),
             Route::OpenRouter => self.openrouter.is_some(),
+            Route::Offline => self.offline.is_some(),
         }
     }
 
     pub(crate) fn resolve(&self, value: &str) -> Result<(Route, ModelSelection)> {
         let value = value.trim();
+        if crate::offline::is_offline_name(value) {
+            return Ok((Route::Offline, crate::offline::model()));
+        }
         if let Some(id) = value.strip_prefix(OpenCodeGo::PREFIX) {
             let go = self.opencode_go.as_ref().ok_or_else(|| {
                 format!(
@@ -600,8 +639,10 @@ impl ModelClients {
     }
 
     pub fn parse_model(&self, value: &str) -> Result<ModelSelection> {
-        if value.trim().eq_ignore_ascii_case(DEFAULT_MODEL) {
-            return Ok(AntigravityHarness::selection(DEFAULT_MODEL));
+        let trimmed = value.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("gemini-") {
+            return Ok(AntigravityHarness::selection(lower));
         }
         let listed = self.listed_model(value);
         let decided = self.codex_models().is_none_or(|served| served.is_ok())
@@ -1001,7 +1042,7 @@ impl Host {
         thinking: Thinking,
     ) -> Result<Self> {
         let hedging = Arc::new(nanocode::hedge::Hedging::new(config.hedge));
-        let strict = config.auth_mode != AuthModeArg::Auto;
+        let strict = config.auth_mode != AuthModeArg::Auto || config.clients.subscriptions_only;
         let family = model.family();
         let (tempo_openai, tempo_claude, boundless) =
             match config.clients.tempo.as_ref().filter(|_| !strict) {
@@ -1057,6 +1098,20 @@ impl Host {
                 ),
                 None => (None, None),
             };
+        let (offline_openai, offline_claude, offline_window) = match &config.clients.offline {
+            Some(offline) => (
+                Some(
+                    offline
+                        .openai()
+                        .raw_api_events(false)
+                        .hedging(Arc::clone(&hedging))
+                        .build()?,
+                ),
+                Some(offline.claude()),
+                offline.context_window(),
+            ),
+            None => (None, None, None),
+        };
         let go_api = config.clients.opencode_go.clone();
         let codex_go_windows = config.clients.opencode_go.clone();
         let codex_openrouter_windows = config.clients.openrouter.clone();
@@ -1193,6 +1248,10 @@ impl Host {
                             };
                         }
                         Some(Route::OpenRouter) => return openrouter_responses.clone(),
+                        Some(Route::Offline) => return offline_openai.clone(),
+                        _ if request.model.as_str() == crate::offline::MODEL_ID => {
+                            return offline_openai.clone();
+                        }
                         Some(Route::Native)
                             if request
                                 .model
@@ -1218,6 +1277,11 @@ impl Host {
                 .codesign(config.codesign)
                 .configure(move |builder| {
                     let window = context_window
+                        .or_else(|| {
+                            (builder.selected_model().as_str() == crate::offline::MODEL_ID)
+                                .then_some(offline_window)
+                                .flatten()
+                        })
                         .or_else(|| {
                             listed_window(listed.as_ref(), builder.selected_model().as_str())
                         })
@@ -1280,6 +1344,10 @@ impl Host {
                     Some(Route::Tempo) => tempo_claude.clone(),
                     Some(Route::OpenCodeGo) => go_claude.clone(),
                     Some(Route::OpenRouter) => openrouter_claude.clone(),
+                    Some(Route::Offline) => offline_claude.clone(),
+                    _ if request.model.as_str() == crate::offline::MODEL_ID => {
+                        offline_claude.clone()
+                    }
                     Some(Route::Native)
                         if !request.model.is_openai_model()
                             && request.model.as_claude().is_none() =>
@@ -1458,7 +1526,14 @@ impl Host {
             .thinking(thinking)
             .build()?;
         if let Some(subagents) = runtime.subagents() {
-            if strict {
+            if config.clients.offline.is_some() {
+                subagents.set_spawn_policy(nanocode::subagents::SpawnPolicy {
+                    models: Some(vec![model.clone()]),
+                    default_model: Some(model.clone()),
+                    min_thinking: Some(Thinking::None),
+                    ..nanocode::subagents::SpawnPolicy::default()
+                });
+            } else if strict {
                 subagents.update_spawn_policy(|policy| {
                     policy.models = Some(vec![model.clone()]);
                     policy.default_model = Some(model.clone());
@@ -1557,7 +1632,10 @@ impl Host {
     }
 
     async fn window_listed(&self, model: &ModelSelection) -> Result<()> {
-        if self.config.context_window.is_none() && !native_model(model) {
+        if self.config.context_window.is_none()
+            && !native_model(model)
+            && model.as_str() != crate::offline::MODEL_ID
+        {
             self.config.clients.listed().await?;
         }
         Ok(())

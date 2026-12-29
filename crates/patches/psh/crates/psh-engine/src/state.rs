@@ -412,6 +412,7 @@ pub(crate) struct Vp {
     pub in_subst: bool,
     pub ignores: u64,
     pub program: bool,
+    pub child_status: Option<crate::host::ExitStatus>,
     /// Function definitions; shared with subshells until one defines or unsets.
     pub funcs: Rc<HashMap<String, Rc<Func>>>,
     /// One frame per running function call: the variables its `local`s shadow.
@@ -616,6 +617,7 @@ impl Vp {
         sub.depth += 1;
         sub.top = false;
         sub.own_sigs = Cell::new(0);
+        sub.child_status = None;
         sub.fork_job = false;
         sub.bg_simple = false;
         sub.job_own = false;

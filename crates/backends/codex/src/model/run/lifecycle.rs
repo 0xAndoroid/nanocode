@@ -1,7 +1,8 @@
 use super::*;
 use crate::agent::compactions::{Compactions, IdleInstall};
 use nanocode_agent_core::compaction::{
-    CompactionInstalled, CompactionTail, ContextLoad, Install, InstalledCompaction, Round,
+    CompactionInstalled, CompactionTail, CompactionTrigger, ContextLoad, Install,
+    InstalledCompaction, Round,
 };
 use nanocode_durability_core::TailTurn;
 
@@ -136,6 +137,14 @@ impl ModelRun {
             trigger: self.auto_compact_token_limit(),
         };
         let forced = self.force_compaction && load.trigger.is_some();
+        if !forced
+            && self.turn_compaction == TurnCompaction::AwaitingRelief
+            && load.trigger.is_some_and(|limit| load.input >= limit)
+            && load.input <= load.window
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionUnbounded)
+        {
+            return Err(crate::error::CompactionStalled.into_error());
+        }
         let compactions = Arc::clone(&self.compactions);
         let stopped = self.stopped();
         let mut live = LiveHistory {
@@ -293,6 +302,7 @@ impl ModelRun {
     ) -> Result<CompactionInstalled> {
         let Install {
             installed,
+            trigger,
             cut,
             snapshot,
             summary,
@@ -359,6 +369,10 @@ impl ModelRun {
                 )
                 .await?;
         }
+        self.turn_compaction = match trigger {
+            CompactionTrigger::Threshold if idle.is_none() => TurnCompaction::AwaitingRelief,
+            _ => TurnCompaction::Ready,
+        };
         self.persist_cut(
             &mut next,
             rejected,

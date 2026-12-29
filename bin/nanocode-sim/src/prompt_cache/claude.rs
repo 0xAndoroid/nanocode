@@ -1050,23 +1050,6 @@ fn check_folded_prefix(
     Ok(())
 }
 
-fn until_local_midnight() -> Duration {
-    let start =
-        nanocode_platform::UNIX_EPOCH + Duration::from_secs(crate::host::SIMULATED_START_UNIX_SECS);
-    let first_day = nanocode_platform::utc_date(start);
-    let mut before = 0;
-    let mut after = 2 * 24 * 60 * 60;
-    while before + 1 < after {
-        let mid = u64::midpoint(before, after);
-        if nanocode_platform::local_date(start + Duration::from_secs(mid)) <= first_day {
-            before = mid;
-        } else {
-            after = mid;
-        }
-    }
-    Duration::from_secs(after)
-}
-
 // 4. claude_folded_date_strict_ttl_match (FoldedDateStrictTtlMatch)
 fn check_folded_date_strict_ttl(
     seed: u64,
@@ -1075,8 +1058,13 @@ fn check_folded_date_strict_ttl(
 ) -> Result<(), String> {
     let mut rng = Rng::derive(seed, "claude_folded_date_strict_ttl");
     let clock = Clock::new();
-    let before_midnight = Duration::from_secs(5 * 60 - rng.below(30));
-    clock.skip(until_local_midnight() - before_midnight);
+    let midnight = nanocode_platform::UNIX_EPOCH
+        + Duration::from_secs(crate::host::SIMULATED_START_UNIX_SECS + 86_400);
+    let offset = nanocode_platform::utc_offset_seconds(midnight);
+    let before_midnight = (23 * 3600 + 55 * 60 + rng.below(30))
+        .checked_add_signed(-i64::from(offset))
+        .expect("the first local midnight after a full UTC day lies after the start");
+    clock.skip(Duration::from_secs(before_midnight));
     let rollover_step = Duration::from_secs(10 * 60 + rng.below(30));
     let session_id = format!("sim-folded-date-{seed}");
 
@@ -2189,15 +2177,10 @@ fn check_openai_fork_cache_key(
     Ok(())
 }
 
-// 13. claude_compaction_drops_effort_updates (CompactionDropsEffortUpdates)
-fn check_compaction_effort_updates(
-    seed: u64,
-    stats: &mut PromptCacheStats,
-    digest: &mut u64,
-) -> Result<(), String> {
+fn compaction_effort_wires(seed: u64, subscription: bool) -> Result<Vec<CapturedRequest>, String> {
     let clock = Clock::new();
 
-    let wires = run_sync(seed, "claude_compaction_effort", &clock, {
+    run_sync(seed, "claude_compaction_effort", &clock, {
         let clock = Arc::clone(&clock);
         async move {
             let transport = prompt_compaction_transport(&clock, move |turn, idx| match turn {
@@ -2225,17 +2208,19 @@ fn check_compaction_effort_updates(
                 },
             });
 
-            let (agent, _events) = Claude::builder(
-                sim_client(Arc::clone(&transport), "http://claude.sim")?,
-                MODEL_OPUS,
-                crate::context(),
-            )
-            .thinking(Thinking::High)
-            .map_err(|err| format!("thinking high: {err}"))?
-            .context_window_tokens(20_000)
-            .auto_compact_window_tokens(10_000)
-            .build()
-            .map_err(|err| format!("build opus agent: {err}"))?;
+            let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
+            let client = if subscription {
+                client.subscription_compatibility()
+            } else {
+                client
+            };
+            let (agent, events) = Claude::builder(client, MODEL_OPUS, crate::context())
+                .thinking(Thinking::High)
+                .map_err(|err| format!("thinking high: {err}"))?
+                .context_window_tokens(20_000)
+                .auto_compact_window_tokens(10_000)
+                .build()
+                .map_err(|err| format!("build opus agent: {err}"))?;
 
             run_prompt(&agent, PromptRequest::new(format!("ce1-{seed}"))).await?;
             agent
@@ -2246,10 +2231,18 @@ fn check_compaction_effort_updates(
             run_prompt(&agent, PromptRequest::new(format!("ce3-{seed}"))).await?;
             compacted(&agent).await?;
 
+            super::check_context_windows(events, 20_000, 9_500, 3)?;
             Ok(transport.captured())
         }
-    })?;
+    })
+}
 
+fn check_compaction_effort_updates(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let wires = compaction_effort_wires(seed, false)?;
     let compact_req = wires
         .iter()
         .filter_map(|w| parse_wire(&w.body, "ce_req").ok())
@@ -2526,6 +2519,59 @@ fn check_recovery_usage(
             super::check_compaction_usage("claude_compaction_usage", &events, &COMPACTION_TOKENS)?
         }
     }
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
+fn check_subscription_compaction_effort(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let wires = compaction_effort_wires(seed, true)?;
+    let requests = wires
+        .iter()
+        .map(|wire| parse_wire(&wire.body, "subscription compaction effort"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let previous_prompt = format!("ce2-{seed}");
+    let previous = requests
+        .iter()
+        .find(|request| messages_contain_text(request, &previous_prompt))
+        .ok_or_else(|| "missing subscription request before compaction".to_owned())?;
+    let previous_effort = previous
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str);
+    if previous_effort != Some("medium") {
+        return Err(format!(
+            "subscription turn effort is {previous_effort:?}, expected medium"
+        ));
+    }
+
+    let mut saw_fallback = false;
+    for request in &requests {
+        let server = request.get("compaction").is_some();
+        let fallback = !server
+            && messages_contain_text(request, &previous_prompt)
+            && messages_contain_text(request, "summary");
+        saw_fallback |= fallback;
+        if (server || fallback)
+            && request
+                .pointer("/output_config/effort")
+                .and_then(Value::as_str)
+                != previous_effort
+        {
+            return Err(format!(
+                "subscription compaction changed effort from {previous_effort:?} to {:?}",
+                request.pointer("/output_config/effort")
+            ));
+        }
+    }
+    if !saw_fallback {
+        return Err("missing subscription fallback compaction request".to_owned());
+    }
+
     record_wires(digest, &wires);
     stats.claude_checks += 1;
     stats.compactions += 1;
@@ -4215,6 +4261,7 @@ pub fn run(
     check_openai_message_id_stability(seed, stats, digest)?;
     check_openai_fork_cache_key(seed, stats, digest)?;
     check_compaction_effort_updates(seed, stats, digest)?;
+    check_subscription_compaction_effort(seed, stats, digest)?;
     check_compaction_keeps_steer(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
     check_compaction_usage(seed, stats, digest)?;

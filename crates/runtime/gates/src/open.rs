@@ -140,6 +140,10 @@ impl Walk {
         self.base + self.made
     }
 
+    pub(crate) const fn cursor(&mut self) -> &mut Cursor {
+        &mut self.cursor
+    }
+
     fn push(&mut self, out: &mut Vec<OwnedFact<Box<RawValue>>>, fact: OwnedFact<Box<RawValue>>) {
         self.made += 1;
         let named = match &fact {
@@ -516,9 +520,11 @@ impl GateSession {
                 "a turn walk over live entries {from}..{to} passes the {held} the live context holds"
             )));
         }
+        let origin = crate::events::Origin::of(writer.live());
         if from == 0 {
-            for live in writer.live().iter().take(to) {
-                self.turn_fact(cursor, &live.entry, extract, each).await?;
+            for (index, live) in writer.live().iter().take(to).enumerate() {
+                self.turn_fact(cursor, origin.entry(index), &live.entry, extract, each)
+                    .await?;
             }
             return Ok(());
         }
@@ -527,7 +533,8 @@ impl GateSession {
             let live = writer.live().get(index, &mut at).ok_or_else(|| {
                 GatesError::Facts(format!("the live context holds no entry {index}"))
             })?;
-            self.turn_fact(cursor, &live.entry, extract, each).await?;
+            self.turn_fact(cursor, origin.entry(index), &live.entry, extract, each)
+                .await?;
         }
         Ok(())
     }
@@ -536,16 +543,18 @@ impl GateSession {
     fn turn_fact<'a>(
         &'a self,
         cursor: &'a mut TurnCursor,
+        at: u64,
         entry: &'a Entry,
         extract: &'a dyn Extract,
         each: &'a mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
     ) -> crate::GateFuture<'a, Result<(), GatesError>> {
-        Box::pin(self.turn_fact_inner(cursor, entry, extract, each))
+        Box::pin(self.turn_fact_inner(cursor, at, entry, extract, each))
     }
 
     async fn turn_fact_inner(
         &self,
         cursor: &mut TurnCursor,
+        at: u64,
         entry: &Entry,
         extract: &dyn Extract,
         each: &mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
@@ -565,7 +574,8 @@ impl GateSession {
                     Some(bytes) => Cow::Borrowed(bytes),
                     None => Cow::Owned(self.bytes(content).await?),
                 };
-                let (input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
+                let (mut input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
+                input.first.get_or_insert(at * crate::EVENT_SLOTS);
                 cursor.turn.clone_from(&input.turn);
                 if input.kind == InputKind::Prompt {
                     cursor.started = Some(input.turn.clone());
@@ -661,38 +671,20 @@ impl GateSession {
         Ok((facts, walk.state))
     }
 
-    async fn rebuild_entries(
+    pub(crate) async fn decoded(
         &mut self,
-        base: u64,
-        count: usize,
-        extract: &dyn Extract,
-        tools: &dyn Tools,
-    ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState, Waypoints), GatesError> {
-        let writer = self.writer()?;
-        let held = writer.live().len();
-        let pending_close = (held..count)
-            .rev()
-            .find(|&index| matches!(writer.pending()[index - held], Entry::Close(_)));
-        let last_close = pending_close.or_else(|| match writer.live().last_close() {
-            Some((index, _)) if index < count => Some(index),
-            Some(_) => writer
-                .live()
-                .iter()
-                .take(count)
-                .enumerate()
-                .filter(|(_, live)| matches!(live.entry, Entry::Close(_)))
-                .map(|(index, _)| index)
-                .last(),
-            None => None,
-        });
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<Hash>, GatesError> {
         let missing_keys = {
             let writer = self.writer()?;
             let live = writer.live();
+            let held = live.len();
             let pending_chunks = writer.pending_chunks();
             let mut missing = Vec::new();
             let mut seen = std::collections::HashSet::new();
             let mut scan = Cursor::default();
-            for index in 0..count {
+            for index in from..to {
                 let held_entry;
                 let entry = match live.get(index, &mut scan) {
                     Some(found) => {
@@ -728,8 +720,38 @@ impl GateSession {
             let mut bodies = Bodies { rows: Vec::new() };
             self.chunks(&missing_keys, &mut bodies).await?;
             let decoded = decompress_chunks(bodies.rows, self.live()?)?;
+            let hashes = decoded.keys().copied().collect();
             self.decoded_chunks.extend(decoded);
+            return Ok(hashes);
         }
+        Ok(Vec::new())
+    }
+
+    async fn rebuild_entries(
+        &mut self,
+        base: u64,
+        count: usize,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState, Waypoints), GatesError> {
+        let writer = self.writer()?;
+        let held = writer.live().len();
+        let pending_close = (held..count)
+            .rev()
+            .find(|&index| matches!(writer.pending()[index - held], Entry::Close(_)));
+        let last_close = pending_close.or_else(|| match writer.live().last_close() {
+            Some((index, _)) if index < count => Some(index),
+            Some(_) => writer
+                .live()
+                .iter()
+                .take(count)
+                .enumerate()
+                .filter(|(_, live)| matches!(live.entry, Entry::Close(_)))
+                .map(|(index, _)| index)
+                .last(),
+            None => None,
+        });
+        self.decoded(0, count).await?;
         let mut predecoded_outputs: Vec<Option<Result<Box<RawValue>, String>>> = Vec::new();
         #[cfg(not(target_family = "wasm"))]
         if count >= 32 {

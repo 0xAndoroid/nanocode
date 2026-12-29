@@ -1505,6 +1505,9 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         deferred_start: options.deferred_start,
         kind: shape.store,
         sql: (shape.store == StoreKind::Sql).then(|| {
+            if shape.child_faults.cancel_unsent_once {
+                return SimSql::open(seed, &clock);
+            }
             let lost = Rng::derive(seed, "whole journal lost").range(0, JOURNAL_LOST_PPM_MAX);
             SimSql::losing(seed, lost, &clock)
         }),

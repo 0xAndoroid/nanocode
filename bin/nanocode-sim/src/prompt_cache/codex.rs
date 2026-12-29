@@ -3691,7 +3691,7 @@ fn check_compaction_usage_reported(
             .tool(PingTool)
             .build()
             .map_err(|err| format!("compaction usage tools build: {err}"))?;
-        let (agent, _events) = CodexBuilder::new(openai, crate::context())
+        let (agent, events) = CodexBuilder::new(openai, crate::context())
             .workspace(sim_workspace())
             .tools(tools)
             .durability(durable)
@@ -3836,6 +3836,7 @@ fn check_compaction_usage_reported(
             t3_call2_usage,
         )?;
 
+        super::check_context_windows(events, auto_limit, auto_limit, 4)?;
         drop(gate_log);
         drop(agent);
 
@@ -3846,11 +3847,13 @@ fn check_compaction_usage_reported(
             .model(Model::Sol62)
             .store(false)
             .websocket_warmup(false)
+            .context_window_tokens(u64::MAX)
+            .auto_compact_token_limit(auto_limit)
             .host_transport(ArcSimWire(Arc::clone(&wire_exp_run)))
             .build()
             .map_err(|err| format!("explicit compaction openai build: {err}"))?;
         let exp_durable = exp_env.open_durable(&state_id_exp).await?;
-        let (exp_agent, _exp_events) = CodexBuilder::new(exp_openai, crate::context())
+        let (exp_agent, exp_events) = CodexBuilder::new(exp_openai, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(exp_durable)
@@ -3896,6 +3899,8 @@ fn check_compaction_usage_reported(
             .await
             .map_err(|err| format!("explicit compact: {err}"))?;
 
+        let window = Model::Sol62.max_context_window_tokens();
+        super::check_context_windows(exp_events, window, auto_limit, 1)?;
         assert_summary_usage(&exp_agent, "explicit compaction", explicit_cmp_usage)?;
         let all_page = exp_log
             .page(0, 1_000)
@@ -3983,6 +3988,7 @@ fn check_reasoning_summary_opt_in(
         Model::Terra,
         Model::Luna,
         Model::DaybreakBlue,
+        Model::DaybreakRed,
     ];
     let mut rng = Rng::derive(seed, "codex-check-reasoning-summary");
     let model = GPT6_MODELS[rng.pick(GPT6_MODELS.len())];
@@ -4264,6 +4270,7 @@ fn check_reasoning_summary_parts_distinct(
             "type": "response.completed",
             "response": {
                 "id": response_id,
+                "model": if seed % 2 == 0 { Some("provider-snapshot") } else { None },
                 "status": "completed",
                 "output": [],
                 "usage": { "input_tokens": 12, "output_tokens": 6, "total_tokens": 18 }
@@ -4300,7 +4307,22 @@ fn check_reasoning_summary_parts_distinct(
             return Err(format!("unexpected reply: {reply}"));
         }
         let mut grouped: Vec<(Option<String>, String)> = Vec::new();
+        let mut completed = false;
         while let Some(event) = events.try_recv() {
+            if event.kind == AgentEventKind::ModelCallCompleted {
+                let payload: Value = event.decode_payload().map_err(|err| err.to_string())?;
+                let reported = event
+                    .model_call_reported_model()
+                    .map_err(|err| err.to_string())?;
+                let expected = (seed % 2 == 0).then_some("provider-snapshot");
+                if payload["model"] != Model::Sol.as_str()
+                    || reported.as_deref() != expected
+                    || payload.get("reported_model").is_some() != expected.is_some()
+                {
+                    return Err(format!("codex_reported_model_dropped: {payload}"));
+                }
+                completed = true;
+            }
             if event.kind != AgentEventKind::ReasoningSummaryDelta {
                 continue;
             }
@@ -4313,6 +4335,9 @@ fn check_reasoning_summary_parts_distinct(
                 Some((last_id, text)) if *last_id == id => text.push_str(&delta.text),
                 _ => grouped.push((id, delta.text.into_owned())),
             }
+        }
+        if !completed {
+            return Err("missing model.call.completed".to_owned());
         }
         Ok(grouped)
     })?;

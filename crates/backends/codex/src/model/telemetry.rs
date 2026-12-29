@@ -8,8 +8,10 @@ use crate::client::{
     tower::{ResponsePipelineStats, ResponseTiming},
     transport::TransportStatsDelta,
 };
+use nanocode_agent_core::events::RunFailure;
 use nanocode_agent_core::hedge::HedgeOutcome;
 use nanocode_platform::Instant;
+use nanocode_types::events::{ModelCallBilling, ModelCallCost};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, value::RawValue};
 
@@ -21,6 +23,7 @@ use nanocode_types::preview::{EventOutput, event_value, provider_media};
 pub(super) struct ModelCallStarted<'a> {
     pub(super) call_index: u32,
     pub(super) model: &'a str,
+    pub(super) context_window: crate::events::ModelCallContextWindow,
     pub(super) reasoning_mode: &'static str,
     pub(super) effort: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,6 +62,8 @@ pub(super) struct ModelCallCompleted<'a> {
     pub(super) call_index: u32,
     pub(super) model: &'a str,
     pub(super) response_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reported_model: Option<&'a str>,
     pub(super) attempt: u32,
     pub(super) connection_generation: u32,
     pub(super) status: &'a str,
@@ -69,6 +74,8 @@ pub(super) struct ModelCallCompleted<'a> {
     pub(super) usage: Option<&'a Usage>,
     #[serde(skip_serializing_if = "HedgeOutcome::unneeded")]
     pub(super) hedge: HedgeOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) billing: Option<ModelCallBilling>,
     pub(super) speed: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) requested_service_tier: Option<&'a str>,
@@ -265,7 +272,7 @@ impl UsageCost {
         }
     }
 
-    fn merge(self, other: Self) -> Self {
+    pub(super) fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Unpriced, _) | (_, Self::Unpriced) => Self::Unpriced,
             (Self::Unreported, cost) | (cost, Self::Unreported) => cost,
@@ -283,6 +290,28 @@ impl UsageCost {
                 estimated: estimated.saturating_add(additional),
             },
         }
+    }
+
+    pub(super) fn billing(self, service_tier: ServiceTier) -> ModelCallBilling {
+        let cost = match self {
+            _ if crate::sim::mutated(crate::sim::Mutation::CallBillingLost) => {
+                ModelCallCost::UsageNotReported
+            }
+            Self::Unreported => ModelCallCost::UsageNotReported,
+            Self::Unpriced => ModelCallCost::Unpriced,
+            Self::Priced {
+                rate_estimated,
+                estimated,
+            } => {
+                let amount = estimated.amount().nano_usd();
+                if rate_estimated {
+                    ModelCallCost::EstimatedFromUsage(amount)
+                } else {
+                    ModelCallCost::ReportedByProvider(amount)
+                }
+            }
+        };
+        ModelCallBilling { service_tier, cost }
     }
 
     const fn into_parts(self) -> (Option<EstimatedUsdCost>, CostStatus) {
@@ -310,7 +339,7 @@ impl UsageTotals {
         usage: &Usage,
         model: crate::client::Model,
         service_tier: ServiceTier,
-    ) {
+    ) -> UsageCost {
         self.input_tokens += usage.input_tokens;
         self.cached_input_tokens += usage
             .input_tokens_details
@@ -337,7 +366,8 @@ impl UsageTotals {
             },
             None => UsageCost::Unpriced,
         };
-        self.cost = std::mem::take(&mut self.cost).merge(additional);
+        self.cost = std::mem::take(&mut self.cost).merge(additional.clone());
+        additional
     }
 }
 
@@ -409,6 +439,7 @@ pub(super) fn terminal_payload<'a>(
     TerminalPayload {
         status,
         reason_code: error.map(crate::NanocodeError::failure_reason),
+        failure: error.map(nanocode_agent_config::configuration::run_failure),
         model: model.as_str(),
         reasoning_mode: config.reasoning_mode.as_str(),
         effort: thinking.as_str(),
@@ -456,6 +487,8 @@ pub(super) struct TerminalPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason_code: Option<nanocode_types::events::RunFailureReason>,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) failure: Option<RunFailure>,
     model: &'a str,
     reasoning_mode: &'static str,
     effort: &'static str,

@@ -146,6 +146,27 @@ The terminal UI says when a newer release is out, and on macOS and Linux `nanoco
 
 On Unix, a single `nanocode exec` run stops its managed commands on `SIGTERM`, `SIGINT`, or `SIGHUP`. Deliberately detached commands can outlive the run. `SIGKILL` cannot run cleanup; on Linux, supervisors can run `nanocode` in a dedicated cgroup and stop that cgroup to stop the entire local process tree.
 
+### Share subscription logins
+
+```sh
+nanocode exec --home "$PWD/worker-1" --auth-home "$HOME/.nanocode" --model sol "Run the checks"
+```
+
+Use `--auth-home` to share file-based subscriptions among trusted workers on one machine.
+Point each worker at the same existing absolute directory so refreshes coordinate on the original files.
+Keep separate session histories, logs and defaults with `--home`.
+
+Codex reads `auth.json` and `chatgpt-accounts/*.json`.
+Claude prefers `claude.json` and falls back to `.credentials.json` in that directory.
+Workers need permission to read and update these files.
+
+This option limits execution to native Codex and Claude subscriptions.
+It bypasses saved endpoints, saved API keys and the macOS Keychain.
+Unset API keys, endpoint overrides and Vertex routing before use.
+Login and logout commands still use their usual home.
+
+Native SDK callers can use `OpenAiAuth::chatgpt_in(dir)` and `ClaudeClient::subscription_in(dir)`.
+
 ### Pair a hand
 
 Start with two terminals on one machine. In the nanocode session, enter `/hands listen 127.0.0.1:0` to open a listener on an available port. In the other terminal, substitute the printed URL and token (`--name` sets the hand's name, `-C` sets its starting directory):
