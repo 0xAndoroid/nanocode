@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use nanocode_durability_core::{
-    Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, SqlStatement, StateSummary, StoreError,
+    Settle, Sql, SqlAccess, SqlOperation, SqlParam, SqlQuery, SqlSink, SqlStatement, StateSummary,
+    StoreError,
 };
 
 use crate::delta::{Undelta, Undone, is_delta, keyframe_floor, keyframed};
@@ -27,10 +28,13 @@ macro_rules! carried_root {
 
 pub(crate) const CREATE_SPILL: &str = "CREATE TABLE IF NOT EXISTS mws_spill (gate INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (gate, piece)) WITHOUT ROWID";
 
+const PRUNE_CURSOR_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS mws_prune_cursor (session INTEGER NOT NULL, table_name TEXT NOT NULL, last_gate INTEGER NOT NULL, last_piece INTEGER NOT NULL, last_digest BLOB, generation INTEGER NOT NULL, PRIMARY KEY (session, table_name)) WITHOUT ROWID";
+
 const SPILL_PRESENT: &str =
     "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_spill'";
 
-const PRUNE_BYTES: i64 = 1 << 20;
+const PRUNE_BYTES: i64 = 256 * 1024;
+const PRUNE_ROWS: i64 = 32;
 
 macro_rules! prune_range {
     ($table:literal, $key:literal, $bytes:literal, $range:expr) => {
@@ -63,34 +67,84 @@ macro_rules! prune_range {
     };
 }
 
-macro_rules! slot_range {
-    ($column:literal) => {
+macro_rules! gate_range {
+    ($column:literal, $table:literal) => {
         concat!(
             $column,
             " >= (SELECT slot * CAST(?5 AS INTEGER) FROM mws_root ",
             "WHERE session = CAST(?3 AS INTEGER) AND id = ?4 AND root = -1) AND ",
             $column,
             " < (SELECT (slot + 1) * CAST(?5 AS INTEGER) FROM mws_root ",
-            "WHERE session = CAST(?3 AS INTEGER) AND id = ?4 AND root = -1)"
+            "WHERE session = CAST(?3 AS INTEGER) AND id = ?4 AND root = -1) AND ",
+            $column,
+            " >= (SELECT last_gate FROM mws_prune_cursor WHERE session = CAST(?3 AS INTEGER) AND table_name = '",
+            $table,
+            "')"
         )
     };
 }
 
-const PRUNE_SPILL: &str = prune_range!(
-    "mws_spill",
-    "gate, piece",
-    "length(body)",
-    slot_range!("gate")
+const PRUNE_SPILL: &str = concat!(
+    "DELETE FROM mws_spill WHERE (gate, piece) IN (SELECT gate, piece FROM (",
+    "SELECT gate, piece, row_number() OVER batch AS n, sum(length(body)) OVER batch AS bytes ",
+    "FROM mws_spill WHERE gate >= (SELECT slot * CAST(?5 AS INTEGER) FROM mws_root WHERE session = CAST(?3 AS INTEGER) AND id = ?4 AND root = -1) ",
+    "AND gate < (SELECT (slot + 1) * CAST(?5 AS INTEGER) FROM mws_root WHERE session = CAST(?3 AS INTEGER) AND id = ?4 AND root = -1) ",
+    "AND (gate, piece) >= (SELECT last_gate, last_piece FROM mws_prune_cursor WHERE session = CAST(?3 AS INTEGER) AND table_name = 'mws_spill') ",
+    "WINDOW batch AS (ORDER BY gate, piece ROWS UNBOUNDED PRECEDING) ORDER BY gate, piece LIMIT CAST(?2 AS INTEGER)) ",
+    "WHERE n = 1 OR bytes <= CAST(?1 AS INTEGER))"
 );
 const PRUNE_GATES: &str = prune_range!(
     "mws_gate",
     "id",
     "length(body) + coalesce(length(chunks), 0)",
-    slot_range!("id")
+    gate_range!("id", "mws_gate")
+);
+const PRUNE_TEMPLATES_BINARY: &str = prune_range!(
+    "mws_template",
+    "digest",
+    "length(digest) + length(body)",
+    "digest >= ?3 AND digest < ?4 AND digest >= (SELECT last_digest FROM mws_prune_cursor WHERE session = CAST(?5 AS INTEGER) AND table_name = 'mws_template')"
+);
+const PRUNE_TEMPLATES_TEXT: &str = prune_range!(
+    "mws_template",
+    "digest",
+    "length(digest) + length(body)",
+    "digest >= unhex(?3) AND digest < unhex(?4) AND digest >= (SELECT last_digest FROM mws_prune_cursor WHERE session = CAST(?5 AS INTEGER) AND table_name = 'mws_template')"
 );
 
+const ADVANCE_SPILL: &str = concat!(
+    "UPDATE mws_prune_cursor AS c SET last_gate = coalesce((SELECT min(s.gate) FROM mws_spill s ",
+    "WHERE s.gate >= (SELECT slot * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1) ",
+    "AND s.gate < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1) ",
+    "AND (s.gate > c.last_gate OR (s.gate = c.last_gate AND s.piece >= c.last_piece))), ",
+    "(SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1)), ",
+    "last_piece = coalesce((SELECT min(s.piece) FROM mws_spill s WHERE s.gate = coalesce((SELECT min(s2.gate) FROM mws_spill s2 ",
+    "WHERE s2.gate >= (SELECT slot * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1) ",
+    "AND s2.gate < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1) ",
+    "AND (s2.gate > c.last_gate OR (s2.gate = c.last_gate AND s2.piece >= c.last_piece))), -1)), 0) ",
+    "WHERE c.session = CAST(?1 AS INTEGER) AND c.table_name = 'mws_spill'"
+);
+const ADVANCE_EMPTY_SPILL: &str = "UPDATE mws_prune_cursor SET last_gate = (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1), last_piece = 0 WHERE session = CAST(?1 AS INTEGER) AND table_name = 'mws_spill'";
+const ADVANCE_GATES: &str = concat!(
+    "UPDATE mws_prune_cursor AS c SET last_gate = coalesce((SELECT min(g.id) FROM mws_gate g ",
+    "WHERE g.id >= (SELECT slot * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1) ",
+    "AND g.id < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1) ",
+    "AND g.id >= c.last_gate), (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1)) ",
+    "WHERE c.session = CAST(?1 AS INTEGER) AND c.table_name = 'mws_gate'"
+);
+const ADVANCE_TEMPLATES_BINARY: &str = "UPDATE mws_prune_cursor SET last_digest = coalesce((SELECT min(digest) FROM mws_template WHERE digest >= last_digest AND digest < ?2), ?2) WHERE session = CAST(?1 AS INTEGER) AND table_name = 'mws_template'";
+const ADVANCE_TEMPLATES_TEXT: &str = "UPDATE mws_prune_cursor SET last_digest = coalesce((SELECT min(digest) FROM mws_template WHERE digest >= last_digest AND digest < unhex(?2)), unhex(?2)) WHERE session = CAST(?1 AS INTEGER) AND table_name = 'mws_template'";
+
 const RESERVE_ROOT: &str = "INSERT INTO mws_root (session, slot, root, id) VALUES (CAST(?1 AS INTEGER), 0, -2, ?2) ON CONFLICT(session) DO UPDATE SET root = -1 WHERE id = excluded.id AND root >= 0";
-const PRUNE_ROOT: &str = "DELETE FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root < 0 RETURNING CAST(root = -1 AS TEXT)";
+const INIT_GATE_CURSOR: &str = "INSERT OR IGNORE INTO mws_prune_cursor (session, table_name, last_gate, last_piece, last_digest, generation) SELECT CAST(?1 AS INTEGER), 'mws_gate', slot * CAST(?3 AS INTEGER), 0, NULL, slot FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1";
+const INIT_SPILL_CURSOR: &str = "INSERT OR IGNORE INTO mws_prune_cursor (session, table_name, last_gate, last_piece, last_digest, generation) SELECT CAST(?1 AS INTEGER), 'mws_spill', slot * CAST(?3 AS INTEGER), 0, NULL, slot FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root = -1";
+const INIT_TEMPLATE_CURSOR_BINARY: &str = "INSERT OR REPLACE INTO mws_prune_cursor (session, table_name, last_gate, last_piece, last_digest, generation) VALUES (CAST(?1 AS INTEGER), 'mws_template', 0, 0, ?2, 0)";
+const INIT_TEMPLATE_CURSOR_TEXT: &str = "INSERT OR REPLACE INTO mws_prune_cursor (session, table_name, last_gate, last_piece, last_digest, generation) VALUES (CAST(?1 AS INTEGER), 'mws_template', 0, 0, unhex(?2), 0)";
+const PRUNE_ROOT_BINARY: &str = "DELETE FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root < 0 AND NOT EXISTS (SELECT 1 FROM mws_prune_cursor c WHERE c.session = CAST(?1 AS INTEGER) AND c.table_name IN ('mws_gate', 'mws_spill') AND c.last_gate < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2)) AND NOT EXISTS (SELECT 1 FROM mws_gate g JOIN mws_root m ON g.id >= m.slot * CAST(?3 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?3 AS INTEGER) WHERE m.session = CAST(?1 AS INTEGER) AND m.id = ?2) AND NOT EXISTS (SELECT 1 FROM mws_template t WHERE t.digest >= (SELECT last_digest FROM mws_prune_cursor WHERE session = CAST(?1 AS INTEGER) AND table_name = 'mws_template') AND t.digest < ?4) RETURNING CAST(root = -1 AS TEXT)";
+const PRUNE_ROOT_TEXT: &str = "DELETE FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root < 0 AND NOT EXISTS (SELECT 1 FROM mws_prune_cursor c WHERE c.session = CAST(?1 AS INTEGER) AND c.table_name IN ('mws_gate', 'mws_spill') AND c.last_gate < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2)) AND NOT EXISTS (SELECT 1 FROM mws_gate g JOIN mws_root m ON g.id >= m.slot * CAST(?3 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?3 AS INTEGER) WHERE m.session = CAST(?1 AS INTEGER) AND m.id = ?2) AND NOT EXISTS (SELECT 1 FROM mws_template t WHERE t.digest >= (SELECT last_digest FROM mws_prune_cursor WHERE session = CAST(?1 AS INTEGER) AND table_name = 'mws_template') AND t.digest < unhex(?4)) RETURNING CAST(root = -1 AS TEXT)";
+const DROP_PRUNE_CURSORS: &str = "DELETE FROM mws_prune_cursor WHERE session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?1 AS INTEGER))";
+const PRUNE_ELIGIBLE_BINARY: &str = "SELECT CAST((EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2) OR EXISTS (SELECT 1 FROM mws_template WHERE digest IN (?3, ?4, ?5) OR (digest >= ?6 AND digest < ?7))) AS TEXT)";
+const PRUNE_ELIGIBLE_TEXT: &str = "SELECT CAST((EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2) OR EXISTS (SELECT 1 FROM mws_template WHERE digest IN (unhex(?3), unhex(?4), unhex(?5)) OR (digest >= unhex(?6) AND digest < unhex(?7)))) AS TEXT)";
 
 pub const SESSION_IDS: &str = "SELECT id FROM mws_root WHERE root >= 0 ORDER BY id";
 
@@ -416,9 +470,7 @@ pub(crate) const RAW: Statements = Statements {
     per_byte: 1,
 };
 
-const _: () = assert!(
-    crate::delta::DELTA_MARK == 0x44 && crate::delta::DELTA_WINDOW_MARK == 0x45
-);
+const _: () = assert!(crate::delta::DELTA_MARK == 0x44 && crate::delta::DELTA_WINDOW_MARK == 0x45);
 
 const SEQ_BITS: u32 = u32::BITS;
 
@@ -692,7 +744,48 @@ impl Row {
     }
 }
 
+fn hex_digest(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn gate_idempotency_key(
+    operation: &str,
+    session_id: &str,
+    seq: u64,
+    canonical: &[u8],
+    stored: &[u8],
+) -> String {
+    let canonical_hex = hex_digest(&crate::hash(canonical));
+    if stored == canonical {
+        format!("{operation}:{session_id}:{seq}:{canonical_hex}")
+    } else {
+        format!(
+            "{operation}:{session_id}:{seq}:{canonical_hex}:{}",
+            hex_digest(&crate::hash(stored))
+        )
+    }
+}
+
 impl<H: Sql + ?Sized> SqlGates<H> {
+    async fn batch_identified(
+        &self,
+        access: SqlAccess,
+        settle: Settle,
+        identity: SqlOperation<'_>,
+        statements: &[SqlQuery<'_>],
+        sink: &mut dyn SqlSink,
+    ) -> Result<(), StoreError> {
+        self.host
+            .stream_identified(access, settle, identity, statements, sink)
+            .await
+    }
+
     async fn batch_settled(
         &self,
         access: SqlAccess,
@@ -717,11 +810,11 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             .await
     }
 
-    async fn row(
+    async fn row_identified(
         &self,
         access: SqlAccess,
         settle: Settle,
-        operation: &'static str,
+        identity: SqlOperation<'_>,
         statements: &[SqlQuery<'_>],
     ) -> Result<Option<Row>, StoreError> {
         let head = statements.len() - 1;
@@ -731,14 +824,37 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 return Ok(());
             }
             if read.is_some() {
-                return Err(invalid(format!("{operation} answered more than one head")));
+                return Err(invalid(format!(
+                    "{} answered more than one head",
+                    identity.operation
+                )));
             }
             read = Some(Row::read(self.sqlite_rows(), columns)?);
             Ok(())
         };
-        self.batch_settled(access, settle, operation, statements, &mut sink)
+        self.batch_identified(access, settle, identity, statements, &mut sink)
             .await?;
         Ok(read)
+    }
+
+    async fn row(
+        &self,
+        access: SqlAccess,
+        settle: Settle,
+        operation: &'static str,
+        statements: &[SqlQuery<'_>],
+    ) -> Result<Option<Row>, StoreError> {
+        self.row_identified(
+            access,
+            settle,
+            SqlOperation {
+                operation,
+                session: None,
+                idempotency_key: None,
+            },
+            statements,
+        )
+        .await
     }
 
     fn head_query(&self, session: &Session) -> SqlQuery<'static> {
@@ -778,8 +894,18 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         } else {
             Settle::Durable
         };
+        let idempotency = format!("mws_claim:{}", session.id());
         let row = self
-            .row(SqlAccess::Write, settle, "mws_claim", &statements)
+            .row_identified(
+                SqlAccess::Write,
+                settle,
+                SqlOperation {
+                    operation: "mws_claim",
+                    session: Some(session.id()),
+                    idempotency_key: Some(&idempotency),
+                },
+                &statements,
+            )
             .await?
             .ok_or_else(|| {
                 StoreError::NotCommitted(format!("session {} is retiring", session.id()))
@@ -896,7 +1022,9 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 seq,
                 whole,
                 &gate.bytes,
-                gate.plain_bytes.as_ref().map(|(lvl, buf)| (*lvl, buf.as_slice())),
+                gate.plain_bytes
+                    .as_ref()
+                    .map(|(lvl, buf)| (*lvl, buf.as_slice())),
             )
         });
         let stored: &[u8] = delta
@@ -928,78 +1056,102 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             },
         };
         let mut landed = 0_u64;
-        let outcome = if templates.is_empty()
-            && pieces.is_empty()
-            && gate.header.kind != Kind::Compaction
-        {
-            let statements = [gate_query];
-            let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
-                if statement == 0 {
-                    landed += 1;
-                }
-                Ok(())
-            };
-            self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
+        let outcome =
+            if templates.is_empty() && pieces.is_empty() && gate.header.kind != Kind::Compaction {
+                let statements = [gate_query];
+                let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
+                    if statement == 0 {
+                        landed += 1;
+                    }
+                    Ok(())
+                };
+                let written_body = if sole.is_some() { stored } else { &gate.bytes };
+                let idempotency =
+                    gate_idempotency_key("mws_gate", session.id(), seq, &gate.bytes, written_body);
+                self.batch_identified(
+                    SqlAccess::Write,
+                    Settle::Durable,
+                    SqlOperation {
+                        operation: "mws_gate",
+                        session: Some(session.id()),
+                        idempotency_key: Some(&idempotency),
+                    },
+                    &statements,
+                    &mut sink,
+                )
                 .await
-        } else {
-            let mut statements = Vec::with_capacity(templates.len() + pieces.len() + 2);
-            for (digest, body) in templates {
-                statements.push(SqlQuery {
-                    sql: sql.put_template,
-                    params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
-                });
-            }
-            let creates = (!pieces.is_empty() || gate.header.kind == Kind::Compaction)
-                && !self.spill.load(std::sync::atomic::Ordering::Acquire)
-                && !crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
-            if creates {
-                statements.push(SqlQuery {
-                    sql: CREATE_SPILL,
-                    params: Vec::new(),
-                });
-            }
-            for (index, piece) in pieces.iter().enumerate() {
-                let number = i64::try_from(index).unwrap_or(i64::MAX);
-                statements.push(match sole {
-                    Some(id) => SqlQuery {
-                        sql: sql.sole_spill,
-                        params: vec![
-                            SqlParam::Int(id),
-                            SqlParam::Int(number),
-                            SqlParam::Bytes(piece),
-                        ],
-                    },
-                    None => SqlQuery {
-                        sql: sql.spill,
-                        params: vec![
-                            SqlParam::Int(key),
-                            SqlParam::Int(SPAN),
-                            SqlParam::Int(at),
-                            SqlParam::Int(number),
-                            SqlParam::Bytes(piece),
-                        ],
-                    },
-                });
-            }
-            statements.push(gate_query);
-            let last = statements.len() - 1;
-            if gate.header.kind == Kind::Compaction {
-                statements.extend(retired(key, head.root, sole));
-            }
-            let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
-                if statement == last {
-                    landed += 1;
+            } else {
+                let mut statements = Vec::with_capacity(templates.len() + pieces.len() + 2);
+                for (digest, body) in templates {
+                    statements.push(SqlQuery {
+                        sql: sql.put_template,
+                        params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
+                    });
                 }
-                Ok(())
+                let creates = (!pieces.is_empty() || gate.header.kind == Kind::Compaction)
+                    && !self.spill.load(std::sync::atomic::Ordering::Acquire)
+                    && !crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
+                if creates {
+                    statements.push(SqlQuery {
+                        sql: CREATE_SPILL,
+                        params: Vec::new(),
+                    });
+                }
+                for (index, piece) in pieces.iter().enumerate() {
+                    let number = i64::try_from(index).unwrap_or(i64::MAX);
+                    statements.push(match sole {
+                        Some(id) => SqlQuery {
+                            sql: sql.sole_spill,
+                            params: vec![
+                                SqlParam::Int(id),
+                                SqlParam::Int(number),
+                                SqlParam::Bytes(piece),
+                            ],
+                        },
+                        None => SqlQuery {
+                            sql: sql.spill,
+                            params: vec![
+                                SqlParam::Int(key),
+                                SqlParam::Int(SPAN),
+                                SqlParam::Int(at),
+                                SqlParam::Int(number),
+                                SqlParam::Bytes(piece),
+                            ],
+                        },
+                    });
+                }
+                statements.push(gate_query);
+                let last = statements.len() - 1;
+                if gate.header.kind == Kind::Compaction {
+                    statements.extend(retired(key, head.root, sole));
+                }
+                let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
+                    if statement == last {
+                        landed += 1;
+                    }
+                    Ok(())
+                };
+                let written_body = if sole.is_some() { stored } else { &gate.bytes };
+                let idempotency =
+                    gate_idempotency_key("mws_gate", session.id(), seq, &gate.bytes, written_body);
+                let written = self
+                    .batch_identified(
+                        SqlAccess::Write,
+                        Settle::Durable,
+                        SqlOperation {
+                            operation: "mws_gate",
+                            session: Some(session.id()),
+                            idempotency_key: Some(&idempotency),
+                        },
+                        &statements,
+                        &mut sink,
+                    )
+                    .await;
+                if written.is_ok() && (creates || !pieces.is_empty()) {
+                    self.spill.store(true, std::sync::atomic::Ordering::Release);
+                }
+                written
             };
-            let written = self
-                .batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
-                .await;
-            if written.is_ok() && (creates || !pieces.is_empty()) {
-                self.spill.store(true, std::sync::atomic::Ordering::Release);
-            }
-            written
-        };
         match (&outcome, delta) {
             (
                 Ok(()),
@@ -1035,6 +1187,9 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     && crate::sim::mutated(crate::sim::Mutation::SqliteDuplicateCommitted) =>
             {
                 return Ok(head.after(gate.header.kind, seq));
+            }
+            Err(error @ StoreError::PendingMetadataUnavailable(_)) => {
+                return Err(GateError::Backend(error));
             }
             Err(_) => return Err(GateError::Uncertain),
         }
@@ -1080,7 +1235,10 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         }
         if expected.epoch > 0 {
             if self.slots.get(&session.key()).is_none() {
-                let claimed = self.claim_sqlite(session).await.map_err(GateError::Backend)?;
+                let claimed = self
+                    .claim_sqlite(session)
+                    .await
+                    .map_err(GateError::Backend)?;
                 if claimed.last != expected.last || claimed.root != expected.root {
                     return Err(GateError::Fenced { head: claimed });
                 }
@@ -1141,7 +1299,9 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 seq,
                 whole,
                 &gate.bytes,
-                gate.plain_bytes.as_ref().map(|(lvl, buf)| (*lvl, buf.as_slice())),
+                gate.plain_bytes
+                    .as_ref()
+                    .map(|(lvl, buf)| (*lvl, buf.as_slice())),
             )
         });
         let stored: &[u8] = delta
@@ -1207,8 +1367,20 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             }
             Ok(())
         };
+        let idempotency =
+            gate_idempotency_key("mws_claim_gate", session.id(), seq, &gate.bytes, stored);
         let outcome = self
-            .batch(SqlAccess::Write, "mws_claim_gate", &stmts, &mut sink)
+            .batch_identified(
+                SqlAccess::Write,
+                Settle::Durable,
+                SqlOperation {
+                    operation: "mws_claim_gate",
+                    session: Some(session.id()),
+                    idempotency_key: Some(&idempotency),
+                },
+                &stmts,
+                &mut sink,
+            )
             .await;
         if outcome.is_ok() && (creates || !pieces.is_empty()) {
             self.spill.store(true, std::sync::atomic::Ordering::Release);
@@ -1238,6 +1410,9 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 return Err(GateError::Backend(StoreError::NotCommitted(
                     "the gate was never sent".to_owned(),
                 )));
+            }
+            Err(error @ StoreError::PendingMetadataUnavailable(_)) => {
+                return Err(GateError::Backend(error));
             }
             Err(_) => return Err(GateError::Uncertain),
         }
@@ -1377,13 +1552,17 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     match undelta.gate(seq, raw.as_ref()) {
                         Ok(Undone::Record(record)) => {
                             if seq == head.last && check(record) != row.check {
-                                return Err(invalid("the last gate's check disagrees with the head"));
+                                return Err(invalid(
+                                    "the last gate's check disagrees with the head",
+                                ));
                             }
                             live_sink.gate(seq, record)?;
                         }
                         Ok(Undone::Plain(plain)) => {
                             if seq == head.last && check(raw.as_ref()) != row.check {
-                                return Err(invalid("the last gate's check disagrees with the head"));
+                                return Err(invalid(
+                                    "the last gate's check disagrees with the head",
+                                ));
                             }
                             live_sink.gate_plain(seq, plain)?;
                         }
@@ -1398,10 +1577,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     if wants_chunks && columns.get(2).and_then(|c| *c).is_some() {
                         let chunk_raw = blob(rows, columns, 2)?;
                         if !chunk_raw.is_empty() {
-                            packed
-                                .entry(seq)
-                                .or_default()
-                                .extend_from_slice(&chunk_raw);
+                            packed.entry(seq).or_default().extend_from_slice(&chunk_raw);
                         }
                     }
                     expected_seq = seq.saturating_add(1);
@@ -2092,10 +2268,15 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         } else {
             Settle::Durable
         };
-        self.batch_settled(
+        let idempotency = format!("mws_put_template:{}", hex_digest(digest));
+        self.batch_identified(
             SqlAccess::Write,
             settle,
-            "mws_put_template",
+            SqlOperation {
+                operation: "mws_put_template",
+                session: None,
+                idempotency_key: Some(&idempotency),
+            },
             &statements,
             &mut sink,
         )
@@ -2124,8 +2305,23 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             Ok(())
         };
         let query = [SqlQuery { sql, params }];
-        self.batch(SqlAccess::Write, "mws_put_record", &query, &mut sink)
-            .await?;
+        let idempotency = format!(
+            "mws_put_record:{}:{}",
+            session.id(),
+            hex_digest(&crate::hash(body))
+        );
+        self.batch_identified(
+            SqlAccess::Write,
+            Settle::Durable,
+            SqlOperation {
+                operation: "mws_put_record",
+                session: Some(session.id()),
+                idempotency_key: Some(&idempotency),
+            },
+            &query,
+            &mut sink,
+        )
+        .await?;
         Ok(written)
     }
 
@@ -2146,10 +2342,19 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             sql: statements(self.sqlite_rows()).put_snapshot,
             params: vec![SqlParam::Bytes(&key), SqlParam::Bytes(body)],
         }];
-        self.batch_settled(
+        let idempotency = format!(
+            "mws_put_snapshot:{}:{}",
+            session.id(),
+            hex_digest(&crate::hash(body))
+        );
+        self.batch_identified(
             SqlAccess::Write,
             Settle::Ordered,
-            "mws_put_snapshot",
+            SqlOperation {
+                operation: "mws_put_snapshot",
+                session: Some(session.id()),
+                idempotency_key: Some(&idempotency),
+            },
             &statements,
             &mut sink,
         )
@@ -2172,8 +2377,19 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 SqlParam::Int(signed(session.key())),
             ],
         }];
-        self.batch(SqlAccess::Write, name, &statements, &mut sink)
-            .await
+        let idempotency = format!("{name}:{}:{}", session.id(), hex_digest(&crate::hash(body)));
+        self.batch_identified(
+            SqlAccess::Write,
+            Settle::Durable,
+            SqlOperation {
+                operation: name,
+                session: Some(session.id()),
+                idempotency_key: Some(&idempotency),
+            },
+            &statements,
+            &mut sink,
+        )
+        .await
     }
 
     pub(crate) async fn put_keyed_many_sqlite(
@@ -2291,16 +2507,26 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             drop_one: statements.drop_record,
             drop_range: statements.drop_records,
         };
+        let snapshot_idempotency = format!(
+            "mws_put_snapshot:{}:{}",
+            session.id(),
+            hex_digest(&crate::hash(write.head))
+        );
+        let snapshot_identity = SqlOperation {
+            operation: "mws_put_snapshot",
+            session: Some(session.id()),
+            idempotency_key: Some(&snapshot_idempotency),
+        };
         let total_row_bytes: usize = write.rows.iter().map(|(_, body)| body.len()).sum();
         if total_row_bytes <= SNAPSHOT_WRITE_BATCH_BYTES || write.rows.len() <= 1 {
             let keys = SnapshotKeys::new(session, &write);
             let bodies: Vec<_> = write.rows.iter().map(|(_, body)| body.read()).collect();
             let queries = keys.queries(write, &bodies, &sql);
             let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
-            self.batch_settled(
+            self.batch_identified(
                 SqlAccess::Write,
                 Settle::Ordered,
-                "mws_put_snapshot",
+                snapshot_identity,
                 &queries,
                 &mut sink,
             )
@@ -2342,10 +2568,10 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 })
                 .collect();
             let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
-            self.batch_settled(
+            self.batch_identified(
                 SqlAccess::Write,
                 Settle::Ordered,
-                "mws_put_snapshot",
+                snapshot_identity,
                 &queries,
                 &mut sink,
             )
@@ -2389,10 +2615,10 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             params: vec![SqlParam::Bytes(&key), SqlParam::Bytes(write.head)],
         });
         let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
-        self.batch_settled(
+        self.batch_identified(
             SqlAccess::Write,
             Settle::Ordered,
-            "mws_put_snapshot",
+            snapshot_identity,
             &final_queries,
             &mut sink,
         )
@@ -2763,52 +2989,145 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         Ok(present)
     }
 
-    async fn prune_count(&self, queries: &[SqlQuery<'_>]) -> Result<u64, StoreError> {
+    async fn prune_count(
+        &self,
+        session: &Session,
+        idempotency_key: &str,
+        queries: &[SqlQuery<'_>],
+    ) -> Result<u64, StoreError> {
         let mut changed = None;
         let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
             changed =
                 Some(u64::try_from(int(columns, 0)?).map_err(|_| invalid("negative prune count"))?);
             Ok(())
         };
-        self.batch(SqlAccess::Write, "mws_prune_session", queries, &mut sink)
-            .await?;
+        self.batch_identified(
+            SqlAccess::Write,
+            Settle::Durable,
+            SqlOperation {
+                operation: "mws_prune_session",
+                session: Some(session.id()),
+                idempotency_key: Some(idempotency_key),
+            },
+            queries,
+            &mut sink,
+        )
+        .await?;
         changed.ok_or_else(|| invalid("missing prune count"))
     }
 
-    async fn prune_batch(&self, delete: SqlQuery<'_>) -> Result<u64, StoreError> {
-        self.prune_count(&[
-            delete,
-            SqlQuery {
-                sql: CHANGES,
-                params: Vec::new(),
-            },
-        ])
+    async fn prune_cursor_batch(
+        &self,
+        session: &Session,
+        idempotency_key: &str,
+        delete: SqlQuery<'_>,
+        advance: SqlQuery<'_>,
+    ) -> Result<u64, StoreError> {
+        self.prune_count(
+            session,
+            idempotency_key,
+            &[
+                delete,
+                SqlQuery {
+                    sql: CHANGES,
+                    params: Vec::new(),
+                },
+                advance,
+            ],
+        )
         .await
-    }
-
-    async fn prune_rows(&self, delete: SqlQuery<'_>) -> Result<u64, StoreError> {
-        let mut total = 0;
-        loop {
-            let changed = self.prune_batch(delete.clone()).await?;
-            if changed == 0 {
-                return Ok(total);
-            }
-            total += changed;
-        }
     }
 
     pub(crate) async fn prune_session_sqlite(
         &self,
         session: &Session,
     ) -> Result<PruneOutcome, StoreError> {
-        let has_spill = self.has_spill().await?;
-        let sql = statements(self.sqlite_rows());
         let key = signed(session.key());
         let id = session.id();
         let record_k = record_key(session);
         let cells_k = cells_key(session);
         let fork_cut_k = fork_cut_key(id);
         let (snap_start, snap_end) = snapshot_rows_range(session);
+        let (prune_eligible, init_template_cursor, snapshots, advance_templates, prune_root) =
+            match self.sqlite_rows() {
+                Rows::Binary => (
+                    PRUNE_ELIGIBLE_BINARY,
+                    INIT_TEMPLATE_CURSOR_BINARY,
+                    PRUNE_TEMPLATES_BINARY,
+                    ADVANCE_TEMPLATES_BINARY,
+                    PRUNE_ROOT_BINARY,
+                ),
+                Rows::Text => (
+                    PRUNE_ELIGIBLE_TEXT,
+                    INIT_TEMPLATE_CURSOR_TEXT,
+                    PRUNE_TEMPLATES_TEXT,
+                    ADVANCE_TEMPLATES_TEXT,
+                    PRUNE_ROOT_TEXT,
+                ),
+            };
+        let mut eligible = false;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            eligible = int(columns, 0)? != 0;
+            Ok(())
+        };
+        self.batch(
+            SqlAccess::Read,
+            "mws_prune_eligible",
+            &[SqlQuery {
+                sql: prune_eligible,
+                params: vec![
+                    SqlParam::Int(key),
+                    SqlParam::Text(id),
+                    SqlParam::Bytes(&record_k),
+                    SqlParam::Bytes(&cells_k),
+                    SqlParam::Bytes(&fork_cut_k),
+                    SqlParam::Bytes(&snap_start),
+                    SqlParam::Bytes(&snap_end),
+                ],
+            }],
+            &mut sink,
+        )
+        .await?;
+        if !eligible {
+            let probe = [SqlStatement {
+                sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mws_prune_cursor'",
+                params: Vec::new(),
+            }];
+            let rows = self
+                .host
+                .run(SqlAccess::Read, "mws_prune_cursor_probe", &probe)
+                .await?;
+            if rows.first().is_some_and(|rows| !rows.is_empty()) {
+                let prune_key = format!("mws_prune_session:{id}");
+                let _ = self
+                    .prune_count(
+                        session,
+                        &prune_key,
+                        &[
+                            SqlQuery {
+                                sql: DROP_PRUNE_CURSORS,
+                                params: vec![SqlParam::Int(key)],
+                            },
+                            SqlQuery {
+                                sql: CHANGES,
+                                params: Vec::new(),
+                            },
+                        ],
+                    )
+                    .await?;
+            }
+            return Ok(PruneOutcome::default());
+        }
+        let has_spill = self.has_spill().await?;
+        let sql = statements(self.sqlite_rows());
+        let root = |sql| SqlQuery {
+            sql,
+            params: vec![SqlParam::Int(key), SqlParam::Text(id), SqlParam::Int(SPAN)],
+        };
+        let root_without_span = |sql| SqlQuery {
+            sql,
+            params: vec![SqlParam::Int(key), SqlParam::Text(id)],
+        };
 
         if crate::sim::retires_rows() {
             let chunks_prefix = snapshot_chunks_range(session).0;
@@ -2829,74 +3148,158 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         self.slots.remove_if(&session_key, |_| true);
         self.deltas.remove_if(&session_key, |_| true);
         self.last_stored.remove_if(&session_key, |_| true);
-        let root = |sql| SqlQuery {
-            sql,
-            params: vec![SqlParam::Int(key), SqlParam::Text(id)],
-        };
-        let mut templates_deleted = self
-            .prune_count(&[
-                root(RESERVE_ROOT),
-                SqlQuery {
-                    sql: sql.drop_record,
-                    params: vec![SqlParam::Bytes(&record_k)],
-                },
-                SqlQuery {
-                    sql: CHANGES,
-                    params: Vec::new(),
-                },
-            ])
-            .await?;
+        let init = [
+            SqlQuery {
+                sql: PRUNE_CURSOR_SCHEMA,
+                params: Vec::new(),
+            },
+            root_without_span(RESERVE_ROOT),
+            SqlQuery {
+                sql: sql.drop_record,
+                params: vec![SqlParam::Bytes(&record_k)],
+            },
+            SqlQuery {
+                sql: CHANGES,
+                params: Vec::new(),
+            },
+            SqlQuery {
+                sql: INIT_GATE_CURSOR,
+                params: vec![SqlParam::Int(key), SqlParam::Text(id), SqlParam::Int(SPAN)],
+            },
+            SqlQuery {
+                sql: INIT_SPILL_CURSOR,
+                params: vec![SqlParam::Int(key), SqlParam::Text(id), SqlParam::Int(SPAN)],
+            },
+            SqlQuery {
+                sql: init_template_cursor,
+                params: vec![SqlParam::Int(key), SqlParam::Bytes(&snap_start)],
+            },
+        ];
+        let prune_key = format!("mws_prune_session:{id}");
+        let mut templates_deleted = self.prune_count(session, &prune_key, &init).await?;
         let slot = |sql| SqlQuery {
             sql,
             params: vec![
                 SqlParam::Int(PRUNE_BYTES),
-                SqlParam::Int(SNAPSHOT_PAGE_ROWS),
+                SqlParam::Int(PRUNE_ROWS),
                 SqlParam::Int(key),
                 SqlParam::Text(id),
                 SqlParam::Int(SPAN),
             ],
         };
+        let mut spill_deleted = 0_u64;
         if has_spill {
-            self.prune_rows(slot(PRUNE_SPILL)).await?;
-        }
-        self.prune_rows(slot(PRUNE_GATES)).await?;
-        for digest in [&cells_k, &fork_cut_k] {
-            templates_deleted += self
-                .prune_batch(SqlQuery {
-                    sql: sql.drop_record,
-                    params: vec![SqlParam::Bytes(digest)],
-                })
+            loop {
+                let deleted = self
+                    .prune_cursor_batch(session, &prune_key, slot(PRUNE_SPILL), root(ADVANCE_SPILL))
+                    .await?;
+                spill_deleted = spill_deleted.saturating_add(deleted);
+                if deleted == 0 {
+                    break;
+                }
+            }
+        } else {
+            let _ = self
+                .prune_count(
+                    session,
+                    &prune_key,
+                    &[
+                        root(ADVANCE_EMPTY_SPILL),
+                        SqlQuery {
+                            sql: CHANGES,
+                            params: Vec::new(),
+                        },
+                    ],
+                )
                 .await?;
         }
-        let snapshots = match self.sqlite_rows() {
-            Rows::Binary => prune_range!(
-                "mws_template",
-                "digest",
-                "length(digest) + length(body)",
-                "digest >= ?3 AND digest < ?4"
-            ),
-            Rows::Text => prune_range!(
-                "mws_template",
-                "digest",
-                "length(digest) + length(body)",
-                "digest >= unhex(?3) AND digest < unhex(?4)"
-            ),
-        };
-        templates_deleted += self
-            .prune_rows(SqlQuery {
-                sql: snapshots,
-                params: vec![
-                    SqlParam::Int(PRUNE_BYTES),
-                    SqlParam::Int(SNAPSHOT_PAGE_ROWS),
-                    SqlParam::Bytes(&snap_start),
-                    SqlParam::Bytes(&snap_end),
+        let mut gates_deleted = 0_u64;
+        loop {
+            let deleted = self
+                .prune_cursor_batch(session, &prune_key, slot(PRUNE_GATES), root(ADVANCE_GATES))
+                .await?;
+            gates_deleted = gates_deleted.saturating_add(deleted);
+            if deleted == 0 {
+                break;
+            }
+        }
+        for digest in [&cells_k, &fork_cut_k] {
+            templates_deleted = templates_deleted.saturating_add(
+                self.prune_count(
+                    session,
+                    &prune_key,
+                    &[
+                        SqlQuery {
+                            sql: sql.drop_record,
+                            params: vec![SqlParam::Bytes(digest)],
+                        },
+                        SqlQuery {
+                            sql: CHANGES,
+                            params: Vec::new(),
+                        },
+                    ],
+                )
+                .await?,
+            );
+        }
+        loop {
+            let deleted = self
+                .prune_cursor_batch(
+                    session,
+                    &prune_key,
+                    SqlQuery {
+                        sql: snapshots,
+                        params: vec![
+                            SqlParam::Int(PRUNE_BYTES),
+                            SqlParam::Int(PRUNE_ROWS),
+                            SqlParam::Bytes(&snap_start),
+                            SqlParam::Bytes(&snap_end),
+                            SqlParam::Int(key),
+                        ],
+                    },
+                    SqlQuery {
+                        sql: advance_templates,
+                        params: vec![SqlParam::Int(key), SqlParam::Bytes(&snap_end)],
+                    },
+                )
+                .await?;
+            templates_deleted = templates_deleted.saturating_add(deleted);
+            if deleted == 0 {
+                break;
+            }
+        }
+        let root_deleted = self
+            .prune_count(
+                session,
+                &prune_key,
+                &[
+                    SqlQuery {
+                        sql: prune_root,
+                        params: vec![
+                            SqlParam::Int(key),
+                            SqlParam::Text(id),
+                            SqlParam::Int(SPAN),
+                            SqlParam::Bytes(&snap_end),
+                        ],
+                    },
+                    SqlQuery {
+                        sql: CHANGES,
+                        params: Vec::new(),
+                    },
+                    SqlQuery {
+                        sql: DROP_PRUNE_CURSORS,
+                        params: vec![SqlParam::Int(key)],
+                    },
                 ],
-            })
-            .await?;
-        let root_deleted = self.prune_count(&[root(PRUNE_ROOT)]).await? > 0;
+            )
+            .await?
+            > 0;
 
         Ok(PruneOutcome {
-            deleted: root_deleted || templates_deleted > 0,
+            deleted: root_deleted
+                || spill_deleted > 0
+                || gates_deleted > 0
+                || templates_deleted > 0,
         })
     }
 }

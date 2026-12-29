@@ -100,6 +100,8 @@ pub enum StoreError {
 
     NotCommitted(String),
 
+    PendingMetadataUnavailable(String),
+
     UnsupportedFormat {
         component: &'static str,
         stored: u64,
@@ -152,6 +154,10 @@ impl std::fmt::Display for StoreError {
             Self::NotCommitted(value) => write!(
                 formatter,
                 "durability store operation was not committed: {value}"
+            ),
+            Self::PendingMetadataUnavailable(value) => write!(
+                formatter,
+                "durability store pending metadata is unavailable: {value}"
             ),
             Self::UnsupportedFormat {
                 component,

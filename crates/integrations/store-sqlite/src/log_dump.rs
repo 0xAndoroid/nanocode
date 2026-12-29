@@ -7,7 +7,9 @@ use std::{
     time::SystemTime,
 };
 
-use crate::{DEFAULT_BUSY, Level, Sqlite, Synchronous, backend};
+use crate::{
+    DEFAULT_BUSY, Level, PendingRecovery, Sqlite, Synchronous, backend, pending::PendingJournal,
+};
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_gatelog::{
     Block, ChunkKey, ChunkRow, ChunkSink, Content, Decoded, Entry, GateStore, Hash, Head,
@@ -161,6 +163,8 @@ fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
         Synchronous::Normal,
         Level::Normal,
         DEFAULT_BUSY,
+        PendingJournal::disabled(),
+        (PendingRecovery::default(), false),
     )?;
     Ok((host, snapshot))
 }
@@ -208,7 +212,9 @@ async fn select_sessions(
         sql: "SELECT id FROM mws_root WHERE root >= 0 ORDER BY slot",
         params: Vec::new(),
     }];
-    let rows = host.run(SqlAccess::Read, "log_dump_sessions", &stmt).await?;
+    let rows = host
+        .run(SqlAccess::Read, "log_dump_sessions", &stmt)
+        .await?;
     let all: Vec<String> = rows
         .into_iter()
         .flatten()
@@ -220,10 +226,7 @@ async fn select_sessions(
     if let Some(exact) = all.iter().find(|id| id.as_str() == query) {
         return Ok(vec![exact.clone()]);
     }
-    let prefixed: Vec<String> = all
-        .into_iter()
-        .filter(|id| id.starts_with(query))
-        .collect();
+    let prefixed: Vec<String> = all.into_iter().filter(|id| id.starts_with(query)).collect();
     match prefixed.len() {
         0 => Err(StoreError::Backend(format!(
             "session '{query}' was not found in the gate log"
@@ -483,7 +486,10 @@ fn format_content(
             resolved.insert((seq, entry_index), bytes.clone());
             format_bytes(bytes)
         }
-        Content::Chunks { total, chunks: refs } => {
+        Content::Chunks {
+            total,
+            chunks: refs,
+        } => {
             let mut combined = Vec::with_capacity((*total).min(16 * 1024 * 1024) as usize);
             let mut complete = true;
             for chunk in refs {
@@ -536,8 +542,8 @@ fn format_block(block: &Block, tools: &[String]) -> Value {
         Block::Text(text) => json!({ "type": "text", "text": text }),
         Block::ToolUse { id, tool, input } => {
             let name = tools.get(*tool as usize).cloned();
-            let parsed = serde_json::from_slice::<Value>(input)
-                .unwrap_or_else(|_| format_bytes(input));
+            let parsed =
+                serde_json::from_slice::<Value>(input).unwrap_or_else(|_| format_bytes(input));
             json!({
                 "type": "tool_use",
                 "id": id,

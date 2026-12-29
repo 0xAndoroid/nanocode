@@ -105,6 +105,13 @@ pub enum SqlAccess {
     Autocommit,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SqlOperation<'a> {
+    pub operation: &'static str,
+    pub session: Option<&'a str>,
+    pub idempotency_key: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SqlDialect {
     #[default]
@@ -221,6 +228,17 @@ pub trait Sql: MaybeSend + MaybeSync {
             }
             Ok(())
         })
+    }
+
+    fn stream_identified<'a>(
+        &'a self,
+        access: SqlAccess,
+        settle: Settle,
+        identity: SqlOperation<'a>,
+        statements: &'a [SqlQuery<'a>],
+        sink: &'a mut dyn SqlSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.stream(access, settle, identity.operation, statements, sink)
     }
 }
 

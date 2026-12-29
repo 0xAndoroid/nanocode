@@ -226,13 +226,66 @@ impl Writer {
         kind: Kind,
         work: impl FnOnce(&Self) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        if access != SqlAccess::Read
+        let needs_turn = access != SqlAccess::Read;
+        let wrap_transaction =
+            needs_turn && access != SqlAccess::Autocommit && connection.is_autocommit();
+        if needs_turn
             && self.turn.is_none()
             && let Some(queue) = &self.queue
         {
             self.turn = Some(Turn::enter(queue, self.busy, kind)?);
         }
+        if wrap_transaction && let Err(error) = crate::execute(connection, crate::BEGIN_WRITE) {
+            if connection.is_autocommit() {
+                self.turn = None;
+            }
+            return Err(error);
+        }
         let result = work(self);
+        let result = if wrap_transaction {
+            match result {
+                Ok(value) => match crate::execute(connection, crate::COMMIT) {
+                    Ok(()) => Ok(value),
+                    Err(error) => {
+                        if connection.is_autocommit() {
+                            Err(StoreError::Unanswered {
+                                call: "sqlite commit",
+                                scope: error.to_string(),
+                                within_ms: 0,
+                            })
+                        } else {
+                            match crate::execute(connection, crate::ROLLBACK) {
+                                Ok(()) => Err(if crate::is_sqlite_lock_error(&error) {
+                                    StoreError::NotCommitted("SQLite commit was busy".to_owned())
+                                } else {
+                                    StoreError::NotCommitted(error.to_string())
+                                }),
+                                Err(rollback) => Err(StoreError::Unanswered {
+                                    call: "sqlite commit rollback",
+                                    scope: format!("commit: {error}; rollback: {rollback}"),
+                                    within_ms: 0,
+                                }),
+                            }
+                        }
+                    }
+                },
+                Err(error) => {
+                    if !connection.is_autocommit()
+                        && let Err(rollback) = crate::execute(connection, crate::ROLLBACK)
+                    {
+                        Err(StoreError::Unanswered {
+                            call: "sqlite rollback",
+                            scope: rollback.to_string(),
+                            within_ms: 0,
+                        })
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
+        } else {
+            result
+        };
         if connection.is_autocommit() {
             self.turn = None;
         }

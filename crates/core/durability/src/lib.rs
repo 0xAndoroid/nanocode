@@ -29,9 +29,9 @@ pub use migrated::Migrated;
 pub use payload::EncodedPayload;
 pub use sql::{
     Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Schema, Sql, SqlAccess,
-    SqlDialect, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable,
-    build_index_concurrently, drop_index_concurrently, migrate_format, migrate_format_after_miss,
-    migrate_format_then,
+    SqlDialect, SqlOperation, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore,
+    Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
+    migrate_format_after_miss, migrate_format_then,
 };
 pub use staged::{StagedStore, StagedWrites};
 pub use state::{
