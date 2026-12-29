@@ -257,6 +257,7 @@ pub(crate) struct EmbedHostConfig {
     pub(crate) cache_ttl: Option<CacheTtlConfig>,
     pub(crate) context_window: Option<u64>,
     pub(crate) image_elision: nanocode::claude::ImageElision,
+    pub(crate) before_tool: Option<nanocode::BeforeTool>,
 }
 
 pub async fn apply_tier(agent: &Agent, model: &ModelSelection, tier: ServiceTier) -> Result<()> {
@@ -532,6 +533,9 @@ impl EmbedHost {
             .without_cua();
         if let Some(instructions) = &config.system_prompt {
             builder = builder.instructions(instructions.as_str());
+        }
+        if let Some(before_tool) = &config.before_tool {
+            builder = builder.before_tool(Arc::clone(before_tool));
         }
         if let Some(tools) = &no_tools {
             builder = builder
@@ -996,6 +1000,7 @@ mod tests {
                     cache_ttl: None,
                     context_window: None,
                     image_elision: nanocode::claude::ImageElision::Off,
+                    before_tool: None,
                 };
                 let model = AntigravityHarness::selection(DEFAULT_MODEL);
                 let host =

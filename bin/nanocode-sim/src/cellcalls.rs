@@ -1,4 +1,5 @@
 mod admission;
+mod before_tool;
 mod lazy;
 mod restart;
 pub(crate) mod resume;
@@ -81,10 +82,11 @@ pub enum CellCallsMutation {
     SupersedeSkipsHold,
     SupersedeSkipsReset,
     StaleAdmissionDispatches,
+    BeforeToolSkipped,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::None,
         Self::CrossResults,
         Self::NestedEndsFirst,
@@ -108,6 +110,7 @@ impl CellCallsMutation {
         Self::SupersedeSkipsHold,
         Self::SupersedeSkipsReset,
         Self::StaleAdmissionDispatches,
+        Self::BeforeToolSkipped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -141,6 +144,7 @@ impl CellCallsMutation {
             Self::SupersedeSkipsHold => "supersede_skips_hold",
             Self::SupersedeSkipsReset => "supersede_skips_reset",
             Self::StaleAdmissionDispatches => "stale_admission_dispatches",
+            Self::BeforeToolSkipped => "before_tool_skipped",
         }
     }
 
@@ -1216,6 +1220,16 @@ fn simulate(seed: u64, mutation: CellCallsMutation, verbose: bool) -> CellCallsO
             lazy::lazy_gate(seed, &clock, mutation == CellCallsMutation::CellsUngated)
         })
     };
+    let before = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || {
+            before_tool::check(
+                seed,
+                &clock,
+                mutation == CellCallsMutation::BeforeToolSkipped,
+            )
+        })
+    };
     let remote_restart = crate::host::entered(seed, &Clock::new(), || {
         restart::run(mutation == CellCallsMutation::RestartClosesLink)
     });
@@ -1236,6 +1250,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation, verbose: bool) -> CellCallsO
         .and(remote_yield)
         .and(remote_restart)
         .and(lazy)
+        .and(before)
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))
         .and_then(|()| {

@@ -149,11 +149,13 @@ pub use nanocode_code_mode::remote::{
 pub use nanocode_code_mode::tool;
 #[cfg(nanocode_gates_only)]
 pub use nanocode_tool_host::{
-    Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
+    BeforeTool, Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder,
+    TypedHandler,
 };
 #[cfg(not(nanocode_gates_only))]
 pub use nanocode_tool_runtime::{
-    Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
+    BeforeTool, Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder,
+    TypedHandler,
 };
 
 pub use nanocode_agent::durability::DurableAgentExt;

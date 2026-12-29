@@ -120,6 +120,7 @@ struct Assembly {
     subagent_coordination: Option<Arc<dyn nanocode_subagents::Coordination>>,
     gates: Option<Arc<nanocode_gates::GateFacts>>,
     acknowledge_started: bool,
+    before_tool: Option<nanocode_tool_host::BeforeTool>,
 }
 
 const CODE_MODE_TOOLS: [&str; 2] = ["exec", "wait"];
@@ -259,6 +260,12 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
         self.data.durability =
             Some(crate::durability::IntoSessionStore::into_session_store(store).map_err(Arc::new));
         self.gate_turns(facts)
+    }
+
+    #[must_use]
+    pub fn before_tool(mut self, before_tool: nanocode_tool_host::BeforeTool) -> Self {
+        self.data.before_tool = Some(before_tool);
+        self
     }
 
     #[must_use]
@@ -656,17 +663,16 @@ fn assemble(
     if let Some(gated) = &gated {
         let _ = ownership.gated.set(Arc::clone(gated));
     }
-    let recipe_services: Arc<dyn HostServices> = match &gated {
-        Some(gated)
-            if !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::EffectsUngated) =>
-        {
-            Arc::new(GatedServices {
-                inner: services.clone(),
-                gated: Arc::clone(gated),
+    let recipe_services: Arc<dyn HostServices> = Arc::new(HookedServices {
+        inner: services.clone(),
+        gate: gated
+            .as_ref()
+            .filter(|_| {
+                !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::EffectsUngated)
             })
-        }
-        _ => services.clone(),
-    };
+            .map(|gated| Arc::clone(&gated.facts)),
+        before_tool: data.before_tool,
+    });
 
     for backend in data.backends {
         let family = backend.id().as_str().parse().map_err(|error| {
@@ -2688,12 +2694,13 @@ impl std::fmt::Display for ShutdownError {
 
 impl std::error::Error for ShutdownError {}
 
-struct GatedServices {
+struct HookedServices {
     inner: Arc<dyn HostServices>,
-    gated: Arc<Gated>,
+    gate: Option<Arc<nanocode_gates::GateFacts>>,
+    before_tool: Option<nanocode_tool_host::BeforeTool>,
 }
 
-impl HostServices for GatedServices {
+impl HostServices for HookedServices {
     fn session_context(&self) -> Arc<nanocode_process_contracts::SessionContext> {
         self.inner.session_context()
     }
@@ -2719,10 +2726,16 @@ impl HostServices for GatedServices {
         tools: nanocode_tool_host::Tools,
         store: Option<crate::durability::SharedStore>,
     ) -> std::result::Result<nanocode_tool_host::Tools, nanocode_tool_host::ToolsBuildError> {
-        let tools = self.inner.prepare_tools(handle, tools, store)?;
-        let gate =
-            Arc::clone(&self.gated.facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>;
-        Ok(tools.with_default_effect_gate(gate))
+        let mut tools = self.inner.prepare_tools(handle, tools, store)?;
+        if let Some(gate) = &self.gate {
+            tools = tools.with_default_effect_gate(
+                Arc::clone(gate) as Arc<dyn nanocode_tool_host::effects::EffectGate>
+            );
+        }
+        if let Some(before_tool) = &self.before_tool {
+            tools = tools.with_default_before_tool(Arc::clone(before_tool));
+        }
+        Ok(tools)
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -748,6 +748,7 @@ default_table='
 1 canary_cell_calls_supersede_skips_reset canary:8 --scenario cell_calls --mutation supersede_skips_reset
 1 canary_cell_calls_stale_admission_dispatches canary:8 --scenario cell_calls --mutation stale_admission_dispatches
 1 canary_cell_calls_cells_ungated canary:8 --scenario cell_calls --mutation cells_ungated
+1 canary_cell_calls_before_tool_skipped canary:8 --scenario cell_calls --mutation before_tool_skipped
 1 canary_cell_calls_python_timeout_no_advice canary:8 --scenario cell_calls --mutation python_timeout_no_advice
 4 naming pass --scenario naming
 1 naming_twice pass --scenario naming --twice

@@ -51,6 +51,7 @@ pub struct OpenOptions {
     pub context_window: Option<u64>,
     pub compaction_trigger: Option<u64>,
     pub before_compaction_attempt: Option<super::BeforeAttempt>,
+    pub before_tool: Option<super::BeforeTool>,
     pub instructions_source: Option<super::InstructionsSource>,
     pub settings: SessionSettings,
     pub image_elision: nanocode::claude::ImageElision,
@@ -359,6 +360,7 @@ impl OpenOptions {
             cache_ttl,
             context_window: self.context_window,
             image_elision: self.image_elision,
+            before_tool: self.before_tool.clone(),
         })
     }
 

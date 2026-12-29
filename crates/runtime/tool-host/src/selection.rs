@@ -278,6 +278,8 @@ pub struct Tools {
 
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
 
+    before_tool: Option<crate::BeforeTool>,
+
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
 
     holds: Option<crate::hold::Holds>,
@@ -360,6 +362,7 @@ impl Default for Tools {
             #[cfg(not(target_family = "wasm"))]
             excluded_code_tools: HashSet::new(),
             recovery: None,
+            before_tool: None,
             effect_gate: None,
             holds: None,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
@@ -708,6 +711,12 @@ impl Tools {
     }
 
     #[must_use]
+    pub fn with_default_before_tool(mut self, before_tool: crate::BeforeTool) -> Self {
+        self.before_tool.get_or_insert(before_tool);
+        self
+    }
+
+    #[must_use]
     pub fn with_default_effect_gate(mut self, gate: Arc<dyn crate::effects::EffectGate>) -> Self {
         self.effect_gate.get_or_insert(gate);
         self
@@ -761,6 +770,10 @@ impl Tools {
 
     pub(crate) fn recovery(&self) -> Option<Arc<dyn crate::ToolRecovery>> {
         self.recovery.clone()
+    }
+
+    pub(crate) fn before_tool(&self) -> Option<crate::BeforeTool> {
+        self.before_tool.clone()
     }
 
     pub(crate) fn effect_gate(&self) -> Option<Arc<dyn crate::effects::EffectGate>> {
@@ -1358,6 +1371,12 @@ impl ToolsBuilder {
     #[must_use]
     pub fn tool_recovery(mut self, recovery: Arc<dyn crate::ToolRecovery>) -> Self {
         self.tools.recovery = Some(recovery);
+        self
+    }
+
+    #[must_use]
+    pub fn before_tool(mut self, before_tool: crate::BeforeTool) -> Self {
+        self.tools.before_tool = Some(before_tool);
         self
     }
 

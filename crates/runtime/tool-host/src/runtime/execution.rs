@@ -1,19 +1,18 @@
-use std::sync::atomic::AtomicBool;
-
 use super::registry::Catalog;
 use super::*;
 use crate::embedded::{CodeModeHost, CodeModeHostError};
 use nanocode_code_mode::remote::{CodeModeExecutors, Placement};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, watch};
 
 use crate::effects::{Deferred, ended};
 
 pub struct ToolRuntime {
     inner: Runtime,
     execution_denied: bool,
-    cell_preempted: Arc<AtomicBool>,
+    cell_preempted: watch::Sender<bool>,
     python_policy: Result<(), &'static str>,
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
+    before_tool: Option<crate::BeforeTool>,
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
     tool_settings: nanocode_tool_contracts::ToolSettings,
     web_search: bool,
@@ -27,7 +26,7 @@ enum Runtime {
 #[derive(Clone)]
 pub struct ToolRuntimeControl {
     inner: RuntimeControl,
-    cell_preempted: Arc<AtomicBool>,
+    cell_preempted: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -136,9 +135,10 @@ impl ToolRuntime {
         Self {
             inner: Runtime::Native(NativeToolRuntime::new(workspace, builtin_tools, context)),
             execution_denied: false,
-            cell_preempted: Arc::default(),
+            cell_preempted: watch::Sender::default(),
             python_policy: Ok(()),
             recovery: None,
+            before_tool: None,
             effect_gate: None,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
             web_search: false,
@@ -161,11 +161,9 @@ impl ToolRuntime {
         let tools = scoped.as_ref();
         let inner = if tools.embedded_host.is_some() {
             Runtime::Host(
-                crate::embedded::EmbeddedToolRuntime::new(workspace, builtin_tools).with_tools(
-                    tools,
-                    python_only,
-                    Some(context),
-                ),
+                crate::embedded::EmbeddedToolRuntime::new(workspace, builtin_tools)
+                    .with_tools(tools, python_only, Some(context))
+                    .without_before_tool(),
             )
         } else {
             Runtime::Native(NativeToolRuntime::new_with_tools(
@@ -178,9 +176,10 @@ impl ToolRuntime {
         Self {
             inner,
             execution_denied: false,
-            cell_preempted: Arc::default(),
+            cell_preempted: watch::Sender::default(),
             python_policy: tools.python_policy(),
             recovery: tools.recovery(),
+            before_tool: tools.before_tool(),
             effect_gate: tools.effect_gate(),
             tool_settings: tools.tool_settings(),
             web_search: tools.web_search_enabled(),
@@ -188,10 +187,13 @@ impl ToolRuntime {
     }
 
     async fn admit_cell(&self) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
+        if let Some(stopped) =
+            crate::wait_before_code(self.before_tool.as_ref(), &self.cell_preempted).await
+        {
+            return Ok(Some(stopped));
+        }
         self.barrier().await?;
-        Ok(self
-            .cell_preempted
-            .load(Ordering::Acquire)
+        Ok((*self.cell_preempted.borrow())
             .then(|| CodeModeExecution::interrupted_before_start(0.0)))
     }
 
@@ -236,7 +238,7 @@ impl ToolRuntime {
     #[must_use]
     pub fn control(&self) -> ToolRuntimeControl {
         ToolRuntimeControl {
-            cell_preempted: Arc::clone(&self.cell_preempted),
+            cell_preempted: self.cell_preempted.clone(),
             inner: match &self.inner {
                 Runtime::Native(runtime) => RuntimeControl::Native(runtime.control()),
                 Runtime::Host(runtime) => RuntimeControl::Host(runtime.control()),
@@ -617,6 +619,9 @@ impl ToolRuntime {
         }
         let context = self.stamp(context);
         Box::pin(async move {
+            if let Err(output) = crate::wait_before_tool(self.before_tool.as_ref()).await {
+                return Ok(output);
+            }
             match &self.inner {
                 Runtime::Native(runtime) => {
                     if !self.can_call_direct(name) {
@@ -740,7 +745,7 @@ impl ToolRuntimeControl {
 
     pub fn settle_preempt(&self) {
         if !crate::sim::mutated(crate::sim::Mutation::PreemptLatchKept) {
-            self.cell_preempted.store(false, Ordering::Release);
+            self.cell_preempted.send_replace(false);
         }
         match &self.inner {
             RuntimeControl::Native(control) => control.settle_preempt(),
@@ -750,7 +755,7 @@ impl ToolRuntimeControl {
 
     pub fn preempt_turn<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
         Box::pin(async move {
-            self.cell_preempted.store(true, Ordering::Release);
+            self.cell_preempted.send_replace(true);
             match &self.inner {
                 RuntimeControl::Native(control) => control.preempt_turn().await,
                 RuntimeControl::Host(control) => control.preempt_turn().await,
@@ -760,7 +765,7 @@ impl ToolRuntimeControl {
 
     pub fn begin_turn(&self) {
         if !crate::sim::mutated(crate::sim::Mutation::BeginTurnKeepsPreempt) {
-            self.cell_preempted.store(false, Ordering::Release);
+            self.cell_preempted.send_replace(false);
         }
         match &self.inner {
             RuntimeControl::Native(control) => control.begin_turn(),

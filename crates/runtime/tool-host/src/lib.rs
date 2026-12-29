@@ -17,6 +17,63 @@ mod function_tool;
 pub mod hold;
 pub use nanocode_types_core::turn_types;
 
+pub type BeforeTool = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub(crate) async fn wait_before_tool(before_tool: Option<&BeforeTool>) -> Result<(), ToolOutput> {
+    if let Some(before_tool) = before_tool
+        && !crate::sim::mutated(crate::sim::Mutation::BeforeToolSkipped)
+        && let Err(text) = before_tool().await
+    {
+        return Err(ToolOutput::error(text));
+    }
+    Ok(())
+}
+
+pub(crate) async fn wait_before_code(
+    before_tool: Option<&BeforeTool>,
+    cell_preempted: &nanocode_sync::watch::Sender<bool>,
+) -> Option<embedded::CodeModeExecution> {
+    let before_tool = before_tool?;
+    if crate::sim::mutated(crate::sim::Mutation::BeforeToolSkipped) {
+        return None;
+    }
+    let mut preempted = cell_preempted.subscribe();
+    if *preempted.borrow() {
+        return Some(embedded::CodeModeExecution::interrupted_before_start(0.0));
+    }
+    let wait = before_tool();
+    let mut wait = std::pin::pin!(wait);
+    let decision = loop {
+        nanocode_sync::select! {
+            decision = &mut wait => break Some(decision),
+            changed = preempted.changed() => {
+                if changed.is_err() {
+                    break Some(wait.await);
+                }
+                if *preempted.borrow() {
+                    break None;
+                }
+            }
+        }
+    };
+    match decision {
+        None => Some(embedded::CodeModeExecution::interrupted_before_start(0.0)),
+        Some(Err(text)) => Some(embedded::CodeModeExecution {
+            cell: None,
+            output: ToolOutput::error(text).output,
+            success: false,
+            nested_calls: Vec::new(),
+            notifications: Vec::new(),
+            truncated: false,
+        }),
+        Some(Ok(())) => None,
+    }
+}
+
 pub trait ToolRecovery: Send + Sync + 'static {
     fn recover<'a>(
         &'a self,

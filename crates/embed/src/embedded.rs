@@ -18,6 +18,7 @@ use std::{fmt, sync::Arc};
 
 pub use compaction::CloseCompaction;
 pub use nanocode;
+pub use nanocode::BeforeTool;
 use nanocode::agent::input::Prompt;
 pub use nanocode::compaction::{
     CompactionFailure, CompactionId, CompactionInstalled, CompactionOutcome, CompactionReceipt,

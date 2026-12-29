@@ -2643,7 +2643,10 @@ impl Inner {
                                     model_out: seq,
                                     block: extract_block_idx,
                                 }),
-                                cell: false,
+                                cell: matches!(
+                                    tool_routes.get(&call.name),
+                                    Some(ToolRoute::Python)
+                                ),
                             }))
                             .await?;
                         }

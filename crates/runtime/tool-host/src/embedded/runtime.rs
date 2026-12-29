@@ -36,7 +36,9 @@ pub struct EmbeddedToolRuntime {
     local: Vec<LocalTool>,
     host_tools: Swap<HashMap<String, bool>>,
     policies: Vec<Arc<dyn crate::CodeModeToolPolicy>>,
+    cell_preempted: nanocode_sync::watch::Sender<bool>,
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
+    before_tool: Option<crate::BeforeTool>,
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
     brief: Arc<[String]>,
     full: Option<Arc<[String]>>,
@@ -103,6 +105,7 @@ impl Tool for ProvidedTool {
 pub struct EmbeddedToolRuntimeControl {
     host: Option<Arc<dyn CodeModeHost>>,
     session_id: Option<Arc<str>>,
+    cell_preempted: nanocode_sync::watch::Sender<bool>,
 }
 
 const fn deferred(tool: &ToolDefinition) -> bool {
@@ -150,7 +153,9 @@ impl EmbeddedToolRuntime {
                 .collect(),
             host_tools: Swap::default(),
             policies: Vec::new(),
+            cell_preempted: nanocode_sync::watch::Sender::default(),
             recovery: None,
+            before_tool: None,
             effect_gate: None,
             brief: Arc::from([]),
             full: None,
@@ -221,6 +226,7 @@ impl EmbeddedToolRuntime {
         }
         self.policies = tools.code_mode_policies();
         self.recovery = tools.recovery();
+        self.before_tool = tools.before_tool();
         self.effect_gate = tools.effect_gate();
         self.brief = Arc::clone(&tools.brief_code_tools);
         self.full.clone_from(&tools.full_code_tools);
@@ -285,6 +291,12 @@ impl EmbeddedToolRuntime {
         self
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn without_before_tool(mut self) -> Self {
+        self.before_tool = None;
+        self
+    }
+
     #[must_use]
     pub fn carries_barrier(&self) -> bool {
         self.host().is_some_and(|host| host.carries_barrier())
@@ -325,6 +337,7 @@ impl EmbeddedToolRuntime {
         EmbeddedToolRuntimeControl {
             host: self.host().cloned(),
             session_id: self.session_id.clone(),
+            cell_preempted: self.cell_preempted.clone(),
         }
     }
 
@@ -768,6 +781,9 @@ impl EmbeddedToolRuntime {
         input: ToolInput,
         context: ToolContext<'_>,
     ) -> Result<ToolOutput, CodeModeHostError> {
+        if let Err(output) = crate::wait_before_tool(self.before_tool.as_ref()).await {
+            return Ok(output);
+        }
         if !self.can_call_direct(name) {
             return Ok(ToolOutput::error(format!(
                 "unsupported direct tool call: {name}"
@@ -819,6 +835,11 @@ impl EmbeddedToolRuntime {
         context: ToolContext<'_>,
     ) -> Result<CodeModeExecution, CodeModeHostError> {
         let context = self.stamp(context);
+        if let Some(stopped) =
+            crate::wait_before_code(self.before_tool.as_ref(), &self.cell_preempted).await
+        {
+            return Ok(stopped);
+        }
         let Some(host) = self.host() else {
             return Ok(code_mode_unavailable("exec"));
         };
@@ -872,6 +893,11 @@ impl EmbeddedToolRuntime {
         } else {
             context.with_tool_settings(self.tool_settings)
         };
+        if let Some(stopped) =
+            crate::wait_before_code(self.before_tool.as_ref(), &self.cell_preempted).await
+        {
+            return Ok(stopped);
+        }
         let Some(host) = self.host() else {
             return Ok(code_mode_unavailable("exec"));
         };
@@ -1088,6 +1114,7 @@ impl EmbeddedToolRuntimeControl {
     }
 
     pub async fn preempt_turn(&self) {
+        self.cell_preempted.send_replace(true);
         if let (Some(host), Some(session_id)) = (self.host(), &self.session_id)
             && let Err(error) = host.preempt_turn(session_id).await
         {
@@ -1096,12 +1123,18 @@ impl EmbeddedToolRuntimeControl {
     }
 
     pub fn begin_turn(&self) {
+        if !crate::sim::mutated(crate::sim::Mutation::BeginTurnKeepsPreempt) {
+            self.cell_preempted.send_replace(false);
+        }
         if let (Some(host), Some(session_id)) = (self.host(), &self.session_id) {
             host.begin_turn(session_id);
         }
     }
 
     pub fn settle_preempt(&self) {
+        if !crate::sim::mutated(crate::sim::Mutation::PreemptLatchKept) {
+            self.cell_preempted.send_replace(false);
+        }
         if let (Some(host), Some(session_id)) = (self.host(), &self.session_id) {
             host.settle_preempt(session_id);
         }
