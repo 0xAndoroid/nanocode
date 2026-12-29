@@ -18,6 +18,7 @@ use std::{fmt, sync::Arc};
 
 pub use compaction::CloseCompaction;
 pub use nanocode;
+use nanocode::agent::input::Prompt;
 pub use nanocode::compaction::{
     CompactionFailure, CompactionId, CompactionInstalled, CompactionOutcome, CompactionReceipt,
     CompactionTail, CompactionTicket, CompactionTrigger, InstalledCompaction, InstructionsFor,
@@ -240,26 +241,26 @@ impl Session {
 
     pub async fn start(
         &mut self,
-        prompt: String,
+        prompt: impl Into<Prompt>,
         request_id: String,
         thinking: Option<String>,
         instructions: Option<String>,
     ) -> Result<Turn, Error> {
-        self.start_turn(prompt, request_id, thinking, instructions, None)
+        self.start_turn(prompt.into(), request_id, thinking, instructions, None)
             .boxed()
             .await
     }
 
     pub async fn start_gated(
         &mut self,
-        prompt: String,
+        prompt: impl Into<Prompt>,
         request_id: String,
         thinking: Option<String>,
         instructions: Option<String>,
         before_attempt: BeforeAttempt,
     ) -> Result<Turn, Error> {
         self.start_turn(
-            prompt,
+            prompt.into(),
             request_id,
             thinking,
             instructions,
@@ -271,13 +272,13 @@ impl Session {
 
     async fn start_turn(
         &mut self,
-        prompt: String,
+        prompt: Prompt,
         request_id: String,
         thinking: Option<String>,
         instructions: Option<String>,
         before_attempt: Option<BeforeAttempt>,
     ) -> Result<Turn, Error> {
-        if prompt.trim().is_empty() || request_id.trim().is_empty() {
+        if prompt.is_empty() || request_id.trim().is_empty() {
             return Err(Error::Host(
                 "a turn requires a non-empty prompt and request ID".into(),
             ));

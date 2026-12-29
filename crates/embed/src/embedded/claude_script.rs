@@ -186,7 +186,7 @@ impl Home {
 
     async fn turn(&self, session: &mut Session, prompt: &str) -> Outcome {
         let turn = session
-            .start(prompt.into(), prompt.into(), None, None)
+            .start(prompt, prompt.into(), None, None)
             .await
             .map_err(|e| format!("{prompt}: {e}"))?;
         turn.result().await.map_err(|e| format!("{prompt}: {e}"))?;

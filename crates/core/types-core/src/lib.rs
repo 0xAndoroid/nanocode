@@ -458,6 +458,9 @@ pub struct Prompt {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instruction_revision: Option<u64>,
+
+    #[serde(skip)]
+    words_before_tools: Option<String>,
 }
 
 impl Prompt {
@@ -467,6 +470,7 @@ impl Prompt {
             instruction: PromptInput::Text(instruction.into()),
             transcript: Vec::new(),
             instruction_revision: None,
+            words_before_tools: None,
         }
     }
 
@@ -476,6 +480,7 @@ impl Prompt {
             instruction: PromptInput::Content(input.into_iter().collect()),
             transcript: Vec::new(),
             instruction_revision: None,
+            words_before_tools: None,
         }
     }
 
@@ -488,6 +493,20 @@ impl Prompt {
     #[must_use]
     pub const fn instruction_revision(&self) -> Option<u64> {
         self.instruction_revision
+    }
+
+    #[must_use]
+    pub fn with_words_before_tools(mut self, notice: impl Into<String>) -> Self {
+        let notice = notice.into();
+        self.words_before_tools = (!notice.trim().is_empty()).then_some(notice);
+        self
+    }
+
+    #[must_use]
+    pub fn words_before_tools(&self) -> Option<&str> {
+        self.words_before_tools
+            .as_deref()
+            .filter(|notice| !notice.trim().is_empty())
     }
 
     #[must_use]

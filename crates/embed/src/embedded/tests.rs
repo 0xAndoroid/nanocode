@@ -289,7 +289,7 @@ fn embedded_session_advertises_and_executes_external_tools() -> crate::host::Res
         let mut session = Session::open_with_clients(options, clients).await?;
         let mut events = session.agent().subscribe();
         let turn = session
-            .start("Echo hello".into(), "turn-echo".into(), None, None)
+            .start("Echo hello", "turn-echo".into(), None, None)
             .await?;
         nanocode_platform::timeout(Duration::from_secs(60), turn).await??;
         let call = std::iter::from_fn(|| events.try_recv())
@@ -471,7 +471,7 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
                     assert!(dispatch.running().is_empty());
                 }
                 let turn = session
-                    .start("Check tools".into(), format!("turn-{index}"), None, None)
+                    .start("Check tools", format!("turn-{index}"), None, None)
                     .await
                     .unwrap();
                 nanocode_platform::timeout(Duration::from_secs(60), turn)
@@ -708,7 +708,7 @@ fn no_tools_advertises_zero_tools_and_refuses_calls_across_harnesses() -> crate:
                 None => Session::open(options).await?,
             };
             let turn = session
-                .start("Touch the marker".into(), "turn-0".into(), None, None)
+                .start("Touch the marker", "turn-0".into(), None, None)
                 .await?;
             let _ = nanocode_platform::timeout(Duration::from_secs(60), turn).await?;
             session
@@ -781,7 +781,7 @@ fn fork_response(harness: &str, step: usize, code: Option<&str>) -> String {
 }
 
 async fn prompt(session: &mut Session, text: &str) -> crate::host::Result<()> {
-    let turn = session.start(text.into(), text.into(), None, None).await?;
+    let turn = session.start(text, text.into(), None, None).await?;
     nanocode_platform::timeout(Duration::from_secs(60), turn).await??;
     Ok(())
 }

@@ -503,6 +503,9 @@ pub struct ToolResultEvent {
     pub structured_result: Value,
 
     pub metadata: Option<Box<RawValue>>,
+
+    #[serde(default)]
+    pub refused_before_words: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

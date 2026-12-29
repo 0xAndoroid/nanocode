@@ -215,7 +215,7 @@ mod tests {
 
         async fn turn(&self, session: &mut Session, id: &str, prompt: &str) -> Outcome {
             let turn = session
-                .start(prompt.into(), id.into(), None, None)
+                .start(prompt, id.into(), None, None)
                 .await
                 .map_err(|e| format!("{id}: {e}"))?;
             turn.result().await.map_err(|e| format!("{id}: {e}"))?;

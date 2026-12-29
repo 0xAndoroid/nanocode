@@ -286,7 +286,7 @@ impl Fixture {
             dispatch.replace(self.dispatch());
             assert!(dispatch.running().is_empty());
             let turn = session
-                .start("Echo through MCP".into(), "turn-1".into(), None, None)
+                .start("Echo through MCP", "turn-1".into(), None, None)
                 .await
                 .unwrap();
             nanocode_platform::timeout(Duration::from_secs(120), turn)
@@ -336,7 +336,7 @@ impl Fixture {
             )
             .unwrap();
             let turn = session
-                .start("Check upgraded server".into(), "turn-2".into(), None, None)
+                .start("Check upgraded server", "turn-2".into(), None, None)
                 .await
                 .unwrap();
             nanocode_platform::timeout(Duration::from_secs(120), turn)

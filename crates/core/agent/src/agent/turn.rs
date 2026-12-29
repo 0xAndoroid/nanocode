@@ -349,6 +349,12 @@ impl PromptRequest {
         self.cancel_on_admission = true;
         self
     }
+
+    #[must_use]
+    pub fn words_before_tools(mut self, notice: impl Into<String>) -> Self {
+        self.prompt = self.prompt.with_words_before_tools(notice);
+        self
+    }
 }
 
 impl From<Prompt> for PromptRequest {
