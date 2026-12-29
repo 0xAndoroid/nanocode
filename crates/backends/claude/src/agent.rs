@@ -2984,6 +2984,8 @@ enum RecoveryThinking {
     BetweenTools,
 }
 
+const FABLE_REFUSAL_FALLBACK: &str = "claude-opus-5";
+
 pub(crate) fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str> {
     if crate::openai_responses::is_openai_model(model) {
         return None;
@@ -2995,6 +2997,9 @@ pub(crate) fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&
         ("claude-opus-5-5" | "claude-opus-5", "cyber") => "claude-opus-4-8",
         ("claude-sonnet-5-5", "cyber" | "frontier_llm") => "claude-sonnet-5",
         ("claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5", _) => return None,
+        (id, "bio" | "frontier_llm" | "cyber") if id.starts_with("claude-fable-") => {
+            FABLE_REFUSAL_FALLBACK
+        }
         (_, "bio" | "frontier_llm") => "claude-opus-5",
         (_, "cyber") => "claude-opus-4-8",
         _ => return None,

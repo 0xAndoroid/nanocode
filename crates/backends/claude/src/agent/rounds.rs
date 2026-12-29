@@ -578,7 +578,7 @@ pub(super) fn run_rounds<'a>(
                     model_call_index = index.saturating_add(1),
                     refusing_model = %cursor.template.model,
                     fallback_model = fallback,
-                    "Claude's safety classifier stopped the response; sending the request again to the model Claude Code falls back to for its category"
+                    "Claude's safety classifier stopped the response; sending the request again to the configured fallback model"
                 );
                 add_usage(usage, &response.usage);
                 if let Some(refreshed) = state.spent_aside() {

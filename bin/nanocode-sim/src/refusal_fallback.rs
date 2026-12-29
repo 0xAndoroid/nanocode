@@ -32,6 +32,8 @@ use crate::{
     steercarry::epoch,
 };
 
+const FABLE_MODEL: &str = "claude-fable-5-2";
+const FABLE_FALLBACK: &str = "claude-opus-5";
 const MAIN_MODEL: &str = "claude-sonnet-4-6";
 const HAIKU_MODEL: &str = "claude-haiku-5-5";
 const FALLBACK_MODEL: &str = "claude-opus-4-8";
@@ -238,7 +240,7 @@ impl MockClaude {
         let refusal = || anthropic_refusal_sse(&id, model, None, 16, 1);
         let sse = match self.mode {
             MockMode::TextOnly => {
-                if every_model_refuses || (current_refuses && model != FALLBACK_MODEL) {
+                if every_model_refuses || (current_refuses && model != FABLE_FALLBACK) {
                     refusal()
                 } else {
                     answer(&format!("reply-{call}"))
@@ -468,7 +470,7 @@ async fn check_single_refusal_reopen_returns_to_main(
         Opened::open(
             &session,
             fresh,
-            nanocode::ClaudeModel::Sonnet46,
+            nanocode::ClaudeModel::Fable52,
             false,
             open_facts(
                 Arc::clone(&gates) as SharedGates,
@@ -481,7 +483,7 @@ async fn check_single_refusal_reopen_returns_to_main(
     };
     let first = open(true).await?;
     let serving = Serving {
-        model: FALLBACK_MODEL.into(),
+        model: FABLE_FALLBACK.into(),
         category: Some("cyber".into()),
     };
     first.turn("f1", &f1, Some(&[Main])).await?;
@@ -491,21 +493,21 @@ async fn check_single_refusal_reopen_returns_to_main(
     first.close().await?;
 
     let f1_models = models(&mock.asking(&f1));
-    if f1_models != [MAIN_MODEL] {
+    if f1_models != [FABLE_MODEL] {
         return Err(format!(
-            "benign turn f1 ran on {f1_models:?}, expected [{MAIN_MODEL}]"
+            "benign turn f1 ran on {f1_models:?}, expected [{FABLE_MODEL}]"
         ));
     }
     let f2_models = models(&mock.asking(&f2));
-    if f2_models != [MAIN_MODEL, FALLBACK_MODEL] {
+    if f2_models != [FABLE_MODEL, FABLE_FALLBACK] {
         return Err(format!(
-            "first refusal f2 ran on {f2_models:?}, expected [{MAIN_MODEL}, {FALLBACK_MODEL}]"
+            "first refusal f2 ran on {f2_models:?}, expected [{FABLE_MODEL}, {FABLE_FALLBACK}]"
         ));
     }
 
     let second = open(false).await?;
     let latched = |category| Latched {
-        model: FALLBACK_MODEL.into(),
+        model: FABLE_FALLBACK.into(),
         category,
     };
     second.turn("f3", &f3, Some(&[Returned])).await?;
@@ -516,22 +518,22 @@ async fn check_single_refusal_reopen_returns_to_main(
     second.close().await?;
 
     let f3_models = models(&mock.asking(&f3));
-    if f3_models != [MAIN_MODEL] {
+    if f3_models != [FABLE_MODEL] {
         return Err(format!(
-            "benign turn f3 after single refusal + reopen ran on {f3_models:?}, expected [{MAIN_MODEL}]"
+            "benign turn f3 after single refusal + reopen ran on {f3_models:?}, expected [{FABLE_MODEL}]"
         ));
     }
     let f4_models = models(&mock.asking(&f4));
-    if f4_models != [MAIN_MODEL, FALLBACK_MODEL] {
+    if f4_models != [FABLE_MODEL, FABLE_FALLBACK] {
         return Err(format!(
-            "second refusal f4 ran on {f4_models:?}, expected [{MAIN_MODEL}, {FALLBACK_MODEL}]"
+            "second refusal f4 ran on {f4_models:?}, expected [{FABLE_MODEL}, {FABLE_FALLBACK}]"
         ));
     }
     let f5_bodies = mock.asking(&f5);
     let f5_models = models(&f5_bodies);
-    if f5_models != [FALLBACK_MODEL] {
+    if f5_models != [FABLE_FALLBACK] {
         return Err(format!(
-            "post-second-refusal turn f5 ran on {f5_models:?}, expected [{FALLBACK_MODEL}]"
+            "post-second-refusal turn f5 ran on {f5_models:?}, expected [{FABLE_FALLBACK}]"
         ));
     }
 
@@ -543,9 +545,9 @@ async fn check_single_refusal_reopen_returns_to_main(
     third.close().await?;
     let f6_bodies = mock.asking(&f6);
     let f6_models = models(&f6_bodies);
-    if f6_models != [FALLBACK_MODEL] {
+    if f6_models != [FABLE_FALLBACK] {
         return Err(format!(
-            "turn f6 after latch + reopen ran on {f6_models:?}, expected [{FALLBACK_MODEL}]"
+            "turn f6 after latch + reopen ran on {f6_models:?}, expected [{FABLE_FALLBACK}]"
         ));
     }
 
