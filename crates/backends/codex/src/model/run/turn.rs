@@ -289,6 +289,7 @@ impl ModelRun {
         self.service_tier = service_tier;
         self.start_timing();
         self.stats = RunStats::default();
+        self.turn_compaction = TurnCompaction::default();
         if let Some(tools) = &self.active_tools {
             tools.begin_turn();
         }
@@ -1088,7 +1089,6 @@ impl ModelRun {
         let mut persistence_final = None;
         let mut commentary_only_loops = 0_usize;
         let mut acted = resumed;
-        let mut mid_turn_overflow_recoveries = 0_u8;
         loop {
             let call_index = self.stats.model_calls + 1;
             if !first_batch || !resumed {
@@ -1135,7 +1135,7 @@ impl ModelRun {
                 transport_continuation_valid,
                 server_reasoning_included,
                 images_omitted,
-            } = match self
+            } = self
                 .perform_model_call(
                     call_index,
                     &session.workspace,
@@ -1144,42 +1144,7 @@ impl ModelRun {
                     admitted,
                     &mut refusal_nudged,
                 )
-                .await
-            {
-                Ok(outcome) => {
-                    mid_turn_overflow_recoveries = 0;
-                    outcome
-                }
-                Err(error)
-                    if error
-                        .responses_error()
-                        .is_some_and(ResponsesError::is_context_window_exceeded)
-                        && mid_turn_overflow_recoveries < 2
-                        && self.auto_compact_token_limit().is_some() =>
-                {
-                    mid_turn_overflow_recoveries += 1;
-                    nanocode_trace::warn!(
-                        target: "nanocode",
-                        model_call_index = call_index,
-                        attempt = mid_turn_overflow_recoveries,
-                        "model call exceeded context window mid-turn; compacting and retrying"
-                    );
-                    self.force_compaction = true;
-                    self.maybe_compact(
-                        call_index,
-                        &mut session.conversation,
-                        &session.factory,
-                        CompactionContext {
-                            snapshot: session.context.snapshot(),
-                            phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
-                        },
-                    )
-                    .await?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+                .await?;
             if images_omitted {
                 session.conversation.managed.repair_rejected_request(
                     crate::client::__private::RejectedRequestRepair {
@@ -1242,6 +1207,13 @@ impl ModelRun {
                 previous_history.iter(),
                 session.conversation.managed.history(),
             );
+            if self.turn_compaction == TurnCompaction::AwaitingRelief
+                && self
+                    .auto_compact_token_limit()
+                    .is_some_and(|limit| session.conversation.active_context_tokens() < limit)
+            {
+                self.turn_compaction = TurnCompaction::Ready;
+            }
             let checked_final = if code_calls.is_empty() && end_turn == Some(false) {
                 None
             } else {

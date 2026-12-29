@@ -16,8 +16,8 @@ use images::*;
 use lifecycle::*;
 use responses::*;
 pub(crate) use state::ContinuationPolicy;
-pub(crate) use title::generate_title;
 use state::*;
+pub(crate) use title::generate_title;
 use tool_calls::*;
 
 use std::{
@@ -81,6 +81,19 @@ use nanocode_tool_host::{
     runtime::{OwnedToolContext, ToolRuntime, ToolRuntimeControl},
 };
 
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+enum TurnCompaction {
+    #[default]
+    Ready,
+    AwaitingRelief,
+}
+
+impl TurnCompaction {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 pub(crate) struct ModelRun {
     events: EventSink,
     provider_session_id: Arc<str>,
@@ -111,6 +124,7 @@ pub(crate) struct ModelRun {
     instruction_revision: Option<u64>,
     global_instructions: Option<Arc<str>>,
     force_compaction: bool,
+    turn_compaction: TurnCompaction,
     pending_developer_messages: Vec<ResponseItem>,
     execution_steps: Option<ExecutionSteps>,
     before_compaction: Option<Arc<dyn crate::execution::BeforeCompaction>>,
@@ -396,6 +410,7 @@ impl ModelRun {
             instruction_revision: None,
             global_instructions,
             force_compaction: false,
+            turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
             before_compaction: None,
@@ -487,6 +502,7 @@ impl ModelRun {
             instruction_revision: None,
             global_instructions,
             force_compaction: false,
+            turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
             before_compaction: None,

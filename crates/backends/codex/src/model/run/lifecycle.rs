@@ -201,8 +201,15 @@ impl ModelRun {
             return Ok(false);
         };
         let active_context_tokens = conversation.active_context_tokens();
-        if !self.force_compaction && active_context_tokens < auto_compact_token_limit {
-            return Ok(false);
+        if !self.force_compaction {
+            if active_context_tokens < auto_compact_token_limit {
+                return Ok(false);
+            }
+            if self.turn_compaction == TurnCompaction::AwaitingRelief
+                && !crate::sim::mutated(crate::sim::Mutation::CompactionUnbounded)
+            {
+                return Err(crate::error::CompactionStalled.into_error());
+            }
         }
         let CompactionOutcome {
             item,
@@ -262,6 +269,7 @@ impl ModelRun {
         .await?;
         self.announce_compaction(&announced, &status, usage.as_ref())?;
         self.force_compaction = false;
+        self.turn_compaction = TurnCompaction::AwaitingRelief;
         Ok(true)
     }
 

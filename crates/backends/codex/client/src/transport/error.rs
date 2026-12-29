@@ -532,6 +532,7 @@ impl ResponsesError {
             Self::HttpRejected { status, .. } | Self::HandshakeRejected { status, .. } => {
                 *status >= 400
             }
+            Self::ContextWindowExceeded { .. } => true,
             Self::Api { event, .. } => {
                 api_error_is_terminal(event)
                     || api_error_status(event).is_some_and(rejected_status)
