@@ -659,6 +659,12 @@ default_table='
 1 canary_cell_calls_term_offset canary:8 --scenario cell_calls --mutation finished_advances_returned
 1 canary_cell_calls_load_wait canary:8 --scenario cell_calls --mutation concurrent_load_skips_wait
 1 canary_cell_calls_drop_replayed canary:8 --scenario cell_calls --mutation drop_replayed_calls
+4 naming pass --scenario naming
+1 naming_twice pass --scenario naming --twice
+1 canary_naming_name_with_the_turn canary:16 --scenario naming --mutation name_with_the_turn
+1 canary_naming_forget_first_prompt canary:64 --scenario naming --mutation forget_first_prompt
+1 canary_naming_miss_settled_turn canary:64 --scenario naming --mutation miss_settled_turn
+1 canary_naming_ignore_title_thinking canary:4 --scenario naming --mutation ignore_title_thinking
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written
