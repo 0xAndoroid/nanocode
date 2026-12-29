@@ -504,6 +504,16 @@ impl LifecycleBackend for LocalLifecycle {
         content: String,
         model: crate::ModelSelection,
     ) -> BackendFuture<Result<Option<String>>> {
+        let thinking = model.default_thinking();
+        self.generate_title_with_thinking(content, model, thinking)
+    }
+
+    fn generate_title_with_thinking(
+        &self,
+        content: String,
+        model: crate::ModelSelection,
+        thinking: crate::Thinking,
+    ) -> BackendFuture<Result<Option<String>>> {
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
@@ -516,6 +526,7 @@ impl LifecycleBackend for LocalLifecycle {
             request_command(&commands, &shutdown, |result| Command::GenerateTitle {
                 content,
                 model,
+                thinking,
                 result,
             })
             .await

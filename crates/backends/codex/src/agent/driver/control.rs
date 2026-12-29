@@ -663,6 +663,7 @@ pub(super) fn handle_idle_command(
         Command::GenerateTitle {
             content,
             model,
+            thinking,
             result,
         } => {
             let config = ModelConfig::clone(&spawner.config);
@@ -678,6 +679,7 @@ pub(super) fn handle_idle_command(
                     &*service_factory,
                     &provider_session_id,
                     model,
+                    thinking,
                     &content,
                 )
                 .await;

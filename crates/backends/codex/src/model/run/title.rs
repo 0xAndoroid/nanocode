@@ -7,10 +7,16 @@ pub(crate) async fn generate_title(
     connect: impl FnOnce(Arc<ModelConfig>) -> ResponsesClientBox,
     provider_session_id: &str,
     model: Model,
+    thinking: Thinking,
     content: &str,
 ) -> Result<Option<String>> {
     let Some(input) = title::input(content) else {
         return Ok(None);
+    };
+    let thinking = if crate::sim::mutated(crate::sim::Mutation::TitleThinkingIgnored) {
+        model.default_thinking()
+    } else {
+        thinking
     };
     config.retarget(model);
     config.strict_json_schema = Some(StrictJsonSchema::new("session_title", title::schema()));
@@ -36,13 +42,7 @@ pub(crate) async fn generate_title(
     )])
     .generation_request();
     let ResponsesOutput::Generation(response) = connect(Arc::new(config))
-        .execute(factory.generation(
-            1,
-            &history,
-            model,
-            model.default_thinking(),
-            ServiceTier::Standard,
-        ))
+        .execute(factory.generation(1, &history, model, thinking, ServiceTier::Standard))
         .await?
         .into_output()
     else {

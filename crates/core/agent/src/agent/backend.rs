@@ -626,6 +626,15 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         unsupported("title_generation")
     }
 
+    fn generate_title_with_thinking(
+        &self,
+        _content: String,
+        _model: crate::ModelSelection,
+        _thinking: crate::Thinking,
+    ) -> BackendFuture<Result<Option<String>>> {
+        unsupported("title_thinking")
+    }
+
     fn title(&self) -> BackendFuture<Result<Option<String>>> {
         unsupported("session_title")
     }
