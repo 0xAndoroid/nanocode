@@ -3,29 +3,39 @@ use std::ops::Range;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageWindow {
     images: Option<usize>,
-    bytes: Option<usize>,
+    bytes: ByteBudget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ByteBudget {
+    Unlimited,
+    Request(usize),
+    History(usize),
 }
 
 impl ImageWindow {
     pub const CLAUDE_MAX_BYTES: usize = 20 * 1024 * 1024;
     const CLAUDE_API_REQUEST_BYTES: usize = 128_000_000;
     const CLAUDE_API_OTHER_CONTENT_BYTES: usize = 32_000_000;
-    pub const CLAUDE: Self = Self::limited(Some(100), Some(Self::CLAUDE_MAX_BYTES));
-    pub const CLAUDE_LONG_CONTEXT: Self = Self::limited(Some(600), Some(Self::CLAUDE_MAX_BYTES));
-    pub const CODEX: Self = Self::limited(Some(500), None);
-    pub const WORKERS_AI: Self = Self::limited(Some(8), None);
-    pub const GATEWAY: Self = Self::limited(None, Some(2_641_785));
-    pub const WORKERS_AI_GATEWAY: Self = Self::limited(Some(8), Some(2_641_785));
+    pub const CLAUDE: Self = Self::limited(Some(100), ByteBudget::Request(Self::CLAUDE_MAX_BYTES));
+    pub const CLAUDE_LONG_CONTEXT: Self =
+        Self::limited(Some(600), ByteBudget::Request(Self::CLAUDE_MAX_BYTES));
+    pub const CODEX: Self = Self::limited(Some(500), ByteBudget::History(20 * 1024 * 1024));
+    pub const WORKERS_AI: Self = Self::limited(Some(8), ByteBudget::Unlimited);
+    pub const GATEWAY: Self = Self::limited(None, ByteBudget::Request(2_641_785));
+    pub const WORKERS_AI_GATEWAY: Self = Self::limited(Some(8), ByteBudget::Request(2_641_785));
     const IMAGES_PER_BUDGET: usize = 8;
 
-    const fn limited(images: Option<usize>, bytes: Option<usize>) -> Self {
+    const fn limited(images: Option<usize>, bytes: ByteBudget) -> Self {
         Self { images, bytes }
     }
 
     #[must_use]
     pub const fn on_claude_api(self) -> Self {
         Self {
-            bytes: Some(Self::CLAUDE_API_REQUEST_BYTES - Self::CLAUDE_API_OTHER_CONTENT_BYTES),
+            bytes: ByteBudget::Request(
+                Self::CLAUDE_API_REQUEST_BYTES - Self::CLAUDE_API_OTHER_CONTENT_BYTES,
+            ),
             ..self
         }
     }
@@ -33,8 +43,8 @@ impl ImageWindow {
     #[must_use]
     pub const fn image_bytes(self) -> Option<usize> {
         match self.bytes {
-            Some(bytes) => Some(bytes / Self::IMAGES_PER_BUDGET),
-            None => None,
+            ByteBudget::Request(bytes) => Some(bytes / Self::IMAGES_PER_BUDGET),
+            ByteBudget::Unlimited | ByteBudget::History(_) => None,
         }
     }
 
@@ -67,7 +77,12 @@ impl ImageWindow {
             let start = end;
             end += round;
             replay.bytes += sizes[start..end].iter().sum::<usize>();
-            let over_budget = self.bytes.filter(|budget| replay.bytes > *budget);
+            let over_budget = match self.bytes {
+                ByteBudget::Request(bytes) | ByteBudget::History(bytes) => {
+                    (replay.bytes > bytes).then_some(bytes)
+                }
+                ByteBudget::Unlimited => None,
+            };
             if let Some(images) = self.images {
                 let scheduled = self.evicted(end).min(start);
                 replay.evict_while(sizes, Limit::Images(images), None, |evicted, _| {
@@ -88,7 +103,9 @@ impl ImageWindow {
                     |evicted, _| end - evicted > images,
                 );
             }
-            if let Some(budget) = over_budget {
+            if let ByteBudget::Request(budget) = self.bytes
+                && replay.bytes > budget
+            {
                 replay.evict_while(sizes, Limit::Bytes(budget), arrived, |_, bytes| {
                     bytes > budget
                 });
@@ -196,6 +213,22 @@ impl Evictions {
 #[cfg(test)]
 mod tests {
     use super::ImageWindow;
+
+    #[test]
+    fn codex_image_window_batches_seen_frames_without_bounding_new_ones() {
+        let window = ImageWindow::CODEX;
+        assert_eq!(window.image_bytes(), None);
+        let sizes = [1024 * 1024; 30];
+        let evictions = window.evictions(&sizes, [10, 10, 1, 9]);
+        assert_eq!(evictions.evicted(), 11);
+        assert!(
+            evictions
+                .omitted(10, "blob")
+                .unwrap()
+                .contains("older images dropped together at this point: 11")
+        );
+        assert_eq!(window.evictions(&sizes, [5, 25]).evicted(), 5);
+    }
 
     #[test]
     fn claude_windows_do_not_evict_at_or_below_byte_ceiling() {

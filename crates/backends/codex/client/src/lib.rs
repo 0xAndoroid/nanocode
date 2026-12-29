@@ -109,8 +109,8 @@ pub mod __private {
         },
         session::{
             context::{
-                ContextManager, assign_missing_response_item_id, responses_lite_request_prefix,
-                shared_request_prefix,
+                ContextManager, assign_missing_response_item_id, is_model_generated_item,
+                responses_lite_request_prefix, shared_request_prefix,
             },
             state::{
                 HistoryBoundary, InstalledTail, ManagedSessionState, ManagedSessionStateError,

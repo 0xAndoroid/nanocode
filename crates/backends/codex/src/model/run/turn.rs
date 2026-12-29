@@ -1059,9 +1059,6 @@ impl ModelRun {
                 response,
                 transport_continuation_valid,
                 server_reasoning_included,
-                images_omitted,
-                audio_omitted,
-                files_omitted,
             } = match called {
                 Ok(Some(outcome)) => {
                     round.accepted();
@@ -1089,16 +1086,6 @@ impl ModelRun {
                 }
                 Err(error) => return Err(error),
             };
-            if images_omitted || audio_omitted || files_omitted {
-                session.conversation.managed.repair_rejected_request(
-                    crate::client::__private::RejectedRequestRepair {
-                        replace_images: images_omitted,
-                        replace_audio: audio_omitted,
-                        replace_files: files_omitted,
-                        tool_definition: None,
-                    },
-                );
-            }
             let TurnResult {
                 id,
                 end_turn,

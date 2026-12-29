@@ -407,7 +407,7 @@ pub(super) async fn fact_compaction(
     steps: Option<&ExecutionSteps>,
     logical_turn: u64,
     settings: Option<Settings>,
-    history: &RequestHistory,
+    history: &ResponseHistory,
     candidate: crate::durability::CutTemplate,
     meta: CompactionFact,
 ) -> Result<()> {
@@ -418,7 +418,7 @@ pub(super) async fn fact_compaction(
         return Ok(());
     };
     let turn = steps.operation_id().to_owned();
-    let output = history.full().iter().collect::<Vec<_>>();
+    let output = history.iter().collect::<Vec<_>>();
     let response = model_response(
         None,
         Some(meta.model.as_str()),
@@ -459,6 +459,7 @@ pub(super) async fn fact_model(
     model: Option<&str>,
     status: Option<&str>,
     output: &[ResponseItem],
+    accepted: Option<ResponseHistory>,
     usage: Option<&Usage>,
     replayed: bool,
     duration_ns: Option<u64>,
@@ -486,7 +487,33 @@ pub(super) async fn fact_model(
         time_to_first_output_ns,
         replayed,
     });
-    facts.commit(fact).await.map(drop)
+    let Some(accepted) = accepted else {
+        return facts.commit(fact).await.map(drop);
+    };
+    let only = facts.keeps_only_facts();
+    let turn = turn.to_owned();
+    facts
+        .commit_batch_with(move |fold| {
+            let mut batch = Vec::new();
+            let mut changed = accepted.iter().enumerate().filter_map(|(at, item)| {
+                fold.history()
+                    .get(at)
+                    .is_none_or(|old| !same(old, item))
+                    .then_some(at)
+            });
+            if let Some(from) = changed.next() {
+                let end = changed.last().unwrap_or(from) + 1;
+                let splice = CodexDecision::Splice {
+                    from: index(from)?,
+                    to: index(end.min(fold.history().len()))?,
+                    items: accepted.iter_from(from).take(end - from).cloned().collect(),
+                };
+                batch.push(decided_by(only, &turn, splice)?);
+            }
+            batch.push(fact);
+            Ok(batch)
+        })
+        .await
 }
 
 pub(super) async fn fact_intent(

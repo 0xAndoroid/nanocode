@@ -95,9 +95,6 @@ pub(super) struct ModelCallOutcome {
     pub(super) response: TurnResult,
     pub(super) transport_continuation_valid: bool,
     pub(super) server_reasoning_included: bool,
-    pub(super) images_omitted: bool,
-    pub(super) audio_omitted: bool,
-    pub(super) files_omitted: bool,
 }
 
 impl ModelRun {
@@ -141,7 +138,13 @@ impl ModelRun {
                 .map_err(|error| NanocodeError::InvalidExecutionPolicy(error.to_string()))?,
             None => conversation.managed.generation_request(),
         };
-        let sent = sent_history(&self.images, &request_history, model, &self.config).await?;
+        let (projected, dropped_images) =
+            if staged.is_some() && request_images(model) == nanocode_image::ImageWindow::CODEX {
+                (request_history.clone(), false)
+            } else {
+                evict_images(&self.images, &request_history, model).await?
+            };
+        let sent = sent_media(&projected, model, &self.config);
         let previous_response_id = sent.previous_response_id();
         let started_at = Instant::now();
         self.stats.model_calls += 1;
@@ -185,6 +188,11 @@ impl ModelRun {
         let trace = trace_content_enabled().then(|| span.clone());
         let history_tokens = self.fact_tool_tokens();
         if let Some(facts) = facts.filter(|_| staged.is_none()) {
+            let pending = if dropped_images {
+                &request_history
+            } else {
+                &sent
+            };
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(model.as_str()));
             template.insert("service_tier".into(), Value::from(service_tier.as_str()));
@@ -196,7 +204,7 @@ impl ModelRun {
                     tool_output_tokens: history_tokens,
                     prefix: factory.profile().shared_prefix(),
                     prefix_settings: prefix_settings.map(Arc::from),
-                    sent: sent.full().clone(),
+                    sent: pending.full().clone(),
                     client_authored: conversation.managed.client_authored().clone(),
                     turn: execution_steps
                         .as_ref()
@@ -229,10 +237,10 @@ impl ModelRun {
                     settings: self.defaults.filter(|_| facts.keeps_only_facts()),
                     continued: (facts.keeps_only_facts() && self.config.store_responses).then(
                         || {
-                            sent.previous_response_id().map(|id| {
+                            pending.previous_response_id().map(|id| {
                                 (
                                     id.to_owned(),
-                                    sent.incremental_start()
+                                    pending.incremental_start()
                                         + factory.profile().shared_prefix().len(),
                                 )
                             })
@@ -281,20 +289,17 @@ impl ModelRun {
                 || crate::sim::mutated(crate::sim::Mutation::CutUngated)
         });
         let replayed = recovered.is_some();
-        let mut images_omitted = false;
-        let mut audio_omitted = false;
-        let mut files_omitted = false;
+        let mut accepted = sent;
         let mut service_tiers = ServiceTierLabels::default();
         let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) =
             recovered
         {
             let continues = self.config.store_responses
                 && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
-            (output, continues, intact_tool_results(&sent))
+            (output, continues, intact_tool_results(&accepted))
         } else {
             let network = async {
-                let mut current = sent.clone();
-                let request = build(&inline_images(&self.images, current.clone(), model).await?)
+                let request = build(&inline_images(&self.images, accepted.clone(), model).await?)
                     .with_input_trace(trace.clone());
                 let preparation_ns = elapsed_ns(started_at);
                 let mut outcome = self.client.execute(request).instrument(span.clone()).await;
@@ -305,19 +310,17 @@ impl ModelRun {
                         .responses_error()
                         .is_some_and(ResponsesError::is_empty_incomplete)
                     && advance_empty_incomplete_retry(
-                        &mut current,
+                        &mut accepted,
                         &mut empty_retries,
                         max_empty_retries,
-                        &mut images_omitted,
-                        &mut audio_omitted,
-                        &mut files_omitted,
                     )
                 {
                     let request =
-                        build(&inline_images(&self.images, current.clone(), model).await?)
+                        build(&inline_images(&self.images, accepted.clone(), model).await?)
                             .with_input_trace(trace.clone());
                     outcome = self.client.execute(request).instrument(span.clone()).await;
                 }
+                let mut current = accepted.clone();
                 let mut cut = Vec::new();
                 let mut cuts = 0;
                 let mut resent = false;
@@ -374,9 +377,6 @@ impl ModelRun {
                             .with_input_trace(trace.clone());
                     outcome = self.client.execute(request).instrument(span.clone()).await;
                 }
-                images_omitted &= outcome.is_ok();
-                audio_omitted &= outcome.is_ok();
-                files_omitted &= outcome.is_ok();
                 Ok::<_, NanocodeError>((current, cut, preparation_ns, outcome))
             };
             let raced = if cuttable {
@@ -461,6 +461,7 @@ impl ModelRun {
                 Some(model.as_str()),
                 Some(response.status.as_str()),
                 &response.output_items,
+                accepted.repaired_history().cloned(),
                 response.usage.as_ref(),
                 replayed,
                 Some(duration_ns),
@@ -533,14 +534,11 @@ impl ModelRun {
             },
         )?;
         Ok(Some(ModelCallOutcome {
-            request: request_history,
+            request: accepted,
             response,
             replayed,
             transport_continuation_valid,
             server_reasoning_included,
-            images_omitted,
-            audio_omitted,
-            files_omitted,
         }))
     }
 
@@ -956,16 +954,18 @@ pub(super) async fn sent_history(
     model: Model,
     config: &ModelConfig,
 ) -> Result<RequestHistory> {
-    let sent = evict_images(images, history, model).await?;
-    let sent = evict_audio(&sent, config);
+    let (sent, _) = evict_images(images, history, model).await?;
+    Ok(sent_media(&sent, model, config))
+}
+
+fn sent_media(history: &RequestHistory, model: Model, config: &ModelConfig) -> RequestHistory {
+    let sent = evict_audio(history, config);
     let sent = evict_files(&sent, config);
-    Ok(
-        if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
-            omit_reasoning(&sent)
-        } else {
-            sent
-        },
-    )
+    if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
+        omit_reasoning(&sent)
+    } else {
+        sent
+    }
 }
 
 fn omit_reasoning(history: &RequestHistory) -> RequestHistory {
@@ -1162,28 +1162,18 @@ fn advance_empty_incomplete_retry(
     current: &mut RequestHistory,
     empty_retries: &mut u32,
     max_empty_retries: u32,
-    images_omitted: &mut bool,
-    audio_omitted: &mut bool,
-    files_omitted: &mut bool,
 ) -> bool {
     if *empty_retries == 0 && *empty_retries < max_empty_retries {
         *empty_retries += 1;
         current.clear_continuation();
         return true;
     }
-    if !*images_omitted && let Some(omitted) = omit_images(current) {
+    if let Some(mut omitted) = omit_images(current)
+        .or_else(|| omit_audio(current))
+        .or_else(|| omit_files(current))
+    {
+        omitted.adopt_on_success();
         *current = omitted;
-        *images_omitted = true;
-        return true;
-    }
-    if !*audio_omitted && let Some(omitted) = omit_audio(current) {
-        *current = omitted;
-        *audio_omitted = true;
-        return true;
-    }
-    if !*files_omitted && let Some(omitted) = omit_files(current) {
-        *current = omitted;
-        *files_omitted = true;
         return true;
     }
     if *empty_retries < max_empty_retries {
@@ -1247,23 +1237,15 @@ mod tests {
         assert!(current.incremental_start() > 0);
 
         let mut retries = 0;
-        let mut images_omitted = false;
-        let mut audio_omitted = false;
-        let mut files_omitted = false;
         let max_retries = STREAM_MAX_RETRIES.min(2);
 
         assert!(advance_empty_incomplete_retry(
             &mut current,
             &mut retries,
             max_retries,
-            &mut images_omitted,
-            &mut audio_omitted,
-            &mut files_omitted,
         ));
         assert_eq!(retries, 1);
-        assert!(!images_omitted);
-        assert!(!audio_omitted);
-        assert!(!files_omitted);
+        assert!(current.repaired_history().is_none());
         assert_eq!(current.previous_response_id(), None);
         assert_eq!(current.incremental_start(), 0);
 
@@ -1271,9 +1253,6 @@ mod tests {
             &mut current,
             &mut retries,
             max_retries,
-            &mut images_omitted,
-            &mut audio_omitted,
-            &mut files_omitted,
         ));
         assert_eq!(retries, 2);
 
@@ -1281,9 +1260,6 @@ mod tests {
             &mut current,
             &mut retries,
             max_retries,
-            &mut images_omitted,
-            &mut audio_omitted,
-            &mut files_omitted,
         ));
         assert_eq!(retries, 2);
     }
@@ -1295,20 +1271,14 @@ mod tests {
             ContentItem::input_image("data:image/png;base64,AAAA"),
         ]);
         let mut retries = 0;
-        let mut images_omitted = false;
-        let mut audio_omitted = false;
-        let mut files_omitted = false;
         let max_retries = STREAM_MAX_RETRIES.min(2);
 
         assert!(advance_empty_incomplete_retry(
             &mut current,
             &mut retries,
             max_retries,
-            &mut images_omitted,
-            &mut audio_omitted,
-            &mut files_omitted,
         ));
-        assert!(!images_omitted);
+        assert!(current.repaired_history().is_none());
         assert_eq!(retries, 1);
         assert_eq!(current.previous_response_id(), None);
         assert_eq!(current.incremental_start(), 0);
@@ -1317,11 +1287,9 @@ mod tests {
             &mut current,
             &mut retries,
             max_retries,
-            &mut images_omitted,
-            &mut audio_omitted,
-            &mut files_omitted,
         ));
-        assert!(images_omitted);
+        let accepted = current.repaired_history().unwrap();
+        assert_eq!(accepted.images_before(accepted.len()).0, 0);
         assert_eq!(retries, 1);
     }
 

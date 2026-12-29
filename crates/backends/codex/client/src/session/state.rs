@@ -703,6 +703,15 @@ impl RequestHistory {
         }
     }
 
+    #[must_use]
+    pub fn repaired_history(&self) -> Option<&ResponseHistory> {
+        self.repaired.then_some(&self.full)
+    }
+
+    pub const fn adopt_on_success(&mut self) {
+        self.repaired = true;
+    }
+
     pub fn remove_first_item(&mut self) -> bool {
         if self.full.is_empty() {
             return false;

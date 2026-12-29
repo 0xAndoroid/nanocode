@@ -5,6 +5,19 @@ use nanocode_agent_core::compaction::{
 };
 use nanocode_durability_core::TailTurn;
 
+pub(super) async fn cut_history(
+    images: &ImageHistory,
+    managed: &ManagedSessionState,
+    model: Model,
+    config: &ModelConfig,
+) -> Result<ResponseHistory> {
+    if request_images(model) == nanocode_image::ImageWindow::CODEX {
+        return Ok(managed.shared_history());
+    }
+    let sent = sent_history(images, &managed.generation_request(), model, config).await?;
+    Ok(sent.full().clone())
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct WarmupExecution {
     pub(super) response_id: String,
@@ -409,9 +422,9 @@ impl ModelRun {
             self.execution_steps.as_ref(),
             profile.logical_turn(),
             self.defaults,
-            &sent_history(
+            &cut_history(
                 &self.images,
-                &session.conversation.managed.generation_request(),
+                &session.conversation.managed,
                 self.model,
                 &self.config,
             )

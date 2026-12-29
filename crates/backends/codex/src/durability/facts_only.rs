@@ -1156,7 +1156,7 @@ mod tests {
     async fn open_agent(
         gates: Arc<MemoryGates>,
         tools: Tools,
-        layer: ScriptedLayer,
+        layer: impl Layer,
     ) -> (Agent, Arc<GateFacts>) {
         let facts = Arc::new(GateFacts::new(GateConfig {
             store: gates as SharedGates,
@@ -1199,6 +1199,123 @@ mod tests {
             .build()
             .unwrap();
         (agent, facts)
+    }
+
+    #[test]
+    fn codex_image_window_keeps_only_the_retry_the_provider_accepted() {
+        struct Retry(ScriptedLayer);
+        impl Layer for Retry {
+            fn send<'a>(
+                &'a self,
+                request: Request,
+                next: Next<'a>,
+            ) -> BoxFuture<'a, Result<Response, HttpError>> {
+                if matches!(self.0.calls.load(Ordering::Acquire), 2 | 3) {
+                    self.0.calls.fetch_add(1, Ordering::AcqRel);
+                    return Box::pin(async {
+                        let sse = "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[]}}\n\n";
+                        Ok(Response::new(
+                            StatusCode::OK,
+                            Default::default(),
+                            Box::pin(stream::iter([Ok(sse.as_bytes().to_vec())])),
+                        ))
+                    });
+                }
+                self.0.send(request, next)
+            }
+        }
+        nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let bodies = Arc::new(Atom::new(Vec::new()));
+                let layer = Retry(ScriptedLayer {
+                    calls: Arc::new(AtomicUsize::new(1)),
+                    fail_after_first: Arc::default(),
+                    bodies: bodies.clone(),
+                });
+                let (agent, facts) = open_agent(
+                    Arc::new(MemoryGates::new()),
+                    only(CountedTool(Arc::default())),
+                    layer,
+                )
+                .await;
+                for (count, id) in [(500, "first"), (1, "next")] {
+                    let frame = nanocode_types::UserInput::ImageFile {
+                        file_id: "file-frame".into(),
+                        detail: None,
+                    };
+                    let request =
+                        PromptRequest::new(nanocode_types::Prompt::content(vec![frame; count]))
+                            .request_id(id);
+                    agent.prompt(request).await.unwrap().await.unwrap();
+                }
+                let accepted = serde_json::to_string(&last_input(&bodies)).unwrap();
+                assert!(!accepted.contains("\"file_id\""));
+                let log = facts.log(SESSION);
+                let folded = nanocode_durability::facts::fold_facts::<super::CodexFold>(&*log)
+                    .await
+                    .unwrap();
+                let history = serde_json::to_string(folded.state().history()).unwrap();
+                prompt(&agent, "follow up", "third").await;
+                let live = serde_json::to_string(&last_input(&bodies)).unwrap();
+                assert_eq!(
+                    (
+                        history.matches("\"file_id\"").count(),
+                        live.matches("\"file_id\"").count()
+                    ),
+                    (0, 0)
+                );
+            });
+    }
+
+    #[test]
+    fn codex_image_window_commits_omissions_only_with_the_response() {
+        nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let gates = Arc::new(MemoryGates::new());
+                let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let bodies = Arc::new(Atom::new(Vec::new()));
+                let layer = ScriptedLayer {
+                    calls: Arc::new(AtomicUsize::new(1)),
+                    fail_after_first: fail.clone(),
+                    bodies: bodies.clone(),
+                };
+                let (agent, facts) =
+                    open_agent(gates, only(CountedTool(Arc::default())), layer).await;
+                let submit = async |count, id: &str| {
+                    let frame = nanocode_types::UserInput::ImageFile {
+                        file_id: "file-frame".into(),
+                        detail: None,
+                    };
+                    let prompt = nanocode_types::Prompt::content(vec![frame; count]);
+                    let request = PromptRequest::new(prompt).request_id(id.to_owned());
+                    agent.prompt(request).await.unwrap().await
+                };
+                let omitted = async || {
+                    let log = facts.log(SESSION);
+                    let fold = nanocode_durability::facts::fold_facts::<super::CodexFold>(&*log)
+                        .await
+                        .unwrap();
+                    serde_json::to_string(fold.state().history())
+                        .unwrap()
+                        .matches("older images dropped together")
+                        .count()
+                };
+                let sent = || serde_json::to_string(&last_input(&bodies)).unwrap();
+                submit(500, "first").await.unwrap();
+                assert_eq!(sent().matches("file-frame").count(), 500);
+                fail.store(true, Ordering::Release);
+                assert!(submit(1, "next").await.is_err());
+                assert_eq!(sent().matches("older images dropped together").count(), 250);
+                assert_eq!(omitted().await, 0);
+                fail.store(false, Ordering::Release);
+                submit(1, "next").await.unwrap();
+                assert_eq!(omitted().await, 250);
+                assert_eq!(sent().matches("older images dropped together").count(), 250);
+            });
     }
 
     #[test]

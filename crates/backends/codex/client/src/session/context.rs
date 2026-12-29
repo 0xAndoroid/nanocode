@@ -851,7 +851,7 @@ pub(super) fn has_well_formed_tool_calls_iter<'a>(
         && non_server_search_outputs.is_subset(&search_calls)
 }
 
-const fn is_model_generated_item(item: &ResponseItem) -> bool {
+pub const fn is_model_generated_item(item: &ResponseItem) -> bool {
     matches!(
         item,
         ResponseItem::Message {
