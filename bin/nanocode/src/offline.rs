@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
@@ -21,7 +21,11 @@ const VERIFIED_FILE: &str = ".verified.json";
 const SERVER_FILE: &str = "server.json";
 const SERVER_LOCK: &str = "server.lock";
 const DOWNLOAD_LOCK: &str = "download.lock";
+const ENGINE_LOCK: &str = "engine.lock";
+const SUPERVISOR_LOCK: &str = "supervisor.lock";
+const LEASES_DIR: &str = "leases";
 const ENGINE_LOG: &str = "engine.log";
+const ENGINE_LOG_PREVIOUS: &str = "engine.log.1";
 const ENGINE_PID_FILE: &str = "engine.pid";
 const SERVER_BIN_NAME: &str = "nc-offline-server";
 const METALLIB_NAME: &str = "qwen4.metallib";
@@ -35,6 +39,7 @@ const ENV_IDLE_RELEASE: &str = "NANOCODE_OFFLINE_IDLE_RELEASE";
 const ENV_MAX_CONCURRENT: &str = "NANOCODE_OFFLINE_MAX_CONCURRENT";
 const ENV_ANE: &str = "NANOCODE_OFFLINE_ANE";
 const ENV_DFLASH: &str = "NANOCODE_OFFLINE_DFLASH";
+const ENV_LOG_BYTES: &str = "NANOCODE_OFFLINE_LOG_BYTES";
 
 const ENV_SUPERVISOR: &str = "NANOCODE_OFFLINE_SUPERVISOR";
 const ENV_SUP_PORT: &str = "NANOCODE_OFFLINE_SUP_PORT";
@@ -47,21 +52,25 @@ const ENV_SUP_IDLE_SECS: &str = "NANOCODE_OFFLINE_SUP_IDLE_SECS";
 const ENV_SUP_CONCURRENT: &str = "NANOCODE_OFFLINE_SUP_CONCURRENT";
 const ENV_SUP_ANE: &str = "NANOCODE_OFFLINE_SUP_ANE";
 const ENV_SUP_DFLASH: &str = "NANOCODE_OFFLINE_SUP_DFLASH";
+const ENV_SUP_LOG_BYTES: &str = "NANOCODE_OFFLINE_SUP_LOG_BYTES";
+const ENV_GUARD: &str = "NANOCODE_OFFLINE_GUARD";
 
 const DEFAULT_GRACE_SECS: u64 = 0;
 const DEFAULT_IDLE_RELEASE_SECS: u64 = 1_800;
 const DEFAULT_MAX_CONCURRENT: u32 = 8;
 const DEFAULT_ANE: &str = "off";
 const DEFAULT_DFLASH: &str = "on";
+const DEFAULT_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const STALL_TIMEOUT_SECS: u64 = 300;
 const READY_TIMEOUT_SECS: u64 = 300;
 const PROBE_TIMEOUT_SECS: u64 = 2;
 const READY_POLL_MS: u64 = 100;
 const SUPERVISOR_TICK_SECS: u64 = 1;
-const CHILD_STOP_TIMEOUT_SECS: u64 = 20;
-const CHILD_STOP_POLL_MS: u64 = 200;
-const PID_STOP_TIMEOUT_SECS: u64 = 5;
-const PID_STOP_POLL_MS: u64 = 150;
+const TERM_TIMEOUT_SECS: u64 = 20;
+const KILL_TIMEOUT_SECS: u64 = 5;
+const STOP_POLL_MS: u64 = 100;
+const LOG_TAIL_LINES: usize = 12;
+const LOG_TAIL_BYTES: u64 = 16 * 1024;
 const PROGRESS_INTERVAL_MS: u64 = 500;
 const HASH_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESTARTS_PER_WINDOW: u32 = 5;
@@ -175,6 +184,43 @@ struct VerifiedFile {
     sha256: String,
 }
 
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+struct FileStamp {
+    path: PathBuf,
+    bytes: u64,
+    modified_secs: u64,
+    modified_subsec_ns: u32,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> std::result::Result<Self, String> {
+        let meta = fs::metadata(path)
+            .map_err(|error| format!("offline: cannot stat {}: {error}", path.display()))?;
+        let modified = meta_modified(&meta)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            bytes: meta.len(),
+            modified_secs: modified.as_secs(),
+            modified_subsec_ns: modified.subsec_nanos(),
+        })
+    }
+}
+
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+struct EngineStamp {
+    server_bin: FileStamp,
+    metallib: FileStamp,
+}
+
+impl EngineStamp {
+    fn of(server_bin: &Path, metallib: &Path) -> std::result::Result<Self, String> {
+        Ok(Self {
+            server_bin: FileStamp::of(server_bin)?,
+            metallib: FileStamp::of(metallib)?,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct ServerRecord {
     port: u16,
@@ -187,6 +233,71 @@ struct ServerRecord {
     server_bin_mtime_secs: Option<u64>,
     #[serde(default)]
     metallib_mtime_secs: Option<u64>,
+    #[serde(default)]
+    engine: Option<EngineStamp>,
+}
+
+impl ServerRecord {
+    fn supervised(port: u16, engine: EngineStamp) -> Self {
+        Self {
+            port,
+            base_url: base_url(port),
+            supervisor_pid: std::process::id(),
+            engine_pid: None,
+            context_window: None,
+            started_at_ms: now_millis(),
+            server_bin_mtime_secs: Some(engine.server_bin.modified_secs),
+            metallib_mtime_secs: Some(engine.metallib.modified_secs),
+            engine: Some(engine),
+        }
+    }
+
+    fn runs(&self, wanted: &EngineStamp) -> bool {
+        match &self.engine {
+            Some(engine) => engine == wanted,
+            None => {
+                self.server_bin_mtime_secs == Some(wanted.server_bin.modified_secs)
+                    && self.metallib_mtime_secs == Some(wanted.metallib.modified_secs)
+            }
+        }
+    }
+}
+
+fn base_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/v1")
+}
+
+#[derive(Clone)]
+struct RunDir(PathBuf);
+
+impl RunDir {
+    fn of(root: &Path) -> Self {
+        Self(root.join("run"))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn record(&self) -> Option<ServerRecord> {
+        read_server_record(&self.file(SERVER_FILE))
+    }
+
+    fn supervised_record(&self) -> Option<ServerRecord> {
+        self.record().filter(|record| record.engine.is_some())
+    }
+
+    fn engine_stopped(&self) -> std::result::Result<bool, String> {
+        Ok(claim(&self.file(ENGINE_LOCK))?.is_some())
+    }
+
+    fn supervisor_stopped(&self) -> std::result::Result<bool, String> {
+        Ok(claim(&self.file(SUPERVISOR_LOCK))?.is_some())
+    }
+
+    fn log_tail(&self) -> String {
+        read_log_tail(&self.file(ENGINE_LOG), LOG_TAIL_LINES)
+    }
 }
 
 enum WorkerEvent<T> {
@@ -198,9 +309,10 @@ pub(crate) async fn ensure_ready(
     notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
 ) -> crate::host::Result<OfflineServer> {
     nanocode::codex::transport::install_default_rustls_crypto_provider();
-    let root = offline_root()?;
-    let run_dir = root.join("run");
-    let leases_dir = run_dir.join("leases");
+    let root = std::path::absolute(offline_root()?)
+        .map_err(|error| format!("offline: cannot resolve the offline directory: {error}"))?;
+    let run = RunDir::of(&root);
+    let leases_dir = run.file(LEASES_DIR);
     let model_dir = root.join("models").join(MODEL_DIR_NAME);
     let prefix_cache_dir = root.join("cache").join("prefix");
     fs::create_dir_all(&leases_dir).map_err(|error| {
@@ -219,14 +331,18 @@ pub(crate) async fn ensure_ready(
     })?;
 
     let engine = resolve_engine_paths(&root)?;
-    ensure_weights(&run_dir, &model_dir, notify).await?;
-    let lease = Arc::new(acquire_lease(&leases_dir)?);
-    let (base_url, context_window) =
-        ensure_server(&root, &run_dir, &engine, &model_dir, notify).await?;
+    ensure_weights(&run, &model_dir, notify).await?;
+    let launch = Launch {
+        root,
+        run,
+        engine,
+        model_dir,
+    };
+    let (ready, lease) = ensure_server(&launch, notify).await?;
     Ok(OfflineServer {
-        base_url: Arc::from(base_url),
-        context_window,
-        _lease: lease,
+        base_url: Arc::from(base_url(ready.port)),
+        context_window: ready.context_window,
+        _lease: Arc::new(lease),
     })
 }
 
@@ -382,14 +498,14 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 async fn ensure_weights(
-    run_dir: &Path,
+    run: &RunDir,
     model_dir: &Path,
     notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
 ) -> crate::host::Result<()> {
     if is_manifest_valid(model_dir) {
         return Ok(());
     }
-    let lock_path = run_dir.join(DOWNLOAD_LOCK);
+    let lock_path = run.file(DOWNLOAD_LOCK);
     let _lock = acquire_exclusive_lock(
         &lock_path,
         "offline: waiting for another nanocode instance to finish downloading weights…",
@@ -523,6 +639,47 @@ async fn download_and_verify(
     Ok(())
 }
 
+fn check_offer(
+    response: &nanocode_http::Response,
+    wanted: u64,
+    label: &str,
+) -> std::result::Result<(), String> {
+    match response.content_length() {
+        Some(offered) if offered != wanted => Err(format!(
+            "offline: download of {label} offered {offered} bytes instead of {wanted}; \
+             something between this machine and the model host answered for it"
+        )),
+        _ => Ok(()),
+    }
+}
+
+async fn request_file(
+    file: &ModelFile,
+    resume_from: u64,
+    label: &str,
+) -> std::result::Result<nanocode_http::Response, String> {
+    let mut request = nanocode_http::client()
+        .get(file.url)
+        .header(ACCEPT_ENCODING, "identity");
+    if resume_from > 0 {
+        request = request.header(RANGE, format!("bytes={resume_from}-"));
+    }
+    let response = request.send().await.map_err(|error| {
+        format!(
+            "offline: failed to download {label}: {}",
+            nanocode_http::error_detail(&error)
+        )
+    })?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(response)
+    } else {
+        Err(format!(
+            "offline: download of {label} returned HTTP {status}"
+        ))
+    }
+}
+
 async fn fetch_range(
     file: &ModelFile,
     part: &Path,
@@ -530,35 +687,22 @@ async fn fetch_range(
     label: &str,
     notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
 ) -> crate::host::Result<()> {
-    let mut request = nanocode_http::client()
-        .get(file.url)
-        .header(ACCEPT_ENCODING, "identity");
-    if resume_from > 0 {
-        request = request.header(RANGE, format!("bytes={resume_from}-"));
-    }
     notify(&format!(
         "offline: downloading {label} ({})…",
         format_bytes(file.size)
     ))?;
-    let mut response = request.send().await.map_err(|error| {
-        format!(
-            "offline: failed to download {label}: {}",
-            nanocode_http::error_detail(&error)
-        )
-    })?;
-    let status = response.status();
-    let appending = resume_from > 0 && status == nanocode_http::StatusCode::PARTIAL_CONTENT;
-    if !status.is_success() {
-        return Err(format!("offline: download of {label} returned HTTP {status}").into());
-    }
+    let mut response = request_file(file, resume_from, label).await?;
+    let appending =
+        resume_from > 0 && response.status() == nanocode_http::StatusCode::PARTIAL_CONTENT;
+    let start_offset = if appending { resume_from } else { 0 };
+    check_offer(&response, file.size - start_offset, label)?;
     let mut writer = BufWriter::with_capacity(
         256 * 1024,
         open_part_file(part, appending)
             .map_err(|error| format!("offline: failed to open {}: {error}", part.display()))?,
     );
-    let mut written = if appending { resume_from } else { 0 };
+    let mut written = start_offset;
     let started = Instant::now();
-    let start_offset = written;
     let mut last_report = Instant::now();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         format!(
@@ -570,6 +714,14 @@ async fn fetch_range(
             .write_all(&chunk)
             .map_err(|error| format!("offline: write failed for {}: {error}", part.display()))?;
         written = written.saturating_add(chunk.len() as u64);
+        if written > file.size {
+            remove(part)?;
+            return Err(format!(
+                "offline: download of {label} ran past its {} bytes",
+                file.size
+            )
+            .into());
+        }
         if last_report.elapsed() >= Duration::from_millis(PROGRESS_INTERVAL_MS) {
             let line = format_progress(label, written, file.size, start_offset, started.elapsed());
             notify(&line)?;
@@ -664,6 +816,10 @@ fn hash_file_blocking(
             last_report = Instant::now();
         }
     }
+    reader
+        .into_inner()
+        .sync_all()
+        .map_err(|error| format!("offline: cannot sync {}: {error}", path.display()))?;
     Ok(hex_lower(&hasher.finalize()))
 }
 
@@ -713,127 +869,246 @@ fn acquire_lease(leases_dir: &Path) -> std::result::Result<LeaseGuard, String> {
     let pid = std::process::id();
     let nonce = nanocode::platform::uuid_v7();
     let path = leases_dir.join(format!("{pid}-{nonce}.lease"));
-    let file = open_lock_file(&path)?;
+    let unlocked = path.with_extension("new");
+    let file = open_lock_file(&unlocked)?;
     file.lock()
+        .and_then(|()| fs::rename(&unlocked, &path))
         .map_err(|error| format!("offline: failed to lock lease {}: {error}", path.display()))?;
     Ok(LeaseGuard { path, file })
 }
 
+struct Launch {
+    root: PathBuf,
+    run: RunDir,
+    engine: EnginePaths,
+    model_dir: PathBuf,
+}
+
+struct ReadyServer {
+    port: u16,
+    context_window: Option<u64>,
+}
+
+enum Found {
+    Stopped,
+    Supervised(ServerRecord),
+    Orphaned(ServerRecord),
+    Unlocked(ServerRecord, UnlockedEngine),
+}
+
+struct UnlockedEngine {
+    pid: u32,
+    supervised: bool,
+}
+
+enum Waited {
+    Ready(ReadyServer),
+    Stopped,
+    TimedOut,
+}
+
 async fn ensure_server(
-    root: &Path,
-    run_dir: &Path,
-    engine: &EnginePaths,
-    model_dir: &Path,
+    launch: &Launch,
     notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
-) -> crate::host::Result<(String, Option<u64>)> {
-    let lock_path = run_dir.join(SERVER_LOCK);
-    let _lock = acquire_exclusive_lock(
-        &lock_path,
+) -> crate::host::Result<(ReadyServer, LeaseGuard)> {
+    let run = &launch.run;
+    let _starting = acquire_exclusive_lock(
+        &run.file(SERVER_LOCK),
         "offline: waiting for another nanocode instance to start the local engine…",
         notify,
     )
     .await?;
-
-    let server_bin_mtime = file_mtime_secs(&engine.server_bin).ok();
-    let metallib_mtime = file_mtime_secs(&engine.metallib).ok();
-    let record_path = run_dir.join(SERVER_FILE);
-    if let Some(existing) = read_server_record(&record_path) {
-        let binary_matches = existing.server_bin_mtime_secs == server_bin_mtime
-            && existing.metallib_mtime_secs == metallib_mtime;
-        if binary_matches && let Some(window) = probe_ready_model(existing.port).await {
-            return Ok((existing.base_url, window.or(existing.context_window)));
-        }
-        cleanup_stale_server(&existing);
-        let _ = fs::remove_file(&record_path);
+    let leases_dir = run.file(LEASES_DIR);
+    let shared = count_active_leases(&leases_dir)
+        .map_err(|error| format!("offline: cannot read {}: {error}", leases_dir.display()))?
+        > 0;
+    let found = find_server(run).await?;
+    let lease = acquire_lease(&leases_dir)?;
+    if let Some(ready) = join_server(launch, &found, shared, notify).await? {
+        return Ok((ready, lease));
     }
-
-    let port = pick_free_port()?;
-    let log_path = run_dir.join(ENGINE_LOG);
-    let _ = fs::remove_file(&log_path);
-    let engine_pid_path = run_dir.join(ENGINE_PID_FILE);
-    let _ = fs::remove_file(&engine_pid_path);
-
-    notify("offline: starting local Qwen4-35B-A3B engine…")?;
-    let supervisor_pid = spawn_supervisor(root, engine, model_dir, port)?;
-    let window = wait_for_ready(port, supervisor_pid, &log_path, notify).await?;
-    let engine_pid = fs::read_to_string(&engine_pid_path)
-        .ok()
-        .and_then(|value| value.trim().parse::<u32>().ok());
-    let base_url = format!("http://127.0.0.1:{port}/v1");
-    let record = ServerRecord {
-        port,
-        base_url: base_url.clone(),
-        supervisor_pid,
-        engine_pid,
-        context_window: window,
-        started_at_ms: now_millis(),
-        server_bin_mtime_secs: server_bin_mtime,
-        metallib_mtime_secs: metallib_mtime,
-    };
-    write_server_record(&record_path, &record)?;
-    Ok((base_url, window))
+    let port = run.record().map(|record| record.port);
+    stop_server(run, found).await?;
+    Ok((start_server(launch, port, notify).await?, lease))
 }
 
-fn spawn_supervisor(
-    root: &Path,
-    engine: &EnginePaths,
-    model_dir: &Path,
-    port: u16,
-) -> std::result::Result<u32, String> {
+async fn find_server(run: &RunDir) -> crate::host::Result<Found> {
+    let deadline = Instant::now() + Duration::from_secs(TERM_TIMEOUT_SECS);
+    while !run.engine_stopped()? {
+        if let Some(record) = run.supervised_record() {
+            return Ok(if run.supervisor_stopped()? {
+                Found::Orphaned(record)
+            } else {
+                Found::Supervised(record)
+            });
+        }
+        if Instant::now() >= deadline {
+            let lock = run.file(ENGINE_LOCK);
+            return Err(format!(
+                "offline: a running engine holds {0} but left no record; \
+                 find it with `lsof {0}` and stop it",
+                lock.display()
+            )
+            .into());
+        }
+        nanocode_platform::sleep(Duration::from_millis(READY_POLL_MS)).await;
+    }
+    let Some(record) = run.record().filter(|record| record.engine.is_none()) else {
+        return Ok(Found::Stopped);
+    };
+    Ok(match unlocked_engine(run, &record)? {
+        Some(engine) => Found::Unlocked(record, engine),
+        None => Found::Stopped,
+    })
+}
+
+async fn join_server(
+    launch: &Launch,
+    found: &Found,
+    shared: bool,
+    notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
+) -> crate::host::Result<Option<ReadyServer>> {
+    let (record, supervised) = match found {
+        Found::Stopped | Found::Orphaned(_) => return Ok(None),
+        Found::Supervised(record) => (record, true),
+        Found::Unlocked(record, engine) => (record, engine.supervised),
+    };
+    let wanted = EngineStamp::of(&launch.engine.server_bin, &launch.engine.metallib)?;
+    if !(supervised && record.runs(&wanted)) {
+        if !shared {
+            return Ok(None);
+        }
+        notify("offline: joining the running engine, which other sessions still use…")?;
+    }
+    if matches!(found, Found::Unlocked(..)) {
+        return Ok(probe_ready_model(record.port)
+            .await
+            .map(|context_window| ReadyServer {
+                port: record.port,
+                context_window,
+            }));
+    }
+    match wait_for_ready(&launch.run, notify).await? {
+        Waited::Ready(ready) => Ok(Some(ready)),
+        Waited::TimedOut if shared => Err(not_ready(&launch.run)),
+        Waited::Stopped | Waited::TimedOut => Ok(None),
+    }
+}
+
+async fn start_server(
+    launch: &Launch,
+    previous_port: Option<u16>,
+    notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
+) -> crate::host::Result<ReadyServer> {
+    let run = &launch.run;
+    let lock = claim_engine(run).await?;
+    let port = usable_port(previous_port)?;
+    let log_path = run.file(ENGINE_LOG);
+    if log_path.exists() {
+        fs::rename(&log_path, run.file(ENGINE_LOG_PREVIOUS))
+            .map_err(|error| format!("offline: failed to move {}: {error}", log_path.display()))?;
+    }
+    for stale in [SERVER_FILE, ENGINE_PID_FILE] {
+        remove(&run.file(stale))?;
+    }
+    notify("offline: starting local Qwen4-35B-A3B engine…")?;
+    let supervisor_pid = spawn_supervisor(launch, port, lock)?;
+    match wait_for_ready(run, notify).await? {
+        Waited::Ready(ready) => Ok(ready),
+        Waited::Stopped => Err(format!(
+            "offline: local engine exited before becoming ready:\n{}",
+            run.log_tail()
+        )
+        .into()),
+        Waited::TimedOut => {
+            let error = not_ready(run);
+            let run = run.clone();
+            on_worker(move || stop_group(&run, supervisor_pid)).await?;
+            Err(error)
+        }
+    }
+}
+
+async fn claim_engine(run: &RunDir) -> crate::host::Result<File> {
+    let path = run.file(ENGINE_LOCK);
+    let deadline = Instant::now() + Duration::from_secs(KILL_TIMEOUT_SECS);
+    while Instant::now() < deadline {
+        if let Some(lock) = claim(&path)? {
+            return Ok(lock);
+        }
+        nanocode_platform::sleep(Duration::from_millis(READY_POLL_MS)).await;
+    }
+    Err(format!("offline: {} is still held", path.display()).into())
+}
+
+fn not_ready(run: &RunDir) -> crate::host::Error {
+    format!(
+        "offline: local engine did not become ready within {READY_TIMEOUT_SECS}s:\n{}",
+        run.log_tail()
+    )
+    .into()
+}
+
+fn spawn_supervisor(launch: &Launch, port: u16, lock: File) -> std::result::Result<u32, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("offline: cannot locate nanocode binary: {error}"))?;
-    let grace_secs = resolve_grace_secs();
-    let idle_release_secs = resolve_idle_release_secs();
     let max_concurrent = env_u32(ENV_MAX_CONCURRENT, DEFAULT_MAX_CONCURRENT);
-    let ane = env_on_off(ENV_ANE, DEFAULT_ANE);
-    let dflash = env_on_off(ENV_DFLASH, DEFAULT_DFLASH);
-
+    let log_bytes_max = env_u64(ENV_LOG_BYTES, DEFAULT_LOG_BYTES);
     let mut command = Command::new(exe);
     command
         .env(ENV_SUPERVISOR, "1")
         .env(ENV_SUP_PORT, port.to_string())
-        .env(ENV_SUP_ROOT, root)
-        .env(ENV_SUP_SERVER_BIN, &engine.server_bin)
-        .env(ENV_SUP_METALLIB, &engine.metallib)
-        .env(ENV_SUP_MODEL_DIR, model_dir)
-        .env(ENV_SUP_GRACE, grace_secs.to_string())
-        .env(ENV_SUP_IDLE_SECS, idle_release_secs.to_string())
+        .env(ENV_SUP_ROOT, &launch.root)
+        .env(ENV_SUP_SERVER_BIN, &launch.engine.server_bin)
+        .env(ENV_SUP_METALLIB, &launch.engine.metallib)
+        .env(ENV_SUP_MODEL_DIR, &launch.model_dir)
+        .env(ENV_SUP_GRACE, resolve_grace_secs().to_string())
+        .env(ENV_SUP_IDLE_SECS, resolve_idle_release_secs().to_string())
         .env(ENV_SUP_CONCURRENT, max_concurrent.to_string())
-        .env(ENV_SUP_ANE, ane)
-        .env(ENV_SUP_DFLASH, dflash)
-        .stdin(Stdio::null())
+        .env(ENV_SUP_ANE, env_on_off(ENV_ANE, DEFAULT_ANE))
+        .env(ENV_SUP_DFLASH, env_on_off(ENV_DFLASH, DEFAULT_DFLASH))
+        .env(ENV_SUP_LOG_BYTES, log_bytes_max.to_string())
+        .current_dir(&launch.root)
+        .stdin(Stdio::from(lock))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    lead_group(&mut command);
     let child = command
         .spawn()
         .map_err(|error| format!("offline: failed to spawn supervisor: {error}"))?;
     Ok(child.id())
 }
 
+#[cfg(unix)]
+fn lead_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn lead_group(_command: &mut Command) {}
+
 async fn wait_for_ready(
-    port: u16,
-    supervisor_pid: u32,
-    log_path: &Path,
+    run: &RunDir,
     notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
-) -> crate::host::Result<Option<u64>> {
+) -> crate::host::Result<Waited> {
+    let log_path = run.file(ENGINE_LOG);
     let deadline = Instant::now() + Duration::from_secs(READY_TIMEOUT_SECS);
     let mut last_line = String::new();
     while Instant::now() < deadline {
-        if let Some(window) = probe_ready_model(port).await {
-            return Ok(window);
+        let record = run.supervised_record();
+        if let Some(record) = &record
+            && let Some(context_window) = probe_ready_model(record.port).await
+        {
+            return Ok(Waited::Ready(ReadyServer {
+                port: record.port,
+                context_window,
+            }));
         }
-        if !pid_alive(supervisor_pid) {
-            let tail = read_log_tail(log_path, 12);
-            return Err(
-                format!("offline: local engine exited before becoming ready:\n{tail}").into(),
-            );
+        if run.engine_stopped()? || record.is_some() && run.supervisor_stopped()? {
+            return Ok(Waited::Stopped);
         }
-        if let Some(line) = last_meaningful_log_line(log_path)
+        if let Some(line) = last_meaningful_log_line(&log_path)
             && line != last_line
         {
             notify(&format!("offline: {line}"))?;
@@ -841,12 +1116,7 @@ async fn wait_for_ready(
         }
         nanocode_platform::sleep(Duration::from_millis(READY_POLL_MS)).await;
     }
-    stop_pid(supervisor_pid);
-    let tail = read_log_tail(log_path, 12);
-    Err(
-        format!("offline: local engine did not become ready within {READY_TIMEOUT_SECS}s:\n{tail}")
-            .into(),
-    )
+    Ok(Waited::TimedOut)
 }
 
 async fn probe_ready_model(port: u16) -> Option<Option<u64>> {
@@ -902,10 +1172,14 @@ async fn probe_ready_model(port: u16) -> Option<Option<u64>> {
 }
 
 pub(crate) fn supervise_if_requested() -> Option<ExitCode> {
-    if std::env::var_os(ENV_SUPERVISOR).as_deref() != Some(std::ffi::OsStr::new("1")) {
+    let outcome = if let Ok(group) = std::env::var(ENV_GUARD) {
+        run_guard(&group)
+    } else if std::env::var_os(ENV_SUPERVISOR).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        run_supervisor()
+    } else {
         return None;
-    }
-    Some(match run_supervisor() {
+    };
+    Some(match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     })
@@ -922,6 +1196,7 @@ struct SupervisorConfig {
     max_concurrent: u32,
     ane: String,
     dflash: String,
+    log_bytes_max: u64,
 }
 
 impl SupervisorConfig {
@@ -951,67 +1226,128 @@ impl SupervisorConfig {
             max_concurrent,
             ane: env_on_off(ENV_SUP_ANE, DEFAULT_ANE),
             dflash: env_on_off(ENV_SUP_DFLASH, DEFAULT_DFLASH),
+            log_bytes_max: env_u64(ENV_SUP_LOG_BYTES, DEFAULT_LOG_BYTES),
         })
     }
 }
 
 fn run_supervisor() -> std::result::Result<(), String> {
     let config = SupervisorConfig::from_env()?;
-    let run_dir = config.root.join("run");
-    let leases_dir = run_dir.join("leases");
-    let log_path = run_dir.join(ENGINE_LOG);
-    let pid_path = run_dir.join(ENGINE_PID_FILE);
-    let server_file = run_dir.join(SERVER_FILE);
-    let server_lock = run_dir.join(SERVER_LOCK);
+    let run = RunDir::of(&config.root);
+    let supervising = open_lock_file(&run.file(SUPERVISOR_LOCK))?;
+    supervising
+        .lock()
+        .map_err(|error| format!("offline: cannot lock {SUPERVISOR_LOCK}: {error}"))?;
+    let outcome = supervise(&config, &run);
+    if let Err(error) = &outcome {
+        append_log(&run, error);
+    }
+    outcome.and(remove(&run.file(SERVER_FILE)))
+}
 
-    let mut child = spawn_engine_process(&config, &log_path)?;
-    let _ = fs::write(&pid_path, child.id().to_string());
+fn supervise(config: &SupervisorConfig, run: &RunDir) -> std::result::Result<(), String> {
+    let mut guard = spawn_guard()?;
+    let mut port = config.port;
+    let mut engine = launch_engine(config, run, port);
     let mut idle_since: Option<Instant> = None;
     let mut restarts: Vec<Instant> = Vec::new();
-
     loop {
         std::thread::sleep(Duration::from_secs(SUPERVISOR_TICK_SECS));
-        let active = count_active_leases(&leases_dir);
-        if let Ok(Some(_)) = child.try_wait() {
-            if active == 0 {
-                clear_runtime_files(&server_file, &pid_path);
+        bound_log(run, config.log_bytes_max);
+        if matches!(guard.try_wait(), Ok(Some(_))) {
+            match spawn_guard() {
+                Ok(spawned) => guard = spawned,
+                Err(error) => append_log(run, &error),
+            }
+        }
+        let unused = matches!(count_active_leases(&run.file(LEASES_DIR)), Ok(0));
+        let running = engine
+            .as_mut()
+            .and_then(|child| (!matches!(child.try_wait(), Ok(Some(_)))).then_some(child));
+        let Some(child) = running else {
+            if unused {
                 return Ok(());
             }
             if !record_restart(&mut restarts) {
-                clear_runtime_files(&server_file, &pid_path);
                 return Err("offline: local engine exited repeatedly".to_owned());
             }
-            child = spawn_engine_process(&config, &log_path)?;
-            let _ = fs::write(&pid_path, child.id().to_string());
+            port = usable_port(Some(port))?;
+            engine = launch_engine(config, run, port);
             continue;
-        }
-        if active > 0 {
-            idle_since = None;
-            continue;
-        }
-        let Some(grace) = config.grace else {
+        };
+        let Some(grace) = config.grace.filter(|_| unused) else {
             idle_since = None;
             continue;
         };
         if idle_since.get_or_insert_with(Instant::now).elapsed() < grace {
             continue;
         }
-        if try_shutdown_idle(
-            &server_lock,
-            &leases_dir,
-            &server_file,
-            &pid_path,
-            &mut child,
-        ) {
+        if try_shutdown_idle(run, child) {
             return Ok(());
         }
         idle_since = None;
     }
 }
 
-fn clear_runtime_files(server_file: &Path, pid_path: &Path) {
-    let _ = fs::remove_file(server_file);
-    let _ = fs::remove_file(pid_path);
+fn spawn_guard() -> std::result::Result<Child, String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("offline: cannot locate nanocode binary: {error}"))?;
+    let mut command = Command::new(exe);
+    command
+        .env_remove(ENV_SUPERVISOR)
+        .env(ENV_GUARD, std::process::id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    lead_group(&mut command);
+    command
+        .spawn()
+        .map_err(|error| format!("offline: failed to spawn the engine guard: {error}"))
+}
+
+fn run_guard(group: &str) -> std::result::Result<(), String> {
+    let group: u32 = group
+        .parse()
+        .map_err(|error| format!("offline: {ENV_GUARD}: {error}"))?;
+    let root = std::env::var(ENV_SUP_ROOT).map_err(|error| error.to_string())?;
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink())
+        .map_err(|error| format!("offline: the engine guard lost its supervisor: {error}"))?;
+    let run = RunDir::of(Path::new(&root));
+    let owned = run
+        .supervised_record()
+        .is_some_and(|record| record.supervisor_pid == group);
+    if !owned || run.engine_stopped()? {
+        return Ok(());
+    }
+    append_log(&run, "offline: the supervisor died; stopping its engine");
+    stop_group(&run, group)
+}
+
+fn append_log(run: &RunDir, message: &str) {
+    let written = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run.file(ENGINE_LOG))
+        .and_then(|mut log| writeln!(log, "{message}"));
+    drop(written);
+}
+
+fn bound_log(run: &RunDir, bytes_max: u64) {
+    let log_path = run.file(ENGINE_LOG);
+    if fs::metadata(&log_path).map_or(0, |meta| meta.len()) <= bytes_max {
+        return;
+    }
+    let kept = fs::copy(&log_path, run.file(ENGINE_LOG_PREVIOUS)).map(drop);
+    let emptied = OpenOptions::new()
+        .write(true)
+        .open(&log_path)
+        .and_then(|log| log.set_len(0));
+    if let Err(error) = kept.and(emptied) {
+        append_log(
+            run,
+            &format!("offline: cannot rotate the engine log: {error}"),
+        );
+    }
 }
 
 fn record_restart(restarts: &mut Vec<Instant>) -> bool {
@@ -1025,31 +1361,33 @@ fn record_restart(restarts: &mut Vec<Instant>) -> bool {
     true
 }
 
-fn try_shutdown_idle(
-    server_lock: &Path,
-    leases_dir: &Path,
-    server_file: &Path,
-    pid_path: &Path,
-    child: &mut Child,
-) -> bool {
-    let Ok(lock_file) = open_lock_file(server_lock) else {
+fn try_shutdown_idle(run: &RunDir, child: &mut Child) -> bool {
+    let Ok(Some(_starting)) = claim(&run.file(SERVER_LOCK)) else {
         return false;
     };
-    if lock_file.try_lock().is_err() {
+    if !matches!(count_active_leases(&run.file(LEASES_DIR)), Ok(0)) {
         return false;
     }
-    if count_active_leases(leases_dir) > 0 {
-        let _ = lock_file.unlock();
-        return false;
+    stop_child(child).is_ok()
+}
+
+fn launch_engine(config: &SupervisorConfig, run: &RunDir, port: u16) -> Option<Child> {
+    let launched = EngineStamp::of(&config.server_bin, &config.metallib)
+        .map(|engine| ServerRecord::supervised(port, engine))
+        .and_then(|record| write_server_record(&run.file(SERVER_FILE), &record))
+        .and_then(|()| spawn_engine_process(config, port, &run.file(ENGINE_LOG)));
+    match launched {
+        Ok(child) => Some(child),
+        Err(error) => {
+            append_log(run, &error);
+            None
+        }
     }
-    clear_runtime_files(server_file, pid_path);
-    stop_child(child);
-    let _ = lock_file.unlock();
-    true
 }
 
 fn spawn_engine_process(
     config: &SupervisorConfig,
+    port: u16,
     log_path: &Path,
 ) -> std::result::Result<Child, String> {
     let stdout_file = OpenOptions::new()
@@ -1068,7 +1406,7 @@ fn spawn_engine_process(
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
-        .arg(config.port.to_string())
+        .arg(port.to_string())
         .arg("--model-dir")
         .arg(&config.model_dir)
         .arg("--metallib")
@@ -1083,128 +1421,220 @@ fn spawn_engine_process(
         .arg(&config.ane)
         .arg("--dflash")
         .arg(&config.dflash)
-        .stdin(Stdio::null())
+        .stdin(Stdio::inherit())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     command
         .spawn()
         .map_err(|error| format!("offline: failed to launch {SERVER_BIN_NAME}: {error}"))
 }
 
-fn count_active_leases(leases_dir: &Path) -> u32 {
-    let Ok(entries) = fs::read_dir(leases_dir) else {
-        return 0;
-    };
+fn count_active_leases(leases_dir: &Path) -> std::io::Result<u32> {
     let mut active: u32 = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in fs::read_dir(leases_dir)? {
+        let path = entry?.path();
         if path.extension().and_then(std::ffi::OsStr::to_str) != Some("lease") {
             continue;
         }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
-            continue;
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
         match file.try_lock() {
             Ok(()) => {
-                let _ = file.unlock();
                 let _ = fs::remove_file(&path);
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 active = active.saturating_add(1);
             }
-            Err(std::fs::TryLockError::Error(_)) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
     }
-    active
+    Ok(active)
 }
 
-fn stop_child(child: &mut Child) {
+fn claim(path: &Path) -> std::result::Result<Option<File>, String> {
+    let file = open_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(format!(
+            "offline: failed to lock {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn remove(path: &Path) -> std::result::Result<(), String> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            "offline: failed to remove {}: {error}",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StopSignal {
+    Term,
+    Kill,
+}
+
+impl StopSignal {
+    const ALL: [Self; 2] = [Self::Term, Self::Kill];
+
+    const fn patience(self) -> Duration {
+        match self {
+            Self::Term => Duration::from_secs(TERM_TIMEOUT_SECS),
+            Self::Kill => Duration::from_secs(KILL_TIMEOUT_SECS),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl StopSignal {
+    const fn number(self) -> i32 {
+        match self {
+            Self::Term => nanocode_sys::libc::SIGTERM,
+            Self::Kill => nanocode_sys::libc::SIGKILL,
+        }
+    }
+
+    fn group(self, group: u32) {
+        if let Ok(group) = i32::try_from(group) {
+            drop(nanocode_sys::unix::signal_group(group, self.number()));
+        }
+    }
+
+    fn process(self, pid: u32) {
+        if let Ok(pid) = i32::try_from(pid) {
+            drop(nanocode_sys::unix::signal_process(pid, self.number()));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl StopSignal {
+    fn group(self, _group: u32) {}
+
+    fn process(self, _pid: u32) {}
+}
+
+fn stop(
+    what: &str,
+    signal: impl Fn(StopSignal),
+    mut stopped: impl FnMut() -> std::result::Result<bool, String>,
+) -> std::result::Result<(), String> {
+    for sent in StopSignal::ALL {
+        if stopped()? {
+            return Ok(());
+        }
+        signal(sent);
+        let deadline = Instant::now() + sent.patience();
+        while Instant::now() < deadline {
+            if stopped()? {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(STOP_POLL_MS));
+        }
+    }
+    Err(format!("offline: {what} did not stop"))
+}
+
+fn stop_group(run: &RunDir, group: u32) -> std::result::Result<(), String> {
+    stop(
+        &format!("the local engine in process group {group}"),
+        |signal| signal.group(group),
+        || run.engine_stopped(),
+    )
+}
+
+fn stop_child(child: &mut Child) -> std::result::Result<(), String> {
     let pid = child.id();
-    let pgrp = format!("-{pid}");
-    let _ = Command::new("/bin/kill")
-        .args(["-TERM", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(CHILD_STOP_TIMEOUT_SECS);
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", &pgrp])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            return;
+    stop(
+        "the local engine",
+        |signal| signal.process(pid),
+        || {
+            child
+                .try_wait()
+                .map(|status| status.is_some())
+                .map_err(|error| error.to_string())
+        },
+    )
+}
+
+async fn stop_server(run: &RunDir, found: Found) -> crate::host::Result<()> {
+    let run = run.clone();
+    on_worker(move || match found {
+        Found::Stopped => Ok(()),
+        Found::Supervised(record) | Found::Orphaned(record) => {
+            stop_group(&run, record.supervisor_pid)
         }
-        std::thread::sleep(Duration::from_millis(CHILD_STOP_POLL_MS));
-    }
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", &pgrp])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
+        Found::Unlocked(record, engine) => stop(
+            &format!("the local engine {}", engine.pid),
+            |signal| {
+                if engine.supervised {
+                    signal.process(record.supervisor_pid);
+                }
+                signal.process(engine.pid);
+            },
+            || Ok(engine_parent(engine.pid, record.port)?.is_none()),
+        ),
+    })
+    .await
 }
 
-fn cleanup_stale_server(record: &ServerRecord) {
-    stop_pid(record.supervisor_pid);
-    if let Some(pid) = record.engine_pid {
-        stop_pid(pid);
-    }
+fn unlocked_engine(
+    run: &RunDir,
+    record: &ServerRecord,
+) -> std::result::Result<Option<UnlockedEngine>, String> {
+    let recorded = fs::read_to_string(run.file(ENGINE_PID_FILE))
+        .ok()
+        .and_then(|pid| pid.trim().parse::<u32>().ok())
+        .or(record.engine_pid);
+    let Some(pid) = recorded else {
+        return Ok(None);
+    };
+    let parent = engine_parent(pid, record.port)?;
+    Ok(parent.map(|parent| UnlockedEngine {
+        pid,
+        supervised: parent == record.supervisor_pid,
+    }))
 }
 
-fn stop_pid(pid: u32) {
-    let pgrp = format!("-{pid}");
-    if !pid_alive(pid) {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &pgrp])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        return;
+fn engine_parent(pid: u32, port: u16) -> std::result::Result<Option<u32>, String> {
+    let output = Command::new("ps")
+        .args(["-ww", "-o", "ppid=,command=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("offline: cannot inspect process {pid}: {error}"))?;
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let Some((parent, command)) = listed.trim().split_once(' ') else {
+        return Ok(None);
+    };
+    if !command.contains(&format!("--port {port} --model-dir")) {
+        return Ok(None);
     }
-    let _ = Command::new("/bin/kill")
-        .args(["-TERM", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(PID_STOP_TIMEOUT_SECS);
-    while Instant::now() < deadline {
-        if !pid_alive(pid) {
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", &pgrp])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(PID_STOP_POLL_MS));
-    }
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", &pgrp])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    parent
+        .parse()
+        .map(Some)
+        .map_err(|error| format!("offline: cannot read the parent of process {pid}: {error}"))
 }
 
-fn pid_alive(pid: u32) -> bool {
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+async fn on_worker<T: Send + 'static>(
+    work: impl FnOnce() -> std::result::Result<T, String> + Send + 'static,
+) -> crate::host::Result<T> {
+    let (tx, mut rx) = nanocode_sync::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("nanocode-offline-stop".to_owned())
+        .spawn(move || drop(tx.blocking_send(work())))
+        .map_err(|error| format!("offline: failed to spawn a worker thread: {error}"))?;
+    rx.recv()
+        .await
+        .ok_or_else(|| "offline: a worker thread ended without a result".to_owned())?
+        .map_err(Into::into)
 }
 
 fn read_server_record(path: &Path) -> Option<ServerRecord> {
@@ -1222,15 +1652,16 @@ fn write_server_record(path: &Path, record: &ServerRecord) -> std::result::Resul
         .map_err(|error| format!("offline: failed to rename {}: {error}", path.display()))
 }
 
-fn pick_free_port() -> std::result::Result<u16, String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|error| format!("offline: cannot allocate local port: {error}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| format!("offline: cannot read local port: {error}"))?
-        .port();
-    drop(listener);
-    Ok(port)
+fn usable_port(preferred: Option<u16>) -> std::result::Result<u16, String> {
+    if let Some(port) = preferred.filter(|port| *port != 0)
+        && TcpListener::bind(("127.0.0.1", port)).is_ok()
+    {
+        return Ok(port);
+    }
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(|error| format!("offline: cannot allocate local port: {error}"))
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -1254,13 +1685,14 @@ fn file_mtime_secs(path: &Path) -> std::result::Result<u64, String> {
 }
 
 fn meta_mtime_secs(meta: &fs::Metadata) -> std::result::Result<u64, String> {
+    Ok(meta_modified(meta)?.as_secs())
+}
+
+fn meta_modified(meta: &fs::Metadata) -> std::result::Result<Duration, String> {
     let modified = meta
         .modified()
         .map_err(|error| format!("offline: cannot read mtime: {error}"))?;
-    Ok(modified
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs())
+    Ok(modified.duration_since(UNIX_EPOCH).unwrap_or_default())
 }
 
 fn now_millis() -> u64 {
@@ -1437,9 +1869,18 @@ fn format_progress(
     }
 }
 
+fn read_tail(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let bytes = file.metadata()?.len();
+    file.seek(SeekFrom::Start(bytes.saturating_sub(LOG_TAIL_BYTES)))?;
+    let mut tail = Vec::new();
+    file.take(LOG_TAIL_BYTES).read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).into_owned())
+}
+
 fn last_meaningful_log_line(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    content
+    read_tail(path)
+        .ok()?
         .lines()
         .rev()
         .map(str::trim)
@@ -1448,7 +1889,7 @@ fn last_meaningful_log_line(path: &Path) -> Option<String> {
 }
 
 fn read_log_tail(path: &Path, count: usize) -> String {
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(content) = read_tail(path) else {
         return "(no engine log yet)".to_owned();
     };
     let lines = content.lines().collect::<Vec<_>>();
