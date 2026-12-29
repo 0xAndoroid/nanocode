@@ -3,7 +3,7 @@ use std::{any::Any, fmt::Debug, ops::Range, process::ExitCode};
 use crate::{
     codexcompaction, compactionticket, compactiontrigger, forkboundary, forktransient,
     picompaction, pitools, piunlisted, preparedcompaction, promptpin, queuedprompt,
-    refusal_fallback, reopenmodel, rewind, scenarios::Scenario,
+    refusal_fallback, reopenmodel, rewind, scenarios::Scenario, words_before_tools,
 };
 
 trait ErasedStats: Debug + Send + 'static {
@@ -253,6 +253,7 @@ const TABLE: &[Entry] = &[
     fork_entry!(listed ForkTransient, "fork_transient", true, forktransient, ForkTransientMutation, ForkTransientStats),
     fork_entry!(parsed RefusalFallback, "refusal_fallback", refusal_fallback, RefusalFallbackMutation, RefusalFallbackStats),
     fork_entry!(parsed Rewind, "rewind", rewind, RewindMutation, RewindStats),
+    fork_entry!(parsed WordsBeforeTools, "words_before_tools", words_before_tools, WordsBeforeToolsMutation, WordsBeforeToolsStats),
 ];
 
 pub(crate) fn find(scenario: Scenario) -> Option<&'static Entry> {

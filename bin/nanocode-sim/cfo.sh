@@ -1592,6 +1592,9 @@ default_table='
 1 canary_refusal_fallback_course_marks_answered canary:4 --scenario refusal_fallback --mutation served_fallback_course_marks_answered
 1 canary_refusal_fallback_turn_latch_leaks canary:4 --scenario refusal_fallback --mutation turn_latch_leaks_across_turns
 1 canary_refusal_fallback_retries_refusing_model canary:4 --scenario refusal_fallback --mutation fallback_retries_refusing_model
+2 words_before_tools pass --scenario words_before_tools
+1 words_before_tools_twice pass --scenario words_before_tools --twice
+1 canary_words_before_tools_skipped canary:4 --scenario words_before_tools --mutation words_before_tools_skipped
 2 rewind pass --scenario rewind
 1 rewind_twice pass --scenario rewind --twice
 1 canary_rewind_skips_splice canary:4 --scenario rewind --mutation rewind_skips_splice

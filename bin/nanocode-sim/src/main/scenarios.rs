@@ -119,6 +119,7 @@ scenarios! {
     "wire_parity" => WireParity,
     "harness_bisect" => HarnessBisect,
     "shard_pack" => ShardPack,
+    "words_before_tools" => WordsBeforeTools,
 }
 
 pub(crate) fn names() -> impl Iterator<Item = &'static str> {

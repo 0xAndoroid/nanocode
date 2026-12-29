@@ -142,6 +142,7 @@ mod websocket;
 mod whole;
 mod wire_parity;
 mod wiring;
+mod words_before_tools;
 mod workspacecrash;
 mod workspacefs;
 mod workspacehost;
@@ -684,7 +685,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
             | Scenario::PiUnlistedTools
             | Scenario::ForkTransient
             | Scenario::RefusalFallback
-            | Scenario::Rewind,
+            | Scenario::Rewind
+            | Scenario::WordsBeforeTools,
             Some(_),
         ) => {}
         (Scenario::Turns, Some(name)) => turns.mutation = TurnMutation::parse(name)?,
@@ -2085,7 +2087,8 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
         | Scenario::PiUnlistedTools
         | Scenario::ForkTransient
         | Scenario::RefusalFallback
-        | Scenario::Rewind => args.fork.expect("fork scenario").judge(
+        | Scenario::Rewind
+        | Scenario::WordsBeforeTools => args.fork.expect("fork scenario").judge(
             seed,
             args.twice,
             args.options.verbose,
