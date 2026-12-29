@@ -169,6 +169,12 @@ impl<'a> Call<'a> {
             "tool_calls": response.content.iter().filter(|item| matches!(item, PiContent::ToolCall { .. })).count(),
             "usage": response.usage.event_usage(),
         });
+        if let Some(reported_model) = response.reported_model.as_deref().filter(|name| {
+            !name.trim().is_empty()
+                && !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)
+        }) {
+            payload["reported_model"] = json!(reported_model);
+        }
         if let Some(provider) = &self.upstream_provider {
             payload["upstream_provider"] = json!(provider);
         }

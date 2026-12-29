@@ -2195,6 +2195,127 @@ fn check_pi_google_upstream_alignment(
     Ok(())
 }
 
+fn google_sse_optional_model(reported_model: Option<&str>, text: &str) -> String {
+    let mut chunk = json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": text}]},
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 100,
+            "cachedContentTokenCount": 0,
+            "candidatesTokenCount": 15,
+            "thoughtsTokenCount": 0
+        }
+    });
+    if let Some(model) = reported_model {
+        chunk["modelVersion"] = Value::String(model.to_owned());
+    }
+    format!("data: {chunk}\n\n")
+}
+
+fn check_reported_model(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0x5110_0011, "pi_reported_model");
+    let session_id = sim_uuid(&mut rng);
+    let workspace = format!("/tmp/sim-pi-reported-model-{seed}");
+    let clock = Clock::new();
+    let gates = Arc::new(MemoryGates::default());
+    let blank_second = !seed.is_multiple_of(2);
+
+    let completed = run_sim(seed, &clock, "pi_reported_model", {
+        let gates = Arc::clone(&gates);
+        async move {
+            let sender = Arc::new(ScriptedSseSender::new(vec![
+                google_sse_optional_model(Some(GEMINI_DATED_MODEL), "answer-one"),
+                google_sse_optional_model(blank_second.then_some("   "), "answer-two"),
+            ]));
+            let tools = Tools::builder()
+                .without_defaults()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let harness = PiHarness::new()
+                .google(google_endpoint())
+                .google_sender(Arc::clone(&sender) as Arc<dyn Sender>)
+                .workspace(workspace.clone())
+                .tools(tools);
+            let facts = open_pi_gatelog(&gates);
+            let runtime = Nanocode::builder(crate::context())
+                .runner_management(false)
+                .thinking(Thinking::Low)
+                .workspace(workspace)
+                .gates(facts)
+                .pi(harness)
+                .for_backend::<Pi>()
+                .model(GEMINI_ALIAS_MODEL.to_owned())
+                .build()
+                .map_err(|e| format!("pi reported model runtime: {e}"))?;
+            let (agent, mut events) = runtime
+                .spawn()
+                .session_id(session_id)
+                .build()
+                .await
+                .map_err(|e| format!("pi reported model spawn: {e}"))?;
+            agent
+                .prompt(PromptRequest::new("first").request_id("pi-rep-1"))
+                .await
+                .map_err(|e| format!("pi reported model prompt1: {e}"))?
+                .result()
+                .await
+                .map_err(|e| format!("pi reported model result1: {e}"))?;
+            agent
+                .prompt(PromptRequest::new("second").request_id("pi-rep-2"))
+                .await
+                .map_err(|e| format!("pi reported model prompt2: {e}"))?
+                .result()
+                .await
+                .map_err(|e| format!("pi reported model result2: {e}"))?;
+            agent.shutdown().await.map_err(|e| e.to_string())?;
+            let mut completed = Vec::new();
+            while let Some(event) = events.try_recv() {
+                if event.kind == nanocode_agent_core::events::AgentEventKind::ModelCallCompleted {
+                    completed.push(event);
+                }
+            }
+            Ok(completed)
+        }
+    })?;
+
+    if completed.len() != 2 {
+        return Err(format!(
+            "pi_reported_model_dropped: expected 2 ModelCallCompleted events, got {}",
+            completed.len()
+        ));
+    }
+    for (index, event) in completed.into_iter().enumerate() {
+        let payload: Value = event
+            .decode_payload()
+            .map_err(|e| format!("decode pi completed payload: {e}"))?;
+        let reported = event
+            .model_call_reported_model()
+            .map_err(|e| format!("decode pi reported_model: {e}"))?;
+        let expected_reported = (index == 0).then_some(GEMINI_DATED_MODEL);
+        let expected_model = match (index, blank_second) {
+            (0, _) => GEMINI_DATED_MODEL,
+            (1, false) => GEMINI_ALIAS_MODEL,
+            (1, true) => "   ",
+            _ => unreachable!(),
+        };
+        if payload["model"] != expected_model
+            || reported.as_deref() != expected_reported
+            || payload.get("reported_model").is_some() != expected_reported.is_some()
+        {
+            return Err(format!("pi_reported_model_dropped: call {index} {payload}"));
+        }
+        *digest = fnv(*digest, payload.to_string().as_bytes());
+    }
+    stats.pi_checks += 1;
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
@@ -2216,5 +2337,6 @@ pub fn run(
     check_pi_google_upstream_alignment(seed, stats, digest)?;
     pdf::check_pdf_reaches_wire(seed, stats, digest)?;
     pdf::check_pdf_estimate(seed, stats, digest)?;
+    check_reported_model(seed, stats, digest)?;
     Ok(())
 }

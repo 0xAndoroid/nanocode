@@ -86,6 +86,7 @@ pub enum Mutation {
     SaveSnapshotsEarly,
     ShutdownHoldsWriter,
     KeepInvisibleReasoning,
+    ReportedModelDropped,
 }
 
 type OutputHold = (

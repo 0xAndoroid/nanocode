@@ -10,6 +10,7 @@ use nanocode_sync::future::{Either, select};
 use std::pin::pin;
 
 const TOOL_NAME: &str = "telemetry_probe";
+const REPORTED_MODEL: &str = "provider-snapshot";
 const DELAY_MIN_MS: u64 = 15;
 const DELAY_RANGE_MS: u64 = 80;
 const NS_PER_MS: u64 = 1_000_000;
@@ -17,8 +18,23 @@ const MS_PER_SECOND: f64 = 1_000.0;
 const FLOAT_EPSILON: f64 = 1e-6;
 
 enum ReplyPlan {
-    ToolThenText { first_ms: u64, second_ms: u64 },
+    ToolThenText {
+        first_ms: u64,
+        second_ms: u64,
+        blank_second: bool,
+    },
     Fail { delay_ms: u64 },
+}
+
+fn model_response_version(parts: Vec<Value>, model_version: Option<&str>) -> Response {
+    let mut chunk = json!({
+        "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+    });
+    if let Some(version) = model_version {
+        chunk["modelVersion"] = Value::String(version.to_owned());
+    }
+    chunk_response(chunk, true)
 }
 
 struct TelemetrySender {
@@ -46,15 +62,19 @@ impl layer::Sender for TelemetrySender {
                 ReplyPlan::ToolThenText {
                     first_ms,
                     second_ms,
+                    blank_second,
                 } => {
                     let delay_ms = if call == 0 { first_ms } else { second_ms };
                     nanocode_platform::sleep(Duration::from_millis(delay_ms)).await;
-                    let parts = if call == 0 {
-                        vec![json!({"functionCall": {"name": TOOL_NAME, "args": {}}})]
+                    let (parts, model_version) = if call == 0 {
+                        (
+                            vec![json!({"functionCall": {"name": TOOL_NAME, "args": {}}})],
+                            Some(REPORTED_MODEL),
+                        )
                     } else {
-                        vec![json!({"text": DONE})]
+                        (vec![json!({"text": DONE})], blank_second.then_some("   "))
                     };
-                    Ok(model_response(parts, true))
+                    Ok(model_response_version(parts, model_version))
                 }
                 ReplyPlan::Fail { delay_ms } => {
                     nanocode_platform::sleep(Duration::from_millis(delay_ms)).await;
@@ -250,10 +270,12 @@ async fn run_live_turn(
     first_ms: u64,
     second_ms: u64,
     limit: Option<u64>,
+    blank_second: bool,
 ) -> Result<Vec<AgentEvent>, String> {
     let sender = TelemetrySender::new(ReplyPlan::ToolThenText {
         first_ms,
         second_ms,
+        blank_second,
     });
     let (store, _facts) = media.open(Store::Kv).await?;
     let tools = Tools::builder()
@@ -373,6 +395,37 @@ fn check_context_windows(events: &[AgentEvent], limit: Option<u64>) -> Result<()
     }
     if starts != 2 {
         return Err(format!("expected 2 ModelCallStarted events, got {starts}"));
+    }
+    Ok(())
+}
+
+fn check_reported_models(events: &[AgentEvent]) -> Result<(), String> {
+    let completed: Vec<&AgentEvent> = events
+        .iter()
+        .filter(|event| event.kind == AgentEventKind::ModelCallCompleted)
+        .collect();
+    if completed.len() != 2 {
+        return Err(format!(
+            "expected 2 ModelCallCompleted events, got {}",
+            completed.len()
+        ));
+    }
+    for (index, event) in completed.into_iter().enumerate() {
+        let payload: Value = event
+            .decode_payload()
+            .map_err(|error| format!("decode completed payload: {error}"))?;
+        let reported = event
+            .model_call_reported_model()
+            .map_err(|error| format!("decode reported_model: {error}"))?;
+        let expected = (index == 0).then_some(REPORTED_MODEL);
+        if payload["model"] != MODEL
+            || reported.as_deref() != expected
+            || payload.get("reported_model").is_some() != expected.is_some()
+        {
+            return Err(format!(
+                "antigravity_reported_model_dropped: call {index} {payload}"
+            ));
+        }
     }
     Ok(())
 }
@@ -580,7 +633,7 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
             seed,
             &clock,
             "antigravity telemetry live",
-            run_live_turn(&media, first_ms, second_ms, limit),
+            run_live_turn(&media, first_ms, second_ms, limit, !seed.is_multiple_of(2)),
         )
     });
     match (ended, result) {
@@ -590,6 +643,9 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
                 wrong.push(error);
             }
             if let Err(error) = check_context_windows(&events, limit) {
+                wrong.push(error);
+            }
+            if let Err(error) = check_reported_models(&events) {
                 wrong.push(error);
             }
         }

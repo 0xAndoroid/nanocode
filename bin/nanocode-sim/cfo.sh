@@ -592,6 +592,7 @@ default_table='
 1 canary_antigravity_composite_refusal_returns_unknown canary:8 --scenario antigravity_durable --mutation antigravity_composite_refusal_returns_unknown
 1 canary_antigravity_model_call_span_missing canary:8 --scenario antigravity_durable --mutation antigravity_model_call_span_missing
 1 canary_antigravity_model_call_context_window_missing canary:8 --scenario antigravity_durable --mutation antigravity_model_call_context_window_missing
+1 canary_antigravity_reported_model_dropped canary:8 --scenario antigravity_durable --mutation antigravity_reported_model_dropped
 1 canary_antigravity_first_event_latency_missing canary:8 --scenario antigravity_durable --mutation antigravity_first_event_latency_missing
 1 canary_antigravity_subscription_cas_deadlocks canary:8 --scenario antigravity_durable --mutation antigravity_subscription_cas_deadlocks
 1 canary_antigravity_subscription_transient_latched canary:8 --scenario antigravity_durable --mutation antigravity_subscription_transient_latched
@@ -1606,6 +1607,7 @@ default_table='
 1 canary_prompt_cache_pi_gemma_file_sent canary:8 --scenario prompt_cache --mutation pi_gemma_file_sent
 1 canary_prompt_cache_pi_gemma_file_estimated canary:8 --scenario prompt_cache --mutation pi_gemma_file_estimated
 1 canary_prompt_cache_pi_file_estimated_by_length canary:8 --scenario prompt_cache --mutation pi_file_estimated_by_length
+1 canary_prompt_cache_pi_reported_model_dropped canary:8 --scenario prompt_cache --mutation pi_reported_model_dropped
 1 canary_prompt_cache_claude_image_elision_mid_turn_steer_moves_boundary canary:8 --scenario prompt_cache --mutation claude_image_elision_mid_turn_steer_moves_boundary
 1 canary_prompt_cache_claude_image_elision_includes_request_only canary:8 --scenario prompt_cache --mutation claude_image_elision_includes_request_only
 1 canary_prompt_cache_claude_image_elision_blocks_notice_turn_start canary:8 --scenario prompt_cache --mutation claude_image_elision_blocks_notice_turn_start

@@ -1063,6 +1063,12 @@ impl Inner {
                     stream.timing(duration_ns, first_event_ns),
                 );
             }
+            if let Some(reported_model) = reply.model_version.as_deref().filter(|name| {
+                !name.trim().is_empty()
+                    && !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)
+            }) {
+                object.insert("reported_model".to_owned(), json!(reported_model));
+            }
             if !carried_results.is_empty() {
                 object.insert("tool_results".to_owned(), json!(carried_results));
             }
