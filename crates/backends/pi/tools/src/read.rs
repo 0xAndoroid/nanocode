@@ -43,6 +43,16 @@ pub async fn run(
     cwd: &Path,
     args: &Value,
 ) -> Result<ReadOutput, String> {
+    run_with_spill(context, files, cwd, args, true).await
+}
+
+pub(crate) async fn run_with_spill(
+    context: &SessionContext,
+    files: &dyn FileHost,
+    cwd: &Path,
+    args: &Value,
+    allow_spill: bool,
+) -> Result<ReadOutput, String> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
@@ -111,8 +121,12 @@ pub async fn run(
 
     let max_bytes = context.settings.file_read_bytes(DEFAULT_MAX_BYTES);
     #[cfg(not(target_family = "wasm"))]
-    let (selected_content, spill) =
-        nanocode_process::SpillOutput::prepare_file(context, selected_content, 0);
+    let (selected_content, spill) = nanocode_process::SpillOutput::prepare_file_with_spill(
+        context,
+        selected_content,
+        0,
+        allow_spill,
+    );
     let truncation = truncate_head(&selected_content, DEFAULT_MAX_LINES, max_bytes);
 
     let output_text = if truncation.first_line_exceeds_limit {

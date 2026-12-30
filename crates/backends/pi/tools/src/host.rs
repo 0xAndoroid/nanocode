@@ -77,7 +77,8 @@ impl PiTool {
     async fn run_inner(&self, input: ToolInput, context: ToolContext<'_>) -> ToolResult {
         let args: Value = input.decode_json()?;
         let session = context.session_id().to_owned();
-        let environment = SessionEnvironment::new(session.clone(), context.root_session_id());
+        let environment = SessionEnvironment::new(session.clone(), context.root_session_id())
+            .with_deferred_output(context.deferred_output());
         match self
             .engine
             .run(Some(&environment), &session, self.name, &args)

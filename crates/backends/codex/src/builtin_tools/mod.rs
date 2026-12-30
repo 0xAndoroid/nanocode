@@ -588,7 +588,12 @@ mod python_tool_tests {
                 nanocode_code_mode::code_mode::pyrepl::retire_lease(&session_context, &session)
                     .unwrap();
                 assert!(run.success, "{:?}", run.output);
-                assert!(matches!(&run.nested_calls[..], [call] if call.name == "web__run" && call.success));
+                assert!(run.nested_calls.is_empty());
+                assert!(
+                    serde_json::json!(run.output)
+                        .to_string()
+                        .contains("fixture")
+                );
             });
     }
 

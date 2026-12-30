@@ -135,6 +135,7 @@ impl Tool for ExecCommandHandler {
                 .with_output_unit(output_unit)
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
                 .from_caller(context.session_id());
+                let command = for_call(command, context);
                 let mut spill = None;
                 #[cfg(not(target_family = "wasm"))]
                 let result =
@@ -257,6 +258,17 @@ impl Tool for WriteStdinHandler {
             };
             output
         })
+    }
+}
+
+pub(crate) fn for_call(command: ExecCommand, context: ToolContext<'_>) -> ExecCommand {
+    if context.deferred_output() {
+        command.with_session(
+            nanocode_home::SessionEnvironment::new(context.session_id(), context.root_session_id())
+                .with_deferred_output(true),
+        )
+    } else {
+        command
     }
 }
 

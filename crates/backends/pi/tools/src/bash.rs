@@ -100,9 +100,13 @@ pub async fn run(
         if tail.truncated {
             let path =
                 Path::new("/tmp").join(format!("pi-bash-{}.log", nanocode_platform::uuid_v4()));
-            let note = match files.write(&path, &full_output).await {
-                Ok(()) => format!("Full output: {}", path.display()),
-                Err(_) => "Full output could not be saved to disk".to_owned(),
+            let note = if environment.is_none_or(SessionEnvironment::allow_spill) {
+                match files.write(&path, &full_output).await {
+                    Ok(()) => format!("Full output: {}", path.display()),
+                    Err(_) => "Full output could not be saved to disk".to_owned(),
+                }
+            } else {
+                "Output truncated and not saved to disk.".to_owned()
             };
             full_output = format!(
                 "{}\n\n[Showing last {} of {} bytes. {note}]",
@@ -217,6 +221,26 @@ mod tests {
             &serde_json::json!({"command": "print"}),
         ))
         .expect("successful shell")
+    }
+
+    #[test]
+    fn nested_tail_does_not_write_to_a_writable_host() {
+        let files = Files(Some(OnceLock::new()));
+        let text = "first\n".to_owned() + &"last\n".repeat(DEFAULT_MAX_LINES);
+        let session = SessionEnvironment::root("pi").with_deferred_output(true);
+        let result = nanocode_platform::block_on(run(
+            &Output(text),
+            &files,
+            Path::new("/workspace"),
+            Some(&session),
+            "pi",
+            &serde_json::json!({"command": "print"}),
+        ))
+        .expect("successful shell");
+        assert!(files.0.unwrap().get().is_none());
+        assert!(!result.contains("first"));
+        assert!(result.contains("last"));
+        assert!(result.contains("truncated and not saved"));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::{
 pub struct SessionEnvironment {
     session_id: Arc<str>,
     root_session_id: Arc<str>,
+    deferred_output: bool,
     origin: Option<(Arc<str>, Option<Arc<str>>)>,
 }
 
@@ -22,6 +23,7 @@ impl SessionEnvironment {
         Self {
             session_id: Arc::from(session_id.as_ref()),
             root_session_id: Arc::from(root_session_id.as_ref()),
+            deferred_output: false,
             origin: None,
         }
     }
@@ -31,9 +33,21 @@ impl SessionEnvironment {
         let session_id: Arc<str> = Arc::from(session_id.as_ref());
         Self {
             root_session_id: Arc::clone(&session_id),
+            deferred_output: false,
             origin: None,
             session_id,
         }
+    }
+
+    #[must_use]
+    pub const fn with_deferred_output(mut self, deferred: bool) -> Self {
+        self.deferred_output = deferred;
+        self
+    }
+
+    #[must_use]
+    pub const fn allow_spill(&self) -> bool {
+        !self.deferred_output
     }
 
     #[must_use]

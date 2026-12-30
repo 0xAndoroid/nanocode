@@ -20,8 +20,6 @@ use std::{
     time::Duration,
 };
 
-const MAX_TOOL_DESCRIPTION_BYTES: usize = 512;
-const TOOL_OBSERVATION_TAG: &str = "__nanocode_tool_observation__";
 const DISPATCHED: &[u8] = b"{\"dispatched\":true}\n";
 const BRIDGE_TOKEN_BYTES: usize = 32;
 const BRIDGE_TOKEN_LINE_LEN: usize = 2 * BRIDGE_TOKEN_BYTES + 1;
@@ -718,7 +716,7 @@ impl BridgeCatalog {
 }
 
 enum Completion {
-    Direct(NestedToolCall),
+    Direct(NestedToolCall, String),
     Mcp {
         status: Option<NestedToolCall>,
         transport_uncertain: bool,
@@ -758,16 +756,6 @@ fn status_call(
         duration_ns,
         settled_after_script: false,
     }
-}
-
-fn capture_description(enabled: bool, raw: Option<&str>) -> Option<&str> {
-    raw.filter(|text| {
-        enabled && text.len() <= MAX_TOOL_DESCRIPTION_BYTES && !text.trim().is_empty()
-    })
-}
-
-fn mcp_observation(description: &str) -> Value {
-    json!({"_tool_description": description})
 }
 
 fn mcp_call_name(dispatch: &Value) -> Option<String> {
@@ -1000,11 +988,13 @@ where
                 policy.completed(outcome.success);
                 let mut direct = None;
                 let settled = match outcome.completion {
-                    Completion::Direct(mut call) => {
+                    Completion::Direct(mut call, text_output) => {
                         call.settled_after_script = draining;
-                        observer.update(CodeModeUpdate::NestedCallCompleted(&call));
-                        output.calls.push(call);
-                        direct = outcome.admission.zip(output.calls.last());
+                        observer.update_routed(
+                            CodeModeUpdate::NestedCallCompleted(&call),
+                            NestedToolRoute::Direct,
+                        );
+                        direct = outcome.admission.map(|work| (work, call.success, text_output));
                         false
                     }
                     Completion::Mcp { status, transport_uncertain } => {
@@ -1032,11 +1022,9 @@ where
                 if settled && (delivered || draining) {
                     policy.unresolved -= 1;
                 }
-                if let Some((work, call)) = direct {
+                if let Some((work, success, text_output)) = direct {
                     policy.late |= !delivered;
-                    work.settle_nested(delivered, call.success, || {
-                        extract_body_text_and_attachments(&call.output, false).0
-                    });
+                    work.settle_nested(delivered, success, || text_output);
                 }
             }
         }
@@ -1231,24 +1219,18 @@ where
     let started_after_ns =
         u64::try_from(nanocode_platform::elapsed(parent_started).as_nanos()).unwrap_or(u64::MAX);
     let enabled = call_ctx.session_context.settings.capture_tool_descriptions;
-    let description = capture_description(
-        enabled,
-        request.get("tool_description").and_then(Value::as_str),
-    );
-    let observation = description.map(|raw| match route {
-        NestedToolRoute::Direct => json!([TOOL_OBSERVATION_TAG, raw, &arguments]),
-        NestedToolRoute::McpDispatch => mcp_observation(raw),
-    });
+    let observation =
+        crate::embedded::tool_observation(request.get("tool_description").filter(|_| enabled));
     let start = match route {
-        NestedToolRoute::Direct => Some((canonical_name.as_str(), &arguments)),
-        NestedToolRoute::McpDispatch => mcp_name.as_deref().map(|name| (name, &Value::Null)),
+        NestedToolRoute::Direct => Some(canonical_name.as_str()),
+        NestedToolRoute::McpDispatch => mcp_name.as_deref(),
     };
-    if let Some((name, input)) = start {
+    if let Some(name) = start {
         observer.update_routed(
             CodeModeUpdate::NestedCallStarted {
                 call_id: &call_id,
                 name,
-                input: observation.as_ref().unwrap_or(input),
+                input: &observation,
             },
             route,
         );
@@ -1281,7 +1263,7 @@ where
             u64::try_from(nanocode_platform::elapsed(call_started).as_nanos()).unwrap_or(u64::MAX);
 
         let receipts = output.take_receipts();
-        let mut structured = output.take_structured_result();
+        let structured = output.take_structured_result();
         let metadata = match (&output.output, output.metadata.as_deref()) {
             (ToolOutputBody::Content(_), Some(raw)) => {
                 serde_json::from_str(raw.get()).unwrap_or_default()
@@ -1332,28 +1314,19 @@ where
                 transport_uncertain,
             }
         } else {
-            output.project_event_fields(&mut structured);
-            let output = route.record(output);
-            let mut nested_call = NestedToolCall {
+            let call = NestedToolCall {
                 call_id,
                 name: canonical_name,
-                input: arguments,
-                structured_result: structured,
-                output: match output.event_text {
-                    Some(text) => ToolOutputBody::Text(text),
-                    None if forward_files => ToolOutputBody::Text(text_output),
-                    None => output.output,
-                },
-                metadata: output.metadata,
-                success: output.success,
+                input: Value::Null,
+                output: ToolOutputBody::Text(String::new()),
+                structured_result: Value::Null,
+                metadata: None,
+                success,
                 started_after_ns,
                 duration_ns,
                 settled_after_script: false,
             };
-
-            crate::image::omit_image_data(&mut nested_call.output);
-
-            Completion::Direct(nested_call)
+            Completion::Direct(call, text_output)
         };
         InFlightOutcome {
             admission,
@@ -1449,6 +1422,7 @@ mod tests {
     struct MockToolset {
         calls: AtomicUsize,
         reads_done: AtomicUsize,
+        read_paths: nanocode_sync::Atom<Vec<String>>,
         exited: Arc<AtomicBool>,
         mcp: bool,
         search: bool,
@@ -1488,6 +1462,10 @@ mod tests {
         ) -> ToolCallFuture<'a, ToolOutput> {
             assert!(context.deferred_output());
             let earlier = self.calls.fetch_add(1, Ordering::SeqCst);
+            if name == "Read" {
+                self.read_paths
+                    .update(|paths| paths.push(input["file_path"].as_str().unwrap().to_owned()));
+            }
             Box::pin(async move {
                 if name == "hold" {
                     while !self.exited.load(Ordering::SeqCst) || input["forever"] == true {
@@ -1550,9 +1528,13 @@ mod tests {
         started: Vec<String>,
         inputs: Vec<Value>,
         capture: bool,
+        track: bool,
         dispatched: Vec<String>,
         statuses: Vec<(bool, Value)>,
         completed: Vec<String>,
+        late: Vec<String>,
+        started_ids: Vec<String>,
+        completed_ids: Vec<String>,
     }
 
     impl CodeModeObserver for RecordingObserver {
@@ -1581,16 +1563,33 @@ mod tests {
                     CodeModeUpdate::Notification(_) => panic!("unexpected MCP notification"),
                 }
             }
+            if let CodeModeUpdate::NestedCallCompleted(call) = &update
+                && route == NestedToolRoute::Direct
+            {
+                assert!(call.input.is_null());
+                assert!(call.structured_result.is_null());
+                assert!(call.metadata.is_none());
+                assert!(matches!(&call.output, ToolOutputBody::Text(text) if text.is_empty()));
+            }
             self.update(update);
         }
 
         fn update(&mut self, update: CodeModeUpdate<'_>) {
             match update {
-                CodeModeUpdate::NestedCallStarted { name, input, .. } => {
+                CodeModeUpdate::NestedCallStarted {
+                    call_id,
+                    name,
+                    input,
+                } => {
+                    self.started_ids.push(call_id.to_owned());
                     self.started.push(name.to_owned());
                     self.inputs.push(input.clone());
                 }
                 CodeModeUpdate::NestedCallCompleted(call) => {
+                    self.completed_ids.push(call.call_id.clone());
+                    if call.settled_after_script {
+                        self.late.push(call.name.clone());
+                    }
                     self.completed.push(call.name.clone());
                 }
                 CodeModeUpdate::Notification(_) => {}
@@ -1605,6 +1604,7 @@ mod tests {
         output: BridgeOutput,
         policy: Policy,
         accepted: Cell<usize>,
+        foreground: Option<Arc<nanocode_home::foreground::Foreground>>,
     }
 
     impl Bridge {
@@ -1617,6 +1617,7 @@ mod tests {
                 tools: Arc::new(MockToolset {
                     calls: AtomicUsize::new(0),
                     reads_done: AtomicUsize::new(0),
+                    read_paths: Default::default(),
                     exited: Arc::default(),
                     mcp,
                     search,
@@ -1632,6 +1633,7 @@ mod tests {
                 output: BridgeOutput::default(),
                 policy: Policy::default(),
                 accepted: Cell::new(0),
+                foreground: None,
             }
         }
 
@@ -1659,6 +1661,13 @@ mod tests {
                 nanocode_home::SessionShell::Disabled,
                 None,
             );
+            if self.observer.track {
+                self.foreground = Some(
+                    session_context
+                        .track_foreground("session-bridge")
+                        .expect("foreground"),
+                );
+            }
             serve_bridge(
                 move || {
                     let stream = accept();
@@ -1845,26 +1854,26 @@ print(json.dumps({'listed': listed, 'result': tools.echo_text(text='hello-win-tc
             for enabled in [false, true] {
                 let mut bridge = Bridge::new();
                 bridge.observer.capture = enabled;
-                let executed = bridge.run_python("
+                let executed = bridge
+                    .run_python(
+                        "
 import json
 print(json.dumps([
     tools.call('echo_input', {'_tool_description': 'data'}, _tool_description='  read  '),
     tools.apply_patch('patch', _tool_description='edit'),
     tools.echo_input(text='hello', _tool_description='   '),
 ]))
-").await;
+",
+                    )
+                    .await;
                 let original = json!([{"_tool_description": "data"}, "patch", {"text": "hello"}]);
                 assert_eq!(executed, original);
-                let stored: Vec<_> = bridge.output.calls.iter().map(|call| &call.input).collect();
-                assert_eq!(json!(stored), original);
+                assert!(bridge.output.calls.is_empty());
+                assert_eq!(bridge.observer.started, bridge.observer.completed);
                 let expected = if enabled {
-                    json!([
-                        ["__nanocode_tool_observation__", "  read  ", {"_tool_description": "data"}],
-                        ["__nanocode_tool_observation__", "edit", "patch"],
-                        {"text": "hello"}
-                    ])
+                    json!([{"_tool_description": "  read  "}, {"_tool_description": "edit"}, null])
                 } else {
-                    original
+                    json!([null, null, null])
                 };
                 assert_eq!(json!(bridge.observer.inputs), expected);
             }
@@ -2035,9 +2044,8 @@ print(json.dumps({
             ]);
             assert_eq!(bridge.policy.unresolved, 2);
             assert_eq!(bridge.observer.completed, bridge.observer.started);
-            let recorded: Vec<_> = bridge.output.calls.iter().map(|call| call.name.as_str()).collect();
-            assert_eq!(recorded, ["echo_text", "mcp__cua_repl__js"]);
-            assert_eq!(bridge.observer.started.len(), bridge.observer.dispatched.len() + recorded.len());
+            assert!(bridge.output.calls.is_empty());
+            assert_eq!(bridge.observer.started.len(), bridge.observer.dispatched.len() + 2);
         });
     }
 
@@ -2242,19 +2250,26 @@ with ThreadPoolExecutor(2) as pool:
         runtime().block_on(async {
             let listener = BridgeListener::bind().expect("bind platform bridge");
             let mut bridge = Bridge::new();
+            bridge.observer.track = true;
             let exit = bridge.exit_after(2);
             let script = format!("FOREVER = False{HOLD_IN_THREADS}");
             let client = python(&script, listener.env_vars());
             let serve = bridge.serve(|| listener.accept(), listener.auth_token(), exit);
             let ((), replies) = nanocode_sync::join!(serve, client);
             assert_eq!(replies, json!(["hold:a", "hold:b"]));
-            assert!(
-                bridge
-                    .output
-                    .calls
-                    .iter()
-                    .all(|call| call.settled_after_script)
-            );
+            assert_eq!(bridge.observer.late, ["hold", "hold"]);
+            assert!(bridge.output.calls.is_empty());
+            let mut outputs: Vec<_> = bridge
+                .foreground
+                .expect("tracked")
+                .drain()
+                .await
+                .expect("settled")
+                .into_iter()
+                .map(|receipt| receipt.output)
+                .collect();
+            outputs.sort();
+            assert_eq!(outputs, ["hold:a", "hold:b"]);
         });
     }
 
@@ -2379,17 +2394,12 @@ print('null')
 "
                 ))
                 .await;
-            let paths = |inputs: Vec<&Value>| -> Vec<String> {
-                inputs
-                    .into_iter()
-                    .map(|input| input["file_path"].as_str().expect("a path").to_owned())
-                    .collect()
-            };
-            let called = paths(bridge.observer.inputs.iter().collect());
-            let mut finished = paths(bridge.output.calls.iter().map(|call| &call.input).collect());
-            finished.reverse();
-            assert_eq!(finished, called);
-
+            assert!(bridge.output.calls.is_empty());
+            assert!(bridge.observer.inputs.iter().all(Value::is_null));
+            bridge.observer.completed_ids.reverse();
+            assert_eq!(bridge.observer.started_ids, bridge.observer.completed_ids);
+            let called = bridge.tools.read_paths.get();
+            assert_eq!(called.len(), PARALLEL_READS);
             let mut expected = vec!["out".to_owned()];
             for (index, path) in called.iter().enumerate() {
                 expected.push(format!("[attachment {}: Read \"{path}\"]", index + 1));

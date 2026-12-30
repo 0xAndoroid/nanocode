@@ -133,7 +133,15 @@ pub(crate) fn run_bash_with_environment<'call>(
                         Capture::new(stdout, max_stdout, &secrets),
                         Capture::new(stderr, max_stderr, &secrets),
                     );
-                    collect(context, &mut spawned.child, captures, output, tracked).await
+                    collect(
+                        context,
+                        &mut spawned.child,
+                        captures,
+                        output,
+                        tracked,
+                        session.is_none_or(crate::SessionEnvironment::allow_spill),
+                    )
+                    .await
                 }
                 #[cfg(unix)]
                 process::ProcessOutput::Streams { stdout, stderr } => {
@@ -141,7 +149,15 @@ pub(crate) fn run_bash_with_environment<'call>(
                         Capture::new(Some(stdout), max_stdout, &secrets),
                         Capture::new(Some(stderr), max_stderr, &secrets),
                     );
-                    collect(context, &mut spawned.child, captures, output, tracked).await
+                    collect(
+                        context,
+                        &mut spawned.child,
+                        captures,
+                        output,
+                        tracked,
+                        session.is_none_or(crate::SessionEnvironment::allow_spill),
+                    )
+                    .await
                 }
                 _ => Err(std::io::Error::other("foreground execution requires pipes")),
             }
@@ -235,11 +251,12 @@ async fn collect<O: Pipe, E: Pipe>(
     (mut stdout, mut stderr): (Capture<O>, Capture<E>),
     output: Option<&dyn OutputSink>,
     tracked: bool,
+    allow_spill: bool,
 ) -> std::io::Result<ForegroundOutput> {
     let mut spill = context
         .settings
         .tool_output_max_chars
-        .map(|limit| Preview::head(limit, context.temp_dir()));
+        .map(|limit| Preview::head(limit, context.temp_dir(), allow_spill));
     let mut out = vec![0; crate::output::READ_BUFFER_LENGTH];
     let mut err = vec![0; crate::output::READ_BUFFER_LENGTH];
     let mut code = None;

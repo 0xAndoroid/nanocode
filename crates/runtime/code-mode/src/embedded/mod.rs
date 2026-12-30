@@ -269,8 +269,9 @@ pub trait CodeModeHost: Send + Sync + 'static {
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
-            let execution = self.execute(source, context).await?;
-            for call in &execution.nested_calls {
+            let mut execution = self.execute(source, context).await?;
+            for mut call in execution.nested_calls.drain(..) {
+                call.retain_status();
                 observer.update_routed(
                     CodeModeUpdate::NestedCallStarted {
                         call_id: &call.call_id,
@@ -279,7 +280,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
                     },
                     call.route(),
                 );
-                observer.update(CodeModeUpdate::NestedCallCompleted(call));
+                observer.update_routed(CodeModeUpdate::NestedCallCompleted(&call), call.route());
             }
             Ok(execution)
         })
@@ -748,6 +749,17 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         (**self).end_session(session_id)
     }
+}
+
+pub(crate) fn tool_observation(description: Option<&Value>) -> Value {
+    const MAX_TOOL_DESCRIPTION_BYTES: usize = 512;
+    description
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_TOOL_DESCRIPTION_BYTES)
+        .map_or(
+            Value::Null,
+            |text| serde_json::json!({"_tool_description": text}),
+        )
 }
 
 pub fn nested_tool_input(

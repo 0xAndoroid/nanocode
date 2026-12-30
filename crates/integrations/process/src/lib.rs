@@ -671,6 +671,18 @@ impl ShellSessions {
                 }
             };
             let env_limit = self.context.bash_timeout_ms().map(Duration::from_millis);
+            let allow_spill = command
+                .session
+                .as_ref()
+                .is_none_or(SessionEnvironment::allow_spill);
+            let preview = match self.context.settings.tool_output_max_chars {
+                Some(limit) => Some(spill::Preview::head(
+                    limit,
+                    self.context.temp_dir(),
+                    allow_spill,
+                )),
+                None => preview.map(|preview| preview.with_spill(allow_spill)),
+            };
             let launch = Launch {
                 foreground: admission.map(Admission::owner),
                 context: Arc::clone(&self.context),
@@ -1114,10 +1126,7 @@ impl Session {
                 None => output_limit,
             },
         };
-        let preview = match context.settings.tool_output_max_chars {
-            Some(limit) => Some(spill::Preview::head(limit, context.temp_dir())),
-            None => launch.preview.take(),
-        };
+        let preview = launch.preview.take();
         let output = output::Capture::new(
             output_limit,
             output_bound,
@@ -2162,6 +2171,68 @@ mod wait_floor_tests {
             SessionShell::System(selection::default_shell_path().into()),
             Some(Arc::new(|_, _| Ok(()))),
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_output_truncates_without_saving_bash_or_read_spills() {
+        let scratch =
+            std::env::temp_dir().join(format!("nanocode-spill-{}", nanocode_platform::uuid_v4()));
+        std::fs::create_dir(&scratch).unwrap();
+        let context = Arc::new(SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings {
+                tool_output_max_chars: Some(4),
+                ..Default::default()
+            },
+            vec![("TMPDIR".into(), scratch.clone().into())],
+            SessionShell::System(selection::default_shell_path().into()),
+            Some(Arc::new(|_, _| Ok(()))),
+        ));
+        let session = SessionEnvironment::root("nested").with_deferred_output(true);
+        let (_, note) = SpillOutput::prepare_file_with_spill(
+            &context,
+            "123456789".into(),
+            0,
+            session.allow_spill(),
+        );
+        assert!(note.unwrap().contains("truncated and not saved"));
+        run_async(async {
+            let output = run_bash(
+                &context,
+                ForegroundCommand {
+                    workspace: &scratch,
+                    command: "printf 123456789",
+                    timeout: Duration::from_secs(10),
+                    max_stdout: 100,
+                    max_stderr: 100,
+                    session: Some(&session),
+                    output: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(output.truncated);
+            assert!(output.stdout.starts_with("1234"));
+            assert!(!output.stdout.contains("56789"));
+            assert!(output.stdout.contains("truncated and not saved"));
+            let sessions =
+                ShellSessions::with_environment(context, Arc::new(std::env::vars_os().collect()));
+            let command = ExecCommand::new(
+                "printf 123456789".to_owned(),
+                None,
+                None,
+                Some(false),
+                false,
+                Some(10_000),
+                None,
+            )
+            .with_session(session);
+            let result = sessions.execute(command, &scratch).await;
+            sessions.terminate_all().await;
+            assert_eq!(result.output, output.stdout);
+        });
+        std::fs::remove_dir(&scratch).expect("no output files");
     }
 
     #[cfg(unix)]

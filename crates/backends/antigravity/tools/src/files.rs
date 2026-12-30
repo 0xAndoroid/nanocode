@@ -165,11 +165,12 @@ pub(crate) async fn read_file(
     context: &nanocode_process_contracts::SessionContext,
     files: &dyn FileHost,
     file: &Path,
-    start: Option<i64>,
-    end: Option<i64>,
+    range: (Option<i64>, Option<i64>),
     offset: Option<i64>,
     detail: Option<&str>,
+    allow_spill: bool,
 ) -> Result<FileContent, String> {
+    let (start, end) = range;
     if let Some(start) = start
         && start < 1
     {
@@ -216,7 +217,12 @@ pub(crate) async fn read_file(
         return Err("Detail is only applicable to image files".into());
     }
     Ok(FileContent::Text(render_text(
-        context, &bytes, start, end, offset,
+        context,
+        &bytes,
+        start,
+        end,
+        offset,
+        allow_spill,
     )))
 }
 
@@ -226,6 +232,7 @@ fn render_text(
     start: Option<i64>,
     end: Option<i64>,
     offset: Option<i64>,
+    allow_spill: bool,
 ) -> String {
     if bytes.is_empty() {
         return "File is empty".to_owned();
@@ -250,8 +257,12 @@ fn render_text(
     }
     let skip = usize::try_from(offset.unwrap_or(0)).unwrap_or(0);
     #[cfg(not(target_family = "wasm"))]
-    let (mut rendered, spill) =
-        nanocode_process::SpillOutput::prepare_file(context, rendered, skip);
+    let (mut rendered, spill) = nanocode_process::SpillOutput::prepare_file_with_spill(
+        context,
+        rendered,
+        skip,
+        allow_spill,
+    );
     let size = rendered.len();
     let from = rendered.floor_char_boundary(skip);
     let to = rendered.floor_char_boundary(from + limit);

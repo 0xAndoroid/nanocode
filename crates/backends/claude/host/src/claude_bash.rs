@@ -1121,6 +1121,10 @@ impl BashExecutor for LocalBash {
         } else {
             self.workspace.clone()
         };
+        let allow_spill = request
+            .session
+            .as_ref()
+            .is_none_or(SessionEnvironment::allow_spill);
         let file = output_file(&session, &id, Arc::clone(&capped)).await;
         let (output, file, written) = match file {
             Some((path, file, written)) => (Some(path), Some(file), written),
@@ -1265,7 +1269,7 @@ impl BashExecutor for LocalBash {
                         }
                     }
                     return match result {
-                        Ok(result) => Ok(kept(&job, result).await),
+                        Ok(result) => Ok(kept(&job, result, allow_spill).await),
                         Err(error) => {
                             discard(&job);
                             Err(error)
@@ -1294,6 +1298,16 @@ impl BashExecutor for LocalBash {
                         output.truncate(end);
                         truncated = true;
                     }
+                    if truncated
+                        && !allow_spill
+                        && self
+                            .session_context
+                            .settings
+                            .tool_output_max_chars
+                            .is_some()
+                    {
+                        output.push_str("\n\nOutput truncated and not saved to disk.");
+                    }
                     let result = BashResult {
                         stdout: if output.is_empty() {
                             message
@@ -1304,7 +1318,7 @@ impl BashExecutor for LocalBash {
                         exit_code: TIMED_OUT_STATUS,
                         truncated,
                     };
-                    return Ok(kept(&job, result).await);
+                    return Ok(kept(&job, result, allow_spill).await);
                 }
                 Err(_) => {
                     let _ = arm.send(Duration::from_millis(DEFAULT_BACKGROUND_TIMEOUT_MS));
@@ -1357,7 +1371,18 @@ impl LocalBash {
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
-async fn kept(job: &Job, result: BashResult) -> BashExecution {
+async fn kept(job: &Job, result: BashResult, allow_spill: bool) -> BashExecution {
+    if !allow_spill {
+        if let Some(path) = &job.output {
+            job.written.wait().await;
+            if let Err(error) = nanocode_executor::fs::remove_file(path).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                nanocode_trace::warn!(%error, "could not remove foreground Bash output");
+            }
+        }
+        return BashExecution::Completed(result);
+    }
     if let Some(spill) = job.spill.get().cloned() {
         discard(job);
         return BashExecution::Spilled { result, spill };

@@ -305,15 +305,6 @@ impl NestedToolRoute {
         metadata
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn record(self, output: crate::ToolOutput) -> crate::ToolOutput {
-        let metadata = serde_json::json!(output.metadata);
-        if Self::from_metadata(Some(&metadata)) == self {
-            return output;
-        }
-        output.with_metadata(self.receipt(metadata))
-    }
-
     pub(crate) fn from_update(update: &Value) -> Self {
         if update.get("mcp_dispatch") == Some(&Value::Bool(true)) {
             Self::McpDispatch
@@ -364,6 +355,25 @@ pub struct NestedToolCall {
 }
 
 impl NestedToolCall {
+    pub fn retain_status(&mut self) {
+        let route = self.route();
+        self.input = Value::Null;
+        self.output = ToolOutputBody::Text(String::new());
+        self.metadata = (route == NestedToolRoute::McpDispatch).then(|| {
+            serde_json::value::to_raw_value(&route.receipt(Value::Null))
+                .expect("the fixed MCP route receipt is JSON")
+        });
+        self.structured_result = if route != NestedToolRoute::McpDispatch || self.success {
+            Value::Null
+        } else if self.structured_result["outcome_unknown"] == true {
+            serde_json::json!({"outcome_unknown": true})
+        } else if self.structured_result["outcome"] == "committed_result_unavailable" {
+            serde_json::json!({"outcome": "committed_result_unavailable"})
+        } else {
+            Value::Null
+        };
+    }
+
     #[must_use]
     pub fn route(&self) -> NestedToolRoute {
         NestedToolRoute::from_metadata(Some(&serde_json::json!(self.metadata)))

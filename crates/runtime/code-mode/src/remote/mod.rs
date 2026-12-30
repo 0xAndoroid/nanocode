@@ -838,7 +838,7 @@ impl RemoteCodeModeHost {
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
     ) -> Result<CodeModeExecution, CodeModeHostError> {
-        match &self.barrier {
+        let mut execution = match &self.barrier {
             Some(barrier) => {
                 self.transport
                     .request_after(operation, tools, observer, Arc::clone(barrier))
@@ -846,7 +846,9 @@ impl RemoteCodeModeHost {
             }
             None => self.transport.request(operation, tools, observer).await?,
         }
-        .ok_or_else(|| CodeModeHostError::new("remote runner omitted execution result"))
+        .ok_or_else(|| CodeModeHostError::new("remote runner omitted execution result"))?;
+        execution.nested_calls.clear();
+        Ok(execution)
     }
 }
 
@@ -1642,15 +1644,16 @@ pub fn execution_to_wire(value: CodeModeExecution) -> Value {
 }
 pub fn deliver_update(
     observer: &mut dyn CodeModeObserver,
-    value: Value,
+    mut value: Value,
 ) -> Result<(), CodeModeHostError> {
     if value.get("await_ms").is_some() {
         return Ok(());
     }
-    if let Some(call) = value.get("completed") {
-        let call: NestedToolCall = serde_json::from_value(call.clone())
+    if let Some(call) = value.get_mut("completed") {
+        let mut call: NestedToolCall = serde_json::from_value(call.take())
             .map_err(|error| CodeModeHostError::new(error.to_string()))?;
-        observer.update(CodeModeUpdate::NestedCallCompleted(&call));
+        call.retain_status();
+        observer.update_routed(CodeModeUpdate::NestedCallCompleted(&call), call.route());
     } else if let Some(notification) = value.get("notification") {
         let notification: CodeModeNotification = serde_json::from_value(notification.clone())
             .map_err(|error| CodeModeHostError::new(error.to_string()))?;
@@ -1662,13 +1665,25 @@ pub fn deliver_update(
         let name = value["name"]
             .as_str()
             .ok_or_else(|| CodeModeHostError::new("missing update name"))?;
+        let route = crate::embedded::NestedToolRoute::from_update(&value);
+        let input = &value["input"];
+        let description = if route == crate::embedded::NestedToolRoute::McpDispatch
+            || value["status_only"] == true
+        {
+            input.get("_tool_description")
+        } else if input.get(0).and_then(Value::as_str) == Some("__nanocode_tool_observation__") {
+            input.get(1)
+        } else {
+            None
+        };
+        let observation = crate::embedded::tool_observation(description);
         observer.update_routed(
             CodeModeUpdate::NestedCallStarted {
                 call_id,
                 name,
-                input: &value["input"],
+                input: &observation,
             },
-            crate::embedded::NestedToolRoute::from_update(&value),
+            route,
         );
     }
     Ok(())

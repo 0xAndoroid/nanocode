@@ -240,6 +240,7 @@ pub(in crate::cellcalls) fn run(
     ];
     for (origin, steps) in CASES {
         let effects = Arc::new(Effects::default());
+        let mut observer = super::DirectStatus::default();
         let value = super::execute(
             &client,
             &mut spawned,
@@ -247,6 +248,7 @@ pub(in crate::cellcalls) fn run(
             cell_context("pressure", origin),
             "callback-pressure",
             &effects,
+            &mut observer,
         )?;
         let hand = brain.take().ok_or("pressure hand never opened")?;
         let usage = (
@@ -264,16 +266,13 @@ pub(in crate::cellcalls) fn run(
                 "callback_handoff: {origin} effects={count} usage={usage:?}"
             ));
         }
-        if origin != "overlap"
-            && !matches!(value.nested_calls.as_slice(), [call]
-            if call.call_id == format!("{origin}/code-0") && call.name == DIRECT
-            && call.input == json!({"tag":"0","body":""})
-            && matches!(&call.output, ToolOutputBody::Text(text) if payload(text, "0", DIRECT_BYTES))
-            && call.structured_result.as_str().is_some_and(|text| payload(text, "0", DIRECT_BYTES)))
-        {
-            return Err(format!(
-                "callback_inline: {origin} did not restore the update"
-            ));
+        let id = format!("{origin}/code-0");
+        observer.check(
+            &value,
+            (origin != "overlap").then_some((id.as_str(), DIRECT)),
+        )?;
+        if !matches!(&value.output, ToolOutputBody::Text(text) if text == origin) {
+            return Err(format!("callback_inline: {origin} lost its cell output"));
         }
         if verbose {
             let _ = writeln!(

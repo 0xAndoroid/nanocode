@@ -231,7 +231,10 @@ impl ClaudeWorkspaceFiles {
             }
             Ok(match media {
                 Some(output) => output,
-                None if name == "Read" => match this.read(&input) {
+                None if name == "Read" => match this.read(
+                    &input,
+                    session.as_ref().is_none_or(SessionEnvironment::allow_spill),
+                ) {
                     Ok(text) => ToolOutput::text(text),
                     Err(error) => ToolOutput::error(error),
                 },
@@ -245,7 +248,6 @@ impl ClaudeWorkspaceFiles {
     fn execute_sync(&self, name: &str, input: &Value) -> Result<ToolOutput, String> {
         super::text_files::check(name, input)?;
         match name {
-            "Read" => self.read(input).map(ToolOutput::text),
             "Write" => self.write(input),
             "Edit" => self.edit(input),
             _ => Err(format!("unknown workspace tool: {name}")),
@@ -336,7 +338,7 @@ impl ClaudeWorkspaceFiles {
         fs::read_to_string(path).map_err(|e| format!("read: {e}"))
     }
 
-    fn read(&self, input: &Value) -> Result<String, String> {
+    fn read(&self, input: &Value, allow_spill: bool) -> Result<String, String> {
         if input.get("pages").is_some() {
             return Err("pages is only applicable to PDF files".into());
         }
@@ -344,12 +346,13 @@ impl ClaudeWorkspaceFiles {
         let (_, path) = self.file(file_path)?;
         let metadata = fs::metadata(&path).map_err(|e| format!("read: {e}"))?;
         let size = metadata.len();
-        let read = super::text_files::read_view(
+        let read = super::text_files::read_view_with_spill(
             file_path,
             size,
             input,
             self.read_token_budget,
             &self.context,
+            allow_spill,
             || {
                 let mut file = fs::File::open(&path).map_err(|e| format!("read: {e}"))?;
                 let mut last = [0u8];

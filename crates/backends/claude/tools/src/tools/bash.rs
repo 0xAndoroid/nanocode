@@ -261,7 +261,10 @@ impl<E: BashExecutor> ClaudeBash<E> {
                 "command must be nonblank and at most {MAX_COMMAND_BYTES} bytes"
             ));
         }
-        let nested = call_id.is_some_and(|id| id.contains("/code-"));
+        let nested = session
+            .as_ref()
+            .is_some_and(|session| !session.allow_spill())
+            || call_id.is_some_and(|id| id.contains("/code-"));
         if !background
             && nested
             && self.executor.has_background_jobs(session.as_ref())
@@ -424,10 +427,7 @@ fn with_cut_notice(stream: &str, text: &str, cut: bool, kept: Option<(&str, u64)
         Some((file, bytes)) => format!(
             "the command printed {bytes} bytes in all, stdout and stderr together, and {file} holds them"
         ),
-        None => {
-            "the rest was not kept, so send the command's output to a file and read it in parts"
-                .to_owned()
-        }
+        None => "output truncated and not saved to disk".to_owned(),
     };
     let line = if text.is_empty() || text.ends_with('\n') {
         ""

@@ -966,19 +966,9 @@ fn unattached_reads(execution: &CodeModeExecution) -> usize {
 
 async fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
     nanocode_image::prepare_output_images(&mut execution.output).await;
-    execution.prepare_nested_images().await;
     let unattached = unattached_reads(&execution);
-    let calls = execution
-        .nested_calls
-        .iter_mut()
-        .map(|call| {
-            let input = std::mem::take(&mut call.input);
-            let structured_result = std::mem::take(&mut call.structured_result);
-            nested_call(call, input, structured_result)
-        })
-        .collect();
     let mut code = serde_json::Map::new();
-    code.insert("calls".into(), Value::Array(calls));
+    code.insert("calls".into(), Value::Array(Vec::new()));
     code.insert(
         "origin_call_id".into(),
         execution
@@ -1273,6 +1263,63 @@ mod python_tool_tests {
     }
 
     #[test]
+    fn nested_bash_and_read_return_only_bounded_text_without_spill_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-deferred-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("input.txt");
+        std::fs::write(&path, "123456789private").unwrap();
+        let context = Arc::new(nanocode_home::SessionContext::new(
+            dir.clone(),
+            nanocode_home::SessionSettings {
+                tool_output_max_chars: Some(8),
+                ..Default::default()
+            },
+            vec![("TMPDIR".into(), dir.clone().into())],
+            nanocode_home::SessionShell::System(nanocode_home::shell::default_shell_path().into()),
+            Some(Arc::new(|_, _| Ok(()))),
+        ));
+        let native = crate::defaults::hand_tools(dir.clone(), Arc::clone(&context)).unwrap();
+        let host = crate::host_tools::host_tools(
+            dir.clone(),
+            Arc::new(DiskFiles),
+            Arc::new(nanocode_process::NativeForeground(Arc::clone(&context))),
+            Arc::clone(&context),
+        )
+        .unwrap();
+        test_runtime().block_on(async {
+            for tools in [native, host] {
+                let runtime =
+                    ToolRuntime::new_with_tools(&dir, Vec::new(), &tools, Arc::clone(&context));
+                let ctx = ToolContext::new("test", "session", "call/code-1", &[], 4096)
+                    .with_deferred_output();
+                for (name, input) in [
+                    ("Bash", json!({"command":"printf 123456789private"})),
+                    ("Read", json!({"file_path":path})),
+                ] {
+                    let mut result = runtime.execute_nested_tool(name, input, ctx).await;
+                    assert!(result.success, "{:?}", result.output);
+                    let structured = result.take_structured_result();
+                    if name == "Bash" {
+                        assert_eq!(structured["truncated"], true);
+                        assert!(structured["output_file"].is_null());
+                    }
+                    let ToolOutputBody::Text(text) = result.output else {
+                        panic!("expected text");
+                    };
+                    assert!(text.contains("1234"), "{text}");
+                    assert!(!text.contains("private"), "{text}");
+                    assert!(text.contains("truncated and not saved"), "{text}");
+                }
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_python_cell_labels_the_pdfs_and_pages_read_tools_return() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1402,9 +1449,12 @@ mod python_tool_tests {
                 json!({"cell": null, "output": output, "success": true, "nested_calls": calls}),
             )
             .expect("an execution");
-            test_runtime()
-                .block_on(code_reply(execution, "call"))
-                .content
+            let reply = test_runtime().block_on(code_reply(execution, "call"));
+            assert_eq!(
+                reply.metadata.unwrap()["_nanocode_code"]["calls"],
+                json!([])
+            );
+            reply.content
         };
         let ToolResultContent::Text(text) = reply(json!("done"), json!([pdf, image])) else {
             panic!("expected text");

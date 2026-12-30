@@ -854,36 +854,46 @@ fn orphaned(
     id: u64,
     replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
 ) -> HostFuture<'static, ()> {
-    Box::pin(recovered(client, id, replies).map(drop))
+    Box::pin(recovered(client, id, replies, None).map(drop))
 }
 
 fn resumed(
     client: &Arc<Client>,
     id: u64,
     replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
+    session: Option<String>,
 ) -> ResumedReply {
     let guard = Resumed {
         client: Arc::downgrade(client),
         epoch: client.epoch(),
         id,
     };
-    Box::pin(async move { recovered(guard.client.clone(), id, replies).await })
+    Box::pin(async move { recovered(guard.client.clone(), id, replies, session).await })
 }
 
 async fn recovered(
     client: Weak<Client>,
     id: u64,
     mut replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
+    session: Option<String>,
 ) -> Result<Option<Value>, CodeModeHostError> {
+    let mut received = ReceivedCalls::default();
     while let Some((inbound, from_hand)) = replies.recv().await {
         let result = match inbound {
             Inbound::Frame(Frame::Reply { result, .. }) => result,
             Inbound::RawReply { result, .. } => raw_to_remote_reply(result)?,
-            Inbound::Frame(Frame::Update { .. }) => continue,
+            Inbound::Frame(Frame::Update { update, .. }) => {
+                received.track_completion(&update["completed"]);
+                continue;
+            }
             _ => return Err(error("unexpected operation reply")),
         };
-        let result = executed(result)?;
+        let mut result = result;
+        if let Ok(Some(value)) = &mut result {
+            received.execution(value)?;
+        }
         if from_hand && let Some(client) = client.upgrade() {
+            client.discard_post_cell(session.as_deref(), &received);
             client.settle_reply_behind(id, &result, None);
         }
         return result.map_err(replied);
@@ -1229,6 +1239,10 @@ impl RemoteClient {
         let mut ids = Vec::with_capacity(pending.len());
         for request in pending {
             let id = request.id();
+            let session = match &request {
+                ResumingRequest::Origin { session_id, .. } => Some(session_id.clone()),
+                ResumingRequest::Id(_) => None,
+            };
             let (waiter, receiver) = waiter(None);
             if client.resumable {
                 client.register_recovery(request);
@@ -1245,7 +1259,7 @@ impl RemoteClient {
                     false,
                 ));
             }
-            replies.push((id, resumed(&client, id, receiver)));
+            replies.push((id, resumed(&client, id, receiver, session)));
         }
         let first = if client.resumable {
             Frame::Resume { pending: ids }
@@ -2122,6 +2136,19 @@ impl Client {
         }
     }
 
+    fn discard_post_cell(&self, session: Option<&str>, received: &ReceivedCalls) {
+        let Some(session) = session else { return };
+        if crate::sim::mutated(crate::sim::Mutation::BindsPostCell) {
+            return;
+        }
+        for id in &received.post_cell {
+            let key = (session.to_owned(), origin(id).to_owned());
+            if let Some(held) = self.callbacks.read(|book| book.receipts.get(&key).cloned()) {
+                held.update(|state| state.receipts.retain(|(nested, _)| nested != id));
+            }
+        }
+    }
+
     fn mark_truncated(&self, session_id: &str, origin: &str) {
         let key = (session_id.to_owned(), origin.to_owned());
         if let Some(held) = self.callbacks.read(|book| book.receipts.get(&key).cloned()) {
@@ -2142,15 +2169,8 @@ impl Client {
         {
             let state = held.update(std::mem::take);
             if execution.success && !execution.truncated && !state.truncated {
-                let binds_post_cell = crate::sim::mutated(crate::sim::Mutation::BindsPostCell);
-                for (nested_id, receipt) in state.receipts {
-                    let post_cell = execution
-                        .nested_calls
-                        .iter()
-                        .any(|call| call.call_id == nested_id && call.settled_after_script);
-                    if !post_cell || binds_post_cell {
-                        receipt.carried_by_in_turn(call_id, turn_id);
-                    }
+                for (_, receipt) in state.receipts {
+                    receipt.carried_by_in_turn(call_id, turn_id);
                 }
             }
         }
@@ -2927,6 +2947,7 @@ impl RemoteClient {
                         let result = match result {
                             Ok(Some(mut value)) => {
                                 received.execution(&mut value)?;
+                                client.discard_post_cell(session_id.as_deref(), &received);
                                 Ok(Some(value))
                             }
                             other => other,

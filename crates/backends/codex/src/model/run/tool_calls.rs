@@ -616,20 +616,21 @@ async fn execute_code_call(
     tool_span: &nanocode_trace::Span,
     recovered: Option<Option<CodeModeExecution>>,
 ) -> Result<Option<CodeModeExecution>> {
-    if let Some(recovered) = recovered {
-        for nested in recovered
-            .iter()
-            .flat_map(|execution| &execution.nested_calls)
+    if let Some(mut recovered) = recovered {
+        for mut nested in recovered
+            .iter_mut()
+            .flat_map(|execution| execution.nested_calls.drain(..))
         {
+            nested.retain_status();
             observer.update_routed(
                 CodeModeUpdate::NestedCallStarted {
                     call_id: &nested.call_id,
                     name: &nested.name,
-                    input: &nested.input,
+                    input: &Value::Null,
                 },
                 nested.route(),
             );
-            observer.update(CodeModeUpdate::NestedCallCompleted(nested));
+            observer.update_routed(CodeModeUpdate::NestedCallCompleted(&nested), nested.route());
         }
         return Ok(recovered);
     }
@@ -1572,26 +1573,8 @@ impl ModelRun {
                 unreachable!("native tool_search returned through Code Mode")
             }
         };
-        execution.prepare_nested_images().await;
-        let calls = execution
-            .nested_calls
-            .into_iter()
-            .map(|nested| {
-                let mut fields = serde_json::Map::new();
-                fields.insert("call_id".into(), nested.call_id.into());
-                fields.insert("name".into(), nested.name.into());
-                fields.insert("input".into(), nested.input);
-                fields.insert("output".into(), serde_json::json!(nested.output));
-                fields.insert("structured_result".into(), nested.structured_result);
-                fields.insert("metadata".into(), serde_json::json!(nested.metadata));
-                fields.insert("success".into(), nested.success.into());
-                fields.insert("started_after_ns".into(), nested.started_after_ns.into());
-                fields.insert("duration_ns".into(), nested.duration_ns.into());
-                Value::Object(fields)
-            })
-            .collect();
         let mut code = serde_json::Map::new();
-        code.insert("calls".into(), Value::Array(calls));
+        code.insert("calls".into(), Value::Array(Vec::new()));
         code.insert(
             "origin_call_id".into(),
             execution

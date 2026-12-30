@@ -7,8 +7,8 @@ use nanocode_code_mode::{
     ToolOutput, ToolOutputBody,
     contract::DEFAULT_TOOL_OUTPUT_TOKENS,
     embedded::{
-        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
-        NestedToolCall, OwnedToolContext,
+        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeUpdate, NestedToolCall,
+        OwnedToolContext,
     },
     remote::{RemoteClient, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, SentCalls},
 };
@@ -1099,12 +1099,6 @@ async fn waits_once(ledger: &Arc<Ledger>, scenario: WaitCarrier) -> Result<(), S
     Ok(())
 }
 
-struct QuietCellObserver;
-
-impl CodeModeObserver for QuietCellObserver {
-    fn update(&mut self, _: CodeModeUpdate<'_>) {}
-}
-
 #[derive(Default)]
 struct WaitTools {
     inner: Vec<Arc<dyn Tool>>,
@@ -1178,7 +1172,7 @@ impl RemoteLink for AgentWaitLink {
                             settled_after_script: self.scenario == WaitClaim::CodeModePostCell,
                         };
                         let mut sent = SentCalls::new();
-                        if self.scenario == WaitClaim::CodeModePostCell {
+                        {
                             let start = CodeModeUpdate::NestedCallStarted {
                                 call_id: &nested.call_id,
                                 name: &nested.name,
@@ -1190,19 +1184,7 @@ impl RemoteLink for AgentWaitLink {
                                 id: req_id,
                                 update: start_wire,
                             });
-                            let early = NestedToolCall {
-                                call_id: nested.call_id.clone(),
-                                name: nested.name.clone(),
-                                input: nested.input.clone(),
-                                output: ToolOutputBody::Text(body.clone()),
-                                structured_result: Value::Null,
-                                success,
-                                started_after_ns: 0,
-                                duration_ns: 0,
-                                metadata: None,
-                                settled_after_script: false,
-                            };
-                            let complete = CodeModeUpdate::NestedCallCompleted(&early);
+                            let complete = CodeModeUpdate::NestedCallCompleted(&nested);
                             let complete_wire = sent.update(&complete);
                             sent.sent(&complete);
                             let _ = self.to_client.send(RemoteFrame::Update {
@@ -1214,7 +1196,7 @@ impl RemoteLink for AgentWaitLink {
                             cell: None,
                             output: ToolOutputBody::Text(body),
                             success,
-                            nested_calls: vec![nested],
+                            nested_calls: Vec::new(),
                             notifications: Vec::new(),
                             truncated: self.scenario == WaitClaim::CodeModeTruncated,
                         };
@@ -1522,7 +1504,7 @@ impl Admitted {
             let context =
                 OwnedToolContext::new("sim", self.session, ADMITTED_EXEC, Arc::default(), 1000)
                     .with_turn_id(Some(Arc::from(ADMITTED_TURN)));
-            let mut observer = QuietCellObserver;
+            let mut observer = crate::cellcalls::DirectStatus::default();
             let execution = remote_host
                 .execute_with_local_tools(
                     &wait_arg,
@@ -1543,16 +1525,10 @@ impl Admitted {
                     "{scenario:?}: Code Mode cell did not report truncated=true"
                 ));
             }
-            if scenario == WaitClaim::CodeModePostCell
-                && !execution
-                    .nested_calls
-                    .iter()
-                    .any(|call| call.name == "wait_agent" && call.settled_after_script)
-            {
-                return Err(format!(
-                    "{scenario:?}: nested wait_agent did not settle after script ended"
-                ));
-            }
+            observer.check(
+                &execution,
+                Some((&format!("{ADMITTED_EXEC}/code-1"), "wait_agent")),
+            )?;
             return Ok(None);
         }
         let input =

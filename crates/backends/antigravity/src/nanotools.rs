@@ -748,7 +748,7 @@ async fn rendered(
     nanocode_image::prepare_output_images(&mut execution.output).await;
     let truncated = execution.truncated;
     let (body, parts) = body_parts(&execution.output);
-    let mask_images = mask_python_images(&parts, execution.nested_calls);
+    let mask_images = mask_python_images(&parts);
     let mut text = std::iter::once(body)
         .chain(
             execution
@@ -772,47 +772,13 @@ async fn rendered(
     }
 }
 
-fn mask_python_images(
-    parts: &[Part],
-    nested: Vec<nanocode_tool_host::embedded::NestedToolCall>,
-) -> bool {
-    let images = parts
+fn mask_python_images(parts: &[Part]) -> bool {
+    let mut images = parts
         .iter()
         .filter_map(|part| part.inline_data.as_ref())
         .filter(|inline| inline.mime_type.starts_with("image/"))
         .map(|inline| inline.data.as_str());
-    if !images
-        .clone()
-        .any(|data| data.len() <= crate::event_media::EVENT_INLINE_BYTES)
-    {
-        return false;
-    }
-    let calls = nested.into_iter().map(|call| {
-        let mut entry = json!({"metadata": call.metadata});
-        if let ToolOutputBody::Content(items) = call.output {
-            entry["output"] = Value::Array(
-                items
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        ToolOutputContent::InputImage { image_url, .. } => {
-                            let mut image = json!({"type": "input_image"});
-                            image["image_url"] = Value::String(image_url);
-                            Some(image)
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-            );
-        }
-        entry
-    });
-    let mut metadata = json!({"_nanocode_code": {}});
-    metadata["_nanocode_code"]["calls"] = Value::Array(calls.collect());
-    preview::mask_event_images(
-        nanocode_tool_host::code_mode::PYTHON_TOOL_NAME,
-        Some(&metadata),
-        images,
-    )
+    images.any(|data| data.len() <= crate::event_media::EVENT_INLINE_BYTES)
 }
 
 pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {

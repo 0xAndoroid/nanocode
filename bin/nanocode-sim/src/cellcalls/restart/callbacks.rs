@@ -19,7 +19,7 @@ use nanocode_code_mode::{
 use nanocode_sync::{Signal, Slot, mpsc};
 use serde_json::json;
 
-use super::super::{Clock, cell_context, spin_remote};
+use super::super::{Clock, DirectStatus, cell_context, spin_remote};
 use super::{Link, ORIGINAL, REPLACEMENT, catalog, poll, resume};
 
 const SEQUENTIAL: u64 = 1025;
@@ -164,13 +164,15 @@ fn execute(
     context: OwnedToolContext,
     source: &str,
     effects: &Arc<Effects>,
+    observer: &mut DirectStatus,
 ) -> Result<CodeModeExecution, String> {
     let host = client.clone().into_host(Vec::new());
     let tools = [MCP_DISPATCH_TOOL, DIRECT]
         .into_iter()
         .map(|name| Probe::tool(name, effects, Some(client), hold_code9))
         .collect();
-    let mut execute = host.execute_with_local_tools(source, context.as_context(), tools, None);
+    let mut execute =
+        host.execute_with_local_tools(source, context.as_context(), tools, Some(observer));
     spin_remote(
         &mut execute,
         spawned,
@@ -196,6 +198,7 @@ pub(in crate::cellcalls) fn round_trip(
         cell_context("callback", "cell"),
         "callback-probe",
         &effects,
+        &mut DirectStatus::default(),
     )?;
     if effects.started.load(Ordering::SeqCst) != SEQUENTIAL + DIRECT_CALLS {
         return Err("callback_limit: sequential calls did not run exactly once".into());
@@ -464,7 +467,9 @@ pub(in crate::cellcalls) fn check() -> Result<(), String> {
     client.adopt(&context("cell"), tools());
     let host = client.clone().into_host(Vec::new());
     let ctx = cell_context("session", "cell");
-    let mut execute = host.execute_with_local_tools("probe", ctx.as_context(), tools(), None);
+    let mut observer = DirectStatus::default();
+    let mut execute =
+        host.execute_with_local_tools("probe", ctx.as_context(), tools(), Some(&mut observer));
     if poll(execute.as_mut()).is_ready() {
         return Err("callback origin never opened".into());
     }
@@ -504,6 +509,10 @@ pub(in crate::cellcalls) fn check() -> Result<(), String> {
     answers(&mut h.sent, [(3, None)])?;
     h.send(RemoteFrame::Update {
         id: request,
+        update: json!({"call_id":"cell/code-3","name":DIRECT,"input":{"payload":3}}),
+    })?;
+    h.send(RemoteFrame::Update {
+        id: request,
         update: json!({"completed":{"call_id":"cell/code-3","name":DIRECT,"input":{"payload":3},"output":"probe payload","metadata":null,"success":true,"started_after_ns":1,"duration_ns":3}}),
     })?;
     h.send(RemoteFrame::Reply {
@@ -522,9 +531,10 @@ pub(in crate::cellcalls) fn check() -> Result<(), String> {
     let std::task::Poll::Ready(Ok(value)) = poll(execute.as_mut()) else {
         return Err("callback cell did not settle after an unkeyed reply".into());
     };
-    let nested = value.nested_calls.first().map(|call| &call.output);
-    if !matches!(nested, Some(ToolOutputBody::Text(text)) if text=="probe payload") {
-        return Err("unkeyed reply erased a delivering origin's inline result".into());
+    drop(execute);
+    observer.check(&value, Some(("cell/code-3", DIRECT)))?;
+    if !matches!(&value.output, ToolOutputBody::Text(text) if text == "done") {
+        return Err("unkeyed reply erased the cell output".into());
     }
     effects.release.fire();
     h.drive()?;

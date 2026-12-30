@@ -145,7 +145,8 @@ impl Tool for AgyTool {
         Box::pin(async move {
             let args: Value = input.decode_json()?;
             let session = context.session_id();
-            let environment = SessionEnvironment::new(session, context.root_session_id());
+            let environment = SessionEnvironment::new(session, context.root_session_id())
+                .with_deferred_output(context.deferred_output());
             #[cfg(not(target_family = "wasm"))]
             let environment =
                 if self.name == "run_command" && self.engine.tracks_foreground(session) {

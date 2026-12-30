@@ -159,6 +159,7 @@ impl JobHandler {
                 .with_output_unit(output_unit)
                 .with_output_token_budget(context.output_token_budget())
                 .from_caller(context.session_id());
+                let command = super::shell::for_call(command, context);
                 let result = self.sessions.execute(command, &self.workspace).await;
                 Ok(self.report(
                     &result,

@@ -115,7 +115,7 @@ struct HostFileTool {
 }
 
 impl HostFileTool {
-    async fn run(&self, input: &Value, budget: usize) -> Result<String, String> {
+    async fn run(&self, input: &Value, budget: usize, allow_spill: bool) -> Result<String, String> {
         text_files::check(&self.name, input)?;
         let file_path = input
             .get("file_path")
@@ -135,18 +135,20 @@ impl HostFileTool {
                     return Err("detail is only applicable to image files".into());
                 }
                 let content = self.existing(&path).await?;
-                text_files::read(
+                text_files::read_view_with_spill(
                     file_path,
                     content.len() as u64,
                     input,
                     budget,
                     &self.context,
+                    allow_spill,
                     || {
                         Ok(content
                             .split('\n')
                             .map(|line| Ok(line.trim_end_matches('\r').to_owned())))
                     },
                 )
+                .map(|(text, _)| text)
             }
             "Write" => {
                 let content = input
@@ -323,7 +325,14 @@ impl Tool for HostFileTool {
                 return Ok(media.unwrap_or_else(ToolOutput::error));
             }
             Ok(
-                match self.run(&input, context.output_token_budget()).await {
+                match self
+                    .run(
+                        &input,
+                        context.output_token_budget(),
+                        !context.deferred_output(),
+                    )
+                    .await
+                {
                     Ok(text) => ToolOutput::text(text),
                     Err(error) => ToolOutput::error(error),
                 },

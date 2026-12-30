@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use nanocode_sync::Atom;
 use serde::{Deserialize, Serialize};
@@ -575,7 +571,7 @@ impl SentCalls {
                 {
                     json!({"call_id":call_id,"name":name,"asked":true})
                 } else {
-                    json!({"call_id":call_id,"name":name,"input":input})
+                    json!({"call_id":call_id,"name":name,"input":input,"status_only":true})
                 }
             }
             CodeModeUpdate::NestedCallCompleted(call) => json!({"completed":self.call(call)}),
@@ -723,8 +719,9 @@ impl SentCalls {
 
 #[derive(Default)]
 pub struct ReceivedCalls {
-    started: HashMap<String, Value>,
-    completed: HashMap<String, Value>,
+    started: HashSet<String>,
+    completed: HashSet<String>,
+    pub(super) post_cell: HashSet<String>,
     answers: Option<(Arc<Answers>, String)>,
 }
 
@@ -797,14 +794,23 @@ impl ReceivedCalls {
         }
         if !fields.contains_key("input") {
             let id = call_id(fields);
-            let input = self.started.remove(&id).ok_or_else(|| {
-                error(format!(
+            if !self.started.remove(&id) {
+                return Err(error(format!(
                     "nested call {id} omits an input that no start update carried"
-                ))
-            })?;
-            fields.insert("input".into(), input);
+                )));
+            }
+            fields.insert("input".into(), Value::Null);
         }
         expand_result(fields)
+    }
+
+    pub(super) fn track_completion(&mut self, call: &Value) {
+        if let Some(id) = call["call_id"].as_str() {
+            if call["settled_after_script"] == true {
+                self.post_cell.insert(id.to_owned());
+            }
+            self.completed.insert(id.to_owned());
+        }
     }
 
     pub fn deliver<'o>(
@@ -817,17 +823,9 @@ impl ReceivedCalls {
         }
         if let Some(call) = update.get_mut("completed") {
             self.expand(call)?;
+            self.track_completion(call);
             if let Some(observer) = observer {
-                let call = serde_json::from_value::<NestedToolCall>(update["completed"].clone())
-                    .map_err(error)?;
-                observer.update(CodeModeUpdate::NestedCallCompleted(&call));
-            }
-            if let Some(Value::Object(fields)) = update
-                .as_object_mut()
-                .and_then(|update| update.remove("completed"))
-            {
-                self.completed
-                    .insert(call_id(&fields), Value::Object(fields));
+                super::deliver_update(observer, update)?;
             }
             return Ok(());
         }
@@ -855,21 +853,11 @@ impl ReceivedCalls {
             })?;
             fields.insert("input".into(), Arc::unwrap_or_clone(input));
         }
-        let name = update["name"]
-            .as_str()
-            .ok_or_else(|| error("missing update name"))?;
-        if let Some(observer) = observer {
-            observer.update_routed(
-                CodeModeUpdate::NestedCallStarted {
-                    call_id: &call_id,
-                    name,
-                    input: &update["input"],
-                },
-                crate::embedded::NestedToolRoute::from_update(&update),
-            );
+        if update.get("input").is_some() {
+            self.started.insert(call_id);
         }
-        if let Some(input) = update.get_mut("input") {
-            self.started.insert(call_id, input.take());
+        if let Some(observer) = observer {
+            super::deliver_update(observer, update)?;
         }
         Ok(())
     }
@@ -878,26 +866,89 @@ impl ReceivedCalls {
         let Some(Value::Array(calls)) = execution.get_mut("nested_calls") else {
             return Ok(());
         };
-        for call in calls {
-            if call.get("delivered").and_then(Value::as_bool) == Some(true) {
-                let id = call.as_object().map(call_id).unwrap_or_default();
-                let settled_after_script = call
-                    .get("settled_after_script")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let mut completed = self.completed.remove(&id).ok_or_else(|| {
-                    error(format!(
-                        "remote reply references nested call {id}, which no update carried"
-                    ))
-                })?;
-                if settled_after_script && let Some(fields) = completed.as_object_mut() {
-                    fields.insert("settled_after_script".into(), Value::Bool(true));
-                }
-                *call = completed;
-            } else {
-                self.expand(call)?;
+        for call in calls.drain(..) {
+            let id = call.as_object().map(call_id).unwrap_or_default();
+            if call["delivered"] == true && !self.completed.remove(&id) {
+                return Err(error(format!(
+                    "remote reply references nested call {id}, which no update carried"
+                )));
+            }
+            if call["settled_after_script"] == true {
+                self.post_cell.insert(id);
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_descriptions_stay_separate_from_legacy_arguments() {
+        struct Starts(Vec<Value>);
+        impl CodeModeObserver for Starts {
+            fn update(&mut self, update: CodeModeUpdate<'_>) {
+                if let CodeModeUpdate::NestedCallStarted { input, .. } = update {
+                    self.0.push(input.clone());
+                }
+            }
+        }
+        let mut observer = Starts(Vec::new());
+        let description = json!({"_tool_description":"read"});
+        let current = SentCalls::default().update(&CodeModeUpdate::NestedCallStarted {
+            call_id: "id",
+            name: "Read",
+            input: &description,
+        });
+        let legacy = json!({"call_id":"id", "name":"Read", "input":["__nanocode_tool_observation__","read",{"path":"private"}]});
+        for frame in [current, legacy] {
+            super::super::deliver_update(&mut observer, frame).unwrap();
+        }
+        assert_eq!(observer.0, [description.clone(), description]);
+    }
+
+    #[test]
+    fn legacy_remote_nested_payloads_do_not_reach_observers_or_replies() {
+        #[derive(Default)]
+        struct Status(Vec<String>);
+        impl CodeModeObserver for Status {
+            fn update(&mut self, update: CodeModeUpdate<'_>) {
+                match update {
+                    CodeModeUpdate::NestedCallStarted { input, call_id, .. } => {
+                        assert!(input.is_null());
+                        self.0.push(call_id.into());
+                    }
+                    CodeModeUpdate::NestedCallCompleted(call) => {
+                        assert!(call.input.is_null());
+                        assert!(call.structured_result.is_null());
+                        assert!(call.metadata.is_none());
+                        assert!(
+                            matches!(&call.output, ToolOutputBody::Text(text) if text.is_empty())
+                        );
+                        self.0.push(call.call_id.clone());
+                    }
+                    CodeModeUpdate::Notification(_) => panic!("unexpected notification"),
+                }
+            }
+        }
+        let mut calls = ReceivedCalls::default();
+        let mut observer = Status::default();
+        let start = json!({"name":"Read", "call_id":"id", "input":{"file_path":"private", "_tool_description":"forged"}});
+        calls.deliver(Some(&mut observer), start.clone()).unwrap();
+        let completed = json!({
+            "call_id":"id", "name":"Read", "input":start["input"], "success":true,
+            "output":"private", "structured_result":{"data":"private"}, "metadata":{"private":true},
+            "duration_ns":1, "started_after_ns":0, "settled_after_script":true
+        });
+        calls
+            .deliver(Some(&mut observer), json!({"completed":completed}))
+            .unwrap();
+        let mut execution = json!({"output":"public", "nested_calls":[completed,{"delivered":true,"call_id":"id"}]});
+        calls.execution(&mut execution).unwrap();
+        assert_eq!(observer.0, ["id", "id"]);
+        assert!(calls.post_cell.contains("id"));
+        assert_eq!(execution, json!({"output":"public", "nested_calls":[]}));
     }
 }

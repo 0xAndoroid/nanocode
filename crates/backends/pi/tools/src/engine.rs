@@ -58,8 +58,14 @@ impl Engine {
     ) -> Result<ToolRunOutput, String> {
         match name {
             "read" => {
-                match crate::read::run(&self.context, self.files.as_ref(), &self.workspace, args)
-                    .await?
+                match crate::read::run_with_spill(
+                    &self.context,
+                    self.files.as_ref(),
+                    &self.workspace,
+                    args,
+                    environment.is_none_or(SessionEnvironment::allow_spill),
+                )
+                .await?
                 {
                     ReadOutput::Text(text) => Ok(ToolRunOutput::Text(text)),
                     ReadOutput::Image {

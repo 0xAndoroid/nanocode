@@ -88,6 +88,26 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
     context: &nanocode_home::SessionContext,
     open: impl FnOnce() -> Result<I, String>,
 ) -> Result<(String, bool), String> {
+    read_view_with_spill(
+        file_path,
+        size,
+        input,
+        read_token_budget,
+        context,
+        true,
+        open,
+    )
+}
+
+pub fn read_view_with_spill<I: Iterator<Item = Result<String, String>>>(
+    file_path: &str,
+    size: u64,
+    input: &Value,
+    read_token_budget: usize,
+    context: &nanocode_home::SessionContext,
+    allow_spill: bool,
+    open: impl FnOnce() -> Result<I, String>,
+) -> Result<(String, bool), String> {
     let offset = input
         .get("offset")
         .map_or(Some(1), |value| {
@@ -244,7 +264,8 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         )
     };
     #[cfg(not(target_family = "wasm"))]
-    let (mut out, spill) = nanocode_process::SpillOutput::prepare_file(context, out, 0);
+    let (mut out, spill) =
+        nanocode_process::SpillOutput::prepare_file_with_spill(context, out, 0, allow_spill);
     #[cfg(target_family = "wasm")]
     let mut out = out;
     let max_bytes = context

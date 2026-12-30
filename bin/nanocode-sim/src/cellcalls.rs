@@ -1092,6 +1092,65 @@ impl CodeModeHost for Severed {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct DirectStatus {
+    started: Vec<(String, String)>,
+    completed: Vec<(String, String)>,
+    invalid: bool,
+}
+
+impl CodeModeObserver for DirectStatus {
+    fn update(&mut self, update: CodeModeUpdate<'_>) {
+        match update {
+            CodeModeUpdate::NestedCallStarted {
+                call_id,
+                name,
+                input,
+            } => {
+                self.invalid |= !input.is_null();
+                self.started.push((call_id.to_owned(), name.to_owned()));
+            }
+            CodeModeUpdate::NestedCallCompleted(call) => {
+                self.invalid |= !call.success
+                    || !call.input.is_null()
+                    || call.metadata.is_some()
+                    || !call.structured_result.is_null()
+                    || !matches!(&call.output, ToolOutputBody::Text(text) if text.is_empty());
+                self.completed
+                    .push((call.call_id.clone(), call.name.clone()));
+            }
+            CodeModeUpdate::Notification(_) => (),
+        }
+    }
+}
+
+impl DirectStatus {
+    pub(crate) fn check(
+        &self,
+        execution: &CodeModeExecution,
+        expected: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        let expected = expected
+            .into_iter()
+            .map(|(id, name)| (id.to_owned(), name.to_owned()))
+            .collect::<Vec<_>>();
+        if self.invalid
+            || !execution.nested_calls.is_empty()
+            || self.started != expected
+            || self.completed != expected
+        {
+            return Err(format!(
+                "expected only live status for {expected:?}, got starts {:?}, completions {:?}, invalid={}, retained={}",
+                self.started,
+                self.completed,
+                self.invalid,
+                execution.nested_calls.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Counted(u64);
 
 impl CodeModeObserver for Counted {

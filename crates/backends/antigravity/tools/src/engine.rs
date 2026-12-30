@@ -539,7 +539,9 @@ impl Engine {
         {
             Outcome::Output(body) => {
                 let full = with_header(created, now(), &body);
-                let (text, event) = self.finish_output(&session, name, step, full).await;
+                let (text, event) = self
+                    .finish_output(&session, name, step, full, environment.allow_spill())
+                    .await;
                 return Ok((RunOutput::Text(text), event));
             }
             Outcome::Image { mime, bytes } => {
@@ -567,6 +569,7 @@ impl Engine {
         tool: &str,
         step: u128,
         full: String,
+        allow_spill: bool,
     ) -> (String, Option<String>) {
         if tool == "read_file"
             || full.len() <= TRUNCATE_LIMIT
@@ -574,6 +577,12 @@ impl Engine {
                 && self.inner.context.settings.tool_output_max_chars.is_some())
         {
             return (full, None);
+        }
+        if !allow_spill {
+            return (
+                crate::format::truncate(&full, None) + "\nOutput truncated and not saved to disk.",
+                None,
+            );
         }
         let file = session.step_file(step);
         let preview = match self.inner.files.write(&file, &full).await {
@@ -607,10 +616,10 @@ impl Engine {
                     .inner
                     .workspace
                     .join(text(args, "Path").unwrap_or_default()),
-                integer(args, "StartLine"),
-                integer(args, "EndLine"),
+                (integer(args, "StartLine"), integer(args, "EndLine")),
                 integer(args, "ByteOffset"),
                 text(args, "Detail"),
+                environment.is_none_or(SessionEnvironment::allow_spill),
             )
             .await
             .map(|content| match content {
@@ -798,7 +807,13 @@ impl Engine {
                 return Err(error);
             }
             let (preview, _) = self
-                .finish_output(session, "run_command", step, output)
+                .finish_output(
+                    session,
+                    "run_command",
+                    step,
+                    output,
+                    environment.is_none_or(SessionEnvironment::allow_spill),
+                )
                 .await;
             return Err(format!("{error}\n{preview}"));
         }

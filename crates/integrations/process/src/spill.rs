@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const NOT_SAVED: &str = "Output truncated and not saved to disk.";
+
 struct SpillFile {
     file: File,
     path: PathBuf,
@@ -52,6 +54,8 @@ pub(super) struct Preview {
     mode: Mode,
     spill: Option<io::Result<SpillFile>>,
     notified: bool,
+    allow_spill: bool,
+    truncated: bool,
 }
 
 enum Mode {
@@ -77,8 +81,8 @@ impl Preview {
         Self::new(Mode::Bytes { limit, cut: None }, directory)
     }
 
-    pub(super) const fn head(remaining: usize, directory: PathBuf) -> Self {
-        Self::new(Mode::Head { remaining, sent: 0 }, directory)
+    pub(super) const fn head(remaining: usize, directory: PathBuf, allow_spill: bool) -> Self {
+        Self::new(Mode::Head { remaining, sent: 0 }, directory).with_spill(allow_spill)
     }
 
     pub(super) const fn tail(bytes: usize, lines: usize, directory: PathBuf) -> Self {
@@ -101,7 +105,14 @@ impl Preview {
             mode,
             spill: None,
             notified: false,
+            allow_spill: true,
+            truncated: false,
         }
+    }
+
+    pub(super) const fn with_spill(mut self, allow_spill: bool) -> Self {
+        self.allow_spill = allow_spill;
+        self
     }
 
     fn start_spill(directory: &Path, previous: &str) -> io::Result<SpillFile> {
@@ -135,9 +146,10 @@ impl Preview {
                 saved @ Spill::Saved { .. } => (saved.to_string(), spill.ok()),
                 failed @ Spill::Failed(_) => (failed.to_string(), None),
             },
-            None => (String::new(), None),
+            None => (NOT_SAVED.to_owned(), None),
         };
-        *self = Self::bytes(limit, std::mem::take(&mut self.directory));
+        *self =
+            Self::bytes(limit, std::mem::take(&mut self.directory)).with_spill(self.allow_spill);
         Some(Unpublished {
             output: SpilledOutput { cut, note },
             file,
@@ -166,7 +178,7 @@ impl Preview {
                 if !finished {
                     return String::new();
                 }
-                if self.spill.is_none() {
+                if !self.truncated {
                     return std::mem::take(&mut self.text);
                 }
                 let mut start = self.text.len();
@@ -211,7 +223,7 @@ impl Preview {
                 return output;
             }
         };
-        if self.spill.is_some() && !self.notified {
+        if self.truncated && !self.notified {
             self.notified = true;
             text.push_str("\n\n");
             self.note(&mut text);
@@ -222,6 +234,8 @@ impl Preview {
     fn note(&mut self, text: &mut String) {
         if let Some(spill) = &mut self.spill {
             text.push_str(&Self::record(spill).to_string());
+        } else {
+            text.push_str(NOT_SAVED);
         }
     }
 
@@ -251,7 +265,11 @@ impl Preview {
         if let (Some(spill), Some(output)) = (&mut self.spill, output) {
             output.spilled(Self::record(spill));
         }
-        (self.text, self.spill.is_some())
+        if self.truncated && !self.allow_spill {
+            self.text.push_str("\n\n");
+            self.text.push_str(NOT_SAVED);
+        }
+        (self.text, self.truncated)
     }
 }
 
@@ -299,7 +317,7 @@ impl CaptureText for Preview {
                         *current_line = 0;
                     }
                 }
-                if self.spill.is_none()
+                if !self.truncated
                     && *total_lines <= *lines
                     && self.text.len() + text.len() <= *bytes
                 {
@@ -309,17 +327,20 @@ impl CaptureText for Preview {
                 text
             }
         };
-        let spill = self
-            .spill
-            .get_or_insert_with(|| Self::start_spill(&self.directory, &self.text));
+        self.truncated = true;
+        if self.allow_spill {
+            let spill = self
+                .spill
+                .get_or_insert_with(|| Self::start_spill(&self.directory, &self.text));
+            if let Ok(active) = spill
+                && let Err(error) = active.file.write_all(overflow.as_bytes())
+            {
+                *spill = Err(error);
+                self.notified = false;
+            }
+        }
         if matches!(self.mode, Mode::Bytes { .. }) {
             self.text = String::new();
-        }
-        if let Ok(active) = spill
-            && let Err(error) = active.file.write_all(overflow.as_bytes())
-        {
-            *spill = Err(error);
-            self.notified = false;
         }
         if let Mode::Tail { bytes, .. } = self.mode {
             self.text.push_str(text);
@@ -342,7 +363,7 @@ impl SpillOutput {
     #[must_use]
     pub fn new(context: &crate::SessionContext, limit: usize, secrets: &Redactor) -> Self {
         Self {
-            preview: Preview::head(limit, context.temp_dir()),
+            preview: Preview::head(limit, context.temp_dir(), true),
             secrets: secrets.clone(),
         }
     }
@@ -350,13 +371,26 @@ impl SpillOutput {
     #[must_use]
     pub fn prepare_file(
         context: &crate::SessionContext,
+        text: String,
+        offset: usize,
+    ) -> (String, Option<String>) {
+        Self::prepare_file_with_spill(context, text, offset, true)
+    }
+
+    #[must_use]
+    pub fn prepare_file_with_spill(
+        context: &crate::SessionContext,
         mut text: String,
         offset: usize,
+        allow_spill: bool,
     ) -> (String, Option<String>) {
         let Some(limit) = context.settings.tool_output_max_chars else {
             return (text, None);
         };
         super::output_redactor(context, &[]).text(&mut text);
+        if !allow_spill && text.len().saturating_sub(offset) > limit {
+            return (text, Some(NOT_SAVED.to_owned()));
+        }
         let note = (offset == 0 && text.len() > limit).then(|| {
             Preview::record(&mut Preview::start_spill(&context.temp_dir(), &text)).to_string()
         });
