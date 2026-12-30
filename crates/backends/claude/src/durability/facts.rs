@@ -689,6 +689,9 @@ impl ClaudeFacts {
     }
 
     pub(crate) async fn seed(&self, checkpoint: Box<serde_json::value::RawValue>) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::FactsForkSeedSkipped) {
+            return Ok(());
+        }
         self.run(move |owner| {
             Box::pin(async move {
                 let mut folded = owner.taken().await?;
@@ -705,6 +708,7 @@ impl ClaudeFacts {
                             .commit_batch(&*owner.log, seed, Some(turn))
                             .await
                             .map_err(store_error)?;
+                        owner.log.seal_initial().await.map_err(store_error)?;
                     }
                 }
                 owner.folded = Some(folded);

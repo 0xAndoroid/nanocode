@@ -1817,6 +1817,163 @@ fn race(seed: u64, writer: Writer, store: Store) -> Checked<u64> {
     Ok(4)
 }
 
+struct PostCompactNote {
+    note: &'static str,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl nanocode::claude::ClaudeToolHooks for PostCompactNote {
+    fn handles_lifecycle(&self, event: &nanocode::claude::ClaudeLifecycleEvent) -> bool {
+        matches!(
+            event,
+            nanocode::claude::ClaudeLifecycleEvent::PostCompact { .. }
+        )
+    }
+
+    fn lifecycle<'a>(
+        &'a self,
+        _invocation: &'a nanocode::claude::ClaudeLifecycleInvocation,
+    ) -> nanocode::claude::ClaudeHookFuture<
+        'a,
+        Result<nanocode::claude::ClaudeLifecycleOutcome, String>,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let note = self.note.to_owned();
+        Box::pin(async move {
+            Ok(nanocode::claude::ClaudeLifecycleOutcome {
+                additional_context: vec![note],
+                ..Default::default()
+            })
+        })
+    }
+
+    fn before<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: &'a Value,
+        _invocation: &'a nanocode::claude::ClaudeToolInvocation,
+    ) -> nanocode::claude::ClaudeHookFuture<'a, Result<nanocode::claude::ClaudeToolDecision, String>>
+    {
+        Box::pin(async { Ok(nanocode::claude::ClaudeToolDecision::Allow) })
+    }
+}
+
+fn post_compact_hook_reopen_and_rewind(seed: u64) -> Checked<u64> {
+    let failed_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failed_hook: Arc<dyn nanocode::claude::ClaudeToolHooks> = Arc::new(PostCompactNote {
+        note: "@@hook@@ post-compact note",
+        calls: Arc::clone(&failed_calls),
+    });
+    run(seed, "post_compact_hook failed install".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        let medium = run.medium(Store::Gates, true);
+        run.act("fenced install", async {
+            let session = stage::open_with_hook(
+                &wire,
+                &medium,
+                sonnet(),
+                true,
+                Some(Arc::clone(&failed_hook)),
+            )
+            .await?;
+            session.turn("p0", "").await?;
+            let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
+            let rival = stage::facts(medium.gates()?).log(stage::SESSION);
+            rival
+                .claim()
+                .await
+                .map_err(|error| format!("rival claim: {error}"))?;
+            wire.summary.open();
+            receipt(&ticket, "unresolved").await?;
+            let calls = failed_calls.load(std::sync::atomic::Ordering::SeqCst);
+            require(calls == 0, || {
+                format!("PostCompact fired {calls} time(s) despite failed compaction install")
+            })?;
+            Ok(())
+        })
+    })?;
+    let hook: Arc<dyn nanocode::claude::ClaudeToolHooks> = Arc::new(PostCompactNote {
+        note: "@@hook@@ post-compact note",
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let run_case = |reopen: bool| {
+        run(seed, format!("post_compact_hook reopen={reopen}"), |run| {
+            let wire = Wire::new(seed.is_multiple_of(2));
+            let medium = run.medium(Store::Gates, true);
+            run.act("compact beside p1", async {
+                let session =
+                    stage::open_with_hook(&wire, &medium, sonnet(), true, Some(Arc::clone(&hook)))
+                        .await?;
+                session.turn("p0", "").await?;
+                let ticket = beside(&session, &wire, true).await?.ok_or("no ticket")?;
+                session.turn("p1", RELEASE).await?;
+                receipt(&ticket, "installed").await?;
+                if !reopen {
+                    session.turn("p2", "").await?;
+                    session.close().await?;
+                }
+                Ok(())
+            })?;
+            if reopen {
+                run.act("reopen after install", async {
+                    let session = stage::open_with_hook(
+                        &wire,
+                        &medium,
+                        sonnet(),
+                        false,
+                        Some(Arc::clone(&hook)),
+                    )
+                    .await?;
+                    session.turn("p2", "").await?;
+                    session.close().await
+                })?;
+            }
+            let last = wire.last(false)?;
+            if reopen {
+                let gates = medium.gates()?;
+                let dropped = run
+                    .act("rewind p1", async { Ok(rewound(gates, "p1").await) })?
+                    .map_err(|error| format!("rewind p1 after PostCompact hook: {error:?}"))?;
+                require(dropped == vec!["p1".to_owned(), "p2".to_owned()], || {
+                    format!("rewind p1 dropped {dropped:?}, expected [p1, p2]")
+                })?;
+                let wire_after = Wire::new(seed.is_multiple_of(2));
+                run.act("turn after rewind", async {
+                    let session = stage::open_with_hook(
+                        &wire_after,
+                        &medium,
+                        sonnet(),
+                        false,
+                        Some(Arc::clone(&hook)),
+                    )
+                    .await?;
+                    session.turn("p3", "").await?;
+                    session.close().await
+                })?;
+                let after = history(&wire_after.last(false)?)?;
+                require(after == ["sum", "hook", "p3"], || {
+                    format!(
+                        "after rewinding p1 with PostCompact hook: {after:?}, expected [sum, hook, p3]"
+                    )
+                })?;
+            }
+            Ok(last)
+        })
+    };
+    let (live, reopened) = (run_case(false)?, run_case(true)?);
+    let live_hist = history(&live)?;
+    let reopened_hist = history(&reopened)?;
+    require(live_hist == ["sum", "hook", "p1", "re-p1", "p2"], || {
+        format!("post_compact_hook live history: {live_hist:?}")
+    })?;
+    require(
+        reopened_hist == ["sum", "hook", "p1", "re-p1", "p2"],
+        || format!("post_compact_hook reopened history: {reopened_hist:?}"),
+    )?;
+    same("post_compact_hook reopened against live", &live, &reopened)?;
+    Ok(4)
+}
+
 fn finished_beside(seed: u64) -> Checked<u64> {
     run(seed, "finished beside an install".to_owned(), |run| {
         let wire = Wire::new(seed.is_multiple_of(2));
@@ -2680,7 +2837,7 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 70] = [
+    let cases: [(&str, Checked<u64>); 71] = [
         ("reopened boundary", reopened_boundary(seed)),
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
@@ -2751,6 +2908,10 @@ pub(crate) fn run_checks(
         (
             "developer notice in an unloaded history",
             bounded_developer_notice(seed),
+        ),
+        (
+            "post-compact hook reopen and rewind",
+            post_compact_hook_reopen_and_rewind(seed),
         ),
         (
             "race with a turn's end",

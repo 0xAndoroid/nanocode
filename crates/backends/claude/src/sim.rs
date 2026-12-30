@@ -62,6 +62,7 @@ pub enum Mutation {
     SplicedPromptDropped,
     MaxTokensKeepsThinking,
     FactsForkInMemory,
+    FactsForkSeedSkipped,
     FactsDeferredChildInMemory,
     FactsAdmittedStale,
     FactsForkOverHistory,
@@ -223,6 +224,8 @@ pub enum Mutation {
     FallbackRetriesRefusingModel,
     WordsBeforeToolsSkipped,
     SummarySkipsFallback,
+    StoredNoticesIgnored,
+    PostCompactContextDropped,
 }
 
 type Loan = (

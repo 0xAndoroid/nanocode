@@ -499,7 +499,6 @@ fn word_at(text: &str) -> Option<usize> {
 
 const WORDS_KNOWN: u32 = 1 << 16;
 const PAGED_MARK: u32 = 1 << 17;
-const STORED_MARK: u32 = 1 << 18;
 const HAS_OUTPUT_MARK: u32 = 1 << 19;
 const SYNTHETIC_USER_KNOWN: u32 = 1 << 20;
 const SYNTHETIC_USER: u32 = 1 << 21;
@@ -1564,24 +1563,13 @@ impl Entry {
     }
 
     fn swap_stored(&self, content: &Arc<Content>, stored: Stored) -> bool {
-        self.mark(STORED_MARK);
         let hot = self.ensure_hot();
         let previous = hot
             .content
             .compare_and_swap(content, Some(Arc::new(Content::Stored(Box::new(stored)))));
-        let swapped = previous
+        previous
             .as_ref()
-            .is_some_and(|previous| Arc::ptr_eq(previous, content));
-        if !swapped
-            && self
-                .content()
-                .as_deref()
-                .and_then(Content::stored)
-                .is_none()
-        {
-            self.marks.fetch_and(!STORED_MARK, Ordering::AcqRel);
-        }
-        swapped
+            .is_some_and(|previous| Arc::ptr_eq(previous, content))
     }
 
     fn typed(&self) -> Arc<Message> {
@@ -1916,7 +1904,9 @@ impl HistoryMessage {
     pub(super) fn mentions(&self, text: &str) -> bool {
         if let Some(at) = word_at(text) {
             if at == NOTICE_AT {
-                if self.0.marks.load(Ordering::Acquire) & STORED_MARK != 0 {
+                if crate::sim::mutated(crate::sim::Mutation::StoredNoticesIgnored)
+                    && self.is_stored()
+                {
                     return false;
                 }
                 if self.is_cleared() {
@@ -4490,7 +4480,7 @@ impl HistoryMessage {
             hot: SwapOption::new(Some(Arc::clone(&hot))),
             external: SwapOption::empty(),
             flags: AtomicU32::new(flags),
-            marks: AtomicU32::new(words | STORED_MARK | synthetic_marks),
+            marks: AtomicU32::new(words | synthetic_marks),
         };
         if let Some(res) = hot.results.get() {
             entry.record_results_meta(res);

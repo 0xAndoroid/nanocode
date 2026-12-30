@@ -1352,6 +1352,17 @@ fn persistent_recipe(
                 )
                 .with_lineage(lineage);
                 record.provider.clone_from(&spec.options.provider);
+                if store.facts_only()
+                    && spec.model.family() == HarnessFamily::Claude
+                    && !crate::gate_log::sim::mutated(
+                        crate::gate_log::sim::Mutation::InitialThinkingDropped,
+                    )
+                {
+                    record.initial = Some(crate::durability::InitialSettings {
+                        thinking: spec.thinking,
+                        service_tier: nanocode_agent_core::ServiceTier::Standard,
+                    });
+                }
                 spec.durable_state =
                     Some(store.prepare_session(record).await.map_err(catalog_error)?);
             }

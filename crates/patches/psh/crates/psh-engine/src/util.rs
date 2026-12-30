@@ -1012,6 +1012,25 @@ impl UtilCtx<'_> {
         self.vp.umask.unwrap_or_else(|| self.vp.host().umask())
     }
 
+    pub fn process_is_alive(&self, pid: std::num::NonZeroU32) -> bool {
+        let id = pid.get();
+        if let Some(job) = self.vp.jobs.borrow().visible_process(id) {
+            return job.status().is_none();
+        }
+        if let Some(job) = &self.vp.last_bg
+            && job.pid() == id
+        {
+            return job.status().is_none();
+        }
+        let Ok(pid) = i32::try_from(id) else {
+            return false;
+        };
+        match self.vp.host().kill(pid, 0) {
+            Ok(()) => true,
+            Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+        }
+    }
+
     /// Completes after `duration` (cancellable: dropping it stops the wait).
     pub async fn sleep(&self, duration: Duration) {
         self.vp.host().sleep(duration).await;
