@@ -753,15 +753,18 @@ pub(super) fn summarize_locked<'a>(
             && !outcome.additional_context.is_empty()
             && !crate::sim::mutated(crate::sim::Mutation::PostCompactContextDropped)
         {
-            let after_summary = usize::from(context.summary.is_empty());
+            let at = if unfinished_server_turn_start(&context.messages).is_some()
+                || crate::sim::mutated(crate::sim::Mutation::PostCompactContextBeforeRetained)
+            {
+                usize::from(context.summary.is_empty())
+            } else {
+                context.messages.len()
+            };
             let messages = outcome
                 .additional_context
                 .drain(..)
                 .map(|text| Message::text(Role::User, text).into());
-            context
-                .messages
-                .vec_mut()
-                .splice(after_summary..after_summary, messages);
+            context.messages.vec_mut().splice(at..at, messages);
         }
         context.active_context_tokens = packed_tokens(
             cursor.template.system.as_ref(),

@@ -2993,6 +2993,96 @@ fn check_post_compact_server_wire(captured: &[CapturedRequest]) -> Result<(), St
     Ok(())
 }
 
+fn check_post_compact_kept_turn(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_post_compact_kept_turn", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let summary = json!({
+                "type": "compaction", "content": "A summary", "signature": "summary-signature",
+            });
+            let mut replies = [
+                ("msg_old_1", "First answer.", 600),
+                ("msg_old_2", "Second answer.", 600),
+                ("msg_kept", "Kept answer.", 18_500),
+            ]
+            .into_iter()
+            .map(|(id, text, tokens)| ScriptedReply::Sse {
+                status: 200,
+                body: sse_text(id, MODEL_OPUS, text, tokens, 32),
+            })
+            .collect::<Vec<_>>();
+            replies.extend([
+                ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_compaction_blocks("msg_compact", "compaction", 18_600, &[summary]),
+                },
+                ScriptedReply::Sse {
+                    status: 200,
+                    body: sse_text("msg_next", MODEL_OPUS, "Next answer.", 600, 32),
+                },
+            ]);
+            let transport = MockTransport::scripted(&clock, replies);
+            let (agent, _) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+            )
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .tool_hooks(Arc::new(CompactHook::default()))
+            .build()
+            .map_err(|err| err.to_string())?;
+            for prompt in [
+                "First prompt.",
+                "Second prompt.",
+                "Kept prompt.",
+                "Next prompt.",
+            ] {
+                run_prompt(&agent, PromptRequest::new(prompt)).await?;
+            }
+            check_post_compact_kept_wire(&transport.captured())
+        }
+    })
+}
+
+fn check_post_compact_kept_wire(captured: &[CapturedRequest]) -> Result<(), String> {
+    let [_, _, _, _, next] = captured else {
+        return Err(format!(
+            "expected five retained-turn requests, got {}",
+            captured.len()
+        ));
+    };
+    let next = parse_wire(&next.body, "first request after retained-turn compaction")?;
+    let blocks = next["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .collect::<Vec<_>>();
+    let summary = blocks
+        .iter()
+        .position(|block| block["type"] == "compaction");
+    let text = |value: &str| blocks.iter().position(|block| block["text"] == value);
+    let positions = [
+        summary,
+        text("Kept prompt."),
+        text("Kept answer."),
+        text(POST_COMPACT_CONTEXT),
+        text("Next prompt."),
+    ];
+    if !matches!(
+        positions,
+        [Some(summary), Some(prompt), Some(answer), Some(context), Some(next)]
+            if summary < prompt && prompt < answer && answer < context && context < next
+    ) {
+        return Err(format!(
+            "expected summary, retained prompt and answer, PostCompact context, then next prompt; \
+             positions: {positions:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn check_manual_compaction_instructions(seed: u64) -> Result<(), String> {
     let clock = Clock::new();
     run_sync(seed, "claude_manual_compaction_instructions", &clock, {
@@ -3101,8 +3191,9 @@ pub fn run(
 ) -> Result<(), String> {
     check_manual_compaction_instructions(seed)?;
     check_post_compact_server_turn(seed)?;
-    stats.claude_checks += 2;
-    stats.compactions += 2;
+    check_post_compact_kept_turn(seed)?;
+    stats.claude_checks += 3;
+    stats.compactions += 3;
     check_direct_fallback_wire(seed)?;
     check_folded_cache_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;

@@ -46,6 +46,7 @@ pub enum PromptCacheMutation {
     ClaudeCompactionRewritesCachedMedia,
     ClaudeCompactionDropsInstructions,
     ClaudePostCompactContextDropped,
+    ClaudePostCompactContextBeforeRetained,
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeSubscriptionDropsDefaultOneHourCache,
@@ -134,6 +135,7 @@ impl PromptCacheMutation {
         Self::ClaudeCompactionRewritesCachedMedia,
         Self::ClaudeCompactionDropsInstructions,
         Self::ClaudePostCompactContextDropped,
+        Self::ClaudePostCompactContextBeforeRetained,
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
@@ -234,6 +236,9 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
             Self::ClaudeCompactionDropsInstructions => "claude_compaction_drops_instructions",
             Self::ClaudePostCompactContextDropped => "claude_post_compact_context_dropped",
+            Self::ClaudePostCompactContextBeforeRetained => {
+                "claude_post_compact_context_before_retained"
+            }
             Self::ClaudeToolSchemaKeysUncanonicalized => "claude_tool_schema_keys_uncanonicalized",
             Self::ClaudeBlobImageSizeUsesUrlLen => "claude_blob_image_size_uses_url_len",
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
@@ -451,6 +456,11 @@ impl PromptCacheMutation {
             Self::ClaudePostCompactContextDropped => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::PostCompactContextDropped,
+                );
+            }
+            Self::ClaudePostCompactContextBeforeRetained => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::PostCompactContextBeforeRetained,
                 );
             }
             Self::ClaudeToolSchemaKeysUncanonicalized => {
