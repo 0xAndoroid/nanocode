@@ -38,6 +38,9 @@ pub enum PlanError {
         provider: QuotaHarness,
         status: u16,
     },
+    Transport {
+        provider: QuotaHarness,
+    },
     Other(host::Error),
 }
 
@@ -64,6 +67,9 @@ impl std::fmt::Display for PlanError {
             ),
             Self::Http { provider, status } => {
                 write!(f, "{provider:?} quota endpoint returned HTTP {status}")
+            }
+            Self::Transport { provider } => {
+                write!(f, "{provider:?} quota request failed")
             }
             Self::Other(error) => error.fmt(f),
         }
@@ -206,11 +212,7 @@ pub(crate) async fn fetch_codex_quota(
     if let Some(account_id) = snapshot.account_id() {
         request = request.header("ChatGPT-Account-ID", account_id);
     }
-    let response = request
-        .send()
-        .await
-        .map(nanocode_http::decode_flate_response)
-        .map_err(|_| "Codex quota request failed")?;
+    let response = quota_send(QuotaHarness::Codex, request).await?;
     let body = usage_body(QuotaHarness::Codex, response).await?;
     let payload = usage_json("Codex", &body)?;
     let now_secs = nanocode_platform::unix_millis() / 1000;
@@ -285,20 +287,29 @@ pub(crate) async fn fetch_claude_held_with(
     claude_usage(name, request).await
 }
 
+async fn quota_send(
+    provider: QuotaHarness,
+    request: nanocode_http::RequestBuilder,
+) -> std::result::Result<nanocode_http::Response, PlanError> {
+    request
+        .send()
+        .await
+        .map(nanocode_http::decode_flate_response)
+        .map_err(|_| PlanError::Transport { provider })
+}
+
 async fn claude_usage(
     account: &str,
     request: nanocode_http::RequestBuilder,
 ) -> std::result::Result<ClaudeQuotaEvidence, PlanError> {
-    let response = request
-        .timeout(QUOTA_TIMEOUT)
-        .header(
+    let response = quota_send(
+        QuotaHarness::Claude,
+        request.timeout(QUOTA_TIMEOUT).header(
             nanocode_http::header::USER_AGENT,
             concat!("nanocode/", env!("CARGO_PKG_VERSION")),
-        )
-        .send()
-        .await
-        .map(nanocode_http::decode_flate_response)
-        .map_err(|_| "Claude quota request failed")?;
+        ),
+    )
+    .await?;
     let body = usage_body(QuotaHarness::Claude, response).await?;
     Ok(parse_claude_usage_quota_with_evidence(&body, account)?)
 }
@@ -317,7 +328,7 @@ async fn usage_body(
     response
         .text()
         .await
-        .map_err(|_| PlanError::Other(format!("{provider:?} quota response read failed").into()))
+        .map_err(|_| PlanError::Transport { provider })
 }
 
 fn usage_json(provider: &str, body: &str) -> Result<Value> {
@@ -878,6 +889,54 @@ mod tests {
         let claude = parse_claude_usage_quota(&json!({"five_hour":{"utilization":1}}), "work");
         assert_eq!(claude.buckets[0].remaining_fraction, Some(0.99));
         assert_eq!(claude.buckets[0].status.as_deref(), Some("allowed"));
+    }
+
+    #[test]
+    fn quota_transport_errors_are_typed() {
+        use std::io::Write as _;
+
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                nanocode::codex::transport::install_default_rustls_crypto_provider();
+                let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let closed_url = format!("http://{}/usage", closed.local_addr().unwrap());
+                drop(closed);
+                let error =
+                    quota_send(QuotaHarness::Codex, nanocode_http::client().get(closed_url))
+                        .await
+                        .unwrap_err();
+                assert!(matches!(
+                    error,
+                    PlanError::Transport {
+                        provider: QuotaHarness::Codex
+                    }
+                ));
+
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}/usage", listener.local_addr().unwrap());
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort"
+                    )
+                    .unwrap();
+                });
+                let response = quota_send(QuotaHarness::Codex, nanocode_http::client().get(url))
+                    .await
+                    .unwrap();
+                let error = usage_body(QuotaHarness::Codex, response).await.unwrap_err();
+                assert!(matches!(
+                    error,
+                    PlanError::Transport {
+                        provider: QuotaHarness::Codex
+                    }
+                ));
+                server.join().unwrap();
+            });
     }
 
     #[test]
