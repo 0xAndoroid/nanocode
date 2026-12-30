@@ -16,6 +16,9 @@ A 503 with an explicit retry veto can produce this payload fragment.
   Other kinds include `cancelled`, `interrupted`, `execution_policy` and
   `uncertain`. A replay with only an error string reports `unknown`. Some Pi
   failures also retain only an error string. Future kinds decode as `unknown`.
+- The Freehand spend cap reports `execution_policy`. Its payload adds `spend_cap`
+  with `reached` (`exceeded` or `unpriced`) and `cap_usd`. An exceeded cap also
+  reports `spent_usd` and `next_step_usd`, the last step's cost.
 - `usage_limit` means the account has exhausted its allowance, quota, credits
   or spend limit. Codex reports this for `usage_limit_reached`, `insufficient_quota`,
   `credit_balance_exhausted` and the spend-limit codes. Other providers may

@@ -64,13 +64,15 @@ nanocode-backend-codex = { workspace = true, optional = true }
 
 [target.'cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))'.dependencies]
 nanocode-backend-antigravity = { workspace = true, optional = true }
+nanocode-backend-freehand = { workspace = true, optional = true }
 nanocode-backend-pi = { workspace = true, optional = true }
 
 [features]
-default = ["antigravity", "code-mode", "codex", "local-cells", "cua", "log-query", "pi", "subagents"]
+default = ["antigravity", "code-mode", "codex", "local-cells", "cua", "freehand", "log-query", "pi", "subagents"]
 log-query = ["dep:nanocode-log-query-runtime"]
 antigravity = ["dep:nanocode-backend-antigravity"]
 codex = ["dep:nanocode-backend-codex", "dep:nanocode-backend-codex-client"]
+freehand = ["dep:nanocode-backend-freehand"]
 pi = ["dep:nanocode-backend-pi"]
 subagents-lite = ["nanocode-agent/full", "dep:nanocode-subagents"]
 subagents = ["subagents-lite", "nanocode-subagents?/board"]

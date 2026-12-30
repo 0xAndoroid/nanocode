@@ -1143,6 +1143,14 @@ default_table='
 1 canary_prompt_cache_pi_short_retention_emits_long_cache canary:8 --scenario prompt_cache --mutation pi_short_retention_emits_long_cache
 1 canary_prompt_cache_pi_subscription_uses_top_level_instructions canary:8 --scenario prompt_cache --mutation pi_subscription_uses_top_level_instructions
 1 canary_prompt_cache_pi_openai_function_call_omits_status canary:8 --scenario prompt_cache --mutation pi_openai_function_call_omits_status
+2 freehand pass --scenario freehand
+1 freehand_twice pass --scenario freehand --twice
+1 canary_freehand_transcript_edit_dropped canary:16 --scenario freehand --mutation transcript_edit_dropped
+1 canary_freehand_transcript_edit_unrecorded canary:16 --scenario freehand --mutation transcript_edit_unrecorded
+1 canary_freehand_rejected_edit_kept canary:16 --scenario freehand --mutation rejected_edit_kept
+1 canary_freehand_spend_cap_ignored canary:16 --scenario freehand --mutation spend_cap_ignored
+1 canary_freehand_status_line_omitted canary:16 --scenario freehand --mutation status_line_omitted
+1 canary_freehand_open_call_unsettled canary:16 --scenario freehand --mutation open_call_unsettled
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped
