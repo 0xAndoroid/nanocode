@@ -127,6 +127,7 @@ impl ModelRun {
         };
         let CompactionOutcome {
             item,
+            context,
             status,
             usage,
             server_reasoning_included,
@@ -154,6 +155,7 @@ impl ModelRun {
         session
             .conversation
             .install_pre_turn_compaction(item, session.factory.profile().prefix());
+        session.conversation.append(context);
         super::facts::fact_compaction(
             self.execution_steps.as_ref(),
             logical_turn,
@@ -506,17 +508,14 @@ impl ModelRun {
         session: &mut ModelSessionState,
         task: &Prompt,
         cancel: &mut nanocode_sync::oneshot::Receiver<CancelKind>,
+        fork_snapshots: &watch::Sender<Option<ModelCheckpoint>>,
     ) -> Result<Option<CancelKind>> {
         let compacted = {
             let compaction = self.maybe_compact(
                 self.stats.model_calls,
-                &mut session.conversation,
-                &session.factory,
-                CompactionContext {
-                    snapshot: session.context.snapshot(),
-                    phase: CompactionPhase::PreTurn,
-                    has_subagents: session.tools.contains("spawn_agent"),
-                },
+                session,
+                fork_snapshots,
+                CompactionPhase::PreTurn,
             );
             let mut compaction = std::pin::pin!(compaction);
             nanocode_sync::select! {
@@ -721,7 +720,7 @@ impl ModelRun {
         match phase {
             ExecutionPhase::PrepareTurn => {
                 match self
-                    .prepare_follow_on_turn(&mut session, &task, cancel)
+                    .prepare_follow_on_turn(&mut session, &task, cancel, fork_snapshots)
                     .await
                 {
                     Ok(None) => {}
@@ -1231,13 +1230,9 @@ impl ModelRun {
                     session.conversation.clear_delta();
                     self.maybe_compact(
                         call_index,
-                        &mut session.conversation,
-                        &session.factory,
-                        CompactionContext {
-                            snapshot: session.context.snapshot(),
-                            phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
-                        },
+                        session,
+                        fork_snapshots,
+                        CompactionPhase::MidTurn,
                     )
                     .await?;
                     continue;
@@ -1262,13 +1257,9 @@ impl ModelRun {
                     session.conversation.clear_delta();
                     self.maybe_compact(
                         call_index,
-                        &mut session.conversation,
-                        &session.factory,
-                        CompactionContext {
-                            snapshot: session.context.snapshot(),
-                            phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
-                        },
+                        session,
+                        fork_snapshots,
+                        CompactionPhase::MidTurn,
                     )
                     .await?;
                     continue;
@@ -1454,13 +1445,9 @@ impl ModelRun {
             }
             self.maybe_compact(
                 call_index,
-                &mut session.conversation,
-                &session.factory,
-                CompactionContext {
-                    snapshot: session.context.snapshot(),
-                    phase: CompactionPhase::MidTurn,
-                    has_subagents: session.tools.contains("spawn_agent"),
-                },
+                session,
+                fork_snapshots,
+                CompactionPhase::MidTurn,
             )
             .await?;
         }

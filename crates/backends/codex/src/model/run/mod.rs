@@ -56,7 +56,7 @@ use super::{
     ModelCallFailed, ModelCallStarted, ModelCallTiming, RunError, RunStarted, RunStats, RunSteered,
     ToolCallArguments, ToolCallEvent, ToolNotificationEvent, ToolResultEvent, WarmupCompleted,
     WarmupFailed, WarmupStarted,
-    context::{ContextBaseline, ContextSnapshot, ContextState},
+    context::{ContextBaseline, ContextState},
     display_endpoint, elapsed_ns,
     input::{
         BudgetPhase, context_notice, custom_tool_notification, custom_tool_output,
@@ -128,6 +128,7 @@ pub(crate) struct ModelRun {
     pending_developer_messages: Vec<ResponseItem>,
     execution_steps: Option<ExecutionSteps>,
     before_compaction: Option<Arc<dyn crate::execution::BeforeCompaction>>,
+    after_compaction: Option<Arc<dyn crate::execution::AfterCompaction>>,
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
     finish_check: bool,
@@ -414,6 +415,7 @@ impl ModelRun {
             pending_developer_messages: Vec::new(),
             execution_steps: None,
             before_compaction: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: None,
             finish_check: false,
@@ -506,6 +508,7 @@ impl ModelRun {
             pending_developer_messages: Vec::new(),
             execution_steps: None,
             before_compaction: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: None,
             finish_check: false,
@@ -534,6 +537,13 @@ impl ModelRun {
         hook: Option<Arc<dyn crate::execution::BeforeCompaction>>,
     ) {
         self.before_compaction = hook;
+    }
+
+    pub(crate) fn set_after_compaction(
+        &mut self,
+        hook: Option<Arc<dyn crate::execution::AfterCompaction>>,
+    ) {
+        self.after_compaction = hook;
     }
 
     pub(crate) fn set_images(&mut self, images: ImageHistory) {

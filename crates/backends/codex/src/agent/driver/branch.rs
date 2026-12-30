@@ -19,6 +19,7 @@ pub(in crate::agent) struct BranchSpawner {
     pub(in crate::agent) prompt_cache_key_mode: PromptCacheKeyMode,
     pub(in crate::agent) shared_prompt_cache: Option<SharedPromptCache>,
     pub(in crate::agent) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
+    pub(in crate::agent) after_compaction: Option<Arc<dyn execution::AfterCompaction>>,
     pub(in crate::agent) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
     pub(in crate::agent) deadline: Option<crate::Deadline>,
     pub(in crate::agent) images: ImageHistory,
@@ -88,6 +89,7 @@ impl BranchSpawner {
             shared_prompt_cache: self.shared_prompt_cache.clone(),
 
             before_compaction: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: self.deadline,
             images: self.images.clone(),
@@ -521,6 +523,7 @@ impl BranchSpawner {
             shared_prompt_cache: self.shared_prompt_cache.clone(),
 
             before_compaction: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: self.deadline,
             images: self.images.clone(),

@@ -74,6 +74,8 @@ pub enum PromptCacheMutation {
     CodexNestedPdfHidden,
     CodexReportedModelDropped,
     CodexCompactionUsageDropped,
+    CodexPreCompactionSnapshotStale,
+    CodexPostCompactionContextDropped,
     AgyResumeRebuildsPrefix,
     AgyForkPrefixDiverges,
     AgySubscriptionSessionConstant,
@@ -163,6 +165,8 @@ impl PromptCacheMutation {
         Self::CodexNestedPdfHidden,
         Self::CodexReportedModelDropped,
         Self::CodexCompactionUsageDropped,
+        Self::CodexPreCompactionSnapshotStale,
+        Self::CodexPostCompactionContextDropped,
         Self::AgyResumeRebuildsPrefix,
         Self::AgyForkPrefixDiverges,
         Self::AgySubscriptionSessionConstant,
@@ -278,6 +282,8 @@ impl PromptCacheMutation {
             Self::CodexNestedPdfHidden => "codex_nested_pdf_hidden",
             Self::CodexReportedModelDropped => "codex_reported_model_dropped",
             Self::CodexCompactionUsageDropped => "codex_compaction_usage_dropped",
+            Self::CodexPreCompactionSnapshotStale => "codex_pre_compaction_snapshot_stale",
+            Self::CodexPostCompactionContextDropped => "codex_post_compaction_context_dropped",
             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
@@ -591,6 +597,16 @@ impl PromptCacheMutation {
             Self::CodexReportedModelDropped => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::ReportedModelDropped,
+                );
+            }
+            Self::CodexPreCompactionSnapshotStale => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::PreCompactionSnapshotStale,
+                );
+            }
+            Self::CodexPostCompactionContextDropped => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::PostCompactionContextDropped,
                 );
             }
             Self::CodexCompactionUsageDropped => {

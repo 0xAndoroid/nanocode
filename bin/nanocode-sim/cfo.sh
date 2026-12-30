@@ -1122,6 +1122,8 @@ default_table='
 1 canary_prompt_cache_codex_nested_pdf_hidden canary:8 --scenario prompt_cache --mutation codex_nested_pdf_hidden
 1 canary_prompt_cache_codex_reported_model_dropped canary:8 --scenario prompt_cache --mutation codex_reported_model_dropped
 1 canary_prompt_cache_codex_compaction_usage_dropped canary:8 --scenario prompt_cache --mutation codex_compaction_usage_dropped
+1 canary_prompt_cache_codex_pre_compaction_snapshot_stale canary:8 --scenario prompt_cache --mutation codex_pre_compaction_snapshot_stale
+1 canary_prompt_cache_codex_post_compaction_context_dropped canary:8 --scenario prompt_cache --mutation codex_post_compaction_context_dropped
 1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
 1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant

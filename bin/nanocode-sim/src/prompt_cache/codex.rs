@@ -5,14 +5,14 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use nanocode::{
     Agent, CodexHarness, CustomModel, ForkRequest, FunctionTool, HarnessFamily, ModelSelection,
-    Nanocode, OpenAi, PromptRequest, ReasoningSummary, ServiceTier, Thinking, Tools,
+    Nanocode, OpenAi, PromptRequest, ReasoningSummary, ServiceTier, Thinking, Tools, WeakAgent,
 };
 use nanocode_agent::TurnLog as _;
 use nanocode_backend_codex::{
@@ -32,7 +32,10 @@ use nanocode_backend_codex::{
         },
     },
     durability::{CodexDecision, CodexExtract, CodexFacts, CodexFold},
-    execution::{BeforeToolCall, ExecutionFuture, ToolCallDecision, ToolCallRequest},
+    execution::{
+        AfterCompaction, AfterCompactionRequest, BeforeCompaction, BeforeCompactionRequest,
+        BeforeToolCall, CompactionReceipt, ExecutionFuture, ToolCallDecision, ToolCallRequest,
+    },
     sim::prefix_key_for_sim,
 };
 use nanocode_durability::{
@@ -3095,6 +3098,98 @@ fn assert_call_payload(
     Ok(())
 }
 
+struct CheckCompactionBoundary(Arc<Slot<WeakAgent>>);
+
+impl BeforeCompaction for CheckCompactionBoundary {
+    fn preserve(
+        &self,
+        request: BeforeCompactionRequest,
+    ) -> ExecutionFuture<'_, Result<CompactionReceipt, nanocode::NanocodeError>> {
+        Box::pin(async move {
+            if request
+                .messages
+                .iter()
+                .any(|message| message.text == "turn 3")
+            {
+                let agent = self
+                    .0
+                    .take()
+                    .and_then(|agent| agent.upgrade())
+                    .ok_or_else(|| {
+                        nanocode::NanocodeError::BeforeCompactionFailed(
+                            "missing parent agent".into(),
+                        )
+                    })?;
+                let parent_has_tool = checkpoint_has_tool_round(&agent).await?;
+                let (child, _) = agent.fork(ForkRequest::latest()).await?;
+                let fork_has_tool = checkpoint_has_tool_round(&child).await?;
+                if !parent_has_tool || !fork_has_tool {
+                    return Err(nanocode::NanocodeError::BeforeCompactionFailed(format!(
+                        "missing recent tool round: parent={parent_has_tool}, fork={fork_has_tool}"
+                    )));
+                }
+            }
+            Ok(CompactionReceipt {
+                receipt_id: request.boundary_id,
+            })
+        })
+    }
+}
+
+async fn checkpoint_has_tool_round(agent: &Agent) -> Result<bool, nanocode::NanocodeError> {
+    let payload: Value = agent
+        .checkpoint()
+        .await?
+        .payload()
+        .decode()
+        .map_err(|error| nanocode::NanocodeError::InvalidCheckpoint(error.to_string()))?;
+    let text = payload.to_string();
+    Ok(text.contains("call_cu_t3_") && text.contains("\"pong\""))
+}
+
+const COMPACTION_CONTEXT: &str = "Read the host's compacted history note.";
+
+#[derive(Default)]
+struct CompactionNote(AtomicU32);
+
+impl AfterCompaction for CompactionNote {
+    fn additional_context(
+        &self,
+        request: AfterCompactionRequest,
+    ) -> ExecutionFuture<'_, Result<Option<String>, nanocode::NanocodeError>> {
+        Box::pin(async move {
+            if request.root_session_id.is_empty() {
+                return Err(nanocode::NanocodeError::InvalidRequest(
+                    "missing post-compaction session ID".into(),
+                ));
+            }
+            let number = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Some(format!("{COMPACTION_CONTEXT} {number}")))
+        })
+    }
+}
+
+fn check_compaction_note(label: &str, request: &Value, number: u32) -> Result<(), String> {
+    let note = format!("{COMPACTION_CONTEXT} {number}");
+    let items = request["input"]
+        .as_array()
+        .ok_or("missing Codex request input")?;
+    let mut compaction = false;
+    for item in items {
+        compaction |= item["type"] == "compaction";
+        if item["role"] == "user" && item["content"][0]["text"] == note.as_str() {
+            return if compaction {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label}: post-compaction context preceded the summary"
+                ))
+            };
+        }
+    }
+    Err(format!("{label}: missing post-compaction context"))
+}
+
 fn check_compaction_usage_reported(
     seed: u64,
     digest: &mut u64,
@@ -3236,6 +3331,11 @@ fn check_compaction_usage_reported(
         usage: explicit_cmp_usage.wire_json(),
     });
 
+    wire_exp.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_cu_exp_reopened_{seed}"),
+        text: "reopened".to_owned(),
+    });
+
     let state_id_exp = format!("codex-cmp-usage-exp-{seed}-{:x}", rng.draw());
     let wire_run = Arc::clone(&wire);
     let wire_exp_run = Arc::clone(&wire_exp);
@@ -3259,8 +3359,11 @@ fn check_compaction_usage_reported(
             .tool(PingTool)
             .build()
             .map_err(|err| format!("compaction usage tools build: {err}"))?;
+        let boundary = Arc::new(Slot::new(None));
         let (agent, events) = openai
             .into_builder()
+            .before_compaction(CheckCompactionBoundary(Arc::clone(&boundary)))
+            .after_compaction(CompactionNote::default())
             .workspace(sim_workspace())
             .tools(tools)
             .durability(durable)
@@ -3268,6 +3371,7 @@ fn check_compaction_usage_reported(
             .map_err(|err| format!("compaction usage durability: {err}"))?
             .build()
             .map_err(|err| format!("compaction usage agent build: {err}"))?;
+        let _ = boundary.put(agent.downgrade());
 
         let gate_log = nanocode_agent::GateLog::open(env.facts.log(&state_id), &state_id)
             .await
@@ -3376,6 +3480,9 @@ fn check_compaction_usage_reported(
             .finish("t3", nanocode_agent::TurnState::Completed, &Map::new())
             .await
             .map_err(|err| format!("finish t3: {err}"))?;
+        if !boundary.is_empty() {
+            return Err("mid-turn preservation hook did not run".to_owned());
+        }
         assert_turn_usage(
             "t3",
             t3.usage.as_ref(),
@@ -3425,6 +3532,7 @@ fn check_compaction_usage_reported(
         let exp_durable = exp_env.open_durable(&state_id_exp).await?;
         let (exp_agent, _exp_events) = exp_openai
             .into_builder()
+            .after_compaction(CompactionNote::default())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(exp_durable)
@@ -3514,6 +3622,17 @@ fn check_compaction_usage_reported(
             explicit_cmp_usage,
         )?;
 
+        let (reopened, _events) = base_openai_https(&wire_exp_run, Model::Sol62, false)?
+            .into_builder()
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .durability(exp_env.reopen_durable(&state_id_exp).await?)
+            .await
+            .map_err(|err| format!("reopen compacted agent durability: {err}"))?
+            .build()
+            .map_err(|err| format!("reopen compacted agent: {err}"))?;
+        let _ = run_turn(&reopened, "after reopen", "exp-t2").await?;
+
         Ok((
             t2_calls[0].1.to_string(),
             t3_calls[mid_idx].1.to_string(),
@@ -3522,19 +3641,22 @@ fn check_compaction_usage_reported(
     })?;
 
     let reqs = wire.http_requests();
-    if reqs.len() != 6 {
+    let [_, _, pre_turn, _, _, mid_turn] = reqs.as_slice() else {
         return Err(format!(
             "compaction usage: expected 6 auto-compaction HTTP requests, got {}",
             reqs.len()
         ));
-    }
+    };
+    check_compaction_note("pre-turn", &pre_turn.json, 1)?;
+    check_compaction_note("mid-turn", &mid_turn.json, 2)?;
     let exp_reqs = wire_exp.http_requests();
-    if exp_reqs.len() != 2 {
+    let [_, _, after_reopen] = exp_reqs.as_slice() else {
         return Err(format!(
-            "compaction usage: expected 2 explicit-compaction HTTP requests, got {}",
+            "compaction usage: expected 3 explicit-compaction HTTP requests, got {}",
             exp_reqs.len()
         ));
-    }
+    };
+    check_compaction_note("reopened explicit", &after_reopen.json, 1)?;
     feed_bytes(digest, recorded.0.as_bytes());
     feed_bytes(digest, recorded.1.as_bytes());
     feed_bytes(digest, recorded.2.as_bytes());

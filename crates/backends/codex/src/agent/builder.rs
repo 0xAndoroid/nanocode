@@ -80,6 +80,7 @@ pub(super) struct CodexCompatibility {
     pub(super) context: ContextSourceConfig,
     pub(super) execution: ExecutionConfig,
     pub(super) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
+    pub(super) after_compaction: Option<Arc<dyn execution::AfterCompaction>>,
     pub(super) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
     pub(super) deadline: Option<crate::Deadline>,
     pub(super) images: ImageHistory,
@@ -96,6 +97,7 @@ impl Default for CodexCompatibility {
             context: ContextSourceConfig::default(),
             execution: ExecutionConfig::default(),
             before_compaction: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: None,
             images: ImageHistory::default(),
@@ -126,6 +128,11 @@ impl<F> CodexBuilder<F> {
     #[must_use]
     pub fn before_compaction(mut self, hook: impl execution::BeforeCompaction + 'static) -> Self {
         self.codex.before_compaction = Some(Arc::new(hook));
+        self
+    }
+
+    pub fn after_compaction(mut self, hook: impl execution::AfterCompaction + 'static) -> Self {
+        self.codex.after_compaction = Some(Arc::new(hook));
         self
     }
 

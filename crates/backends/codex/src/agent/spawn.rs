@@ -146,6 +146,7 @@ pub(super) fn build_agent(
             prompt_cache_key_mode,
             shared_prompt_cache: shared,
             before_compaction: codex.before_compaction,
+            after_compaction: codex.after_compaction,
             before_tool_call: codex.before_tool_call,
             deadline: codex.deadline,
             images: codex.images,

@@ -1,4 +1,48 @@
 use super::*;
+use crate::execution::{AfterCompaction, AfterCompactionRequest};
+
+struct PostCompaction<'a> {
+    hook: &'a dyn AfterCompaction,
+    steps: Option<&'a ExecutionSteps>,
+    step_id: String,
+    request: AfterCompactionRequest,
+}
+
+impl PostCompaction<'_> {
+    async fn context(self) -> Result<Option<ResponseItem>> {
+        if let Some(steps) = self.steps {
+            match steps
+                .begin::<_, Option<String>>(&self.step_id, "after_compaction", &self.request)
+                .await?
+            {
+                crate::agent::ExecutionStep::Replay(context) => {
+                    return Ok(post_compaction_item(context));
+                }
+                crate::agent::ExecutionStep::Interrupted => {
+                    return Err(NanocodeError::InvalidExecutionPolicy(
+                        "non-tool step was admitted with an interrupted tool outcome".into(),
+                    ));
+                }
+                crate::agent::ExecutionStep::Execute => {}
+            }
+        }
+        let context = self.hook.additional_context(self.request).await?;
+        if let Some(steps) = self.steps {
+            steps.complete(&self.step_id, &context).await?;
+        }
+        Ok(post_compaction_item(context))
+    }
+}
+
+fn post_compaction_item(context: Option<String>) -> Option<ResponseItem> {
+    if crate::sim::mutated(crate::sim::Mutation::PostCompactionContextDropped) {
+        return None;
+    }
+    context
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .map(context_notice)
+}
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct WarmupExecution {
@@ -103,14 +147,9 @@ pub(super) struct CompactionEffort {
     pub(super) update: bool,
 }
 
-pub(super) struct CompactionContext<'a> {
-    pub(super) snapshot: Option<&'a ContextSnapshot>,
-    pub(super) phase: CompactionPhase,
-    pub(super) has_subagents: bool,
-}
-
 pub(super) struct CompactionOutcome {
     pub(super) item: ResponseItem,
+    pub(super) context: Option<ResponseItem>,
     pub(super) status: String,
     pub(super) usage: Option<Usage>,
     pub(super) server_reasoning_included: bool,
@@ -185,22 +224,17 @@ impl ModelRun {
     pub(super) async fn maybe_compact(
         &mut self,
         after_model_call_index: u32,
-        conversation: &mut ConversationState,
-        factory: &ResponsesAttemptFactory,
-        context: CompactionContext<'_>,
+        session: &mut ModelSessionState,
+        fork_snapshots: &watch::Sender<Option<ModelCheckpoint>>,
+        phase: CompactionPhase,
     ) -> Result<bool> {
-        let CompactionContext {
-            snapshot,
-            phase,
-            has_subagents,
-        } = context;
         if let Some(policy) = self.config.working_state {
-            conversation.managed.apply_working_state(policy);
+            session.conversation.managed.apply_working_state(policy);
         }
         let Some(auto_compact_token_limit) = self.auto_compact_token_limit() else {
             return Ok(false);
         };
-        let active_context_tokens = conversation.active_context_tokens();
+        let active_context_tokens = session.conversation.active_context_tokens();
         if !self.force_compaction {
             if active_context_tokens < auto_compact_token_limit {
                 return Ok(false);
@@ -211,8 +245,16 @@ impl ModelRun {
                 return Err(crate::error::CompactionStalled.into_error());
             }
         }
+        if self.before_compaction.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::PreCompactionSnapshotStale)
+        {
+            Self::publish_fork_snapshot(session, fork_snapshots, self.global_instructions.as_ref());
+        }
+        let factory = &session.factory;
+        let conversation = &mut session.conversation;
         let CompactionOutcome {
             item,
+            context,
             status,
             usage,
             server_reasoning_included,
@@ -228,34 +270,20 @@ impl ModelRun {
                 None,
             )
             .await?;
-        conversation.observe_server_reasoning(server_reasoning_included);
-        match phase {
-            CompactionPhase::PreTurn => {
-                conversation.install_pre_turn_compaction(item, factory.profile().prefix());
-            }
-            CompactionPhase::MidTurn => {
-                let snapshot = snapshot.ok_or(NanocodeError::InvalidAttemptState {
-                    detail: "mid-turn compaction is missing its context snapshot",
-                })?;
-                let canonical_context = snapshot.full_item();
-                let budget = self.turn_budget(conversation, BudgetPhase::Compact)?;
-                conversation.install_mid_turn_compaction(
-                    item,
-                    developer_context(&self.config, self.thinking, has_subagents),
-                    canonical_context,
-                    factory.profile().prefix(),
-                );
-                if let Some(item) = budget {
-                    conversation.append([item]);
-                }
-            }
-        }
+        self.install_automatic_compaction(
+            session,
+            phase,
+            item,
+            context,
+            server_reasoning_included,
+        )?;
+        let factory = &session.factory;
         super::facts::fact_compaction(
             self.execution_steps.as_ref(),
             factory.profile().logical_turn(),
             self.defaults,
             &sent_history(
-                &conversation.managed.generation_request(),
+                &session.conversation.managed.generation_request(),
                 self.model,
                 &self.config,
             ),
@@ -271,6 +299,50 @@ impl ModelRun {
         self.force_compaction = false;
         self.turn_compaction = TurnCompaction::AwaitingRelief;
         Ok(true)
+    }
+
+    fn install_automatic_compaction(
+        &self,
+        session: &mut ModelSessionState,
+        phase: CompactionPhase,
+        item: ResponseItem,
+        context: Option<ResponseItem>,
+        server_reasoning_included: bool,
+    ) -> Result<()> {
+        let conversation = &mut session.conversation;
+        let prefix = session.factory.profile().prefix();
+        conversation.observe_server_reasoning(server_reasoning_included);
+        match phase {
+            CompactionPhase::PreTurn => {
+                conversation.install_pre_turn_compaction(item, prefix);
+            }
+            CompactionPhase::MidTurn => {
+                let snapshot =
+                    session
+                        .context
+                        .snapshot()
+                        .ok_or(NanocodeError::InvalidAttemptState {
+                            detail: "mid-turn compaction is missing its context snapshot",
+                        })?;
+                let canonical_context = snapshot.full_item();
+                let budget = self.turn_budget(conversation, BudgetPhase::Compact)?;
+                conversation.install_mid_turn_compaction(
+                    item,
+                    developer_context(
+                        &self.config,
+                        self.thinking,
+                        session.tools.contains("spawn_agent"),
+                    ),
+                    canonical_context,
+                    prefix,
+                );
+                if let Some(item) = budget {
+                    conversation.append([item]);
+                }
+            }
+        }
+        conversation.append(context);
+        Ok(())
     }
 
     pub(super) fn sends_warmup(&self) -> bool {
@@ -567,6 +639,26 @@ impl ModelRun {
                 previous_response_id: history.previous_response_id(),
             },
         )?;
+        let post = self.after_compaction.as_deref().map(|hook| {
+            let steps = self.execution_steps.as_ref();
+            let step_id = format!("after-{step_id}");
+            let operation = steps.map_or_else(
+                || factory.profile().turn_id(),
+                |steps| steps.operation_id().to_owned(),
+            );
+            let session_id = self.events.request_id().to_owned();
+            let request = AfterCompactionRequest {
+                boundary_id: format!("{session_id}:{operation}:{step_id}"),
+                session_id,
+                root_session_id: self.provider_session_id.to_string(),
+            };
+            PostCompaction {
+                hook,
+                steps,
+                step_id,
+                request,
+            }
+        });
         let mut local = instructions.is_some() || !compaction::remote_compaction(model.as_str());
         let build = |history: &RequestHistory, use_local: bool| {
             factory.compaction(
@@ -748,6 +840,15 @@ impl ModelRun {
             } = recorded_result;
             let service_tier = self.service_tier.served(service_tier);
             validate_provider_response_id(&response_id)?;
+            if let Some(usage) = &usage {
+                record_usage(&span, usage, model, service_tier);
+                lifecycle.stats.usage.add(usage, model, service_tier);
+            }
+            lifecycle.stats.last_response_id = Some(response_id.clone());
+            let context = match post {
+                Some(post) => post.context().await?,
+                None => None,
+            };
             span.record("model.response.id", response_id.as_str());
             if let Some(content) = serialize_trace_content(&item) {
                 record_span_content(&span, "model.output_item", &content);
@@ -758,13 +859,9 @@ impl ModelRun {
             lifecycle.finished = true;
             lifecycle.stats.model_duration_ns += duration_ns;
             lifecycle.stats.compaction_duration_ns += duration_ns;
-            if let Some(usage) = &usage {
-                record_usage(&span, usage, model, service_tier);
-                lifecycle.stats.usage.add(usage, model, service_tier);
-            }
-            lifecycle.stats.last_response_id = Some(response_id.clone());
             Ok(CompactionOutcome {
                 item,
+                context,
                 status,
                 usage,
                 server_reasoning_included,
