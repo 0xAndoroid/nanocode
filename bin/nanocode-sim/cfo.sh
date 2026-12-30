@@ -458,6 +458,7 @@ default_table='
 1 canary_host_interrupt_recovered_turns_dropped canary:8 --scenario host_interrupt --mutation recovered_turns_dropped
 4 host_interrupt pass --scenario host_interrupt
 2 host_interrupt_twice pass --scenario host_interrupt --twice
+1 canary_host_interrupt_codex_reopen_error_dropped canary:8 --scenario host_interrupt --mutation codex_reopen_error_dropped
 1 canary_host_interrupt_codex_identified_refused canary:8 --scenario host_interrupt --mutation codex_identified_refused
 1 canary_host_interrupt_claude_identified_refused canary:8 --scenario host_interrupt --mutation claude_identified_refused
 1 canary_host_interrupt_codex_nudge_reply_replaces canary:8 --scenario host_interrupt --mutation codex_nudge_reply_replaces

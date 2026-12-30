@@ -90,12 +90,17 @@ impl ModelRun {
                 instruction_bytes: task.text_bytes(),
             },
         )?;
-        let message = error.to_string();
-        self.events
-            .emit(AgentEventKind::RunError, RunError { message: &message })?;
+        self.emit_run_error(error)?;
         let usage = self.stats.turn_usage();
         record_turn_usage(&nanocode_trace::Span::current(), &usage);
         self.emit_prestart_failure("cancelled", error, &usage)
+    }
+
+    fn emit_run_error(&self, error: &NanocodeError) -> Result<()> {
+        let message = error.to_string();
+        self.events
+            .emit(AgentEventKind::RunError, RunError { message: &message })?;
+        Ok(())
     }
 
     fn emit_prestart_failure(
@@ -155,9 +160,7 @@ impl ModelRun {
                 instruction_bytes: task.text_bytes(),
             },
         )?;
-        let message = error.to_string();
-        self.events
-            .emit(AgentEventKind::RunError, RunError { message: &message })?;
+        self.emit_run_error(error)?;
         self.emit_prestart_failure("failed", error, &self.stats.turn_usage())
     }
 
@@ -235,10 +238,7 @@ impl ModelRun {
             Ok(ModelTaskOutcome::Cancelled) => {
                 self.terminate_turn_cells().await;
                 let stopped = self.stop_open_calls().await?;
-                let error = NanocodeError::TurnCancelled;
-                let message = error.to_string();
-                self.events
-                    .emit(AgentEventKind::RunError, RunError { message: &message })?;
+                self.emit_run_error(&NanocodeError::TurnCancelled)?;
                 self.record_transport();
                 let usage = self.stats.turn_usage();
                 record_turn_usage(&nanocode_trace::Span::current(), &usage);
@@ -259,6 +259,9 @@ impl ModelRun {
                 {
                     if let Some(tools) = &self.active_tools {
                         tools.cancel_turn().await;
+                    }
+                    if !crate::sim::mutated(crate::sim::Mutation::ReopenErrorDropped) {
+                        let _ = self.emit_run_error(&error);
                     }
                     return Err(error);
                 }
@@ -284,9 +287,7 @@ impl ModelRun {
                     self.terminate_turn_cells().await;
                     self.stop_open_calls().await?
                 };
-                let message = error.to_string();
-                self.events
-                    .emit(AgentEventKind::RunError, RunError { message: &message })?;
+                self.emit_run_error(&error)?;
                 self.record_transport();
                 let usage = self.stats.turn_usage();
                 record_turn_usage(&nanocode_trace::Span::current(), &usage);

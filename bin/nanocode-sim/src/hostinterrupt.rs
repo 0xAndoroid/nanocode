@@ -84,6 +84,7 @@ pub enum HostInterruptMutation {
     None,
     InterruptIgnored,
     CodexIdentifiedRefused,
+    CodexReopenErrorDropped,
     ClaudeIdentifiedRefused,
     ReadyStopsRoot,
     CodexNudgeReplyReplaces,
@@ -114,9 +115,10 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 30] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
+        Self::CodexReopenErrorDropped,
         Self::ClaudeIdentifiedRefused,
         Self::ReadyStopsRoot,
         Self::CodexNudgeReplyReplaces,
@@ -151,6 +153,7 @@ impl HostInterruptMutation {
             Self::None => "none",
             Self::InterruptIgnored => "interrupt_ignored",
             Self::CodexIdentifiedRefused => "codex_identified_refused",
+            Self::CodexReopenErrorDropped => "codex_reopen_error_dropped",
             Self::ClaudeIdentifiedRefused => "claude_identified_refused",
             Self::ReadyStopsRoot => "ready_stops_root",
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
@@ -208,6 +211,7 @@ impl HostInterruptMutation {
         });
         nanocode_backend_codex::sim::mutate(match self {
             Self::CodexIdentifiedRefused => CodexMutation::IdentifiedRefused,
+            Self::CodexReopenErrorDropped => CodexMutation::ReopenErrorDropped,
             Self::CodexNudgeReplyReplaces => CodexMutation::NudgeReplyReplacesFinal,
             Self::SubmitDropsPendingOutput => CodexMutation::SubmitDropsPendingOutput,
             _ => CodexMutation::None,

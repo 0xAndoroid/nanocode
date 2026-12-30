@@ -7,12 +7,13 @@ use std::{
 };
 
 use nanocode::{
-    Agent, ClaudeClient, Nanocode, PromptRequest, Tools,
+    Agent, AgentEvents, ClaudeClient, Nanocode, PromptRequest, Tools,
     antigravity::GoogleBuilder as _,
     claude::transport::SenderTransport,
     http::{BoxFuture, Error, Layer, Next, Request, Response, Sender},
     pi::PiBuilder as _,
 };
+use nanocode_agent_core::events::{AgentEventData, AgentEventKind, RunEvent, RunFailureReason};
 use nanocode_gatelog::{Codec, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_sync::Atom;
@@ -401,14 +402,45 @@ async fn ask(
         .map_err(failed(message))
 }
 
+fn check_codex_failure(
+    mut events: AgentEvents,
+    lost: &Result<String, String>,
+) -> Result<(), String> {
+    let reports: Vec<_> = std::iter::from_fn(|| events.try_recv())
+        .filter(|event| event.kind == AgentEventKind::RunError || event.kind.is_terminal())
+        .map(|event| event.data().map_err(failed("decode run event")))
+        .collect::<Result<_, _>>()?;
+    match reports.as_slice() {
+        [AgentEventData::Run(RunEvent::Completed(_))] => Ok(()),
+        [
+            AgentEventData::Run(RunEvent::Error(error)),
+            AgentEventData::Run(RunEvent::Failed(end)),
+        ] if lost.as_ref().err() == Some(&failed(LOST)(&error.message))
+            && matches!(
+                (end.reason_code, end.metrics.model_calls),
+                (RunFailureReason::Backend, 0) | (RunFailureReason::Durability, 1..)
+            ) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "expected one run.error matching {lost:?} before run.failed, got {reports:?}"
+        )),
+    }
+}
+
 async fn lose(store: Arc<Store>, wire: Arc<Wire>, case: Case, nth: u64) -> Result<bool, String> {
     let runtime = process(&store, &wire, case)?;
     let agent = spawn(&runtime, case.backend).await?;
     ask(&runtime, &agent, case, FIRST).await?;
+    let events = (case.backend == Backend::Codex).then(|| agent.subscribe());
     store.lose(nth, case.applied);
     let lost = ask(&runtime, &agent, case, LOST).await;
     let reached = store.recover();
     if reached {
+        if let Some(events) = events {
+            check_codex_failure(events, &lost)?;
+        }
         if case.retried {
             match ask(&runtime, &agent, case, LOST).await {
                 Err(error) if !error.ends_with("already finished") => return Err(error),
