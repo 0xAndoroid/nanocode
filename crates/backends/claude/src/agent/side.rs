@@ -306,6 +306,7 @@ impl State {
         Self::unload_stored(loaded);
         let messages = prepared?;
         let render = super::SideRender {
+            fallback: Default::default(),
             cache: self.wire_cache.fresh_empty(),
             elided_memo: Default::default(),
             cut_off: Default::default(),

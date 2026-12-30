@@ -54,6 +54,7 @@ pub enum RefusalFallbackMutation {
     TailRefusalUnlatches,
     TurnLatchLeaksAcrossTurns,
     FallbackRetriesRefusingModel,
+    SummarySkipsFallback,
 }
 
 impl RefusalFallbackMutation {
@@ -69,6 +70,7 @@ impl RefusalFallbackMutation {
                 Some(Self::ServedFallbackCourseMarksAnswered)
             }
             "turn_latch_leaks_across_turns" => Some(Self::TurnLatchLeaksAcrossTurns),
+            "summary_skips_fallback" => Some(Self::SummarySkipsFallback),
             "fallback_retries_refusing_model" => Some(Self::FallbackRetriesRefusingModel),
             _ => None,
         }
@@ -84,6 +86,7 @@ impl RefusalFallbackMutation {
             Self::ServedFallbackCourseUnsynced => "served_fallback_course_unsynced",
             Self::ServedFallbackCourseMarksAnswered => "served_fallback_course_marks_answered",
             Self::TurnLatchLeaksAcrossTurns => "turn_latch_leaks_across_turns",
+            Self::SummarySkipsFallback => "summary_skips_fallback",
             Self::FallbackRetriesRefusingModel => "fallback_retries_refusing_model",
         }
     }
@@ -126,6 +129,9 @@ fn apply_mutation(mutation: RefusalFallbackMutation) {
         }
         RefusalFallbackMutation::TurnLatchLeaksAcrossTurns => {
             nanocode::claude::sim::Mutation::TurnLatchLeaksAcrossTurns
+        }
+        RefusalFallbackMutation::SummarySkipsFallback => {
+            nanocode::claude::sim::Mutation::SummarySkipsFallback
         }
         RefusalFallbackMutation::FallbackRetriesRefusingModel => {
             nanocode::claude::sim::Mutation::FallbackRetriesRefusingModel
@@ -230,6 +236,7 @@ fn open_facts(
 
 #[derive(Clone, Copy)]
 enum MockMode {
+    Summary(SummaryCase),
     TextOnly,
     ToolOnFallback,
     ToolRounds,
@@ -279,6 +286,38 @@ impl MockClaude {
         let tool = |tool_id: &str| anthropic_tool_use_sse(&id, model, tool_id, PROBE_TOOL, 120, 25);
         let refusal = || anthropic_refusal_sse(&id, model, None, 16, 1);
         let sse = match self.mode {
+            MockMode::Summary(case) if summarizes => {
+                if model == MAIN_MODEL {
+                    refusal_sse_category(&id, model, "frontier_llm")
+                } else if matches!(case, SummaryCase::Interrupted) {
+                    let stream =
+                        anthropic_refusal_sse("msg_partial", "claude-opus-4-6", None, 20, 0);
+                    let (start, _) = stream
+                        .split_once("event: message_delta")
+                        .expect("message_start");
+                    let error = json!({"type":"error","error":{"type":"invalid_request_error","message":"compaction interrupted"}});
+                    format!("{start}event: error\ndata: {error}\n\n")
+                } else if matches!(case, SummaryCase::BothRefuse) {
+                    refusal()
+                } else if parsed.get("compaction").is_some() {
+                    crate::server::events(
+                        model,
+                        &id,
+                        &json!({"type":"compaction", "content":"summary", "signature":"signed"}),
+                        None,
+                        "compaction",
+                    )
+                } else {
+                    answer("summary")
+                }
+            }
+            MockMode::Summary(_)
+                if current_turn_contains(&parsed, "EXHAUST")
+                    && self.rounds.fetch_add(1, Ordering::Relaxed) == 0 =>
+            {
+                answer("partial").replace("end_turn", "model_context_window_exceeded")
+            }
+            MockMode::Summary(_) => answer("done"),
             MockMode::TextOnly if current_turn_contains(&parsed, "REFUSE-BOUNCE") => {
                 let bounced = models(&self.log.asking("REFUSE-BOUNCE"))
                     .iter()
@@ -803,6 +842,93 @@ async fn check_single_refusal_reopen_returns_to_main(
     ))
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SummaryCase {
+    Idle,
+    Overflow,
+    Disabled,
+    BothRefuse,
+    Interrupted,
+}
+
+async fn check_summary(seed: u64, case: SummaryCase) -> Result<(), String> {
+    use nanocode::claude::RefusalFallbackScope::{Off, ReturnOnce};
+    let mock = MockClaude::new(MockMode::Summary(case), seed);
+    let disabled = matches!(case, SummaryCase::Disabled);
+    let opened = Opened::open_with_scope(
+        &format!("0190f5a2-7c1e-7000-8700-{seed:012x}"),
+        true,
+        nanocode::ClaudeModel::Sonnet46,
+        false,
+        if disabled { Off } else { ReturnOnce },
+        open_facts(Arc::new(MemoryGates::new()), None, Arc::default()),
+        &mock,
+        None,
+    )
+    .await?;
+    opened.turn("history", "before summary", None).await?;
+    let before = mock.log.requests().len();
+    if matches!(case, SummaryCase::Overflow) {
+        opened
+            .turn("overflow", "EXHAUST", None)
+            .await
+            .map_err(|error| {
+                format!(
+                    "{error}, requests {:?}",
+                    models(&mock.log.requests()[before..])
+                )
+            })?;
+    } else {
+        let ticket = opened.begin_compaction().await?;
+        let receipt = ticket.receipt().await;
+        let success = matches!(case, SummaryCase::Idle);
+        let usage = receipt.usage.reported();
+        let expected = match case {
+            SummaryCase::Idle => (17, 2),
+            SummaryCase::BothRefuse => (32, 2),
+            SummaryCase::Disabled => (16, 1),
+            SummaryCase::Interrupted => (36, 1),
+            SummaryCase::Overflow => unreachable!(),
+        };
+        if receipt.installed().is_some() != success
+            || receipt.usage.is_exact() == matches!(case, SummaryCase::Interrupted)
+            || (usage.input_tokens(), usage.output_tokens()) != expected
+            || (matches!(case, SummaryCase::Interrupted)
+                && usage.estimated_cost().map(|cost| cost.amount().nano_usd())
+                    != Some(16 * 3_000 + 15_000 + 20 * 5_000))
+        {
+            return Err(format!(
+                "{} with {:?}, requests {:?}",
+                receipt.status(),
+                usage,
+                models(&mock.log.requests()[before..])
+            ));
+        }
+    }
+    opened.turn("after", "after summary", None).await?;
+    let requests = mock.log.requests();
+    let ran = models(&requests[before..]);
+    let expected: &[&str] = match case {
+        SummaryCase::Overflow => &[MAIN_MODEL, MAIN_MODEL, OPUS5_MODEL, MAIN_MODEL, MAIN_MODEL],
+        SummaryCase::Disabled => &[MAIN_MODEL, MAIN_MODEL],
+        SummaryCase::Idle | SummaryCase::BothRefuse | SummaryCase::Interrupted => {
+            &[MAIN_MODEL, OPUS5_MODEL, MAIN_MODEL]
+        }
+    };
+    if ran != expected {
+        return Err(format!("ran on {ran:?}, expected {expected:?}"));
+    }
+    if !disabled {
+        let at = before + usize::from(matches!(case, SummaryCase::Overflow));
+        for field in ["messages", "compaction"] {
+            if requests[at][field] != requests[at + 1][field] {
+                return Err(format!("summary fallback changed {field}"));
+            }
+        }
+    }
+    opened.close().await
+}
+
 async fn check_compaction_returns_to_main(
     seed: u64,
     stats: &mut RefusalFallbackStats,
@@ -813,6 +939,17 @@ async fn check_compaction_returns_to_main(
     let mock = MockClaude::new(MockMode::ToolRounds, seed);
     let recovered = Arc::new(AtomicU64::new(0));
     let runs = Arc::new(AtomicU64::new(0));
+    for case in [
+        SummaryCase::Idle,
+        SummaryCase::Overflow,
+        SummaryCase::Disabled,
+        SummaryCase::BothRefuse,
+    ] {
+        check_summary(seed, case)
+            .await
+            .map_err(|error| format!("{case:?}: {error}"))?;
+        stats.compactions += 1;
+    }
     let session = |kind: u8| format!("0190f5a2-7c1e-7000-86{kind:02x}-{seed:012x}");
     let open_scope = |id: String, fresh, scope| {
         let (gates, mock) = (Arc::clone(&gates), Arc::clone(&mock));
@@ -1267,6 +1404,31 @@ pub(crate) fn run_seed(
                 }
             };
             digest = fnv(digest, &d3.to_le_bytes());
+            let ((ended, out), spans) = crate::log::capture_spans(|| {
+                epoch(
+                    seed,
+                    &clock,
+                    "refusal_fallback_interrupted",
+                    check_summary(seed, SummaryCase::Interrupted),
+                )
+            });
+            if !matches!(out, Some(Ok(()))) {
+                return Err(format!("interrupted summary: {ended:?}, {out:?}"));
+            }
+            let span = spans
+                .iter()
+                .find(|span| span.name == "model.compaction")
+                .ok_or("missing compaction span")?;
+            if span.str("model") != Some("claude-opus-4-6")
+                || span.str("model.response.id") != Some("msg_partial")
+                || span.u64("input_tokens") != Some(36)
+            {
+                return Err(format!(
+                    "interrupted summary attributed to {:?}",
+                    span.fields
+                ));
+            }
+            stats.compactions += 1;
             Ok(())
         })();
 

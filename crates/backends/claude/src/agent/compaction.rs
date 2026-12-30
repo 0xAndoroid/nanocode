@@ -390,7 +390,7 @@ impl State {
             && !self.summary_refused.load(Ordering::SeqCst)
             && !self.holds_back_formats()
             && let Some((response, block)) = self
-                .summarized_by_server(&request, side, &messages, usage)
+                .summarized_by_server(&request, &messages, usage)
                 .await?
         {
             let text = match &block {
@@ -897,6 +897,7 @@ impl PreparedCompaction for State {
             let cut = ticket.snapshot();
             let cancel = Cancellation::for_turn(run.events());
             let side = SideRender {
+                fallback: Atom::default(),
                 cache: self.wire_cache.fresh_empty(),
                 elided_memo: Atom::default(),
                 cut_off: Atom::default(),
@@ -932,12 +933,6 @@ impl PreparedCompaction for State {
                 }
             };
             let mut total = usage;
-            telemetry::record_compaction(&span, &total);
-            telemetry::finish_compaction(
-                &span,
-                telemetry::elapsed_ns(started),
-                summary.as_ref().err(),
-            );
             let usage = match side.cut_off.update(Option::take) {
                 Some(cut_off) => {
                     add_usage(&mut total, &cut_off);
@@ -945,6 +940,22 @@ impl PreparedCompaction for State {
                 }
                 None => SummaryUsage::Exact(turn_usage(&total)),
             };
+            match side.fallback.get().as_ref() {
+                Some(SummaryFallback::Requested(model)) => {
+                    span.record("model", *model);
+                }
+                Some(SummaryFallback::Started { model, id }) => {
+                    span.record("model", model.as_str());
+                    span.record("model.response.id", id.as_str());
+                }
+                None => {}
+            }
+            telemetry::record_compaction(&span, &total);
+            telemetry::finish_compaction(
+                &span,
+                telemetry::elapsed_ns(started),
+                summary.as_ref().err(),
+            );
             Preparation { usage, summary }
         })
     }

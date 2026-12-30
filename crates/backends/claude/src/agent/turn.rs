@@ -399,6 +399,95 @@ pub(super) struct SummaryRequest<'a> {
     pub(super) instructions: Option<String>,
 }
 
+pub(super) enum SummaryFailure {
+    Initial(ResponseFailure),
+    Terminal(NanocodeError),
+}
+
+impl SummaryRequest<'_> {
+    pub(super) async fn send(
+        &self,
+        state: &State,
+        template: &MessagesRequest,
+        messages: &[HistoryMessage],
+        stored: Option<&[HistoryMessage]>,
+        force_text: bool,
+        usage: &mut Usage,
+    ) -> std::result::Result<crate::MessageResponse, SummaryFailure> {
+        let send = async |template: &MessagesRequest, paid: &mut Usage| {
+            state
+                .response(
+                    messages,
+                    None,
+                    self.cancel,
+                    None,
+                    0,
+                    ResponseContext {
+                        paid: Some(paid),
+                        origin: self.origin.clone(),
+                        compaction: Some(self.boundary),
+                        force_text,
+                        container: None,
+                        previous_message_id: None,
+                        template: Some(template),
+                        wire_profile: self.wire_profile,
+                        effect: None,
+                        journal: None,
+                        threaded: false,
+                        preempt: None,
+                        scope: WireScope::Side(self.side),
+                        stored,
+                    },
+                )
+                .await
+                .map(|outcome| outcome.message)
+        };
+        let response = send(template, usage)
+            .await
+            .map_err(SummaryFailure::Initial)?;
+        if response.stop_reason != Some(StopReason::Refusal) {
+            return Ok(response);
+        }
+        let refused =
+            || SummaryFailure::Terminal(provider_error("compaction summary did not end normally"));
+        if state.refusal_fallback_scope == RefusalFallbackScope::Off
+            || crate::sim::mutated(crate::sim::Mutation::SummarySkipsFallback)
+        {
+            return Err(refused());
+        }
+        let fallback = refusal_fallback(&template.model, response.stop_details.as_ref())
+            .ok_or_else(refused)?;
+        if self.cancel.is_cancelled() {
+            return Err(SummaryFailure::Terminal(NanocodeError::TurnCancelled));
+        }
+        let mut retry = template.clone();
+        state.retarget_template_model(&mut retry, fallback);
+        self.side
+            .fallback
+            .set(Some(SummaryFallback::Requested(fallback)));
+        let response = send(&retry, usage)
+            .await
+            .map_err(|failure| SummaryFailure::Terminal(failure.error))?;
+        let complete = if template.compaction.is_some() {
+            response.stop_reason == Some(StopReason::Compaction)
+                && response
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Compaction { .. }))
+        } else {
+            response.stop_reason == Some(StopReason::EndTurn)
+                && !response
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+        };
+        if !complete {
+            return Err(refused());
+        }
+        Ok(response)
+    }
+}
+
 pub(super) struct Summarized {
     pub(super) response: crate::MessageResponse,
     pub(super) summary: String,
@@ -440,44 +529,33 @@ pub(super) fn summarize_text<'a>(
         for force_text in [false, true] {
             let outcome = loop {
                 let stored_len = messages.len().saturating_sub(request_only_tail);
-                let outcome = state
-                    .response(
+                let outcome = request
+                    .send(
+                        state,
+                        &request.template,
                         messages,
-                        None,
-                        request.cancel,
-                        None,
-                        0,
-                        ResponseContext {
-                            paid: Some(&mut *usage),
-                            origin: request.origin.clone(),
-                            compaction: Some(request.boundary),
-                            force_text,
-                            container: None,
-                            previous_message_id: None,
-                            template: Some(&request.template),
-                            wire_profile: request.wire_profile,
-                            effect: None,
-                            journal: None,
-                            threaded: false,
-                            preempt: None,
-                            scope: WireScope::Side(request.side),
-                            stored: Some(&messages[..stored_len]),
-                        },
+                        Some(&messages[..stored_len]),
+                        force_text,
+                        usage,
                     )
                     .await;
                 match outcome {
-                    Err(failure) if !stripped_thinking && unsigned_thinking(&failure.error) => {
+                    Ok(response) => break response,
+                    Err(SummaryFailure::Terminal(error)) => return Err(error),
+                    Err(SummaryFailure::Initial(failure))
+                        if !stripped_thinking && unsigned_thinking(&failure.error) =>
+                    {
                         history::strip_thinking(messages);
                         stripped_thinking = true;
                     }
-                    Err(failure)
+                    Err(SummaryFailure::Initial(failure))
                         if !stripped_binding
                             && refused_thinking_binding(&failure.error)
                             && strip_thinking_binding(&mut request.template.thinking) =>
                     {
                         stripped_binding = true;
                     }
-                    Err(failure)
+                    Err(SummaryFailure::Initial(failure))
                         if let Some(rounds) = request.trim
                             && failure.recovery.is_none()
                             && request_too_large(&failure.error)
@@ -492,15 +570,14 @@ pub(super) fn summarize_text<'a>(
                             "Recovery summary too large; omitting the oldest exchange"
                         );
                     }
-                    outcome => break outcome.map_err(|failure| failure.error)?,
+                    Err(SummaryFailure::Initial(failure)) => return Err(failure.error),
                 }
             };
             let calls_tools = outcome
-                .message
                 .content
                 .iter()
                 .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
-            response = Some(outcome.message);
+            response = Some(outcome);
             if !calls_tools {
                 break;
             }

@@ -222,6 +222,7 @@ pub enum Mutation {
     TurnLatchLeaksAcrossTurns,
     FallbackRetriesRefusingModel,
     WordsBeforeToolsSkipped,
+    SummarySkipsFallback,
 }
 
 type Loan = (

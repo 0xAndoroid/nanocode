@@ -286,7 +286,8 @@ fn cut_off(
         return;
     }
     let mut usage = started.map_or_else(Usage::default, |started| started.usage().clone());
-    usage.estimated_cost = state.estimate_cost(Some(request), &usage);
+    usage.estimated_cost =
+        state.estimate_cost_as(Some(request), &usage, scope.fallback_model().as_deref());
     side.cut_off
         .update(|cut| add_usage(cut.get_or_insert_with(Usage::default), &usage));
 }
@@ -314,7 +315,12 @@ pub(super) fn request_response<'a>(
                          hedge: HedgeOutcome,
                          speed: Option<crate::Speed>,
                          outgoing: &[HistoryMessage]| {
-            state.price_response(context.template, &mut response.usage, hedge);
+            state.price_response(
+                context.template,
+                &mut response.usage,
+                hedge,
+                context.scope.fallback_model().as_deref(),
+            );
             emit_model_call_completed(
                 state,
                 events,
@@ -978,6 +984,19 @@ pub(super) fn request_response<'a>(
                             .receive_decode_ns
                             .saturating_add(telemetry::elapsed_ns(receive_started));
                         let ended = loop {
+                            if let Some(Ok(StreamEvent::MessageStart { message })) = &next
+                                && let WireScope::Side(side) = context.scope
+                                && side.fallback.get().is_some()
+                            {
+                                side.fallback.set(Some(SummaryFallback::Started {
+                                    model: if message.model.is_empty() {
+                                        request.model.clone()
+                                    } else {
+                                        message.model.clone()
+                                    },
+                                    id: message.id.clone(),
+                                }));
+                            }
                             if let Some(finished) = process_stream_event(
                                 state,
                                 events,

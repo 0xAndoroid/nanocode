@@ -5811,7 +5811,13 @@ enum CompactionBoundary {
     End,
 }
 
+enum SummaryFallback {
+    Requested(&'static str),
+    Started { model: String, id: String },
+}
+
 struct SideRender {
+    fallback: Atom<Option<SummaryFallback>>,
     cache: crate::WireCache,
     elided_memo: Atom<HashMap<u64, HistoryMessage>>,
     cut_off: Atom<Option<Usage>>,
@@ -5836,6 +5842,16 @@ enum WireScope<'a> {
 }
 
 impl WireScope<'_> {
+    fn fallback_model(self) -> Option<String> {
+        match self {
+            Self::Side(side) => match side.fallback.get().as_ref() {
+                Some(SummaryFallback::Started { model, .. }) => Some(model.clone()),
+                _ => None,
+            },
+            Self::Main(_) => None,
+        }
+    }
+
     const fn without_stamp(self) -> Self {
         match self {
             Self::Main(_) => Self::Main(None),
@@ -7189,6 +7205,15 @@ impl State {
         template: Option<&MessagesRequest>,
         usage: &crate::Usage,
     ) -> Option<EstimatedUsdCost> {
+        self.estimate_cost_as(template, usage, None)
+    }
+
+    fn estimate_cost_as(
+        &self,
+        template: Option<&MessagesRequest>,
+        usage: &crate::Usage,
+        served: Option<&str>,
+    ) -> Option<EstimatedUsdCost> {
         let (model, speed, ttl) = template.map_or_else(
             || (self.model(), self.speed(), self.cache_ttl()),
             |template| {
@@ -7202,7 +7227,8 @@ impl State {
                 )
             },
         );
-        model
+        served
+            .unwrap_or(&model)
             .parse::<nanocode_agent_core::ClaudeModel>()
             .ok()?
             .estimate_cost(usage.tokens(ttl), usage.served_fast(speed))
@@ -7914,8 +7940,9 @@ impl State {
         template: Option<&MessagesRequest>,
         usage: &mut Usage,
         hedge: HedgeOutcome,
+        served: Option<&str>,
     ) {
-        let estimate = self.estimate_cost(template, usage);
+        let estimate = self.estimate_cost_as(template, usage, served);
         usage.estimated_cost = if hedge.dispatched() {
             usage.hedge_input_tokens = usage
                 .input_tokens
@@ -7928,7 +7955,10 @@ impl State {
                 cache_creation: usage.cache_creation,
                 ..crate::Usage::default()
             };
-            match (estimate, self.estimate_cost(template, &duplicate)) {
+            match (
+                estimate,
+                self.estimate_cost_as(template, &duplicate, served),
+            ) {
                 (Some(estimate), Some(duplicate)) => Some(estimate.saturating_add(duplicate)),
                 (estimate, _) => estimate,
             }
@@ -8575,7 +8605,6 @@ impl State {
     async fn summarized_by_server(
         &self,
         request: &turn::SummaryRequest<'_>,
-        side: &SideRender,
         messages: &[HistoryMessage],
         usage: &mut Usage,
     ) -> Result<Option<(crate::MessageResponse, ContentBlock)>> {
@@ -8585,34 +8614,12 @@ impl State {
             None => json!({"type":"summarize"}),
         });
         template.context_management = None;
-        let outcome = self
-            .response(
-                messages,
-                None,
-                request.cancel,
-                None,
-                0,
-                ResponseContext {
-                    paid: Some(usage),
-                    origin: request.origin.clone(),
-                    compaction: Some(request.boundary),
-                    force_text: false,
-                    container: None,
-                    previous_message_id: None,
-                    template: Some(&template),
-                    wire_profile: request.wire_profile,
-                    effect: None,
-                    journal: None,
-                    threaded: false,
-                    preempt: None,
-                    scope: WireScope::Side(side),
-                    stored: None,
-                },
-            )
+        let outcome = request
+            .send(self, &template, messages, None, false, usage)
             .await;
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(failure) if refused_summary(&failure.error) => {
+            Err(turn::SummaryFailure::Initial(failure)) if refused_summary(&failure.error) => {
                 nanocode_trace::warn!(
                     target: "nanocode_claude",
                     session_id = %self.session_id,
@@ -8624,16 +8631,16 @@ impl State {
                 }
                 return Ok(None);
             }
-            Err(failure) => return Err(failure.error),
+            Err(turn::SummaryFailure::Initial(failure)) => return Err(failure.error),
+            Err(turn::SummaryFailure::Terminal(error)) => return Err(error),
         };
         let block = outcome
-            .message
             .content
             .iter()
             .find(|block| matches!(block, ContentBlock::Compaction { .. }))
             .cloned();
-        Ok(match (outcome.message.stop_reason, block) {
-            (Some(StopReason::Compaction), Some(block)) => Some((outcome.message, block)),
+        Ok(match (outcome.stop_reason, block) {
+            (Some(StopReason::Compaction), Some(block)) => Some((outcome, block)),
             _ => {
                 self.summary_refused.store(true, Ordering::SeqCst);
                 None
