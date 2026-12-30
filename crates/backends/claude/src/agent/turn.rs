@@ -737,13 +737,8 @@ pub(super) fn summarize_locked<'a>(
             )
             .await?;
 
-        context.active_context_tokens = packed_tokens(
-            cursor.template.system.as_ref(),
-            &tools,
-            &context.packed_messages(),
-        );
         context.auto_compaction_suppressed = true;
-        let outcome = state
+        let mut outcome = state
             .lifecycle(
                 cursor,
                 cancel,
@@ -753,8 +748,27 @@ pub(super) fn summarize_locked<'a>(
                     compact_summary: summary,
                 },
             )
-            .await?;
-        State::hook_context(context, &outcome);
+            .await;
+        if let Ok(outcome) = &mut outcome
+            && !outcome.additional_context.is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::PostCompactContextDropped)
+        {
+            let after_summary = usize::from(context.summary.is_empty());
+            let messages = outcome
+                .additional_context
+                .drain(..)
+                .map(|text| Message::text(Role::User, text).into());
+            context
+                .messages
+                .vec_mut()
+                .splice(after_summary..after_summary, messages);
+        }
+        context.active_context_tokens = packed_tokens(
+            cursor.template.system.as_ref(),
+            &tools,
+            &context.packed_messages(),
+        );
+        State::hook_context(context, &outcome?);
         Ok(response.usage)
     })
 }
