@@ -693,7 +693,7 @@ impl State {
         facts.decide(turn, decision).await.map(drop)
     }
 
-    async fn typed_messages(&self, messages: &[HistoryMessage]) -> Result<Vec<Message>> {
+    pub(super) async fn typed_messages(&self, messages: &[HistoryMessage]) -> Result<Vec<Message>> {
         let loaded = match messages.iter().any(HistoryMessage::is_unloaded) {
             true => self.load_stored(messages).await?,
             false => Vec::new(),

@@ -284,7 +284,7 @@ pub(crate) async fn settle(sched: &crate::sched::Sched, job: &Job) {
 pub(crate) struct JobTable {
     jobs: Vec<Rc<Job>>,
     /// The parent's jobs, which `jobs` in a pipeline stage still lists (bash does; a
-    /// `( … )` subshell lists none). Nothing else sees them.
+    /// `( … )` subshell lists none).
     shown: Vec<Rc<Job>>,
     /// Finished jobs already reported, newest last: `wait PID` still answers their
     /// status, as bash remembers its last background pids.
@@ -381,6 +381,15 @@ impl JobTable {
     /// one of psh's own numbers (above any real pid) that names no job now.
     pub(crate) fn gone(&self, pid: u32) -> bool {
         pid >= VIRTUAL_PID_BASE || self.reaped.iter().any(|j| j.owns(pid))
+    }
+
+    pub(crate) fn visible_process(&self, pid: u32) -> Option<&Job> {
+        self.shown
+            .iter()
+            .chain(&self.jobs)
+            .rev()
+            .find(|job| job.owns(pid))
+            .map(Rc::as_ref)
     }
 
     pub(crate) fn by_pid(&self, pid: u32) -> Option<Rc<Job>> {

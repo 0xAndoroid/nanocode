@@ -4900,6 +4900,14 @@ impl ClaudeFold {
             ) {
                 return Err(rejected(seq, "a Claude template is not harness context"));
             }
+            if input.turn.is_empty()
+                && matches!(decision, ClaudeDecision::Splice { from: 0, to: 0, .. })
+                && self.idle()
+                && self.messages.is_empty()
+                && self.inputs.is_empty()
+            {
+                return self.backend(seq, &decision);
+            }
             if self
                 .open
                 .as_ref()

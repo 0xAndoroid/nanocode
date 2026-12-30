@@ -752,6 +752,16 @@ pub(super) async fn open(
     options: Options,
     fresh: bool,
 ) -> Checked<Session> {
+    open_with_hook(wire, medium, options, fresh, None).await
+}
+
+pub(super) async fn open_with_hook(
+    wire: &Arc<Wire>,
+    medium: &Medium,
+    options: Options,
+    fresh: bool,
+    hook: Option<Arc<dyn nanocode::claude::ClaudeToolHooks>>,
+) -> Checked<Session> {
     let tool = |name: &str, about: &str| {
         nanocode::FunctionTool::new(
             name,
@@ -824,6 +834,10 @@ pub(super) async fn open(
                 Some(project) => builder.environment(
                     nanocode::claude::ClaudeEnvironment::new().project_instructions(project),
                 ),
+                None => builder,
+            };
+            let builder = match &hook {
+                Some(hook) => builder.tool_hooks(Arc::clone(hook)),
                 None => builder,
             };
             Ok(match options.searches {

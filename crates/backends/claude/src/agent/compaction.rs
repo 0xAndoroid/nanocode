@@ -561,6 +561,7 @@ impl State {
         {
             head.push(Message::effort(effort).into());
         }
+        let hook_at = head.len();
         let place = |at: usize| -> Result<u32> {
             let offset = at.saturating_sub(install.cut.items);
             let before = after
@@ -633,6 +634,7 @@ impl State {
             turns,
             idle: matches!(live.place, Place::Rest),
             trigger: trigger_name(install.trigger),
+            hook_at,
             closes,
         };
         let (summary, host_binding) = Box::pin(self.settle_compaction(
@@ -641,6 +643,7 @@ impl State {
             (next, text, response),
             settling,
             &step,
+            install.kept,
         ))
         .await?;
         if let Place::Round { pending, .. } = &mut live.place {

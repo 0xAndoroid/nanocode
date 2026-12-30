@@ -5712,6 +5712,7 @@ struct Settling {
     turns: Vec<TailTurn>,
     idle: bool,
     trigger: &'static str,
+    hook_at: usize,
     closes: Closes,
 }
 
@@ -8490,6 +8491,7 @@ impl State {
         (mut next, summary, response): (Conversation, String, crate::MessageResponse),
         settling: Settling,
         step: &str,
+        kept: &mut Vec<TailTurn>,
     ) -> Result<(String, Option<StagedToolDescription>)> {
         let mut candidate = cursor.clone();
         if let Some(own) = self.unlatched_model(context, &next) {
@@ -8497,9 +8499,10 @@ impl State {
         }
         let Settling {
             ticket,
-            turns,
+            mut turns,
             idle,
             trigger,
+            hook_at,
             closes,
         } = settling;
         let (text, staged) = self.stage_prefix(&mut candidate).await?;
@@ -8533,24 +8536,19 @@ impl State {
             tools: candidate.template.tools.clone(),
             host_binding: candidate.host_binding.clone(),
         });
-        if self.facts().is_some_and(|f| f.facts_only()) {
-            self.fact_compacted(&candidate, &response, &next, idle, (ticket, turns))
-                .await?;
-            if idle {
-                if let (Some(policy), Some(id)) = (&self.policy, &candidate.operation)
-                    && let Err(error) = policy.complete(id.clone(), Value::Null, Value::Null).await
-                {
-                    next.recovery_notices.push(error.to_string());
-                }
-            } else if let Err(error) = self
-                .defer_cursor(&mut candidate, &mut next, &mut Journal::default())
-                .await
-            {
-                drop(self.held.take());
-                next.recovery_notices.push(error.to_string());
-            }
+        let facts_only = self.facts().is_some_and(|f| f.facts_only());
+        let mut persisted = None;
+        if facts_only {
+            self.fact_compacted(
+                &candidate,
+                &response,
+                &next,
+                idle,
+                (ticket.clone(), turns.clone()),
+            )
+            .await?;
         } else {
-            let persisted = durable::SystemContext {
+            let system = durable::SystemContext {
                 date: text.date.clone(),
                 instructions: text.key.clone(),
                 text: text.instructions.clone(),
@@ -8563,12 +8561,120 @@ impl State {
                     || !crate::sim::mutated(crate::sim::Mutation::RecoveryForgetsInstall))
                 .then(|| ticket.clone()),
             };
-            Box::pin(self.commit_compaction_cursor(&mut next, &mut candidate, idle, persisted))
-                .await?;
+            Box::pin(self.commit_compaction_cursor(
+                &mut next,
+                &mut candidate,
+                idle,
+                system.clone(),
+            ))
+            .await?;
             if let Err(error) = self
-                .fact_compacted(&candidate, &response, &next, idle, (ticket, turns))
+                .fact_compacted(
+                    &candidate,
+                    &response,
+                    &next,
+                    idle,
+                    (ticket.clone(), turns.clone()),
+                )
                 .await
             {
+                next.recovery_notices.push(error.to_string());
+            }
+            persisted = Some(system);
+        }
+        let event = crate::ClaudeLifecycleEvent::PostCompact {
+            trigger: trigger.into(),
+            compact_summary: summary.clone(),
+        };
+        match self
+            .lifecycle(
+                &candidate,
+                &Cancellation::default(),
+                &format!("{step}-post"),
+                event,
+            )
+            .await
+        {
+            Ok(mut outcome) => {
+                Self::hook_context(&mut next, &outcome);
+                if !outcome.additional_context.is_empty()
+                    && !crate::sim::mutated(crate::sim::Mutation::PostCompactContextDropped)
+                {
+                    let added = outcome.additional_context.len();
+                    let at = hook_at.min(next.messages.len());
+                    let messages = outcome
+                        .additional_context
+                        .drain(..)
+                        .map(|text| Message::text(Role::User, text).into());
+                    next.messages.vec_mut().splice(at..at, messages);
+                    let shift = u32::try_from(added).map_err(provider_error)?;
+                    for turn in &mut turns {
+                        turn.start = turn.start.map(|s| s.saturating_add(shift));
+                        turn.end = turn.end.map(|e| e.saturating_add(shift));
+                    }
+                    kept.clone_from(&turns);
+                    if !self.archives_compacted() {
+                        next.admitted_tool_ids = next.admitted_tool_ids.listed(&next.messages);
+                    }
+                    let packed = next.packed_messages();
+                    next.active_context_tokens = turn::packed_tokens_with(
+                        &candidate.template.model,
+                        candidate.template.system.as_ref(),
+                        &candidate.template.tools,
+                        &packed,
+                        self.image_elision,
+                    );
+                    self.retain_pending(&mut candidate, &packed);
+                    drop(packed);
+                    if facts_only {
+                        self.fact_compacted(&candidate, &response, &next, idle, (ticket, turns))
+                            .await?;
+                    } else {
+                        if let Some(system) = persisted {
+                            if idle {
+                                if let Some(policy) = &self.policy {
+                                    let mut snapshot = self.snapshot(&next).await?;
+                                    snapshot.context = Some(system);
+                                    policy
+                                        .checkpoint(
+                                            serde_json::to_value(&snapshot)
+                                                .map_err(provider_error)?,
+                                        )
+                                        .await?;
+                                }
+                            } else {
+                                Box::pin(self.commit_compaction_cursor(
+                                    &mut next,
+                                    &mut candidate,
+                                    false,
+                                    system,
+                                ))
+                                .await?;
+                            }
+                        }
+                        if let Err(error) = self
+                            .fact_compacted(&candidate, &response, &next, idle, (ticket, turns))
+                            .await
+                        {
+                            next.recovery_notices.push(error.to_string());
+                        }
+                    }
+                }
+            }
+            Err(error) => next.recovery_notices.push(error.to_string()),
+        }
+        if facts_only {
+            if idle {
+                if let (Some(policy), Some(id)) = (&self.policy, &candidate.operation)
+                    && let Err(error) = policy.complete(id.clone(), Value::Null, Value::Null).await
+                {
+                    next.recovery_notices.push(error.to_string());
+                }
+            } else if let Err(error) = self
+                .defer_cursor(&mut candidate, &mut next, &mut Journal::default())
+                .await
+            {
+                drop(self.held.take());
                 next.recovery_notices.push(error.to_string());
             }
         }
@@ -8583,22 +8689,6 @@ impl State {
         *cursor = candidate;
         if let (Some(staged), Some(runtime)) = (&staged, &self.tool_runtime) {
             runtime.commit_compaction_mcp_description(&self.session_id, staged);
-        }
-        let event = crate::ClaudeLifecycleEvent::PostCompact {
-            trigger: trigger.into(),
-            compact_summary: summary.clone(),
-        };
-        match self
-            .lifecycle(
-                cursor,
-                &Cancellation::default(),
-                &format!("{step}-post"),
-                event,
-            )
-            .await
-        {
-            Ok(outcome) => Self::hook_context(context, &outcome),
-            Err(error) => context.recovery_notices.push(error.to_string()),
         }
         Ok((summary, staged))
     }

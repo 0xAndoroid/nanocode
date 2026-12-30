@@ -40,6 +40,7 @@ pub const COVERAGE: &[&str] = &[
     "claude_children_deferred_parent",
     "claude_children_recorded",
     "claude_children_fork_refused",
+    "claude_children_fork_cold",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,15 +48,17 @@ pub enum Mutation {
     ChildInMemory,
     ModelUnrestored,
     ForkInMemory,
+    ForkSeedSkipped,
     DeferredInMemory,
     ForkOverHistory,
     ChildUnrecorded,
 }
 
-pub const ALL: [Mutation; 6] = [
+pub const ALL: [Mutation; 7] = [
     Mutation::ChildInMemory,
     Mutation::ModelUnrestored,
     Mutation::ForkInMemory,
+    Mutation::ForkSeedSkipped,
     Mutation::DeferredInMemory,
     Mutation::ForkOverHistory,
     Mutation::ChildUnrecorded,
@@ -69,13 +72,14 @@ impl Mutation {
             Self::ChildInMemory => "claude_children_in_memory",
             Self::ModelUnrestored => "claude_children_model_unrestored",
             Self::ForkInMemory => "claude_children_fork_in_memory",
+            Self::ForkSeedSkipped => "claude_children_fork_seed_skipped",
             Self::DeferredInMemory => "claude_children_deferred_in_memory",
         }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::ForkOverHistory | Self::ChildUnrecorded => Invariant::D1,
+            Self::ForkOverHistory | Self::ChildUnrecorded | Self::ForkSeedSkipped => Invariant::D1,
             Self::ChildInMemory
             | Self::ModelUnrestored
             | Self::ForkInMemory
@@ -88,6 +92,7 @@ impl Mutation {
             Self::ChildInMemory => nanocode::claude::sim::Mutation::FactsChildInMemory,
             Self::ModelUnrestored => nanocode::claude::sim::Mutation::FactsModelUnrestored,
             Self::ForkInMemory => nanocode::claude::sim::Mutation::FactsForkInMemory,
+            Self::ForkSeedSkipped => nanocode::claude::sim::Mutation::FactsForkSeedSkipped,
             Self::DeferredInMemory => nanocode::claude::sim::Mutation::FactsDeferredChildInMemory,
             Self::ForkOverHistory => nanocode::claude::sim::Mutation::FactsForkOverHistory,
             Self::ChildUnrecorded => nanocode::claude::sim::Mutation::FactsChildUnrecorded,
@@ -323,20 +328,32 @@ fn client(shared: &Arc<Shared>, hold: Option<usize>) -> Result<ClaudeClient, Str
     )
 }
 
-async fn deferred_parent(
+fn runtime(
     gates: &Arc<GateFacts>,
     shared: &Arc<Shared>,
     client: ClaudeClient,
-) -> Result<(nanocode_agent::Runtime<Announcing>, Agent), String> {
+    gated: bool,
+) -> Result<nanocode_agent::Runtime<Announcing>, String> {
     let sessions = nanocode::session_store(GateStateStore::new(Arc::clone(gates)))
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = nanocode_agent::Runtime::<Announcing>::builder(crate::context())
+    let builder = nanocode_agent::Runtime::<Announcing>::builder(crate::context())
         .tools(catalog(shared).map_err(|error| format!("tools: {error}"))?)
         .workspace(std::env::temp_dir())
         .durability(sessions)
-        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true));
+    let builder = if gated {
+        builder
+            .gate_turns(Arc::clone(gates))
+            .acknowledge_started_turns()
+    } else {
+        builder
+    };
+    builder
         .build()
-        .map_err(|error| format!("runtime build: {error}"))?;
+        .map_err(|error| format!("runtime build: {error}"))
+}
+
+async fn root(runtime: &nanocode_agent::Runtime<Announcing>) -> Result<Agent, String> {
     let (parent, events) = runtime
         .spawn()
         .session_id(ROOT)
@@ -346,7 +363,7 @@ async fn deferred_parent(
         .await
         .map_err(|error| format!("deferred facts-only parent: {error}"))?;
     drop(events);
-    Ok((runtime, parent))
+    Ok(parent)
 }
 
 struct Parent {
@@ -362,7 +379,8 @@ async fn parent(
 ) -> Result<Parent, String> {
     let client = client(shared, hold)?;
     if shared.deferred {
-        let (runtime, agent) = deferred_parent(gates, shared, client).await?;
+        let runtime = runtime(gates, shared, client, false)?;
+        let agent = root(&runtime).await?;
         return Ok(Parent {
             _runtime: Some(runtime),
             agent,
@@ -794,11 +812,128 @@ pub(super) async fn recorded(
     }
 }
 
+fn cold_parent_prompt() -> String {
+    format!("{PARENT_PROMPT}{}", "x".repeat(nanocode_gatelog::WHOLE_MAX))
+}
+
+async fn start_cold_fork(
+    memory: Arc<MemoryGates>,
+    shared: Arc<Shared>,
+    interrupted: bool,
+) -> Result<(), String> {
+    let gates = Arc::new(GateFacts::new(config(Arc::clone(&memory))));
+    let runtime = runtime(
+        &gates,
+        &shared,
+        client(&shared, interrupted.then_some(1))?,
+        true,
+    )?;
+    let parent = root(&runtime).await?;
+    parent
+        .prompt(PromptRequest::new(cold_parent_prompt()).request_id(PARENT_TURN))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let before = memory.meter().template_bytes;
+    let (fork, _) = parent
+        .fork(nanocode::ForkRequest::latest())
+        .await
+        .map_err(|error| format!("create a cold fork: {error}"))?;
+    if memory.meter().template_bytes != before {
+        return Err("the cold fork wrote inherited messages as a template".to_owned());
+    }
+    shared.spawned.set(Some(fork.session_id().to_owned()));
+    if interrupted {
+        fork.prompt(PromptRequest::new(prompt(0)).request_id(request_id(0)))
+            .await
+            .map_err(|error| error.to_string())?
+            .result()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+async fn open_cold_fork(memory: Arc<MemoryGates>, shared: Arc<Shared>) -> Result<(), String> {
+    let gates = Arc::new(GateFacts::new(config(memory)));
+    let runtime = runtime(&gates, &shared, client(&shared, None)?, true)?;
+    let id = shared
+        .spawned
+        .read(Clone::clone)
+        .ok_or("the cold fork has no ID")?;
+    let (fork, _) = runtime
+        .open_session(&id)
+        .await
+        .map_err(|error| error.to_string())?;
+    fork.prompt(PromptRequest::new(prompt(0)).request_id(request_id(0)))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn judge_cold_fork(run: &mut Run, plan: &Plan) -> Result<(), String> {
+    let clock = Clock::new();
+    let parent_prompt = cold_parent_prompt();
+    for interrupted in [false, true] {
+        let memory = Arc::new(MemoryGates::new());
+        let shared = plan.shared();
+        let work = start_cold_fork(Arc::clone(&memory), Arc::clone(&shared), interrupted);
+        let start = epoch(run.seed, &clock, SCOPE, work);
+        let requests = shared.bodies.read(Vec::len);
+        if interrupted {
+            if !matches!(start, (Ended::Crashed | Ended::Stuck, None)) || requests != 2 {
+                return Err(format!(
+                    "the fork did not stop in its first model request: {start:?}"
+                ));
+            }
+        } else {
+            finished("the fork before its first turn", start)?;
+        }
+        let work = open_cold_fork(memory, Arc::clone(&shared));
+        let opened = finished("the cold fork", epoch(run.seed, &clock, RESTARTED, work));
+        let invalid = shared.bodies.read(|bodies| {
+            bodies.get(requests).is_none_or(|body| {
+                let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+                !parsed["messages"].as_array().is_some_and(|messages| {
+                    let mut history = messages
+                        .iter()
+                        .map(|message| (message["role"].as_str(), text_of(&message["content"])));
+                    history.any(|(role, text)| role == Some("user") && text.contains(&parent_prompt))
+                        && history
+                            .any(|(role, text)| role == Some("assistant") && text == done(u64::MAX))
+                })
+            })
+        });
+        if let Err(error) = opened {
+            run.fail(
+                Invariant::D1,
+                format!("cold fork (interrupted: {interrupted}): {error}"),
+            );
+        } else if invalid {
+            run.fail(
+                Invariant::D1,
+                format!("cold fork lost its inherited prompt (interrupted: {interrupted})"),
+            );
+        } else {
+            run.cover("claude_children_fork_cold");
+        }
+    }
+    Ok(())
+}
+
 fn scenario(run: &mut Run) -> Result<(), String> {
     let seed = run.seed;
     let plan = plan(run);
     let turns = plan.turns;
     let clock = Clock::new();
+    if plan.arm == Arm::Fork {
+        judge_cold_fork(run, &plan)?;
+    }
     let reference = plan.shared();
     let unbroken = Arc::new(MemoryGates::new());
     let work = child(

@@ -159,6 +159,7 @@ pub mod sim {
         StoppedAgentUnhealed,
         ForkTurnsUnhooked,
         PublishedUnplaced,
+        InitialThinkingDropped,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

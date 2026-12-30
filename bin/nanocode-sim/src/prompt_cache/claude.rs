@@ -4115,12 +4115,18 @@ fn check_bash_output_limit(seed: u64) -> Result<(), String> {
     )
 }
 
+const POST_COMPACT_CONTEXT: &str = "PostCompact milestone context";
+const POST_COMPACT_DIAGNOSTIC: &str = "PostCompact milestone diagnostic";
+
 #[derive(Default)]
 struct CompactHook(Atom<Option<String>>);
 
 impl ClaudeToolHooks for CompactHook {
     fn handles_lifecycle(&self, event: &ClaudeLifecycleEvent) -> bool {
-        matches!(event, ClaudeLifecycleEvent::PreCompact { .. })
+        matches!(
+            event,
+            ClaudeLifecycleEvent::PreCompact { .. } | ClaudeLifecycleEvent::PostCompact { .. }
+        )
     }
 
     fn lifecycle<'a>(
@@ -4128,14 +4134,25 @@ impl ClaudeToolHooks for CompactHook {
         invocation: &'a ClaudeLifecycleInvocation,
     ) -> ClaudeHookFuture<'a, Result<ClaudeLifecycleOutcome, String>> {
         Box::pin(async move {
-            if let ClaudeLifecycleEvent::PreCompact {
-                custom_instructions,
-                ..
-            } = &invocation.event
-            {
-                self.0.set(Some(custom_instructions.clone()));
+            let mut outcome = ClaudeLifecycleOutcome::default();
+            match &invocation.event {
+                ClaudeLifecycleEvent::PreCompact {
+                    custom_instructions,
+                    ..
+                } => {
+                    self.0.set(Some(custom_instructions.clone()));
+                }
+                ClaudeLifecycleEvent::PostCompact { trigger, .. } => {
+                    if trigger == "manual" {
+                        outcome.diagnostics.push(POST_COMPACT_DIAGNOSTIC.to_owned());
+                    }
+                    outcome
+                        .additional_context
+                        .push(POST_COMPACT_CONTEXT.to_owned());
+                }
+                _ => {}
             }
-            Ok(ClaudeLifecycleOutcome::default())
+            Ok(outcome)
         })
     }
 
@@ -4147,6 +4164,130 @@ impl ClaudeToolHooks for CompactHook {
     ) -> ClaudeHookFuture<'a, Result<ClaudeToolDecision, String>> {
         Box::pin(async { Ok(ClaudeToolDecision::Allow) })
     }
+}
+
+fn sse_compaction_blocks(id: &str, stop: &str, input_tokens: u64, blocks: &[Value]) -> String {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": id, "type": "message", "role": "assistant", "model": MODEL_OPUS,
+            "content": [], "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+        }
+    });
+    let mut body = format!("event: message_start\ndata: {start}\n\n");
+    for (index, block) in blocks.iter().enumerate() {
+        let start = json!({"type": "content_block_start", "index": index, "content_block": block});
+        let end = json!({"type": "content_block_stop", "index": index});
+        body.push_str(&format!(
+            "event: content_block_start\ndata: {start}\n\n\
+             event: content_block_stop\ndata: {end}\n\n"
+        ));
+    }
+    let delta = json!({
+        "type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 32},
+    });
+    body.push_str(&format!(
+        "event: message_delta\ndata: {delta}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    ));
+    body
+}
+
+fn check_post_compact_server_turn(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_post_compact_server_turn", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let tool = json!({
+                "type": "server_tool_use", "id": "srvtoolu_search",
+                "name": "web_search", "input": {"query": "milestones"},
+            });
+            let summary = json!({
+                "type": "compaction", "content": "A summary", "signature": "summary-signature",
+            });
+            let result = json!({
+                "type": "web_search_tool_result", "tool_use_id": "srvtoolu_search", "content": [],
+            });
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_compaction_blocks("msg_pause", "pause_turn", 18_500, &[tool]),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_compaction_blocks(
+                            "msg_compact",
+                            "compaction",
+                            18_600,
+                            &[summary],
+                        ),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_compaction_blocks(
+                            "msg_resume",
+                            "end_turn",
+                            600,
+                            &[result, json!({"type": "text", "text": "Search complete."})],
+                        ),
+                    },
+                ],
+            );
+            let (agent, _) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+                crate::context(),
+            )
+            .context_window_tokens(15_000)
+            .auto_compact_window_tokens(10_000)
+            .tool_hooks(Arc::new(CompactHook::default()))
+            .build()
+            .map_err(|err| err.to_string())?;
+            run_prompt(&agent, PromptRequest::new("Find the project milestones.")).await?;
+            check_post_compact_server_wire(&transport.captured())
+        }
+    })
+}
+
+fn check_post_compact_server_wire(captured: &[CapturedRequest]) -> Result<(), String> {
+    let [_, compact, next] = captured else {
+        return Err(format!(
+            "expected three paused-turn requests, got {}",
+            captured.len()
+        ));
+    };
+    if parse_wire(&compact.body, "server compaction")?
+        .get("compaction")
+        .is_none()
+    {
+        return Err("paused turn did not compact on the server".to_owned());
+    }
+    let next = parse_wire(&next.body, "first request after paused-turn compaction")?;
+    let blocks = next["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .collect::<Vec<_>>();
+    let summary = blocks
+        .iter()
+        .position(|block| block["type"] == "compaction");
+    let context = blocks
+        .iter()
+        .position(|block| block["type"] == "text" && block["text"] == POST_COMPACT_CONTEXT);
+    let tool = blocks
+        .iter()
+        .position(|block| block["id"] == "srvtoolu_search");
+    if !matches!((summary, context, tool), (Some(summary), Some(context), Some(tool))
+        if summary < context && context < tool)
+    {
+        return Err(
+            "expected PostCompact context between the summary and open server tool".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn check_manual_compaction_instructions(seed: u64) -> Result<(), String> {
@@ -4228,6 +4369,22 @@ fn check_manual_compaction_wire(
         return Err("fallback compaction did not receive the summary instructions".to_owned());
     }
     let next = parse_wire(&next.body, "first turn after manual compaction")?;
+    let has_context = next["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "user")
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .any(|block| block["type"] == "text" && block["text"] == POST_COMPACT_CONTEXT);
+    if !has_context {
+        return Err("Claude dropped PostCompact additional context".to_owned());
+    }
+    if !messages_contain_text(
+        &next,
+        &format!("Lifecycle hook diagnostic: {POST_COMPACT_DIAGNOSTIC}"),
+    ) {
+        return Err("Claude dropped the PostCompact diagnostic".to_owned());
+    }
     if messages_contain_text(&next, instructions) {
         return Err("summary instructions leaked into a subsequent turn".to_owned());
     }
@@ -4241,8 +4398,9 @@ pub fn run(
     digest: &mut u64,
 ) -> Result<(), String> {
     check_manual_compaction_instructions(seed)?;
-    stats.claude_checks += 1;
-    stats.compactions += 1;
+    check_post_compact_server_turn(seed)?;
+    stats.claude_checks += 2;
+    stats.compactions += 2;
     check_direct_fallback_wire(seed)?;
     check_pinned_start(seed, stats, digest)?;
     check_bash_output_limit(seed)?;
