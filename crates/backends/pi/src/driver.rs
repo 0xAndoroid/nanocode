@@ -2414,7 +2414,7 @@ impl Inner {
             self.check_turn()?;
             let thinking = self.thinking();
             let model_started = nanocode_platform::now();
-            let model_result = {
+            let (model_call_index, model_result) = {
                 let mut call = self.model_call(&events, thinking);
                 let model_fut = self.call_model(
                     ModelRequest {
@@ -2445,7 +2445,7 @@ impl Inner {
                     call.fail(true);
                     continue;
                 };
-                result
+                (u64::from(call.index), result)
             };
             let mut response = match model_result {
                 Ok(resp) => {
@@ -2661,6 +2661,7 @@ impl Inner {
                             "call_id": call.id,
                             "tool": call.name,
                             "arguments": call.arguments,
+                            "model_call_index": model_call_index + u64::from(crate::sim::mutated(crate::sim::Mutation::RootCallShifted)),
                         }),
                     );
                 }
@@ -2671,7 +2672,6 @@ impl Inner {
                 let root_session_id = &self.config.lineage.root_session_id;
                 let runtime = &self.config.runtime;
                 let session_settings = &self.config.session_context.settings;
-                let model_call_index = u64::from(self.model_calls.load(Ordering::Acquire));
                 let batch_events = &events;
                 let refuse_notice = refuse_before_words.as_deref();
                 let batch_results = join_in_order(batch.clone().map(|idx| {

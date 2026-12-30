@@ -56,6 +56,7 @@ pub enum Mutation {
     InstallIdUnstored,
     TailRewindKeepsTurn,
     GrowthInstalled,
+    RootCallShifted,
     SummaryTakesTurnCall,
     SummaryTakesTurnRound,
     SummaryLogged,

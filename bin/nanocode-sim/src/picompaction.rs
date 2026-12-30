@@ -130,6 +130,7 @@ mutations! {
     InstallIdUnstored => "install_id_unstored", pi;
     TailRewindKeepsTurn => "tail_rewind_keeps_turn", pi;
     GrowthInstalled => "growth_installed", pi;
+    RootCallShifted => "root_call_shifted", pi;
     SummaryTakesTurnCall => "summary_takes_turn_call", pi;
     SummaryTakesTurnRound => "summary_takes_turn_round", pi;
     SummaryLogged => "summary_logged", pi;
@@ -1618,6 +1619,20 @@ async fn turn_beside(google: bool, summary: bool) -> Result<(Vec<Value>, Vec<Str
         if receipt.status() != "cancelled" {
             return Err(format!("the held summary ended {}", status(&receipt)));
         }
+    }
+    let roots = events
+        .iter()
+        .filter(|event| event.kind == AgentEventKind::ToolCall)
+        .map(|event| {
+            serde_json::from_str::<Value>(event.payload.get())
+                .map(|payload| payload["model_call_index"].as_u64())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    if roots != [Some(1), Some(1)] {
+        return Err(format!(
+            "expected both probes in the first model call, got {roots:?}"
+        ));
     }
     let mut seen = vec![format!("input {input}")];
     seen.extend(events.iter().filter_map(|event| {

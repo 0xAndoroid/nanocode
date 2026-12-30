@@ -1241,6 +1241,7 @@ default_table='
 1 canary_pi_compaction_install_id_unstored canary:8 --scenario pi_compaction --mutation install_id_unstored
 1 canary_pi_compaction_tail_rewind_keeps_turn canary:8 --scenario pi_compaction --mutation tail_rewind_keeps_turn
 1 canary_pi_compaction_growth_installed canary:8 --scenario pi_compaction --mutation growth_installed
+1 canary_pi_compaction_root_call_shifted canary:8 --scenario pi_compaction --mutation root_call_shifted
 1 canary_pi_compaction_summary_takes_turn_call canary:8 --scenario pi_compaction --mutation summary_takes_turn_call
 1 canary_pi_compaction_summary_takes_turn_round canary:8 --scenario pi_compaction --mutation summary_takes_turn_round
 1 canary_pi_compaction_summary_logged canary:8 --scenario pi_compaction --mutation summary_logged
