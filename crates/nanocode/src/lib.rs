@@ -104,12 +104,13 @@ pub mod pi {
 ))]
 pub mod freehand {
     pub use nanocode_backend_freehand::{
-        AnthropicEndpoint, BASH_DESCRIPTION, CacheRetention, DEFAULT_MODEL, Deadline, Endpoints,
-        FAMILY, FORMAT, FreehandCheckpoint, FreehandCheckpointFormat, FreehandDecision,
-        FreehandExtract, FreehandFold, FreehandHarness, GoogleEndpoint, HAND_TOOLS, OpenAiEndpoint,
-        ProviderKind, SYSTEM_PROMPT, Spend, SpendCapReached, UsdAmount, Wire,
-        default_context_window, default_max_output_tokens, host_tools, list_price, local_tools,
-        native_sender,
+        AnthropicEndpoint, BASH_DESCRIPTION, CacheRetention, DEFAULT_ANTHROPIC_BASE_URL,
+        DEFAULT_CODEX_BASE_URL, DEFAULT_GOOGLE_BASE_URL, DEFAULT_MODEL, DEFAULT_OPENAI_BASE_URL,
+        Deadline, Endpoints, FAMILY, FORMAT, FreehandCheckpoint, FreehandCheckpointFormat,
+        FreehandDecision, FreehandExtract, FreehandFold, FreehandHarness, GoogleEndpoint,
+        HAND_TOOLS, OpenAiEndpoint, ProviderKind, SYSTEM_PROMPT, Spend, SpendCapReached, UsdAmount,
+        Wire, default_context_window, default_max_output_tokens, host_tools, list_price,
+        local_tools, native_sender,
     };
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

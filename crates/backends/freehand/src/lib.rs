@@ -19,9 +19,11 @@ pub use fold::{FreehandDecision, FreehandFold};
 pub use harness::{DEFAULT_MODEL, FreehandHarness, native_sender};
 pub use meter::{Spend, SpendCapReached, list_price};
 pub use nanocode_agent_core::UsdAmount;
-pub use nanocode_model_wire::anthropic::AnthropicEndpoint;
-pub use nanocode_model_wire::google::GoogleEndpoint;
-pub use nanocode_model_wire::openai::OpenAiEndpoint;
+pub use nanocode_model_wire::anthropic::{AnthropicEndpoint, DEFAULT_ANTHROPIC_BASE_URL};
+pub use nanocode_model_wire::google::{DEFAULT_GOOGLE_BASE_URL, GoogleEndpoint};
+pub use nanocode_model_wire::openai::{
+    DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_BASE_URL, OpenAiEndpoint,
+};
 pub use nanocode_model_wire::types::{
     CacheRetention, ProviderKind, default_context_window, default_max_output_tokens,
 };
