@@ -712,6 +712,9 @@ impl AntigravityHarness {
             (None, Some(imported)) => {
                 let driver = driver.restore_payload(&imported)?;
                 driver.import().await?;
+                if forked && is_fork {
+                    driver.inner.seed_fork().await?;
+                }
                 driver
             }
             (None, None) => driver,

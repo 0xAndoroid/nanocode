@@ -45,6 +45,7 @@ pub enum Mutation {
     FactsChildInMemory,
     FactsChildModelUnrestored,
     FactsForkInMemory,
+    FactsForkSeedSkipped,
     FactsBatchInMemory,
     FactsDeferredChildInMemory,
     FactsForkBased,

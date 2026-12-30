@@ -431,18 +431,38 @@ impl Inner {
             .map(drop)
     }
 
+    pub(crate) async fn seed_fork(&self) -> Result<()> {
+        let facts = self
+            .config
+            .facts
+            .as_ref()
+            .ok_or(NanocodeError::BackendContract {
+                detail: "a facts-only fork carries a fact log",
+            })?;
+        let settled = self.settled.get();
+        facts
+            .seed_fork(&settled.contents, self.inherited_requests(&settled))
+            .await
+    }
+
+    fn inherited_requests<'a>(&self, state: &'a crate::driver::State) -> &'a [String] {
+        if crate::sim::mutated(crate::sim::Mutation::FactsForkRequestsDropped) {
+            return &[];
+        }
+        let inherited = crate::fold::inherited(&state.requests, &state.contents);
+        let keep = self.profile.get().max_user_requests;
+        &inherited[inherited.len().saturating_sub(keep)..]
+    }
+
     pub(crate) async fn sync_inherited(
         &self,
         turn: &str,
         state: &crate::driver::State,
     ) -> Result<()> {
-        if !self.facts_only() || crate::sim::mutated(crate::sim::Mutation::FactsForkRequestsDropped)
-        {
+        if !self.facts_only() {
             return Ok(());
         }
-        let inherited = crate::fold::inherited(&state.requests, &state.contents);
-        let keep = self.profile.get().max_user_requests;
-        let kept = &inherited[inherited.len().saturating_sub(keep)..];
+        let kept = self.inherited_requests(state);
         let Some(facts) = self.config.facts.as_ref().filter(|_| !kept.is_empty()) else {
             return Ok(());
         };

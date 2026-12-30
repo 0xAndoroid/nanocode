@@ -36,6 +36,7 @@ pub const COVERAGE: &[&str] = &[
     "antigravity_children_deferred_parent",
     "antigravity_children_recorded",
     "antigravity_children_fork_refused",
+    "antigravity_children_fork_cold",
     "antigravity_children_compacting_parent",
 ];
 
@@ -44,6 +45,7 @@ pub enum Mutation {
     ChildInMemory,
     ModelUnrestored,
     ForkInMemory,
+    ForkSeedSkipped,
     BatchInMemory,
     DeferredInMemory,
     ForkBased,
@@ -52,10 +54,11 @@ pub enum Mutation {
     ChildUnrecorded,
 }
 
-pub const ALL: [Mutation; 9] = [
+pub const ALL: [Mutation; 10] = [
     Mutation::ChildInMemory,
     Mutation::ModelUnrestored,
     Mutation::ForkInMemory,
+    Mutation::ForkSeedSkipped,
     Mutation::BatchInMemory,
     Mutation::DeferredInMemory,
     Mutation::ForkBased,
@@ -73,6 +76,7 @@ impl Mutation {
             Self::ChildInMemory => "antigravity_children_in_memory",
             Self::ModelUnrestored => "antigravity_children_model_unrestored",
             Self::ForkInMemory => "antigravity_children_fork_in_memory",
+            Self::ForkSeedSkipped => "antigravity_children_fork_seed_skipped",
             Self::BatchInMemory => "antigravity_children_batch_in_memory",
             Self::DeferredInMemory => "antigravity_children_deferred_in_memory",
             Self::ForkBased => "antigravity_children_fork_based",
@@ -81,7 +85,7 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::ForkOverHistory | Self::ChildUnrecorded => Invariant::D1,
+            Self::ForkOverHistory | Self::ForkSeedSkipped | Self::ChildUnrecorded => Invariant::D1,
             Self::ChildInMemory
             | Self::ModelUnrestored
             | Self::ForkInMemory
@@ -98,6 +102,7 @@ impl Mutation {
             Self::ChildInMemory => M::FactsChildInMemory,
             Self::ModelUnrestored => M::FactsChildModelUnrestored,
             Self::ForkInMemory => M::FactsForkInMemory,
+            Self::ForkSeedSkipped => M::FactsForkSeedSkipped,
             Self::BatchInMemory => M::FactsBatchInMemory,
             Self::DeferredInMemory => M::FactsDeferredChildInMemory,
             Self::ForkBased => M::FactsForkBased,
@@ -714,12 +719,12 @@ struct Plan {
 }
 
 impl Plan {
-    fn shared(&self) -> Arc<Shared> {
+    fn shared(&self, compact: bool) -> Arc<Shared> {
         Arc::new(Shared {
             rounds: self.rounds.clone(),
             arm: self.arm,
             deferred: self.deferred,
-            compact: self.compact,
+            compact,
             reopened_model: self.reopened_model,
             spawned: Atom::default(),
             reforked: Atom::default(),
@@ -977,12 +982,139 @@ fn judge_refork(run: &mut Run, arm: Arm, live: &Shared) {
     }
 }
 
+fn cold_runtime(
+    memory: Arc<MemoryGates>,
+    shared: &Arc<Shared>,
+    hold: Option<usize>,
+) -> Result<nanocode_agent::Runtime<Announcing>, String> {
+    let gates = Arc::new(GateFacts::new(config(memory)));
+    let sessions = nanocode::session_store(GateStateStore::new(Arc::clone(&gates)))
+        .map_err(|error| error.to_string())?;
+    nanocode_agent::Runtime::<Announcing>::builder()
+        .tools(catalog(shared).map_err(|error| error.to_string())?)
+        .workspace(std::env::temp_dir())
+        .durability(sessions)
+        .harness(harness(shared, hold))
+        .gate_turns(gates)
+        .acknowledge_started_turns()
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+async fn cold_prompt(agent: &Agent, text: &str, id: &str) -> Result<(), String> {
+    agent
+        .prompt(PromptRequest::new(text).request_id(id))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+async fn start_cold_fork(
+    memory: Arc<MemoryGates>,
+    shared: Arc<Shared>,
+    interrupted: bool,
+) -> Result<(), String> {
+    let runtime = cold_runtime(Arc::clone(&memory), &shared, interrupted.then_some(1))?;
+    let (parent, _) = runtime
+        .spawn()
+        .session_id(ROOT)
+        .backend::<crate::antigravitydurable::Gemini>()
+        .model(MODEL)
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    cold_prompt(&parent, PARENT_PROMPT, PARENT_TURN).await?;
+    let before = memory.meter().template_bytes;
+    let (fork, _) = parent
+        .fork(nanocode::ForkRequest::latest())
+        .await
+        .map_err(|error| error.to_string())?;
+    if memory.meter().template_bytes != before {
+        return Err("the cold fork wrote inherited contents as a template".to_owned());
+    }
+    shared.spawned.set(Some(fork.session_id().to_owned()));
+    if interrupted {
+        cold_prompt(&fork, &prompt(0), &request_id(0)).await?;
+    }
+    Ok(())
+}
+
+async fn open_cold_fork(memory: Arc<MemoryGates>, shared: Arc<Shared>) -> Result<(), String> {
+    let runtime = cold_runtime(memory, &shared, None)?;
+    let id = shared
+        .spawned
+        .read(Clone::clone)
+        .ok_or("the cold fork has no ID")?;
+    let (fork, _) = runtime
+        .open_session(&id)
+        .await
+        .map_err(|error| error.to_string())?;
+    cold_prompt(&fork, &prompt(0), &request_id(0)).await
+}
+
+fn inherited_cold_request(sent: &str) -> bool {
+    let body = body_of(sent);
+    body["contents"].as_array().is_some_and(|contents| {
+        let mut history = contents
+            .iter()
+            .map(|content| (content["role"].as_str(), text_of(content)));
+        history.any(|(role, text)| role == Some("user") && text.contains(PARENT_PROMPT))
+            && history.any(|(role, text)| role == Some("model") && text == done(u64::MAX))
+            && history.any(|(role, text)| role == Some("user") && text.contains(&prompt(0)))
+    })
+}
+
+fn check_cold_fork(seed: u64, plan: &Plan, interrupted: bool) -> Result<(), String> {
+    let clock = Clock::new();
+    let memory = Arc::new(MemoryGates::new());
+    let shared = plan.shared(false);
+    let work = start_cold_fork(Arc::clone(&memory), Arc::clone(&shared), interrupted);
+    let start = epoch(seed, &clock, SCOPE, work);
+    let requests = shared.bodies.read(Vec::len);
+    if interrupted {
+        if !matches!(start, (Ended::Crashed | Ended::Stuck, None)) || requests != 2 {
+            return Err(format!(
+                "the fork did not stop in its first model request: {start:?}"
+            ));
+        }
+    } else {
+        finished("the fork before its first turn", start)?;
+    }
+    let work = open_cold_fork(memory, Arc::clone(&shared));
+    finished("the cold fork", epoch(seed, &clock, RESTARTED, work))?;
+    if !shared.bodies.read(|bodies| {
+        bodies
+            .get(requests)
+            .is_some_and(|body| inherited_cold_request(body))
+    }) {
+        return Err("the first request after reopen lost inherited contents".to_owned());
+    }
+    Ok(())
+}
+
+fn judge_cold_fork(run: &mut Run, plan: &Plan) {
+    let mut failures = Vec::new();
+    for interrupted in [false, true] {
+        run.checked(Invariant::D1);
+        match check_cold_fork(run.seed, plan, interrupted) {
+            Ok(()) => run.cover("antigravity_children_fork_cold"),
+            Err(error) => failures.push(format!("interrupted={interrupted}: {error}")),
+        }
+    }
+    if !failures.is_empty() {
+        run.fail(Invariant::D1, format!("cold fork: {}", failures.join("; ")));
+    }
+}
+
 fn scenario(run: &mut Run) -> Result<(), String> {
     let seed = run.seed;
     let plan = plan(run);
     let turns = plan.turns;
     let clock = Clock::new();
-    let reference = plan.shared();
+    let reference = plan.shared(plan.compact);
     let unbroken = Arc::new(MemoryGates::new());
     let work = child(
         Arc::clone(&unbroken),
@@ -1006,7 +1138,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let held = (run.rng.below(2) == 0)
         .then(|| first_turns[usize::try_from(crashed).expect("a turn index fits in usize")]);
     let memory = Arc::new(MemoryGates::new());
-    let live = plan.shared();
+    let live = plan.shared(plan.compact);
     let (resumed_from, kept) = crash(run, &clock, &plan, (&memory, &live), (crashed, held))?;
     let before = live.bodies.read(Clone::clone);
     if before.len() != kept
@@ -1057,6 +1189,9 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     run.count("antigravity_children_appends", memory.meter().appends);
     for body in &bodies {
         run.mix(untimed(body).as_bytes());
+    }
+    if plan.arm == Arm::Fork {
+        judge_cold_fork(run, &plan);
     }
     Ok(())
 }

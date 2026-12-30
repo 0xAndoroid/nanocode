@@ -1,6 +1,7 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
+use nanocode_backend_antigravity_client::Content;
 use nanocode_durability::facts::{
     FactLog, FoldError, Folded, InputKind, OwnedFact, commit_fact, commit_fact_with, fold_facts,
 };
@@ -273,6 +274,54 @@ impl AntigravityFacts {
     #[doc(hidden)]
     pub async fn commit(&self, fact: OwnedFact<AntigravityDecision>) -> Result<u64> {
         self.run(move |owner| Box::pin(owner.commit(fact))).await?
+    }
+
+    pub(crate) async fn seed_fork(&self, contents: &[Content], requests: &[String]) -> Result<()> {
+        use crate::sim::{Mutation, mutated};
+        if mutated(Mutation::FactsForkSeedSkipped) {
+            return Ok(());
+        }
+        assert!(self.only, "a fork seeds a facts-only log");
+        if contents.is_empty() {
+            return Err(NanocodeError::ForkBeforeCompletedTurn);
+        }
+        let seed = crate::record::decided_by(
+            true,
+            "",
+            AntigravityDecision::Splice {
+                from: 0,
+                to: 0,
+                contents: contents.to_vec(),
+            },
+        )?;
+        let requests = (!requests.is_empty())
+            .then(|| {
+                crate::record::decided_by(
+                    true,
+                    "",
+                    AntigravityDecision::Requests(requests.to_vec()),
+                )
+            })
+            .transpose()?;
+        self.run(move |owner| {
+            Box::pin(async move {
+                owner
+                    .commit_with(Arc::new(move |fold| {
+                        if !fold.inherits() && !mutated(Mutation::FactsForkOverHistory) {
+                            return Err(FoldError::Encode(
+                                "a fork opened on a session that already holds history".to_owned(),
+                            ));
+                        }
+                        Ok(Some(seed.clone()))
+                    }))
+                    .await?;
+                if let Some(requests) = requests {
+                    owner.commit(requests).await?;
+                }
+                owner.log.seal_initial().await.map_err(store_error)
+            })
+        })
+        .await?
     }
 
     pub(crate) async fn pin(&self) -> Result<()> {
