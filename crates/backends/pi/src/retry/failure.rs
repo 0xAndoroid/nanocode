@@ -360,6 +360,11 @@ impl ProviderFailure {
     }
 
     #[must_use]
+    pub const fn status(&self) -> Option<u16> {
+        self.problem.status
+    }
+
+    #[must_use]
     pub const fn transient(&self) -> bool {
         self.problem.transient()
     }
@@ -401,5 +406,27 @@ impl BackendFailure for ProviderFailure {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_exposes_http_status_when_present() {
+        let http = ProviderFailure {
+            problem: Problem::http(402, "", &HeaderMap::new()),
+            attempts: 1,
+            elapsed: Duration::ZERO,
+        };
+        let non_http = ProviderFailure {
+            problem: Problem::new(Cause::Failed),
+            attempts: 1,
+            elapsed: Duration::ZERO,
+        };
+
+        assert_eq!(http.status(), Some(402));
+        assert_eq!(non_http.status(), None);
     }
 }
