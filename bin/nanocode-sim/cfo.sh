@@ -106,6 +106,7 @@ default_table='
 1 canary_http_no_read_timeout canary:200 --scenario runtime --store sql --wire http --mutation http-no-read-timeout
 1 canary_tool_result_twice canary:40 --scenario runtime --store sql --wire http --mutation tool-result-twice
 1 canary_http_coding_passthrough canary:40 --scenario runtime --store sql --wire http --mutation http-coding-passthrough
+1 canary_http_redirect_resets_headers canary:1000 --scenario runtime --store sql --wire http --mutation http-redirect-resets-headers
 1 canary_drop_cancelled_prompt canary:100 --scenario runtime --mutation drop-cancelled-prompt
 1 canary_runtime_prompt_unacked canary:16 --scenario runtime --store log --mutation prompt-unacked
 1 canary_runtime_resumed_order_lost canary:100 --scenario runtime --store log --children remote --mutation resumed-order-lost

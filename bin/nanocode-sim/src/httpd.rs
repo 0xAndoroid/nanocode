@@ -89,6 +89,7 @@ pub enum WireMutation {
     PromptUnacked,
     ResumedOrderLost,
     CloseByPrompt,
+    RedirectResetsHeaders,
 }
 
 impl WireMutation {
@@ -109,6 +110,7 @@ impl WireMutation {
             "prompt-unacked" => Some(Self::PromptUnacked),
             "resumed-order-lost" => Some(Self::ResumedOrderLost),
             "close-by-prompt" => Some(Self::CloseByPrompt),
+            "http-redirect-resets-headers" => Some(Self::RedirectResetsHeaders),
             _ => None,
         }
     }
@@ -131,10 +133,11 @@ impl WireMutation {
             Self::PromptUnacked => "prompt-unacked",
             Self::ResumedOrderLost => "resumed-order-lost",
             Self::CloseByPrompt => "close-by-prompt",
+            Self::RedirectResetsHeaders => "http-redirect-resets-headers",
         }
     }
 
-    pub const NAMES: &'static str = "http-reuse-dirty|http-no-read-timeout|tool-result-twice|drop-cancelled-prompt|hedge-unmarked|http-real-elapsed|drop-acked-answer|drop-tool-result|rewrite-assistant|acks-unflushed|http-coding-passthrough|reopen-forgets-agents|prompt-unacked|resumed-order-lost|close-by-prompt";
+    pub const NAMES: &'static str = "http-reuse-dirty|http-no-read-timeout|tool-result-twice|drop-cancelled-prompt|hedge-unmarked|http-real-elapsed|drop-acked-answer|drop-tool-result|rewrite-assistant|acks-unflushed|http-coding-passthrough|reopen-forgets-agents|prompt-unacked|resumed-order-lost|close-by-prompt|http-redirect-resets-headers";
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -296,6 +299,9 @@ impl HttpServer {
         mutation: WireMutation,
         read_timeout: Duration,
     ) -> Self {
+        if mutation == WireMutation::RedirectResetsHeaders {
+            nanocode_http::sim::mutate(nanocode_http::sim::Mutation::RedirectResetsHeaders);
+        }
         Self {
             seed,
             model: ModelServer::new(seed, Arc::clone(&world), mutation),
@@ -549,6 +555,10 @@ async fn request(
     Ok(Some(Incoming { head, body }))
 }
 
+fn redirected_away(target: &str) -> bool {
+    target.contains("?away&")
+}
+
 fn hop_of(target: &str) -> u64 {
     target
         .split_once("hop=")
@@ -575,7 +585,8 @@ impl HttpServer {
                 header("host")
             ));
         }
-        if header("x-api-key") != Some("sk-sim") {
+        let api_key = (!redirected_away(&head.target)).then_some("sk-sim");
+        if header("x-api-key") != api_key {
             return Some(format!(
                 "connection {number} got x-api-key {:?}",
                 header("x-api-key")
@@ -640,7 +651,7 @@ async fn serve(
         if let Some(problem) = server.check_request(&host, &incoming, number) {
             server.world.wrong(problem);
         }
-        let Some(after) = server.exchange(&side, &incoming, number).await else {
+        let Some(after) = server.exchange(&side, &host, &incoming, number).await else {
             return;
         };
         previous = after;
@@ -681,6 +692,7 @@ impl HttpServer {
     async fn exchange(
         &self,
         side: &ServerSide,
+        host: &str,
         incoming: &Incoming,
         number: u64,
     ) -> Option<Previous> {
@@ -703,7 +715,10 @@ impl HttpServer {
                 return None;
             }
             Fate::Status(status) => status_reply(self, status),
-            Fate::Redirect(status, to) => redirect_reply(status, to, hop),
+            Fate::Redirect(status, to) => {
+                let away = redirected_away(&incoming.head.target) || to != host;
+                redirect_reply(status, to, hop, away)
+            }
             Fate::Answer { duplicate, .. } => {
                 let reply = self.respond(&incoming.body, duplicate);
                 answer(self, side, fate, reply).await
@@ -764,11 +779,12 @@ fn status_reply(server: &HttpServer, status: u16) -> Next {
     Next::Write(bytes, Previous::Complete, length)
 }
 
-fn redirect_reply(status: u16, to: &str, hop: u64) -> Next {
+fn redirect_reply(status: u16, to: &str, hop: u64, away: bool) -> Next {
+    let away = if away { "away&" } else { "" };
     let mut headers = HeaderMap::new();
     headers.insert(
         "location",
-        HeaderValue::from_str(&format!("http://{to}/v1/messages?hop={}", hop + 1))
+        HeaderValue::from_str(&format!("http://{to}/v1/messages?{away}hop={}", hop + 1))
             .expect("a simulated location is a valid header"),
     );
     headers.insert("content-length", HeaderValue::from(0));

@@ -513,6 +513,9 @@ impl Client {
             }
             headers = outgoing.headers.clone();
             remove_sensitive_headers(&mut headers, &location, &previous);
+            if !crate::sim::mutated(crate::sim::Mutation::RedirectResetsHeaders) {
+                outgoing.headers.clone_from(&headers);
+            }
             if self.inner.referer
                 && let Some(referer) = make_referer(&location, &outgoing.url)
             {
@@ -898,6 +901,8 @@ fn remove_sensitive_headers(headers: &mut HeaderMap, next: &Url, previous: &[Url
             "cookie2",
             "proxy-authorization",
             "www-authenticate",
+            "x-api-key",
+            "x-goog-api-key",
         ] {
             headers.remove(name);
         }
