@@ -843,6 +843,7 @@ default_table='
 1 canary_write_set_codex_children_batch_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_batch_in_memory
 1 canary_write_set_codex_children_model_unrestored canary:16 --scenario write_set --subject codex_children --mutation codex_children_model_unrestored
 1 canary_write_set_codex_children_fork_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_in_memory
+1 canary_write_set_codex_children_fork_seed_skipped canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_seed_skipped
 1 canary_write_set_codex_children_deferred_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_deferred_in_memory
 1 canary_write_set_codex_children_fork_over_history canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_over_history
 1 canary_write_set_codex_children_unrecorded canary:16 --scenario write_set --subject codex_children --mutation codex_children_unrecorded

@@ -214,24 +214,33 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
 pub(crate) struct FactsOpened {
     pub(crate) policy: Arc<dyn ExecutionPolicy>,
     pub(crate) snapshot: Option<SessionSnapshot>,
+    pub(crate) has_started: bool,
     pub(crate) settings: Option<super::Settings>,
     pub(crate) prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
     pub(crate) prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InitialFacts {
+    Template,
+    InheritedHistory,
 }
 
 async fn opened(
     state: &DurableSession,
     log: Arc<dyn FactLog>,
     explicit_prompt_cache_key: Option<String>,
+    initial_facts: InitialFacts,
 ) -> AgentResult<FactsOpened> {
     let state_id = state.state_id().to_owned();
     let facts = CodexFacts::open(log)?.keeping_only_facts(true);
-    let resumed = facts
+    let (resumed, has_started) = facts
         .read({
             let state_id = state_id.clone();
-            move |fold| resumed(fold, &state_id)
+            move |fold| (resumed(fold, &state_id), fold.has_started())
         })
-        .await??;
+        .await?;
+    let resumed = resumed?;
     let (
         snapshot,
         settings,
@@ -276,6 +285,7 @@ async fn opened(
         round: SwapOption::from_pointee(steps),
         pending: nanocode_sync::Slot::new(Some(steers)),
         explicit_prompt_cache_key,
+        initial_facts,
     };
     if let Some(open) = open {
         policy.open.store(Some(Arc::new(open)));
@@ -283,6 +293,7 @@ async fn opened(
     Ok(FactsOpened {
         policy: Arc::new(policy),
         snapshot,
+        has_started,
         settings,
         prompt_cache_retention,
         prompt_cache_ttl,
@@ -294,6 +305,7 @@ pub(crate) async fn open_child(
     child: String,
     record: Option<nanocode_durability::SessionRecord>,
     explicit_prompt_cache_key: Option<String>,
+    initial_facts: InitialFacts,
 ) -> AgentResult<(FactsOpened, ChildJournal)> {
     let state = DurableSession::open_shared_described(store, child, None, record)
         .await
@@ -302,7 +314,7 @@ pub(crate) async fn open_child(
         .facts()
         .ok_or_else(|| invalid("spawned a child on a store that keeps no facts"))?;
     Ok((
-        opened(&state, log, explicit_prompt_cache_key).await?,
+        opened(&state, log, explicit_prompt_cache_key, initial_facts).await?,
         state.child_journal(),
     ))
 }
@@ -323,7 +335,13 @@ pub(super) async fn keep_only_facts<F>(
         builder = builder.session_id(session_id);
     }
     builder = builder.default_prompt_cache_key(state_id);
-    let opened = opened(state, log, explicit_prompt_cache_key).await?;
+    let opened = opened(
+        state,
+        log,
+        explicit_prompt_cache_key,
+        InitialFacts::Template,
+    )
+    .await?;
     if !builder.prompt_cache_retention_explicit
         && let Some(retention) = opened.prompt_cache_retention
     {
@@ -353,6 +371,7 @@ struct FactsExecution {
     journal: DurableExecution,
     pending: nanocode_sync::Slot<Vec<(String, String, u32)>>,
     explicit_prompt_cache_key: Option<String>,
+    initial_facts: InitialFacts,
 }
 
 impl FactsExecution {
@@ -474,12 +493,18 @@ impl ExecutionPolicy for FactsExecution {
 
     fn commit_initial_checkpoint<'a>(
         &'a self,
-        _snapshot: Option<SessionSnapshot>,
+        snapshot: Option<SessionSnapshot>,
         settings: crate::execution::InitialSettings,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
         Box::pin(async move {
             if self.facts.read(|fold| fold.template().is_some()).await? {
                 return Ok(());
+            }
+            if matches!(self.initial_facts, InitialFacts::InheritedHistory)
+                && !crate::sim::mutated(crate::sim::Mutation::FactsForkSeedSkipped)
+            {
+                let snapshot = snapshot.ok_or_else(|| invalid("forked without a checkpoint"))?;
+                return self.facts.seed_fork(snapshot).await;
             }
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(settings.model.as_str()));

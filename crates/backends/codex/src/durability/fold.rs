@@ -463,6 +463,10 @@ impl CodexFold {
         &self.history
     }
 
+    pub(crate) const fn has_started(&self) -> bool {
+        self.prompted || self.render.is_some() || self.open.is_some()
+    }
+
     pub(crate) fn template(&self) -> Option<(&Map<String, Value>, usize)> {
         self.template
             .as_ref()
@@ -740,7 +744,9 @@ impl CodexFold {
         if matches!(input.kind, InputKind::Prompt) {
             self.prompted = true;
         }
-        if self.prompted == matches!(input.kind, InputKind::Prompt) {
+        if self.prompted == matches!(input.kind, InputKind::Prompt)
+            && !(input.turn.is_empty() && matches!(input.kind, InputKind::Harness))
+        {
             self.open = Some(input.turn.clone());
         }
         if matches!(input.kind, InputKind::Harness) {

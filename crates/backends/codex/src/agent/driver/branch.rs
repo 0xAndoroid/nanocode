@@ -190,10 +190,10 @@ impl BranchSpawner {
 
     pub(super) async fn spawn_facts_fork(
         mut self,
-        store: nanocode_durability::SharedStore,
+        mut store: nanocode_durability::SharedStore,
         session_id: SessionId,
-        workspace: Arc<str>,
-        initial: InitialResume,
+        mut workspace: Arc<str>,
+        mut initial: InitialResume,
         origin: crate::Origin,
     ) -> Result<(Agent, AgentEvents)> {
         if !crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
@@ -203,19 +203,25 @@ impl BranchSpawner {
                 .then_some(self.prompt_cache_key.as_deref())
                 .flatten()
                 .map(str::to_owned);
-            let (opened, journal) = crate::durability::open_child(
-                store,
-                session_id.to_string(),
+            let id = session_id.to_string();
+            let (mut opened, journal) = crate::durability::open_child(
+                store.clone(),
+                id.clone(),
                 record,
                 explicit_prompt_cache_key,
+                crate::durability::InitialFacts::InheritedHistory,
             )
             .await?;
-            if opened.snapshot.is_some()
+            if let Some(snapshot) = opened.snapshot.take()
                 && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
             {
-                return Err(NanocodeError::InvalidCheckpoint(
-                    "a fork opened on a session that already holds history".into(),
-                ));
+                if opened.has_started || !self.recorded_fork(&mut store, &id).await? {
+                    return Err(NanocodeError::InvalidCheckpoint(
+                        "a fork opened on a session that already holds history".into(),
+                    ));
+                }
+                initial = self.restore_facts_child(&opened, snapshot)?;
+                workspace = Arc::from(initial.workspace());
             }
             self.child_journal = Some(journal);
             self.execution.set_policy(opened.policy);
@@ -229,6 +235,26 @@ impl BranchSpawner {
             Some(initial),
             crate::session::SessionStart::New(origin),
         )
+    }
+
+    async fn recorded_fork(
+        &self,
+        store: &mut nanocode_durability::SharedStore,
+        id: &str,
+    ) -> Result<bool> {
+        use nanocode_durability::StateStore;
+        let Some(summary) = store
+            .read_summary(id)
+            .await
+            .map_err(nanocode_durability::agent_store_error)?
+        else {
+            return Ok(false);
+        };
+        let record: nanocode_durability::SessionRecord = serde_json::from_str(&summary.value)
+            .map_err(|error| {
+                NanocodeError::InvalidCheckpoint(format!("invalid fork record: {error}"))
+            })?;
+        Ok(record.session_id == id && record.lineage == self.lineage)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -334,26 +360,40 @@ impl BranchSpawner {
             .then_some(self.prompt_cache_key.as_deref())
             .flatten()
             .map(str::to_owned);
-        let (opened, journal) = crate::durability::open_child(
+        let (mut opened, journal) = crate::durability::open_child(
             store,
             session_id.to_string(),
             record,
             explicit_prompt_cache_key,
+            crate::durability::InitialFacts::Template,
         )
         .await?;
-        self.child_journal = Some(journal);
-        self.execution.set_policy(opened.policy);
-        let Some(snapshot) = opened.snapshot else {
-            let service = (self.service_factory)(Arc::clone(&self.config));
-            return spawn_agent_driver(
-                self,
-                session_id,
+        let (workspace, initial, start) = match opened.snapshot.take() {
+            Some(snapshot) => {
+                let initial = self.restore_facts_child(&opened, snapshot)?;
+                (
+                    Some(Arc::from(initial.workspace())),
+                    Some(initial),
+                    crate::session::SessionStart::Restore,
+                )
+            }
+            None => (
                 workspace,
-                service,
                 None,
                 crate::session::SessionStart::New(crate::Origin::Subagent),
-            );
+            ),
         };
+        self.child_journal = Some(journal);
+        self.execution.set_policy(opened.policy);
+        let service = (self.service_factory)(Arc::clone(&self.config));
+        spawn_agent_driver(self, session_id, workspace, service, initial, start)
+    }
+
+    fn restore_facts_child(
+        &mut self,
+        opened: &crate::durability::FactsOpened,
+        snapshot: SessionSnapshot,
+    ) -> Result<InitialResume> {
         let mut config = (*self.config).clone();
         let model = snapshot.model()?;
         if model != config.model && !crate::sim::mutated(crate::sim::Mutation::FactsModelUnrestored)
@@ -406,18 +446,7 @@ impl BranchSpawner {
         }
         self.lineage_id = Arc::clone(&resume.lineage_id);
         self.prompt_cache_key = Some(Arc::clone(&resume.prompt_cache_key));
-        let workspace = Some(Arc::<str>::from(resume.workspace.as_str()));
-        let initial =
-            InitialResume::from_resume(resume).provided_by(Arc::clone(&self.provider_session_id));
-        let service = (self.service_factory)(Arc::clone(&self.config));
-        spawn_agent_driver(
-            self,
-            session_id,
-            workspace,
-            service,
-            Some(initial),
-            crate::session::SessionStart::Restore,
-        )
+        Ok(InitialResume::from_resume(resume).provided_by(Arc::clone(&self.provider_session_id)))
     }
 
     #[allow(clippy::too_many_arguments)]

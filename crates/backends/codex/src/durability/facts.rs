@@ -267,6 +267,23 @@ impl CodexFacts {
         self.run(move |owner| Box::pin(owner.commit(fact))).await?
     }
 
+    pub(crate) async fn seed_fork(&self, snapshot: crate::session::SessionSnapshot) -> Result<()> {
+        let seed = snapshot
+            .seeded()
+            .into_iter()
+            .map(|decision| crate::model::run::facts::decided_by(true, "", decision))
+            .collect::<Result<Vec<_>>>()?;
+        self.run(move |owner| {
+            Box::pin(async move {
+                for fact in seed {
+                    owner.commit(fact).await?;
+                }
+                owner.log.seal_initial().await.map_err(store_error)
+            })
+        })
+        .await?
+    }
+
     pub(crate) async fn commit_with(
         &self,
         decide: impl FnOnce(
