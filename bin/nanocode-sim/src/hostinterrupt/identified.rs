@@ -92,7 +92,7 @@ impl Model {
             }
             return Reply::Tool(
                 EXEC,
-                json!({"code": format!(
+                json!({"description": "Delegate lookup and wait", "code": format!(
                     "spawned = tools.spawn_agent(role=\"worker\", task=\"{CHILD_TASK}\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nwaited = tools.wait_agent(agent_ids=[spawned[\"agent_id\"]], timeout_ms={bound})\nprint(json.dumps(waited))",
                     bound = WAIT_BOUND.as_millis()
                 )}),
@@ -109,7 +109,7 @@ impl Model {
             (false, true) => Reply::Tool(SUBMIT, json!({"output": FOUND})),
             (false, false) => Reply::Tool(
                 EXEC,
-                json!({"code": format!("result = tools.submit_result(output=\"{FOUND}\")\nprint(json.dumps(result))")}),
+                json!({"description": "Submit the result", "code": format!("result = tools.submit_result(output=\"{FOUND}\")\nprint(json.dumps(result))")}),
             ),
         }
     }
@@ -122,7 +122,7 @@ pub(super) fn codex_exec(number: usize, code: &str) -> String {
         "id": format!("fc_identified{number}"),
         "call_id": format!("call_identified{number}"),
         "name": EXEC,
-        "arguments": json!({"code": code}).to_string(),
+        "arguments": json!({"description": "Run the child task", "code": code}).to_string(),
     });
     [
         json!({"type": "response.created", "response": {"id": id}}),

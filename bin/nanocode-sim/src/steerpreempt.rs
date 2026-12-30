@@ -103,7 +103,7 @@ impl nanocode::http::Layer for CodexWire {
                     "call_id": format!("call_preempt{number}"),
                     "name": EXEC,
                     "arguments": json!({
-                        "code": format!("held = tools.{TOOL}()\nprint(json.dumps(held))")
+                        "description": "Wait for the held operation", "code": format!("held = tools.{TOOL}()\nprint(json.dumps(held))")
                     }).to_string(),
                 })
             } else {

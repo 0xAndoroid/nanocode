@@ -751,6 +751,7 @@ default_table='
 1 canary_cell_calls_stale_admission_dispatches canary:8 --scenario cell_calls --mutation stale_admission_dispatches
 1 canary_cell_calls_cells_ungated canary:8 --scenario cell_calls --mutation cells_ungated
 1 canary_cell_calls_before_tool_skipped canary:8 --scenario cell_calls --mutation before_tool_skipped
+1 canary_cell_calls_python_without_description canary:8 --scenario cell_calls --mutation python_without_description
 1 canary_cell_calls_python_timeout_no_advice canary:8 --scenario cell_calls --mutation python_timeout_no_advice
 4 naming pass --scenario naming
 1 naming_twice pass --scenario naming --twice
@@ -1527,6 +1528,7 @@ default_table='
 1 canary_prompt_cache_codex_resumed_continuation_policy_unseeded canary:8 --scenario prompt_cache --mutation codex_resumed_continuation_policy_unseeded
 1 canary_prompt_cache_codex_continuation_restored_after_image_rewrite canary:8 --scenario prompt_cache --mutation codex_continuation_restored_after_image_rewrite
 1 canary_prompt_cache_codex_tail_splice_discontinues canary:8 --scenario prompt_cache --mutation codex_tail_splice_discontinues
+1 canary_prompt_cache_codex_stale_python_schema canary:8 --scenario prompt_cache --mutation codex_stale_python_schema
 1 canary_prompt_cache_codex_legacy_restore_splices_live_tools canary:8 --scenario prompt_cache --mutation codex_legacy_restore_splices_live_tools
 1 canary_prompt_cache_codex_chat_compaction_rewrites_system canary:8 --scenario prompt_cache --mutation codex_chat_compaction_rewrites_system
 1 canary_prompt_cache_codex_chat_drops_prompt_cache_key canary:8 --scenario prompt_cache --mutation codex_chat_drops_prompt_cache_key

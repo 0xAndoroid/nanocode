@@ -48,9 +48,14 @@ def sse(*events):
     return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
 
 
+def python_args(code, **arguments):
+    arguments.setdefault("description", "Run the session probe")
+    return dict(code=code, **arguments)
+
+
 def responses(code=None, *, text="done", tool="python", call_id="py1", usage=None, **arguments):
     if code is not None:
-        arguments["code"] = code
+        arguments = python_args(code, **arguments)
     item = (dict(type="function_call", name=tool, call_id=call_id,
                  arguments=json.dumps(arguments)) if arguments else
             dict(type="message", role="assistant", content=[dict(type="output_text", text=text)]))
@@ -684,10 +689,10 @@ class Embedded(unittest.TestCase):
                 ("pi", "bash", dict(command=command)),
                 ("claude", "Bash", dict(command=command)),
                 ("codex", "exec_command", dict(cmd=command, login=False, shell="/bin/sh")),
-                ("antigravity", "run_command", dict(CommandLine=command, toolSummary="Print text",
+                ("antigravity", "run_command", dict(CommandLine=command,
                                                      WaitMsBeforeAsync=5000))]:
             with self.subTest(harness=harness), self.session(harness, tool_output_max_chars=150000):
-                script = dict(code=f"print(tools.{tool}(**{args!r}))")
+                script = python_args(f"print(tools.{tool}(**{args!r}))")
                 self.tool_round(harness, "python", script)
                 self.assertIn("a" * 120000 + "END", self.tool_result("python", script))
                 self.assertEqual(json.dumps(self.event_payload("tool.result", "python")).count("a" * 120000), 1)
@@ -698,7 +703,7 @@ class Embedded(unittest.TestCase):
         path = self.home / "image.png"
         path.write_bytes(png)
         with self.session("claude", tool_output_max_chars=200000, python_only=True, turns=6):
-            self.tool_round("claude", "python", dict(code=f"tools.Read(file_path={str(path)!r})"))
+            self.tool_round("claude", "python", python_args(f"tools.Read(file_path={str(path)!r})"))
             python, = self.body["tools"]
             for name in ("Bash", "Edit", "Read", "Write"):
                 self.assertIn(f"tools.{name}(", python["description"])
@@ -714,12 +719,12 @@ class Embedded(unittest.TestCase):
             self.assertNotIn("Full output:", text)
             for code in ("_", "r = _; url = r['content'][0]['image_url']; url",
                          "print({'nested': [r, url]})"):
-                text = self.tool_round("claude", "python", dict(code=code))
+                text = self.tool_round("claude", "python", python_args(code))
                 self.assertLess(len(text), 1000)
                 self.assertIn("image/png", text)
                 self.assertNotIn("base64,", text)
                 self.assertNotIn("Full output:", text)
-            text = self.tool_round("claude", "python", dict(code="print(url)"))
+            text = self.tool_round("claude", "python", python_args("print(url)"))
             self.assertLess(len(text), 1000)
             self.assertNotIn(image["data"][:16], text)
             self.assertEqual(self.spilled(text), "data:image/png;base64," + image["data"] + "\n")
@@ -727,7 +732,7 @@ class Embedded(unittest.TestCase):
                     "raw = json.loads(json.dumps(r))['content'][0]['image_url']\n"
                     f"print(base64.b64decode(raw.split(',')[1]) == pathlib.Path({str(path)!r}).read_bytes())\n"
                     "print(json.dumps({'nested': [r]}))")
-            text = self.tool_round("claude", "python", dict(code=code))
+            text = self.tool_round("claude", "python", python_args(code))
             self.assertIn("True", text)
             self.assertIn("nested", text)
             self.assertLess(len(text), 1000)
@@ -742,7 +747,7 @@ class Embedded(unittest.TestCase):
                                    ("antigravity", "read_file", "Path")]:
             with self.subTest(harness=harness), self.session(harness):
                 code = f"print({{'read': tools.{tool}({arg}={str(path)!r})}})"
-                self.tool_round(harness, "python", dict(code=code))
+                self.tool_round(harness, "python", python_args(code))
                 if harness == "antigravity":
                     response = self.body["contents"][-1]["parts"][0]["functionResponse"]
                     self.assertEqual([part["inlineData"]["data"] for part in response["parts"]], [png])
@@ -789,13 +794,13 @@ class Embedded(unittest.TestCase):
                 ("claude", "Bash", dict(command=command)),
                 ("pi", "bash", dict(command=command)),
                 ("codex", "exec_command", dict(cmd=command, login=False, shell="/bin/sh")),
-                ("antigravity", "run_command", dict(CommandLine=command, toolSummary="Print text",
+                ("antigravity", "run_command", dict(CommandLine=command,
                                                      WaitMsBeforeAsync=5000))]:
             for nested in (False, True):
                 with self.subTest(harness=harness, nested=nested), self.session(harness, tool_output_max_chars=30000):
                     if nested:
                         code = f"print({{'nested': tools.{tool}(**{args!r})}})"
-                        model = self.tool_round(harness, "python", dict(code=code))
+                        model = self.tool_round(harness, "python", python_args(code))
                         self.assertIn("nested", model)
                     else:
                         model = self.tool_round(harness, tool, args)
@@ -814,7 +819,7 @@ class Embedded(unittest.TestCase):
             for code in (repr(value), f"import json; print(json.dumps({value!r}))",
                          f"tools.Bash(command={command!r})"):
                 with self.subTest(expression=code[:20]):
-                    model = self.tool_round("claude", "python", dict(code=code))
+                    model = self.tool_round("claude", "python", python_args(code))
                     self.assertIn("header", model)
                     self.assertNotIn(png[:16], model)
                     self.assertIn("[image/png", model)
@@ -864,7 +869,7 @@ for line in sys.stdin:
                         tool, arg = ("Read", "file_path") if harness == "claude" else ("view_image", "path")
                         code += f"\nnative = tools.{tool}({arg}={str(path)!r})"
                         expected[-1:-1] = [("tool.call", tool), ("tool.result", tool)]
-                    model = self.tool_round(harness, "python", dict(code=code))
+                    model = self.tool_round(harness, "python", python_args(code))
                     self.assertEqual([(e["type"], e["payload"]["tool"]) for e in self.events
                                       if e.get("type") in ("tool.call", "tool.result")], expected)
                     self.assertTrue(self.event_payload("tool.call", name)["mcp_dispatch"])
@@ -929,7 +934,7 @@ except ToolCallError:
                     settings['hand'] = settings.copy()
                 with self.subTest(remote=remote, mode=mode), self.session(
                         'pi', mcp=['-c', server, str(calls), mode], **settings):
-                    output = self.tool_round('pi', 'python', dict(code=code))
+                    output = self.tool_round('pi', 'python', python_args(code))
                     self.assertEqual(calls.read_text(), 'x')
                     self.assertIn('caught', output)
                     name = 'mcp__sample__probe'
@@ -953,7 +958,7 @@ except ToolCallError:
         native = base64.b64encode(image.read_bytes()).decode()
         with self.session('claude'):
             code = f"page = tools.Read(file_path={str(pdf)!r})\nimg = tools.Read(file_path={str(image)!r})"
-            model = self.tool_round('claude', 'python', dict(code=code))
+            model = self.tool_round('claude', 'python', python_args(code))
             self.assertIn(native, model)
             result = self.event_payload('tool.result', 'python')['result']
             self.assertIn('document', str(result))
@@ -990,7 +995,7 @@ print('x' * 9000)
             if remote:
                 settings['hand'] = settings.copy()
             with self.subTest(remote=remote), self.session(mcp=['-c', server], **settings):
-                output = self.tool_round('pi', 'python', dict(code=code))
+                output = self.tool_round('pi', 'python', python_args(code))
                 self.assertTrue(output.startswith('Tool outcome unknown.'), output[:300])
                 self.assertIn('do not automatically repeat', output)
                 self.assertIn('xxxxxxxx', output)
@@ -1034,20 +1039,20 @@ print('x' * 9000)
         args = dict(cmd=cmd, login=False, shell="/bin/sh")
         with self.session("codex"):
             code = f"print(tools.exec_command(**{args!r})['output'])"
-            preview = self.tool_round("codex", "python", dict(code=code))
+            preview = self.tool_round("codex", "python", python_args(code))
             output = "v" * 120000 + "\n"
             self.assertEqual(preview.partition("\n\nFull output: ")[0], output[:16000])
             self.assertEqual(self.spilled(preview), output + "\n")
-            self.assertEqual(self.tool_result("python", dict(code=code)).partition("\n\nFull output: ")[0], output[:16000])
+            self.assertEqual(self.tool_result("python", python_args(code)).partition("\n\nFull output: ")[0], output[:16000])
             self.nested_status("exec_command")
 
     def test_antigravity_tool_event_before_model_preview(self):
         cmd = "python3 -c " + shlex.quote("print('x' * 60000 + 'MIDDLE' + 'x' * 60000)")
-        args = dict(CommandLine=cmd, toolSummary="Print text", WaitMsBeforeAsync=5000)
+        args = dict(CommandLine=cmd, WaitMsBeforeAsync=5000)
         for nested in (False, True):
             with self.subTest(nested=nested), self.session("antigravity"):
                 if nested:
-                    script = dict(code=f"print(tools.run_command(**{args!r}))")
+                    script = python_args(f"print(tools.run_command(**{args!r}))")
                     self.tool_round("antigravity", "python", script)
                     preview = self.tool_result("python", script)
                 else:
@@ -1085,8 +1090,8 @@ print('x' * 9000)
                     tool, args = "bash", dict(command=cmd)
                 else:
                     tool = "run_command"
-                    args = dict(CommandLine=cmd, toolSummary="Wait", WaitMsBeforeAsync=5000)
-                name, inputs = ("python", dict(code=f"tools.{tool}(**{args!r})")) if nested else (tool, args)
+                    args = dict(CommandLine=cmd, WaitMsBeforeAsync=5000)
+                name, inputs = ("python", python_args(f"tools.{tool}(**{args!r})")) if nested else (tool, args)
                 self.reply(self.request(), responses(**inputs) if harness == "pi" else
                            gemini(dict(functionCall=dict(name=name, args=inputs))))
                 held, _ = self.listener.accept()
@@ -1118,11 +1123,11 @@ print('x' * 9000)
                 code = r"print('\x1b[31mprogress\x1b[0m\r' + 'é' * 600000 + 'END')"
                 command = "python3 -c " + shlex.quote(code)
                 if tool == "run_command":
-                    args = dict(CommandLine=command, toolSummary="Print text", WaitMsBeforeAsync=5000)
+                    args = dict(CommandLine=command, WaitMsBeforeAsync=5000)
                 elif tool == "exec_command":
                     args = dict(cmd=command, login=False, shell="/bin/sh")
                 elif tool == "python":
-                    args = dict(code=code)
+                    args = python_args(code)
                 else:
                     args = dict(command=command)
                 output = self.tool_round(harness, tool, args)
@@ -1136,12 +1141,12 @@ print('x' * 9000)
         path = self.home / "result.json"
         code = f"import json, pathlib; pathlib.Path({str(path)!r}).write_text(json.dumps(tools.Bash(**{args!r})))"
         if background:
-            self.reply(self.request(), message("", bash=dict(code=code), tool="python"))
+            self.reply(self.request(), message("", bash=python_args(code), tool="python"))
             self.reply(self.request(), message("done"))
             self.reply(self.request(), message("done"))
             self.terminal()
         else:
-            self.tool_round("claude", "python", dict(code=code))
+            self.tool_round("claude", "python", python_args(code))
         return json.loads(path.read_text())
 
     def assert_nested_cut(self, result):
@@ -1285,7 +1290,7 @@ print('x' * 9000)
             with held:
                 self.interrupt()
                 self.terminal("run.failed")
-                self.assertIn("outcome is unknown", self.tool_result("python", dict(code=code), "cancelled"))
+                self.assertIn("outcome is unknown", self.tool_result("python", python_args(code), "cancelled"))
                 self.assertTrue(select.select([held], [], [], 1)[0], "cancelled worker still running")
                 self.assertEqual(held.recv(1), b"")
             self.assertTrue((self.home / "pyrepl" / f"{session}.lease").is_file())
@@ -2130,8 +2135,8 @@ print('x' * 9000)
             self.assertTrue(names.isdisjoint({"exec", "wait", "djs"}))
             denied = "import os\nx = 41\ntools.Bash(command='echo blocked-probe')"
             allowed = "print(x + 1, os.environ['SAMPLE'])\nprint(tools.Read(file_path=os.path.abspath('proof.txt')))"
-            self.reply(first, message("", tool="python", bash=dict(code=denied)))
-            self.reply(self.request(), message("", tool="python", bash=dict(code=allowed)))
+            self.reply(first, message("", tool="python", bash=python_args(denied)))
+            self.reply(self.request(), message("", tool="python", bash=python_args(allowed)))
             self.reply(self.request(), message("done"))
             self.terminal()
             self.assertTrue((self.home / "pyrepl" / f"{session}.lease").is_file())
@@ -2157,7 +2162,7 @@ print('x' * 9000)
             settings['hand'] = settings | dict(tool_timeout_error='hand shell limit')
         with self.session('antigravity', **settings):
             conn = self.request()
-            args = dict(CommandLine=command, toolSummary='Wait for input')
+            args = dict(CommandLine=command)
             started = time.monotonic()
             self.reply(conn, gemini(dict(functionCall=dict(name='run_command', args=args))))
             conn = self.request()
@@ -2201,7 +2206,7 @@ print('x' * 9000)
                 self.shell_contract(False)
             for key, value in [('IsDaemon', True), ('WaitMsBeforeAsync', 500)]:
                 with self.subTest(key=key):
-                    args = dict(CommandLine='true', toolSummary='Run command')
+                    args = dict(CommandLine='true')
                     args[key] = value
                     result = self.tool_round('antigravity', 'run_command', args)
                     self.assertIn('not allowed', result)

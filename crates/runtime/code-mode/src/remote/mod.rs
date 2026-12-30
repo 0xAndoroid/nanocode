@@ -1671,22 +1671,11 @@ pub fn deliver_update(
             .as_str()
             .ok_or_else(|| CodeModeHostError::new("missing update name"))?;
         let route = crate::embedded::NestedToolRoute::from_update(&value);
-        let input = &value["input"];
-        let description = if route == crate::embedded::NestedToolRoute::McpDispatch
-            || value["status_only"] == true
-        {
-            input.get("_tool_description")
-        } else if input.get(0).and_then(Value::as_str) == Some("__nanocode_tool_observation__") {
-            input.get(1)
-        } else {
-            None
-        };
-        let observation = crate::embedded::tool_observation(description);
         observer.update_routed(
             CodeModeUpdate::NestedCallStarted {
                 call_id,
                 name,
-                input: &observation,
+                input: &Value::Null,
             },
             route,
         );

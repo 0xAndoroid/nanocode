@@ -909,11 +909,8 @@ pub(super) fn live_prefix_settings(
         return Some(pinned.into());
     }
     let web = codex_web_mode(true, config, config.model, settings);
-    Some(
-        serde_json::to_string(&(pinned, web))
-            .expect("settings and web mode serialize")
-            .into(),
-    )
+    let web = serde_json::to_string(&web).expect("web mode serializes");
+    Some(format!("{pinned}:{web}").into())
 }
 
 pub(crate) fn spawned_tool_output_tokens(model: Model) -> usize {

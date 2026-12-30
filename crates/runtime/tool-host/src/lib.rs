@@ -33,10 +33,26 @@ pub(crate) async fn wait_before_tool(before_tool: Option<&BeforeTool>) -> Result
     Ok(())
 }
 
+fn failed_cell(text: String) -> embedded::CodeModeExecution {
+    embedded::CodeModeExecution {
+        cell: None,
+        output: ToolOutput::error(text).output,
+        success: false,
+        nested_calls: Vec::new(),
+        notifications: Vec::new(),
+        truncated: false,
+        provider_media: false,
+    }
+}
+
 pub(crate) async fn wait_before_code(
+    source: &str,
     before_tool: Option<&BeforeTool>,
     cell_preempted: &nanocode_sync::watch::Sender<bool>,
 ) -> Option<embedded::CodeModeExecution> {
+    if let Err(error) = code_mode::PythonInput::parse_str(source) {
+        return Some(failed_cell(error));
+    }
     let before_tool = before_tool?;
     if crate::sim::mutated(crate::sim::Mutation::BeforeToolSkipped) {
         return None;
@@ -62,15 +78,7 @@ pub(crate) async fn wait_before_code(
     };
     match decision {
         None => Some(embedded::CodeModeExecution::interrupted_before_start(0.0)),
-        Some(Err(text)) => Some(embedded::CodeModeExecution {
-            cell: None,
-            output: ToolOutput::error(text).output,
-            success: false,
-            nested_calls: Vec::new(),
-            notifications: Vec::new(),
-            truncated: false,
-            provider_media: false,
-        }),
+        Some(Err(text)) => Some(failed_cell(text)),
         Some(Ok(())) => None,
     }
 }

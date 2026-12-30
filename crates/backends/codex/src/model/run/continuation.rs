@@ -244,14 +244,18 @@ impl ModelRun {
         let mut history_changed = false;
         let context = self.context_source.session_context();
         let settings = &context.settings;
-        let (history, mut prefix) = if session.tools.is_code_only() {
+        let repin = nanocode_agent_core::settings_repin(
+            saved.prefix_settings.as_deref(),
+            session.prefix_settings.as_deref(),
+        );
+        let (history, mut prefix) = if repin || session.tools.is_code_only() {
             let mut history = history;
-            history_changed = clear_code_only_schemas(&mut history);
+            history_changed = session.tools.is_code_only() && clear_code_only_schemas(&mut history);
 
             let mut prefix = prefix;
-            let preserve_saved_tools =
-                !crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools)
-                    && prefix_has_code_mode_tools(&prefix);
+            let preserve_saved_tools = !repin
+                && !crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools)
+                && prefix_has_code_mode_tools(&prefix);
             if !preserve_saved_tools {
                 let tools_at = prefix
                     .iter()
@@ -311,7 +315,9 @@ impl ModelRun {
         config.store_responses = saved.store_responses;
         config.context_window_tokens = saved.context_window_tokens;
         session.host_binding = saved.host_binding;
-        session.prefix_settings = saved.prefix_settings;
+        if !repin {
+            session.prefix_settings = saved.prefix_settings;
+        }
         self.force_compaction = saved.force_compaction;
         self.turn_compaction = saved.turn_compaction;
         self.instruction_revision = saved.instruction_revision;

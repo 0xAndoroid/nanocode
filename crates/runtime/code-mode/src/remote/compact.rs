@@ -558,21 +558,11 @@ impl SentCalls {
     #[must_use]
     pub fn update(&self, update: &CodeModeUpdate<'_>) -> Value {
         match update {
-            CodeModeUpdate::NestedCallStarted {
-                call_id,
-                name,
-                input,
-            } => {
-                if self
-                    .asks
-                    .as_ref()
-                    .and_then(|asks| asks.take(&asked_key(call_id)))
-                    .is_some_and(|asked| *asked == **input)
-                {
-                    json!({"call_id":call_id,"name":name,"asked":true})
-                } else {
-                    json!({"call_id":call_id,"name":name,"input":input,"status_only":true})
+            CodeModeUpdate::NestedCallStarted { call_id, name, .. } => {
+                if let Some(asks) = &self.asks {
+                    asks.take(&asked_key(call_id));
                 }
+                json!({"call_id":call_id,"name":name,"input":null})
             }
             CodeModeUpdate::NestedCallCompleted(call) => json!({"completed":self.call(call)}),
             CodeModeUpdate::Notification(notification) => {
@@ -891,30 +881,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_descriptions_stay_separate_from_legacy_arguments() {
-        struct Starts(Vec<Value>);
-        impl CodeModeObserver for Starts {
-            fn update(&mut self, update: CodeModeUpdate<'_>) {
-                if let CodeModeUpdate::NestedCallStarted { input, .. } = update {
-                    self.0.push(input.clone());
-                }
-            }
-        }
-        let mut observer = Starts(Vec::new());
-        let description = json!({"_tool_description":"read"});
-        let current = SentCalls::default().update(&CodeModeUpdate::NestedCallStarted {
-            call_id: "id",
-            name: "Read",
-            input: &description,
-        });
-        let legacy = json!({"call_id":"id", "name":"Read", "input":["__nanocode_tool_observation__","read",{"path":"private"}]});
-        for frame in [current, legacy] {
-            super::super::deliver_update(&mut observer, frame).unwrap();
-        }
-        assert_eq!(observer.0, [description.clone(), description]);
-    }
-
-    #[test]
     fn legacy_remote_nested_payloads_do_not_reach_observers_or_replies() {
         #[derive(Default)]
         struct Status(Vec<String>);
@@ -940,7 +906,7 @@ mod tests {
         }
         let mut calls = ReceivedCalls::default();
         let mut observer = Status::default();
-        let start = json!({"name":"Read", "call_id":"id", "input":{"file_path":"private", "_tool_description":"forged"}});
+        let start = json!({"name":"Read", "call_id":"id", "input":{"file_path":"private"}});
         calls.deliver(Some(&mut observer), start.clone()).unwrap();
         let completed = json!({
             "call_id":"id", "name":"Read", "input":start["input"], "success":true,

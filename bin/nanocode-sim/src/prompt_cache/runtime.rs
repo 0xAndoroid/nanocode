@@ -872,7 +872,7 @@ fn check_python_only_budget(context: Arc<nanocode_home::SessionContext>) -> Resu
         context,
     );
     let context = ToolContext::new("sim", "pc-python-only", "cell", &[], usize::MAX);
-    let source = r#"{"restart":false,"code":"print(1)"}"#;
+    let source = r#"{"restart":false,"description": "Print one", "code":"print(1)"}"#;
     let result = runtime
         .execute_code(source, context)
         .now_or_never()

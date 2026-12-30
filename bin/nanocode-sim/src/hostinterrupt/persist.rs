@@ -56,9 +56,10 @@ impl Model {
         match (body.contains(NUDGE), self.follow_up, body.contains(RESULT)) {
             (false, _, _) => Reply::Text(ANSWERED),
             (true, FollowUp::Unworked, _) => Reply::Text(UNWORKED),
-            (true, FollowUp::Worked, false) => {
-                Reply::Tool("python", serde_json::json!({"code": CHECK}))
-            }
+            (true, FollowUp::Worked, false) => Reply::Tool(
+                "python",
+                serde_json::json!({"description": "Check the lookup table", "code": CHECK}),
+            ),
             (true, FollowUp::Worked, true) => Reply::Text(REVISED),
         }
     }

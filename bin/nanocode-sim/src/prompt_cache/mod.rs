@@ -81,6 +81,7 @@ pub enum PromptCacheMutation {
     CodexResumedContinuationPolicyUnseeded,
     CodexContinuationRestoredAfterImageRewrite,
     CodexTailSpliceDiscontinues,
+    CodexStalePythonSchema,
     CodexLegacyRestoreSplicesLiveTools,
     CodexChatCompactionRewritesSystem,
     CodexChatDropsPromptCacheKey,
@@ -196,6 +197,7 @@ impl PromptCacheMutation {
         Self::CodexResumedContinuationPolicyUnseeded,
         Self::CodexContinuationRestoredAfterImageRewrite,
         Self::CodexTailSpliceDiscontinues,
+        Self::CodexStalePythonSchema,
         Self::CodexLegacyRestoreSplicesLiveTools,
         Self::CodexChatCompactionRewritesSystem,
         Self::CodexChatDropsPromptCacheKey,
@@ -341,6 +343,7 @@ impl PromptCacheMutation {
                 "codex_continuation_restored_after_image_rewrite"
             }
             Self::CodexTailSpliceDiscontinues => "codex_tail_splice_discontinues",
+            Self::CodexStalePythonSchema => "codex_stale_python_schema",
             Self::CodexLegacyRestoreSplicesLiveTools => "codex_legacy_restore_splices_live_tools",
             Self::CodexChatCompactionRewritesSystem => "codex_chat_compaction_rewrites_system",
             Self::CodexChatDropsPromptCacheKey => "codex_chat_drops_prompt_cache_key",
@@ -711,6 +714,9 @@ impl PromptCacheMutation {
                     nanocode_backend_codex::sim::Mutation::TailSpliceDiscontinues,
                 );
             }
+            Self::CodexStalePythonSchema => nanocode_backend_codex::sim::mutate(
+                nanocode_backend_codex::sim::Mutation::SettingsChangeKeepsPin,
+            ),
             Self::CodexLegacyRestoreSplicesLiveTools => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::LegacyRestoreSplicesLiveTools,

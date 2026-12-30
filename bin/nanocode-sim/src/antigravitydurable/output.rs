@@ -185,7 +185,7 @@ async fn run(shell: Arc<Flood>, ledger: Arc<Ledger>) -> Result<Replies, String> 
         None,
         crate::context(),
     );
-    let command = json!({"CommandLine": "flood", "toolSummary": "flood", "WaitMsBeforeAsync": 500});
+    let command = json!({"CommandLine": "flood", "WaitMsBeforeAsync": 500});
     let Outcome::Background(start) = engine.call(CONVERSATION, "run_command", &command).await
     else {
         return Err("the command did not become a background task".to_owned());

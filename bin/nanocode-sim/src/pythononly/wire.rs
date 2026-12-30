@@ -27,7 +27,7 @@ impl Script {
             4 => Some((
                 "python",
                 json!({
-                    "code":"tools.mcp__cua_repl__js()\nprint(tools.mcp__stub__echo(x=42))"
+                    "description": "Capture screen and echo value", "code":"tools.mcp__cua_repl__js()\nprint(tools.mcp__stub__echo(x=42))"
                 }),
             )),
             _ => None,

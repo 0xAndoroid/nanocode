@@ -113,7 +113,7 @@ impl HttpTransport for Model {
             let call = self.calls.fetch_add(1, Ordering::AcqRel);
             let id = format!("headless_hold_{call}");
             let sse = if call == 0 {
-                let args = json!({"code": START_JOB});
+                let args = json!({"description": "Start a job", "code": START_JOB});
                 let block = json!({
                     "type": "tool_use", "id": "toolu_background", "name": "python", "input": {}
                 });

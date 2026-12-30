@@ -489,7 +489,7 @@ impl EvalState<'_, '_, '_> {
                 CodeModeUpdate::NestedCallStarted {
                     call_id: &call_id,
                     name: &canonical,
-                    input: &input,
+                    input: &Value::Null,
                 },
                 route,
             );

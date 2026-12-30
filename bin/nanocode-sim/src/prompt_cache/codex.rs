@@ -79,8 +79,8 @@ pub fn run(
     check_resumed_continuation_policy_unseeded(seed, digest, stats)?;
     check_continuation_restored_after_image_rewrite(seed, digest, stats)?;
     check_tail_splice_discontinues(seed, digest, stats)?;
-    check_legacy_restore_splices_live_tools(seed, digest, stats)?;
     check_web_reopen(seed, stats)?;
+    check_legacy_restore_splices_live_tools(seed, digest, stats)?;
     check_chat_compaction_rewrites_system(seed, digest, stats)?;
     check_chat_drops_prompt_cache_key(seed, digest, stats)?;
     check_anthropic_single_message_breakpoint(seed, digest, stats)?;
@@ -1760,6 +1760,7 @@ fn check_web_reopen(seed: u64, stats: &mut PromptCacheStats) -> Result<(), Strin
     let model = Model::Custom(nanocode::CustomModel::new("sim-custom"));
     let expected = [
         (true, false),
+        (true, false),
         (false, false),
         (true, false),
         (true, false),
@@ -1797,6 +1798,29 @@ fn check_web_reopen(seed: u64, stats: &mut PromptCacheStats) -> Result<(), Strin
         run_turn(&root, "native", "web-native").await?;
         let checkpoint = root.checkpoint().await.map_err(|e| e.to_string())?;
         drop(root);
+        let mut old = serde_json::to_value(&checkpoint).map_err(|e| e.to_string())?;
+        let saved = &mut old["payload"]["conversation"];
+        let python = saved["request_prefix"][0]["tools"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|tool| tool["name"] == "python")
+            .ok_or("missing saved Python tool")?;
+        let schema = &mut python["parameters"];
+        schema["properties"]
+            .as_object_mut()
+            .and_then(|props| props.remove("description"))
+            .ok_or("missing Python description in saved schema")?;
+        schema["required"] = json!(["code"]);
+        let old_settings = r#"{"exact_instructions":false,"no_subagents":null,"disable_background_tasks_tool":null,"web_fetch_command":null,"web_search_command":null,"load_project_instructions":null,"load_user_settings":null,"python_only":true,"shell_commands":"background"}"#;
+        saved["request_prefix_settings"] =
+            Value::String(json!([old_settings, "NativeResponsesSearch"]).to_string());
+        let (upgraded, _events) = builder(false)?
+            .resume(serde_json::from_value(old).map_err(|e| e.to_string())?)
+            .and_then(|builder| builder.build())
+            .map_err(|e| e.to_string())?;
+        run_turn(&upgraded, "upgrade", "web-upgrade").await?;
+        drop(upgraded);
         let (gateway, _events) = builder(true)?
             .resume(checkpoint)
             .and_then(|builder| builder.build())
@@ -1849,6 +1873,13 @@ fn check_web_reopen(seed: u64, stats: &mut PromptCacheStats) -> Result<(), Strin
                     .is_some_and(|desc| desc.contains("tools.web__run("))
             }),
         );
+        if !tools.iter().any(|tool| {
+            tool["name"] == "python"
+                && tool["parameters"]["required"] == json!(["description", "code"])
+                && tool["parameters"]["properties"]["description"]["type"] == "string"
+        }) {
+            return Err(format!("web reopen {index} sent a stale Python schema"));
+        }
         if actual != route || !request.json["previous_response_id"].is_null() {
             return Err(format!(
                 "web reopen {index} expected {route:?}, got {actual:?}"
@@ -1865,6 +1896,7 @@ fn check_legacy_restore_splices_live_tools(
     stats: &mut PromptCacheStats,
 ) -> Result<(), String> {
     legacy_restore(seed, digest, stats, LegacyChange::Preserve)?;
+    legacy_restore(seed, digest, stats, LegacyChange::Repin)?;
     legacy_restore(seed, digest, stats, LegacyChange::FetchRecovery)?;
     Ok(())
 }
@@ -1872,6 +1904,7 @@ fn check_legacy_restore_splices_live_tools(
 #[derive(Clone, Copy)]
 enum LegacyChange {
     Preserve,
+    Repin,
     FetchRecovery,
 }
 
@@ -1893,9 +1926,15 @@ fn legacy_restore(
         context
     };
     let saved_context = context();
-    let resumed_context = context();
+    let mut resumed_context = context();
+    if matches!(change, LegacyChange::Repin) {
+        Arc::get_mut(&mut resumed_context)
+            .expect("fresh context")
+            .settings
+            .python_environment_note = Some("New Python environment".into());
+    }
     let saved_model = match change {
-        LegacyChange::Preserve => Model::Sol62,
+        LegacyChange::Preserve | LegacyChange::Repin => Model::Sol62,
         LegacyChange::FetchRecovery => Model::Custom(nanocode::CustomModel::new("sim-custom")),
     };
     let mut rng = Rng::derive(seed, "codex-check-8");
@@ -1912,7 +1951,7 @@ fn legacy_restore(
         response_id: format!("resp_leg1_{seed}"),
         call_id: format!("call_leg_{seed}"),
         tool_name: "python".to_owned(),
-        arguments: json!({ "code": "tools.sim_nested_op(x=\"1\")\nprint(1)" }).to_string(),
+        arguments: json!({ "description": "Run a nested operation", "code": "tools.sim_nested_op(x=\"1\")\nprint(1)" }).to_string(),
     });
     wire.push_http(HttpPlan::ResponsesText {
         response_id: format!("resp_leg2_{seed}"),
@@ -2072,6 +2111,10 @@ fn legacy_restore(
                     .into(),
             );
         }
+    } else if matches!(change, LegacyChange::Repin) {
+        if !req2.body.contains(&v2_marker) || req2.body.contains(&v1_marker) {
+            return Err("interrupted Codex turn kept a stale Python prefix".into());
+        }
     } else if !req2.body.contains(&v1_marker) || req2.body.contains(&v2_marker) {
         return Err(format!(
             "check 8 (legacy_restore_splices_live_tools): resumed request spliced V2 live tools instead of preserving V1 AdditionalTools (has_v1={}, has_v2={})",
@@ -2083,7 +2126,7 @@ fn legacy_restore(
     feed_bytes(digest, req2.body.as_bytes());
     stats.codex_checks += 1;
     stats.cold_resumes += 1;
-    stats.cache_hits += u64::from(!switching);
+    stats.cache_hits += u64::from(matches!(change, LegacyChange::Preserve));
     Ok(())
 }
 
@@ -3270,7 +3313,7 @@ fn check_code_mode_view_pdf(
         response_id: format!("resp_cm_pdf1_{seed}"),
         call_id: call_id.clone(),
         tool_name: "python".to_owned(),
-        arguments: json!({"code": "print(tools.view_image(path='doc.pdf'))"}).to_string(),
+        arguments: json!({"description": "Read PDF as image", "code": "print(tools.view_image(path='doc.pdf'))"}).to_string(),
     });
     wire.push_http(HttpPlan::ResponsesText {
         response_id: format!("resp_cm_pdf2_{seed}"),

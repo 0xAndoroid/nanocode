@@ -255,7 +255,7 @@ fn tool(action: &Action, label: &str) -> (&'static str, Value) {
     };
     (
         "python",
-        json!({"code":format!("{source}print(json.dumps({output}))")}),
+        json!({"description": "Run simulated agent actions", "code":format!("{source}print(json.dumps({output}))")}),
     )
 }
 

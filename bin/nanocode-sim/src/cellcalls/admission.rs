@@ -80,14 +80,32 @@ fn refused(execution: &CodeModeExecution, expected: &str) -> Result<(), String> 
 
 fn terminate(session: &str, tools: &Arc<Probe>, runtime: CodeModeRuntime) -> Result<(), String> {
     let gate = Arc::new(Admission::default());
-    let context = cell_context(session, "python").with_cell_gate(Some(gate.clone()));
+    let context = || cell_context(session, "python").with_cell_gate(Some(gate.clone()));
     let mut observer = Counted(0);
+    let missing = runtime
+        .execute_with_updates(
+            r#"{"code":"tools.probe()"}"#,
+            tools.clone(),
+            context(),
+            &mut observer,
+        )
+        .now_or_never()
+        .ok_or("admission: Python without a description reached the gate")?;
+    if missing.success
+        || gate.attempts.load(Ordering::SeqCst) != 0
+        || observer.0 != 0
+        || !matches!(&missing.output, ToolOutputBody::Text(text) if text.contains("description"))
+    {
+        return Err(format!(
+            "admission: missing description did not stop Python: {missing:?}"
+        ));
+    }
     let mut cx = Context::from_waker(Waker::noop());
     {
         let mut run = std::pin::pin!(runtime.execute_with_updates(
-            r#"{"code":"tools.probe()"}"#,
+            r#"{"description": "Run the probe", "code":"tools.probe()"}"#,
             tools.clone(),
-            context,
+            context(),
             &mut observer,
         ));
         if let Poll::Ready(execution) = run.as_mut().poll(&mut cx) {

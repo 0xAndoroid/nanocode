@@ -76,6 +76,7 @@ pub enum CellCallsMutation {
     RestartClosesLink,
     CellsUngated,
     PythonTimeoutNoAdvice,
+    PythonWithoutDescription,
     RedialFailsUnsent,
     RedialForgetsRuntime,
     DeadlineCountsOffline,
@@ -86,7 +87,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::None,
         Self::CrossResults,
         Self::NestedEndsFirst,
@@ -104,6 +105,7 @@ impl CellCallsMutation {
         Self::RestartClosesLink,
         Self::CellsUngated,
         Self::PythonTimeoutNoAdvice,
+        Self::PythonWithoutDescription,
         Self::RedialFailsUnsent,
         Self::RedialForgetsRuntime,
         Self::DeadlineCountsOffline,
@@ -137,6 +139,7 @@ impl CellCallsMutation {
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::RestartClosesLink => "restart_closes_link",
             Self::CellsUngated => "cells_ungated",
+            Self::PythonWithoutDescription => "python_without_description",
             Self::PythonTimeoutNoAdvice => "python_timeout_no_advice",
             Self::RedialFailsUnsent => "redial_fails_unsent",
             Self::RedialForgetsRuntime => "redial_forgets_runtime",
@@ -270,6 +273,7 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::LoseCallbackAnswer => CodeModeMutation::LoseCallbackAnswer,
         CellCallsMutation::SkipCallbackRetire => CodeModeMutation::SkipCallbackRetire,
         CellCallsMutation::ForceRemote10sYield => CodeModeMutation::ForceRemote10sYield,
+        CellCallsMutation::PythonWithoutDescription => CodeModeMutation::PythonWithoutDescription,
         CellCallsMutation::PythonTimeoutNoAdvice => CodeModeMutation::PythonTimeoutNoAdvice,
         CellCallsMutation::StaleAdmissionDispatches => CodeModeMutation::StaleAdmissionDispatches,
         _ => CodeModeMutation::None,
@@ -1282,13 +1286,18 @@ fn simulate(seed: u64, mutation: CellCallsMutation, verbose: bool) -> CellCallsO
     };
     let before = {
         let clock = Clock::new();
-        crate::host::entered(seed, &clock, || {
+        if mutation == CellCallsMutation::PythonWithoutDescription {
+            mutate_code_mode(CodeModeMutation::PythonWithoutDescription);
+        }
+        let result = crate::host::entered(seed, &clock, || {
             before_tool::check(
                 seed,
                 &clock,
                 mutation == CellCallsMutation::BeforeToolSkipped,
             )
-        })
+        });
+        mutate_code_mode(CodeModeMutation::None);
+        result
     };
     let remote_restart = crate::host::entered(seed, &Clock::new(), || {
         restart::run(mutation == CellCallsMutation::RestartClosesLink)
@@ -1330,7 +1339,9 @@ fn simulate(seed: u64, mutation: CellCallsMutation, verbose: bool) -> CellCallsO
 
     let wrong = if matches!(
         mutation,
-        CellCallsMutation::None | CellCallsMutation::PythonTimeoutNoAdvice
+        CellCallsMutation::None
+            | CellCallsMutation::PythonTimeoutNoAdvice
+            | CellCallsMutation::PythonWithoutDescription
     ) {
         let hand = resume::control(seed);
         let clock = Clock::new();

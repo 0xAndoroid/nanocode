@@ -204,7 +204,7 @@ async fn rounds(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
 }
 
 fn command(script: &str) -> String {
-    format!("tools.run_command(CommandLine='{script}', toolSummary='Run', WaitMsBeforeAsync=500)")
+    format!("tools.run_command(CommandLine='{script}', WaitMsBeforeAsync=500)")
 }
 
 async fn idle(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {

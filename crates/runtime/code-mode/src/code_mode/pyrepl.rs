@@ -146,6 +146,11 @@ mod native {
             context: OwnedToolContext,
             observer: &mut dyn CodeModeObserver,
         ) -> CodeModeExecution {
+            let input = match PythonInput::parse_str(raw_input) {
+                Ok(input) => input,
+                Err(error) => return failed(error),
+            };
+
             let started = nanocode_platform::now();
             let session_context = Arc::clone(&self.context);
             let cap = session_context.bash_timeout_ms().map(Duration::from_millis);
@@ -166,7 +171,7 @@ mod native {
             };
             let mut policy = Policy::new(settings.nested_call_limit, settings.cell_guard);
             let run = self.run(
-                raw_input,
+                input,
                 tools,
                 (context, session_context),
                 observer,
@@ -225,18 +230,13 @@ mod native {
 
         async fn run(
             &self,
-            raw_input: &str,
+            input: PythonInput,
             tools: Arc<dyn CodeModeToolset>,
             (context, session_context): (OwnedToolContext, Arc<nanocode_home::SessionContext>),
             observer: &mut dyn CodeModeObserver,
             (started, cap): (Instant, Option<Duration>),
             policy: &mut Policy,
         ) -> CodeModeExecution {
-            let input = match PythonInput::parse_str(raw_input) {
-                Ok(input) => input,
-                Err(error) => return failed(error),
-            };
-
             if session_context.commands.is_none() {
                 return failed("command refused: session has no command policy".to_owned());
             }
@@ -1713,7 +1713,7 @@ print('printed')
                 ToolOutputBody::Text(text) => text.clone(),
                 other => panic!("expected text, got {other:?}"),
             };
-            let collect = serde_json::json!({"code": "
+            let collect = serde_json::json!({"description": "Collect outstanding calls", "code": "
 print(held.exception().structured_result if FOREVER else held.result())
 print(late.exception().structured_result)
 "});
@@ -1724,7 +1724,7 @@ print(late.exception().structured_result)
                 .expect("executor")
                 .block_on(async {
                     let left =
-                        cell(serde_json::json!({"code": format!("FOREVER = False{HOLD}")})).await;
+                        cell(serde_json::json!({"description": "Start calls and return", "code": format!("FOREVER = False{HOLD}")})).await;
                     assert!(left.success, "{left:?}");
                     assert_eq!(text(&left), "printed\n");
                     assert_eq!(
@@ -1733,7 +1733,7 @@ print(late.exception().structured_result)
                     );
                     let code =
                         format!("os.remove('held'); os.remove('ended'); FOREVER = True{HOLD}");
-                    let cut = cell(serde_json::json!({"code": code, "timeout": 2})).await;
+                    let cut = cell(serde_json::json!({"description": "Interrupt pending calls", "code": code, "timeout": 2})).await;
                     assert!(!cut.success, "{cut:?}");
                     let output = text(&cut);
                     assert!(

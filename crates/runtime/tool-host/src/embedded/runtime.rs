@@ -836,7 +836,7 @@ impl EmbeddedToolRuntime {
     ) -> Result<CodeModeExecution, CodeModeHostError> {
         let context = self.stamp(context);
         if let Some(stopped) =
-            crate::wait_before_code(self.before_tool.as_ref(), &self.cell_preempted).await
+            crate::wait_before_code(source, self.before_tool.as_ref(), &self.cell_preempted).await
         {
             return Ok(stopped);
         }
@@ -894,7 +894,7 @@ impl EmbeddedToolRuntime {
             context.with_tool_settings(self.tool_settings)
         };
         if let Some(stopped) =
-            crate::wait_before_code(self.before_tool.as_ref(), &self.cell_preempted).await
+            crate::wait_before_code(source, self.before_tool.as_ref(), &self.cell_preempted).await
         {
             return Ok(stopped);
         }

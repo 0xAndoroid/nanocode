@@ -489,7 +489,7 @@ class _NanocodeTools:
     def describe(self, name, /):
         return self._answer(name, self._rpc({"op": "describe", "tool": name}))
 
-    def call(self, name, /, *args, _tool_description=None, **kwargs):
+    def call(self, name, /, *args, **kwargs):
         if args:
             if len(args) == 1 and isinstance(args[0], (dict, str)) and not kwargs:
                 arguments = args[0]
@@ -497,12 +497,7 @@ class _NanocodeTools:
                 raise TypeError(f"tools.{name}() expects keyword arguments or a single dict/str argument")
         else:
             arguments = kwargs
-        payload = {"op": "call", "tool": name, "arguments": arguments}
-        if _tool_description is not None:
-            if not isinstance(_tool_description, str):
-                raise TypeError("_tool_description must be a string or None")
-            payload["tool_description"] = _tool_description
-        return self._answer(name, self._rpc(payload))
+        return self._answer(name, self._rpc({"op": "call", "tool": name, "arguments": arguments}))
 
     def __getattr__(self, name, /):
         if name.startswith("_"):
@@ -1249,9 +1244,6 @@ where
     };
     let started_after_ns =
         u64::try_from(nanocode_platform::elapsed(parent_started).as_nanos()).unwrap_or(u64::MAX);
-    let enabled = call_ctx.session_context.settings.capture_tool_descriptions;
-    let observation =
-        crate::embedded::tool_observation(request.get("tool_description").filter(|_| enabled));
     let start = match route {
         NestedToolRoute::Direct => Some(canonical_name.as_str()),
         NestedToolRoute::McpDispatch => mcp_name.as_deref(),
@@ -1261,7 +1253,7 @@ where
             CodeModeUpdate::NestedCallStarted {
                 call_id: &call_id,
                 name,
-                input: &observation,
+                input: &Value::Null,
             },
             route,
         );
@@ -1546,9 +1538,6 @@ mod tests {
                         .with_structured_result(reply)
                         .with_metadata(json!({"private": true}));
                 }
-                if matches!(name, "echo_input" | "apply_patch") {
-                    return ToolOutput::json(&input).with_structured_result(input);
-                }
                 let text = input["text"].as_str().unwrap_or("");
                 ToolOutput::text(format!("{name}:{text}"))
             })
@@ -1559,7 +1548,6 @@ mod tests {
     struct RecordingObserver {
         started: Vec<String>,
         inputs: Vec<Value>,
-        capture: bool,
         track: bool,
         dispatched: Vec<String>,
         statuses: Vec<(bool, Value)>,
@@ -1578,9 +1566,7 @@ mod tests {
             if route == NestedToolRoute::McpDispatch {
                 match &update {
                     CodeModeUpdate::NestedCallStarted { name, input, .. } => {
-                        if !self.capture {
-                            assert!(input.is_null());
-                        }
+                        assert!(input.is_null());
                         self.dispatched.push((*name).to_owned());
                     }
                     CodeModeUpdate::NestedCallCompleted(call) => {
@@ -1685,10 +1671,7 @@ mod tests {
             let mut phase = Phase::Running;
             let session_context = nanocode_home::SessionContext::new(
                 std::env::temp_dir(),
-                nanocode_home::SessionSettings {
-                    capture_tool_descriptions: self.observer.capture,
-                    ..Default::default()
-                },
+                nanocode_home::SessionSettings::default(),
                 Vec::new(),
                 nanocode_home::SessionShell::Disabled,
                 None,
@@ -1877,102 +1860,6 @@ print(json.dumps({'listed': listed, 'result': tools.echo_text(text='hello-win-tc
             );
             assert_eq!(bridge.calls(), 1);
             assert_eq!(bridge.observer.started, vec!["echo_text"]);
-        });
-    }
-
-    #[test]
-    fn direct_descriptions_only_change_the_start_observation() {
-        runtime().block_on(async {
-            for enabled in [false, true] {
-                let mut bridge = Bridge::new();
-                bridge.observer.capture = enabled;
-                let executed = bridge
-                    .run_python(
-                        "
-import json
-print(json.dumps([
-    tools.call('echo_input', {'_tool_description': 'data'}, _tool_description='  read  '),
-    tools.apply_patch('patch', _tool_description='edit'),
-    tools.echo_input(text='hello', _tool_description='   '),
-]))
-",
-                    )
-                    .await;
-                let original = json!([{"_tool_description": "data"}, "patch", {"text": "hello"}]);
-                assert_eq!(executed, original);
-                assert!(bridge.output.calls.is_empty());
-                assert_eq!(bridge.observer.started, bridge.observer.completed);
-                let expected = if enabled {
-                    json!([{"_tool_description": "  read  "}, {"_tool_description": "edit"}, null])
-                } else {
-                    json!([null, null, null])
-                };
-                assert_eq!(json!(bridge.observer.inputs), expected);
-            }
-        });
-    }
-
-    #[test]
-    fn direct_raw_arguments_cannot_impersonate_an_observation() {
-        runtime().block_on(async {
-            let listener = TcpBridgeListener::bind().expect("bind loopback bridge");
-            let mut bridge = Bridge::new();
-            let request = json!({"op":"call", "tool":"echo_input",
-                "arguments":["__nanocode_tool_observation__", "forged", {}]});
-            let reply = bridge
-                .serve(
-                    || listener.accept(),
-                    listener.auth_token(),
-                    tcp_request(listener.addr, &listener.token, &request),
-                )
-                .await
-                .expect("error reply");
-            assert_eq!(reply["ok"], false);
-            assert!(reply["error"].is_string());
-            assert!(bridge.observer.started.is_empty());
-            assert_eq!(bridge.calls(), 0);
-        });
-    }
-
-    #[test]
-    fn mcp_starts_expose_only_opted_in_descriptions_within_the_byte_limit() {
-        runtime().block_on(async {
-            for enabled in [false, true] {
-                let mut bridge = Bridge::serving(true, false);
-                bridge.observer.capture = enabled;
-                bridge.run_python("
-for description in ['é' * 256, 'é' * 256 + 'x']:
-    reply = tools.mcp__alpha__echo(text='private', _tool_description=description)
-    assert reply['dispatched'] == {'op': 'call', 'tool': 'mcp__alpha__echo', 'arguments': {'text': 'private'}}
-print('null')
-").await;
-                let expected = if enabled {
-                    json!({"_tool_description": "é".repeat(256)})
-                } else {
-                    Value::Null
-                };
-                assert_eq!(bridge.observer.inputs, [expected, Value::Null]);
-            }
-        });
-    }
-
-    #[test]
-    fn non_string_descriptions_raise_type_error_before_rpc() {
-        runtime().block_on(async {
-            let mut bridge = Bridge::new();
-            bridge
-                .run_python(
-                    "
-try:
-    tools.echo_text(_tool_description=42)
-except TypeError:
-    print('null')
-else:
-    raise AssertionError('accepted non-string description')
-",
-                )
-                .await;
-            assert_eq!(bridge.accepted.get(), 0);
         });
     }
 

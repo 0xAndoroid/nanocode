@@ -291,7 +291,7 @@ impl nanocode_http::layer::Sender for ToolPreemptSender {
                     "functionCall": {
                         "name": "python",
                         "args": {
-                            "code": format!("held = tools.{HOLD}()\nprint(json.dumps(held))")
+                            "description": "Wait for held operation", "code": format!("held = tools.{HOLD}()\nprint(json.dumps(held))")
                         }
                     }
                 })],

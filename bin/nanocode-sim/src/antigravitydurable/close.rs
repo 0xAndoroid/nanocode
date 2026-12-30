@@ -213,7 +213,7 @@ fn engine(shell: &Arc<SharedShell>) -> Engine {
 }
 
 fn command(line: &str) -> Value {
-    json!({"CommandLine": line, "toolSummary": "Simulated command", "WaitMsBeforeAsync": 500})
+    json!({"CommandLine": line, "WaitMsBeforeAsync": 500})
 }
 
 async fn background(engine: &Engine, line: &str) -> Result<String, String> {

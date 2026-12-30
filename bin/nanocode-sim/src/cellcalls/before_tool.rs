@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use super::{Clock, cell_context, spin};
 
 const TOOL: &str = "act";
+const SOURCE: &str = "tools.act()\nprint('ok')";
 const WITHDRAWN: &str = "caller went on speaking";
 const HOLD_WAIT_MS: u64 = 1_500;
 const BASE_URL: &str = "http://model.sim/v1";
@@ -286,10 +287,10 @@ fn start_entry<'a>(
     entry: Entry,
     session: &'a str,
     call: &'a str,
+    source: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<Outcome, String>> + 'a>> {
     Box::pin(async move {
         let owned = cell_context(session, call);
-        let source = format!("tools.{TOOL}()\nprint('ok')");
         let mut observer = IgnoreUpdates;
         match (runtime, entry) {
             (Runtime::Native(rt), Entry::Tool) => {
@@ -309,42 +310,42 @@ fn start_entry<'a>(
                     .map_err(|error| error.to_string())
             }
             (Runtime::Native(rt), Entry::Code) => rt
-                .execute_code(&source, owned.as_context())
+                .execute_code(source, owned.as_context())
                 .await
                 .map(Outcome::Code)
                 .map_err(|error| error.to_string()),
             (Runtime::Embedded(rt), Entry::Code) => rt
-                .execute_code(&source, owned.as_context())
+                .execute_code(source, owned.as_context())
                 .await
                 .map(Outcome::Code)
                 .map_err(|error| error.to_string()),
             (Runtime::Native(rt), Entry::CodeWithUpdates) => rt
-                .execute_code_with_updates(&source, owned.as_context(), &mut observer)
+                .execute_code_with_updates(source, owned.as_context(), &mut observer)
                 .await
                 .map(Outcome::Code)
                 .map_err(|error| error.to_string()),
             (Runtime::Embedded(rt), Entry::CodeWithUpdates) => rt
-                .execute_code_with_updates(&source, owned.as_context(), &mut observer)
+                .execute_code_with_updates(source, owned.as_context(), &mut observer)
                 .await
                 .map(Outcome::Code)
                 .map_err(|error| error.to_string()),
             (Runtime::Native(rt), Entry::CodeOwned) => rt
-                .execute_code_owned(&source, owned)
+                .execute_code_owned(source, owned)
                 .await
                 .map(Outcome::Code)
                 .map_err(|error| error.to_string()),
             (Runtime::Embedded(rt), Entry::CodeOwned) => rt
-                .execute_code_owned(&source, owned)
+                .execute_code_owned(source, owned)
                 .await
                 .map(Outcome::Code)
                 .map_err(|error| error.to_string()),
             (Runtime::Native(rt), Entry::CodeOwnedWithUpdates) => rt
-                .execute_code_owned_with_updates(&source, owned, &mut observer)
+                .execute_code_owned_with_updates(source, owned, &mut observer)
                 .await
                 .map(Outcome::Code)
                 .map_err(|error| error.to_string()),
             (Runtime::Embedded(rt), Entry::CodeOwnedWithUpdates) => rt
-                .execute_code_owned_with_updates(&source, owned, &mut observer)
+                .execute_code_owned_with_updates(source, owned, &mut observer)
                 .await
                 .map(Outcome::Code)
                 .map_err(|error| error.to_string()),
@@ -369,8 +370,29 @@ fn check_ok_err_cancel(
     let label = format!("{}/{}", kind.label(), entry.label());
     let mut spawned = Vec::new();
 
+    if entry.is_code() {
+        let missing = json!({"code": SOURCE}).to_string();
+        let fut = start_entry(&runtime, entry, session, "missing", &missing);
+        let mut fut = std::pin::pin!(fut);
+        let Poll::Ready(outcome) = poll_once(&mut fut) else {
+            return Err(format!(
+                "before_tool: {label} waited for admission without a description"
+            ));
+        };
+        let outcome = outcome?;
+        if outcome.success()
+            || !outcome.text().contains("description")
+            || counters.snapshot() != (0, 0, 0, 0)
+        {
+            return Err(format!(
+                "before_tool: {label} did not refuse before admission: {:?} {:?}",
+                outcome.text(),
+                counters.snapshot()
+            ));
+        }
+    }
     {
-        let fut = start_entry(&runtime, entry, session, "ok");
+        let fut = start_entry(&runtime, entry, session, "ok", SOURCE);
         let mut fut = std::pin::pin!(fut);
         if poll_once(&mut fut).is_ready() {
             return Err(format!("before_tool: {label} ran while pending"));
@@ -396,7 +418,7 @@ fn check_ok_err_cancel(
     counters.reset();
     tx.send_replace(Some(Err(WITHDRAWN.to_owned())));
     {
-        let fut = start_entry(&runtime, entry, session, "err");
+        let fut = start_entry(&runtime, entry, session, "err", SOURCE);
         let mut fut = std::pin::pin!(fut);
         let outcome = spin(&mut fut, &mut spawned, clock)
             .ok_or_else(|| format!("before_tool: {label} stalled on Err"))??;
@@ -419,7 +441,7 @@ fn check_ok_err_cancel(
     counters.reset();
     tx.send_replace(None);
     {
-        let fut = start_entry(&runtime, entry, session, "cancel");
+        let fut = start_entry(&runtime, entry, session, "cancel", SOURCE);
         let mut fut = std::pin::pin!(fut);
         if poll_once(&mut fut).is_ready() {
             return Err(format!("before_tool: {label} resolved before cancel"));
@@ -450,7 +472,7 @@ fn check_preempt_and_delay(
         let counters = Arc::new(Counters::default());
         let (tx, rx) = watch::channel(None::<Result<(), String>>);
         let runtime = build_runtime(kind, &counters, Some(hold_hook(Arc::clone(&counters), rx)))?;
-        let fut = start_entry(&runtime, entry, session, "preempt");
+        let fut = start_entry(&runtime, entry, session, "preempt", SOURCE);
         let mut fut = std::pin::pin!(fut);
         if poll_once(&mut fut).is_ready() {
             return Err(format!("before_tool: {label} ran before preempt"));
@@ -494,7 +516,7 @@ fn check_preempt_and_delay(
             Duration::from_millis(HOLD_WAIT_MS),
         )),
     )?;
-    let fut = start_entry(&runtime, entry, session, "delay");
+    let fut = start_entry(&runtime, entry, session, "delay", SOURCE);
     let mut fut = std::pin::pin!(fut);
     let outcome = spin(&mut fut, &mut spawned, clock)
         .ok_or_else(|| format!("before_tool: {label} stalled on 1.5s wait"))??;
@@ -514,7 +536,7 @@ fn check_unset_and_excluded(kind: RuntimeKind, session: &str, clock: &Clock) -> 
     let unset = build_runtime(kind, &unset_counters, None)?;
     for entry in Entry::ALL {
         unset_counters.reset();
-        let fut = start_entry(&unset, entry, session, entry.label());
+        let fut = start_entry(&unset, entry, session, entry.label(), SOURCE);
         let mut fut = std::pin::pin!(fut);
         let outcome = spin(&mut fut, &mut spawned, clock).ok_or_else(|| {
             format!(
@@ -594,7 +616,7 @@ impl nanocode::http::Layer for TurnWire {
                 "id": "fc_before_tool",
                 "call_id": "call_before_tool",
                 "name": "python",
-                "arguments": json!({ "code": format!("tools.{TOOL}()\nprint('ok')") }).to_string(),
+                "arguments": json!({ "description": "Run the tool", "code": format!("tools.{TOOL}()\nprint('ok')") }).to_string(),
             });
             let sse: String = [
                 json!({"type": "response.created", "response": {"id": "resp_bt"}}),

@@ -55,10 +55,9 @@ async fn run(shell: Arc<Recorder>) -> Result<(), String> {
         .registered_tools()
         .find(|tool| tool.definition().name() == RUN_COMMAND)
         .ok_or("the hand tools lack run_command")?;
-    let input = serde_json::value::to_raw_value(
-        &json!({"CommandLine": "true", "toolSummary": "environment", "WaitMsBeforeAsync": 500}),
-    )
-    .map_err(|error| error.to_string())?;
+    let input =
+        serde_json::value::to_raw_value(&json!({"CommandLine": "true", "WaitMsBeforeAsync": 500}))
+            .map_err(|error| error.to_string())?;
     let context = ToolContext::new("", CALLING, "environment", &[], usize::MAX)
         .with_root_session_id(Some(ROOT));
     tool.execute(ToolInput::Function(input), context)

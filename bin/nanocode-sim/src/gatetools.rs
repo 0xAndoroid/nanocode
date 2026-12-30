@@ -166,7 +166,7 @@ impl HttpTransport for ClaudeWire {
             let (block, delta, stop) = match call {
                 Some(number) if self.0.mode == Mode::Cell => (
                     json!({"type": "tool_use", "id": format!("toolu_probe{number}"), "name": EXEC, "input": {}}),
-                    json!({"type": "input_json_delta", "partial_json": json!({"code": SCRIPT}).to_string()}),
+                    json!({"type": "input_json_delta", "partial_json": json!({"description": "Probe the ledger", "code": SCRIPT}).to_string()}),
                     "tool_use",
                 ),
                 Some(number) => (
@@ -212,7 +212,7 @@ impl nanocode::http::Layer for CodexWire {
                     "id": format!("fc_probe{call}"),
                     "call_id": format!("call_probe{call}"),
                     "name": EXEC,
-                    "arguments": json!({"code": SCRIPT}).to_string(),
+                    "arguments": json!({"description": "Probe the ledger", "code": SCRIPT}).to_string(),
                 }),
                 Some(call) => json!({
                     "type": "function_call",
@@ -268,7 +268,7 @@ impl nanocode::http::Sender for GeminiWire {
             let body = request.body.collect().await?;
             let part = match self.0.reply(&body).await {
                 Some(_) if self.0.mode == Mode::Cell => {
-                    json!({"functionCall": {"name": EXEC, "args": {"code": SCRIPT}}})
+                    json!({"functionCall": {"name": EXEC, "args": {"description": "Probe the ledger", "code": SCRIPT}}})
                 }
                 Some(_) => json!({"functionCall": {"name": TOOL, "args": {}}}),
                 None => json!({"text": "done"}),

@@ -134,7 +134,10 @@ impl Wire {
             sent.len()
         });
         let (name, input) = match self.cells {
-            true => ("python", json!({"code": CELL})),
+            true => (
+                "python",
+                json!({"description": "Run two lookups", "code": CELL}),
+            ),
             false => (TOOL, json!({})),
         };
         let text = format!("answer-{number}.");

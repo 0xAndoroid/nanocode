@@ -21,6 +21,7 @@ pub enum Mutation {
     LoseCallbackAnswer,
     SkipCallbackRetire,
     PythonTimeoutNoAdvice,
+    PythonWithoutDescription,
     PreemptSkipsFirstHand,
     PreemptForgetsHand,
     HandFactsFromHost,

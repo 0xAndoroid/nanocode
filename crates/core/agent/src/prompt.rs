@@ -6,6 +6,7 @@ const AS_WRITTEN: &str =
     ": the session context at the start of this conversation applies as it is written.";
 const VERSION: &str = "\n\nSession context version: ";
 
+const TOOL_SCHEMA: &str = "python-description:";
 const SERIALIZES: &str = "a struct of bools, string lists and a unit enum serializes";
 
 #[derive(serde::Serialize)]
@@ -27,7 +28,7 @@ struct PinnedSettings<'a> {
 
 #[must_use]
 pub fn pinned_settings(settings: &nanocode_home::SessionSettings) -> Option<String> {
-    settings.overrides_prefix().then(|| {
+    let settings = settings.overrides_prefix().then(|| {
         let pinned = PinnedSettings {
             exact_instructions: settings.exact_instructions,
             no_subagents: settings.no_subagents,
@@ -51,7 +52,8 @@ pub fn pinned_settings(settings: &nanocode_home::SessionSettings) -> Option<Stri
             return serde_json::to_string(&sorted).expect(SERIALIZES);
         }
         serde_json::to_string(&pinned).expect(SERIALIZES)
-    })
+    });
+    Some(format!("{TOOL_SCHEMA}{}", settings.unwrap_or_default()))
 }
 
 #[must_use]
@@ -59,7 +61,13 @@ pub fn settings_repin(pinned: Option<&str>, live: Option<&str>) -> bool {
     if sim::mutated(sim::Mutation::RepinWithoutSettings) {
         return pinned != live;
     }
-    live.is_some_and(|live| pinned != Some(live))
+    live.is_some_and(|live| {
+        if live == TOOL_SCHEMA {
+            !pinned.is_some_and(|pin| pin.starts_with(TOOL_SCHEMA))
+        } else {
+            pinned != Some(live)
+        }
+    })
 }
 
 struct Edit {

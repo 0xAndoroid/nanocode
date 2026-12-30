@@ -61,7 +61,7 @@ fn read_call_sse(kind: ProviderKind, model: &str, python_only: bool) -> String {
     let (name, arguments) = if python_only {
         (
             "python",
-            json!({"code": format!("print(tools.read(path='{READ_FILE}'))")}),
+            json!({"description": "Read the PDF", "code": format!("print(tools.read(path='{READ_FILE}'))")}),
         )
     } else {
         ("read", json!({ "path": READ_FILE }))

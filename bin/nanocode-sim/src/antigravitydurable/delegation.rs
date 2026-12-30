@@ -89,7 +89,7 @@ impl DelegationSender {
                     wire.child.set(Some(session.to_owned()));
                     vec![call(
                         "python",
-                        json!({"code": format!(
+                        json!({"description": "Check host and submit result", "code": format!(
                             "tools.check_host()\nprint(json.dumps(tools.submit_result(output={OUTPUT:?})))"
                         )}),
                     )]
@@ -101,7 +101,7 @@ impl DelegationSender {
             } else if contents.len() == 1 {
                 vec![call(
                     "python",
-                    json!({"code": format!(
+                    json!({"description": "Delegate and wait for result", "code": format!(
                         "child = tools.spawn_agent(role='worker', task={CHILD:?}, harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{'kind': 'string'}})\nwaited = tools.wait_agent(agent_ids=[child['agent_id']], timeout_ms={})\nprint(json.dumps(waited['agents'][0]['status']))",
                         crate::server::WAIT_AGENT_TIMEOUT_MS,
                     )}),
@@ -395,7 +395,7 @@ impl nanocode_http::layer::Sender for CrossFamilyParent {
             let parts = if contents.len() == 1 {
                 vec![call(
                     "python",
-                    json!({"code": format!(
+                    json!({"description": "Delegate to Codex and wait", "code": format!(
                         "child = tools.spawn_agent(role='worker', task={CODEX_CHILD:?}, harness='codex', model='gpt-6-luna', thinking=None, reasoning_mode=None, output_contract={{'kind': 'string'}})\nwaited = tools.wait_agent(agent_ids=[child['agent_id']], timeout_ms={})\nprint(json.dumps(waited['agents'][0]['status']))",
                         crate::server::WAIT_AGENT_TIMEOUT_MS,
                     )}),

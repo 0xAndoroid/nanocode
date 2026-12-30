@@ -558,12 +558,12 @@ impl Wire {
             Step::Answer => Reply::Text(ANSWER),
             Step::Spawn => Reply::Tool(
                 "python",
-                json!({"code": format!("spawned = tools.spawn_agent(role=\"worker\", task=\"{CHILD_TASK}\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nprint(\"spawned\", spawned[\"agent_id\"])")}),
+                json!({"description": "Spawn a worker", "code": format!("spawned = tools.spawn_agent(role=\"worker\", task=\"{CHILD_TASK}\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nprint(\"spawned\", spawned[\"agent_id\"])")}),
             ),
             Step::Wait => Reply::Text(WAITING),
             Step::Submit => Reply::Tool(
                 "python",
-                json!({"code": format!("result = tools.submit_result(output=\"{FOUND}\")\nprint(json.dumps(result))")}),
+                json!({"description": "Submit result", "code": format!("result = tools.submit_result(output=\"{FOUND}\")\nprint(json.dumps(result))")}),
             ),
             Step::Finish => Reply::Text(CHILD_DONE),
         };

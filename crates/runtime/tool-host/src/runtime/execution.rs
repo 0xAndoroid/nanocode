@@ -186,9 +186,12 @@ impl ToolRuntime {
         }
     }
 
-    async fn admit_cell(&self) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
+    async fn admit_cell(
+        &self,
+        source: &str,
+    ) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
         if let Some(stopped) =
-            crate::wait_before_code(self.before_tool.as_ref(), &self.cell_preempted).await
+            crate::wait_before_code(source, self.before_tool.as_ref(), &self.cell_preempted).await
         {
             return Ok(Some(stopped));
         }
@@ -403,7 +406,7 @@ impl ToolRuntime {
         }
         let context = self.stamp(context);
         Box::pin(async move {
-            if let Some(interrupted) = self.admit_cell().await? {
+            if let Some(interrupted) = self.admit_cell(source).await? {
                 return Ok(interrupted);
             }
             let deferred = self.deferred(context, source);
@@ -432,7 +435,7 @@ impl ToolRuntime {
         }
         let context = self.stamp(context);
         Box::pin(async move {
-            if let Some(interrupted) = self.admit_cell().await? {
+            if let Some(interrupted) = self.admit_cell(source).await? {
                 return Ok(interrupted);
             }
             let deferred = self.deferred(context, source);
@@ -468,7 +471,7 @@ impl ToolRuntime {
         }
         let context = self.stamp_owned(context);
         Box::pin(async move {
-            if let Some(interrupted) = self.admit_cell().await? {
+            if let Some(interrupted) = self.admit_cell(source).await? {
                 return Ok(interrupted);
             }
             let deferred = self.deferred(context.as_context(), source);
@@ -496,7 +499,7 @@ impl ToolRuntime {
         }
         let context = self.stamp_owned(context);
         Box::pin(async move {
-            if let Some(interrupted) = self.admit_cell().await? {
+            if let Some(interrupted) = self.admit_cell(source).await? {
                 return Ok(interrupted);
             }
             let deferred = self.deferred(context.as_context(), source);
@@ -2215,7 +2218,7 @@ mod pyrepl_tests {
             let mut obs = RecordingObserver::new();
             let call1 = runtime
                 .execute_code_owned_with_updates(
-                    &json!({"code": "x = 41"}).to_string(),
+                    &json!({"description": "Set x", "code": "x = 41"}).to_string(),
                     OwnedToolContext::new(
                         "test-model",
                         &session_id,
@@ -2231,7 +2234,7 @@ mod pyrepl_tests {
 
             let call2 = runtime
                 .execute_code_owned_with_updates(
-                    &json!({"code": "print(x + 1)"}).to_string(),
+                    &json!({"description": "Print next value", "code": "print(x + 1)"}).to_string(),
                     OwnedToolContext::new(
                         "test-model",
                         &session_id,
@@ -2250,7 +2253,7 @@ mod pyrepl_tests {
                 ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
             let call3 = runtime2
                 .execute_code_owned_with_updates(
-                    &json!({"code": "x * 2"}).to_string(),
+                    &json!({"description": "Double x", "code": "x * 2"}).to_string(),
                     OwnedToolContext::new(
                         "test-model",
                         &session_id,
@@ -2267,7 +2270,7 @@ mod pyrepl_tests {
 
             let timed_out = runtime2
                 .execute_code_owned_with_updates(
-                    &json!({"code": "import time; time.sleep(10)", "timeout": 0.4}).to_string(),
+                    &json!({"description": "Sleep past timeout", "code": "import time; time.sleep(10)", "timeout": 0.4}).to_string(),
                     OwnedToolContext::new(
                         "test-model",
                         &session_id,
@@ -2282,7 +2285,7 @@ mod pyrepl_tests {
             assert!(!timed_out.success);
             let after_timeout = runtime2
                 .execute_code_owned_with_updates(
-                    &json!({"code": "x + 10"}).to_string(),
+                    &json!({"description": "Add ten", "code": "x + 10"}).to_string(),
                     OwnedToolContext::new(
                         "test-model",
                         &session_id,
@@ -2303,7 +2306,7 @@ mod pyrepl_tests {
 
             let restarted = runtime2
                 .execute_code_owned_with_updates(
-                    &json!({"code": "'x' in globals()", "restart": true}).to_string(),
+                    &json!({"description": "Restart and check state", "code": "'x' in globals()", "restart": true}).to_string(),
                     OwnedToolContext::new(
                         "test-model",
                         &session_id,
@@ -2376,6 +2379,7 @@ mod pyrepl_tests {
 
     #[derive(Default)]
     struct ReverseReads {
+        paths: Atom<std::collections::BTreeMap<String, String>>,
         started: AtomicU64,
         finished: AtomicU64,
         ready: std::sync::atomic::AtomicBool,
@@ -2386,7 +2390,7 @@ mod pyrepl_tests {
             &'a self,
             name: &'a str,
             input: Value,
-            _context: ToolContext<'a>,
+            context: ToolContext<'a>,
         ) -> HostFuture<'a, Result<Value, String>> {
             Box::pin(async move {
                 if name == "ready" {
@@ -2399,6 +2403,8 @@ mod pyrepl_tests {
                 }
                 self.finished.fetch_add(1, Ordering::AcqRel);
                 let path = input["file_path"].as_str().ok_or("no path")?;
+                self.paths
+                    .update(|paths| paths.insert(context.call_id().into(), path.into()));
                 Ok(json!({"content": [{
                     "type": "input_image", "detail": "high", "file_id": format!("file-{path}"),
                 }]}))
@@ -2455,7 +2461,7 @@ while True:
                         "True"
                     }
                 );
-                let mut input = json!({"code": code});
+                let mut input = json!({"description": "Read pages in parallel", "code": code});
                 if matches!(stop, Stop::Reset) {
                     input["timeout"] = json!(1);
                 }
@@ -2507,13 +2513,15 @@ while True:
                         other => panic!("unexpected item {other:?}"),
                     })
                     .collect();
+                let paths = handler.paths.get();
                 let expected: Vec<String> = observer
                     .started
                     .iter()
                     .filter(|(_, name, _)| name == "Read")
                     .enumerate()
-                    .flat_map(|(index, (_, _, input))| {
-                        let path = input["file_path"].as_str().unwrap();
+                    .flat_map(|(index, (id, _, input))| {
+                        assert!(input.is_null());
+                        let path = &paths[id];
                         [
                             format!("[attachment {}: Read \"{path}\"]", index + 1),
                             format!("file-{path}"),
@@ -2594,7 +2602,8 @@ while True:
                 let mut obs = RecordingObserver::new();
                 let result = runtime
                     .execute_code_owned_with_updates(
-                        &json!({"code":code,"timeout":5}).to_string(),
+                        &json!({"description": "Try the restricted tool", "code":code,"timeout":5})
+                            .to_string(),
                         OwnedToolContext::new("test", &session, "outer", Arc::default(), 4096),
                         &mut obs,
                     )
@@ -2739,7 +2748,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
 "#;
             let exec = runtime
                 .execute_code_owned_with_updates(
-                    &json!({"code": code}).to_string(),
+                    &json!({"description": "Run harness and MCP tools", "code": code}).to_string(),
                     OwnedToolContext::new(
                         "test-model",
                         &session_id,
@@ -2799,7 +2808,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
 
             let allowed = runtime
                 .execute_code_owned_with_updates(
-                    &json!({"code": "out = subprocess.check_output(['echo', 'ALLOWED_PY_CMD'], text=True).strip()\ntok = os.environ.get('FIXTURE_TEST_TOKEN', '')\nprint(out, len(tok), tok)"})
+                    &json!({"description": "Check environment redaction", "code": "out = subprocess.check_output(['echo', 'ALLOWED_PY_CMD'], text=True).strip()\ntok = os.environ.get('FIXTURE_TEST_TOKEN', '')\nprint(out, len(tok), tok)"})
                         .to_string(),
                     OwnedToolContext::new("test-model", &session_id, "allowed", Arc::default(), 4096),
                     &mut obs,
@@ -2870,10 +2879,10 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
 
             let notice = format!("pyrepl: the working directory '{}'", workspace.display());
             for (call_id, input, printed) in [
-                ("call-2", json!({"code": "print(x)"}).to_string(), "41"),
+                ("call-2", json!({"description": "Print x", "code": "print(x)"}).to_string(), "41"),
                 (
                     "call-3",
-                    json!({"code": "print(1)", "restart": true}).to_string(),
+                    json!({"description": "Restart and print one", "code": "print(1)", "restart": true}).to_string(),
                     "1",
                 ),
             ] {
@@ -3022,10 +3031,10 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             std::fs::remove_dir_all(&worker_dir).expect("remove worker cache dir");
 
             for (call_id, input) in [
-                ("call-2", json!({"code": "print(x)"}).to_string()),
+                ("call-2", json!({"description": "Print x", "code": "print(x)"}).to_string()),
                 (
                     "call-3",
-                    json!({"code": "print(1)", "restart": true}).to_string(),
+                    json!({"description": "Restart and print one", "code": "print(1)", "restart": true}).to_string(),
                 ),
             ] {
                 let failed = runtime
@@ -3062,7 +3071,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
 
             let restarted = runtime
                 .execute_code_owned(
-                    &json!({"code": "'x' in globals()", "restart": true}).to_string(),
+                    &json!({"description": "Restart and check state", "code": "'x' in globals()", "restart": true}).to_string(),
                     OwnedToolContext::new("test", &session_id, "call-5", Arc::default(), 4096),
                 )
                 .await

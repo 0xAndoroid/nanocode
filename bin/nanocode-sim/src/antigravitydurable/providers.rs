@@ -145,13 +145,13 @@ impl Case {
             (Self::AntigravityCode, Round::Discover) => Some((
                 "python",
                 json!({
-                    "code": "print(tools.tool_search(query='echo'))"
+                    "description": "Find the echo tool", "code": "print(tools.tool_search(query='echo'))"
                 }),
             )),
             (Self::AntigravityCode, Round::Invoke) => Some((
                 "python",
                 json!({
-                    "code": "print(tools.mcp__sim__echo())"
+                    "description": "Invoke echo", "code": "print(tools.mcp__sim__echo())"
                 }),
             )),
             (_, Round::Discover) => Some(("tool_search", json!({"query": "echo"}))),

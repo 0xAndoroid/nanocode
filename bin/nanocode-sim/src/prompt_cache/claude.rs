@@ -1525,12 +1525,7 @@ fn check_code_only_rebind(
     let make_python_def = |desc: String| ToolDefinition {
         name: "python".into(),
         description: desc.into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": { "code": { "type": "string" } },
-            "required": ["code"]
-        })
-        .into(),
+        input_schema: nanocode_code_mode::code_mode::python_parameters().into(),
         strict: None,
         defer_loading: false,
         cache_control: None,
@@ -1551,7 +1546,7 @@ fn check_code_only_rebind(
                     None,
                     "tu_python_1",
                     "python",
-                    &json!({ "code": "1 + 1" }),
+                    &json!({ "description": "Add two numbers", "code": "1 + 1" }),
                 ),
             },
             ScriptedReply::Hang,

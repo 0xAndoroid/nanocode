@@ -125,7 +125,10 @@ fn completion(message: &Value) -> bool {
 }
 
 fn python(code: String) -> Reply {
-    Reply::Tool("python", json!({ "code": code }))
+    Reply::Tool(
+        "python",
+        json!({ "description": "Run the delegated task", "code": code }),
+    )
 }
 
 impl Model {

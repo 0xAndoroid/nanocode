@@ -209,7 +209,7 @@ fn anthropic_events(reply: Reply) -> (String, Option<String>) {
                 "cell1",
                 &json!({"type": "tool_use", "id": "toolu_cell1", "name": PYTHON, "input": {}}),
                 Some(
-                    json!({"type": "input_json_delta", "partial_json": json!({"code": CODE}).to_string()}),
+                    json!({"type": "input_json_delta", "partial_json": json!({"description": "Read the ledger", "code": CODE}).to_string()}),
                 ),
                 "tool_use",
             ),
@@ -259,7 +259,9 @@ async fn respond(provider: mocks::Backend, wire: Arc<Wire>, body: Vec<u8>) -> Wi
             };
             match reply {
                 Reply::Cell => (
-                    last(json!({"functionCall": {"name": PYTHON, "args": {"code": CODE}}})),
+                    last(
+                        json!({"functionCall": {"name": PYTHON, "args": {"description": "Read the ledger", "code": CODE}}}),
+                    ),
                     None,
                 ),
                 Reply::Writing => writing(),
@@ -275,7 +277,7 @@ async fn respond(provider: mocks::Backend, wire: Arc<Wire>, body: Vec<u8>) -> Wi
                     "fc_cell1",
                     "call_cell1",
                     PYTHON,
-                    &json!({"code": CODE}).to_string(),
+                    &json!({"description": "Read the ledger", "code": CODE}).to_string(),
                 ),
                 Reply::Writing | Reply::Silent => {
                     codex_message(&msg_id, &format!("{WRITING}{WRITTEN}"))

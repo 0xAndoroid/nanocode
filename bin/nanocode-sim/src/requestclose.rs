@@ -241,7 +241,10 @@ fn content(message: &Value) -> String {
 }
 
 fn python(code: &str) -> (Value, Option<Value>, &'static str) {
-    tool("python", &json!({ "code": code }))
+    tool(
+        "python",
+        &json!({ "description": "Run delegated lookups", "code": code }),
+    )
 }
 
 fn tool(name: &str, input: &Value) -> (Value, Option<Value>, &'static str) {

@@ -26,6 +26,8 @@ pub const PYTHON_TOOL_NAME: &str = "python";
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct PythonInput {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
@@ -33,16 +35,27 @@ pub struct PythonInput {
     pub restart: bool,
 }
 
+const PYTHON_DESCRIPTION: &str =
+    "One plain line, 7-8 words at most, saying what this whole call does. The user sees it.";
+
 impl PythonInput {
     pub fn parse_str(input: &str) -> Result<Self, String> {
         let trimmed = input.trim();
         if trimmed.starts_with('{') {
             let parsed: Self = serde_json::from_str(trimmed)
                 .map_err(|error| format!("invalid python tool arguments: {error}"))?;
+            if parsed.description.trim().is_empty()
+                && !crate::sim::mutated(crate::sim::Mutation::PythonWithoutDescription)
+            {
+                return Err(format!(
+                    "Missing python `description`: {PYTHON_DESCRIPTION}"
+                ));
+            }
             parsed.validate()?;
             Ok(parsed)
         } else {
             Ok(Self {
+                description: String::new(),
                 code: input.to_owned(),
                 timeout: None,
                 restart: false,
@@ -74,6 +87,7 @@ pub fn python_parameters() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "description": {"type": "string", "description": PYTHON_DESCRIPTION},
             "code": {
                 "type": "string",
                 "description": "Python code to execute in the persistent session. The value of a final expression is printed automatically."
@@ -87,7 +101,7 @@ pub fn python_parameters() -> Value {
                 "description": "If true, terminate the current Python interpreter and start a fresh session before executing code."
             }
         },
-        "required": ["code"],
+        "required": ["description", "code"],
         "additionalProperties": false
     })
 }
@@ -593,14 +607,30 @@ pub fn json_wrapper_key(source: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     #[test]
-    fn python_inputs_accept_legacy_fields_but_enforce_watchdog_limits() {
-        assert!(
-            python_parameters()["properties"]
-                .get("description")
-                .is_none()
+    fn python_inputs_require_a_description_for_json_and_enforce_watchdog_limits() {
+        assert_eq!(
+            python_parameters()["required"],
+            json!(["description", "code"])
         );
-        let legacy = PythonInput::parse_str(r#"{"code":"pass","description":"legacy"}"#).unwrap();
-        assert_eq!(json!(legacy), json!({"code": "pass"}));
-        assert!(PythonInput::parse_str(r#"{"code":"pass","timeout":1e100}"#).is_err());
+        for input in [
+            r#"{"code":"pass"}"#,
+            r#"{"description":" \t","code":"pass"}"#,
+        ] {
+            assert!(
+                PythonInput::parse_str(input)
+                    .unwrap_err()
+                    .contains("description")
+            );
+        }
+        assert_eq!(PythonInput::parse_str("pass").unwrap().code, "pass");
+        let valid = r#"{"description":"Print a value","code":"print(1)"}"#;
+        assert_eq!(
+            PythonInput::parse_str(valid).unwrap().description,
+            "Print a value"
+        );
+        assert!(
+            PythonInput::parse_str(r#"{"description":"Wait","code":"pass","timeout":1e100}"#)
+                .is_err()
+        );
     }
 }

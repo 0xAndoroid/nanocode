@@ -93,7 +93,6 @@ impl nanocode_http::layer::Sender for ProbeModel {
             let parts = if content.contains(READ) {
                 vec![json!({"functionCall": {"name": "run_command", "args": {
                     "CommandLine": COMMAND,
-                    "toolSummary": "Read workspace fixture",
                     "WaitMsBeforeAsync": 500,
                 }}})]
             } else {

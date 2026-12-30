@@ -751,17 +751,6 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     }
 }
 
-pub(crate) fn tool_observation(description: Option<&Value>) -> Value {
-    const MAX_TOOL_DESCRIPTION_BYTES: usize = 512;
-    description
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_TOOL_DESCRIPTION_BYTES)
-        .map_or(
-            Value::Null,
-            |text| serde_json::json!({"_tool_description": text}),
-        )
-}
-
 pub fn nested_tool_input(
     definition: &ToolDefinition,
     name: &str,

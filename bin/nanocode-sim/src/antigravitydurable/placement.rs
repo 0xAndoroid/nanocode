@@ -120,7 +120,6 @@ impl nanocode_http::layer::Sender for ProbeModel {
             let parts = if content.contains(READ) {
                 vec![json!({"functionCall": {"name": "run_command", "args": {
                     "CommandLine": COMMAND,
-                    "toolSummary": "Read workspace fixture",
                     "WaitMsBeforeAsync": 500,
                 }}})]
             } else {
@@ -211,7 +210,7 @@ impl HttpTransport for ClaudeModel {
                     json!({"type": "tool_use", "id": format!("toolu_placement_{call}"),
                     "name": "run_command", "input": {}}),
                     json!({"type": "input_json_delta", "partial_json": json!({
-                        "CommandLine": COMMAND, "toolSummary": "Placement probe",
+                        "CommandLine": COMMAND,
                         "WaitMsBeforeAsync": 500}).to_string()}),
                     "tool_use",
                 ),
@@ -254,7 +253,7 @@ impl nanocode::http::Layer for CodexModel {
                 None => {
                     json!({"type": "function_call", "id": format!("fc_placement_{call}"), "call_id": format!("call_placement_{call}"),
                     "name": "run_command", "arguments": json!({"CommandLine": COMMAND,
-                    "toolSummary": "Placement probe", "WaitMsBeforeAsync": 500}).to_string()})
+                    "WaitMsBeforeAsync": 500}).to_string()})
                 }
             };
             let events = [

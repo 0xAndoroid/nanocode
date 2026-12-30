@@ -434,7 +434,6 @@ async fn start_monitor(
     .min(MONITOR_MAX_TIMEOUT_MS);
     let bash = json!({
         "command": command,
-        "description": description,
         "run_in_background": true,
         "timeout": timeout_ms,
     });
@@ -497,7 +496,6 @@ async fn monitor_events(
             monitor.output.replace('\'', "'\\''"),
             nanocode_backend_claude_tools::tools::bash::MAX_STREAM_BYTES
         ),
-        "description": format!("Read new output of monitor {}", monitor.id),
     });
     let call_id = format!("{}/poll-{poll}", monitor.call_id);
     let context = ToolContext::new(&monitor.model, session_id, &call_id, &[], usize::MAX)
@@ -1398,7 +1396,7 @@ mod python_tool_tests {
                 let cell = async |code: String| {
                     let execution = runtime
                         .execute_code_owned(
-                            &json!({"code": code}).to_string(),
+                            &json!({"description": "Read PDF pages", "code": code}).to_string(),
                             OwnedToolContext::new("test", &session, "call", Arc::default(), 4096),
                         )
                         .await

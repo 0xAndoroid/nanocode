@@ -103,7 +103,9 @@ struct NoticeWire {
 struct NoticeSender(Arc<NoticeWire>);
 
 pub(super) fn exec(code: &str) -> Vec<Value> {
-    vec![json!({"functionCall": {"name": "python", "args": {"code": code}}})]
+    vec![
+        json!({"functionCall": {"name": "python", "args": {"description": "Run background command", "code": code}}}),
+    ]
 }
 
 impl nanocode_http::layer::Sender for NoticeSender {
@@ -121,11 +123,11 @@ impl nanocode_http::layer::Sender for NoticeSender {
             wire.bodies.update(|bodies| bodies.push(body.clone()));
             let parts = match wire.phase.fetch_add(1, Ordering::AcqRel) {
                 0 => exec(&format!(
-                    "tools.run_command(CommandLine='{BUILD}', toolSummary='Build', WaitMsBeforeAsync=500)\nprint('started')"
+                    "tools.run_command(CommandLine='{BUILD}', WaitMsBeforeAsync=500)\nprint('started')"
                 )),
                 1 => vec![json!({"text": WAITING})],
                 3 => exec(&format!(
-                    "tools.run_command(CommandLine='{SERVE}', toolSummary='Serve', WaitMsBeforeAsync=500, IsDaemon=True)\nprint('serving')"
+                    "tools.run_command(CommandLine='{SERVE}', WaitMsBeforeAsync=500, IsDaemon=True)\nprint('serving')"
                 )),
                 _ => vec![json!({"text": DONE})],
             };

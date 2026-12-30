@@ -631,7 +631,9 @@ async fn run_code_mode_turn(
     let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
     let sender = ScriptedSender::new(vec![
         finish_chunk(
-            vec![json!({"functionCall": {"name": "python", "args": {"code": code}}})],
+            vec![
+                json!({"functionCall": {"name": "python", "args": {"description": "Read the image", "code": code}}}),
+            ],
             Some("STOP"),
         ),
         stop_chunk(reply),

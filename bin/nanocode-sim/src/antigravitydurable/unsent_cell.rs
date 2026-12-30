@@ -277,7 +277,7 @@ impl Sender for CellSender {
             self.shared
                 .bodies
                 .update(|bodies| bodies.push(body.clone()));
-            let args = json!({"code": self.code});
+            let args = json!({"description": "Check tool dispatch", "code": self.code});
             let parts = match answered {
                 true => vec![json!({"text": DONE})],
                 false => vec![json!({

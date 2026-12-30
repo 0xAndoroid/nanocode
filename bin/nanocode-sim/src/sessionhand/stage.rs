@@ -604,7 +604,7 @@ impl Stage {
         let path = marker.display().to_string();
         let cell = (
             "python",
-            json!({"code": format!("open({path:?}, 'w').write('ran')")}),
+            json!({"description": "Write execution marker", "code": format!("open({path:?}, 'w').write('ran')")}),
         );
         let command = format!("echo ran > {path}");
         if self.shape == Shape::PythonOnly {
@@ -612,7 +612,7 @@ impl Stage {
         }
         match self.wire.harness {
             Harness::Claude => vec![
-                ("Bash", json!({"command": command, "description": "Mark"})),
+                ("Bash", json!({"command": command})),
                 ("Write", json!({"file_path": path, "content": "ran\n"})),
             ],
             Harness::Codex => vec![
@@ -631,7 +631,7 @@ impl Stage {
             Harness::Gemini => vec![
                 (
                     "run_command",
-                    json!({"CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "Mark"}),
+                    json!({"CommandLine": command, "WaitMsBeforeAsync": 5000}),
                 ),
                 (
                     "write_file",
@@ -674,10 +674,7 @@ impl Stage {
 
     pub(super) fn running(&self, command: &str) -> Call {
         match self.wire.harness {
-            Harness::Claude => (
-                "Bash",
-                json!({"command": command, "timeout": 200, "description": "Wait"}),
-            ),
+            Harness::Claude => ("Bash", json!({"command": command, "timeout": 200})),
             Harness::Codex => (
                 "exec_command",
                 json!({"cmd": command, "yield_time_ms": 250}),
@@ -685,7 +682,7 @@ impl Stage {
             Harness::Pi => ("bash", json!({"command": "true"})),
             Harness::Gemini => (
                 "run_command",
-                json!({"CommandLine": command, "WaitMsBeforeAsync": 500, "toolSummary": "Wait"}),
+                json!({"CommandLine": command, "WaitMsBeforeAsync": 500}),
             ),
         }
     }
