@@ -38,6 +38,7 @@
 | `nanocode-http`, `nanocode-zstd`, `nanocode-tls` | HTTP layer contracts and retry rules, a streaming zstd decoder, cached TLS configuration |
 | `nanocode-mcp`, `nanocode-mcp-http` | The MCP client: portable session engine; native Streamable HTTP and OAuth |
 | `nanocode-google-auth` | Google Cloud access tokens from Application Default Credentials: user, service account, impersonated and workload identity credentials, the metadata server, gcloud |
+| `nanocode-model-wire` | One message model over the Anthropic Messages, OpenAI Responses and Gemini wires: request builders, streaming, retries and response events, for the drivers that run any of them |
 | `nanocode-schema` | JSON Schema validation for output contracts |
 | `nanocode-home` | The Nanocode home, AGENTS.md and skill discovery, shell detection, user services |
 | `nanocode-image`, `nanocode-audio` | Prompt image preparation; audio token accounting |

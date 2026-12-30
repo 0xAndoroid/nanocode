@@ -29,6 +29,7 @@ nanocode-backend-antigravity-client.workspace = true
 nanocode-backend-antigravity-tools.workspace = true
 nanocode-backend-pi.workspace = true
 nanocode-backend-pi-tools.workspace = true
+nanocode-model-wire.workspace = true
 nanocode-backend-codex.workspace = true
 nanocode-code-mode.workspace = true
 nanocode-code-mode-engine.workspace = true

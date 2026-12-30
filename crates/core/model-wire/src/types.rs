@@ -97,7 +97,7 @@ pub(crate) const PDF_MIME_TYPE: &str = "application/pdf";
 
 impl PiContent {
     #[must_use]
-    pub(crate) fn from_file_data(file_data: &str, filename: Option<&str>) -> Self {
+    pub fn from_file_data(file_data: &str, filename: Option<&str>) -> Self {
         let parsed = file_data
             .strip_prefix("data:")
             .and_then(|rest| rest.split_once(";base64,"));
@@ -453,6 +453,15 @@ fn estimate_tokens(model: Option<&str>, messages: &[PiMessage]) -> u64 {
         }
     }
     u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
+}
+
+#[must_use]
+pub fn answered_status(error: &nanocode_agent_core::NanocodeError) -> Option<u16> {
+    let nanocode_agent_core::NanocodeError::InvalidRequest(detail) = error else {
+        return None;
+    };
+    let (_, rest) = detail.split_once(" answered ")?;
+    rest.split_once(':')?.0.parse().ok()
 }
 
 pub const UNPARSED_TOOL_ARGUMENTS_KEY: &str = "__piUnparsedToolArguments";

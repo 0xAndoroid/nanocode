@@ -649,8 +649,8 @@ impl PromptCacheMutation {
                 );
             }
             Self::PiGoogleAliasStripsThoughtSignature => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::GoogleAliasStripsThoughtSignature,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::GoogleAliasStripsThoughtSignature,
                 );
             }
             Self::PiResumeDropsOneHourCache => {
@@ -664,13 +664,13 @@ impl PromptCacheMutation {
                 );
             }
             Self::PiOpenAiRetentionMissing => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::OpenAiRetentionMissing,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::OpenAiRetentionMissing,
                 );
             }
             Self::PiOpenAiAssistantIdShifts => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::OpenAiAssistantIdShifts,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::OpenAiAssistantIdShifts,
                 );
             }
             Self::PiToolOrderShuffled => {
@@ -689,28 +689,28 @@ impl PromptCacheMutation {
                 );
             }
             Self::PiShortRetentionEmitsLongCache => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::ShortRetentionEmitsLongCache,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::ShortRetentionEmitsLongCache,
                 );
             }
             Self::PiSubscriptionUsesTopLevelInstructions => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::SubscriptionUsesTopLevelInstructions,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::SubscriptionUsesTopLevelInstructions,
                 );
             }
             Self::PiOpenAiFunctionCallOmitsStatus => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::OpenAiFunctionCallOmitsStatus,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::OpenAiFunctionCallOmitsStatus,
                 );
             }
             Self::PiGoogleRawThoughtsEchoed => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::GoogleRawThoughtsEchoed,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::GoogleRawThoughtsEchoed,
                 );
             }
             Self::PiGoogleSessionIdOmitted => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::GoogleSessionIdOmitted,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::GoogleSessionIdOmitted,
                 );
             }
             Self::PiPromptFileDropped => {
@@ -724,16 +724,16 @@ impl PromptCacheMutation {
                 );
             }
             Self::PiGemmaFileSent => {
-                nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::GemmaFileSent);
+                nanocode_model_wire::sim::mutate(nanocode_model_wire::sim::Mutation::GemmaFileSent);
             }
             Self::PiGemmaFileEstimated => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::GemmaFileEstimated,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::GemmaFileEstimated,
                 );
             }
             Self::PiFileEstimatedByLength => {
-                nanocode_backend_pi::sim::mutate(
-                    nanocode_backend_pi::sim::Mutation::FileEstimatedByLength,
+                nanocode_model_wire::sim::mutate(
+                    nanocode_model_wire::sim::Mutation::FileEstimatedByLength,
                 );
             }
         }
@@ -761,6 +761,7 @@ impl PromptCacheMutation {
             nanocode_backend_antigravity_client::sim::Mutation::None,
         );
         nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
+        nanocode_model_wire::sim::mutate(nanocode_model_wire::sim::Mutation::None);
     }
 }
 

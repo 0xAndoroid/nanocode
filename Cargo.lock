@@ -518,11 +518,10 @@ dependencies = [
  "nanocode-gatelog",
  "nanocode-gates",
  "nanocode-http",
- "nanocode-image",
+ "nanocode-model-wire",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
- "nanocode-sys",
  "nanocode-tls",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
@@ -1160,6 +1159,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-model-wire"
+version = "1.0.0"
+dependencies = [
+ "nanocode-agent-core",
+ "nanocode-http",
+ "nanocode-image",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-mpp"
 version = "1.0.0"
 dependencies = [
@@ -1507,6 +1521,7 @@ dependencies = [
  "nanocode-mcp",
  "nanocode-mcp-events",
  "nanocode-mcp-http",
+ "nanocode-model-wire",
  "nanocode-mpp",
  "nanocode-partitions",
  "nanocode-platform",

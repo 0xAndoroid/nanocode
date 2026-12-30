@@ -1,15 +1,13 @@
-pub mod anthropic;
 pub mod driver;
 pub mod durability;
 pub mod extract;
 pub mod fold;
-pub mod google;
 pub mod harness;
-pub mod openai;
 pub mod prompts;
 pub mod sim;
 pub mod tools;
-pub mod types;
+
+pub use nanocode_model_wire::{anthropic, google, openai, types};
 
 pub use anthropic::{
     AnthropicEndpoint, AnthropicRequestOptions, DEFAULT_ANTHROPIC_BASE_URL,

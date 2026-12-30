@@ -64,6 +64,7 @@ members = [
     "crates/core/tempo",
     "crates/core/mcp",
     "crates/core/mcp-http",
+    "crates/core/model-wire",
     "crates/core/platform",
     "crates/core/numeric",
     "crates/core/flags",
@@ -183,6 +184,7 @@ nanocode-cell-journal = { version = "1.0.0", path = "crates/core/cell-journal" }
 nanocode-machine = { version = "1.0.0", path = "crates/core/machine" }
 nanocode-mcp = { version = "1.0.0", path = "crates/core/mcp" }
 nanocode-mcp-http = { version = "1.0.0", path = "crates/core/mcp-http" }
+nanocode-model-wire = { version = "1.0.0", path = "crates/core/model-wire" }
 nanocode-mcp-events = { version = "1.0.0", path = "crates/runtime/mcp-events" }
 nanocode-platform = { version = "1.0.0", path = "crates/core/platform" }
 nanocode-python = { version = "1.0.0", path = "crates/core/python" }

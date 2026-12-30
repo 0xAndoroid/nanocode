@@ -1,3 +1,4 @@
+use crate::sse::SseDecoder;
 use crate::types::{
     CacheRetention, PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage,
     file_notice,
@@ -27,7 +28,8 @@ pub struct AnthropicRequestOptions {
     pub cache_retention: CacheRetention,
 }
 
-fn cache_control_value(retention: CacheRetention) -> Option<Value> {
+#[must_use]
+pub fn cache_control_value(retention: CacheRetention) -> Option<Value> {
     match retention {
         CacheRetention::None => None,
         CacheRetention::Short => {
@@ -641,56 +643,6 @@ fn convert_tool_result_content(content: &[PiContent]) -> Value {
     Value::Array(blocks)
 }
 
-#[derive(Default)]
-struct SseDecoder {
-    pending: Vec<u8>,
-    data: String,
-    has_data: bool,
-}
-
-impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.pending.extend_from_slice(bytes);
-        let mut out = Vec::new();
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.line(&String::from_utf8_lossy(&line), &mut out);
-        }
-        out
-    }
-
-    fn finish(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
-        if !self.pending.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
-            self.line(line.trim_end_matches('\r'), &mut out);
-        }
-        self.line("", &mut out);
-        out
-    }
-
-    fn line(&mut self, line: &str, out: &mut Vec<String>) {
-        if line.is_empty() {
-            if self.has_data {
-                out.push(std::mem::take(&mut self.data));
-                self.has_data = false;
-            }
-            return;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            if self.has_data {
-                self.data.push('\n');
-            }
-            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            self.has_data = true;
-        }
-    }
-}
-
 enum InFlightBlock {
     Text(String),
     Thinking {
@@ -920,7 +872,7 @@ impl StreamAccumulator {
                     .and_then(Value::as_str)
                     .unwrap_or(trimmed);
                 return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi Anthropic stream error ({err_kind}): {err_msg}"
+                    "Anthropic stream error ({err_kind}): {err_msg}"
                 )));
             }
             _ => {}
@@ -977,7 +929,7 @@ impl StreamAccumulator {
 
         if self.stop_reason.is_none() {
             return Err(NanocodeError::InvalidRequest(
-                "Pi Anthropic stream ended without stop_reason".into(),
+                "Anthropic stream ended without stop_reason".into(),
             ));
         }
 
@@ -1085,7 +1037,7 @@ pub async fn run_stream_call(
             body: RequestBody::from(payload.clone()),
         };
 
-        let response = match sender.send(request).await {
+        let mut response = match sender.send(request).await {
             Ok(resp) => resp,
             Err(error) => {
                 if attempt < MAX_RETRIES {
@@ -1094,7 +1046,7 @@ pub async fn run_stream_call(
                     continue;
                 }
                 return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi Anthropic request failed: {error}"
+                    "Anthropic request failed: {error}"
                 )));
             }
         };
@@ -1122,12 +1074,13 @@ pub async fn run_stream_call(
                 continue;
             }
             return Err(NanocodeError::InvalidRequest(format!(
-                "Pi Anthropic messages answered {status}: {}",
+                "Anthropic messages answered {status}: {}",
                 err_text.chars().take(500).collect::<String>()
             )));
         }
 
         let mut decoder = SseDecoder::default();
+        let mut hook = response.take_events();
         let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             model_call_index,
@@ -1136,14 +1089,16 @@ pub async fn run_stream_call(
 
         while let Some(chunk) = body_stream.next().await {
             let bytes = chunk.map_err(|error| {
-                NanocodeError::InvalidRequest(format!("Pi Anthropic stream read failed: {error}"))
+                NanocodeError::InvalidRequest(format!("Anthropic stream read failed: {error}"))
             })?;
-            for data in decoder.push(&bytes) {
-                state.handle_sse(&data, tools, endpoint.subscription, events)?;
+            for event in decoder.push(&bytes) {
+                event.observe(&mut hook).await?;
+                state.handle_sse(event.data(), tools, endpoint.subscription, events)?;
             }
         }
-        for data in decoder.finish() {
-            state.handle_sse(&data, tools, endpoint.subscription, events)?;
+        for event in decoder.finish() {
+            event.observe(&mut hook).await?;
+            state.handle_sse(event.data(), tools, endpoint.subscription, events)?;
         }
 
         return state.finish();

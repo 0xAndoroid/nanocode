@@ -1,3 +1,4 @@
+use crate::sse::SseDecoder;
 use crate::types::{
     PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     file_notice,
@@ -608,56 +609,6 @@ pub fn attach_session_id(body: &mut Value, endpoint: &GoogleEndpoint, session_id
     }
 }
 
-#[derive(Default)]
-struct SseDecoder {
-    pending: Vec<u8>,
-    data: String,
-    has_data: bool,
-}
-
-impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.pending.extend_from_slice(bytes);
-        let mut out = Vec::new();
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.line(&String::from_utf8_lossy(&line), &mut out);
-        }
-        out
-    }
-
-    fn finish(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
-        if !self.pending.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
-            self.line(line.trim_end_matches(['\r', '\n']), &mut out);
-        }
-        self.line("", &mut out);
-        out
-    }
-
-    fn line(&mut self, line: &str, out: &mut Vec<String>) {
-        if line.is_empty() {
-            if self.has_data {
-                out.push(std::mem::take(&mut self.data));
-                self.has_data = false;
-            }
-            return;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            if self.has_data {
-                self.data.push('\n');
-            }
-            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            self.has_data = true;
-        }
-    }
-}
-
 fn publish_json(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
     if let Ok(encoded) = EventPayload::encode(&payload) {
         let _ = events.publish_next(kind, encoded);
@@ -738,7 +689,7 @@ impl StreamAccumulator {
             return Ok(());
         }
         let val: Value = serde_json::from_str(trimmed).map_err(|error| {
-            NanocodeError::InvalidRequest(format!("Pi Google SSE parse failed: {error}"))
+            NanocodeError::InvalidRequest(format!("Google SSE parse failed: {error}"))
         })?;
         if let Some(err) = val.get("error") {
             let msg = err
@@ -746,7 +697,7 @@ impl StreamAccumulator {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown Google stream error");
             return Err(NanocodeError::InvalidRequest(format!(
-                "Pi Google stream error: {msg}"
+                "Google stream error: {msg}"
             )));
         }
         if let Some(m) = val.get("modelVersion").and_then(Value::as_str) {
@@ -899,10 +850,10 @@ pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelRes
         ..StreamAccumulator::default()
     };
     for frame in decoder.push(sse.as_bytes()) {
-        state.handle_chunk(&frame, None)?;
+        state.handle_chunk(frame.data(), None)?;
     }
     for frame in decoder.finish() {
-        state.handle_chunk(&frame, None)?;
+        state.handle_chunk(frame.data(), None)?;
     }
     Ok(state.finish())
 }
@@ -977,7 +928,7 @@ pub async fn run_stream_round_call(
             body: RequestBody::from(payload.clone()),
         };
 
-        let response = match sender.send(request).await {
+        let mut response = match sender.send(request).await {
             Ok(resp) => resp,
             Err(error) => {
                 if attempt < MAX_RETRIES {
@@ -986,7 +937,7 @@ pub async fn run_stream_round_call(
                     continue;
                 }
                 return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi Google request failed: {error}"
+                    "Google request failed: {error}"
                 )));
             }
         };
@@ -1014,12 +965,13 @@ pub async fn run_stream_round_call(
                 continue;
             }
             return Err(NanocodeError::InvalidRequest(format!(
-                "Pi Google generateContent answered {status}: {}",
+                "Google generateContent answered {status}: {}",
                 err_text.chars().take(500).collect::<String>()
             )));
         }
 
         let mut decoder = SseDecoder::default();
+        let mut hook = response.take_events();
         let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             round,
@@ -1028,14 +980,16 @@ pub async fn run_stream_round_call(
         };
         while let Some(chunk) = body_stream.next().await {
             let bytes = chunk.map_err(|error| {
-                NanocodeError::InvalidRequest(format!("Pi Google stream read failed: {error}"))
+                NanocodeError::InvalidRequest(format!("Google stream read failed: {error}"))
             })?;
             for frame in decoder.push(&bytes) {
-                state.handle_chunk(&frame, Some(events))?;
+                frame.observe(&mut hook).await?;
+                state.handle_chunk(frame.data(), Some(events))?;
             }
         }
         for frame in decoder.finish() {
-            state.handle_chunk(&frame, Some(events))?;
+            frame.observe(&mut hook).await?;
+            state.handle_chunk(frame.data(), Some(events))?;
         }
         return Ok(state.finish());
     }
