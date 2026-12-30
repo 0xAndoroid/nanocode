@@ -699,6 +699,17 @@ impl BridgeCatalog {
         }
     }
 
+    fn describe(&self, requested: &str) -> Option<Value> {
+        let canonical = self.resolve(requested);
+        let mut entry = self
+            .entries
+            .iter()
+            .find(|entry| entry["name"] == canonical)?
+            .clone();
+        entry["inputSchema"] = entry["parameters"].clone();
+        Some(entry)
+    }
+
     fn routes_to_mcp(&self, canonical: &str) -> bool {
         self.mcp && canonical.starts_with("mcp__") && !self.lookup.contains_key(canonical)
     }
@@ -1111,6 +1122,16 @@ where
     }
 
     let op = request.get("op").and_then(Value::as_str).unwrap_or("call");
+
+    if op == "describe"
+        && let Some(name) = request.get("tool").and_then(Value::as_str)
+        && let Some(entry) = catalog.describe(name)
+    {
+        let reply = json!({"ok": true, "success": true, "structured_result": entry});
+        let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return None;
+    }
 
     let mcp_op = match op {
         "list" => request
