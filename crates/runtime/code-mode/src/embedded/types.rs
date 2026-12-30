@@ -182,6 +182,9 @@ pub struct CodeModeExecution {
 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_media: bool,
 }
 
 impl CodeModeExecution {
@@ -232,6 +235,7 @@ impl CodeModeExecution {
             nested_calls,
             notifications: Vec::new(),
             truncated: false,
+            provider_media: false,
         }
     }
 }

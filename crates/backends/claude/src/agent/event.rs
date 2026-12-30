@@ -282,16 +282,8 @@ impl Serialize for Metadata<'_> {
     }
 }
 
-pub(super) fn sanitize_event_blocks(
-    blocks: &[Value],
-    metadata: Option<&Value>,
-    tool: &str,
-) -> Vec<Value> {
-    let images = blocks
-        .iter()
-        .filter(|block| block["type"] == "image")
-        .filter_map(|block| block["source"]["data"].as_str());
-    let provider_only = preview::mask_event_images(tool, metadata, images);
+pub(super) fn sanitize_event_blocks(blocks: &[Value], metadata: Option<&Value>) -> Vec<Value> {
+    let provider_only = metadata.is_some_and(preview::provider_media);
     blocks
         .iter()
         .map(|block| preview::event_value(block, provider_only).into_owned())
@@ -333,7 +325,7 @@ impl<'a> ToolResult<'a> {
         let (result, text) = match content {
             ToolResultContent::Text(text) => (Shown::Text(text), Some(text.as_str())),
             ToolResultContent::Blocks(blocks) => (
-                Shown::ContentBlocks(sanitize_event_blocks(blocks, metadata, call.tool)),
+                Shown::ContentBlocks(sanitize_event_blocks(blocks, metadata)),
                 None,
             ),
         };
@@ -433,7 +425,7 @@ mod tests {
                 }
             }),
         ];
-        let sanitized = sanitize_event_blocks(&blocks, None, "Read");
+        let sanitized = sanitize_event_blocks(&blocks, None);
         let encoded = serde_json::to_string(&sanitized).unwrap();
         assert!(
             encoded.len() < 512,
@@ -449,7 +441,13 @@ mod tests {
             "type": "image",
             "source": {"type": "base64", "media_type": "image/png", "data": "eHl6"}
         })]);
-        for tool in ["python", "exec", "Read"] {
+        let provider = json!({"_nanocode_code": {"provider_media": true}});
+        for (tool, metadata) in [
+            ("python", None),
+            ("exec", None),
+            ("Read", None),
+            ("python", Some(&provider)),
+        ] {
             let stopped = ToolResult::new(
                 Call {
                     call_id: "stopped",
@@ -460,10 +458,10 @@ mod tests {
                 &tiny,
                 false,
                 None,
-                None,
+                metadata,
             );
             let event = serde_json::to_string(&stopped).unwrap();
-            assert_eq!(event.contains("eHl6"), tool != "python");
+            assert_eq!(event.contains("eHl6"), metadata.is_none());
         }
     }
 
@@ -492,7 +490,7 @@ mod tests {
                 "detail": "auto",
             }),
         ];
-        let sanitized = sanitize_event_blocks(&blocks, None, "Read");
+        let sanitized = sanitize_event_blocks(&blocks, None);
         let encoded = serde_json::to_string(&sanitized).unwrap();
         assert!(encoded.len() < 1024, "got {} bytes", encoded.len());
         assert!(!encoded.contains("AAAAAAAAAAAA"));

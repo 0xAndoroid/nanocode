@@ -748,7 +748,7 @@ async fn rendered(
     nanocode_image::prepare_output_images(&mut execution.output).await;
     let truncated = execution.truncated;
     let (body, parts) = body_parts(&execution.output);
-    let mask_images = mask_python_images(&parts);
+    let mask_images = execution.provider_media && has_small_image(&parts);
     let mut text = std::iter::once(body)
         .chain(
             execution
@@ -772,7 +772,7 @@ async fn rendered(
     }
 }
 
-fn mask_python_images(parts: &[Part]) -> bool {
+fn has_small_image(parts: &[Part]) -> bool {
     let mut images = parts
         .iter()
         .filter_map(|part| part.inline_data.as_ref())

@@ -812,6 +812,7 @@ struct InFlightOutcome<S> {
 
 pub(super) struct CallAttachments {
     name: String,
+    mcp: bool,
     file: Option<AttachedFile>,
     items: Vec<ToolOutputContent>,
 }
@@ -819,6 +820,12 @@ pub(super) struct CallAttachments {
 struct AttachedFile {
     path: String,
     first_page: Option<u64>,
+}
+
+impl CallAttachments {
+    pub(super) const fn mcp(&self) -> bool {
+        self.mcp
+    }
 }
 
 const MAX_READ_DOCUMENTS: usize = 4;
@@ -848,7 +855,10 @@ pub(super) fn attach(
     }
     let mut content = vec![ToolOutputContent::InputText { text }];
     let (mut position, mut images, mut documents) = (0_usize, 0_usize, 0_usize);
-    for CallAttachments { name, file, items } in calls.into_values() {
+    for CallAttachments {
+        name, file, items, ..
+    } in calls.into_values()
+    {
         let (source, mut pages) = match file {
             Some(AttachedFile { path, first_page }) => (
                 format!("{name} {}", Value::String(redact(path))),
@@ -1295,6 +1305,7 @@ where
         let (text_output, items) = extract_body_text_and_attachments(&output.output, forward_files);
         let attachments = CallAttachments {
             file: attached_file(&canonical_name, &arguments, &metadata),
+            mcp: route == NestedToolRoute::McpDispatch,
             name: mcp_name.clone().unwrap_or_else(|| canonical_name.clone()),
             items,
         };
@@ -2459,6 +2470,7 @@ print('null')
                             first_page: None,
                         }),
                         items: vec![item(format!("{index}"))],
+                        mcp: false,
                     };
                     (index as u64, call)
                 })
@@ -2535,6 +2547,7 @@ print('null')
             name: "view_audio".to_owned(),
             file: attached_file("view_audio", &json!({"path": "clip.pcm"}), &Value::Null),
             items: without_files,
+            mcp: false,
         };
         let output = attach(text, BTreeMap::from([(0, call)]), usize::MAX, |path| path);
         let ToolOutputBody::Content(items) = output else {

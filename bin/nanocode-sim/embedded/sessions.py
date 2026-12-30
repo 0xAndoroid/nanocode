@@ -655,6 +655,18 @@ class Embedded(unittest.TestCase):
                     and (tool is None or e["payload"]["tool"] == tool)]
         return payload
 
+    def nested_status(self, tool, status="completed"):
+        call = self.event_payload("tool.call", tool)
+        self.assertTrue(call["call_id"])
+        result = self.event_payload("tool.result", tool)
+        self.assertEqual(result["call_id"], call["call_id"])
+        self.assertEqual(result["status"], status)
+        self.assertGreaterEqual(result["duration_ns"], 0)
+        if status == "completed":
+            self.assertIn(result["result"], ("", None, dict(text="")))
+        self.assertIsNone(result.get("structured_result"))
+        return result
+
     def tool_result(self, tool, args, status="completed"):
         call = self.event_payload("tool.call", tool)
         self.assertEqual(call["arguments"], args)
@@ -677,9 +689,9 @@ class Embedded(unittest.TestCase):
             with self.subTest(harness=harness), self.session(harness, tool_output_max_chars=150000):
                 script = dict(code=f"print(tools.{tool}(**{args!r}))")
                 self.tool_round(harness, "python", script)
-                for name, inputs in (("python", script), (tool, args)):
-                    self.assertIn("a" * 120000 + "END", self.tool_result(name, inputs))
-                    self.assertEqual(json.dumps(self.event_payload("tool.result", name)).count("a" * 120000), 1)
+                self.assertIn("a" * 120000 + "END", self.tool_result("python", script))
+                self.assertEqual(json.dumps(self.event_payload("tool.result", "python")).count("a" * 120000), 1)
+                self.nested_status(tool)
 
     def test_python_image_display(self):
         png = png_bytes(256)
@@ -868,7 +880,7 @@ for line in sys.stdin:
                         if case == "mixed":
                             native = base64.b64encode(path.read_bytes()).decode()
                             self.assertIn(native, model)
-                            self.assertIn(native, str(self.event_payload("tool.result", tool)))
+                            self.nested_status(tool)
                         if harness == "claude":
                             blocks = self.body["messages"][-1]["content"][0]["content"]
                             self.assertIn(png, [b["source"]["data"] for b in blocks if b["type"] == "image"])
@@ -1026,10 +1038,8 @@ print('x' * 9000)
             output = "v" * 120000 + "\n"
             self.assertEqual(preview.partition("\n\nFull output: ")[0], output[:16000])
             self.assertEqual(self.spilled(preview), output + "\n")
-            self.assertIn(output, self.tool_result("exec_command", args))
-            structured = self.event_payload("tool.result", "exec_command")["structured_result"]
-            self.assertEqual(structured["exit_code"], 0)
-            self.assertNotIn("output", structured)
+            self.assertEqual(self.tool_result("python", dict(code=code)).partition("\n\nFull output: ")[0], output[:16000])
+            self.nested_status("exec_command")
 
     def test_antigravity_tool_event_before_model_preview(self):
         cmd = "python3 -c " + shlex.quote("print('x' * 60000 + 'MIDDLE' + 'x' * 60000)")
@@ -1044,7 +1054,10 @@ print('x' * 9000)
                     preview = self.tool_round("antigravity", "run_command", args)
                 self.assertIn("truncated", preview)
                 self.assertNotIn("MIDDLE", preview)
-                self.assertIn("x" * 60000 + "MIDDLE" + "x" * 60000, self.tool_result("run_command", args))
+                if nested:
+                    self.nested_status("run_command")
+                else:
+                    self.assertIn("x" * 60000 + "MIDDLE" + "x" * 60000, self.tool_result("run_command", args))
                 if nested:
                     parent = self.event_payload("tool.call", "python")["call_id"]
                     for kind in ("tool.call", "tool.result"):
@@ -1080,10 +1093,13 @@ print('x' * 9000)
                 with held:
                     self.interrupt()
                     self.terminal("run.failed")
-                self.assertIn("unknown", self.tool_result(tool, args, "cancelled"))
+                if nested:
+                    self.nested_status(tool, "cancelled")
+                    self.assertIn("unknown", self.tool_result(name, inputs, "cancelled"))
+                else:
+                    self.assertIn("unknown", self.tool_result(tool, args, "cancelled"))
                 self.assertGreater(self.event_payload("tool.result", tool)["duration_ns"], 0)
                 if nested:
-                    self.assertIn("unknown", self.tool_result(name, inputs, "cancelled"))
                     self.assertEqual(self.event_payload("tool.result", tool)["parent_call_id"],
                                      self.event_payload("tool.call", name)["call_id"])
 

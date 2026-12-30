@@ -281,6 +281,7 @@ mod native {
                         nested_calls: Vec::new(),
                         notifications: Vec::new(),
                         truncated: false,
+                        provider_media: false,
                     };
                 }
             };
@@ -384,6 +385,7 @@ mod native {
                             nested_calls: Vec::new(),
                             notifications: Vec::new(),
                             truncated: false,
+                            provider_media: false,
                         };
                     }
                     Err(error) => {
@@ -396,6 +398,7 @@ mod native {
                             nested_calls: Vec::new(),
                             notifications: Vec::new(),
                             truncated: false,
+                            provider_media: false,
                         };
                     }
                 }
@@ -408,6 +411,7 @@ mod native {
                         nested_calls: Vec::new(),
                         notifications: Vec::new(),
                         truncated: false,
+                        provider_media: false,
                     };
                 }
             }
@@ -605,6 +609,7 @@ mod native {
                         nested_calls: nested.calls,
                         notifications: Vec::new(),
                         truncated: false,
+                        provider_media: false,
                     };
                     return unfinished(execution, nested.attachments, redact);
                 }
@@ -666,9 +671,11 @@ mod native {
                     nested_calls: nested.calls,
                     notifications: Vec::new(),
                     truncated,
+                    provider_media: false,
                 };
                 return unfinished(execution, nested.attachments, redact);
             }
+            let provider_media = nested.attachments.values().any(CallAttachments::mcp);
             let output = attach(text, nested.attachments, usize::MAX, redact);
 
             CodeModeExecution {
@@ -678,6 +685,7 @@ mod native {
                 nested_calls: nested.calls,
                 notifications: Vec::new(),
                 truncated,
+                provider_media,
             }
         }
 
@@ -739,6 +747,7 @@ mod native {
         attachments: BTreeMap<u64, CallAttachments>,
         redact: impl Fn(String) -> String,
     ) -> CodeModeExecution {
+        execution.provider_media = attachments.values().any(CallAttachments::mcp);
         if let ToolOutputBody::Text(text) = &mut execution.output {
             let text = std::mem::take(text);
             execution.output = attach(text, attachments, MAX_UNFINISHED_IMAGES, redact);
@@ -775,6 +784,7 @@ mod native {
             nested_calls,
             notifications: Vec::new(),
             truncated: false,
+            provider_media: false,
         }
     }
 
@@ -1787,6 +1797,7 @@ mod wasm {
                 nested_calls: Vec::new(),
                 notifications: Vec::new(),
                 truncated: false,
+                provider_media: false,
             }
         }
     }

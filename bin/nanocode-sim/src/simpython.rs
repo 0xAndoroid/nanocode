@@ -108,6 +108,7 @@ impl SimPythonHost {
             vars: HashMap::new(),
             stdout: Vec::new(),
             attachments: Vec::new(),
+            provider_media: false,
             nested: Vec::new(),
             receipts: Vec::new(),
             seq: 0,
@@ -148,6 +149,7 @@ impl SimPythonHost {
                 nested_calls: nested,
                 notifications: Vec::new(),
                 truncated: false,
+                provider_media: state.provider_media,
             },
             Outcome::Done(Err(error)) => failed(error.message(), nested),
             Outcome::Cancelled => failed("Python execution cancelled".to_owned(), nested),
@@ -276,6 +278,7 @@ const fn failed(error: String, nested_calls: Vec<NestedToolCall>) -> CodeModeExe
         nested_calls,
         notifications: Vec::new(),
         truncated: false,
+        provider_media: false,
     }
 }
 
@@ -305,6 +308,7 @@ struct EvalState<'t, 'c, 'o> {
     vars: HashMap<String, Value>,
     stdout: Vec<String>,
     attachments: Vec<ToolOutputContent>,
+    provider_media: bool,
     nested: Vec<NestedToolCall>,
     receipts: Vec<Arc<dyn ToolReceipt>>,
     seq: u64,
@@ -525,6 +529,10 @@ impl EvalState<'_, '_, '_> {
         let mut structured = output.take_structured_result();
         let text = body_text(&output.output);
         if let ToolOutputBody::Content(items) = &output.output {
+            self.provider_media |= route == NestedToolRoute::McpDispatch
+                && items
+                    .iter()
+                    .any(|item| matches!(item, ToolOutputContent::InputImage { .. }));
             self.attachments.extend(
                 items
                     .iter()

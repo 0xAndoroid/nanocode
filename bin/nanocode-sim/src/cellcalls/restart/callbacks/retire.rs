@@ -113,6 +113,7 @@ impl HandSession for WaiterSession {
                     nested_calls: Vec::new(),
                     notifications: Vec::new(),
                     truncated: false,
+                    provider_media: false,
                 });
             }
             if source == "answer-races" {
@@ -160,6 +161,7 @@ impl HandSession for WaiterSession {
                     nested_calls: Vec::new(),
                     notifications: Vec::new(),
                     truncated: false,
+                    provider_media: false,
                 });
             }
             context.call_id.push_str("/code-9");
@@ -183,6 +185,7 @@ impl HandSession for WaiterSession {
                 nested_calls: Vec::new(),
                 notifications: Vec::new(),
                 truncated: false,
+                provider_media: false,
             })
         })
     }

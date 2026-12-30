@@ -10423,7 +10423,7 @@ pub fn check_claude_parity(
         ToolResultContent::Text(_) => false,
     };
     let sanitized_blocks = match large_image_reply.content {
-        ToolResultContent::Blocks(blocks) => event::sanitize_event_blocks(&blocks, None, "Read"),
+        ToolResultContent::Blocks(blocks) => event::sanitize_event_blocks(&blocks, None),
         ToolResultContent::Text(_) => Vec::new(),
     };
     let sanitized_json = serde_json::to_string(&sanitized_blocks).unwrap_or_default();

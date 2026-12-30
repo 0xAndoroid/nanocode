@@ -1100,8 +1100,7 @@ impl ModelRun {
         events: &EventSink,
         completed: &CompletedToolCall,
     ) -> Result<()> {
-        let mut output = EventOutput::for_tool(
-            &completed.tool,
+        let mut output = EventOutput::new(
             &completed.output,
             &completed.structured_result,
             completed.metadata.as_deref(),
@@ -1593,6 +1592,9 @@ impl ModelRun {
         );
         if execution.truncated {
             code.insert("truncated".into(), Value::Bool(true));
+        }
+        if execution.provider_media {
+            code.insert("provider_media".into(), Value::Bool(true));
         }
         let mut meta = serde_json::Map::new();
         meta.insert("_nanocode_code".into(), Value::Object(code));

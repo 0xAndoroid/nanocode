@@ -1199,6 +1199,7 @@ impl RemoteLink for AgentWaitLink {
                             nested_calls: Vec::new(),
                             notifications: Vec::new(),
                             truncated: self.scenario == WaitClaim::CodeModeTruncated,
+                            provider_media: false,
                         };
                         let _ = self.to_client.send(RemoteFrame::Reply {
                             id: req_id,

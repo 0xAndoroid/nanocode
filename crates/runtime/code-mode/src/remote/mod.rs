@@ -1640,6 +1640,11 @@ pub fn execution_to_wire(value: CodeModeExecution) -> Value {
     {
         map.insert("truncated".into(), Value::Bool(true));
     }
+    if value.provider_media
+        && let Some(map) = object.as_object_mut()
+    {
+        map.insert("provider_media".into(), Value::Bool(true));
+    }
     object
 }
 pub fn deliver_update(

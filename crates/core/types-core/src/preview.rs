@@ -27,17 +27,6 @@ impl<'a> EventOutput<'a> {
         structured: &'a Value,
         metadata: Option<&RawValue>,
     ) -> Self {
-        Self::for_tool("", body, structured, metadata)
-    }
-
-    #[doc(hidden)]
-    #[must_use]
-    pub fn for_tool(
-        tool: &str,
-        body: &'a ToolOutputBody,
-        structured: &'a Value,
-        metadata: Option<&RawValue>,
-    ) -> Self {
         match body {
             ToolOutputBody::Text(text) => Self {
                 result: EventBody::Text(text),
@@ -46,13 +35,7 @@ impl<'a> EventOutput<'a> {
             ToolOutputBody::Content(items) => {
                 let metadata =
                     metadata.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                let images = items.iter().filter_map(|item| match item {
-                    ToolOutputContent::InputImage { image_url, .. } => {
-                        Some(split_image(image_url)?.1)
-                    }
-                    _ => None,
-                });
-                let provider_only = mask_event_images(tool, metadata.as_ref(), images);
+                let provider_only = metadata.as_ref().is_some_and(provider_media);
                 let items = items
                     .iter()
                     .map(|item| match item {
@@ -177,40 +160,9 @@ fn data_url_preview(url: &str) -> Option<(String, usize)> {
     ))
 }
 
-#[doc(hidden)]
-pub fn mask_event_images<'a>(
-    tool: &str,
-    metadata: Option<&Value>,
-    mut images: impl Iterator<Item = &'a str>,
-) -> bool {
-    if metadata.is_some_and(provider_media) {
-        return true;
-    }
-    if tool != "python" {
-        return false;
-    }
-    let direct = metadata
-        .and_then(|meta| meta["_nanocode_code"]["calls"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call["output"].as_array())
-        .flatten()
-        .filter(|part| part["type"] == "input_image")
-        .filter_map(|part| Some(split_image(part["image_url"].as_str()?)?.1))
-        .collect::<std::collections::HashSet<_>>();
-    images.any(|data| !direct.contains(data))
-}
-
 #[must_use]
 pub fn provider_media(metadata: &Value) -> bool {
-    metadata["mcp_server"].is_string()
-        || metadata["_nanocode_code"]["calls"]
-            .as_array()
-            .is_some_and(|calls| {
-                calls
-                    .iter()
-                    .any(|call| call["metadata"]["mcp_server"].is_string())
-            })
+    metadata["mcp_server"].is_string() || metadata["_nanocode_code"]["provider_media"] == true
 }
 
 #[must_use]

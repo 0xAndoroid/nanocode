@@ -190,6 +190,7 @@ impl HandSession for SleepSession {
                     nested_calls: Vec::new(),
                     notifications: Vec::new(),
                     truncated: false,
+                    provider_media: false,
                 })
             });
         }
@@ -217,6 +218,7 @@ impl HandSession for SleepSession {
                 nested_calls: Vec::new(),
                 notifications: Vec::new(),
                 truncated: false,
+                provider_media: false,
             })
         })
     }

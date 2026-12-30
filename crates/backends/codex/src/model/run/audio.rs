@@ -325,7 +325,7 @@ mod tests {
         let structured = serde_json::json!({
             "nested": { "audio_url": pcm_url }
         });
-        let event = EventOutput::for_tool("python", &body, &structured, None);
+        let event = EventOutput::new(&body, &structured, None);
         let EventBody::Content(parts) = event.result else {
             panic!("expected content event body");
         };

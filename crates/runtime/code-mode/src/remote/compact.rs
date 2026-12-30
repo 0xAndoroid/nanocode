@@ -632,6 +632,11 @@ impl SentCalls {
         {
             map.insert("truncated".into(), Value::Bool(true));
         }
+        if execution.provider_media
+            && let Some(map) = object.as_object_mut()
+        {
+            map.insert("provider_media".into(), Value::Bool(true));
+        }
         object
     }
 

@@ -201,6 +201,7 @@ pub(in crate::cellcalls) async fn cell(
         nested_calls,
         notifications: Vec::new(),
         truncated: false,
+        provider_media: false,
     })
 }
 

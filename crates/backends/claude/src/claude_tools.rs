@@ -988,6 +988,9 @@ async fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeTo
     if execution.truncated {
         code.insert("truncated".into(), Value::Bool(true));
     }
+    if execution.provider_media {
+        code.insert("provider_media".into(), Value::Bool(true));
+    }
     let mut metadata = serde_json::Map::new();
     metadata.insert("_nanocode_code".into(), Value::Object(code));
     let mut reply = reply(

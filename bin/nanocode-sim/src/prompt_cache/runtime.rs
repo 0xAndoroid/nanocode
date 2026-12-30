@@ -835,6 +835,7 @@ impl CodeModeHost for StubEmbeddedCodeHost {
                 nested_calls: Vec::new(),
                 notifications: Vec::new(),
                 truncated: false,
+                provider_media: false,
             })
         })
     }
