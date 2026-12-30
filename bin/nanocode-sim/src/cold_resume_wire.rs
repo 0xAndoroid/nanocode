@@ -230,6 +230,7 @@ pub(crate) struct MeteredGates {
     crashes: Atom<Vec<Arc<MemoryGates>>>,
     unanswered: AtomicBool,
     refuse_next: AtomicBool,
+    paused: nanocode_sync::Slot<(Arc<nanocode_sync::Signal>, Arc<nanocode_sync::Signal>)>,
     on_cut: nanocode_sync::Slot<Box<dyn FnOnce() + Send>>,
     compacted: nanocode_sync::Slot<MemoryGates>,
     open_live_calls: AtomicU64,
@@ -256,6 +257,7 @@ impl MeteredGates {
             crashes: Atom::default(),
             unanswered: AtomicBool::new(false),
             refuse_next: AtomicBool::new(false),
+            paused: nanocode_sync::Slot::default(),
             on_cut: nanocode_sync::Slot::default(),
             compacted: nanocode_sync::Slot::default(),
             open_live_calls: AtomicU64::new(0),
@@ -278,6 +280,19 @@ impl MeteredGates {
 
     pub(crate) fn on_cut(&self, run: impl FnOnce() + Send + 'static) {
         assert!(self.on_cut.put(Box::new(run)).is_none());
+    }
+
+    pub(crate) fn pause_append(&self) -> (Arc<nanocode_sync::Signal>, Arc<nanocode_sync::Signal>) {
+        let pair = (
+            Arc::new(nanocode_sync::Signal::new()),
+            Arc::new(nanocode_sync::Signal::new()),
+        );
+        assert!(self.paused.put(pair.clone()).is_none());
+        pair
+    }
+
+    pub(crate) fn fault_next(&self, fault: nanocode_gatelog::Fault) {
+        self.inner.fault_next(fault);
     }
 
     pub(crate) fn refuse_next_append(&self) {
@@ -408,6 +423,10 @@ impl GateStore for MeteredGates {
             }
             if !self.pace.is_zero() {
                 nanocode_platform::sleep(self.pace).await;
+            }
+            if let Some((entered, release)) = self.paused.take() {
+                entered.fire();
+                release.wait().await;
             }
             if self.refuse_next.swap(false, Ordering::AcqRel) {
                 return Err(GateError::Backend(StoreError::NotCommitted(

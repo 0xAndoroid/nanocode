@@ -282,7 +282,7 @@ impl GateTask {
         keys: Arc<AtomMap<String, Key>>,
         call: Option<String>,
     ) -> Result<(), GatesError> {
-        owned!(self, |session| {
+        owned!(self, run_to_completion, |session| {
             session.drain(&*extract, &*tools, &keys).await?;
             match call {
                 Some(call) => session.gate_call(&call, &keys).await,

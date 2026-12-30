@@ -1,4 +1,5 @@
 mod codex;
+mod refused;
 
 use std::{
     collections::VecDeque,
@@ -166,6 +167,7 @@ pub enum CarryMutation {
     CodexCutUngated,
     GatesCancelLeavesExecuting,
     GatesRenderedLeavesExecuting,
+    GatesFactGateReplayed,
     ClaudeCancelLeavesToolUnsettled,
     CodexCancelLeavesToolUnsettled,
 }
@@ -270,6 +272,7 @@ impl CarryMutation {
         Self::CodexCutUngated,
         Self::GatesCancelLeavesExecuting,
         Self::GatesRenderedLeavesExecuting,
+        Self::GatesFactGateReplayed,
         Self::ClaudeCancelLeavesToolUnsettled,
         Self::CodexCancelLeavesToolUnsettled,
     ];
@@ -387,6 +390,7 @@ impl CarryMutation {
             Self::CodexCutUngated => "codex_cut_ungated",
             Self::GatesCancelLeavesExecuting => "gates_cancel_leaves_executing",
             Self::GatesRenderedLeavesExecuting => "gates_rendered_leaves_executing",
+            Self::GatesFactGateReplayed => "gates_fact_gate_replayed",
             Self::ClaudeCancelLeavesToolUnsettled => "claude_cancel_leaves_tool_unsettled",
             Self::CodexCancelLeavesToolUnsettled => "codex_cancel_leaves_tool_unsettled",
         }
@@ -514,6 +518,7 @@ impl CarryMutation {
             | Self::ClaudePythonOnlyOffersDirect
             | Self::GatesCancelLeavesExecuting
             | Self::GatesRenderedLeavesExecuting
+            | Self::GatesFactGateReplayed
             | Self::ClaudeCancelLeavesToolUnsettled
             | Self::CodexCancelLeavesToolUnsettled
             | Self::ClaudePromptImageUnbounded
@@ -543,6 +548,7 @@ impl CarryMutation {
             Self::GatesCancelLeavesExecuting => {
                 nanocode_gates::sim::Mutation::CancelLeavesExecuting
             }
+            Self::GatesFactGateReplayed => nanocode_gates::sim::Mutation::FactGateReplayed,
             Self::GatesRenderedLeavesExecuting => {
                 nanocode_gates::sim::Mutation::RenderedLeavesExecuting
             }
@@ -832,6 +838,7 @@ const FACTS_CRASHES: [Crash; 4] = [
 
 #[derive(Default)]
 struct Wire {
+    acknowledge: bool,
     batch: bool,
     bodies: Atom<Vec<(String, bool)>>,
     script: Atom<VecDeque<bool>>,
@@ -1152,6 +1159,11 @@ fn runtime(
     gated: Option<Arc<nanocode_gates::GateFacts>>,
 ) -> Result<Nanocode, String> {
     let builder = Nanocode::builder(crate::context()).runner_management(false);
+    let builder = if wire.acknowledge {
+        builder.acknowledge_started_turns()
+    } else {
+        builder
+    };
     let builder = match &gated {
         Some(_) => {
             let wire = Arc::clone(wire);
@@ -1379,7 +1391,10 @@ async fn completion_order() -> Result<(), String> {
     use nanocode_gatelog::Status;
     use nanocode_tool_host::effects::{EffectCall, EffectClass, EffectGate};
 
-    let store = Arc::new(nanocode_gatelog::MemoryGates::new());
+    let store = crate::cold_resume_wire::MeteredGates::paced(
+        nanocode_gatelog::MemoryGates::new(),
+        Duration::ZERO,
+    );
     let facts = nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
         store: Arc::clone(&store) as nanocode_gates::SharedGates,
         policy: nanocode_gates::Policy {
@@ -1421,16 +1436,29 @@ async fn completion_order() -> Result<(), String> {
     .await
     .map_err(|error| error.to_string())?;
     for call_id in ["committed", "returned", "executing"] {
-        facts
-            .before(EffectCall {
-                call_id,
-                effect: EffectClass::External,
-                input: &ToolInput::Freeform(String::new()),
-                session_id: SESSION,
-                tool: TOOL,
-                turn_id: Some(FIRST_REQUEST),
-            })
-            .await?;
+        let input = ToolInput::Freeform(String::new());
+        let before = facts.before(EffectCall {
+            call_id,
+            effect: EffectClass::External,
+            input: &input,
+            session_id: SESSION,
+            tool: TOOL,
+            turn_id: Some(FIRST_REQUEST),
+        });
+        if call_id == "committed" {
+            let (entered, release) = store.pause_append();
+            store.fault_next(nanocode_gatelog::Fault::After);
+            match nanocode_sync::future::select(before, Box::pin(entered.wait())).await {
+                nanocode_sync::future::Either::Right(((), caller)) => drop(caller),
+                nanocode_sync::future::Either::Left(_) => {
+                    return Err("effect gate completed before the store answered".into());
+                }
+            }
+            release.fire();
+            log.sync().await.map_err(|e| e.to_string())?;
+        } else {
+            before.await?;
+        }
         if facts.key(call_id).is_none() {
             return Err(format!("{call_id} started without a gate key"));
         }
@@ -1746,6 +1774,7 @@ async fn carry_turn(
         | CarryMutation::ClaudePythonOnlyOffersDirect
         | CarryMutation::GatesCancelLeavesExecuting
         | CarryMutation::GatesRenderedLeavesExecuting
+        | CarryMutation::GatesFactGateReplayed
         | CarryMutation::ClaudeCancelLeavesToolUnsettled
         | CarryMutation::CodexCancelLeavesToolUnsettled
         | CarryMutation::ClaudePromptImageUnbounded
@@ -2963,6 +2992,14 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     nanocode::claude::sim::mutate(mutation.claude());
     nanocode_backend_codex::sim::mutate(mutation.codex());
     nanocode_gates::sim::mutate(mutation.gates());
+    stats.cases += 1;
+    match refused::check(seed) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("gate_retry {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
     let gatecancel = crate::gatecancel::check(seed);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);

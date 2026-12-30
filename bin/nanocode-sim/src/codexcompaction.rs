@@ -2857,6 +2857,7 @@ async fn ready_after_rejected_start() -> Result<(), String> {
     .await?;
     let ticket = session.begin_held().await?;
     session.gates.refuse_next_append();
+    session.gates.fault_next(nanocode_gatelog::Fault::Before);
     let rejected = session.prompt("mark-rejected", "mark-rejected").await?;
     if !matches!(
         rejected.result().await,

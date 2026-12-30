@@ -5,7 +5,7 @@ use serde_json::value::RawValue;
 
 use crate::extract::Extract;
 use crate::input::placed;
-use crate::writer::{GateSession, GatesError};
+use crate::writer::{Flush, GateSession, GatesError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Window {
@@ -178,7 +178,7 @@ impl GateSession {
     ) -> Result<Committed, GatesError> {
         self.prepare_compaction(template, summary, retained, self.seen_window()?)
             .await?;
-        self.flush().await
+        self.flush_for(Flush::Direct).await
     }
 
     async fn prepare_compaction(
@@ -302,7 +302,7 @@ impl GateSession {
             && crate::sim::mutated(crate::sim::Mutation::CompactionFlushed)
         {
             self.writing()?.at_risk()?;
-            self.flush().await?;
+            self.flush_for(Flush::Direct).await?;
         }
         let mut retained = self.retained().await?;
         retained.extend(self.route()?);

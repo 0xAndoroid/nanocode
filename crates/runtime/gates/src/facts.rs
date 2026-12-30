@@ -30,7 +30,7 @@ use crate::open::Walk;
 use crate::task::GateTask;
 use crate::turns::{SnapshotTurns, TurnCursor, TurnFact, TurnIndex};
 use crate::waypoints::Waypoints;
-use crate::writer::{Batch, GateSession, GatesError, Policy};
+use crate::writer::{Batch, Flush, GateSession, GatesError, Policy};
 use nanocode_tool_contracts::ToolOutput;
 use nanocode_tool_host::effects::EffectClass;
 
@@ -762,11 +762,12 @@ impl GateSession {
                             tools,
                             self.workspace.is_some(),
                         );
-                        self.output(
+                        self.output_for(
                             call,
                             extracted.blocks,
                             extracted.cost,
                             extracted.retrievable,
+                            Flush::Facts,
                         )
                         .await?;
                     }
@@ -985,11 +986,12 @@ impl GateSession {
                     tools,
                     self.workspace.is_some(),
                 );
-                self.output(
+                self.output_for(
                     call,
                     extracted.blocks,
                     extracted.cost,
                     extracted.retrievable,
+                    Flush::Facts,
                 )
                 .await?;
             }
@@ -1144,7 +1146,8 @@ impl GateSession {
                 if let Some(cost) = cost_usd {
                     self.value(ValueKind::TurnCost, cost.to_le_bytes().to_vec())?;
                 }
-                self.reply(closing(&outcome)).await?;
+                self.writing()?.reply(closing(&outcome))?;
+                self.flush_for(Flush::Close).await?;
                 self.published()?;
                 self.facts.replied = turn;
                 match self.facts.compacted {
@@ -1213,7 +1216,7 @@ impl GateSession {
                 .any(|fact| matches!(fact, Fact::ModelOut(_)));
         if (placed || !buffered.is_empty()) && (round || woken || first) {
             self.drain(extract, tools, keys).await?;
-            let committed = self.ack().await?;
+            let committed = self.ack_for(Flush::Facts).await?;
             assert!(
                 self.log.buffered.is_empty(),
                 "a pinned model boundary leaves no fact buffered"
@@ -1226,7 +1229,7 @@ impl GateSession {
         // When the internal buffer is empty (drain already ran) but the
         // writer still holds pending gate entries, ack them so a crash
         // cannot lose the model responses and tool intents already written.
-        self.ack().await
+        self.ack_for(Flush::Facts).await
     }
 
     #[inline(never)]
@@ -1957,7 +1960,7 @@ impl GateSession {
         if self.writer()?.sending().is_some() {
             return Err(self.invalidate());
         }
-        match self.ack().await {
+        match self.ack_for(Flush::Facts).await {
             Ok(commit) if self.writer()?.pending().is_empty() => Ok(commit),
             Err(error @ (GatesError::Uncommitted | GatesError::Fenced(_))) => Err(error),
             Err(error) => {
@@ -2149,6 +2152,7 @@ impl GateSession {
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(AppendReceipt, u64), GatesError> {
+        self.writer()?;
         if matches!(self.log.retained, Retained::Unread) {
             self.reopened(extract, tools, keys).await?;
         }
@@ -2238,9 +2242,29 @@ impl GateSession {
             facts,
             blobs,
         });
-        if (gate || opens)
-            && let Err(error) = self.drain(extract, tools, keys).await
-        {
+        let applied = async {
+            if gate || opens {
+                self.drain(extract, tools, keys).await?;
+            }
+            if opens {
+                self.ack_for(Flush::Facts).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = applied {
+            if matches!(
+                error,
+                GatesError::Uncommitted | GatesError::Store(StoreError::NotCommitted(_))
+            ) && !(closes || standalone || completes_compaction)
+                && !crate::sim::mutated(crate::sim::Mutation::FactGateReplayed)
+            {
+                self.invalidate();
+                return Err(StoreError::Backend(
+                    "fact gate not committed; reopen the session before continuing".to_owned(),
+                )
+                .into());
+            }
             if matches!(
                 error,
                 GatesError::Fenced(_)
@@ -2258,9 +2282,6 @@ impl GateSession {
         if standalone && let Some(through) = self.facts.compacted.take() {
             self.log.compacted(through);
             self.turns = None;
-        }
-        if opens {
-            self.ack().await?;
         }
         self.log.advance(reader);
         let receipt = AppendReceipt {
@@ -2410,7 +2431,7 @@ impl GateSession {
         nanocode_sync::sort::sort_unstable_by(&mut calls, |a, b| a.block.cmp(&b.block));
         let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied)
             .then(|| clone_blobs(&self.log.blobs));
-        if let Batch::Gated { keys: gated, .. } = self.batch(calls).await? {
+        if let Batch::Gated { keys: gated, .. } = self.batch_for(calls, Flush::Facts).await? {
             for (call, key) in gated {
                 if let Some(known) = self.facts.id_of(call.call, call.block) {
                     keys.insert(known.to_owned(), key);

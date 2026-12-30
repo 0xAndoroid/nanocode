@@ -81,6 +81,15 @@ pub enum Batch {
     Gated { head: Head, keys: Vec<(Call, Key)> },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flush {
+    Direct,
+    Resume,
+    Facts,
+    Close,
+    Cut,
+}
+
 enum Lane {
     Reading(Writer),
     Writing(Writer),
@@ -1103,12 +1112,24 @@ impl GateSession {
         cost: u64,
         retrievable: bool,
     ) -> Result<Option<Committed>, GatesError> {
+        self.output_for(call, blocks, cost, retrievable, Flush::Direct)
+            .await
+    }
+
+    pub(crate) async fn output_for(
+        &mut self,
+        call: u64,
+        blocks: Vec<Block>,
+        cost: u64,
+        retrievable: bool,
+        flush: Flush,
+    ) -> Result<Option<Committed>, GatesError> {
         let writer = self.writing()?;
         if !writer.output(call, blocks, cost, retrievable)? {
             return Ok(None);
         }
         writer.at_risk()?;
-        self.flush().await.map(Some)
+        self.flush_for(flush).await.map(Some)
     }
 
     pub(crate) fn discard_uncommitted(&mut self) -> Result<(), GatesError> {
@@ -1135,19 +1156,31 @@ impl GateSession {
     }
 
     pub async fn ack(&mut self) -> Result<Option<Committed>, GatesError> {
+        self.ack_for(Flush::Direct).await
+    }
+
+    pub(crate) async fn ack_for(&mut self, flush: Flush) -> Result<Option<Committed>, GatesError> {
         let writer = self.writing()?;
         if writer.pending().is_empty() || crate::sim::mutated(crate::sim::Mutation::AckSkipped) {
             return Ok(None);
         }
         writer.at_risk()?;
-        self.flush().await.map(Some)
+        self.flush_for(flush).await.map(Some)
     }
 
     pub async fn batch(&mut self, calls: Vec<Call>) -> Result<Batch, GatesError> {
+        self.batch_for(calls, Flush::Direct).await
+    }
+
+    pub(crate) async fn batch_for(
+        &mut self,
+        calls: Vec<Call>,
+        flush: Flush,
+    ) -> Result<Batch, GatesError> {
         if self.writing()?.batch(calls)?.is_none() {
             return Ok(Batch::Ungated);
         }
-        let committed = self.flush().await?;
+        let committed = self.flush_for(flush).await?;
         let keys = self.writing()?.dispatch()?;
         Ok(Batch::Gated {
             head: committed.head,
@@ -1180,7 +1213,7 @@ impl GateSession {
 
     pub async fn reply(&mut self, outcome: Outcome) -> Result<Committed, GatesError> {
         self.writing()?.reply(outcome)?;
-        self.flush().await
+        self.flush_for(Flush::Direct).await
     }
 
     pub fn published(&mut self) -> Result<(), GatesError> {
@@ -1315,20 +1348,41 @@ impl GateSession {
     }
     #[inline(never)]
     pub fn flush<'a>(&'a mut self) -> crate::GateFuture<'a, Result<Committed, GatesError>> {
-        self.resend();
-        Box::pin(self.flush_inner(false))
+        self.flush_for(Flush::Resume)
     }
 
-    fn resend(&mut self) {
-        let Lane::Unanswered { writer, .. } = &self.lane else {
-            return;
+    pub(crate) fn flush_for(
+        &mut self,
+        flush: Flush,
+    ) -> crate::GateFuture<'_, Result<Committed, GatesError>> {
+        Box::pin(self.flush_inner(flush))
+    }
+
+    async fn resend(&mut self) -> Result<Option<Head>, GatesError> {
+        let Lane::Unanswered { writer, claimed } = &self.lane else {
+            return Ok(None);
         };
-        if writer.sending().is_none()
-            || crate::sim::mutated(crate::sim::Mutation::UnansweredFlushRefused)
-        {
-            return;
-        }
         let head = writer.live().head();
+        let Some(gate) = writer.sending() else {
+            return Err(GatesError::Fenced(head));
+        };
+        if crate::sim::mutated(crate::sim::Mutation::UnansweredFlushRefused) {
+            return Err(GatesError::Fenced(head));
+        }
+        let before = Head {
+            epoch: gate.header.epoch,
+            ..head
+        };
+        let resolution = match self.store.tip(&self.session).await? {
+            Some(tip) if !claimed && tip.head == head => Resolution::Retry,
+            Some(tip) => resolve(gate, before, tip),
+            None if head.last == 0 => Resolution::Retry,
+            None => return Err(GatesError::Fenced(head)),
+        };
+        if let Resolution::Fenced(other) = resolution {
+            self.lane = Lane::Fenced(other);
+            return Err(GatesError::Fenced(other));
+        }
         self.lane = match std::mem::replace(&mut self.lane, Lane::Fenced(head)) {
             Lane::Unanswered {
                 writer,
@@ -1340,10 +1394,14 @@ impl GateSession {
             } => Lane::Reading(writer),
             lane => lane,
         };
+        Ok(match resolution {
+            Resolution::Committed(head) => Some(head),
+            _ => None,
+        })
     }
 
     pub(crate) fn flush_cut(&mut self) -> crate::GateFuture<'_, Result<Committed, GatesError>> {
-        Box::pin(self.flush_inner(true))
+        self.flush_for(Flush::Cut)
     }
 
     fn uncommitted(&mut self) -> Result<Committed, GatesError> {
@@ -1351,7 +1409,17 @@ impl GateSession {
         Err(GatesError::Uncommitted)
     }
 
-    async fn flush_inner(&mut self, cut: bool) -> Result<Committed, GatesError> {
+    async fn flush_inner(&mut self, flush: Flush) -> Result<Committed, GatesError> {
+        let cut = flush == Flush::Cut;
+        let landed = if flush == Flush::Resume {
+            if self.writer().is_ok_and(|writer| writer.sending().is_some()) {
+                self.invalidate();
+            }
+            self.resend().await?
+        } else {
+            None
+        };
+        let mut retry = matches!(flush, Flush::Facts | Flush::Close);
         let combined = match &self.lane {
             Lane::Reading(writer) if writer.sending().is_some() => {
                 if !crate::sim::mutated(crate::sim::Mutation::StaleClaimed)
@@ -1369,7 +1437,14 @@ impl GateSession {
             _ => None,
         };
         if combined.is_none() {
-            match self.claim().await {
+            let mut claimed = self.claim().await;
+            if flush == Flush::Facts
+                && matches!(claimed, Err(GatesError::Store(StoreError::NotCommitted(_))))
+            {
+                retry = false;
+                claimed = self.claim().await;
+            }
+            match claimed {
                 Err(GatesError::Store(StoreError::NotCommitted(_)))
                     if self.writer()?.sending().is_some() =>
                 {
@@ -1378,7 +1453,7 @@ impl GateSession {
                 claimed => claimed?,
             }
         }
-        let (resolution, templates, kind, gate_len, gate_check) = {
+        let (resolution, templates, kind, gate_len, gate_check) = loop {
             let writer = match &self.lane {
                 Lane::Reading(writer) | Lane::Writing(writer) => writer,
                 Lane::Unanswered { writer, .. } => {
@@ -1406,19 +1481,25 @@ impl GateSession {
                 .filter(|(digest, _)| templates.contains(digest))
                 .map(|(digest, body)| (*digest, body.as_slice()))
                 .collect();
-            let appended = match combined {
-                Some((read, _)) => {
+            let appended = match (landed, combined) {
+                (Some(head), _) => Ok(head),
+                (None, Some((read, _))) => {
                     self.store
                         .claim_and_append(&self.session, read, gate, &templates, &uploads)
                         .await
                 }
-                None => {
+                (None, None) => {
                     self.store
                         .append_templated(&self.session, before, gate, &templates, &uploads)
                         .await
                 }
             };
             drop(uploads);
+            retry &= match &appended {
+                Err(GateError::Uncertain | GateError::Backend(StoreError::Busy)) => true,
+                Err(GateError::Backend(StoreError::NotCommitted(_))) => flush == Flush::Facts,
+                _ => false,
+            };
             let resolution = match appended {
                 Ok(head) => Resolution::Committed(head),
                 Err(GateError::Fenced { head }) => Resolution::Fenced(head),
@@ -1428,8 +1509,13 @@ impl GateSession {
                     let creating = combined.is_some_and(|(read, _)| read == Head::default())
                         && !crate::sim::mutated(crate::sim::Mutation::FreshCutFenced);
                     match self.store.tip(&self.session).await {
+                        Ok(Some(tip))
+                            if !cut && combined.is_some_and(|(read, _)| tip.head == read) =>
+                        {
+                            Resolution::Retry
+                        }
                         Ok(Some(tip)) => resolve(gate, before, tip),
-                        Ok(None) if !cut || creating => Resolution::Retry,
+                        Ok(None) if (!cut && before.last == 0) || creating => Resolution::Retry,
                         Err(error) if !cut && !matches!(error, StoreError::Fenced) => {
                             if !crate::sim::mutated(crate::sim::Mutation::SendingKept) {
                                 self.invalidate();
@@ -1440,7 +1526,11 @@ impl GateSession {
                     }
                 }
             };
-            (resolution, templates, kind, gate_len, gate_check)
+            if retry && resolution == Resolution::Retry {
+                retry = false;
+                continue;
+            }
+            break (resolution, templates, kind, gate_len, gate_check);
         };
         match resolution {
             Resolution::Committed(head) => {
