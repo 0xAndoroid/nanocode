@@ -373,7 +373,7 @@ impl RuntimeBackend for ClaudeHarness {
                 if fold_notice
                     && let Some(record) = state
                         .described_record()
-                        .filter(|record| record.initial.is_none())
+                        .filter(|record| state.facts_only() || record.initial.is_none())
                         .cloned()
                     && let Some(text) = host.initial_notice(
                         state.state_id(),

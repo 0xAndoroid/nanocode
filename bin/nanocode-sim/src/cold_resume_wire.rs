@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nanocode::{
-    Agent, ClaudeClient, ForkRequest, Nanocode, NanocodeError, PromptRequest, Tools,
+    Agent, ClaudeClient, ClaudeModel, ForkRequest, Nanocode, NanocodeError, PromptRequest,
+    Thinking, Tools,
     antigravity::GoogleBuilder,
     claude::{
         ClaudeEnvironment,
@@ -55,6 +56,7 @@ const CLAUDE_COMPACTION_CUE: &str =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColdResumeWireMutation {
     None,
+    GateInitialThinkingDropped,
     ClaudeFoldedCacheOneHourDropped,
     ClaudeFoldedDateRefreshed,
     ClaudeStoredNoticesIgnored,
@@ -74,6 +76,7 @@ impl ColdResumeWireMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "gate_initial_thinking_dropped" => Some(Self::GateInitialThinkingDropped),
             "claude_compaction_without_template" => Some(Self::ClaudeCompactionWithoutTemplate),
             "codex_compaction_without_template" => Some(Self::CodexCompactionWithoutTemplate),
             "claude_folded_cache_one_hour_dropped" => Some(Self::ClaudeFoldedCacheOneHourDropped),
@@ -96,6 +99,7 @@ impl ColdResumeWireMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::GateInitialThinkingDropped => "gate_initial_thinking_dropped",
             Self::ClaudeCompactionWithoutTemplate => "claude_compaction_without_template",
             Self::CodexCompactionWithoutTemplate => "codex_compaction_without_template",
             Self::ClaudeFoldedCacheOneHourDropped => "claude_folded_cache_one_hour_dropped",
@@ -114,7 +118,8 @@ impl ColdResumeWireMutation {
 
     pub fn names() -> String {
         concat!(
-            "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|",
+            "none|gate_initial_thinking_dropped|",
+            "claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|",
             "claude_stored_notices_ignored|",
             "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
             "codex_resumed_delta_replayed|",
@@ -151,6 +156,12 @@ impl ColdResumeWireStats {
 }
 
 fn apply_mutation(mutation: ColdResumeWireMutation) {
+    nanocode_agent::gate_log_sim::mutate(match mutation {
+        ColdResumeWireMutation::GateInitialThinkingDropped => {
+            nanocode_agent::gate_log_sim::Mutation::InitialThinkingDropped
+        }
+        _ => nanocode_agent::gate_log_sim::Mutation::None,
+    });
     nanocode_gates::sim::mutate(match mutation {
         ColdResumeWireMutation::PreloadedToolsUnbound => {
             nanocode_gates::sim::Mutation::PreloadedToolsUnbound
@@ -729,6 +740,47 @@ fn claude_runtime(
         .claude(harness)
         .build()
         .map_err(|e| format!("claude runtime: {e}"))
+}
+
+async fn check_claude_reopened_thinking(seed: u64) -> Result<(), String> {
+    let session = format!("0190f5a2-7c1e-7000-8009-{seed:012x}");
+    let gates = MeteredGates::new();
+    let mock = ClaudeMock::new(0, 0, String::new());
+    for turn in 0..3_u32 {
+        let facts = open_gate_facts(&gates, claude_extract());
+        let runtime = claude_runtime(seed, true, facts, &mock, false, false, None, None)?;
+        let (agent, _events) = if turn == 0 {
+            runtime
+                .spawn()
+                .session_id(&session)
+                .backend::<nanocode::Claude>()
+                .model(ClaudeModel::Opus56)
+                .thinking(Thinking::Xhigh)
+                .build()
+                .await
+        } else {
+            runtime.open_session(&session).await
+        }
+        .map_err(|e| format!("Claude thinking turn {turn}: {e}"))?;
+        let (_, thinking, _) = agent.settings().await.map_err(|e| e.to_string())?;
+        run_prompt(&agent, &format!("thinking-{turn}"), "Check thinking.").await?;
+        let bodies = mock.captured.get();
+        let body = bodies.last().ok_or("missing Claude thinking request")?;
+        let messages = body["messages"]
+            .as_array()
+            .ok_or("missing Claude messages")?;
+        let effort = messages
+            .iter()
+            .rev()
+            .find_map(|message| message["output_config"]["effort"].as_str())
+            .or_else(|| body["output_config"]["effort"].as_str());
+        if thinking != Thinking::Xhigh || effort != Some("xhigh") {
+            return Err(format!(
+                "Claude thinking turn {turn}: settings {thinking:?}, wire {effort:?}, expected xhigh"
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn check_claude_context_notices(seed: u64) -> Result<(), String> {
@@ -2564,6 +2616,7 @@ fn run_seed(
             let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
             let run: Result<(), String> = async {
                 nanocode_platform::sleep(Duration::from_secs(seed % 86_400)).await;
+                check_claude_reopened_thinking(seed).await?;
                 let claude = check_inherited_compaction(seed, false).await;
                 let codex = check_inherited_compaction(seed, true).await;
                 if claude.is_err() || codex.is_err() {
