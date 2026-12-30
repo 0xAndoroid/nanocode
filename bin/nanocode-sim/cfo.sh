@@ -848,6 +848,7 @@ default_table='
 1 canary_write_set_claude_children_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_in_memory
 1 canary_write_set_claude_children_model_unrestored canary:16 --scenario write_set --subject claude_children --mutation claude_children_model_unrestored
 1 canary_write_set_claude_children_fork_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_fork_in_memory
+1 canary_write_set_claude_children_fork_seed_skipped canary:16 --scenario write_set --subject claude_children --mutation claude_children_fork_seed_skipped
 1 canary_write_set_claude_children_deferred_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_deferred_in_memory
 1 canary_write_set_claude_children_fork_over_history canary:16 --scenario write_set --subject claude_children --mutation claude_children_fork_over_history
 1 canary_write_set_claude_children_unrecorded canary:16 --scenario write_set --subject claude_children --mutation claude_children_unrecorded

@@ -2611,6 +2611,16 @@ impl GateFactLog {
         .map_err(stored)
     }
 
+    async fn sealed_initial(&self) -> Result<(), StoreError> {
+        self.ack().await.map_err(stored)?.ok_or_else(|| {
+            StoreError::NotCommitted("the initial gate holds no committed history".to_owned())
+        })?;
+        if let Some(index) = &self.index {
+            index.touch(self.session.id(), None).await?;
+        }
+        Ok(())
+    }
+
     pub async fn append_at_tip(&self, write: Append) -> Result<u64, StoreError> {
         self.appended(&self.frontier, None, write).await
     }
@@ -2652,6 +2662,10 @@ impl GateFactLog {
 }
 
 impl FactLog for GateFactLog {
+    fn seal_initial(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(self.sealed_initial())
+    }
+
     fn pins_model_request(&self, turn: &str) -> bool {
         self.pins && self.running.read(|running| running.contains(turn))
     }
@@ -2733,6 +2747,10 @@ struct GateReader {
 }
 
 impl FactLog for GateReader {
+    fn seal_initial(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        self.log.seal_initial()
+    }
+
     fn pins_model_request(&self, turn: &str) -> bool {
         self.log.pins_model_request(turn)
     }

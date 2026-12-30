@@ -603,6 +603,40 @@ impl ClaudeFacts {
         self.log.pins_model_request(turn)
     }
 
+    pub(crate) async fn seed_fork(&self, messages: Vec<crate::Message>) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::FactsForkSeedSkipped) {
+            return Ok(());
+        }
+        assert!(!messages.is_empty(), "a fork seeds a conversation");
+        let seed = Arc::new(decided(
+            true,
+            "",
+            super::ClaudeDecision::Splice {
+                from: 0,
+                to: 0,
+                messages,
+            },
+        )?);
+        self.run(move |owner| {
+            Box::pin(async move {
+                owner
+                    .commit_with(move |fold| {
+                        if fold.messages_len() != 0
+                            && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
+                        {
+                            return Err(FoldError::Encode(
+                                "a fork opened on a session that already holds history".to_owned(),
+                            ));
+                        }
+                        Ok(Some(seed))
+                    })
+                    .await?;
+                owner.log.seal_initial().await.map_err(store_error)
+            })
+        })
+        .await?
+    }
+
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
         self.commit(decided(self.facts_only, turn, decision)?).await
     }

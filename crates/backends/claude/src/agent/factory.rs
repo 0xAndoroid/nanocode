@@ -183,13 +183,41 @@ pub(super) fn fork(
             }
         }
         recipe.session_id = Some(child_id);
-        recipe.restored = Some(Box::new(snapshot));
         recipe.lineage = Some(lineage);
         recipe.conversation_id = Some(state.conversation_id.clone());
         state.initialize_child_workspace(&mut recipe)?;
         state.share_system_context(&mut recipe);
-        Agent::persist_created(recipe.build()).await
+        build_fork(&state, recipe, snapshot).await
     })
+}
+
+async fn build_fork(
+    parent: &State,
+    mut recipe: ClaudeBuilder,
+    snapshot: Snapshot,
+) -> Result<(Agent, AgentEvents)> {
+    let policy = recipe.policy.clone();
+    let facts = policy
+        .as_ref()
+        .and_then(|policy| policy.facts())
+        .filter(|facts| facts.facts_only());
+    let history = match facts {
+        Some(_) => Some(
+            parent
+                .typed_messages(&snapshot.conversation.packed_messages())
+                .await?,
+        ),
+        None => None,
+    };
+    recipe.restored = Some(Box::new(snapshot));
+    let child = Agent::persist_created(recipe.build()).await?;
+    if let Some((facts, messages)) = facts.zip(history)
+        && let Err(error) = facts.seed_fork(messages).await
+    {
+        child.0.abandon_created().await;
+        return Err(error);
+    }
+    Ok(child)
 }
 
 pub(super) fn restore(

@@ -61,6 +61,7 @@ pub enum Mutation {
     SplicedPromptDropped,
     MaxTokensKeepsThinking,
     FactsForkInMemory,
+    FactsForkSeedSkipped,
     FactsDeferredChildInMemory,
     FactsAdmittedStale,
     FactsForkOverHistory,
