@@ -296,6 +296,8 @@ impl CliAcpBackend {
             cyber_access_program: self.args.cyber_access_program.map(Into::into),
             context_window: self.args.context_window,
             max_output_tokens,
+            spend_cap: host::spend_cap(self.args.spend_cap.as_deref(), model)
+                .map_err(|error| RpcError::invalid_params(error.to_string()))?,
             compact_instructions: self.args.compact_instructions,
             codex_direct: self.args.codex_orchestration == Some(CodexOrchestrationArg::Direct),
             direct_tools: self
@@ -549,7 +551,7 @@ impl CliAcpBackend {
             HarnessArg::Antigravity => Ok(nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL.to_owned(),
             )),
-            HarnessArg::Codex | HarnessArg::Claude => self
+            HarnessArg::Codex | HarnessArg::Claude | HarnessArg::Freehand => self
                 .clients
                 .default_model(Some(&family(harness)))
                 .map_err(Into::into),
@@ -1230,6 +1232,8 @@ fn harness_config_option(current: &HarnessFamily) -> ConfigOption {
         "antigravity"
     } else if current.as_str() == nanocode::pi::FAMILY {
         "pi"
+    } else if current.as_str() == nanocode::freehand::FAMILY {
+        "freehand"
     } else {
         "codex"
     };
@@ -1259,6 +1263,11 @@ fn harness_config_option(current: &HarnessFamily) -> ConfigOption {
             SelectOption {
                 value: "pi".to_owned(),
                 name: "Pi".to_owned(),
+                description: None,
+            },
+            SelectOption {
+                value: "freehand".to_owned(),
+                name: "Freehand".to_owned(),
                 description: None,
             },
         ],

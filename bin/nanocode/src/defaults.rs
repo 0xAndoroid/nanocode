@@ -350,6 +350,8 @@ fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
         HarnessArg::Antigravity
     } else if family.as_str() == nanocode::pi::FAMILY {
         HarnessArg::Pi
+    } else if family.as_str() == nanocode::freehand::FAMILY {
+        HarnessArg::Freehand
     } else {
         HarnessArg::Codex
     }

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use nanocode::antigravity::{AntigravityHarness, FAMILY, GoogleBuilder};
+use nanocode::freehand::FreehandBuilder;
 use nanocode::pi::PiBuilder;
 use nanocode::{
     ClaudeHarness, ClaudeModel, CodexHarness, Model, ModelSelection, Nanocode, OpenAi, Runner,
@@ -120,6 +121,8 @@ pub fn follows_harness(
 ) -> bool {
     match route {
         Route::Native if model.family().as_str() == FAMILY || family.as_str() == FAMILY => false,
+        Route::Tempo | Route::Boundless if family.as_str() == nanocode::freehand::FAMILY => true,
+        _ if family.as_str() == nanocode::freehand::FAMILY => false,
         Route::Native if family.as_str() == nanocode::pi::FAMILY => true,
         Route::Native if *family == nanocode::HarnessFamily::Claude && model.is_openai_model() => {
             CrossProvider::openai().is_some()
@@ -151,6 +154,9 @@ fn native_model(model: &ModelSelection) -> bool {
 
 pub fn on_harness(model: &ModelSelection, family: &nanocode::HarnessFamily) -> ModelSelection {
     let moved = ModelSelection::new(family.clone(), model.as_str());
+    if family.as_str() == nanocode::freehand::FAMILY {
+        return moved;
+    }
     match (
         moved.as_codex().filter(|known| !known.is_custom()),
         moved.as_claude(),
@@ -159,6 +165,40 @@ pub fn on_harness(model: &ModelSelection, family: &nanocode::HarnessFamily) -> M
         (_, Some(model)) => ModelSelection::Claude(model),
         _ => moved,
     }
+}
+
+pub(crate) fn harness_mismatch(
+    route: Route,
+    model: &ModelSelection,
+    family: &nanocode::HarnessFamily,
+) -> String {
+    if family.as_str() == nanocode::freehand::FAMILY {
+        return format!(
+            "the freehand harness runs only on Tempo models and {} is not one; choose a {}<model>, such as {}gpt-6.2-sol",
+            route.label(model),
+            Tempo::PREFIX,
+            Tempo::PREFIX
+        );
+    }
+    format!(
+        "model {} does not belong to the {family} harness",
+        route.label(model)
+    )
+}
+
+pub(crate) fn spend_cap(
+    value: Option<&str>,
+    model: &ModelSelection,
+) -> Result<Option<nanocode::UsdAmount>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if model.family().as_str() != nanocode::freehand::FAMILY {
+        return Err("--spend-cap applies to the freehand harness".into());
+    }
+    serde_json::from_value(serde_json::Value::from(value.trim_start_matches('$')))
+        .map(Some)
+        .map_err(|error| format!("--spend-cap: {error}").into())
 }
 
 #[derive(Clone)]
@@ -416,6 +456,9 @@ impl ModelClients {
         if model.family().as_str() == nanocode::pi::FAMILY {
             return nanocode::pi::default_context_window(model.as_str());
         }
+        if model.family().as_str() == nanocode::freehand::FAMILY {
+            return nanocode::freehand::default_context_window(model.as_str());
+        }
         Model::default().default_context_window_tokens()
     }
 
@@ -500,6 +543,13 @@ impl ModelClients {
         &self,
         family: Option<&nanocode::HarnessFamily>,
     ) -> std::result::Result<ModelSelection, String> {
+        if family.is_some_and(|family| family.as_str() == nanocode::freehand::FAMILY) {
+            return Err(format!(
+                "the freehand harness runs only on Tempo models; name one with --model {}<model>, such as {}gpt-6.2-sol",
+                Tempo::PREFIX,
+                Tempo::PREFIX
+            ));
+        }
         if self.has_native_openai()
             && family.is_none_or(|family| *family == nanocode::HarnessFamily::Codex)
         {
@@ -735,6 +785,7 @@ pub struct HostConfig {
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
+    pub spend_cap: Option<nanocode::UsdAmount>,
     pub compact_instructions: bool,
     pub codex_direct: bool,
     pub direct_tools: Vec<String>,
@@ -1342,6 +1393,40 @@ impl Host {
         if let Some(tokens) = config.context_window {
             pi = pi.context_window_tokens(tokens);
         }
+        let freehand = {
+            let tempo = config.clients.tempo.clone();
+            let headless = config.headless;
+            let max_output_tokens = config.max_output_tokens;
+            let context_window = config.context_window;
+            let spend_cap = config.spend_cap;
+            nanocode::freehand::FreehandHarness::new().route(move |request| {
+                let route = Route::of(request.options.selected_provider()).ok();
+                let refused = || {
+                    nanocode::NanocodeError::InvalidRequest(harness_mismatch(
+                        route.unwrap_or(Route::Native),
+                        &request.model,
+                        &request.model.family(),
+                    ))
+                };
+                let tempo = tempo.as_ref().ok_or_else(refused)?;
+                let mut harness = match route {
+                    Some(Route::Tempo) => tempo.freehand(),
+                    Some(Route::Boundless) => tempo.freehand_boundless(),
+                    _ => return Err(refused()),
+                }
+                .headless(headless);
+                if let Some(tokens) = max_output_tokens {
+                    harness = harness.max_output_tokens(tokens);
+                }
+                if let Some(tokens) = context_window {
+                    harness = harness.context_window_tokens(tokens);
+                }
+                if let Some(cap) = spend_cap {
+                    harness = harness.spend_cap(cap);
+                }
+                Ok(Some(harness))
+            })
+        };
         let google_args = config.google.clone();
         let google = AntigravityHarness::new()
             .resolve_google(move || {
@@ -1360,7 +1445,7 @@ impl Host {
             .tool_environment(config.clients.tool_environment.clone())
             .direct_code_tools(config.direct_tools.clone());
         if !config.clients.subscriptions_only {
-            builder = builder.google(google.clone()).pi(pi);
+            builder = builder.google(google.clone()).pi(pi).freehand(freehand);
         }
         if !config.clients.mcp_servers.is_empty() {
             let mcp = config
@@ -1659,6 +1744,7 @@ fn register_family_extracts(facts: &nanocode::gates::GateFacts) {
         nanocode::HarnessFamily::Claude,
         nanocode::HarnessFamily::new(FAMILY),
         nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
+        nanocode::HarnessFamily::new(nanocode::freehand::FAMILY),
     ];
     for family in &families {
         if let Some(extract) = family_extract(family) {
@@ -1682,6 +1768,9 @@ fn family_extract(
         )),
         family if family.as_str() == nanocode::pi::FAMILY => Some(std::sync::Arc::new(
             nanocode::gates::PiExtract::new(Vec::new()),
+        )),
+        family if family.as_str() == nanocode::freehand::FAMILY => Some(std::sync::Arc::new(
+            nanocode::gates::FreehandExtract::new(Vec::new()),
         )),
         _ => None,
     }

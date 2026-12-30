@@ -3263,6 +3263,13 @@ impl App {
                         let family = self.model.family();
                         let model = match crate::host::follows_harness(route, &model, &family) {
                             true => crate::host::on_harness(&model, &family),
+                            false if family.as_str() == nanocode::freehand::FAMILY => {
+                                self.notice(
+                                    NoticeLevel::Error,
+                                    crate::host::harness_mismatch(route, &model, &family),
+                                );
+                                return;
+                            }
                             false => model,
                         };
                         let picker = models::thinking_picker(&model, route, self.thinking);
@@ -3838,6 +3845,13 @@ impl App {
                 let family = self.model.family();
                 let model = match crate::host::follows_harness(route, &model, &family) {
                     true => crate::host::on_harness(&model, &family),
+                    false if family.as_str() == nanocode::freehand::FAMILY => {
+                        self.notice(
+                            NoticeLevel::Error,
+                            crate::host::harness_mismatch(route, &model, &family),
+                        );
+                        return;
+                    }
                     false => model,
                 };
                 let thinking = if model.supports_thinking(self.thinking) {

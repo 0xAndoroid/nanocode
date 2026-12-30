@@ -89,12 +89,7 @@ pub(super) fn prepare<'a>(
                 if let Some(harness) = harness
                     && family(harness) != model.family()
                 {
-                    return Err(format!(
-                        "model {} does not belong to the {} harness",
-                        route.label(&model),
-                        family(harness)
-                    )
-                    .into());
+                    return Err(host::harness_mismatch(route, &model, &family(harness)).into());
                 }
                 (route, model)
             }
@@ -189,6 +184,7 @@ pub(super) fn prepare<'a>(
                 .map(u32::try_from)
                 .transpose()
                 .map_err(|error| format!("--max-output-tokens: {error}"))?,
+            spend_cap: host::spend_cap(args.spend_cap.as_deref(), &model)?,
             compact_instructions: args.compact_instructions,
             codex_direct: match args.codex_orchestration {
                 Some(cli::CodexOrchestrationArg::Direct) => true,

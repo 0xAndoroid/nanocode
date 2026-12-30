@@ -44,6 +44,8 @@ Frontier labs spend huge amounts of money tuning their models to their deployed 
 
 Nanocode ships native backends for Codex, Claude, Antigravity (Google's agent harness), and Pi, all sharing one durable runtime and tool layer. You can run each model the way its lab trained it, or swap in a minimal loop like Pi, and switch harnesses mid-thread as models evolve.
 
+[Freehand](https://github.com/microsoft/FreeHand) gives the model one bash tool, a transcript file it edits, and a meter. In the CLI it runs on Tempo models: `nc --harness freehand --model tempo/gpt-6.2-sol --spend-cap 5`. The cap stops the session before the step that would pass it.
+
 Below are our [Terminal Bench 4.1](https://github.com/nanocodexyz/nanocode-eval-results) results (`thinking: max`), generated and reproducible with [`nanoeval`](https://github.com/nanocodexyz/nanoeval). Nanocode matches or edges out each lab's official harness at comparable or lower cost per pass while staying durable end to end.
 
 <p align="center">
