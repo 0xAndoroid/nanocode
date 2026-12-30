@@ -102,6 +102,7 @@ impl ModelCheckpoint {
                 detail: "side question returned a non-generation response",
             });
         };
+        let billing_model = response.billing_model(model);
         let text = response
             .final_message
             .filter(|text| !text.trim().is_empty())
@@ -115,7 +116,11 @@ impl ModelCheckpoint {
             })?;
         let mut stats = RunStats::default();
         if let Some(usage) = &response.usage {
-            stats.usage.add(usage, model, service_tier.served(response.service_tier));
+            stats.usage.add(
+                usage,
+                billing_model,
+                service_tier.served(response.service_tier),
+            );
         }
         Ok(SideAnswer::new(text, Some(stats.turn_usage())))
     }

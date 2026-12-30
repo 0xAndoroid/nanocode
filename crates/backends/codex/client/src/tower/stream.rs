@@ -174,6 +174,15 @@ pub struct GenerationOutput {
 }
 
 impl GenerationOutput {
+    #[must_use]
+    pub fn billing_model(&self, requested: crate::Model) -> Option<crate::Model> {
+        match self.reported_model.as_deref().map(str::trim) {
+            None | Some("") => Some(requested),
+            Some(name) if name == requested.as_str() => Some(requested),
+            Some(name) => crate::Model::known(name),
+        }
+    }
+
     #[doc(hidden)]
     pub fn restore_derived_fields(&mut self) {
         self.code_calls = code_calls(&self.output_items);
@@ -953,14 +962,28 @@ fn optional<'a, T: Deserialize<'a>>(
 }
 
 fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, serde_json::Error> {
-    decode_wire_event_with_kind(raw, responses).map(|(_, decoded)| decoded)
+    decode_wire_event_with_kind(raw, responses, &mut None).map(|(_, decoded)| decoded)
 }
 
-fn decode_wire_event_with_kind(
-    raw: &str,
+fn decode_wire_event_with_kind<'a>(
+    raw: &'a str,
     responses: bool,
-) -> Result<(Cow<'_, str>, DecodedEvent<'_>), serde_json::Error> {
+    reported_model: &mut Option<String>,
+) -> Result<(Cow<'a, str>, DecodedEvent<'a>), serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        model: Option<String>,
+    }
     let event = serde_json::from_str::<WireEvent<'_>>(raw)?;
+    if !matches!(
+        event.kind.as_ref(),
+        "response.completed" | "response.incomplete"
+    ) && let Some(response) = event.response
+        && let Ok(Metadata { model: Some(model) }) = serde_json::from_str(response.get())
+        && !model.trim().is_empty()
+    {
+        *reported_model = Some(model);
+    }
     let decoded = match event.kind.as_ref() {
         "response.output_text.delta" | "response.refusal.delta" => {
             let delta = required_text(event.delta, "delta")?;
@@ -1197,6 +1220,7 @@ fn decode_received<'a>(
     started_ns: u64,
     timing: &mut StreamTiming,
     responses: bool,
+    reported_model: &mut Option<String>,
 ) -> Result<ReceivedEvent<'a>, ResponsesError> {
     let text = received.text.as_str();
     timing.pipeline.event_count = timing.pipeline.event_count.saturating_add(1);
@@ -1209,7 +1233,7 @@ fn decode_received<'a>(
         .event_bytes
         .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
     let raw = text.trim_matches([' ', '\t', '\n', '\r']);
-    let (kind, decoded) = match decode_wire_event_with_kind(raw, responses) {
+    let (kind, decoded) = match decode_wire_event_with_kind(raw, responses, reported_model) {
         Ok((kind, decoded)) => (Some(kind), Ok(decoded)),
         Err(source) if source.is_syntax() || source.is_eof() => {
             return Err(ResponsesError::InvalidJson(source));
@@ -1370,6 +1394,7 @@ where
     let mut assistant_texts = HashMap::<u32, (Option<MessagePhase>, String)>::new();
     let mut done_texts = HashMap::<u32, String>::new();
     let mut done_message = None::<DoneMessage>;
+    let mut reported_model = None;
     let mut open_text = None::<(u32, AssistantTextBlockEnd)>;
     let item_namespace = nanocode_platform::uuid_v4();
     let mut withheld_input = WithheldToolInput::since(nanocode_platform::now());
@@ -1412,7 +1437,13 @@ where
                 return Err(error.into());
             }
         };
-        let event = match decode_received(&received, started_ns, &mut timing, responses) {
+        let event = match decode_received(
+            &received,
+            started_ns,
+            &mut timing,
+            responses,
+            &mut reported_model,
+        ) {
             Ok(event) => event,
             Err(error) => {
                 flush_display_deltas(events, &mut timing)?;
@@ -1743,7 +1774,10 @@ where
                 let reported_service_tier = response.service_tier.map(Box::<str>::from);
                 let output = GenerationOutput {
                     id: response.id,
-                    reported_model: response.model,
+                    reported_model: response
+                        .model
+                        .filter(|model| !model.trim().is_empty())
+                        .or(reported_model),
                     status: response.status,
                     end_turn: response.end_turn,
                     final_message,
@@ -2035,7 +2069,7 @@ where
             .pipeline
             .receive_wait_duration_ns
             .saturating_add(started_ns.saturating_sub(wait_started_ns));
-        let event = decode_received(&received, started_ns, &mut timing, responses)?;
+        let event = decode_received(&received, started_ns, &mut timing, responses, &mut None)?;
         if !was_primed && let Some(kind) = event.kind.as_deref() {
             progress.observe(kind);
             progress.check()?;

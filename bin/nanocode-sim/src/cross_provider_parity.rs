@@ -3494,6 +3494,11 @@ async fn codex_pricing_turn(
     tier: nanocode::ServiceTier,
     served: Option<&str>,
 ) -> Result<nanocode::TurnUsage, String> {
+    let requested = if model == "gpt-6-luna" && served.is_none() {
+        "gpt-6.2-sol"
+    } else {
+        model
+    };
     let usage = json!({ "input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100 });
     let item = json!({
         "id": "msg_price", "type": "message", "role": "assistant",
@@ -3523,7 +3528,7 @@ async fn codex_pricing_turn(
         .raw_api_events(false)
         .host_transport(ScriptedCodexHostTransport(sender))
         .transport(ResponsesTransport::Https)
-        .model(model.parse::<Model>().map_err(|error| error.to_string())?)
+        .model(requested.parse::<Model>()?)
         .build()
         .map_err(|error| error.to_string())?;
     let store = nanocode::session_store(SimSql::open(seed, clock).store())
@@ -3537,7 +3542,7 @@ async fn codex_pricing_turn(
         .map_err(|error| error.to_string())?;
     let (agent, mut events) = runtime
         .spawn()
-        .harness_model(ModelSelection::new(HarnessFamily::Codex, model))
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, requested))
         .build()
         .await
         .map_err(|error| error.to_string())?;

@@ -103,6 +103,8 @@ pub(super) struct ModelCallStarted<'a> {
 pub(super) struct ModelCallCompleted<'a> {
     pub(super) call_index: u32,
     pub(super) model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reported_model: Option<&'a str>,
     pub(super) response_id: &'a str,
     pub(super) attempt: u32,
     pub(super) connection_generation: u32,

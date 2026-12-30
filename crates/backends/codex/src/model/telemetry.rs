@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::client::{
     __private::ModelConfig,
     Thinking,
-    pricing::{EstimatedUsdCost, ServiceTier, estimate_for_model, try_estimate_for_model},
+    pricing::{EstimatedUsdCost, ServiceTier, estimate_for_model, estimate_response},
     responses::Usage,
     tower::{ResponsePipelineStats, ResponseTiming},
     transport::TransportStatsDelta,
@@ -339,7 +339,7 @@ impl UsageTotals {
     pub(super) fn add(
         &mut self,
         usage: &Usage,
-        model: crate::client::Model,
+        model: impl Into<Option<crate::client::Model>>,
         service_tier: ServiceTier,
     ) -> UsageCost {
         self.input_tokens += usage.input_tokens;
@@ -357,7 +357,9 @@ impl UsageTotals {
             .as_ref()
             .map_or(0, |details| details.reasoning_tokens);
         self.total_tokens += usage.total_tokens;
-        let estimate = try_estimate_for_model(usage, model, service_tier).or_else(|| {
+        let model = model.into();
+        let estimate = estimate_response(usage, model, service_tier).or_else(|| {
+            let model = model?;
             crate::sim::mutated(crate::sim::Mutation::UnpricedAsZero)
                 .then(|| estimate_for_model(usage, model, service_tier))
         });

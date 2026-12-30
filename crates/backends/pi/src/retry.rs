@@ -19,6 +19,16 @@ const RETRY_BASE_MS: u64 = 500;
 const RETRY_CAP_MS: u64 = 30_000;
 const MAX_DIAGNOSTIC_CHARS: usize = 500;
 
+pub(crate) fn capture_model(report: &mut Option<String>, model: &Value) {
+    if let Some(name) = model
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        *report = Some(name.to_owned());
+    }
+}
+
 #[derive(Default)]
 struct TextBlock {
     closed: Vec<String>,
@@ -160,7 +170,7 @@ impl<'a> Call<'a> {
         let duration = nanocode_platform::elapsed(started);
         let mut payload = json!({
             "call_index": self.index,
-            "model": response.reported_model.as_deref().unwrap_or(self.model),
+            "model": self.model,
             "attempt": self.attempt(),
             "connection_generation": 0,
             "status": response.stop_reason.as_deref().unwrap_or("unknown"),

@@ -240,11 +240,11 @@ pub fn wire_headers(mut headers: HeaderMap, hedge: bool) -> Result<HeaderMap, Cl
 pub fn stream_response(
     mut response: HttpResponse,
     credentials: Vec<String>,
-    fallback_model: String,
+    _fallback_model: String,
 ) -> Result<ClaudeStream, ClaudeError> {
     let events = response.take_events();
     let sse = SseState::new(response.bytes_stream(), credentials, events);
-    let state = OpenAiStream::new(sse, fallback_model);
+    let state = OpenAiStream::new(sse);
     Ok(Box::pin(stream::unfold(Some(state), poll_openai_stream)))
 }
 
@@ -930,7 +930,6 @@ fn translate_tool_choice(choice: Option<&Value>) -> Option<Value> {
 
 struct OpenAiStream {
     sse: SseState,
-    fallback_model: String,
     response_id: String,
     response_model: String,
     started: bool,
@@ -954,11 +953,10 @@ struct OpenAiStream {
 }
 
 impl OpenAiStream {
-    fn new(sse: SseState, fallback_model: String) -> Self {
+    const fn new(sse: SseState) -> Self {
         Self {
             sse,
-            response_model: fallback_model.clone(),
-            fallback_model,
+            response_model: String::new(),
             response_id: String::new(),
             started: false,
             finished: false,
@@ -1007,7 +1005,7 @@ impl OpenAiStream {
         {
             id.clone_into(&mut self.response_id);
         }
-        if let Some(model) = resp.get("model").and_then(Value::as_str)
+        if let Some(model) = resp.get("model").and_then(Value::as_str).map(str::trim)
             && !model.is_empty()
         {
             model.clone_into(&mut self.response_model);
@@ -1019,11 +1017,7 @@ impl OpenAiStream {
             return;
         }
         self.started = true;
-        let model = if self.response_model.is_empty() {
-            self.fallback_model.clone()
-        } else {
-            self.response_model.clone()
-        };
+        let model = self.response_model.clone();
         self.pending.push_back(Ok(StreamEvent::MessageStart {
             message: MessageResponse {
                 id: self.response_id.clone(),
@@ -1173,11 +1167,9 @@ impl OpenAiStream {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        self.update_response_meta(event.get("response"));
         match kind {
-            "response.created" => {
-                self.update_response_meta(event.get("response"));
-                self.ensure_started();
-            }
+            "response.created" => self.ensure_started(),
             "response.reasoning_summary_text.delta"
             | "response.reasoning_summary.delta"
             | "response.reasoning_text.delta" => {
@@ -1403,7 +1395,6 @@ impl OpenAiStream {
 
     fn handle_completed(&mut self, event: &Value) -> Result<(), ClaudeError> {
         let resp = event.get("response");
-        self.update_response_meta(resp);
         self.ensure_started();
         self.reconcile_completed_output(resp)?;
         self.close_all_open_blocks();
@@ -1426,6 +1417,7 @@ impl OpenAiStream {
                 stop_reason: Some(stop_reason),
                 stop_details: None,
                 container: None,
+                model: (!self.response_model.is_empty()).then(|| self.response_model.clone()),
             },
             usage,
         }));
@@ -1539,15 +1531,17 @@ mod tests {
         assert_eq!(body["text"]["verbosity"], "low");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn stream_response_accepts_non_sse_content_type_header() {
         let sse = concat!(
             "event: response.created\n",
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+            "data: {\"type\":\"response.in_progress\",\"response\":{\"model\":\"late\"}}\n\n",
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"   \",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
         );
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1559,9 +1553,16 @@ mod tests {
             headers,
             Box::pin(stream::iter([Ok(sse.as_bytes().to_vec())])),
         );
-        let stream = stream_response(response, Vec::new(), "gpt-6.2-sol".to_owned())
+        let mut stream = stream_response(response, Vec::new(), "gpt-6.2-sol".to_owned())
             .expect("stream_response should not reject non-SSE content-type header");
-        drop(stream);
+        let message = nanocode_executor::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let first = stream.next().await.unwrap().unwrap();
+                crate::collect_stream(first, stream).await.unwrap()
+            });
+        assert_eq!(message.model, "late");
     }
 
     #[test]

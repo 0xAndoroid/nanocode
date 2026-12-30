@@ -197,7 +197,7 @@ pub struct AntigravityFold {
     template: Option<PinnedTemplate>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct Counters {
     pub(crate) step: u64,
     pub(crate) calls: u64,
@@ -213,6 +213,8 @@ pub(crate) struct Counters {
     pub(crate) usage: crate::driver::Usage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) call_cost: Option<nanocode_agent_core::UsdAmount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reported_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) instruction_revision: Option<u64>,
 }
@@ -524,7 +526,9 @@ impl DurableFold for AntigravityFold {
 
 impl AntigravityFold {
     pub(crate) fn context_step(&self) -> u8 {
-        self.counters.map_or(0, |counters| counters.context_step)
+        self.counters
+            .as_ref()
+            .map_or(0, |counters| counters.context_step)
     }
 
     pub(crate) fn contents(&self) -> &[Content] {
@@ -623,7 +627,7 @@ impl AntigravityFold {
         Resumed {
             contents,
             round,
-            counters: self.counters,
+            counters: self.counters.clone(),
             steers: self
                 .steers
                 .iter()
@@ -723,6 +727,7 @@ impl AntigravityFold {
                 .unwrap_or(!checkpoint.contents.is_empty()),
             usage: crate::driver::Usage::default(),
             call_cost: None,
+            reported_model: None,
             instruction_revision: None,
         });
         self.template = checkpoint.pinned_template;
@@ -976,10 +981,10 @@ impl AntigravityFold {
         self.settled.clear();
         self.raw.clear();
         if let Some(counters) = summary.counters {
-            self.counters = Some(counters);
             if let Some(revision) = counters.instruction_revision {
                 self.instruction_revision = Some(revision);
             }
+            self.counters = Some(counters);
         }
         if let Some(counters) = &mut self.counters {
             counters.context_step = 0;
@@ -1065,14 +1070,11 @@ impl AntigravityFold {
         self.contents.push(Content::model(reply.parts));
         self.answered = Some((out.turn.clone(), reply.call));
         self.open = Some(out.turn.clone());
-        if reply.counters.is_some() {
-            self.counters = reply.counters;
-            if let Some(revision) = reply
-                .counters
-                .and_then(|counters| counters.instruction_revision)
-            {
+        if let Some(counters) = reply.counters {
+            if let Some(revision) = counters.instruction_revision {
                 self.instruction_revision = Some(revision);
             }
+            self.counters = Some(counters);
         }
         self.settled.clear();
         if !calls.is_empty() {

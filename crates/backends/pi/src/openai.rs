@@ -646,7 +646,7 @@ pub(crate) async fn stream(
                 content: Vec::new(),
                 usage: state.usage,
                 stop_reason: Some("refusal".to_owned()),
-                reported_model: None,
+                reported_model: state.reported_model,
                 provider: Some(crate::types::ProviderKind::OpenAi),
             });
         }
@@ -730,6 +730,7 @@ impl StreamAccumulator {
             "response.completed" | "response.done" | "response.incomplete"
         );
         let response = &value["response"];
+        crate::retry::capture_model(&mut self.reported_model, &response["model"]);
         let failed = matches!(kind, "error" | "response.failed")
             || !value["error"].is_null()
             || !response["error"].is_null();
@@ -988,9 +989,6 @@ impl StreamAccumulator {
         resp: &Value,
         events: &AgentEventPublisher,
     ) -> std::result::Result<(), Problem> {
-        if let Some(model) = resp.get("model").and_then(Value::as_str) {
-            self.reported_model = Some(model.to_owned());
-        }
         let details = &resp["incomplete_details"];
         if !details.is_null() && details["reason"] != "max_output_tokens" {
             return Err(Problem::new(Cause::Invalid));
@@ -1320,6 +1318,34 @@ mod tests {
     }
 
     #[test]
+    fn refusal_completion_keeps_the_provider_model_from_usage() -> Result<()> {
+        let (publisher, _receiver) = AgentEventPublisher::channel("test");
+        for (later, expected) in [
+            (None, "early"),
+            (Some("  "), "early"),
+            (Some("late"), "late"),
+        ] {
+            let mut state = StreamAccumulator::default();
+            let mut call = Call::new(0, &publisher, "test", "disabled", "none");
+            for frame in [
+                json!({"type":"response.created","response":{"model":"early"}}),
+                json!({"type":"response.refusal.done","refusal":"declined"}),
+            ] {
+                state.handle_sse(&frame.to_string(), &mut call)?;
+            }
+            assert_eq!(state.reported_model.as_deref(), Some("early"));
+            let end = json!({"type":"response.incomplete","response":{
+                "model":later,"incomplete_details":{"reason":"content_filter"},
+                "usage":{"input_tokens":37,"output_tokens":10}
+            }});
+            state.handle_sse(&end.to_string(), &mut call)?;
+            assert_eq!(state.reported_model.as_deref(), Some(expected));
+            assert_eq!(state.usage.input_tokens, 37);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refusal_events_block_otherwise_completed_calls() {
         let event = done(&call(), 0);
         let end = completed(json!([call()]));
@@ -1348,7 +1374,10 @@ mod tests {
         let mut end = json!({"type":"response.incomplete","response":{
             "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
             "output":[partial]}});
-        let response = parse(&[&event, &end])?;
+        let early = json!({"type":"response.created","response":{"model":"early"}});
+        end["response"]["model"] = json!("  ");
+        let response = parse(&[&early, &event, &end])?;
+        assert_eq!(response.reported_model.as_deref(), Some("early"));
         assert_eq!(response.text(), "prelude");
         assert_eq!(response.stop_reason.as_deref(), Some("incomplete"));
         end["response"]["incomplete_details"]["reason"] = json!("content_filter");

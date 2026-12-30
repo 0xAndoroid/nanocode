@@ -111,16 +111,17 @@ impl Spent {
         }
     }
 
-    fn reply(&self, usage: nanocode_backend_antigravity_client::Usage, priority: bool) {
+    fn reply(&self, requested: &str, reply: &Reply, priority: bool) {
         self.sending.store(false, Ordering::Release);
-        if usage == nanocode_backend_antigravity_client::Usage::default() {
+        if reply.usage == nanocode_backend_antigravity_client::Usage::default() {
             self.unreported.store(true, Ordering::Release);
         }
-        self.usage.update(|total| total.add(usage, priority));
+        self.usage
+            .update(|total| total.add(requested, reply, priority));
     }
 
     pub(crate) fn total(&self, model: &str) -> SummaryUsage {
-        let usage = reported(model, *self.usage.get());
+        let usage = reported(model, &self.usage.get());
         let unreported =
             self.sending.load(Ordering::Acquire) || self.unreported.load(Ordering::Acquire);
         match unreported && !crate::sim::mutated(crate::sim::Mutation::UnreportedSpendExact) {
@@ -560,9 +561,57 @@ fn model_call_span(
     )
 }
 
+fn reply_model<'a>(requested: &'a str, reply: &'a Reply) -> &'a str {
+    reply
+        .model_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(requested)
+}
+
 impl crate::driver::Usage {
-    fn add(&mut self, usage: nanocode_backend_antigravity_client::Usage, priority: bool) {
+    fn estimate(&self, requested: &str) -> Option<nanocode_agent_core::EstimatedUsdCost> {
+        match &self.charge {
+            Some(crate::driver::Charge::Estimated(cost)) => Some(cost.clone()),
+            Some(crate::driver::Charge::Unpriced) => None,
+            None => GeminiTokens {
+                input_tokens: self.input,
+                cached_input_tokens: self.cached,
+                output_tokens: self.output,
+            }
+            .estimate_with_priority(requested, self.priority.unwrap_or_default()),
+        }
+    }
+
+    fn add(&mut self, requested: &str, reply: &Reply, priority: bool) {
+        use crate::driver::Charge;
+        let model = reply_model(requested, reply);
+        let usage = reply.usage;
         let output = usage.candidates_token_count + usage.thoughts_token_count;
+        if (self.charge.is_some() || model != requested) && usage != Default::default() {
+            let tokens = GeminiTokens {
+                input_tokens: usage.prompt_token_count,
+                cached_input_tokens: usage.cached_content_token_count,
+                output_tokens: output,
+            };
+            let premium = if priority {
+                tokens
+            } else {
+                GeminiTokens::default()
+            };
+            let cost = tokens
+                .estimate_with_priority(model, premium)
+                .and_then(|cost| {
+                    if self.input == 0 && self.output == 0 && self.total == 0 {
+                        Some(cost)
+                    } else {
+                        self.estimate(requested)
+                            .map(|prior| prior.saturating_add(cost))
+                    }
+                });
+            self.charge = Some(cost.map_or(Charge::Unpriced, Charge::Estimated));
+        }
         self.input += usage.prompt_token_count;
         self.cached += usage.cached_content_token_count;
         self.output += output;
@@ -579,8 +628,8 @@ impl crate::driver::Usage {
 
 fn reply_usage(model: &str, reply: &Reply, priority: bool) -> TurnUsage {
     let mut usage = crate::driver::Usage::default();
-    usage.add(reply.usage, priority);
-    reported(model, usage)
+    usage.add(model, reply, priority);
+    reported(model, &usage)
 }
 
 fn event_usage(usage: &nanocode_backend_antigravity_client::Usage) -> Value {
@@ -597,14 +646,8 @@ fn event_usage(usage: &nanocode_backend_antigravity_client::Usage) -> Value {
     })
 }
 
-fn call_billing(
-    model: &str,
-    usage: nanocode_backend_antigravity_client::Usage,
-    priority: bool,
-) -> ModelCallBilling {
-    let mut call = crate::driver::Usage::default();
-    call.add(usage, priority);
-    let totals = reported(model, call);
+fn call_billing(model: &str, reply: &Reply, priority: bool) -> ModelCallBilling {
+    let totals = reply_usage(model, reply, priority);
     let cost = match totals.estimated_cost() {
         Some(estimate) => ModelCallCost::EstimatedFromUsage(estimate.amount().nano_usd()),
         None if totals.cost_status() == CostStatus::UsageNotReported => {
@@ -622,17 +665,10 @@ fn call_billing(
     }
 }
 
-pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
+fn reported(model: &str, usage: &crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
-        .then(|| {
-            GeminiTokens {
-                input_tokens: usage.input,
-                cached_input_tokens: usage.cached,
-                output_tokens: usage.output,
-            }
-            .estimate_with_priority(model, usage.priority.unwrap_or_default())
-        })
+        .then(|| usage.estimate(model))
         .flatten();
     let cost_status = match (has_usage, estimated_cost.is_some()) {
         (false, _) => CostStatus::UsageNotReported,
@@ -1037,7 +1073,7 @@ impl Inner {
             "call_index": call,
             "model_call_index": call,
             "model": profile.model,
-            "billing": call_billing(&profile.model, usage, priority),
+            "billing": call_billing(&profile.model, &reply, priority),
             "attempt": reported_attempt,
             "connection_generation": 0,
             "status": finish_status,
@@ -1076,9 +1112,9 @@ impl Inner {
         if published {
             emit(events, AgentEventKind::ModelCallCompleted, completed);
         }
-        self.log_usage(call, &profile.model, usage);
+        self.log_usage(call, reply_model(&profile.model, &reply), usage);
         if let RequestKind::Summary { spent, .. } = kind {
-            spent.reply(usage, priority);
+            spent.reply(&profile.model, &reply, priority);
         }
         Ok(RequestOutcome::Reply(
             reply,
@@ -1583,7 +1619,7 @@ impl Inner {
             request_id: Some(id.to_owned()),
             turn_id: Some(id.to_owned()),
             final_message: state.progress.message.clone(),
-            usage: Some(reported(&model, state.progress.usage)),
+            usage: Some(reported(&model, &state.progress.usage)),
             boundary: None,
         })
     }
@@ -1875,6 +1911,7 @@ impl Inner {
             Reply {
                 parts,
                 usage,
+                model_version: output["reported_model"].as_str().map(str::to_owned),
                 ..Reply::default()
             },
             priority,
@@ -1999,7 +2036,17 @@ impl Inner {
         state.calls += 1;
         state.progress.calls = index;
         let output_tokens = reply.usage.candidates_token_count + reply.usage.thoughts_token_count;
-        state.progress.usage.add(reply.usage, priority);
+        let requested = self.profile.get();
+        state.progress.usage.add(&requested.model, &reply, priority);
+        let call_cost = (self.fast_mode()
+            || priority
+            || reply_model(&requested.model, &reply) != requested.model)
+            .then(|| {
+                reply_usage(&requested.model, &reply, priority)
+                    .estimated_cost()
+                    .map(|cost| cost.amount())
+            })
+            .flatten();
         state.prompt_tokens = reply.usage.prompt_token_count;
         state.step += 1;
         let parts = normalize(reply.parts, self.profile.get().skip_signature);
@@ -2027,25 +2074,9 @@ impl Inner {
         }
         if !recorded {
             let ids = crate::record::call_ids(&turn.id, call_index, &parts);
-            let call_cost = if self.fast_mode() || priority {
-                let tokens = GeminiTokens {
-                    input_tokens: reply.usage.prompt_token_count,
-                    cached_input_tokens: reply.usage.cached_content_token_count,
-                    output_tokens,
-                };
-                let premium = if priority {
-                    tokens
-                } else {
-                    GeminiTokens::default()
-                };
-                tokens
-                    .estimate_with_priority(self.config.model.as_str(), premium)
-                    .map(|cost| cost.amount())
-            } else {
-                None
-            };
             let counters = crate::fold::Counters {
                 call_cost,
+                reported_model: reply.model_version.clone(),
                 step: state.step,
                 calls: state.calls,
                 executions: state.executions,
@@ -2053,7 +2084,7 @@ impl Inner {
                 prompt_tokens: state.prompt_tokens,
                 context_step: state.context_step,
                 settings_sent: state.settings_sent,
-                usage: state.progress.usage,
+                usage: state.progress.usage.clone(),
                 instruction_revision: state.progress.instruction_revision,
             };
             self.fact_model(
@@ -2069,6 +2100,9 @@ impl Inner {
             .await?;
         }
         let mut output = json!({"parts": parts, "usage": reply.usage});
+        if let Some(model) = reply.model_version {
+            output["reported_model"] = Value::String(model);
+        }
         if priority {
             output["priority"] = Value::Bool(true);
         }

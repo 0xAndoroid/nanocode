@@ -688,6 +688,10 @@ impl StreamAccumulator {
         let Some(kind) = value.get("type").and_then(Value::as_str) else {
             return Ok(());
         };
+        crate::retry::capture_model(&mut self.reported_model, &value["message"]["model"]);
+        if kind == "message_delta" {
+            crate::retry::capture_model(&mut self.reported_model, &value["delta"]["model"]);
+        }
         if let Some(index) = self.open_text
             && (matches!(kind, "content_block_start" | "message_stop")
                 || (kind == "message_delta" && value["delta"]["stop_reason"].is_string())
@@ -698,28 +702,23 @@ impl StreamAccumulator {
         }
         match kind {
             "message_start" => {
-                if let Some(message) = value.get("message") {
-                    if let Some(model) = message.get("model").and_then(Value::as_str) {
-                        self.reported_model = Some(model.to_owned());
-                    }
-                    if let Some(u) = message.get("usage") {
-                        self.usage.input_tokens = u
-                            .get("input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(self.usage.input_tokens);
-                        self.usage.cached_input_tokens = u
-                            .get("cache_read_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(self.usage.cached_input_tokens);
-                        self.usage.cache_write_input_tokens = u
-                            .get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(self.usage.cache_write_input_tokens);
-                        self.usage.output_tokens = u
-                            .get("output_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(self.usage.output_tokens);
-                    }
+                if let Some(u) = value.pointer("/message/usage") {
+                    self.usage.input_tokens = u
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.input_tokens);
+                    self.usage.cached_input_tokens = u
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.cached_input_tokens);
+                    self.usage.cache_write_input_tokens = u
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.cache_write_input_tokens);
+                    self.usage.output_tokens = u
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.output_tokens);
                 }
             }
             "content_block_start" => {

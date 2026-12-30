@@ -69,7 +69,13 @@ impl Pinned {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Charge {
+    Estimated(nanocode_agent_core::EstimatedUsdCost),
+    Unpriced,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Usage {
     pub(crate) input: u64,
     pub(crate) cached: u64,
@@ -78,6 +84,8 @@ pub(crate) struct Usage {
     pub(crate) total: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) priority: Option<nanocode_agent_core::GeminiTokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) charge: Option<Charge>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

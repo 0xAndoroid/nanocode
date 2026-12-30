@@ -2570,6 +2570,7 @@ impl Usage {
 pub struct MessageResponse {
     pub id: String,
     pub role: Role,
+    #[serde(default)]
     pub model: String,
     pub content: Vec<ContentBlock>,
     #[serde(default)]
@@ -2836,6 +2837,8 @@ pub struct MessageChange {
     pub stop_details: Option<Value>,
     #[serde(default)]
     pub container: Option<Value>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -6505,6 +6508,9 @@ impl MessageAccumulator {
                 self.completed.insert(index, block.sealed());
             }
             StreamEvent::MessageDelta { delta, usage } => {
+                if let Some(model) = delta.model.filter(|name| !name.trim().is_empty()) {
+                    self.message.model = model;
+                }
                 if let Some(container) = delta.container {
                     self.message.container = Some(container);
                 }

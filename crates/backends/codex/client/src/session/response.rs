@@ -561,6 +561,7 @@ where
         ));
     };
 
+    let billing_model = response.billing_model(session.model);
     candidate
         .complete_generation(
             request_history,
@@ -582,12 +583,11 @@ where
         .final_message
         .unwrap_or_else(|| output_text(&output))
         .into();
-    let (estimated_cost, cost_status) =
-        estimate_cost(
-            response.usage.as_ref(),
-            session.model,
-            session.service_tier.served(response.service_tier),
-        );
+    let (estimated_cost, cost_status) = estimate_cost(
+        response.usage.as_ref(),
+        billing_model,
+        session.service_tier.served(response.service_tier),
+    );
     let completed = CompletedResponse {
         output,
         output_text,
@@ -893,7 +893,7 @@ fn finish_response_span(
 
 pub(super) fn estimate_cost(
     usage: Option<&Usage>,
-    model: crate::client::Model,
+    model: impl Into<Option<crate::client::Model>>,
     service_tier: ServiceTier,
 ) -> (
     Option<crate::client::EstimatedUsdCost>,
@@ -904,7 +904,7 @@ pub(super) fn estimate_cost(
     let Some(usage) = usage else {
         return (None, CostStatus::UsageNotReported);
     };
-    let Some(cost) = crate::client::pricing::try_estimate_for_model(usage, model, service_tier)
+    let Some(cost) = crate::client::pricing::estimate_response(usage, model.into(), service_tier)
     else {
         return (None, CostStatus::Unpriced);
     };

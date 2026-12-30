@@ -981,6 +981,7 @@ fn check_claude_truncated_thinking() -> Result<(), String> {
             stop_reason: Some(StopReason::MaxTokens),
             stop_details: None,
             container: None,
+            model: None,
         },
         usage: UsageDelta::default(),
     })

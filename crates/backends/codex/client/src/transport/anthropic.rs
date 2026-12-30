@@ -1289,7 +1289,6 @@ pub(crate) async fn send(
         }
         let stream = AnthropicStream::new(
             AnthropicBody::Layered(body),
-            translated.model,
             translated.freeform_names,
             translated.call_id_map,
             translated.compact,
@@ -1315,7 +1314,6 @@ pub(crate) async fn send(
     }
     let stream = AnthropicStream::new(
         AnthropicBody::Reqwest(response),
-        translated.model,
         translated.freeform_names,
         translated.call_id_map,
         translated.compact,
@@ -1357,7 +1355,6 @@ pub(crate) async fn send_host(
         .map_err(anthropic_host_error)?;
     let stream = AnthropicStream::new(
         AnthropicBody::Host(response.body),
-        translated.model,
         translated.freeform_names,
         translated.call_id_map,
         translated.compact,
@@ -1464,7 +1461,7 @@ pub(crate) struct AnthropicStream {
     idle: super::idle::IdleTimer,
     queue: VecDeque<String>,
     response_id: String,
-    model: String,
+    model: Option<String>,
     freeform_names: HashSet<String>,
     call_id_map: HashMap<String, String>,
     compact: bool,
@@ -1483,7 +1480,6 @@ pub(crate) struct AnthropicStream {
 impl AnthropicStream {
     fn new(
         body: AnthropicBody,
-        model: String,
         freeform_names: HashSet<String>,
         call_id_map: HashMap<String, String>,
         compact: bool,
@@ -1494,7 +1490,7 @@ impl AnthropicStream {
             idle: super::idle::IdleTimer::default(),
             queue: VecDeque::new(),
             response_id: new_id("resp"),
-            model,
+            model: None,
             freeform_names,
             call_id_map,
             compact,
@@ -1612,13 +1608,7 @@ impl AnthropicStream {
             {
                 self.response_id = id.to_owned();
             }
-            if let Some(model) = message
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|model| !model.trim().is_empty())
-            {
-                self.model = model.to_owned();
-            }
+            self.read_model(message);
             if let Some(usage) = message.get("usage") {
                 self.record_usage(usage);
             }
@@ -2132,7 +2122,18 @@ impl AnthropicStream {
         }
     }
 
+    fn read_model(&mut self, message: &Value) {
+        if let Some(model) = message["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            self.model = Some(model.to_owned());
+        }
+    }
+
     fn on_message_delta(&mut self, event: &Value) {
+        self.read_model(&event["delta"]);
         if let Some(reason) = event
             .get("delta")
             .and_then(|delta| delta.get("stop_reason"))
@@ -2462,7 +2463,6 @@ mod pareto_anthropic_tests {
     fn pause_turn_stop_reason_emits_non_terminal_completed_event() {
         let mut stream = AnthropicStream::new(
             AnthropicBody::Layered(Box::pin(nanocode_sync::stream::empty())),
-            "claude-opus-5-5".to_owned(),
             HashSet::new(),
             HashMap::new(),
             false,
@@ -2477,6 +2477,7 @@ mod pareto_anthropic_tests {
         while let Some(item) = stream.try_next_text() {
             let v: Value = serde_json::from_str(&item.text).unwrap();
             if v["type"] == "response.completed" {
+                assert!(v["response"]["model"].is_null());
                 assert_eq!(
                     v["response"]["end_turn"], false,
                     "pause_turn must keep turn active"

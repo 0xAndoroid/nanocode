@@ -129,6 +129,8 @@ pub(crate) struct RecordedResponse<R> {
     #[serde(flatten)]
     pub(crate) response: R,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) calibration_tokens: Option<u64>,
 }
 
@@ -846,6 +848,7 @@ impl DurableFold for PiFold {
                 }
                 let RecordedResponse {
                     response,
+                    model,
                     calibration_tokens,
                 }: RecordedResponse<PiModelResponse> = serde_json::from_str(out.response.get())
                     .map_err(|error| FoldError::Decode {
@@ -880,7 +883,7 @@ impl DurableFold for PiFold {
                 } else if !has_visible {
                     self.tail_stop = None;
                 }
-                let estimated_model = response.reported_model.clone();
+                let estimated_model = response.reported_model.or(model);
                 if crate::driver::keep_assistant(
                     &response.content,
                     provider,
@@ -889,7 +892,7 @@ impl DurableFold for PiFold {
                 ) {
                     self.messages.push(PiMessage::Assistant {
                         content: response.content,
-                        model: response.reported_model,
+                        model: estimated_model.clone(),
                         provider,
                     });
                     self.answered_calls.clear();

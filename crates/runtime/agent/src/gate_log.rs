@@ -1450,11 +1450,7 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
             .and_then(Json::as_u64)
             .filter(|tokens| *tokens > 0 || usage.get("output_tokens_details").is_some())
             .map(|reasoning_tokens| OutputTokensDetails { reasoning_tokens });
-        let model = obj
-            .get("model")
-            .or_else(|| obj.get("reported_model"))
-            .and_then(Json::as_str)
-            .map(str::to_owned);
+        let model = model_name(obj).map(str::to_owned);
         let stop = obj
             .get("stop_reason")
             .or_else(|| obj.get("status"))
@@ -1507,7 +1503,7 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
                 output_tokens_details: None,
                 total_tokens: input.saturating_add(total_output),
             },
-            model: None,
+            model: counters.as_object().and_then(model_name).map(str::to_owned),
             stop_reason: None,
         };
     }
@@ -1538,13 +1534,18 @@ fn extract_backend_decision_model(raw: &RawValue) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+fn model_name(obj: &Map<String, Json>) -> Option<&str> {
+    ["reported_model", "model"].into_iter().find_map(|field| {
+        obj.get(field)
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    })
+}
+
 fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) -> Option<UsdAmount> {
     let obj: Json = serde_json::from_str(response.get()).ok()?;
-    let model_str = obj
-        .get("model")
-        .or_else(|| obj.get("reported_model"))
-        .and_then(Json::as_str)
-        .or(fallback_model);
+    let model_str = model_name(obj.as_object()?).or(fallback_model);
 
     if let Some(usage) = obj.get("usage") {
         if let Some(cost) = usage
@@ -1707,7 +1708,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             return serde_json::from_value(cost.clone()).ok();
         }
         let usage = counters.get("usage")?;
-        let model_str = model_str?;
+        let model_str = model_name(counters.as_object()?).or(model_str)?;
         let input = usage.get("input").and_then(Json::as_u64).unwrap_or(0);
         let cached = usage.get("cached").and_then(Json::as_u64).unwrap_or(0);
         let output = usage.get("output").and_then(Json::as_u64).unwrap_or(0);

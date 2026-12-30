@@ -2470,9 +2470,6 @@ impl Inner {
             let model_duration_ns =
                 u64::try_from(nanocode_platform::elapsed(model_started).as_nanos())
                     .unwrap_or(u64::MAX);
-            if response.reported_model.is_none() {
-                response.reported_model = Some(self.model_name().to_owned());
-            }
             if response.provider.is_none() {
                 response.provider = Some(provider);
             }
@@ -2489,6 +2486,10 @@ impl Inner {
                 has_visible_content,
                 is_output_truncated,
             );
+            let model = response
+                .reported_model
+                .as_deref()
+                .unwrap_or_else(|| self.model_name());
             let reported_context = response.usage.context_tokens();
             let calibration_tokens = (reported_context > 0).then(|| {
                 let history = if crate::sim::mutated(crate::sim::Mutation::CalibrateWithNotice) {
@@ -2497,7 +2498,7 @@ impl Inner {
                     Arc::clone(&request_history)
                 };
                 crate::types::estimate_tokens(
-                    Some(self.model_name()),
+                    Some(model),
                     history.messages(),
                     if keep { &response.content } else { &[] },
                 )
@@ -2505,6 +2506,10 @@ impl Inner {
             let model_out_seq = if self.config.fact_log.is_some() {
                 let recorded = crate::fold::RecordedResponse {
                     response: &response,
+                    model: response
+                        .reported_model
+                        .is_none()
+                        .then(|| self.model_name().to_owned()),
                     calibration_tokens,
                 };
                 let raw = serde_json::value::to_raw_value(&recorded)
@@ -2523,7 +2528,7 @@ impl Inner {
             } else {
                 let assistant = keep.then(|| PiMessage::Assistant {
                     content: response.content.clone(),
-                    model: response.reported_model.clone(),
+                    model: Some(model.to_owned()),
                     provider: Some(provider),
                 });
                 self.local_update(move |local| {

@@ -304,6 +304,7 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
             })?);
         }
         let counted = seed.counters.and_then(counted);
+        let has_counters = counted.is_some();
         if let Some(counters) = counted {
             let reply = crate::fold::Reply {
                 call: 0,
@@ -325,11 +326,11 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         if !seed.requests.is_empty() {
             facts.push(decided(AntigravityDecision::Requests(seed.requests))?);
         }
-        if !seed.contents.is_empty() || counted.is_some() {
+        if !seed.contents.is_empty() || has_counters {
             facts.push(decided(AntigravityDecision::Splice {
                 context_step: None,
                 from: 0,
-                to: u32::from(counted.is_some()),
+                to: u32::from(has_counters),
                 contents: seed.contents,
             })?);
         }
@@ -441,7 +442,7 @@ fn unfinished_facts(
     let counters = inflight
         .counters
         .map(|counters| crate::fold::Counters {
-            usage: progress.usage,
+            usage: progress.usage.clone(),
             instruction_revision: progress.instruction_revision,
             ..counters
         })

@@ -27,14 +27,20 @@ enum ReplyPlan {
 }
 
 fn model_response_version(parts: Vec<Value>, model_version: Option<&str>) -> Response {
-    let mut chunk = json!({
+    let start = json!({"modelVersion": model_version});
+    let end = json!({
         "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
         "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        "modelVersion": "  "
     });
-    if let Some(version) = model_version {
-        chunk["modelVersion"] = Value::String(version.to_owned());
-    }
-    chunk_response(chunk, true)
+    let body = format!("data: {start}\n\ndata: {end}\n\n");
+    Response::new(
+        StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(body.into_bytes()) },
+        )),
+    )
 }
 
 struct TelemetrySender {
@@ -334,6 +340,12 @@ async fn run_live_turn(
     let done = outcome.map_err(|error| format!("result: {error}"))?;
     if done.final_message != DONE {
         return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
+    }
+    if done
+        .usage()
+        .is_none_or(|usage| usage.estimated_cost().is_some())
+    {
+        return Err("unpriced provider snapshot was billed as the requested model".to_owned());
     }
     Ok(captured)
 }

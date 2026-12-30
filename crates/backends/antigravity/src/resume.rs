@@ -200,8 +200,9 @@ impl Inner {
             prompt_tokens: state.prompt_tokens,
             context_step: state.context_step,
             settings_sent: state.settings_sent,
-            usage: state.progress.usage,
+            usage: state.progress.usage.clone(),
             call_cost: None,
+            reported_model: None,
             instruction_revision: state.progress.instruction_revision,
         };
         let template = state.pinned_template.clone().ok_or_else(|| {

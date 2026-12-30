@@ -2271,6 +2271,7 @@ fn run_checks_inner(
                         stop_reason: Some(StopReason::ModelContextWindowExceeded),
                         stop_details: None,
                         container: None,
+                        model: None,
                     },
                     usage: Default::default(),
                 },

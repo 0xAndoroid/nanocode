@@ -411,6 +411,7 @@ enum Open {
 
 #[derive(Default)]
 pub(crate) struct Stream {
+    pub(crate) model: Option<String>,
     open: HashMap<u64, Open>,
     status: Option<String>,
     usage: Usage,
@@ -448,6 +449,12 @@ impl Stream {
     ) -> Result<Vec<Part>, ClientError> {
         let event: Value =
             serde_json::from_str(data).map_err(|error| decode(format!("{error}: {data}")))?;
+        if let Some(name) = str_of(&event["interaction"], "model")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            self.model = Some(name.to_owned());
+        }
         let index = || {
             event
                 .get("index")

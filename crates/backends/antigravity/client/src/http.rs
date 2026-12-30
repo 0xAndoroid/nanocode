@@ -1809,7 +1809,7 @@ async fn plan_events(
         parts: merge_parts(chunks),
         usage,
         finish_reason: Some(finish_reason),
-        model_version: None,
+        model_version: stream.model,
         grounding: None,
     })
 }
@@ -1883,8 +1883,11 @@ fn absorb(
     if let Some(usage) = response.usage_metadata {
         reply.usage = usage;
     }
-    if response.model_version.is_some() {
-        reply.model_version = response.model_version;
+    if let Some(model) = response
+        .model_version
+        .filter(|name| !name.trim().is_empty())
+    {
+        reply.model_version = Some(model);
     }
     for candidate in response.candidates.into_iter().take(1) {
         if let Some(content) = candidate.content {

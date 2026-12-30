@@ -37,7 +37,7 @@ use crate::client::{
     },
     Model, Prompt, Thinking,
     events::AgentEventKind,
-    pricing::{ServiceTier, try_estimate_for_model},
+    pricing::{ServiceTier, estimate_response},
     responses::{
         ContentItem, FunctionOutputBody, MessageRole, RenderTemplate, RequestProfile,
         ResponseHistory, ResponseItem, ToolDefinition, Usage,

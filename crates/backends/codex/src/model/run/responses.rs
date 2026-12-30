@@ -452,6 +452,12 @@ impl ModelRun {
             preparation_ns,
         } = recorded_result;
         validate_provider_response_id(&response.id)?;
+        let billing_model = response.billing_model(model);
+        let reported_model = response
+            .reported_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
         let served = if crate::sim::mutated(crate::sim::Mutation::ServedTierIgnored) {
             service_tier
         } else {
@@ -462,7 +468,7 @@ impl ModelRun {
                 facts,
                 steps.operation_id(),
                 &response.id,
-                Some(model.as_str()),
+                Some(reported_model.unwrap_or_else(|| model.as_str())),
                 Some(response.status.as_str()),
                 &response.output_items,
                 accepted.repaired_history().cloned(),
@@ -480,12 +486,12 @@ impl ModelRun {
         span.record("otel.status_code", "OK");
         span.record("duration_ns", duration_ns);
         if let Some(usage) = &response.usage {
-            record_usage(&span, usage, model, served);
+            record_usage(&span, usage, billing_model, served);
         }
         self.stats.model_duration_ns += duration_ns;
         let mut cost = crate::model::telemetry::UsageCost::default();
         if let Some(usage) = &response.usage {
-            cost = self.stats.usage.add(usage, model, served);
+            cost = self.stats.usage.add(usage, billing_model, served);
             if response.hedge.dispatched() {
                 let duplicate = Usage {
                     input_tokens: usage.input_tokens,
@@ -493,7 +499,7 @@ impl ModelRun {
                     total_tokens: usage.input_tokens,
                     ..Usage::default()
                 };
-                cost = cost.merge(self.stats.usage.add(&duplicate, model, served));
+                cost = cost.merge(self.stats.usage.add(&duplicate, billing_model, served));
                 self.stats.hedge_input_tokens = self
                     .stats
                     .hedge_input_tokens
@@ -516,10 +522,8 @@ impl ModelRun {
                 call_index,
                 model: model.as_str(),
                 response_id: &response.id,
-                reported_model: response.reported_model.as_deref().filter(|name| {
-                    !name.trim().is_empty()
-                        && !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)
-                }),
+                reported_model: reported_model
+                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)),
                 attempt,
                 connection_generation,
                 status: &response.status,
@@ -531,7 +535,9 @@ impl ModelRun {
                 hedge: response.hedge,
                 billing: (!replayed
                     || crate::sim::mutated(crate::sim::Mutation::CallBillingReplayed))
-                .then(|| cost.billing(served.effective_for_model(model))),
+                .then(|| {
+                    cost.billing(billing_model.map_or(served, |id| served.effective_for_model(id)))
+                }),
                 speed: service_tier.as_str(),
                 requested_service_tier,
                 reported_service_tier,
@@ -857,7 +863,7 @@ pub(super) fn compaction_span(
 pub(super) fn record_usage(
     span: &nanocode_trace::Span,
     usage: &Usage,
-    model: Model,
+    model: impl Into<Option<Model>>,
     service_tier: ServiceTier,
 ) {
     let cached_input_tokens = usage
@@ -878,7 +884,7 @@ pub(super) fn record_usage(
     span.record("output_tokens", usage.output_tokens);
     span.record("reasoning_output_tokens", reasoning_output_tokens);
     span.record("total_tokens", usage.total_tokens);
-    if let Some(estimate) = try_estimate_for_model(usage, model, service_tier) {
+    if let Some(estimate) = estimate_response(usage, model.into(), service_tier) {
         let amount = estimate.amount().decimal();
         span.record("cost.usd", amount.as_str());
         span.record("cost.service_tier", estimate.service_tier().as_str());

@@ -4147,7 +4147,10 @@ fn check_reasoning_summary_parts_distinct(
     let part2 = "**Checking candidate orderings**";
     let part_two_item = "**Confirming final answer**";
     wire.push_http(HttpPlan::ResponsesEvents(vec![
-        json!({ "type": "response.created", "response": { "id": response_id } }),
+        json!({ "type": "response.created", "response": {
+            "id": response_id,
+            "model": (seed % 4 == 0).then_some("provider-snapshot")
+        }}),
         json!({
             "type": "response.output_item.added",
             "output_index": 0,
@@ -4270,7 +4273,7 @@ fn check_reasoning_summary_parts_distinct(
             "type": "response.completed",
             "response": {
                 "id": response_id,
-                "model": if seed % 2 == 0 { Some("provider-snapshot") } else { None },
+                "model": (seed % 4 == 2).then_some("provider-snapshot"),
                 "status": "completed",
                 "output": [],
                 "usage": { "input_tokens": 12, "output_tokens": 6, "total_tokens": 18 }

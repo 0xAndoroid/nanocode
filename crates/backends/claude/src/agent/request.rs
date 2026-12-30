@@ -13,6 +13,7 @@ fn emit_model_call_completed(
     events: Option<&AgentEventPublisher>,
     index: u32,
     started: nanocode_platform::Instant,
+    requested_model: &str,
     response: &crate::MessageResponse,
     attempt: u32,
     first_event: u64,
@@ -53,7 +54,8 @@ fn emit_model_call_completed(
         AgentEventKind::ModelCallCompleted,
         event::ModelCallCompleted {
             call_index: index.saturating_add(1),
-            model: &response.model,
+            model: requested_model,
+            reported_model: (!response.model.trim().is_empty()).then_some(response.model.trim()),
             response_id: &response.id,
             attempt,
             connection_generation: 0,
@@ -305,7 +307,8 @@ pub(super) fn request_response<'a>(
         let started = nanocode_platform::now();
         let elapsed_ns =
             || u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
-        let completed = |response: &mut crate::MessageResponse,
+        let completed = |request: &MessagesRequest,
+                         response: &mut crate::MessageResponse,
                          attempt: u32,
                          first_event: u64,
                          first_output: Option<u64>,
@@ -316,16 +319,17 @@ pub(super) fn request_response<'a>(
                          speed: Option<crate::Speed>,
                          outgoing: &[HistoryMessage]| {
             state.price_response(
-                context.template,
+                Some(request),
                 &mut response.usage,
                 hedge,
-                context.scope.fallback_model().as_deref(),
+                (!response.model.trim().is_empty()).then_some(response.model.trim()),
             );
             emit_model_call_completed(
                 state,
                 events,
                 index,
                 started,
+                &request.model,
                 response,
                 attempt,
                 first_event,
@@ -538,6 +542,7 @@ pub(super) fn request_response<'a>(
                     add_usage(paid, &response.usage);
                 }
                 completed(
+                    &request,
                     &mut response,
                     0,
                     0,
@@ -653,6 +658,7 @@ pub(super) fn request_response<'a>(
                     add_usage(paid, &response.usage);
                 }
                 completed(
+                    &request,
                     &mut response,
                     0,
                     0,
@@ -1123,6 +1129,7 @@ pub(super) fn request_response<'a>(
                         }
                     }
                     completed(
+                        &request,
                         &mut response,
                         attempt,
                         first_event.unwrap_or_default(),

@@ -695,24 +695,13 @@ impl StreamAccumulator {
             Err(error) if trailing && self.stop_reason.is_none() && error.is_eof() => return Ok(()),
             Err(_) => return Err(Problem::new(Cause::Invalid)),
         };
-        if let Some(reason) = val
-            .pointer("/promptFeedback/blockReason")
-            .or_else(|| val.pointer("/prompt_feedback/block_reason"))
-            .and_then(Value::as_str)
-            && !reason.is_empty()
-            && !reason.eq_ignore_ascii_case("BLOCK_REASON_UNSPECIFIED")
-        {
-            return Err(Problem::new(Cause::Refused));
-        }
+        crate::retry::capture_model(&mut self.reported_model, &val["modelVersion"]);
         if !val["error"].is_null() {
             return Err(if self.stop_reason.is_some() {
                 Problem::new(Cause::Invalid)
             } else {
                 Problem::frame(&val)
             });
-        }
-        if let Some(m) = val.get("modelVersion").and_then(Value::as_str) {
-            self.reported_model = Some(m.to_owned());
         }
         if let Some(usage) = val.get("usageMetadata") {
             let prompt_tokens = usage
@@ -737,6 +726,24 @@ impl StreamAccumulator {
             self.usage.reasoning_output_tokens = thoughts;
         }
 
+        let blocked = val
+            .pointer("/promptFeedback/blockReason")
+            .or_else(|| val.pointer("/prompt_feedback/block_reason"))
+            .and_then(Value::as_str)
+            .is_some_and(|reason| {
+                !reason.is_empty() && !reason.eq_ignore_ascii_case("BLOCK_REASON_UNSPECIFIED")
+            });
+        if blocked
+            || self.stop_reason.as_deref() == Some("refusal")
+            || matches!(
+                val["candidates"][0]["finishReason"].as_str(),
+                Some("SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT")
+            )
+        {
+            self.stop_reason = Some("refusal".to_owned());
+            self.content.clear();
+            return Ok(());
+        }
         if let Some(candidates) = val.get("candidates").and_then(Value::as_array)
             && let Some(candidate) = candidates.first()
         {
@@ -835,9 +842,6 @@ impl StreamAccumulator {
                     ("STOP" | "stop", 0) => "stop",
                     ("MAX_TOKENS" | "max_tokens", 0) => "max_tokens",
                     ("STOP", _) => "tool_use",
-                    ("SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT", _) => {
-                        return Err(Problem::new(Cause::Refused));
-                    }
                     _ => return Err(Problem::new(Cause::Invalid)),
                 };
                 self.flush_thinking();
@@ -877,6 +881,9 @@ pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelRes
     }
     for frame in decoder.finish() {
         state.handle_chunk(&frame, None, false)?;
+    }
+    if state.stop_reason.as_deref() == Some("refusal") {
+        return Err(Problem::new(Cause::Refused).into());
     }
     state.finish()
 }

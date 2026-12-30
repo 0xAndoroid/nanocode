@@ -2230,8 +2230,17 @@ fn check_reported_model(
         let gates = Arc::clone(&gates);
         async move {
             let sender = Arc::new(ScriptedSseSender::new(vec![
-                google_sse_optional_model(Some(GEMINI_DATED_MODEL), "answer-one"),
+                format!(
+                    "data: {}\n\n{}",
+                    json!({"modelVersion": GEMINI_DATED_MODEL}),
+                    google_sse_optional_model(Some("  "), "answer-one")
+                ),
                 google_sse_optional_model(blank_second.then_some("   "), "answer-two"),
+                format!(
+                    "data: {}\n\ndata: {}\n\n",
+                    json!({"candidates":[{"finishReason":"SAFETY"}]}),
+                    json!({"modelVersion":GEMINI_DATED_MODEL,"usageMetadata":{"promptTokenCount":7}})
+                ),
             ]));
             let tools = Tools::builder()
                 .without_defaults()
@@ -2273,6 +2282,16 @@ fn check_reported_model(
                 .result()
                 .await
                 .map_err(|e| format!("pi reported model result2: {e}"))?;
+            if agent
+                .prompt(PromptRequest::new("blocked").request_id("pi-rep-3"))
+                .await
+                .map_err(|e| e.to_string())?
+                .result()
+                .await
+                .is_ok()
+            {
+                return Err("Pi accepted a safety refusal".to_owned());
+            }
             agent.shutdown().await.map_err(|e| e.to_string())?;
             let mut completed = Vec::new();
             while let Some(event) = events.try_recv() {
@@ -2284,9 +2303,9 @@ fn check_reported_model(
         }
     })?;
 
-    if completed.len() != 2 {
+    if completed.len() != 3 {
         return Err(format!(
-            "pi_reported_model_dropped: expected 2 ModelCallCompleted events, got {}",
+            "pi_reported_model_dropped: expected 3 ModelCallCompleted events, got {}",
             completed.len()
         ));
     }
@@ -2297,13 +2316,11 @@ fn check_reported_model(
         let reported = event
             .model_call_reported_model()
             .map_err(|e| format!("decode pi reported_model: {e}"))?;
-        let expected_reported = (index == 0).then_some(GEMINI_DATED_MODEL);
-        let expected_model = match (index, blank_second) {
-            (0, _) => GEMINI_DATED_MODEL,
-            (1, false) => GEMINI_ALIAS_MODEL,
-            (1, true) => "   ",
-            _ => unreachable!(),
-        };
+        let expected_reported = (index != 1).then_some(GEMINI_DATED_MODEL);
+        if index == 2 && (payload["status"] != "refusal" || payload["usage"]["input_tokens"] != 7) {
+            return Err(format!("missing Pi refusal invoice: {payload}"));
+        }
+        let expected_model = GEMINI_ALIAS_MODEL;
         if payload["model"] != expected_model
             || reported.as_deref() != expected_reported
             || payload.get("reported_model").is_some() != expected_reported.is_some()
