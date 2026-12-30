@@ -1303,7 +1303,10 @@ impl Inner {
             settings.as_deref(),
         ))];
         parts.extend(attachments);
-        if let Some(notice) = self.pending_system_notice.update(Option::take) {
+        if let Some(notice) = self.pending_system_notice.update(Option::take)
+            && (crate::sim::mutated(crate::sim::Mutation::ReopenRepeatsContext)
+                || prompts::latest_template_drift_notice(&state.contents) != Some(notice.as_str()))
+        {
             parts.push(Part::text(system_message(&notice)));
         }
         state.push(Content::user(parts));

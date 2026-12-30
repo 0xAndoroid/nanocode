@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use nanocode_backend_antigravity_client::Content;
+
 pub const SYSTEM: &str = include_str!("../prompts/system.md");
 pub const SKILLS: &str = include_str!("../prompts/skills.md");
 pub const SEARCH: &str = include_str!("../prompts/search_web.md");
@@ -94,6 +96,48 @@ pub(crate) fn user_rules(global: Option<&str>, project: Option<&str>) -> Option<
     assert!(out.starts_with(USER_RULES_HEAD));
     assert!(out.ends_with(USER_RULES_TAIL));
     Some(out)
+}
+
+const CONTEXT_DRIFT_HEAD: &str = "Updated session context (preserving cached system prefix):\n";
+const CONTEXT_DRIFT_EMPTY: &str =
+    "Session context updated; preserving original cached system prefix.";
+
+pub(crate) fn template_drift_notice(pinned: &str, live: &str) -> String {
+    assert_ne!(pinned, live);
+    let common = pinned
+        .lines()
+        .zip(live.lines())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let delta = live.lines().skip(common).collect::<Vec<_>>().join("\n");
+    let trimmed = delta.trim();
+    if trimmed.is_empty() {
+        CONTEXT_DRIFT_EMPTY.to_owned()
+    } else {
+        format!("{CONTEXT_DRIFT_HEAD}{trimmed}")
+    }
+}
+
+pub(crate) fn latest_template_drift_notice(contents: &[Content]) -> Option<&str> {
+    contents
+        .iter()
+        .rev()
+        .filter(|content| {
+            content.role == "user"
+                && content
+                    .parts
+                    .first()
+                    .and_then(|part| part.text.as_deref())
+                    .is_some_and(|text| text.starts_with(REQUEST_HEAD))
+        })
+        .flat_map(|content| content.parts.iter().skip(1).rev())
+        .find_map(|part| {
+            let text = part.text.as_deref()?;
+            let (_, body) = text.split_once("\n\n<SYSTEM_MESSAGE>\n")?;
+            let notice = body.strip_suffix("\n</SYSTEM_MESSAGE>")?;
+            (notice == CONTEXT_DRIFT_EMPTY || notice.starts_with(CONTEXT_DRIFT_HEAD))
+                .then_some(notice)
+        })
 }
 
 const REQUEST_HEAD: &str = "<USER_REQUEST>\n";

@@ -85,6 +85,7 @@ pub enum Mutation {
     GatewayTrajectorySourceOmitted,
     UserRulesDropped,
     UserRulesDedupeDropped,
+    ReopenRepeatsContext,
     ReadImageDropped,
     ReadImageStructuredDropped,
     ReadPdfDropped,

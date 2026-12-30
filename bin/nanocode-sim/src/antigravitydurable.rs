@@ -17,8 +17,8 @@ mod retry;
 mod steers;
 mod streak;
 mod subscription;
-mod telemetry;
 mod subscription_auth;
+mod telemetry;
 mod unsent_cell;
 mod user_rules;
 mod workspace;
@@ -141,6 +141,7 @@ pub enum AntigravityMutation {
     RoutedSessionIdDropped,
     UserRulesDropped,
     UserRulesDedupeDropped,
+    ReopenRepeatsContext,
     WebSearchUsesAgent,
     ReadImageDropped,
     ReadImageStructuredDropped,
@@ -170,7 +171,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 91] = [
+    const ALL: [Self; 92] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -236,6 +237,7 @@ impl AntigravityMutation {
         Self::RoutedSessionIdDropped,
         Self::UserRulesDropped,
         Self::UserRulesDedupeDropped,
+        Self::ReopenRepeatsContext,
         Self::WebSearchUsesAgent,
         Self::ReadImageDropped,
         Self::ReadImageStructuredDropped,
@@ -337,6 +339,7 @@ impl AntigravityMutation {
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
             Self::UserRulesDropped => "antigravity_user_rules_dropped",
             Self::UserRulesDedupeDropped => "antigravity_user_rules_dedupe_dropped",
+            Self::ReopenRepeatsContext => "antigravity_reopen_repeats_context",
             Self::WebSearchUsesAgent => "antigravity_web_search_uses_agent",
             Self::ReadImageDropped => "antigravity_read_image_dropped",
             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
@@ -424,6 +427,7 @@ impl AntigravityMutation {
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::UserRulesDropped => Production::UserRulesDropped,
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
+            Self::ReopenRepeatsContext => Production::ReopenRepeatsContext,
             Self::ReadImageDropped => Production::ReadImageDropped,
             Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
             Self::ReadPdfDropped => Production::ReadPdfDropped,
@@ -619,6 +623,7 @@ impl AntigravityMutation {
             | Self::RoutedSessionIdDropped
             | Self::UserRulesDropped
             | Self::UserRulesDedupeDropped
+            | Self::ReopenRepeatsContext
             | Self::WebSearchUsesAgent
             | Self::ReadImageDropped
             | Self::ReadImageStructuredDropped
@@ -1793,7 +1798,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = user_rules::simulate(seed);
-    stats.cases += 6;
+    stats.cases += 11;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());

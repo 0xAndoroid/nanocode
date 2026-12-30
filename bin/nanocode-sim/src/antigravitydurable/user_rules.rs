@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use nanocode_http::layer::{self, Response};
 
@@ -7,14 +10,18 @@ use super::*;
 const EXTRA_INSTRUCTIONS: &str = "USER_RULES_EXTRA_INSTRUCTIONS_MARKER";
 const GLOBAL_RULE: &str = "GLOBAL_AGENTS_MD_RULE_MARKER";
 const PROJECT_RULE: &str = "PROJECT_AGENTS_MD_RULE_MARKER";
+const UPDATED_RULE: &str = "UPDATED_PROJECT_AGENTS_MD_RULE_MARKER";
+const LATER_RULE: &str = "LATER_PROJECT_AGENTS_MD_RULE_MARKER";
 const SHARED_RULE: &str = "DEDUPED_SHARED_AGENTS_MD_RULE_MARKER";
 
 struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new(seed: u64) -> Result<Self, String> {
+        static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+        let root_id = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "nanocode-sim-antigravity-user-rules-{}-{seed}",
+            "nanocode-sim-antigravity-user-rules-{}-{seed}-{root_id}",
             std::process::id(),
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -36,7 +43,7 @@ impl Drop for TempRoot {
 
 #[derive(Default)]
 struct CaptureSender {
-    systems: Atom<Vec<String>>,
+    bodies: Atom<Vec<Value>>,
 }
 
 impl layer::Sender for CaptureSender {
@@ -47,12 +54,7 @@ impl layer::Sender for CaptureSender {
         Box::pin(async move {
             let body: Value = serde_json::from_slice(&request.body.collect().await?)
                 .map_err(|error| layer::Error::new(error.to_string()))?;
-            let system = body
-                .pointer("/systemInstruction/parts/0/text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| layer::Error::new("missing systemInstruction text"))?
-                .to_owned();
-            self.systems.update(|seen| seen.push(system.clone()));
+            self.bodies.update(|seen| seen.push(body.clone()));
             Ok(model_response(vec![json!({"text": DONE})], true))
         })
     }
@@ -103,35 +105,38 @@ fn build_harness(
 
 async fn run_prompt(
     sender: Arc<CaptureSender>,
-    store: SessionStore,
+    media: &Media,
+    storage: Store,
     home: PathBuf,
     workspace: PathBuf,
     session: &str,
-    resume: bool,
+    turn: u32,
 ) -> Result<String, String> {
     let app_data = home.join("app_data");
     let harness = build_harness(Arc::clone(&sender), app_data, home);
-    let runtime = Nanocode::builder()
+    let (store, facts) = media.open(storage).await?;
+    let builder = Nanocode::builder()
         .instructions(EXTRA_INSTRUCTIONS)
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(workspace)
-        .durability(store.clone())
+        .workspace(workspace);
+    let builder = match facts {
+        Some(facts) => builder.gates(facts),
+        None => builder.durability(store),
+    };
+    let runtime = builder
         .google(harness)
         .for_backend::<Gemini>()
         .model(MODEL)
         .build()
         .map_err(|error| format!("runtime build: {error}"))?;
-    let (agent, events) = match resume {
-        false => runtime.spawn().session_id(session).build().await,
-        true => runtime.open(&store, session).await,
+    let (agent, events) = match turn {
+        0 => runtime.spawn().session_id(session).build().await,
+        _ => runtime.open_session(session).await,
     }
     .map_err(|error| format!("open: {error}"))?;
     drop(events);
-    let req_id = match resume {
-        false => format!("rules-start-{session}"),
-        true => format!("rules-resume-{session}"),
-    };
+    let req_id = format!("rules-{session}-{turn}");
     let done = agent
         .prompt(PromptRequest::new(PROMPT).request_id(req_id))
         .await
@@ -146,10 +151,13 @@ async fn run_prompt(
     if done.final_message != DONE {
         return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
     }
-    sender
-        .systems
-        .read(|seen| seen.last().cloned())
-        .ok_or_else(|| "no model request recorded".to_owned())
+    sender.bodies.read(|seen| {
+        seen.last()
+            .and_then(|body| body.pointer("/systemInstruction/parts/0/text"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "missing systemInstruction text".to_owned())
+    })
 }
 
 fn check_blank_and_single(
@@ -227,9 +235,66 @@ async fn run_case(
     session: &str,
     rules: (Option<&str>, Option<&str>),
 ) -> Result<String, String> {
-    let (store, _) = media.open(Store::Kv).await?;
     let (home, workspace) = prepare_case_dirs(root, case, rules.0, rules.1)?;
-    run_prompt(Arc::clone(sender), store, home, workspace, session, false).await
+    run_prompt(
+        Arc::clone(sender),
+        media,
+        Store::Kv,
+        home,
+        workspace,
+        session,
+        0,
+    )
+    .await
+}
+
+async fn check_reopened_rules(
+    sender: &Arc<CaptureSender>,
+    media: &Media,
+    home: &Path,
+    workspace: &Path,
+    session: &str,
+    pinned: &str,
+) -> Result<(), String> {
+    let reopens = [
+        (UPDATED_RULE, (1, 0)),
+        (UPDATED_RULE, (1, 0)),
+        (LATER_RULE, (1, 1)),
+        (UPDATED_RULE, (2, 1)),
+        (UPDATED_RULE, (2, 1)),
+    ];
+    for ((rule, (expected_updated, expected_later)), turn) in reopens.into_iter().zip(2..) {
+        std::fs::write(workspace.join("AGENTS.md"), rule)
+            .map_err(|error| format!("update workspace AGENTS.md: {error}"))?;
+        nanocode_platform::sleep(nanocode_home::INSTRUCTION_CACHE_TTL).await;
+        let system = run_prompt(
+            Arc::clone(sender),
+            media,
+            Store::GateLog,
+            home.to_path_buf(),
+            workspace.to_path_buf(),
+            session,
+            turn,
+        )
+        .await?;
+        if system != pinned {
+            return Err(format!("reopen {turn}: changed the cached system prefix"));
+        }
+        let (updated, later) = sender.bodies.read(|seen| {
+            let text = seen.last().map_or_else(String::new, Value::to_string);
+            (
+                text.matches(UPDATED_RULE).count(),
+                text.matches(LATER_RULE).count(),
+            )
+        });
+        if updated != expected_updated || later != expected_later {
+            return Err(format!(
+                "antigravity_reopen_repeats_context: reopen {turn} sent {updated} updated and \
+                 {later} later rules, expected {expected_updated} and {expected_later}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn run(seed: u64, media: &Media) -> Result<u64, String> {
@@ -262,20 +327,30 @@ async fn run(seed: u64, media: &Media) -> Result<u64, String> {
         (None, Some(PROJECT_RULE)),
     )
     .await?;
-    let (s_both, _) = media.open(Store::Kv).await?;
     let (h_both, w_both) =
         prepare_case_dirs(root.path(), "both", Some(GLOBAL_RULE), Some(PROJECT_RULE))?;
     let both_id = "0190f5a2-7c1e-7000-8000-00000000d104";
     let both = run_prompt(
         Arc::clone(&sender),
-        s_both.clone(),
+        media,
+        Store::GateLog,
         h_both.clone(),
         w_both.clone(),
         both_id,
-        false,
+        0,
     )
     .await?;
-    let resumed = run_prompt(Arc::clone(&sender), s_both, h_both, w_both, both_id, true).await?;
+    let resumed = run_prompt(
+        Arc::clone(&sender),
+        media,
+        Store::GateLog,
+        h_both.clone(),
+        w_both.clone(),
+        both_id,
+        1,
+    )
+    .await?;
+    check_reopened_rules(&sender, media, &h_both, &w_both, both_id, &both).await?;
     let shared_nl = format!("{SHARED_RULE}\n\n");
     let dedupe = run_case(
         &sender,
@@ -288,7 +363,7 @@ async fn run(seed: u64, media: &Media) -> Result<u64, String> {
     .await?;
     check_blank_and_single(&blank, &global_only, &project_only)?;
     check_combined_and_dedupe(&both, &resumed, &dedupe)?;
-    Ok(u64::try_from(sender.systems.read(Vec::len)).unwrap_or(0))
+    Ok(u64::try_from(sender.bodies.read(Vec::len)).unwrap_or(0))
 }
 
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
