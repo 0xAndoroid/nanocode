@@ -67,7 +67,7 @@ class PlanCase(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.cert = Path(directory.name) / "loopback.pem"
         key = Path(directory.name) / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-pkeyopt", "ec_param_enc:named_curve",
                         "-nodes", "-keyout", key, "-out", cls.cert, "-subj", "/CN=loopback",
                         "-addext", "basicConstraints=critical,CA:FALSE",
                         "-addext", "subjectAltName=" + ",".join("DNS:" + name for name in HOSTS)],
@@ -249,6 +249,21 @@ class Renewal(PlanCase):
 #include <dlfcn.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+static int fixed_clock_gettime(clockid_t id, struct timespec *ts) {{
+    if (id == CLOCK_REALTIME) {{
+        *ts = (struct timespec){{.tv_sec = {now} + (access("tick", F_OK) == 0)}};
+        return 0;
+    }}
+    return clock_gettime(id, ts);
+}}
+__attribute__((used)) static struct {{
+    const void *replacement;
+    const void *replacee;
+}} interpose[] __attribute__((section("__DATA,__interpose"))) = {{
+    {{(const void *)fixed_clock_gettime, (const void *)clock_gettime}},
+}};
+#else
 int clock_gettime(clockid_t id, struct timespec *ts) {{
     if (id == CLOCK_REALTIME) {{
         *ts = (struct timespec){{.tv_sec = {now} + (access("tick", F_OK) == 0)}};
@@ -257,9 +272,10 @@ int clock_gettime(clockid_t id, struct timespec *ts) {{
     int (*next)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
     return next(id, ts);
 }}
+#endif
 """, text=True, check=True)
         if sys.platform == "darwin":
-            self.env.update(DYLD_INSERT_LIBRARIES=str(clock), DYLD_FORCE_FLAT_NAMESPACE="1")
+            self.env["DYLD_INSERT_LIBRARIES"] = str(clock)
         else:
             self.env["LD_PRELOAD"] = str(clock)
 

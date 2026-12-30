@@ -90,7 +90,7 @@ class Embedded(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.cert = Path(directory.name) / "loopback.pem"
         key = Path(directory.name) / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-pkeyopt", "ec_param_enc:named_curve",
                         "-nodes", "-keyout", key, "-out", cls.cert, "-subj", "/CN=loopback",
                         "-addext", "basicConstraints=critical,CA:FALSE",
                         "-addext", "subjectAltName=" + ",".join("DNS:" + name for name in HOSTS.values())],
