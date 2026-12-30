@@ -193,6 +193,8 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             fold.client_authored().clone(),
             fold.settings(),
             fold.reasoning().cloned().unwrap_or_default(),
+            fold.context_tokens()
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsUsageUnrestored)),
         )
         .continuing(
             continuation

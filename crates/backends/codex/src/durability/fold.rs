@@ -10,7 +10,9 @@ use serde_json::{Map, Value, value::RawValue};
 
 use crate::client::{
     Prompt, PromptInput, UserInput,
-    responses::{ContentItem, RenderTemplate, ResponseHistory, ResponseItem, ResponsesInput},
+    responses::{
+        ContentItem, RenderTemplate, ResponseHistory, ResponseItem, ResponsesInput, Usage,
+    },
     session::{TOOL_OUTPUT_TOKEN_LIMIT, folded_item, install_history_with_provenance},
 };
 
@@ -99,6 +101,8 @@ pub struct CodexFold {
     history: Vec<ResponseItem>,
     client_authored: BTreeSet<String>,
     previous_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_tokens: Option<u64>,
     queued: Vec<ResponseItem>,
     nested: BTreeSet<String>,
     abandoned: BTreeSet<String>,
@@ -234,6 +238,7 @@ struct Replaced {
 struct Response {
     id: String,
     output: Vec<ResponseItem>,
+    usage: Option<Usage>,
 }
 
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
@@ -814,6 +819,7 @@ impl CodexFold {
             sent: self.render.as_ref().and_then(|rendered| rendered.sent),
             settled: Vec::new(),
         });
+        self.context_tokens = response.usage.map(|usage| usage.total_tokens);
         self.previous_response_id = Some(response.id);
         self.record(response.output, &format!("{seq}"));
         let held = self.prefix.len() + self.history.len();
@@ -1092,6 +1098,10 @@ impl CodexFold {
         self.settings
     }
 
+    pub(crate) const fn context_tokens(&self) -> Option<u64> {
+        self.context_tokens
+    }
+
     pub(crate) const fn reasoning(&self) -> Option<&crate::reasoning::ReasoningState> {
         self.reasoning.as_ref()
     }
@@ -1166,6 +1176,7 @@ impl CodexFold {
         }
         self.place(&response.output);
         self.history = response.output;
+        self.context_tokens = None;
         self.previous_response_id = None;
         self.queued.clear();
         self.unrooted = false;
@@ -1328,6 +1339,7 @@ impl CodexFold {
             item.clone(),
             &self.client_authored,
         );
+        self.context_tokens = None;
         self.previous_response_id = None;
         self.discontinue();
         Ok(())

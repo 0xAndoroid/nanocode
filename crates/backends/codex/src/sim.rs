@@ -37,6 +37,7 @@ pub enum Mutation {
     FactsForkSeedSkipped,
     FactsChildUnrecorded,
     FactsCacheKeyUnrestored,
+    FactsUsageUnrestored,
     FactsContextUnreinjected,
     SharedPrefixCacheKey,
     TurnEnvelopeDropped,
