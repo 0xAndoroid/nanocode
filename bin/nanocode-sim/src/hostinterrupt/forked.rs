@@ -16,6 +16,13 @@ const PARENT: &str = "parent-turn";
 const CHILD: &str = "fork-turn";
 const PROMPT: &str = "Continue the fork";
 
+#[derive(Clone, Copy, Debug)]
+enum ForkKind {
+    AtTurn,
+    AtCheckpoint,
+    SideConversation,
+}
+
 fn open(backend: &Backend, gates: &SharedGates) -> Result<(SessionStore, GateLogs), String> {
     let (store, logs) = nanocode_agent_host::gate_sessions(Arc::clone(gates), (backend.extract)());
     let store = nanocode::session_store(store).map_err(|error| error.to_string())?;
@@ -37,7 +44,7 @@ async fn turn(agent: &Agent, id: &str, prompt: &str) -> Result<TurnResult, Strin
         .map_err(|error| format!("{id}: {error}"))
 }
 
-async fn verify(backend: &Backend, model: Arc<Model>, checkpoint: bool) -> Result<(), String> {
+async fn verify(backend: &Backend, model: Arc<Model>, kind: ForkKind) -> Result<(), String> {
     let gates: SharedGates = Arc::new(
         SqlGates::sole(Lite::open()?)
             .await
@@ -54,15 +61,15 @@ async fn verify(backend: &Backend, model: Arc<Model>, checkpoint: bool) -> Resul
     {
         return Err("the gate log lost the parent".into());
     }
-    let request = if checkpoint {
-        ForkRequest::at(
+    let request = match kind {
+        ForkKind::AtTurn => ForkRequest::at_turn(&result),
+        ForkKind::AtCheckpoint => ForkRequest::at(
             parent
                 .checkpoint()
                 .await
                 .map_err(|error| error.to_string())?,
-        )
-    } else {
-        ForkRequest::at_turn(&result)
+        ),
+        ForkKind::SideConversation => ForkRequest::latest().side_conversation(),
     };
     let (child, _events) = parent
         .fork(request)
@@ -132,29 +139,23 @@ async fn restarted(
 
 pub(super) fn simulate(seed: u64) -> Vec<String> {
     let mut failures = Vec::new();
-    for backend in memory::BACKENDS
-        .iter()
-        .filter(|backend| matches!(backend.name, "claude" | "codex"))
-    {
-        for checkpoint in [false, true] {
+    for backend in memory::BACKENDS {
+        for kind in [
+            ForkKind::AtTurn,
+            ForkKind::AtCheckpoint,
+            ForkKind::SideConversation,
+        ] {
             let clock = Clock::new();
             crate::host::enter(seed, &clock);
             let model = Arc::new(Model::sized(backend, 0, 1, 1, seed));
-            match epoch(
-                seed,
-                &clock,
-                "gate-log fork",
-                verify(backend, model, checkpoint),
-            ) {
+            match epoch(seed, &clock, "gate-log fork", verify(backend, model, kind)) {
                 (Ended::Finished, Some(Ok(()))) => {}
-                (Ended::Finished, Some(Err(error))) => failures.push(format!(
-                    "{} fork (checkpoint={checkpoint}): {error}",
-                    backend.name
-                )),
-                (ended, _) => failures.push(format!(
-                    "{} fork (checkpoint={checkpoint}) ended {ended:?}",
-                    backend.name
-                )),
+                (Ended::Finished, Some(Err(error))) => {
+                    failures.push(format!("{} fork ({kind:?}): {error}", backend.name))
+                }
+                (ended, _) => {
+                    failures.push(format!("{} fork ({kind:?}) ended {ended:?}", backend.name))
+                }
             }
         }
     }

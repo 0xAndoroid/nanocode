@@ -605,8 +605,11 @@ impl LifecycleBackend for Owned {
     }
     fn fork(&self, request: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let inner = self.0.backend();
-        let parent = (request.origin() == crate::Origin::Fork)
-            .then(|| Arc::clone(&self.0.session_id));
+        let parent = matches!(
+            request.origin(),
+            crate::Origin::Fork | crate::Origin::SideConversation
+        )
+        .then(|| Arc::clone(&self.0.session_id));
         Box::pin(adopt_created(
             self.0.owner.clone(),
             move || inner.fork(request),
