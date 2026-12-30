@@ -1,8 +1,13 @@
 use std::sync::Arc;
 
-use nanocode::{Agent, ForkRequest, PromptRequest, TurnResult, durability::SessionStore};
+use nanocode::{
+    Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, TurnResult,
+    durability::SessionStore,
+};
 use nanocode_agent_host::GateLogs;
-use nanocode_gatelog::SqlGates;
+use nanocode_gatelog::{
+    JOURNAL_CELLS_SESSION_PREFIX, STORED_CELLS_SESSION_PREFIX, Session, SqlGates,
+};
 use nanocode_gates::SharedGates;
 
 use crate::{
@@ -78,6 +83,10 @@ async fn verify(backend: &Backend, model: Arc<Model>, kind: ForkKind) -> Result<
     let id = child.session_id().to_owned();
     let initial = logs.holds(&id).await.map_err(|error| error.to_string())?;
     turn(&child, CHILD, PROMPT).await?;
+    if !matches!(runtime.delete_session(&id).await, Err(NanocodeError::InvalidRequest(message)) if message.ends_with("is open"))
+    {
+        return Err("deleting an open fork did not report it as open".to_owned());
+    }
     child
         .flush()
         .await
@@ -107,13 +116,14 @@ async fn verify(backend: &Backend, model: Arc<Model>, kind: ForkKind) -> Result<
     drop(runtime);
     drop(store);
     drop(logs);
-    restarted(backend, &gates, &model, &id).await
+    restarted(backend, &gates, &model, parent.session_id(), &id).await
 }
 
 async fn restarted(
     backend: &Backend,
     gates: &SharedGates,
     model: &Arc<Model>,
+    parent: &str,
     id: &str,
 ) -> Result<(), String> {
     let (store, logs) = open(backend, gates)?;
@@ -121,7 +131,7 @@ async fn restarted(
     if !listed.iter().any(|summary| summary.record.session_id == id) {
         return Err("the restarted host did not list the fork".into());
     }
-    let runtime = memory::gated_runtime(backend, model, store, Arc::clone(logs.facts()))?;
+    let runtime = memory::gated_runtime(backend, model, store.clone(), Arc::clone(logs.facts()))?;
     let (reopened, _events) = runtime
         .open_session(id)
         .await
@@ -134,7 +144,132 @@ async fn restarted(
     {
         return Err("the restarted host found no prompt for the fork's acknowledged turn".into());
     }
+    reopened
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    let kept = Session::new(format!("{STORED_CELLS_SESSION_PREFIX}{id}-kept"));
+    let removed = write_cells(gates, id, &kept).await?;
+    deleted(&runtime, gates, &store, id).await?;
+    check_cells(gates, &kept, &removed).await?;
+    let (parent, _) = runtime
+        .open_session(parent)
+        .await
+        .map_err(|error| format!("open parent after deletion: {error}"))?;
+    if runtime
+        .durable_prompt(&parent, PARENT)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Err("deleting the fork lost its parent's prompt".to_owned());
+    }
+    let (cold, _) = open(backend, gates)?;
+    if cold
+        .summary(id)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("a fresh store read the deleted fork".to_owned());
+    }
     runtime.shutdown().await.map_err(|error| error.to_string())
+}
+
+async fn write_cells(
+    gates: &SharedGates,
+    id: &str,
+    kept: &Session,
+) -> Result<Vec<Session>, String> {
+    let gone = vec![
+        Session::new(id),
+        Session::new(format!("{STORED_CELLS_SESSION_PREFIX}{id}")),
+        Session::new(format!("{STORED_CELLS_SESSION_PREFIX}{id}\0{}\0{TOKEN}", 0)),
+        Session::new(format!("{JOURNAL_CELLS_SESSION_PREFIX}{}\0{}\0{id}", 0, 0)),
+    ];
+    let rows = gone
+        .iter()
+        .chain(std::iter::once(kept))
+        .map(|session| (session, b"cell".as_slice()))
+        .collect::<Vec<_>>();
+    gates
+        .put_cells_many(&rows)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(gone)
+}
+
+const TOKEN: &str = "8ba9ef12300000000000000000000000";
+
+async fn check_cells(gates: &SharedGates, kept: &Session, gone: &[Session]) -> Result<(), String> {
+    for session in gone {
+        if gates
+            .cells(session)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("deleting the fork left a cell row".to_owned());
+        }
+    }
+    if gates
+        .cells(kept)
+        .await
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        != Some(b"cell")
+    {
+        return Err("deleting the fork removed another session's cell row".to_owned());
+    }
+    Ok(())
+}
+
+async fn deleted(
+    runtime: &Nanocode,
+    gates: &SharedGates,
+    store: &SessionStore,
+    id: &str,
+) -> Result<(), String> {
+    if !runtime
+        .delete_session(id)
+        .await
+        .map_err(|error| format!("delete the fork: {error}"))?
+    {
+        return Err("delete did not find the fork".into());
+    }
+    if store
+        .summary(id)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some()
+        || store
+            .list()
+            .await
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|entry| entry.record.session_id == id)
+        || !matches!(runtime.open_session(id).await, Err(NanocodeError::InvalidRequest(message)) if message.contains("unknown session"))
+    {
+        return Err("the warm runtime still found the deleted fork".to_owned());
+    }
+    if runtime
+        .delete_session(id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Err("a second deletion found the fork again".to_owned());
+    }
+    let replacement = gates
+        .claim(&Session::new("replacement-slot"))
+        .await
+        .map_err(|error| error.to_string())?;
+    if replacement.last != 0 {
+        return Err(format!(
+            "a reused slot contained {} old gates",
+            replacement.last
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn simulate(seed: u64) -> Vec<String> {

@@ -856,6 +856,15 @@ mod store {
             Ok(())
         }
 
+        pub async fn delete_session(&self, id: &str) -> Result<bool> {
+            if !self.facts_only() {
+                return Err(Error::InvalidState(
+                    "only gate-backed sessions can be deleted".to_owned(),
+                ));
+            }
+            Ok(self.store.clone().delete_session(id).await?)
+        }
+
         pub fn with_reader<R: StateReader + 'static>(mut self, reader: R) -> Result<Self> {
             self.reader = Some(SessionReader::new(reader)?);
             Ok(self)

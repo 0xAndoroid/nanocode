@@ -232,6 +232,10 @@ pub trait CheckpointFormat: Send + Sync + 'static {}
 pub struct SharedStore(Arc<StoreSlot>);
 
 enum StoreCommand {
+    DeleteSession {
+        state_id: String,
+        reply: oneshot::Sender<std::result::Result<bool, StoreError>>,
+    },
     ReadSummary {
         state_id: String,
         reply: oneshot::Sender<std::result::Result<Option<StateSummary>, StoreError>>,
@@ -260,6 +264,9 @@ impl StoreSlot {
         nanocode_platform::spawn(async move {
             while let Some(command) = rx.recv().await {
                 match command {
+                    StoreCommand::DeleteSession { state_id, reply } => {
+                        let _ = reply.send(store.delete_session(&state_id).await);
+                    }
                     StoreCommand::ReadSummary { state_id, reply } => {
                         let _ = reply.send(store.read_summary(&state_id).await);
                     }
@@ -388,6 +395,29 @@ impl SessionStore {
     #[must_use]
     pub fn memory_budget(&self) -> Option<Arc<Budget>> {
         self.memory_budget.clone()
+    }
+
+    pub async fn delete_session(&self, id: &str) -> Result<bool> {
+        if !self.facts_only() {
+            return Err(Error::InvalidState(
+                "only gate-backed sessions can be deleted".to_owned(),
+            ));
+        }
+        let (reply, rx) = oneshot::channel();
+        self.slot
+            .commands
+            .send(StoreCommand::DeleteSession {
+                state_id: id.to_owned(),
+                reply,
+            })
+            .map_err(|_| StoreError::Backend("store closed".into()))?;
+        let deleted = rx
+            .await
+            .map_err(|_| StoreError::Backend("store closed".into()))??;
+        self.records.remove_if(id, |_| true);
+        self.slot.summaries.remove_if(id, |_| true);
+        self.slot.live.remove_if(id, |_| true);
+        Ok(deleted)
     }
 
     pub async fn summary(&self, id: &str) -> Result<Option<SessionSummary>> {

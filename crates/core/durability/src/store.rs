@@ -649,6 +649,17 @@ pub trait MemoryBudgeted: Send + Sync {
 }
 
 pub trait StateStore: MaybeSend {
+    fn delete_session<'a>(
+        &'a mut self,
+        _state_id: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async {
+            Err(StoreError::Backend(
+                "this state store cannot delete sessions".to_owned(),
+            ))
+        })
+    }
+
     fn colocation(&self) -> Option<Arc<dyn Colocation>> {
         None
     }

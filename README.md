@@ -58,6 +58,8 @@ Most agent harnesses store sessions as growing JSONL files or per-step SQLite ro
 
 Our durability backend **GateLog** models an agent session as a single append-only log backed by SQLite, Postgres, or [Cloudflare Durable Objects](https://github.com/nanocodexyz/durable-cloudflare). Each turn writes one compressed row, moves large tool outputs to side blobs, and writes periodic snapshots, keeping storage, per-turn writes, and resume latency flat even at 6,400 turns ([benchmarks](https://github.com/nanocodexyz/nanocode-durability-bench)). Keeping writers and readers off each other's path lets stateless workers pick up a turn, commit one row, and exit while live UIs and search tail the log asynchronously.
 
+On the local SQLite gate store, `Nanocode::delete_session(id)` deletes a closed session and returns whether it found one. It rejects open sessions and preserves shared templates. SQLite can reuse the freed pages without shrinking the file.
+
 <p align="center">
   <img alt="Disk size, durable log writes per turn, and cold and warm resume latency from 100 to 6,400 turns comparing Nanocode SQLite and Postgres against Codex, Claude Code, and Pi-Durable 1.7" src="assets/durability.svg" width="100%" />
 </p>
