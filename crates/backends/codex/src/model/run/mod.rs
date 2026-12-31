@@ -131,6 +131,7 @@ pub(crate) struct ModelRun {
     after_compaction: Option<Arc<dyn crate::execution::AfterCompaction>>,
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
+    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
     finish_check: bool,
     root: bool,
     images: ImageHistory,
@@ -418,6 +419,7 @@ impl ModelRun {
             after_compaction: None,
             before_tool_call: None,
             deadline: None,
+            persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge::default(),
             finish_check: false,
             root: false,
             images: ImageHistory::default(),
@@ -511,6 +513,7 @@ impl ModelRun {
             after_compaction: None,
             before_tool_call: None,
             deadline: None,
+            persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge::default(),
             finish_check: false,
             root: false,
             images: ImageHistory::default(),
@@ -544,6 +547,13 @@ impl ModelRun {
         hook: Option<Arc<dyn crate::execution::AfterCompaction>>,
     ) {
         self.after_compaction = hook;
+    }
+
+    pub(crate) fn set_persistence_nudge(
+        &mut self,
+        policy: nanocode_tool_host::deadline::PersistenceNudge,
+    ) {
+        self.persistence_nudge = policy;
     }
 
     pub(crate) fn set_images(&mut self, images: ImageHistory) {

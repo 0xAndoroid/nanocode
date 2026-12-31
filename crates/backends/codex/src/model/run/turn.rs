@@ -1315,7 +1315,7 @@ impl ModelRun {
                     && !incomplete_nudged
                     && message
                         .as_deref()
-                        .is_some_and(nanocode_tool_host::deadline::admits_incomplete)
+                        .is_some_and(|message| self.persistence_nudge.matches(message))
                 {
                     incomplete_nudged = true;
                     persistence_final = message;

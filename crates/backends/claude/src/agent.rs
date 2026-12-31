@@ -1123,7 +1123,7 @@ pub struct ClaudeBuilder {
     tool_repair: bool,
     low_effort_rounds: bool,
     persist_finish: bool,
-    persistence_nudge: bool,
+    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
     codesign: bool,
     skip_finish_check: bool,
     finish_ambiguity: bool,
@@ -1244,7 +1244,7 @@ impl ClaudeBuilder {
             tool_repair: false,
             low_effort_rounds: false,
             persist_finish: false,
-            persistence_nudge: false,
+            persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge::default(),
             codesign: true,
             skip_finish_check: false,
             finish_ambiguity: false,
@@ -1823,7 +1823,15 @@ impl ClaudeBuilder {
     }
 
     pub const fn persistence_nudge(mut self, nudge: bool) -> Self {
-        self.persistence_nudge = nudge;
+        self.persistence_nudge.set_enabled(nudge);
+        self
+    }
+
+    pub fn persistence_phrases(
+        mut self,
+        phrases: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.persistence_nudge.set_phrases(phrases);
         self
     }
 
@@ -4245,7 +4253,7 @@ struct State {
     lean_cells: bool,
     low_effort_rounds: bool,
     persist_finish: bool,
-    persistence_nudge: bool,
+    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
     codesign: bool,
     finish_ambiguity: bool,
     finish_tool_truth: bool,

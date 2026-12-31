@@ -1786,11 +1786,10 @@ fn finish_turn_round<'a>(
                 return Ok(TurnEnd::Continue);
             }
         }
-        if state.persistence_nudge
-            && state.headless
+        if state.headless
             && !cursor.persistence_nudged
             && state.lineage.root_session_id == state.session_id
-            && nanocode_tool_host::deadline::admits_incomplete(&text)
+            && state.persistence_nudge.matches(&text)
         {
             cursor.persistence_nudged = true;
             let notice = nanocode_tool_host::deadline::PERSISTENCE_NUDGE;

@@ -149,6 +149,7 @@ pub(super) fn build_agent(
             after_compaction: codex.after_compaction,
             before_tool_call: codex.before_tool_call,
             deadline: codex.deadline,
+            persistence_nudge: codex.persistence_nudge,
             images: codex.images,
             instant_tool_steering: codex.instant_tool_steering,
             context_config: codex.context,

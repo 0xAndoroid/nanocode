@@ -84,6 +84,7 @@ pub enum HostInterruptMutation {
     ClaudeIdentifiedRefused,
     ReadyStopsRoot,
     CodexNudgeReplyReplaces,
+    PersistenceNudgeIgnoresPolicy,
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
     GenerationEofRetried,
@@ -106,12 +107,13 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
         Self::ReadyStopsRoot,
         Self::CodexNudgeReplyReplaces,
+        Self::PersistenceNudgeIgnoresPolicy,
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
         Self::GenerationEofRetried,
@@ -141,6 +143,7 @@ impl HostInterruptMutation {
             Self::ClaudeIdentifiedRefused => "claude_identified_refused",
             Self::ReadyStopsRoot => "ready_stops_root",
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
+            Self::PersistenceNudgeIgnoresPolicy => "persistence_nudge_ignores_policy",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
             Self::GenerationEofRetried => "generation_eof_retried",
@@ -179,6 +182,12 @@ impl HostInterruptMutation {
 
     fn apply(self) {
         use nanocode_agent_core::backend::sim::{Mutation, mutate};
+        nanocode_tool_host::sim::mutate(match self {
+            Self::PersistenceNudgeIgnoresPolicy => {
+                nanocode_tool_host::sim::Mutation::PersistenceNudgeIgnoresPolicy
+            }
+            _ => nanocode_tool_host::sim::Mutation::None,
+        });
         nanocode_gatelog::sim::mutate(match self {
             Self::SqliteForgottenGatesKept => {
                 nanocode_gatelog::sim::Mutation::SqliteForgottenGatesKept
@@ -1299,13 +1308,16 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
             wrong.push(format!("lost state {lost:?}: {}", failed.join("; ")));
         }
     }
-    for follow_up in persist::FOLLOW_UPS {
-        let (failed, calls) = persist::simulate_case(seed, follow_up);
+    for (harness, follow_up) in persist::CASES {
+        let (failed, calls) = persist::simulate_case(seed, harness, follow_up);
         stats.model_calls += calls;
-        digest = fnv(digest, format!("persist {follow_up:?} {calls}").as_bytes());
+        digest = fnv(
+            digest,
+            format!("persist {harness:?} {follow_up:?} {calls}").as_bytes(),
+        );
         if !failed.is_empty() {
             wrong.push(format!(
-                "persistence reply {follow_up:?}: {}",
+                "persistence reply {harness:?} {follow_up:?}: {}",
                 failed.join("; ")
             ));
         }

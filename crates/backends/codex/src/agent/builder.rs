@@ -83,6 +83,7 @@ pub(super) struct CodexCompatibility {
     pub(super) after_compaction: Option<Arc<dyn execution::AfterCompaction>>,
     pub(super) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
     pub(super) deadline: Option<crate::Deadline>,
+    pub(super) persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
     pub(super) images: ImageHistory,
     pub(super) spawn_factory: Option<Arc<dyn backend::AgentFactory>>,
     pub(super) host_context: Option<Arc<str>>,
@@ -100,6 +101,7 @@ impl Default for CodexCompatibility {
             after_compaction: None,
             before_tool_call: None,
             deadline: None,
+            persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge::default(),
             images: ImageHistory::default(),
             spawn_factory: None,
             host_context: None,
@@ -310,6 +312,21 @@ impl<F> CodexBuilder<F> {
     #[must_use]
     pub const fn finish_check(mut self, enabled: bool) -> Self {
         self.config.finish_check = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn persistence_nudge(mut self, nudge: bool) -> Self {
+        self.codex.persistence_nudge.set_enabled(nudge);
+        self
+    }
+
+    #[must_use]
+    pub fn persistence_phrases(
+        mut self,
+        phrases: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.codex.persistence_nudge.set_phrases(phrases);
         self
     }
 

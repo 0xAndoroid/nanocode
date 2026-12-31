@@ -735,7 +735,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         lean_cells: builder.lean_cells,
         low_effort_rounds: builder.low_effort_rounds,
         persist_finish: builder.persist_finish,
-        persistence_nudge: builder.persistence_nudge || builder.headless,
+        persistence_nudge: builder.persistence_nudge,
         codesign: builder.codesign,
         finish_ambiguity: builder.finish_ambiguity,
         finish_tool_truth: builder.finish_tool_truth,
