@@ -2,6 +2,8 @@
 //! count= skip= seek= conv=notrunc status=none|noxfer, with GNU's two lines of records
 //! and its summary. install: -d, -m, -D, -t, -T, -v, -p (owners are left alone).
 
+use std::io::{self, ErrorKind, SeekFrom};
+
 use psh_engine::host::{FileKind, OpenOptions, error_text};
 use psh_engine::util::UtilCtx;
 
@@ -174,30 +176,7 @@ pub async fn dd(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             }
         }
         Some(target) => {
-            let offset = (seek * obs) as usize;
-            let held = ctx.held();
-            let mut whole = Vec::new();
-            if (offset > 0 || !truncate)
-                && let Ok(old) = Input::open(ctx, target).await
-            {
-                let _ = old.read_to_end(ctx, &mut whole, &held).await;
-            }
-            if truncate {
-                whole.truncate(offset);
-            }
-            if whole.len() < offset {
-                whole.resize(offset, 0);
-            }
-            let end = offset + data.len();
-            if whole.len() < end {
-                whole.resize(end, 0);
-            }
-            whole[offset..end].copy_from_slice(&data);
-            let written = match ctx.open(target, OpenOptions::write()).await {
-                Ok(file) => file.write_all(&whole).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = written {
+            if let Err(e) = write_output(ctx, target, &data, seek, obs, truncate).await {
                 ctx.error(&format!(
                     "failed to open '{}': {}",
                     String::from_utf8_lossy(target),
@@ -244,6 +223,65 @@ pub async fn dd(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         ctx.error_raw(report.as_bytes()).await;
     }
     0
+}
+
+async fn write_output(
+    ctx: &UtilCtx<'_>,
+    target: &[u8],
+    data: &[u8],
+    seek: u64,
+    obs: u64,
+    truncate: bool,
+) -> io::Result<()> {
+    let offset = seek.checked_mul(obs).ok_or(ErrorKind::FileTooLarge)?;
+    let mut output = None;
+    if !truncate || offset == 0 {
+        let options = OpenOptions {
+            truncate,
+            ..OpenOptions::write()
+        };
+        let file = ctx.open(target, options).await?;
+        if offset == 0 || data.is_empty() {
+            return file.write_all(data).await;
+        }
+        if let Some(result) = file.seek(SeekFrom::Start(offset)) {
+            result?;
+            return file.write_all(data).await;
+        }
+        if file.kind() != Some(FileKind::File) {
+            return Err(ErrorKind::NotSeekable.into());
+        }
+        output = Some(file);
+    }
+
+    let offset = usize::try_from(offset).map_err(|_| ErrorKind::FileTooLarge)?;
+    let end = offset
+        .checked_add(data.len())
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(ErrorKind::FileTooLarge)?;
+    let held = ctx.held();
+    let mut bytes = held.vec(end)?;
+    bytes.resize(offset, 0);
+    match ctx.open(target, OpenOptions::read()).await {
+        Ok(old) => {
+            let mut rest = bytes.as_mut_slice();
+            while !rest.is_empty() {
+                let n = old.read(rest).await?;
+                if n == 0 {
+                    break;
+                }
+                rest = &mut rest[n..];
+            }
+        }
+        Err(e) if truncate && e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    bytes.extend_from_slice(data);
+    let file = match output {
+        Some(file) => file,
+        None => ctx.open(target, OpenOptions::write()).await?,
+    };
+    file.write_all(&bytes).await
 }
 
 async fn make_dirs(ctx: &mut UtilCtx<'_>, path: &[u8], mode: u32, verbose: bool) -> bool {
