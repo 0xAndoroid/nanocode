@@ -140,6 +140,7 @@ pub(crate) enum Client {
 }
 
 pub(crate) struct Reply {
+    direct: bool,
     pub(crate) status: StatusCode,
     pub(crate) headers: HeaderMap,
     body: Body,
@@ -522,9 +523,44 @@ fn challenge_error(response: &Reply) -> Option<TransportError> {
     Some(TransportError::with_status(message, status.as_u16()))
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn direct_response(response: &nanocode_http::Response) -> bool {
+    use nanocode_http::types::header::{CONTENT_ENCODING, TRANSFER_ENCODING};
+    let headers = response.headers();
+    if !response.is_direct_post()
+        || response.status() != StatusCode::OK
+        || headers.contains_key(CONTENT_ENCODING)
+        || headers.get_all(CONTENT_LENGTH).iter().count() > 1
+        || headers.get_all(TRANSFER_ENCODING).iter().count() > 1
+        || headers.get(TRANSFER_ENCODING).is_some_and(|value| {
+            headers.contains_key(CONTENT_LENGTH)
+                || !value.as_bytes().eq_ignore_ascii_case(b"chunked")
+        })
+        || headers.get_all(CONTENT_TYPE).iter().count() != 1
+    {
+        return false;
+    }
+    let Some(kind) = headers
+        .get(CONTENT_TYPE)
+        .and_then(|kind| kind.to_str().ok())
+    else {
+        return false;
+    };
+    let (mime, params) = kind
+        .split_once(';')
+        .map_or((kind, None), |(m, p)| (m, Some(p)));
+    matches!(mime.trim_ascii(), JSON_MIME_TYPE | EVENT_STREAM_MIME_TYPE)
+        && params.is_none_or(|p| {
+            p.trim_ascii().eq_ignore_ascii_case("charset=utf-8")
+                || p.trim_ascii().eq_ignore_ascii_case("charset=\"utf-8\"")
+        })
+}
+
 impl Reply {
     #[cfg(not(target_family = "wasm"))]
     fn from_client(response: nanocode_http::Response) -> Self {
+        let direct = direct_response(&response);
+        let response = nanocode_http::decode_response(response);
         let status = response.status();
         let headers = response.headers().clone();
         let body = nanocode_sync::stream::unfold(response, |mut response| async move {
@@ -539,6 +575,7 @@ impl Reply {
             }
         });
         Self {
+            direct,
             status,
             headers,
             body: Box::pin(body),
@@ -586,11 +623,7 @@ impl Client {
                 if !body.is_empty() {
                     request = request.body(body.to_vec());
                 }
-                let response = request
-                    .send()
-                    .await
-                    .map(nanocode_http::decode_response)
-                    .map_err(|error| client_error(&error))?;
+                let response = request.send().await.map_err(|error| client_error(&error))?;
                 Ok(Reply::from_client(response))
             }
             Self::Sender {
@@ -610,6 +643,7 @@ impl Client {
                     .map_err(|error| sender_error(&error))?;
                 let (status, headers, body, _) = response.into_parts();
                 Ok(Reply {
+                    direct: false,
                     status,
                     headers,
                     body,
@@ -1012,6 +1046,7 @@ impl Shared {
             return self.follow_response_stream(response, message).await;
         }
         if is_mime(content_type.as_deref(), JSON_MIME_TYPE) {
+            let direct = response.direct;
             let body = response
                 .bytes(self.options.max_response_bytes)
                 .await
@@ -1030,8 +1065,12 @@ impl Shared {
                     ))
                 }
                 Ok(reply) => {
-                    self.inbound
-                        .deliver(with_request_id(reply, message.request_id()));
+                    let reply = with_request_id(reply, message.request_id());
+                    if direct {
+                        self.inbound.deliver_post(reply, &body, message);
+                    } else {
+                        self.inbound.deliver(reply);
+                    }
                     Ok(())
                 }
                 Err(error) if message.is_request() => Err(PostError::Failed(
@@ -1163,7 +1202,14 @@ impl Shared {
                     return StreamEnd::Fatal("unmatched events/stream frame".to_owned());
                 }
                 let is_response = message.is_response();
-                if !self.inbound.deliver(message) {
+                let delivered = if let Some(post) =
+                    request.filter(|_| response.direct && !parser.invalid_utf8())
+                {
+                    self.inbound.deliver_post(message, data.as_bytes(), post)
+                } else {
+                    self.inbound.deliver(message)
+                };
+                if !delivered {
                     return StreamEnd::Closed;
                 }
                 if close_on_response && is_response {

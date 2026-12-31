@@ -125,8 +125,11 @@ impl ClientInner {
     ) -> Result<CallToolOutcome, McpCallError> {
         let attempt = self.begin(&params.name, timeout).await?;
         let call = attempt.call;
+        let request = self
+            .session
+            .tool_outcome_with_origin(&params, || Ok(()), attempt.observed());
         let first = attempt
-            .send(&self.session, self.session.call_tool_outcome(&params))
+            .send(&self.session, params.arguments.as_ref(), request)
             .await;
         self.finish_tool_call(params, first, call).await
     }
@@ -153,8 +156,11 @@ impl ClientInner {
         attempt: Attempt<'_>,
     ) -> Result<CallToolResult, McpCallError> {
         let call = attempt.call;
+        let request = self
+            .session
+            .tool_result_with_origin(&params, attempt.observed());
         let first = attempt
-            .send(&self.session, self.session.call_tool(&params))
+            .send(&self.session, params.arguments.as_ref(), request)
             .await;
         self.finish_payment_flow(params, first, call).await
     }
@@ -202,8 +208,11 @@ impl ClientInner {
                 return Err(McpCallError::Payment(error));
             }
         };
+        let request = self
+            .session
+            .tool_result_with_origin(&paid, attempt.observed());
         let result = attempt
-            .send(&self.session, self.session.call_tool(&paid))
+            .send(&self.session, paid.arguments.as_ref(), request)
             .await;
         let settle = match &result {
             Ok(result) if payment_required_result(result).is_some() => pending.rollback(),
@@ -350,8 +359,12 @@ impl McpPaymentManagement for ToolManagement<'_> {
                 let mut params = self.params.clone();
                 params.insert_meta(MCP_CREDENTIAL_META_KEY, credential);
                 let attempt = self.call.start(&params.name).await?;
+                let reply = self
+                    .session
+                    .tool_result_with_origin(&params, attempt.observed())
+                    .await;
                 let result = attempt
-                    .complete(self.session, self.session.call_tool(&params).await)
+                    .complete(self.session, params.arguments.as_ref(), reply)
                     .await
                     .map_err(|error| error.to_string())?;
                 if payment_required_result(&result).is_some() {

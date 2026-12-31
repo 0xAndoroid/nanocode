@@ -3,7 +3,7 @@ use std::{
     fmt,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -183,11 +183,17 @@ fn unsent_closed() -> Error {
 const CLIENT_CANCELLED_REASON: &str = "request cancelled by client";
 const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 128;
 
-type Reply = oneshot::Sender<Result<Value, Error>>;
+type Reply = oneshot::Sender<Result<(Value, bool), Error>>;
+
+struct PendingReply {
+    channel: Slot<Reply>,
+    observe: bool,
+    written: OnceLock<u64>,
+}
 
 pub type Outgoing = unbounded::Receiver<Message>;
 
-type Pending = HashMap<RequestId, Arc<Slot<Reply>>>;
+type Pending = HashMap<RequestId, Arc<PendingReply>>;
 type Streams = HashMap<RequestId, StreamSender>;
 
 #[derive(Clone)]
@@ -267,6 +273,7 @@ enum CloseOrigin {
 struct Shared {
     outbound: unbounded::Sender<Message>,
     next_id: AtomicU32,
+    child_writes: AtomicU64,
     tools_revision: AtomicU32,
     pending: Swap<Pending>,
     streams: Swap<Streams>,
@@ -310,7 +317,7 @@ impl Shared {
                 .or_else(|| numeric.as_ref().and_then(|id| pending.remove(id)));
             pending
         });
-        taken.and_then(|slot| slot.take())
+        taken.and_then(|slot| slot.channel.take())
     }
 
     fn take_stream(&self, id: &RequestId) -> Option<StreamSender> {
@@ -343,7 +350,7 @@ impl Shared {
         self.close_signal.fire();
         let pending = self.pending.swap(Arc::default());
         for slot in pending.values() {
-            if let Some(reply) = slot.take() {
+            if let Some(reply) = slot.channel.take() {
                 let _ = reply.send(Err(Error::Closed));
             }
         }
@@ -400,6 +407,7 @@ impl Session {
         let shared = Arc::new(Shared {
             outbound,
             next_id: AtomicU32::new(0),
+            child_writes: AtomicU64::new(0),
             tools_revision: AtomicU32::new(0),
             pending: Swap::default(),
             streams: Swap::default(),
@@ -564,7 +572,9 @@ impl Session {
     }
 
     pub async fn request_value(&self, method: &str, params: Option<Value>) -> Result<Value, Error> {
-        self.request_value_if(method, params, || Ok(())).await
+        self.request_value_if(method, params, || Ok(()), false)
+            .await
+            .map(|(value, _)| value)
     }
 
     async fn request_value_if<E: From<Error>>(
@@ -572,7 +582,8 @@ impl Session {
         method: &str,
         params: Option<Value>,
         admit: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Value, E> {
+        observe: bool,
+    ) -> Result<(Value, bool), E> {
         let (reply, response) = oneshot::channel();
         if self.shared.is_closed() {
             return Err(unsent_closed().into());
@@ -581,7 +592,11 @@ impl Session {
         let id = RequestId::Number(i64::from(
             self.shared.next_id.fetch_add(1, Ordering::Relaxed),
         ));
-        let slot = Arc::new(Slot::new(Some(reply)));
+        let slot = Arc::new(PendingReply {
+            channel: Slot::new(Some(reply)),
+            observe,
+            written: OnceLock::new(),
+        });
         self.shared.pending.rcu(|pending| {
             let mut pending = Pending::clone(pending);
             pending.insert(id.clone(), Arc::clone(&slot));
@@ -750,15 +765,49 @@ impl Session {
         params: &CallToolParams,
         admit: impl FnOnce() -> Result<(), E>,
     ) -> Result<CallToolOutcome, E> {
+        self.tool_outcome_with_origin(params, admit, false)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    pub async fn tool_outcome_with_origin<E: From<Error>>(
+        &self,
+        params: &CallToolParams,
+        admit: impl FnOnce() -> Result<(), E>,
+        observe: bool,
+    ) -> Result<(CallToolOutcome, bool), E> {
+        self.tool_reply(params, admit, observe, CallToolOutcome::from_value)
+            .await
+    }
+
+    pub async fn tool_result_with_origin(
+        &self,
+        params: &CallToolParams,
+        observe: bool,
+    ) -> Result<(CallToolResult, bool), Error> {
+        self.tool_reply(params, || Ok(()), observe, serde_json::from_value)
+            .await
+    }
+
+    async fn tool_reply<E: From<Error>, T>(
+        &self,
+        params: &CallToolParams,
+        admit: impl FnOnce() -> Result<(), E>,
+        observe: bool,
+        decode: impl FnOnce(Value) -> Result<T, serde_json::Error>,
+    ) -> Result<(T, bool), E> {
         let encoded = serde_json::to_value(params).map_err(|error| {
             Error::Transport(TransportError::unsent(format!(
                 "Serialize error for {TOOLS_CALL}: {error}"
             )))
         })?;
-        let value = self
-            .request_value_if(TOOLS_CALL, Some(encoded), admit)
+        let observe = observe
+            && encoded.get("arguments").and_then(Value::as_object) == params.arguments.as_ref();
+        let (value, direct) = self
+            .request_value_if(TOOLS_CALL, Some(encoded), admit, observe)
             .await?;
-        CallToolOutcome::from_value(value)
+        decode(value)
+            .map(|result| (result, direct))
             .map_err(|error| Error::InvalidResult {
                 method: TOOLS_CALL.to_owned(),
                 error: error.to_string(),
@@ -884,11 +933,53 @@ impl Session {
 
 impl Inbound {
     pub fn deliver(&self, message: Message) -> bool {
+        self.deliver_reply(message, None)
+    }
+
+    pub fn child_flushed(&self, message: &Message) {
+        if let Some(id) = message.request_id()
+            && let Some(shared) = self.shared.upgrade()
+            && let Some(slot) = shared.pending.load().get(id)
+            && slot.observe
+        {
+            let tick = shared.child_writes.fetch_add(1, Ordering::AcqRel) + 1;
+            let _ = slot.written.set(tick);
+        }
+    }
+
+    #[must_use]
+    pub fn child_writes(&self) -> u64 {
+        self.shared
+            .upgrade()
+            .map_or(0, |s| s.child_writes.load(Ordering::Acquire))
+    }
+
+    pub fn deliver_child(&self, message: Message, wire: &[u8], writes: u64) -> bool {
+        self.deliver_reply(message, Some((wire, Some(writes))))
+    }
+
+    pub fn deliver_post(&self, message: Message, wire: &[u8], request: &Message) -> bool {
+        let matched =
+            request.method() == Some(TOOLS_CALL) && request.request_id() == message.response_id();
+        self.deliver_reply(message, matched.then_some((wire, None)))
+    }
+
+    fn deliver_reply(&self, message: Message, wire: Option<(&[u8], Option<u64>)>) -> bool {
         let Some(shared) = self.shared.upgrade() else {
             return false;
         };
         match message {
-            Message::Response { id, result } => complete(&shared, &id, Ok(result)),
+            Message::Response { id, result } => {
+                let direct = wire.is_some_and(|(bytes, writes)| {
+                    shared.pending.load().get(&id).is_some_and(|pending| {
+                        pending.observe
+                            && writes.is_none_or(|tick| {
+                                pending.written.get().is_some_and(|sent| *sent <= tick)
+                            })
+                    }) && crate::direct::direct_result(bytes, &id, &result)
+                });
+                complete(&shared, &id, Ok((result, direct)));
+            }
             Message::Error {
                 id: Some(id),
                 error,
@@ -1087,7 +1178,7 @@ fn modern_params(
     Ok(params)
 }
 
-fn complete(shared: &Shared, id: &RequestId, result: Result<Value, Error>) {
+fn complete(shared: &Shared, id: &RequestId, result: Result<(Value, bool), Error>) {
     match shared.take_pending(id) {
         Some(reply) => {
             let _ = reply.send(result);
@@ -1095,7 +1186,7 @@ fn complete(shared: &Shared, id: &RequestId, result: Result<Value, Error>) {
         None => match shared.take_stream(id) {
             Some(stream) => {
                 let frame = match result {
-                    Ok(value) => StreamFrame::Completed(value),
+                    Ok((value, _)) => StreamFrame::Completed(value),
                     Err(error) => StreamFrame::Error(error),
                 };
                 stream.terminal.put(frame);

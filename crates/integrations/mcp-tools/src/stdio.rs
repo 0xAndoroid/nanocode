@@ -1,7 +1,7 @@
-use std::{io, process::Stdio, time::Duration};
+use std::{future::poll_fn, io, pin::Pin, process::Stdio, time::Duration};
 
 use nanocode_executor::process::{ChildStderr, Command};
-use nanocode_io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use nanocode_io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use nanocode_mcp::{Inbound, Message, Outgoing, RpcError, jsonrpc::PARSE_ERROR};
 use nanocode_sync::StreamExt;
 use serde_json::Value;
@@ -44,6 +44,7 @@ pub fn spawn(
     drop(nanocode_platform::spawn_task(read_messages(
         stdout,
         inbound.clone(),
+        cfg!(unix),
     )));
     drop(nanocode_platform::spawn_task(async move {
         let mut outgoing = outgoing;
@@ -53,6 +54,8 @@ pub fn spawn(
                 inbound.close();
                 break;
             }
+            #[cfg(unix)]
+            inbound.child_flushed(&message);
         }
         drop(stdin);
         let mut process_group = process_group;
@@ -77,6 +80,7 @@ pub fn connect(
     drop(nanocode_platform::spawn_task(read_messages(
         reader,
         inbound.clone(),
+        false,
     )));
     drop(nanocode_platform::spawn_task(async move {
         let mut outgoing = outgoing;
@@ -97,29 +101,42 @@ async fn write_message(stdin: &mut (impl AsyncWrite + Unpin), message: &Message)
     stdin.flush().await
 }
 
-async fn read_messages(stdout: impl AsyncRead + Unpin, inbound: Inbound) {
+async fn read_messages(stdout: impl AsyncRead + Unpin, inbound: Inbound, direct_child: bool) {
     let mut reader = BufReader::new(stdout);
+    let mut writes = 0;
     let mut line = Vec::new();
     loop {
         line.clear();
-        match read_line(&mut reader, &mut line).await {
-            Ok(false) => {
+        let start = match read_line(
+            &mut reader,
+            &mut line,
+            direct_child.then_some(&inbound),
+            &mut writes,
+        )
+        .await
+        {
+            Ok(None) => {
                 inbound.close_because("MCP server closed its output");
                 return;
             }
-            Ok(true) => {}
+            Ok(Some(start)) => start,
             Err(error) => {
                 nanocode_trace::error!("error reading MCP stdio message: {error}");
                 inbound.close_because(error.to_string());
                 return;
             }
-        }
+        };
         let content = line.strip_suffix(b"\n").unwrap_or(&line);
         let content = content.strip_suffix(b"\r").unwrap_or(content);
         let content = content.strip_prefix(UTF8_BOM).unwrap_or(content);
         match Message::from_slice(content) {
             Ok(message) => {
-                if !inbound.deliver(message) {
+                let delivered = if start > 0 {
+                    inbound.deliver_child(message, content, start)
+                } else {
+                    inbound.deliver(message)
+                };
+                if !delivered {
                     return;
                 }
             }
@@ -153,17 +170,29 @@ fn ignorable_notification(content: &[u8]) -> bool {
 async fn read_line(
     reader: &mut BufReader<impl AsyncRead + Unpin>,
     line: &mut Vec<u8>,
-) -> io::Result<bool> {
+    child: Option<&Inbound>,
+    writes: &mut u64,
+) -> io::Result<Option<u64>> {
+    let mut start = None;
     loop {
-        let available = reader.fill_buf().await.map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("failed to read MCP server output: {error}"),
-            )
-        })?;
-        if available.is_empty() {
-            return Ok(!line.is_empty());
+        if reader.buffer().is_empty() {
+            poll_fn(|cx| {
+                *writes = child.map_or(0, Inbound::child_writes);
+                Pin::new(&mut *reader).poll_fill_buf(cx).map_ok(|_| ())
+            })
+            .await
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("failed to read MCP server output: {error}"),
+                )
+            })?;
         }
+        let available = reader.buffer();
+        if available.is_empty() {
+            return Ok((!line.is_empty()).then_some(0));
+        }
+        start.get_or_insert(*writes);
         let (taken, complete) = match available.iter().position(|byte| *byte == b'\n') {
             Some(index) => (index + 1, true),
             None => (available.len(), false),
@@ -180,7 +209,7 @@ async fn read_line(
         line.extend_from_slice(&available[..taken]);
         reader.consume(taken);
         if complete {
-            return Ok(true);
+            return Ok(start);
         }
     }
 }

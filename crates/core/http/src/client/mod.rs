@@ -474,10 +474,11 @@ impl Client {
         let mut headers = outgoing.headers.clone();
         loop {
             let replay = self.allows_replay().then(|| body.try_clone()).flatten();
-            let response = self
+            let mut response = self
                 .send(&outgoing, headers, body)
                 .await
                 .map_err(|error| error.with_url(outgoing.started.clone()))?;
+            response.direct_post &= previous.is_empty();
             if !self.allows_replay() || !self.inner.redirect.follows() {
                 return Ok(response);
             }
@@ -612,6 +613,7 @@ impl Client {
                 Err(error) if error.is_body() => return Err(error),
                 Err(error) => Some(error),
             };
+            let direct_post = outgoing.method == Method::POST && written.is_none();
             let head = match (
                 self.response_head(&mut connection, outgoing.deadline).await,
                 written,
@@ -639,13 +641,15 @@ impl Client {
                 buffered: std::collections::VecDeque::new(),
                 failed: None,
             };
-            return Ok(Response::incoming(
+            let mut response = Response::incoming(
                 head.status,
                 head.version,
                 head.headers,
                 url.clone(),
                 incoming,
-            ));
+            );
+            response.direct_post = direct_post;
+            return Ok(response);
         }
         unreachable!("the last attempt returns")
     }

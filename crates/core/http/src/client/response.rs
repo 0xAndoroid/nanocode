@@ -96,6 +96,7 @@ enum Body {
 }
 
 pub struct Response {
+    pub(super) direct_post: bool,
     status: StatusCode,
     version: Version,
     headers: HeaderMap,
@@ -125,6 +126,7 @@ impl Response {
             Body::Incoming(Box::new(incoming))
         };
         Self {
+            direct_post: false,
             status,
             version,
             headers,
@@ -138,12 +140,18 @@ impl Response {
         S: Stream<Item = Result<Bytes>> + Send + 'static,
     {
         Self {
+            direct_post: false,
             status,
             version: Version::HTTP_11,
             headers,
             url,
             body: Body::Stream(Box::pin(body)),
         }
+    }
+
+    #[must_use]
+    pub const fn is_direct_post(&self) -> bool {
+        self.direct_post
     }
 
     #[must_use]
@@ -278,6 +286,7 @@ impl Response {
         let url = self.url.clone();
         let stripped = self;
         Self {
+            direct_post: false,
             status,
             version,
             headers,

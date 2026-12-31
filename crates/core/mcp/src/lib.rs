@@ -1,3 +1,4 @@
+mod direct;
 pub mod events;
 pub mod jsonrpc;
 pub mod oauth;

@@ -1446,15 +1446,22 @@ async fn invoke(
             json!({ "extensions": { TASKS_EXTENSION: {} } }),
         );
     }
+    let observe = attempt.observed();
     let request = async {
-        match session.call_tool_outcome_if(&params, admit).await {
-            Ok(outcome) => Ok(Some(outcome)),
+        match session
+            .tool_outcome_with_origin(&params, admit, observe)
+            .await
+        {
+            Ok((outcome, direct)) => Ok((Some(outcome), direct)),
             Err(AdmissionError::Session(error)) => Err(error),
-            Err(AdmissionError::Changed) => Ok(None),
+            Err(AdmissionError::Changed) => Ok((None, false)),
         }
     };
     let call = attempt.call;
-    let first = match attempt.send(session, request.instrument(span)).await {
+    let first = match attempt
+        .send(session, params.arguments.as_ref(), request.instrument(span))
+        .await
+    {
         Ok(None) => return Ok(None),
         Ok(Some(outcome)) => Ok(outcome),
         Err(error) => Err(error),

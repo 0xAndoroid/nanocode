@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use nanocode_mcp::protocol::JsonObject;
 use nanocode_mcp::{CallToolOutcome, CallToolResult, Error, RpcError, Session, TransportErrorKind};
 use nanocode_platform::{Instant, elapsed, now, timeout};
 use nanocode_sync::future::BoxFuture;
@@ -15,6 +16,14 @@ pub trait McpCallObserver: Send + Sync {
 
 pub trait McpCallObservation: Send {
     fn end<'a>(self: Box<Self>, outcome: McpCallResponse<'a>) -> BoxFuture<'a, ()>;
+
+    fn end_direct<'a>(
+        self: Box<Self>,
+        _arguments: Option<&'a JsonObject>,
+        result: &'a CallToolResult,
+    ) -> BoxFuture<'a, ()> {
+        self.end(McpCallResponse::Result(result))
+    }
 
     fn cancelled(self: Box<Self>) {}
 }
@@ -145,6 +154,10 @@ pub(super) struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
+    pub(super) fn observed(&self) -> bool {
+        self.observation.is_some()
+    }
+
     pub(super) async fn end(mut self, response: McpCallResponse<'_>) {
         if let Some(observation) = self.observation.take() {
             observation.end(response).await;
@@ -154,7 +167,8 @@ impl Attempt<'_> {
     pub(super) async fn send<T: Response>(
         self,
         session: &Session,
-        request: impl Future<Output = Result<T, Error>>,
+        arguments: Option<&JsonObject>,
+        request: impl Future<Output = Result<(T, bool), Error>>,
     ) -> Result<T, McpCallError> {
         if self.call.remaining().is_zero() {
             self.end(McpCallResponse::Local).await;
@@ -162,7 +176,7 @@ impl Attempt<'_> {
         }
         match self.call.timed(request).await {
             Ok(result) => self
-                .complete(session, result)
+                .complete(session, arguments, result)
                 .await
                 .map_err(McpCallError::Session),
             Err(error) => {
@@ -173,16 +187,27 @@ impl Attempt<'_> {
     }
 
     pub(super) async fn complete<T: Response>(
-        self,
+        mut self,
         session: &Session,
-        result: Result<T, Error>,
+        arguments: Option<&JsonObject>,
+        result: Result<(T, bool), Error>,
     ) -> Result<T, Error> {
-        self.end(match &result {
-            Ok(value) => value.response(),
-            Err(error) => McpCallResponse::failure(error, session),
-        })
-        .await;
-        result
+        if let Some(observation) = self.observation.take() {
+            match &result {
+                Ok((value, direct)) => match value.response() {
+                    McpCallResponse::Result(reply) if *direct => {
+                        observation.end_direct(arguments, reply).await
+                    }
+                    other => observation.end(other).await,
+                },
+                Err(error) => {
+                    observation
+                        .end(McpCallResponse::failure(error, session))
+                        .await
+                }
+            }
+        }
+        result.map(|(value, _)| value)
     }
 }
 
