@@ -14,6 +14,8 @@ pub enum Mutation {
     ResumeDropsDeveloperMessage,
     PromptFileDropped,
     ToolFileDropped,
+    CompactionUsageDropped,
+    CompactionOutputPublished,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

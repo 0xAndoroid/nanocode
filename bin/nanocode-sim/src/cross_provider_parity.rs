@@ -1,3 +1,5 @@
+mod web_search;
+
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -74,6 +76,7 @@ pub enum CrossProviderParityMutation {
     ClaudeTerminalUsageLost,
     UnknownCostStatusRefused,
     ClaudeServedSpeedIgnored,
+    WebSearchIncompleteAsSuccess,
 }
 
 impl CrossProviderParityMutation {
@@ -94,6 +97,7 @@ impl CrossProviderParityMutation {
             "unknown_cost_status_refused" => Some(Self::UnknownCostStatusRefused),
             "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
             "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
+            "web_search_incomplete_as_success" => Some(Self::WebSearchIncompleteAsSuccess),
             _ => None,
         }
     }
@@ -115,6 +119,7 @@ impl CrossProviderParityMutation {
             Self::UnknownCostStatusRefused => "unknown_cost_status_refused",
             Self::CodexServedTierIgnored => "codex_served_tier_ignored",
             Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
+            Self::WebSearchIncompleteAsSuccess => "web_search_incomplete_as_success",
         }
     }
 
@@ -134,6 +139,7 @@ impl CrossProviderParityMutation {
             "claude_terminal_usage_lost",
             "unknown_cost_status_refused",
             "claude_served_speed_ignored",
+            "web_search_incomplete_as_success",
         ]
         .join("|")
     }
@@ -3432,6 +3438,9 @@ fn run_checks(
     if mutation == CrossProviderParityMutation::ClaudeReportedCallPriceIgnored {
         nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::ReportedCallPriceIgnored);
     }
+    if mutation == CrossProviderParityMutation::WebSearchIncompleteAsSuccess {
+        sim::mutate(Mutation::WebSearchIncompleteAsSuccess);
+    }
     let checked = run_checks_mutated(seed, mutation);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
@@ -3464,6 +3473,7 @@ fn run_checks_mutated(
         let task: Task<'_> = Box::pin(async {
             let outcome = async {
                 let mut inner_digest = 0xcbf29ce484222325_u64;
+                web_search::check().await?;
                 check_codex_pricing(seed, &clock).await?;
                 check_claude_mixed_pricing(seed, &clock, mutation).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;

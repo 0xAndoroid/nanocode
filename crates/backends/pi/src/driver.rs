@@ -1312,11 +1312,18 @@ impl Inner {
     async fn compact_messages(
         &self,
         messages: &mut Vec<PiMessage>,
-        events: &AgentEventPublisher,
+        turn_events: Option<&AgentEventPublisher>,
+        usage: &mut PiUsage,
         instructions: Option<&str>,
     ) -> Result<()> {
         let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
             return Ok(());
+        };
+        let (quiet_events, _) = AgentEventPublisher::channel(self.config.session_id.clone());
+        let events = if crate::sim::mutated(crate::sim::Mutation::CompactionOutputPublished) {
+            turn_events.unwrap_or(&quiet_events)
+        } else {
+            &quiet_events
         };
         let split_idx = plan.split_idx;
         let history_end = plan.turn_start_idx.unwrap_or(split_idx);
@@ -1333,62 +1340,31 @@ impl Inner {
             }
             PiMessage::user_text(prompt)
         };
-        let summary_body = if let Some(turn_start) = plan.turn_start_idx {
-            let history_text = if history_msgs.is_empty() {
-                plan.previous_summary
-                    .clone()
-                    .unwrap_or_else(|| "No prior history.".to_owned())
-            } else {
-                let transcript = serialize_messages_for_summary(history_msgs);
-                let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
-                let resp = self
-                    .call_model(
-                        self.model_name(),
-                        SUMMARIZATION_SYSTEM_PROMPT,
-                        &[summary_input(prompt)],
-                        &[],
-                        Thinking::Low,
-                        None,
-                        CacheRetention::None,
-                        events,
-                    )
-                    .await?;
-                validate_compaction_response(&resp, "Summarization")?
-            };
-            let prefix_transcript =
-                serialize_messages_for_summary(&messages[turn_start..split_idx]);
-            let prefix_prompt = build_turn_prefix_prompt(&prefix_transcript);
-            let prefix_resp = self
-                .call_model(
-                    self.model_name(),
-                    SUMMARIZATION_SYSTEM_PROMPT,
-                    &[summary_input(prefix_prompt)],
-                    &[],
-                    Thinking::Low,
-                    None,
-                    CacheRetention::None,
-                    events,
-                )
-                .await?;
-            let prefix_text =
-                validate_compaction_response(&prefix_resp, "Turn prefix summarization")?;
-            format!("{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{prefix_text}")
+        let split_turn = plan.turn_start_idx.is_some();
+        let history_text = if split_turn && history_msgs.is_empty() {
+            plan.previous_summary
+                .clone()
+                .unwrap_or_else(|| "No prior history.".to_owned())
         } else {
             let transcript = serialize_messages_for_summary(history_msgs);
             let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
-            let resp = self
-                .call_model(
-                    self.model_name(),
-                    SUMMARIZATION_SYSTEM_PROMPT,
-                    &[summary_input(prompt)],
-                    &[],
-                    Thinking::Low,
-                    None,
-                    CacheRetention::None,
+            self.summarize_compaction(summary_input(prompt), "Summarization", events, usage)
+                .await?
+        };
+        let summary_body = if split_turn {
+            let transcript = serialize_messages_for_summary(turn_prefix_msgs);
+            let prompt = build_turn_prefix_prompt(&transcript);
+            let prefix_text = self
+                .summarize_compaction(
+                    summary_input(prompt),
+                    "Turn prefix summarization",
                     events,
+                    usage,
                 )
                 .await?;
-            validate_compaction_response(&resp, "Summarization")?
+            format!("{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{prefix_text}")
+        } else {
+            history_text
         };
 
         let mut summarized_msgs = Vec::with_capacity(history_msgs.len() + turn_prefix_msgs.len());
@@ -1404,6 +1380,31 @@ impl Inner {
         compacted.extend_from_slice(&messages[split_idx..]);
         *messages = compacted;
         Ok(())
+    }
+
+    async fn summarize_compaction(
+        &self,
+        prompt: PiMessage,
+        label: &str,
+        events: &AgentEventPublisher,
+        usage: &mut PiUsage,
+    ) -> Result<String> {
+        let response = self
+            .call_model(
+                self.model_name(),
+                SUMMARIZATION_SYSTEM_PROMPT,
+                &[prompt],
+                &[],
+                Thinking::Low,
+                None,
+                CacheRetention::None,
+                events,
+            )
+            .await?;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionUsageDropped) {
+            usage.accumulate(&response.usage);
+        }
+        validate_compaction_response(&response, label)
     }
 
     async fn persist_checkpoint(&self) -> Result<()> {
@@ -2025,7 +2026,9 @@ impl Inner {
             if context_window > DEFAULT_RESERVE_TOKENS
                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
             {
-                let _ = self.compact_messages(&mut messages, &events, None).await;
+                let _ = self
+                    .compact_messages(&mut messages, Some(&events), &mut total_usage, None)
+                    .await;
                 let after_est = estimate_model_messages_tokens(self.model_name(), &messages);
                 if after_est < est_now {
                     est_now = after_est;
@@ -2072,7 +2075,7 @@ impl Inner {
                         let before_est =
                             estimate_model_messages_tokens(self.model_name(), &messages);
                         if self
-                            .compact_messages(&mut messages, &events, None)
+                            .compact_messages(&mut messages, Some(&events), &mut total_usage, None)
                             .await
                             .is_ok()
                             && estimate_model_messages_tokens(self.model_name(), &messages)
@@ -2617,10 +2620,14 @@ impl Driver {
     fn compact_configured(&self, instructions: Option<String>) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
             let mut msgs = (*inner.messages.get()).clone();
             inner
-                .compact_messages(&mut msgs, &events, instructions.as_deref())
+                .compact_messages(
+                    &mut msgs,
+                    None,
+                    &mut PiUsage::default(),
+                    instructions.as_deref(),
+                )
                 .await?;
             inner.messages.set(msgs.clone());
             inner.last_input_tokens.store(0, Ordering::Release);

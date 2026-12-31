@@ -1,3 +1,5 @@
+mod compaction;
+
 use std::{
     collections::BTreeMap,
     ops::Range,
@@ -47,6 +49,8 @@ pub enum PiParityMutation {
     OpenAiWireDrift,
     GoogleWireDrift,
     CompactionDrift,
+    CompactionUsageDropped,
+    CompactionOutputPublished,
     FoldReasoningDrift,
     CancelAdmissionCorruptsState,
 }
@@ -61,6 +65,8 @@ impl PiParityMutation {
         Self::OpenAiWireDrift,
         Self::GoogleWireDrift,
         Self::CompactionDrift,
+        Self::CompactionUsageDropped,
+        Self::CompactionOutputPublished,
         Self::FoldReasoningDrift,
         Self::CancelAdmissionCorruptsState,
     ];
@@ -76,6 +82,8 @@ impl PiParityMutation {
             Self::OpenAiWireDrift => "openai_wire_drift",
             Self::GoogleWireDrift => "google_wire_drift",
             Self::CompactionDrift => "compaction_drift",
+            Self::CompactionUsageDropped => "compaction_usage_dropped",
+            Self::CompactionOutputPublished => "compaction_output_published",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
             Self::CancelAdmissionCorruptsState => "cancel_admission_corrupts_state",
         }
@@ -1539,6 +1547,18 @@ src/a.rs",
         stats.durability_checks += 5;
         digest = fnv(digest, b"pi_cancel_on_admission_ok");
     }
+
+    use nanocode_backend_pi::sim::{self, Mutation};
+    sim::mutate(match mutation {
+        PiParityMutation::CompactionUsageDropped => Mutation::CompactionUsageDropped,
+        PiParityMutation::CompactionOutputPublished => Mutation::CompactionOutputPublished,
+        _ => Mutation::None,
+    });
+    let compaction = compaction::check(seed, clock);
+    sim::mutate(Mutation::None);
+    compaction?;
+    stats.durability_checks += 3;
+    digest = fnv(digest, b"pi_compaction_output_and_usage");
 
     Ok((digest, stats))
 }

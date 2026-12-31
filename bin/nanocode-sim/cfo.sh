@@ -974,6 +974,10 @@ default_table='
 1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
 4 wire_parity pass --scenario wire_parity
 4 cross_provider_parity pass --scenario cross_provider_parity
+1 canary_web_search_incomplete_as_success canary --scenario cross_provider_parity --mutation web_search_incomplete_as_success
+4 pi_parity pass --scenario pi_parity
+1 canary_pi_compaction_output_published canary --scenario pi_parity --mutation compaction_output_published
+1 canary_pi_compaction_usage_dropped canary --scenario pi_parity --mutation compaction_usage_dropped
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_claude_reported_call_price_ignored canary:8 --scenario cross_provider_parity --mutation claude_reported_call_price_ignored
 1 canary_claude_terminal_usage_lost canary:8 --scenario cross_provider_parity --mutation claude_terminal_usage_lost
