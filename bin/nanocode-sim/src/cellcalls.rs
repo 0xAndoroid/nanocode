@@ -1288,18 +1288,13 @@ fn simulate(seed: u64, mutation: CellCallsMutation, verbose: bool) -> CellCallsO
     };
     let before = {
         let clock = Clock::new();
-        if mutation == CellCallsMutation::PythonWithoutDescription {
-            mutate_code_mode(CodeModeMutation::PythonWithoutDescription);
-        }
-        let result = crate::host::entered(seed, &clock, || {
+        crate::host::entered(seed, &clock, || {
             before_tool::check(
                 seed,
                 &clock,
                 mutation == CellCallsMutation::BeforeToolSkipped,
             )
-        });
-        mutate_code_mode(CodeModeMutation::None);
-        result
+        })
     };
     let remote_restart = crate::host::entered(seed, &Clock::new(), || {
         restart::run(mutation == CellCallsMutation::RestartClosesLink)

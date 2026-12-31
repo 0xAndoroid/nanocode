@@ -330,7 +330,7 @@ else:
 fn codex_response(step: usize, code: Option<&str>) -> String {
     let item = match code {
         Some(code) => json!({"type":"function_call","name":"python","call_id":format!("py{step}"),
-            "arguments":json!({"code":code}).to_string()}),
+            "arguments":json!({"description":"Run Python","code":code}).to_string()}),
         None => {
             json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})
         }
@@ -448,7 +448,10 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
             if codex {
                 codex_response(step, code)
             } else {
-                response(step, code.map(|code| ("python", json!({"code":code}))))
+                response(
+                    step,
+                    code.map(|code| ("python", json!({"description":"Run Python","code":code}))),
+                )
             }
         });
         let (send, bodies) = mpsc::channel();
@@ -774,9 +777,14 @@ fn fork_response(harness: &str, step: usize, code: Option<&str>) -> String {
     match harness {
         "codex" => codex_response(step, code),
         "antigravity" => {
-            gemini_response(code.map(|code| json!({"name":"python","args":{"code":code}})))
+            gemini_response(code.map(
+                |code| json!({"name":"python","args":{"description":"Run Python","code":code}}),
+            ))
         }
-        _ => response(step, code.map(|code| ("python", json!({"code":code})))),
+        _ => response(
+            step,
+            code.map(|code| ("python", json!({"description":"Run Python","code":code}))),
+        ),
     }
 }
 
