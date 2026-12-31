@@ -1119,6 +1119,7 @@ default_table='
 1 canary_prepared_compaction_resume_estimates_context canary:8 --scenario prepared_compaction --mutation resume_estimates_context
 1 canary_prepared_compaction_recovery_forgets_install canary:8 --scenario prepared_compaction --mutation recovery_forgets_install
 1 canary_prepared_compaction_summary_cut_off_exact canary:8 --scenario prepared_compaction --mutation summary_cut_off_exact
+1 canary_prepared_compaction_summary_keeps_cut_id canary:8 --scenario prepared_compaction --mutation summary_keeps_cut_id
 1 canary_prepared_compaction_summary_repins canary:8 --scenario prepared_compaction --mutation summary_repins
 1 canary_prepared_compaction_rendered_instructions_dropped canary:8 --scenario prepared_compaction --mutation rendered_instructions_dropped
 1 canary_prepared_compaction_earlier_answer_wins canary:8 --scenario prepared_compaction --mutation earlier_answer_wins

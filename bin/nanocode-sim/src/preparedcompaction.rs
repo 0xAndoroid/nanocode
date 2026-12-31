@@ -101,6 +101,10 @@ const MUTATIONS: &[(&str, Broken)] = &[
         "summary_cut_off_exact",
         Broken::Claude(Claude::SummaryCutOffExact),
     ),
+    (
+        "summary_keeps_cut_id",
+        Broken::Claude(Claude::SummaryKeepsCutId),
+    ),
     ("summary_repins", Broken::Claude(Claude::SummaryRepins)),
     (
         "rendered_instructions_dropped",
@@ -915,6 +919,7 @@ fn script(seed: u64, name: &str, after: &[Shape], flight: bool) -> Checked<u64> 
             window: None,
             user_settings: None,
             fallback: nanocode::claude::RefusalFallbackScope::ReturnOnce,
+            diagnostics: false,
         },
         server: rng.pick(2) == 0,
         store: [Store::Gates, Store::Sql][rng.pick(2)],
@@ -1111,6 +1116,7 @@ fn cached(seed: u64, name: &str, reopen: Option<Reopen>, running: bool) -> Check
         window: None,
         user_settings: None,
         fallback: nanocode::claude::RefusalFallbackScope::ReturnOnce,
+        diagnostics: false,
     };
     let server = rng.pick(2) == 0;
     let store = match (reopen, rng.pick(2)) {
@@ -1221,6 +1227,7 @@ const fn sonnet() -> Options {
         window: None,
         user_settings: None,
         fallback: nanocode::claude::RefusalFallbackScope::ReturnOnce,
+        diagnostics: false,
     }
 }
 
@@ -1355,6 +1362,32 @@ fn failure(seed: u64, answer: Answer) -> Checked<u64> {
         same(&format!("{answer:?} request {index}"), control, sent)?;
     }
     Ok(2 * control.len() as u64)
+}
+
+fn cut_summary_retried(seed: u64) -> Checked<u64> {
+    run(seed, "a summary cut before its retry".to_owned(), |run| {
+        let wire = Wire::new(seed.is_multiple_of(2));
+        wire.answer.set(Answer::CutOnce);
+        let medium = run.medium(Store::Gates, false);
+        run.act("turns", async {
+            let options = Options {
+                diagnostics: true,
+                ..sonnet()
+            };
+            let session = open(&wire, &medium, options, true).await?;
+            session.turn("p0", &format!("{TOOLS}1")).await?;
+            let ticket = session.compact().await?;
+            paid(&*receipt(&ticket, "installed").await?, &wire, false)?;
+            session.turn("p1", "").await?;
+            session.close().await?;
+            let sent = parsed(&wire.last(false)?)?;
+            let previous = &sent["diagnostics"]["previous_message_id"];
+            require(previous == "msg_sum1", || {
+                format!("the request after the install names {previous}, not the installed summary")
+            })?;
+            Ok(wire.sent(false).len() as u64)
+        })
+    })
 }
 
 fn threshold_once(seed: u64) -> Checked<u64> {
@@ -2837,7 +2870,7 @@ pub(crate) fn run_checks(
     mutation: PreparedCompactionMutation,
 ) -> Checked<(u64, PreparedCompactionStats)> {
     mutation.apply();
-    let cases: [(&str, Checked<u64>); 71] = [
+    let cases: [(&str, Checked<u64>); 72] = [
         ("reopened boundary", reopened_boundary(seed)),
         ("no turn", script(seed, "no turn", &[], false)),
         ("one turn", script(seed, "one turn", &[Shape::Plain], false)),
@@ -2890,6 +2923,7 @@ pub(crate) fn run_checks(
         ("refused summary", failure(seed, Answer::Refused)),
         ("broken summary", failure(seed, Answer::Broken)),
         ("cancelled summary", failure(seed, Answer::Hangs)),
+        ("cut summary retried", cut_summary_retried(seed)),
         ("threshold once", threshold_once(seed)),
         ("tail refusal", tail_refusal(seed)),
         ("instructions", instructions(seed)),

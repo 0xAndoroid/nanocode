@@ -107,6 +107,7 @@ pub(super) enum Answer {
     Good,
     Refused,
     Broken,
+    CutOnce,
     Hangs,
 }
 
@@ -373,6 +374,10 @@ impl Wire {
                     "type": "invalid_request_error", "message": "the summary broke",
                 }});
                 streamed(stream(&[started(model, &id, SPENT), error]), false)
+            }
+            Answer::CutOnce => {
+                self.answer.set(Answer::Good);
+                streamed(stream(&[started(model, &id, SPENT)]), false)
             }
             Answer::Hangs => streamed(stream(&[started(model, &id, SPENT)]), true),
         }
@@ -737,6 +742,7 @@ pub(super) struct Options {
     pub(super) window: Option<u64>,
     pub(super) user_settings: Option<bool>,
     pub(super) fallback: nanocode::claude::RefusalFallbackScope,
+    pub(super) diagnostics: bool,
 }
 
 pub(super) struct Session {
@@ -826,6 +832,10 @@ pub(super) async fn open_with_hook(
         .direct_tools_for(|_| true)
         .configure(move |builder| {
             let builder = builder.refusal_fallback_scope(options.fallback);
+            let builder = match options.diagnostics {
+                true => builder.message_diagnostics(),
+                false => builder,
+            };
             let builder = match options.window {
                 Some(window) => builder.context_window_tokens(window),
                 None => builder,

@@ -143,6 +143,7 @@ pub enum Mutation {
     CompactionCachesTail,
     CompactionDropsFallbackContext,
     SummaryCutOffExact,
+    SummaryKeepsCutId,
     TicketUsageInTurn,
     InstallForgetsEffort,
     InstallDropsTail,

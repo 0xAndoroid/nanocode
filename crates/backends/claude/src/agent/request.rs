@@ -141,7 +141,12 @@ fn process_stream_event(
         recovery.observe(&event);
     }
     if let StreamEvent::MessageStart { message } = &event {
-        *message_id = Some(shown.get_or_insert_with(|| message.id.clone()).clone());
+        let displayed =
+            events.is_some() || crate::sim::mutated(crate::sim::Mutation::SummaryKeepsCutId);
+        *message_id = Some(match displayed {
+            true => shown.get_or_insert_with(|| message.id.clone()).clone(),
+            false => message.id.clone(),
+        });
     }
     if let StreamEvent::ContentBlockStart {
         index: block,
