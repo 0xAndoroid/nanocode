@@ -2127,7 +2127,7 @@ impl Model {
             fresh
                 || items.is_empty()
                 || ((filled || *head == scan.head)
-                    && scan.items.len() >= items.len()
+                    && (filled || scan.items.len() >= items.len())
                     && items
                         .iter()
                         .zip(&scan.items)
