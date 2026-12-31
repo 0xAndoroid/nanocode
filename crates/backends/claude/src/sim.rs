@@ -106,6 +106,7 @@ pub enum Mutation {
     OpenAiForkChangesCacheKey,
     CompactionDropsEffortUpdates,
     CompactionLowersTopLevelEffort,
+    SystemNoteStopsAtEffortUpdate,
     CompactionRewritesCachedMedia,
     CompactionDropsInstructions,
     ToolSchemaKeysUncanonicalized,
