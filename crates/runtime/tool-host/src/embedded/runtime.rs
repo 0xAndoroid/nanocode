@@ -588,13 +588,16 @@ impl EmbeddedToolRuntime {
                     None => self.brief.iter().any(|name| name == definition.name()),
                 });
             let summaries = brief.iter().map(summary).collect::<Vec<_>>();
-            let python = crate::code_mode_spec::python_spec_with_preference(
+            let python = crate::code_mode_spec::python_spec_for_session(
                 prefer_direct,
                 &visible_definitions,
                 &summaries,
                 has_deferred_tools || !deferred.is_empty(),
                 mode == EmbeddedToolMode::CodeOnly,
                 self.python_environment_note.as_deref(),
+                self.context
+                    .as_ref()
+                    .and_then(|context| context.bash_timeout_ms()),
             );
             let mut model_definitions = vec![python];
             if let Some(pins) = &self.text_pins
@@ -618,13 +621,16 @@ impl EmbeddedToolRuntime {
             let specs = order_model_specs(direct_definitions, model_definitions, prefer_direct);
             return (specs, code_mode_tool_names);
         }
-        let mut model_definitions = vec![crate::code_mode_spec::python_spec_with_preference(
+        let mut model_definitions = vec![crate::code_mode_spec::python_spec_for_session(
             prefer_direct,
             &visible_definitions,
             &[],
             has_deferred_tools,
             mode == EmbeddedToolMode::CodeOnly,
             self.python_environment_note.as_deref(),
+            self.context
+                .as_ref()
+                .and_then(|context| context.bash_timeout_ms()),
         )];
         if let Some(pins) = &self.text_pins
             && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)

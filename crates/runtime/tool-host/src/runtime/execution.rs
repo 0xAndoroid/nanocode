@@ -1317,13 +1317,14 @@ impl NativeToolRuntime {
                 || !self.registry.providers.is_empty()
                 || self.executors.is_some())
         {
-            vec![crate::code_mode_spec::python_spec_with_preference(
+            vec![crate::code_mode_spec::python_spec_for_session(
                 self.prefer_direct,
                 nested,
                 &provider_summaries,
                 self.deferred_tools_guidance_enabled,
                 exposure == ToolExposure::CodeModeOnly,
                 self.python_environment_note.as_deref(),
+                self.context.bash_timeout_ms(),
             )]
         } else {
             Vec::new()

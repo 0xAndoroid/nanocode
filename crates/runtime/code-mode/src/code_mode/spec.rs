@@ -84,6 +84,17 @@ impl PythonInput {
 
 #[must_use]
 pub fn python_parameters() -> Value {
+    python_parameters_with_limit(None)
+}
+
+fn python_parameters_with_limit(limit_ms: Option<u64>) -> Value {
+    let mut timeout = String::from(
+        "Optional timeout in seconds before interrupting execution via SIGINT (preserves live session variables).",
+    );
+    if let Some(ms) = limit_ms {
+        let seconds = std::time::Duration::from_millis(ms).as_secs_f64();
+        timeout.push_str(&format!(" This session has a hard cap of {seconds} seconds. Exceeding it interrupts the cell even if timeout is larger or omitted."));
+    }
     json!({
         "type": "object",
         "properties": {
@@ -94,7 +105,7 @@ pub fn python_parameters() -> Value {
             },
             "timeout": {
                 "type": "number",
-                "description": "Optional timeout in seconds before interrupting execution via SIGINT (preserves live session variables)."
+                "description": timeout
             },
             "restart": {
                 "type": "boolean",
@@ -115,6 +126,27 @@ pub fn python_spec_with_preference(
     code_mode_only: bool,
     python_environment_note: Option<&str>,
 ) -> ToolDefinition {
+    python_spec_for_session(
+        prefer_direct,
+        definitions,
+        provider_summaries,
+        has_deferred_tools,
+        code_mode_only,
+        python_environment_note,
+        None,
+    )
+}
+
+#[must_use]
+pub fn python_spec_for_session(
+    prefer_direct: bool,
+    definitions: &[ToolDefinition],
+    provider_summaries: &[(String, String)],
+    has_deferred_tools: bool,
+    code_mode_only: bool,
+    python_environment_note: Option<&str>,
+    limit_ms: Option<u64>,
+) -> ToolDefinition {
     let mut description = description::python_description_with(
         definitions,
         provider_summaries,
@@ -128,7 +160,11 @@ pub fn python_spec_with_preference(
         description.push_str("\n\n");
         description.push_str(note);
     }
-    ToolDefinition::function(PYTHON_TOOL_NAME, description, python_parameters())
+    ToolDefinition::function(
+        PYTHON_TOOL_NAME,
+        description,
+        python_parameters_with_limit(limit_ms),
+    )
 }
 
 pub fn exec_spec(
@@ -612,6 +648,14 @@ mod tests {
             python_parameters()["required"],
             json!(["description", "code"])
         );
+        for (ms, seconds) in [(120_000, "120"), (20_000, "20"), (1500, "1.5")] {
+            let parameters = python_parameters_with_limit(Some(ms));
+            let timeout = parameters["properties"]["timeout"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(timeout.contains(&format!("hard cap of {seconds} seconds")));
+            assert!(timeout.contains("interrupts the cell"));
+        }
         for input in [
             r#"{"code":"pass"}"#,
             r#"{"description":" \t","code":"pass"}"#,
