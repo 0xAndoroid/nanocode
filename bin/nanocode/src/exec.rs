@@ -183,9 +183,7 @@ fn run(
             }
             let terminal = std::io::stdout().is_terminal();
             let stalled = stream_turn(
-                agent
-                    .prompt(nanocode::PromptRequest::new(prompt.as_str()))
-                    .await?,
+                acknowledged(&agent, &prompt).await?,
                 std::io::stdout(),
                 terminal,
                 escalation.as_ref().map(|(_, after)| *after),
@@ -206,9 +204,7 @@ fn run(
                     prepared.route.label(model)
                 );
                 stream_turn(
-                    agent
-                        .prompt(nanocode::PromptRequest::new(ESCALATION_PROMPT))
-                        .await?,
+                    acknowledged(&agent, ESCALATION_PROMPT).await?,
                     std::io::stdout(),
                     terminal,
                     None,
@@ -246,6 +242,12 @@ fn run(
         flushed?;
         Ok(())
     })
+}
+
+async fn acknowledged(agent: &nanocode::Agent, prompt: &str) -> Result<nanocode::agent::Turn> {
+    let turn = agent.prompt(nanocode::PromptRequest::new(prompt)).await?;
+    agent.acknowledge().await?;
+    Ok(turn)
 }
 
 async fn stream_interrupted(agent: &nanocode::Agent) -> Result<()> {
