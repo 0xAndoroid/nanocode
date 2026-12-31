@@ -376,6 +376,47 @@ fn apply_part_blobs(part: &Part, cache: &HashMap<String, Resolved>) -> Part {
     part.clone()
 }
 
+pub(crate) fn omit_refused_pdfs(contents: &mut Arc<Vec<Content>>) -> bool {
+    if !contents.iter().any(has_pdf) {
+        return false;
+    }
+    for content in Arc::make_mut(contents)
+        .iter_mut()
+        .filter(|content| has_pdf(content))
+    {
+        for part in Arc::make_mut(&mut content.parts) {
+            if pdf(part) {
+                *part = Part::text(REFUSED_PDF_OMITTED.to_owned());
+            } else if let Some(response) = part.function_response.as_mut() {
+                let before = response.parts.len();
+                response.parts.retain(|part| !pdf(part));
+                if response.parts.len() < before {
+                    append_response_omission(&mut response.response, REFUSED_PDF_OMITTED);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn has_pdf(content: &Content) -> bool {
+    content.parts.iter().any(|part| {
+        pdf(part)
+            || part
+                .function_response
+                .as_ref()
+                .is_some_and(|response| response.parts.iter().any(pdf))
+    })
+}
+
+fn pdf(part: &Part) -> bool {
+    part.inline_data
+        .as_ref()
+        .is_some_and(|inline| inline.mime_type.eq_ignore_ascii_case("application/pdf"))
+}
+
+const REFUSED_PDF_OMITTED: &str = "[The provider rejected the PDF. Its contents are unavailable.]";
+
 fn append_response_omission(response: &mut serde_json::Value, note: &str) {
     let Some(object) = response.as_object_mut() else {
         return;

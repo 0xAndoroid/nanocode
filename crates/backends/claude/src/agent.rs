@@ -5063,6 +5063,36 @@ fn request_too_large(error: &NanocodeError) -> bool {
     let text = response.to_string();
     text.contains("request_too_large") || text.contains("context_length_exceeded")
 }
+fn refused_pdf(error: &NanocodeError) -> bool {
+    let NanocodeError::Response(error) = error else {
+        return false;
+    };
+    let body = match error.0.as_any().downcast_ref::<ClaudeError>() {
+        Some(ClaudeError::Http {
+            status: 400, body, ..
+        }) => body.as_str(),
+        Some(ClaudeError::Protocol(refusal)) => {
+            let Some(body) = refusal.strip_prefix("Messages HTTP 400: ") else {
+                return false;
+            };
+            body
+        }
+        _ => return false,
+    };
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let Some(message) = body["error"]["message"].as_str() else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    body["error"]["type"] == "invalid_request_error"
+        && (message.contains("the pdf specified was not valid")
+            || (message.contains("pdf")
+                && (message.contains("password-protected")
+                    || message.contains("password protected")
+                    || message.contains("encrypted"))))
+}
 fn unsigned_thinking(error: &NanocodeError) -> bool {
     if !matches!(error, NanocodeError::Response(_)) {
         return false;

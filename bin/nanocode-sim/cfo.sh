@@ -1036,6 +1036,8 @@ default_table='
 1 canary_wire_parity_short_nested_bash_timeout canary:8 --scenario wire_parity --mutation short_nested_bash_timeout
 1 canary_wire_parity_block_sleep_without_bg_jobs canary:8 --scenario wire_parity --mutation block_sleep_without_bg_jobs
 1 canary_wire_parity_drop_images_on_frame_cut canary:8 --scenario wire_parity --mutation drop_images_on_frame_cut
+1 canary_wire_parity_claude_refused_pdf canary:4 --scenario wire_parity --mutation claude_refused_pdf_recovery_skipped
+1 canary_wire_parity_antigravity_refused_pdf canary:4 --scenario wire_parity --mutation antigravity_refused_pdf_recovery_skipped
 1 canary_wire_parity_subagent_inherits_fast_mode canary:8 --scenario wire_parity --mutation subagent_inherits_fast_mode
 1 canary_wire_parity_subagent_inherits_one_hour_cache canary:8 --scenario wire_parity --mutation subagent_inherits_one_hour_cache
 1 canary_wire_parity_custom_endpoint_path_doubled canary:4 --scenario wire_parity --mutation custom_endpoint_path_doubled

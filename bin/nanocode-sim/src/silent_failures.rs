@@ -1,3 +1,5 @@
+mod refused_pdf;
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -1423,7 +1425,8 @@ pub fn verify(
     run_async(seed, "silent_failures code_mode_image_and_wait", |_| {
         check_code_mode_image_paths_and_wait_guidance()
     })?;
-    stats.prefix_checks += 18;
+    refused_pdf::verify(seed, mutation)?;
+    stats.prefix_checks += 20;
     *digest = fnv(*digest, b"silent_failures_v3");
     Ok(())
 }

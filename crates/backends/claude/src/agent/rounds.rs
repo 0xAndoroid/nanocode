@@ -207,6 +207,7 @@ pub(super) fn run_rounds<'a>(
             let mut stripped_binding = false;
             let mut fresh_tools = false;
             let mut compacted = false;
+            let mut stripped_pdf = false;
             let mut attempted_scope = String::new();
             let response = loop {
                 if let Some((_, message)) =
@@ -246,6 +247,7 @@ pub(super) fn run_rounds<'a>(
                     (plain_summary, "plain-summary"),
                     (fresh_tools, "fresh-tools"),
                     (compacted, "request-too-large"),
+                    (stripped_pdf, "no-refused-pdf"),
                 ]
                 .iter()
                 .filter(|(retried, _)| *retried)
@@ -304,6 +306,20 @@ pub(super) fn run_rounds<'a>(
                                 &mut plain_summary,
                                 &mut fresh_tools,
                             ) => {}
+                    Err(failure)
+                        if !stripped_pdf
+                            && failure.recovery.is_none()
+                            && refused_pdf(&failure.error)
+                            && !crate::sim::mutated(
+                                crate::sim::Mutation::RefusedPdfRecoverySkipped,
+                            )
+                            && images::omit_refused_pdfs(&mut pending) =>
+                    {
+                        images::omit_refused_pdfs(&mut conversation.messages);
+                        state.kept_prefix.set(None);
+                        state.sent_prefix.update(super::SentPrefix::clear);
+                        stripped_pdf = true;
+                    }
                     Err(failure)
                         if !cursor.context_recovery_attempted
                             && failure.recovery.is_none()

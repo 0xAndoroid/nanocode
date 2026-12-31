@@ -191,6 +191,7 @@ pub(crate) struct ModelFailure {
     message: String,
     retryable: bool,
     kind: RunFailureKind,
+    refused_media: bool,
 }
 
 impl std::fmt::Display for ModelFailure {
@@ -235,7 +236,23 @@ fn model_error(error: &ClientError) -> NanocodeError {
         message: error.to_string(),
         retryable,
         kind,
+        refused_media: matches!(
+            error,
+            ClientError::Status { status: 400, body, .. }
+                if body.contains("the file or media data is empty, corrupted, or malformed")
+        ),
     })))
+}
+
+fn refused_media(error: &NanocodeError) -> bool {
+    matches!(
+        error,
+        NanocodeError::Response(backend) if backend
+            .0
+            .as_any()
+            .downcast_ref::<ModelFailure>()
+            .is_some_and(|failure| failure.refused_media)
+    )
 }
 
 fn is_context_overflow(error: &NanocodeError) -> bool {
@@ -1409,6 +1426,15 @@ impl Inner {
                 }
                 let outcome = match self.reply(state, turn, advance).await {
                     Ok(outcome) => outcome,
+                    Err(error)
+                        if refused_media(&error)
+                            && !crate::sim::mutated(
+                                crate::sim::Mutation::RefusedPdfRecoverySkipped,
+                            )
+                            && crate::images::omit_refused_pdfs(&mut state.contents) =>
+                    {
+                        self.reply(state, turn, false).await?
+                    }
                     Err(error)
                         if is_context_overflow(&error)
                             && !state.contents.is_empty()

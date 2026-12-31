@@ -87,6 +87,8 @@ pub enum WireParityMutation {
     ShortNestedBashTimeout,
     BlockSleepWithoutBgJobs,
     DropImagesOnFrameCut,
+    ClaudeRefusedPdfRecoverySkipped,
+    AntigravityRefusedPdfRecoverySkipped,
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
     SpliceBashDescription,
@@ -150,6 +152,8 @@ impl WireParityMutation {
         Self::ShortNestedBashTimeout,
         Self::BlockSleepWithoutBgJobs,
         Self::DropImagesOnFrameCut,
+        Self::ClaudeRefusedPdfRecoverySkipped,
+        Self::AntigravityRefusedPdfRecoverySkipped,
         Self::SubagentInheritsFastMode,
         Self::SubagentInheritsOneHourCache,
         Self::SpliceBashDescription,
@@ -216,6 +220,10 @@ impl WireParityMutation {
             "short_nested_bash_timeout" => Some(Self::ShortNestedBashTimeout),
             "block_sleep_without_bg_jobs" => Some(Self::BlockSleepWithoutBgJobs),
             "drop_images_on_frame_cut" => Some(Self::DropImagesOnFrameCut),
+            "claude_refused_pdf_recovery_skipped" => Some(Self::ClaudeRefusedPdfRecoverySkipped),
+            "antigravity_refused_pdf_recovery_skipped" => {
+                Some(Self::AntigravityRefusedPdfRecoverySkipped)
+            }
             "subagent_inherits_fast_mode" => Some(Self::SubagentInheritsFastMode),
             "subagent_inherits_one_hour_cache" => Some(Self::SubagentInheritsOneHourCache),
             "splice_bash_description" => Some(Self::SpliceBashDescription),
@@ -286,6 +294,8 @@ impl WireParityMutation {
             Self::ShortNestedBashTimeout => "short_nested_bash_timeout",
             Self::BlockSleepWithoutBgJobs => "block_sleep_without_bg_jobs",
             Self::DropImagesOnFrameCut => "drop_images_on_frame_cut",
+            Self::ClaudeRefusedPdfRecoverySkipped => "claude_refused_pdf_recovery_skipped",
+            Self::AntigravityRefusedPdfRecoverySkipped => "antigravity_refused_pdf_recovery_skipped",
             Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
             Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
             Self::SpliceBashDescription => "splice_bash_description",
