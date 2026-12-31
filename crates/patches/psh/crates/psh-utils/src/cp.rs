@@ -10,7 +10,7 @@ use psh_engine::host::{FileKind, Metadata, OpenOptions, error_text};
 use psh_engine::util::{LocalBoxFuture, UtilCtx};
 
 use crate::common;
-use crate::fsutil::{Need, base_name, is_below, join, resolve, s};
+use crate::fsutil::{Need, base_name, dir_name, is_below, join, resolve, s};
 use crate::opts::{Spec, both, flag, long};
 
 pub const SPEC: Spec = Spec {
@@ -392,6 +392,36 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
     a.dev == b.dev && a.ino == b.ino && a.ino != 0
 }
 
+pub(super) async fn backup(
+    ctx: &UtilCtx<'_>,
+    src: &[u8],
+    src_kind: FileKind,
+    dst: &[u8],
+    suffix: &[u8],
+) -> io::Result<()> {
+    let mut name = dst.to_vec();
+    name.extend_from_slice(suffix);
+    let conflict = match ctx.stat_extra(&name, false).await {
+        Ok((link, extra)) if link.kind == FileKind::Symlink => {
+            (extra.nlink == 1 && same(&link, &ctx.stat(src, false).await?))
+                || (base_name(src) == base_name(&name)
+                    && ctx.canonicalize(&dir_name(src)).await?
+                        == ctx.canonicalize(&dir_name(&name)).await?)
+        }
+        Ok(_) => {
+            src_kind != FileKind::Symlink
+                && ctx.canonicalize(src).await? == ctx.canonicalize(&name).await?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if conflict {
+        let msg = format!("would overwrite source '{}'", s(src));
+        return Err(io::Error::other(msg));
+    }
+    ctx.rename(dst, &name).await
+}
+
 /// Copies `src` to `dst` (a tree when recursive): whether it all went.
 pub fn copy<'a, 'v>(
     ctx: &'a mut UtilCtx<'v>,
@@ -468,9 +498,7 @@ pub fn copy<'a, 'v>(
             let is_source = |m: Metadata| same(&sm, &m);
             let mut same_target = dfollow.is_some_and(is_source);
             if let Some(suffix) = &o.backup {
-                let mut b = dst.clone();
-                b.extend_from_slice(suffix);
-                if let Err(e) = ctx.rename(&dst, &b).await {
+                if let Err(e) = backup(ctx, &src, sm.kind, &dst, suffix).await {
                     fail(ctx, "cannot backup", &dst, &e).await;
                     return false;
                 }

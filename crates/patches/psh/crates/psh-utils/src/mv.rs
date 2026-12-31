@@ -153,13 +153,11 @@ async fn move_one(
             ctx.error(&msg).await;
             return false;
         }
-        if let Some(suffix) = backup {
-            let mut b = dst.to_vec();
-            b.extend_from_slice(suffix);
-            if let Err(e) = ctx.rename(dst, &b).await {
-                fail(ctx, "cannot backup", dst, &e).await;
-                return false;
-            }
+        if let Some(suffix) = backup
+            && let Err(e) = cp::backup(ctx, src, sm.kind, dst, suffix).await
+        {
+            fail(ctx, "cannot backup", dst, &e).await;
+            return false;
         }
     }
     if sm.kind == FileKind::Dir
