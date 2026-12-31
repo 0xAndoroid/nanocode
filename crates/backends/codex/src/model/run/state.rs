@@ -63,6 +63,7 @@ pub(super) struct ConversationState {
     pub(super) managed: ManagedSessionState,
     pub(super) continuation_policy: Option<ContinuationPolicy>,
     pub(super) reasoning: crate::reasoning::ReasoningState,
+    pub(super) force_compaction: bool,
 }
 
 impl ConversationState {
@@ -72,6 +73,7 @@ impl ConversationState {
             managed: ManagedSessionState::new(Vec::new()),
             continuation_policy: None,
             reasoning: Default::default(),
+            force_compaction: false,
         }
     }
 
@@ -88,6 +90,7 @@ impl ConversationState {
             managed: ManagedSessionState::new(history),
             continuation_policy: None,
             reasoning: Default::default(),
+            force_compaction: false,
         })
     }
 
@@ -118,6 +121,7 @@ impl ConversationState {
             managed,
             continuation_policy,
             reasoning: Default::default(),
+            force_compaction: false,
         };
         state.prepare_replay_images();
         if restore_after_images && let Some((previous_response_id, delta_start)) = continuation {
@@ -152,6 +156,7 @@ impl ConversationState {
             managed,
             continuation_policy,
             reasoning: Default::default(),
+            force_compaction: false,
         };
         state.prepare_replay_images();
         if restore_after_images && let Some((previous_response_id, delta_start)) = continuation {

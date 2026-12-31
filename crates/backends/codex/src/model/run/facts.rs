@@ -255,6 +255,26 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         .map(drop)
 }
 
+pub(super) async fn fact_context_overflow(
+    steps: Option<&ExecutionSteps>,
+    defaults: Option<Settings>,
+) -> Result<()> {
+    let Some(steps) = steps else {
+        return Ok(());
+    };
+    let Some(facts) = steps.facts().filter(|facts| facts.keeps_only_facts()) else {
+        return Ok(());
+    };
+    let settings = defaults.ok_or_else(|| {
+        NanocodeError::InvalidExecutionPolicy("a Codex turn has no session settings".into())
+    })?;
+    let decision = CodexDecision::Settings(settings.with_force_compaction(true));
+    facts
+        .commit(decided(facts, steps.operation_id(), decision)?)
+        .await?;
+    Ok(())
+}
+
 pub(super) struct CompactionFact<'a> {
     pub(super) model: &'a str,
     pub(super) status: &'a str,

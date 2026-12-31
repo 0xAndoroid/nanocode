@@ -246,7 +246,6 @@ impl ModelRun {
         config.model_id_prefix = saved.model_id_prefix.clone().map(Arc::from);
         config.store_responses = saved.store_responses;
         config.context_window_tokens = saved.context_window_tokens;
-        self.force_compaction = saved.force_compaction;
         self.turn_compaction = saved.turn_compaction;
         self.instruction_revision = saved.instruction_revision;
         session.factory = session
@@ -292,6 +291,7 @@ impl ModelRun {
             saved.context_usage_is_estimate,
         );
         session.conversation.reasoning = saved.reasoning;
+        session.conversation.force_compaction = saved.force_compaction;
         session
             .conversation
             .prepare_request_policy(self.continuation_policy());
@@ -431,7 +431,7 @@ impl ModelRun {
             warmup_reported: self.stats.warmup_usage.cost.reported(),
             warmup_cost: self.stats.warmup_usage.cost.estimated().cloned(),
             context_window_tokens: self.config.context_window_tokens,
-            force_compaction: self.force_compaction,
+            force_compaction: session.conversation.force_compaction,
             turn_compaction: self.turn_compaction,
             tool_call_indices: self.tool_call_indices.clone(),
             previous_response_id: session

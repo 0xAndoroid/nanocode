@@ -177,7 +177,7 @@ impl ModelRun {
         session.conversation.commit_tail();
         session.context.require_full_reinjection();
         session.preserve_inherited_delta = false;
-        self.force_compaction = false;
+        session.conversation.force_compaction = false;
         let checkpoint =
             Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
         self.session = Some(session);
@@ -374,11 +374,11 @@ impl ModelRun {
                     }
                     return Err(error);
                 }
-                if error
+                let context_overflow = error
                     .responses_error()
-                    .is_some_and(ResponsesError::is_context_window_exceeded)
-                {
-                    self.force_compaction = true;
+                    .is_some_and(ResponsesError::is_context_window_exceeded);
+                if context_overflow && let Some(session) = &mut self.session {
+                    session.conversation.force_compaction = true;
                 }
                 let checkpoint = if self.active_tool_calls.is_empty() {
                     self.detach_turn_cells().await;
@@ -412,6 +412,13 @@ impl ModelRun {
                             .await?,
                     )
                 };
+                if context_overflow && checkpoint.is_some() {
+                    super::facts::fact_context_overflow(
+                        self.execution_steps.as_ref(),
+                        self.defaults,
+                    )
+                    .await?;
+                }
                 let message = error.to_string();
                 self.events
                     .emit(AgentEventKind::RunError, RunError { message: &message })?;

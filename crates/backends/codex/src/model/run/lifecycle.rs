@@ -235,7 +235,7 @@ impl ModelRun {
             return Ok(false);
         };
         let active_context_tokens = session.conversation.active_context_tokens();
-        if !self.force_compaction {
+        if !session.conversation.force_compaction {
             if active_context_tokens < auto_compact_token_limit {
                 return Ok(false);
             }
@@ -296,7 +296,7 @@ impl ModelRun {
         )
         .await?;
         self.announce_compaction(&announced, &status, usage.as_ref())?;
-        self.force_compaction = false;
+        session.conversation.force_compaction = false;
         self.turn_compaction = TurnCompaction::AwaitingRelief;
         Ok(true)
     }

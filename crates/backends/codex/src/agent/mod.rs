@@ -41,8 +41,7 @@ use crate::{
     model::run::{
         CancelKind, CompletedModelTurn, HistoryCheckpoint, ModelCheckpoint, ModelCompactOutcome,
         ModelRun, ModelTurnOutcome, PreparedCheckpoint, TurnEnding, TurnSteering,
-        prepare_checkpoint,
-        prepare_history_checkpoint, prepare_resumed_checkpoint,
+        prepare_checkpoint, prepare_history_checkpoint, prepare_resumed_checkpoint,
     },
     session::{CommittedSession, SessionResume},
 };
@@ -70,6 +69,7 @@ impl InitialResume {
             client_authored,
             context_baseline,
             reasoning,
+            force_compaction,
             checkpoint,
             ..
         } = resume;
@@ -84,6 +84,7 @@ impl InitialResume {
                     prompt_cache_key,
                     context_baseline,
                     reasoning,
+                    force_compaction,
                 }))
             },
             |checkpoint| Self::Exact(Box::new(checkpoint)),

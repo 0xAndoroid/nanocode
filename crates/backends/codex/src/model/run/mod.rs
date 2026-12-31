@@ -123,7 +123,6 @@ pub(crate) struct ModelRun {
 
     instruction_revision: Option<u64>,
     global_instructions: Option<Arc<str>>,
-    force_compaction: bool,
     turn_compaction: TurnCompaction,
     pending_developer_messages: Vec<ResponseItem>,
     execution_steps: Option<ExecutionSteps>,
@@ -217,6 +216,7 @@ pub(crate) struct HistoryCheckpoint {
     pub(crate) prompt_cache_key: Arc<str>,
     pub(crate) context_baseline: Option<ContextBaseline>,
     pub(crate) reasoning: crate::reasoning::ReasoningState,
+    pub(crate) force_compaction: bool,
 }
 
 impl ModelCheckpoint {
@@ -270,6 +270,14 @@ impl ModelCheckpoint {
             usage.server_reasoning_included,
             usage.is_estimate,
         );
+    }
+
+    pub(crate) const fn force_compaction(&self) -> bool {
+        self.conversation.force_compaction
+    }
+
+    pub(crate) const fn restore_force_compaction(&mut self, force_compaction: bool) {
+        self.conversation.force_compaction = force_compaction;
     }
 
     pub(crate) fn snapshot_history(&self) -> Vec<ResponseItem> {
@@ -411,7 +419,6 @@ impl ModelRun {
             host_context,
             instruction_revision: None,
             global_instructions,
-            force_compaction: false,
             turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
@@ -505,7 +512,6 @@ impl ModelRun {
             host_context,
             instruction_revision: None,
             global_instructions,
-            force_compaction: false,
             turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
@@ -995,6 +1001,7 @@ pub(crate) fn prepare_history_checkpoint(
         prompt_cache_key,
         context_baseline,
         reasoning,
+        force_compaction,
     } = resume;
     let selected_agents_md = context_source
         .project_instructions(&workspace)
@@ -1030,6 +1037,7 @@ pub(crate) fn prepare_history_checkpoint(
         None,
     )?;
     checkpoint.restore_reasoning(reasoning);
+    checkpoint.restore_force_compaction(force_compaction);
     let checkpoint = code_only_checkpoint(checkpoint, &runtime);
     Ok(PreparedCheckpoint {
         checkpoint,
