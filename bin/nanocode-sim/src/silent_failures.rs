@@ -27,7 +27,7 @@ use nanocode::{
 };
 use nanocode_agent::{GateHolds, GateWakes};
 use nanocode_agent_core::{ClaudeModel, ModelSelection};
-use nanocode_backend_antigravity::{AntigravityExtract, InlineData, Part};
+use nanocode_backend_antigravity::{AntigravityExtract, InlineData, Part, sim};
 use nanocode_backend_codex::client::{Model as CodexModel, transport::translate_for_sim};
 use nanocode_durability::StoreError;
 use nanocode_gatelog::{Codec, GateStore, MemoryGates, Session, ThinkingRetention};
@@ -311,9 +311,7 @@ async fn check_antigravity_finish_reasons(kv: SimSql) -> Result<(), String> {
         "PROHIBITED_CONTENT",
         "BLOCKLIST",
         "SPII",
-        "MALFORMED_FUNCTION_CALL",
         "UNEXPECTED_TOOL_CALL",
-        "MAX_TOKENS",
     ] {
         let sender = ScriptedSender::new(vec![
             stop_chunk("stale earlier text"),
@@ -370,6 +368,103 @@ async fn check_antigravity_finish_reasons(kv: SimSql) -> Result<(), String> {
             "NC-S1: unexpected output {:?}",
             outcome.final_message
         ));
+    }
+    Ok(())
+}
+
+async fn check_antigravity_finish_recovery(kv: SimSql) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for reason in ["MAX_TOKENS", "MALFORMED_FUNCTION_CALL"] {
+        let partial = match reason {
+            "MAX_TOKENS" => vec![json!({"text": "cut "})],
+            _ => vec![json!({"functionCall": {"name": "inspect_media", "args": {}}})],
+        };
+        let sender = ScriptedSender::new(vec![
+            finish_chunk(partial, Some(reason)),
+            stop_chunk("finished"),
+        ]);
+        let runtime = build_agy_runtime(&kv, sender.clone() as Arc<dyn Sender>, true)?;
+        let (agent, _events) = runtime.spawn().build().await.map_err(|e| e.to_string())?;
+        let result = agent
+            .prompt(PromptRequest::new("answer"))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
+            .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                failures.push(format!("{reason}: {error}"));
+                continue;
+            }
+        };
+        if !result
+            .usage()
+            .is_some_and(|usage| usage.input_tokens() == 2 && usage.output_tokens() == 2)
+        {
+            return Err(format!("{reason}: usage did not include both attempts"));
+        }
+        let bodies = sender.bodies.get();
+        let [before, after] = bodies.as_slice() else {
+            return Err(format!("{reason}: expected two model requests"));
+        };
+        let expected = match reason {
+            "MAX_TOKENS" => {
+                let contents = after["contents"].as_array().ok_or("missing contents")?;
+                let [.., model, user] = contents.as_slice() else {
+                    return Err("missing continuation turns".to_owned());
+                };
+                if model["role"] != "model"
+                    || model["parts"][0]["text"] != "cut "
+                    || user["role"] != "user"
+                {
+                    return Err(format!("{reason}: continuation lost partial output"));
+                }
+                "cut finished"
+            }
+            _ => {
+                if after["contents"] != before["contents"] {
+                    return Err(format!("{reason}: retry carried rejected content"));
+                }
+                "finished"
+            }
+        };
+        if result.final_message != expected {
+            return Err(format!(
+                "{reason}: unexpected output {:?}",
+                result.final_message
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+async fn check_antigravity_finish_exhaustion(kv: SimSql) -> Result<(), String> {
+    for reason in ["MAX_TOKENS", "MALFORMED_FUNCTION_CALL"] {
+        let reply = finish_chunk(vec![], Some(reason));
+        let sender = ScriptedSender::new(vec![reply.clone(), reply]);
+        let retry = nanocode::antigravity::RetryPolicy {
+            max_retries: 1,
+            ..nanocode::antigravity::RetryPolicy::NONE
+        };
+        let harness = agy_harness(sender.clone() as Arc<dyn Sender>).retry(retry);
+        let runtime = agy_runtime(&kv, harness, false)?;
+        let (agent, _events) = runtime.spawn().build().await.map_err(|e| e.to_string())?;
+        let result = agent
+            .prompt(PromptRequest::new("answer"))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
+            .await;
+        if result.is_ok() || sender.bodies.get().len() != 2 {
+            return Err(format!(
+                "{reason}: did not stop at the configured retry limit"
+            ));
+        }
     }
     Ok(())
 }
@@ -1397,6 +1492,21 @@ pub fn verify(
         seed,
         "silent_failures finish",
         check_antigravity_finish_reasons,
+    )?;
+    if mutation == WireParityMutation::AntigravityFinishRecoverySkipped {
+        sim::mutate(sim::Mutation::FinishRecoverySkipped);
+    }
+    let result = run_async(
+        seed,
+        "silent_failures finish recovery",
+        check_antigravity_finish_recovery,
+    );
+    sim::mutate(sim::Mutation::None);
+    result?;
+    run_async(
+        seed,
+        "silent_failures finish exhaustion",
+        check_antigravity_finish_exhaustion,
     )?;
     run_async(
         seed,

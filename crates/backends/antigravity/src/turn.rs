@@ -11,7 +11,7 @@ use nanocode_agent_core::{
     input::{Prompt, PromptMessageRole},
 };
 use nanocode_backend_antigravity_client::{
-    ClientError, Content, FunctionCall, Json, Part, Reply, StreamEvent,
+    Client, ClientError, Content, FunctionCall, Json, Part, Reply, StreamEvent,
 };
 use nanocode_backend_antigravity_tools::{
     REMINDER, local_timestamp, system_message, truncate, with_header,
@@ -88,6 +88,7 @@ struct ModelStream<'a> {
     output: Output,
     events: &'a AgentEventPublisher,
     started: nanocode_platform::Instant,
+    attempt_base: u32,
     attempt_started_ns: Option<u64>,
     send_ns: Option<u64>,
     response_headers_ns: Option<u64>,
@@ -132,9 +133,9 @@ impl ModelStream<'_> {
                             "model_call_index": self.call,
                             "model": self.model,
                             "error_class": error_class,
-                            "attempt": attempt,
-                            "next_attempt": next_attempt,
-                            "max_attempts": max_attempts,
+                            "attempt": attempt.saturating_add(self.attempt_base),
+                            "next_attempt": next_attempt.saturating_add(self.attempt_base),
+                            "max_attempts": max_attempts.saturating_add(u64::from(self.attempt_base)),
                             "delay_ns": u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX),
                             "error": error.to_string(),
                         }),
@@ -364,6 +365,127 @@ fn finish_reason_error(reason: Option<&str>, called: bool) -> Option<NanocodeErr
     }
 }
 
+struct StreamReply {
+    reply: Reply,
+    attempts: u32,
+    priority: bool,
+    recovery_usage: crate::driver::Usage,
+}
+
+enum FinishRecovery {
+    Continue,
+    Retry,
+}
+
+impl FinishRecovery {
+    fn from_reply(reply: &Reply) -> Option<Self> {
+        let reason = reply.finish_reason.as_deref()?;
+        if reason.eq_ignore_ascii_case("MALFORMED_FUNCTION_CALL") {
+            Some(Self::Retry)
+        } else if reason.eq_ignore_ascii_case("MAX_TOKENS") && !has_calls(&reply.parts) {
+            Some(Self::Continue)
+        } else {
+            None
+        }
+    }
+}
+
+fn has_calls(parts: &[Part]) -> bool {
+    parts.iter().any(|part| part.function_call.is_some())
+}
+
+fn extend_reply(contents: &mut Arc<Vec<Content>>, partial: &mut String, parts: &[Part]) {
+    assert!(!has_calls(parts));
+    let text = visible(parts);
+    let contents = Arc::make_mut(contents);
+    if !text.is_empty() {
+        partial.push_str(&text);
+        contents.push(Content::model(vec![Part::text(text)]));
+    }
+    contents.push(Content::user(vec![Part::text(system_message(
+        "The output limit cut this response short. Continue directly from where it stopped.",
+    ))]));
+}
+
+fn prepend_partial(parts: &mut Vec<Part>, mut partial: String) {
+    if partial.is_empty() {
+        return;
+    }
+    if let Some(part) = parts
+        .iter_mut()
+        .find(|part| !part.is_thought() && part.text.is_some())
+        && part.thought_signature.is_none()
+        && let Some(text) = &mut part.text
+    {
+        partial.push_str(text);
+        *text = partial;
+        return;
+    }
+    parts.insert(0, Part::text(partial));
+}
+
+async fn stream_reply(
+    client: &Client,
+    mut request: Request<'_>,
+    stream: &mut ModelStream<'_>,
+    recover: bool,
+) -> std::result::Result<StreamReply, ClientError> {
+    let mut recovery_usage = crate::driver::Usage::default();
+    let mut partial = String::new();
+    let mut attempts = 0u32;
+    let mut remaining =
+        if recover && !crate::sim::mutated(crate::sim::Mutation::FinishRecoverySkipped) {
+            client.max_retries()
+        } else {
+            0
+        };
+    loop {
+        stream.attempt_base = attempts;
+        let (mut reply, used, served_priority) = client
+            .stream_contents_with_tier(
+                &request.profile.model,
+                request.body(),
+                &request.facts(),
+                &mut |event| stream.observe(event),
+            )
+            .await?;
+        attempts = attempts.saturating_add(used);
+        let priority = nanocode_agent_core::ServiceTier::from_fast_mode(request.fast_mode)
+            .served(served_priority.map(nanocode_agent_core::ServiceTier::from_fast_mode))
+            != nanocode_agent_core::ServiceTier::Standard;
+        let recovery = FinishRecovery::from_reply(&reply).filter(|_| remaining > 0);
+        let Some(recovery) = recovery else {
+            prepend_partial(&mut reply.parts, partial);
+            return Ok(StreamReply {
+                reply,
+                attempts,
+                priority,
+                recovery_usage,
+            });
+        };
+        remaining -= 1;
+        recovery_usage.add(reply.usage, priority);
+        match recovery {
+            FinishRecovery::Continue => {
+                extend_reply(&mut request.contents, &mut partial, &reply.parts);
+            }
+            FinishRecovery::Retry => {
+                let error = ClientError::Decode(
+                    "response stopped with finish_reason=MALFORMED_FUNCTION_CALL".to_owned(),
+                );
+                stream.observe(StreamEvent::Retrying {
+                    attempt: used,
+                    next_attempt: used.saturating_add(1),
+                    max_attempts: u64::from(used) + u64::from(remaining) + 1,
+                    delay: std::time::Duration::ZERO,
+                    error: &error,
+                    error_class: "malformed_function_call",
+                });
+            }
+        }
+    }
+}
+
 pub(crate) enum RequestKind<'a> {
     Reply { turn_id: &'a str },
     Extra(&'a Content),
@@ -445,15 +567,27 @@ impl crate::driver::Usage {
             tokens.output_tokens += output;
         }
     }
+
+    const fn has_tokens(self) -> bool {
+        self.total != 0 || self.input != 0 || self.output != 0
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.input += other.input;
+        self.cached += other.cached;
+        self.output += other.output;
+        self.reasoning += other.reasoning;
+        self.total += other.total;
+        if let Some(other) = other.priority {
+            let tokens = self.priority.get_or_insert_default();
+            tokens.input_tokens += other.input_tokens;
+            tokens.cached_input_tokens += other.cached_input_tokens;
+            tokens.output_tokens += other.output_tokens;
+        }
+    }
 }
 
-fn call_billing(
-    model: &str,
-    usage: nanocode_backend_antigravity_client::Usage,
-    priority: bool,
-) -> ModelCallBilling {
-    let mut call = crate::driver::Usage::default();
-    call.add(usage, priority);
+fn call_billing(model: &str, call: crate::driver::Usage) -> ModelCallBilling {
     let totals = reported(model, call);
     let cost = match totals.estimated_cost() {
         Some(estimate) => ModelCallCost::EstimatedFromUsage(estimate.amount().nano_usd()),
@@ -463,7 +597,7 @@ fn call_billing(
         None => ModelCallCost::Unpriced,
     };
     ModelCallBilling {
-        service_tier: if priority {
+        service_tier: if call.priority.is_some() {
             nanocode_agent_core::ServiceTier::Priority
         } else {
             nanocode_agent_core::ServiceTier::Standard
@@ -473,7 +607,7 @@ fn call_billing(
 }
 
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
-    let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
+    let has_usage = usage.has_tokens();
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
         .then(|| {
             GeminiTokens {
@@ -509,12 +643,17 @@ enum Phase {
 
 enum Replayed {
     None,
-    Reply(Reply, bool),
+    Reply {
+        reply: Reply,
+        priority: bool,
+        recovery_usage: Option<Box<crate::driver::Usage>>,
+    },
     Preempted,
 }
 
 pub(crate) struct CallMetadata {
     priority: bool,
+    recovery_usage: Option<Box<crate::driver::Usage>>,
     pub duration_ns: u64,
     pub time_to_first_event_ns: Option<u64>,
     pub time_to_first_output_ns: Option<u64>,
@@ -665,7 +804,7 @@ impl Inner {
             RequestKind::Extra(_) => Vec::new(),
         };
         let request = Request {
-            contents: &contents,
+            contents,
             extra: extra.as_ref(),
             prefix: &config.prefix,
             profile: &profile,
@@ -677,10 +816,8 @@ impl Inner {
             labels: crate::request::LabelsMode::for_route(&config.client.endpoint().route),
             fast_mode: self.fast_mode(),
         };
-        let body = request.body();
-        let facts = request.facts();
         let effort_label = effort(&profile);
-        let input_item_count = contents.len() + usize::from(extra.is_some());
+        let input_item_count = request.contents.len() + usize::from(extra.is_some());
         let context_window = (!crate::sim::mutated(
             crate::sim::Mutation::ModelCallContextWindowMissing,
         ))
@@ -719,13 +856,15 @@ impl Inner {
             output,
             events,
             started,
+            attempt_base: 0,
             attempt_started_ns: None,
             send_ns: None,
             response_headers_ns: None,
             first_event: None,
             first_output: None,
         };
-        let mut on_event = |event: StreamEvent<'_>| stream.observe(event);
+        let recover = matches!(kind, RequestKind::Reply { .. });
+        let fast_mode = request.fast_mode;
         let reply = nanocode_sync::select! {
             () = steered(preempt) => {
                 let duration_ns = elapsed_ns(started);
@@ -745,13 +884,15 @@ impl Inner {
                 );
                 return Ok(RequestOutcome::Preempted);
             }
-            reply = config
-                .client
-                .stream_contents_with_tier(&profile.model, body, &facts, &mut on_event)
+            reply = stream_reply(&config.client, request, &mut stream, recover)
                 .instrument(span.clone()) => reply,
         };
-        drop(on_event);
-        let (reply, attempt, served_priority) = match reply {
+        let StreamReply {
+            reply,
+            attempts,
+            priority,
+            recovery_usage,
+        } = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 let duration_ns = elapsed_ns(started);
@@ -781,14 +922,9 @@ impl Inner {
                 return Err(failure);
             }
         };
-        let priority = nanocode_agent_core::ServiceTier::from_fast_mode(request.fast_mode)
-            .served(served_priority.map(nanocode_agent_core::ServiceTier::from_fast_mode))
-            != nanocode_agent_core::ServiceTier::Standard;
-        let usage = reply.usage;
-        let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
-        let total_tokens = usage
-            .total_token_count
-            .max(usage.prompt_token_count + output_tokens);
+        let mut usage = recovery_usage;
+        usage.add(reply.usage, priority);
+        let total_tokens = usage.total.max(usage.input + usage.output);
         let duration_ns = elapsed_ns(started);
         let first_event_ns = stream.first_event.unwrap_or(duration_ns);
         let finish_status = reply
@@ -804,17 +940,17 @@ impl Inner {
         let reported_attempt = if crate::sim::mutated(crate::sim::Mutation::RetryAttemptLost) {
             1
         } else {
-            attempt
+            attempts
         };
         span.record("model.attempts", reported_attempt);
         span.record("model.response.status", finish_status.as_str());
         span.record("model.output.item_count", reply.parts.len());
         span.record("model.tool_call_count", tool_calls);
-        span.record("input_tokens", usage.prompt_token_count);
-        span.record("cached_input_tokens", usage.cached_content_token_count);
+        span.record("input_tokens", usage.input);
+        span.record("cached_input_tokens", usage.cached);
         span.record("cache_write_input_tokens", 0_u64);
-        span.record("output_tokens", output_tokens);
-        span.record("reasoning_output_tokens", usage.thoughts_token_count);
+        span.record("output_tokens", usage.output);
+        span.record("reasoning_output_tokens", usage.reasoning);
         span.record("total_tokens", total_tokens);
         span.record("time_to_first_event_ns", first_event_ns);
         if let Some(first_output_ns) = stream.first_output {
@@ -827,7 +963,7 @@ impl Inner {
             "call_index": call,
             "model_call_index": call,
             "model": profile.model,
-            "billing": call_billing(&profile.model, usage, priority),
+            "billing": call_billing(&profile.model, usage),
             "attempt": reported_attempt,
             "connection_generation": 0,
             "status": finish_status,
@@ -836,13 +972,13 @@ impl Inner {
             "time_to_first_output_ns": stream.first_output,
             "tool_calls": tool_calls,
             "usage": {
-                "input_tokens": usage.prompt_token_count,
+                "input_tokens": usage.input,
                 "input_tokens_details": {
-                    "cached_tokens": usage.cached_content_token_count,
+                    "cached_tokens": usage.cached,
                     "cache_write_tokens": 0,
                 },
-                "output_tokens": output_tokens,
-                "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
+                "output_tokens": usage.output,
+                "output_tokens_details": {"reasoning_tokens": usage.reasoning},
                 "total_tokens": total_tokens,
             },
         });
@@ -850,10 +986,14 @@ impl Inner {
             if matches!(kind, RequestKind::Extra(_)) {
                 object.insert("outside_turn_usage".to_owned(), Value::Bool(true));
             }
-            if request.fast_mode || priority {
+            if fast_mode || usage.priority.is_some() {
                 object.insert(
                     "service_tier".to_owned(),
-                    json!(if priority { "priority" } else { "standard" }),
+                    json!(if usage.priority.is_some() {
+                        "priority"
+                    } else {
+                        "standard"
+                    }),
                 );
             }
             if !crate::sim::mutated(crate::sim::Mutation::TimingDropped) {
@@ -872,6 +1012,9 @@ impl Inner {
             reply,
             CallMetadata {
                 priority,
+                recovery_usage: recovery_usage
+                    .has_tokens()
+                    .then(|| Box::new(recovery_usage)),
                 duration_ns,
                 time_to_first_event_ns: stream.first_event,
                 time_to_first_output_ns: stream.first_output,
@@ -879,7 +1022,7 @@ impl Inner {
         ))
     }
 
-    fn log_usage(&self, call: u64, model: &str, usage: nanocode_backend_antigravity_client::Usage) {
+    fn log_usage(&self, call: u64, model: &str, usage: crate::driver::Usage) {
         use std::io::Write as _;
         let Some(logs) = &self.config.logs else {
             return;
@@ -887,11 +1030,11 @@ impl Inner {
         let line = json!({
             "call_index": call,
             "model": model,
-            "prompt_tokens": usage.prompt_token_count,
-            "cache_read_tokens": usage.cached_content_token_count,
-            "output_tokens": usage.candidates_token_count,
-            "thoughts_tokens": usage.thoughts_token_count,
-            "total_tokens": usage.total_token_count,
+            "prompt_tokens": usage.input,
+            "cache_read_tokens": usage.cached,
+            "output_tokens": usage.output.saturating_sub(usage.reasoning),
+            "thoughts_tokens": usage.reasoning,
+            "total_tokens": usage.total,
         });
         let _ = std::fs::create_dir_all(logs);
         if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -1535,14 +1678,20 @@ impl Inner {
             .get("priority")
             .and_then(Value::as_bool)
             .unwrap_or_default();
-        Ok(Replayed::Reply(
-            Reply {
+        let recovery_usage = output
+            .get("recovery_usage")
+            .map(|usage| serde_json::from_value(usage.clone()))
+            .transpose()
+            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
+        Ok(Replayed::Reply {
+            reply: Reply {
                 parts,
                 usage,
                 ..Reply::default()
             },
             priority,
-        ))
+            recovery_usage,
+        })
     }
 
     async fn finish_model(&self, state: &State, step: &str, output: &Value) -> Result<()> {
@@ -1603,13 +1752,22 @@ impl Inner {
             self.sync_facts(&turn.id, &state.contents).await?;
             self.pin_facts().await?;
         }
-        let (reply, priority, metadata) = match replayed {
+        let (reply, priority, recovery_usage, metadata) = match replayed {
             Replayed::Preempted => {
                 state.calls += 1;
                 state.progress.calls = index;
                 return Ok(ReplyOutcome::Preempted);
             }
-            Replayed::Reply(reply, priority) => (reply, priority, None),
+            Replayed::Reply {
+                reply,
+                priority,
+                recovery_usage,
+            } => (
+                reply,
+                priority,
+                recovery_usage.as_deref().copied().unwrap_or_default(),
+                None,
+            ),
             Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
                 let mut preempt = (self.config.steer_preempts_model
@@ -1633,7 +1791,12 @@ impl Inner {
                     )
                     .await?
                 {
-                    RequestOutcome::Reply(reply, meta) => (reply, meta.priority, Some(meta)),
+                    RequestOutcome::Reply(reply, meta) => (
+                        reply,
+                        meta.priority,
+                        meta.recovery_usage.as_deref().copied().unwrap_or_default(),
+                        Some(meta),
+                    ),
                     RequestOutcome::Preempted => {
                         state.calls += 1;
                         state.progress.calls = index;
@@ -1646,12 +1809,14 @@ impl Inner {
         };
         state.calls += 1;
         state.progress.calls = index;
-        let output_tokens = reply.usage.candidates_token_count + reply.usage.thoughts_token_count;
-        state.progress.usage.add(reply.usage, priority);
+        let mut call_usage = recovery_usage;
+        call_usage.add(reply.usage, priority);
+        let output_tokens = call_usage.output;
+        state.progress.usage.merge(call_usage);
         state.prompt_tokens = reply.usage.prompt_token_count;
         state.step += 1;
         let parts = normalize(reply.parts, self.profile.get().skip_signature);
-        let called = parts.iter().any(|part| part.function_call.is_some());
+        let called = has_calls(&parts);
         if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), called) {
             return Err(error);
         }
@@ -1669,19 +1834,9 @@ impl Inner {
         }
         if !recorded {
             let ids = crate::record::call_ids(&turn.id, call_index, &parts);
-            let call_cost = if self.fast_mode() || priority {
-                let tokens = GeminiTokens {
-                    input_tokens: reply.usage.prompt_token_count,
-                    cached_input_tokens: reply.usage.cached_content_token_count,
-                    output_tokens,
-                };
-                let premium = if priority {
-                    tokens
-                } else {
-                    GeminiTokens::default()
-                };
-                tokens
-                    .estimate_with_priority(self.config.model.as_str(), premium)
+            let call_cost = if self.fast_mode() || call_usage.priority.is_some() {
+                reported(self.config.model.as_str(), call_usage)
+                    .estimated_cost()
                     .map(|cost| cost.amount())
             } else {
                 None
@@ -1710,6 +1865,9 @@ impl Inner {
             .await?;
         }
         let mut output = json!({"parts": parts, "usage": reply.usage});
+        if recovery_usage.has_tokens() {
+            output["recovery_usage"] = json!(recovery_usage);
+        }
         if priority {
             output["priority"] = Value::Bool(true);
         }

@@ -996,6 +996,10 @@ impl Client {
         Ok(Self::new(endpoint, Self::native_sender()?))
     }
 
+    pub const fn max_retries(&self) -> u32 {
+        self.retry.max_retries
+    }
+
     #[must_use]
     pub const fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
