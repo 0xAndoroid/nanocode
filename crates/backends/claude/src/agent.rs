@@ -6611,6 +6611,7 @@ impl State {
                 orchestration: "claude",
                 duration_ms: ns / 1_000_000,
                 duration_ns: ns,
+                usage,
                 estimated_cost: cost,
                 cost_usd: cost.map(|cost| cost.amount().as_f64()),
                 cost_status: usage.map_or(CostStatus::Other, TurnUsage::cost_status),

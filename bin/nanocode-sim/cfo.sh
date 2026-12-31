@@ -974,6 +974,7 @@ default_table='
 4 cross_provider_parity pass --scenario cross_provider_parity
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_claude_reported_call_price_ignored canary:8 --scenario cross_provider_parity --mutation claude_reported_call_price_ignored
+1 canary_claude_terminal_usage_lost canary:8 --scenario cross_provider_parity --mutation claude_terminal_usage_lost
 1 canary_cross_provider_parity_call_billing_lost canary --scenario cross_provider_parity --mutation call_billing_lost
 1 canary_cross_provider_parity_unknown_cost_status_refused canary:8 --scenario cross_provider_parity --mutation unknown_cost_status_refused
 1 canary_cross_provider_parity_unpriced_as_zero canary --scenario cross_provider_parity --mutation unpriced_as_zero

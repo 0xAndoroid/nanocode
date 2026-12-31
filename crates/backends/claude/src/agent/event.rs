@@ -48,6 +48,8 @@ pub(super) struct RunFinished<'a> {
     pub(super) orchestration: &'static str,
     pub(super) duration_ms: u64,
     pub(super) duration_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) usage: Option<&'a nanocode_agent_core::TurnUsage>,
     pub(super) estimated_cost: Option<&'a EstimatedUsdCost>,
     pub(super) cost_usd: Option<f64>,
     pub(super) cost_status: CostStatus,
