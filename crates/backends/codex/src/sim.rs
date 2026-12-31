@@ -67,6 +67,7 @@ pub enum Mutation {
     PreCompactionSnapshotStale,
     PostCompactionContextDropped,
     WebSearchIncompleteAsSuccess,
+    ImageOriginMissing,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -1,4 +1,5 @@
 mod direct_tools;
+mod image_origin;
 
 use std::{ops::Range, process::ExitCode, sync::Arc};
 
@@ -39,6 +40,7 @@ pub enum HarnessBisectMutation {
     AllowUltraForPersistent,
     CodexLiteParallelToolCalls,
     CodexDirectWebRunOffered,
+    CodexImageOriginMissing,
 }
 
 impl HarnessBisectMutation {
@@ -52,6 +54,7 @@ impl HarnessBisectMutation {
         Self::AllowUltraForPersistent,
         Self::CodexLiteParallelToolCalls,
         Self::CodexDirectWebRunOffered,
+        Self::CodexImageOriginMissing,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -66,6 +69,7 @@ impl HarnessBisectMutation {
             "allow_ultra_for_persistent" => Some(Self::AllowUltraForPersistent),
             "codex_lite_parallel_tool_calls" => Some(Self::CodexLiteParallelToolCalls),
             "codex_direct_web_run_offered" => Some(Self::CodexDirectWebRunOffered),
+            "codex_image_origin_missing" => Some(Self::CodexImageOriginMissing),
             _ => None,
         }
     }
@@ -82,6 +86,7 @@ impl HarnessBisectMutation {
             Self::AllowUltraForPersistent => "allow_ultra_for_persistent",
             Self::CodexLiteParallelToolCalls => "codex_lite_parallel_tool_calls",
             Self::CodexDirectWebRunOffered => "codex_direct_web_run_offered",
+            Self::CodexImageOriginMissing => "codex_image_origin_missing",
         }
     }
 
@@ -871,6 +876,7 @@ fn run_seed_inner(seed: u64, mutation: HarnessBisectMutation) -> Outcome {
         .and_then(|()| check_code_mode_image_forwarding(seed, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex_refusal_surface(seed, mutation, &mut stats, &mut digest))
         .and_then(|()| direct_tools::verify(seed, mutation))
+        .and_then(|()| image_origin::verify(seed, mutation))
         .and_then(|()| check_early_stop_guard(seed, mutation, &mut stats, &mut digest))
         .err();
 
