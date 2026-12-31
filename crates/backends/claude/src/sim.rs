@@ -130,6 +130,7 @@ pub enum Mutation {
     PostCompactContextBeforeRetained,
     ContextOverflowIgnored,
     RefusedPdfRecoverySkipped,
+    PromptValidationSkipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -505,6 +505,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         Box::pin(async move { prompt })
     }
 
+    fn validate_recordable_prompt(&self, _prompt: &Prompt) -> Result<()> {
+        Ok(())
+    }
+
     fn harness_family(&self) -> crate::HarnessFamily;
 
     fn capabilities(&self) -> Capabilities;

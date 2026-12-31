@@ -8376,6 +8376,13 @@ impl LifecycleBackend for Driver {
         })
     }
 
+    fn validate_recordable_prompt(&self, prompt: &Prompt) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::PromptValidationSkipped) {
+            return Ok(());
+        }
+        crate::prompt::validate_recorded(prompt)
+    }
+
     fn harness_family(&self) -> HarnessFamily {
         HarnessFamily::Claude
     }

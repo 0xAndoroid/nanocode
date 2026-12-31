@@ -109,6 +109,7 @@ pub enum CarryMutation {
     CodexFactsStaleFoldKept,
     ClaudeMaxTokensKeepsThinking,
     ClaudePromptImageUnbounded,
+    ClaudePromptValidationSkipped,
     AntigravityFactsResumeExecutes,
     AntigravityFactsTurnUnseeded,
     AntigravityFactsRedispatches,
@@ -180,6 +181,7 @@ impl CarryMutation {
         Self::CodexFactsStaleFoldKept,
         Self::ClaudeMaxTokensKeepsThinking,
         Self::ClaudePromptImageUnbounded,
+        Self::ClaudePromptValidationSkipped,
         Self::AntigravityFactsResumeExecutes,
         Self::AntigravityFactsTurnUnseeded,
         Self::AntigravityFactsRedispatches,
@@ -258,6 +260,7 @@ impl CarryMutation {
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
             Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
             Self::ClaudePromptImageUnbounded => "claude_prompt_image_unbounded",
+            Self::ClaudePromptValidationSkipped => "claude_prompt_validation_skipped",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
             Self::AntigravityFactsRedispatches => "antigravity_facts_redispatches",
@@ -368,6 +371,7 @@ impl CarryMutation {
             | Self::ClaudeCompactionSkippedOnResume
             | Self::CodexCancelLeavesToolUnsettled
             | Self::ClaudeMaxTokensKeepsThinking
+            | Self::ClaudePromptValidationSkipped
             | Self::ClaudePromptImageUnbounded => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -455,6 +459,9 @@ impl CarryMutation {
             }
             Self::ClaudePromptImageUnbounded => {
                 nanocode::claude::sim::Mutation::PromptImageUnbounded
+            }
+            Self::ClaudePromptValidationSkipped => {
+                nanocode::claude::sim::Mutation::PromptValidationSkipped
             }
             _ => nanocode::claude::sim::Mutation::None,
         }
@@ -1350,6 +1357,7 @@ async fn carry_turn(
         | CarryMutation::ClaudeCompactionSkippedOnResume
         | CarryMutation::CodexCancelLeavesToolUnsettled
         | CarryMutation::ClaudeMaxTokensKeepsThinking
+        | CarryMutation::ClaudePromptValidationSkipped
         | CarryMutation::ClaudePromptImageUnbounded => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }

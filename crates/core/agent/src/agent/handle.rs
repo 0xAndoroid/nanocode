@@ -1170,7 +1170,7 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let admitted_id = request_id.clone();
         let (request, key, _, resuming) = self.admit(admitted_id.as_deref()).await?;
-        let prompt = self.recordable_prompt(prompt).await;
+        let prompt = self.recordable_prompt(prompt).await?;
         let durable = match (&self.turns, &request_id) {
             (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
                 Begun::Run(turns, id) => Some((turns, id)),
@@ -1252,11 +1252,13 @@ impl Agent {
         })
     }
 
-    async fn recordable_prompt(&self, prompt: Prompt) -> Prompt {
-        match &self.turns {
-            Some(_) => self.backend.recordable_prompt(prompt).await,
-            None => prompt,
+    async fn recordable_prompt(&self, prompt: Prompt) -> Result<Prompt> {
+        if self.turns.is_none() {
+            return Ok(prompt);
         }
+        let prompt = self.backend.recordable_prompt(prompt).await;
+        self.backend.validate_recordable_prompt(&prompt)?;
+        Ok(prompt)
     }
 
     fn durable_request_id(&self, request_id: Option<String>) -> Option<String> {
@@ -1340,7 +1342,7 @@ impl Agent {
                 .as_deref()
                 .is_some_and(|id| self.is_request_cancelled(id));
         let submit_directly = interrupted || cancel_on_admission;
-        let prompt = self.recordable_prompt(prompt).await;
+        let prompt = self.recordable_prompt(prompt).await?;
         let durable = match (&self.turns, &request_id) {
             (Some(_), Some(_))
                 if !submit_directly
