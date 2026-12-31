@@ -15,6 +15,8 @@ use nanocode_tools::{Tool, ToolContext, ToolInput, ToolOutput, ToolOutputContent
 mod catalog;
 mod client;
 mod config;
+mod events;
+pub use events::McpEventCatalog;
 #[cfg(not(target_family = "wasm"))]
 mod dispatch;
 pub mod embedded;

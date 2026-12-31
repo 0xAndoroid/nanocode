@@ -95,7 +95,23 @@ pub struct Stateless {
     client: Client,
     options: StatelessOptions,
     client_info: Value,
-    versions: AtomMap<String, &'static str>,
+    versions: AtomMap<String, Negotiated>,
+}
+
+#[derive(Clone, Copy)]
+struct Negotiated {
+    version: &'static str,
+    events: bool,
+}
+
+impl Negotiated {
+    fn from_result(version: &'static str, result: &Value) -> Self {
+        Self {
+            version,
+            events: stateless(version)
+                && ServerCapabilities::from_negotiated(result).supports_events(),
+        }
+    }
 }
 
 struct Answer {
@@ -148,7 +164,10 @@ impl Stateless {
             StatelessError::Unanswered(message) => StatelessError::Unsent(message),
             error => error,
         })?;
-        self.keep(endpoint, negotiated.0);
+        self.keep(
+            endpoint,
+            Negotiated::from_result(negotiated.0, &negotiated.1),
+        );
         Ok(negotiated)
     }
 
@@ -170,10 +189,8 @@ impl Stateless {
         headers: &HeaderMap,
     ) -> Result<Value, StatelessError> {
         let mut params = self.with_meta(params);
-        let version = match self.versions.get(endpoint) {
-            Some(version) => version,
-            None => self.negotiate(endpoint, headers).await?.0,
-        };
+        let negotiated = self.version_for(endpoint, method, headers).await?;
+        let version = negotiated.version;
         let mut sent = version;
         let mut answer = self
             .post(endpoint, method, &mut params, Some(version), headers)
@@ -185,14 +202,21 @@ impl Stateless {
                 spoken = spoken,
                 "MCP server refused the kept protocol version"
             );
-            self.keep(endpoint, spoken);
+            self.keep(
+                endpoint,
+                Negotiated {
+                    version: spoken,
+                    ..negotiated
+                },
+            );
             sent = spoken;
             answer = self
                 .post(endpoint, method, &mut params, Some(spoken), headers)
                 .await?;
         }
         if answer.status == StatusCode::BAD_REQUEST {
-            self.versions.remove_if(endpoint, |kept| *kept == sent);
+            self.versions
+                .remove_if(endpoint, |kept| kept.version == sent);
         }
         read(endpoint, answer)
     }
@@ -205,10 +229,8 @@ impl Stateless {
         headers: &HeaderMap,
     ) -> Result<StatelessStream, StatelessError> {
         let mut params = self.with_meta(params);
-        let version = match self.versions.get(endpoint) {
-            Some(version) => version,
-            None => self.negotiate(endpoint, headers).await?.0,
-        };
+        let negotiated = self.version_for(endpoint, method, headers).await?;
+        let version = negotiated.version;
         let mut sent = version;
         let mut reply = self
             .post_reply(endpoint, method, &mut params, Some(version), headers)
@@ -217,13 +239,20 @@ impl Stateless {
             let answer = self.answer(endpoint, reply).await?;
             if let Some(spoken) = refusal(&answer).and_then(|supported| newer(&supported, version))
             {
-                self.keep(endpoint, spoken);
+                self.keep(
+                    endpoint,
+                    Negotiated {
+                        version: spoken,
+                        ..negotiated
+                    },
+                );
                 sent = spoken;
                 reply = self
                     .post_reply(endpoint, method, &mut params, Some(spoken), headers)
                     .await?;
             } else {
-                self.versions.remove_if(endpoint, |kept| *kept == sent);
+                self.versions
+                    .remove_if(endpoint, |kept| kept.version == sent);
                 return Err(read(endpoint, answer).err().unwrap_or_else(|| {
                     StatelessError::Status {
                         endpoint: endpoint.to_owned(),
@@ -233,7 +262,8 @@ impl Stateless {
             }
         }
         if reply.status == StatusCode::BAD_REQUEST {
-            self.versions.remove_if(endpoint, |kept| *kept == sent);
+            self.versions
+                .remove_if(endpoint, |kept| kept.version == sent);
         }
         let event_stream = is_mime(content_type(&reply).as_deref(), EVENT_STREAM_MIME_TYPE);
         if !reply.status.is_success() || !event_stream {
@@ -477,7 +507,28 @@ impl Stateless {
         Ok((spoken, result))
     }
 
-    fn keep(&self, endpoint: &str, version: &'static str) {
+    async fn version_for(
+        &self,
+        endpoint: &str,
+        method: &str,
+        headers: &HeaderMap,
+    ) -> Result<Negotiated, StatelessError> {
+        let negotiated = match self.versions.get(endpoint) {
+            Some(kept) => kept,
+            None => {
+                let (version, result) = self.negotiate(endpoint, headers).await?;
+                Negotiated::from_result(version, &result)
+            }
+        };
+        if method.starts_with("events/") && !negotiated.events {
+            return Err(StatelessError::Unsent(
+                "server/discover did not advertise MCP Events".to_owned(),
+            ));
+        }
+        Ok(negotiated)
+    }
+
+    fn keep(&self, endpoint: &str, version: Negotiated) {
         let kept_max = self.options.versions_kept_max;
         self.versions.update(|versions| {
             if versions.len() >= kept_max && !versions.contains_key(endpoint) {
@@ -558,6 +609,23 @@ impl Stateless {
             match version.filter(|version| stateless(version)) {
                 Some(version) => {
                     meta.insert(PROTOCOL_VERSION_META_KEY.to_owned(), version.into());
+                    if method == SERVER_DISCOVER || method.starts_with("events/") {
+                        let extensions = meta
+                            .get_mut(CLIENT_CAPABILITIES_META_KEY)
+                            .and_then(Value::as_object_mut)
+                            .and_then(|caps| {
+                                caps.entry("extensions")
+                                    .or_insert_with(|| serde_json::json!({}))
+                                    .as_object_mut()
+                            })
+                            .ok_or_else(|| {
+                                StatelessError::Unsent("invalid MCP client capabilities".to_owned())
+                            })?;
+                        extensions.insert(
+                            nanocode_mcp::EVENTS_EXTENSION.to_owned(),
+                            serde_json::json!({}),
+                        );
+                    }
                 }
                 None => {
                     meta.remove(PROTOCOL_VERSION_META_KEY);
@@ -695,6 +763,15 @@ impl StatelessStream {
         }
     }
 
+    #[must_use]
+    pub fn matches_subscription(&self, params: Option<&Value>) -> bool {
+        params
+            .and_then(|value| value.get("_meta"))
+            .and_then(|meta| meta.get(nanocode_mcp::SUBSCRIPTION_ID_META_KEY))
+            .and_then(Value::as_i64)
+            == Some(REQUEST_ID)
+    }
+
     pub async fn next_message(
         &mut self,
         idle_timeout: Option<Duration>,
@@ -748,6 +825,11 @@ impl StatelessStream {
                     })?;
                 }
             }
+            if self.parser.invalid_utf8() {
+                return Err(StatelessError::Unanswered(
+                    "invalid UTF-8 in MCP stream".to_owned(),
+                ));
+            }
             for event in events {
                 if !event.is_message() {
                     continue;
@@ -797,7 +879,7 @@ fn from_value<R: DeserializeOwned>(
     })
 }
 
-fn request_headers(
+pub(crate) fn request_headers(
     endpoint: &str,
     method: &str,
     params: &JsonObject,

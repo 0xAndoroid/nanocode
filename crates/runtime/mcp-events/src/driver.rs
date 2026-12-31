@@ -571,6 +571,40 @@ impl McpEventDriver {
         Ok(delivered)
     }
 
+    pub async fn resume_push(
+        &self,
+        transport: &dyn McpTransport,
+        spec: &SubscriptionSpec,
+    ) -> Result<u32, DriverError> {
+        if spec.mode != DeliveryMode::Push {
+            return Err(DriverError::InvalidSpec(
+                "expected push delivery".to_owned(),
+            ));
+        }
+        let key = subscription_key(
+            &spec.server,
+            &spec.principal,
+            &spec.event_name,
+            &spec.arguments,
+        );
+        match self.store.get_subscription(&key).await? {
+            None => {
+                self.subscribe(transport, spec, unix_millis()).await?;
+            }
+            Some(record)
+                if record.mode != DeliveryMode::Push
+                    || record.status != SubscriptionStatus::Active =>
+            {
+                return Err(DriverError::InvalidSpec(
+                    "subscription is not active for push".to_owned(),
+                ));
+            }
+            Some(_) => {}
+        }
+        self.drive_stream_once(transport, &key, spec.max_age_ms)
+            .await
+    }
+
     pub async fn drive_stream_once(
         &self,
         transport: &dyn McpTransport,
@@ -592,99 +626,69 @@ impl McpEventDriver {
             max_age_ms,
             heartbeat_ms: record.heartbeat_ms,
         };
-        let mut stream = match transport.open_event_stream(&params).await {
-            Ok(stream) => stream,
-            Err(McpTransportError::Rpc(rpc)) if is_terminal_subscription_error(&rpc) => {
-                self.terminate_subscription(&record, rpc, unix_millis())
-                    .await?;
-                return Ok(0);
-            }
-            Err(error) => return Err(DriverError::Transport(error)),
-        };
-        let mut delivered = 0_u32;
-        let mut idle_limit = Duration::from_millis(
-            record
-                .heartbeat_ms
-                .unwrap_or(self.config.default_heartbeat_ms)
-                .saturating_mul(HEARTBEAT_LIVENESS_MULTIPLIER),
-        );
-        let mut activated = false;
-        while let Some(message) = stream.next(Some(idle_limit)).await? {
-            let now_ms = unix_millis();
-            match message {
-                EventStreamMessage::Active(active) => {
-                    activated = true;
-                    let granted_ms = active
-                        .heartbeat_ms
-                        .unwrap_or(self.config.default_heartbeat_ms)
-                        .max(1);
-                    idle_limit = Duration::from_millis(
-                        granted_ms.saturating_mul(HEARTBEAT_LIVENESS_MULTIPLIER),
-                    );
-                    if let Some(cursor) = active.cursor.clone() {
-                        record.cursor = Some(cursor);
-                    }
-                    self.store
-                        .advance_subscription_cursor(
-                            &record.sub_key,
-                            record.cursor.as_deref(),
-                            record.next_poll_ms,
-                            None,
-                            now_ms,
-                        )
+        let activation = record
+            .heartbeat_ms
+            .unwrap_or(self.config.default_heartbeat_ms)
+            .checked_mul(HEARTBEAT_LIVENESS_MULTIPLIER)
+            .ok_or_else(|| DriverError::InvalidSpec("heartbeat interval overflow".to_owned()))?;
+        let mut stream =
+            match crate::PushStream::open(transport, &params, Duration::from_millis(activation))
+                .await
+            {
+                Ok(stream) => stream,
+                Err(McpTransportError::Rpc(rpc)) if is_terminal_subscription_error(&rpc) => {
+                    self.terminate_subscription(&record, rpc, unix_millis())
                         .await?;
-                    if active.truncated {
-                        self.emit_gap(&record, active.cursor, now_ms).await?;
+                    return Ok(0);
+                }
+                Err(error) => return Err(DriverError::Transport(error)),
+            };
+        let mut delivered = 0_u32;
+        loop {
+            let message = match stream.next().await {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(McpTransportError::Rpc(rpc)) if is_terminal_subscription_error(&rpc) => {
+                    self.terminate_subscription(&record, rpc, unix_millis())
+                        .await?;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let now_ms = unix_millis();
+            let cursor = match message {
+                EventStreamMessage::Active(active) => {
+                    if active.truncated || active.cursor.is_none() {
+                        self.emit_gap(&record, active.cursor.clone(), now_ms)
+                            .await?;
                     }
+                    active.cursor
                 }
                 EventStreamMessage::Event(occurrence) => {
-                    if !activated {
-                        return Err(DriverError::Transport(McpTransportError::Protocol(
-                            "received event before notifications/events/active".to_owned(),
-                        )));
-                    }
                     let cursor = occurrence.cursor.clone();
                     if self
                         .record_and_emit_event(&record, occurrence, now_ms)
                         .await?
                     {
-                        delivered = delivered.saturating_add(1);
+                        delivered = delivered.checked_add(1).ok_or_else(|| {
+                            McpTransportError::Protocol("event count overflow".to_owned())
+                        })?;
                     }
-                    if let Some(cursor) = cursor {
-                        record.cursor = Some(cursor);
-                        self.store
-                            .advance_subscription_cursor(
-                                &record.sub_key,
-                                record.cursor.as_deref(),
-                                record.next_poll_ms,
-                                None,
-                                now_ms,
-                            )
-                            .await?;
-                    }
+                    cursor
                 }
                 EventStreamMessage::Heartbeat(heartbeat) => {
-                    if let Some(cursor) = heartbeat.cursor {
-                        record.cursor = Some(cursor);
-                        if !mutated(Mutation::SkipCursorAdvanceOnHeartbeat) {
-                            self.store
-                                .advance_subscription_cursor(
-                                    &record.sub_key,
-                                    record.cursor.as_deref(),
-                                    record.next_poll_ms,
-                                    None,
-                                    now_ms,
-                                )
-                                .await?;
-                        }
+                    if mutated(Mutation::SkipCursorAdvanceOnHeartbeat) {
+                        continue;
                     }
+                    heartbeat.cursor
                 }
                 EventStreamMessage::Error(error) => {
                     nanocode_trace::warn!(
                         subscription = %record.sub_key,
-                        error = %error.error,
+                        code = error.error.code,
                         "transient MCP event stream error"
                     );
+                    continue;
                 }
                 EventStreamMessage::Terminated(terminated) => {
                     self.terminate_subscription(&record, terminated.error, now_ms)
@@ -692,6 +696,21 @@ impl McpEventDriver {
                     break;
                 }
                 EventStreamMessage::Closed => break,
+            };
+            if let Some(cursor) = cursor {
+                self.store
+                    .advance_subscription_cursor(
+                        &record.sub_key,
+                        Some(&cursor),
+                        record.next_poll_ms,
+                        None,
+                        now_ms,
+                    )
+                    .await?;
+                record.cursor = Some(cursor);
+            } else if record.cursor.take().is_some() {
+                record.updated_at_ms = now_ms;
+                self.store.upsert_subscription(&record).await?;
             }
         }
         Ok(delivered)
@@ -952,7 +971,10 @@ impl McpEventDriver {
 }
 
 const fn is_terminal_subscription_error(error: &RpcError) -> bool {
-    matches!(error.code, NOT_FOUND | FORBIDDEN | UNSUPPORTED)
+    matches!(
+        error.code,
+        NOT_FOUND | FORBIDDEN | UNSUPPORTED | nanocode_mcp::jsonrpc::INVALID_PARAMS
+    )
 }
 
 fn parse_unverified_for_sim(body: &[u8]) -> Result<WebhookBody, DriverError> {
@@ -1004,42 +1026,52 @@ pub fn task_event_payload(record: &TaskRecord) -> Value {
 }
 
 pub fn parse_iso8601_millis(text: &str) -> Option<u64> {
-    let trimmed = text.strip_suffix('Z')?;
-    let (date, time) = trimmed.split_once('T')?;
-    let mut date_parts = date.split('-');
-    let year: i32 = date_parts.next()?.parse().ok()?;
-    let month: u32 = date_parts.next()?.parse().ok()?;
-    let day: u32 = date_parts.next()?.parse().ok()?;
-    let (hms, frac) = match time.split_once('.') {
-        Some((hms, frac)) => (hms, Some(frac)),
-        None => (time, None),
+    let number = |text: &str, width: usize| -> Option<i64> {
+        (text.len() == width && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse().ok())?
     };
-    let mut time_parts = hms.split(':');
-    let hour: u64 = time_parts.next()?.parse().ok()?;
-    let minute: u64 = time_parts.next()?.parse().ok()?;
-    let second: u64 = time_parts.next()?.parse().ok()?;
+    let (date, time) = text.split_once(['T', 't'])?;
+    let (year, rest) = date.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    let date = (number(year, 4)?, number(month, 2)?, number(day, 2)?);
+    let days = nanocode_platform::days_from_civil(date.0, date.1, date.2);
+    if nanocode_platform::civil_from_days(days) != date {
+        return None;
+    }
+    let (time, offset) = if let Some(utc) = time.strip_suffix(['Z', 'z']) {
+        (utc, 0)
+    } else {
+        let (clock, zone) = time.split_once(['+', '-'])?;
+        let (hours, minutes) = zone.split_once(':')?;
+        let (hours, minutes) = (number(hours, 2)?, number(minutes, 2)?);
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        let offset = hours * 3600 + minutes * 60;
+        (clock, if time.contains('-') { -offset } else { offset })
+    };
+    let (clock, millis) = match time.split_once('.') {
+        Some((clock, digits))
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let millis = digits
+                .bytes()
+                .zip([100, 10, 1])
+                .map(|(digit, scale)| i64::from(digit - b'0') * scale)
+                .sum::<i64>();
+            (clock, millis)
+        }
+        Some(_) => return None,
+        None => (time, 0),
+    };
+    let (hour, rest) = clock.split_once(':')?;
+    let (minute, second) = rest.split_once(':')?;
+    let hour = number(hour, 2)?;
+    let minute = number(minute, 2)?;
+    let second = number(second, 2)?;
     if hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    let days =
-        nanocode_platform::days_from_civil(i64::from(year), i64::from(month), i64::from(day));
-    if days < 0 {
-        return None;
-    }
-    let millis = frac.map_or(0_u64, |digits| {
-        let mut ms = 0_u64;
-        let mut scale = 100_u64;
-        for byte in digits.bytes().take(3) {
-            if !byte.is_ascii_digit() {
-                break;
-            }
-            ms += u64::from(byte - b'0') * scale;
-            scale /= 10;
-        }
-        ms
-    });
-    let secs = (days as u64)
-        .checked_mul(86_400)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?;
-    secs.checked_mul(1_000)?.checked_add(millis)
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
+    u64::try_from(seconds * 1000 + millis).ok()
 }

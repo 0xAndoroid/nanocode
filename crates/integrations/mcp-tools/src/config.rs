@@ -58,6 +58,7 @@ pub struct McpServer {
     pub(crate) unsupported_option: Option<&'static str>,
     pub(crate) http: nanocode_mcp_http::streamable_http::HttpOptions,
     pub(crate) task_inline_wait: Option<Duration>,
+    pub(crate) events: bool,
     pub(crate) event_sink: Option<Arc<dyn McpEventSink>>,
     pub(crate) state_store: Option<Arc<dyn McpStateStore>>,
     pub(crate) notifications: Option<Arc<dyn McpNotificationObserver>>,
@@ -191,6 +192,7 @@ impl McpServer {
             unsupported_option: None,
             http: nanocode_mcp_http::streamable_http::HttpOptions::default(),
             task_inline_wait: None,
+            events: false,
             event_sink: None,
             state_store: None,
             notifications: None,
@@ -324,6 +326,12 @@ impl McpServer {
     #[must_use]
     pub const fn task_inline_wait(mut self, wait: Duration) -> Self {
         self.task_inline_wait = Some(wait);
+        self
+    }
+
+    #[must_use]
+    pub const fn events(mut self) -> Self {
+        self.events = true;
         self
     }
 

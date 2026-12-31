@@ -118,6 +118,11 @@ impl McpEventStream for StatelessEventStream {
                 };
                 match message {
                     Message::Notification { method, params } => {
+                        if !self.stream.matches_subscription(params.as_ref()) {
+                            return Err(McpTransportError::Protocol(
+                                "unmatched events/stream frame".to_owned(),
+                            ));
+                        }
                         let notification = ServerNotification { method, params };
                         if let Some(decoded) = decode_event_stream_message(&notification)
                             .map_err(|error| McpTransportError::Protocol(error.to_string()))?

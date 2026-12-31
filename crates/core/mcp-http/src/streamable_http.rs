@@ -7,7 +7,10 @@ use nanocode_http::types::{
 };
 use nanocode_mcp::{
     Error as SessionError, Inbound, Message, Outgoing, RequestId, TransportError,
-    protocol::{CANCELLED, INITIALIZE, INITIALIZED},
+    protocol::{
+        CANCELLED, EVENTS_STREAM, INITIALIZE, INITIALIZED, PROTOCOL_VERSION_META_KEY,
+        STATELESS_PROTOCOL_VERSION, SUBSCRIPTION_ID_META_KEY,
+    },
     sse,
 };
 use nanocode_platform::{sleep, timeout};
@@ -408,8 +411,13 @@ async fn drive(shared: Arc<Shared>, mut outgoing: Outgoing) {
                 _ => {}
             }
         }
-        if let Some(flight) = cancelled(&message).and_then(|id| flights.remove(&id)) {
-            flight.abort();
+        if let Some(id) = cancelled(&message) {
+            if let Some(flight) = flights.remove(&id) {
+                flight.abort();
+            }
+            if shared.session.load().initialize.is_none() {
+                continue;
+            }
         }
         let (flight, registration) = AbortHandle::new_pair();
         let id = match &message {
@@ -622,9 +630,20 @@ impl Shared {
         &self,
         state: Option<&SessionState>,
         body: &[u8],
-        request: Option<&RequestId>,
+        message: &Message,
     ) -> Result<Reply, PostError> {
-        let headers = state.map_or_else(HeaderMap::new, session_headers);
+        let request = message.request_id();
+        let mut headers = state.map_or_else(HeaderMap::new, session_headers);
+        if let Some((method, params)) = modern_request(message) {
+            headers = crate::stateless::request_headers(
+                &self.url,
+                method,
+                params,
+                Some(STATELESS_PROTOCOL_VERSION),
+                &headers,
+            )
+            .map_err(|error| PostError::Failed(TransportError::unsent(error.to_string())))?;
+        }
         let response = self
             .send(&Method::POST, post_headers(headers), body, request)
             .await
@@ -637,7 +656,10 @@ impl Shared {
         if status == StatusCode::NOT_FOUND && state.is_some_and(|state| state.id.is_some()) {
             return Err(PostError::SessionExpired);
         }
-        if source && !status.is_success() {
+        if source
+            && !status.is_success()
+            && (status != StatusCode::BAD_REQUEST || modern_request(message).is_none())
+        {
             let message = match status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                     "authorization refused; login required".to_owned()
@@ -726,7 +748,7 @@ impl Shared {
         let body = initialize
             .to_vec()
             .map_err(|error| TransportError::unsent(format!("Deserialize error: {error}")))?;
-        let mut response = self.send_post(None, &body, initialize.request_id()).await?;
+        let mut response = self.send_post(None, &body, initialize).await?;
         let status = response.status;
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Err("unexpected server response: expect initialized, accepted".into());
@@ -880,9 +902,7 @@ impl Shared {
                 "Deserialize error: {error}"
             )))
         })?;
-        let response = self
-            .send_post(Some(state), &body, message.request_id())
-            .await?;
+        let response = self.send_post(Some(state), &body, message).await?;
         let status = response.status;
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Ok(());
@@ -929,9 +949,7 @@ impl Shared {
             ));
         }
         if is_mime(content_type.as_deref(), EVENT_STREAM_MIME_TYPE) {
-            return self
-                .follow_response_stream(response, message.request_id())
-                .await;
+            return self.follow_response_stream(response, message).await;
         }
         if is_mime(content_type.as_deref(), JSON_MIME_TYPE) {
             let body = response
@@ -939,6 +957,17 @@ impl Shared {
                 .await
                 .map_err(PostError::Failed)?;
             return match Message::from_slice(&body) {
+                Ok(reply)
+                    if modern_request(message).is_some()
+                        && (!reply.is_response()
+                            || reply
+                                .response_id()
+                                .is_some_and(|id| Some(id) != message.request_id())) =>
+                {
+                    Err(PostError::Failed(TransportError::new(
+                        "unmatched modern MCP response",
+                    )))
+                }
                 Ok(reply) => {
                     self.inbound
                         .deliver(with_request_id(reply, message.request_id()));
@@ -964,12 +993,13 @@ impl Shared {
     async fn follow_response_stream(
         self: &Arc<Self>,
         response: Reply,
-        request_id: Option<&RequestId>,
+        message: &Message,
     ) -> Result<(), PostError> {
+        let request_id = message.request_id();
         let mut cursor = Cursor::default();
         let mut response = response;
         loop {
-            let end = self.consume(response, &mut cursor, true).await;
+            let end = self.consume(response, &mut cursor, Some(message)).await;
             let Some(id) = request_id else {
                 return Ok(());
             };
@@ -980,6 +1010,9 @@ impl Shared {
                     return Err(PostError::Failed(TransportError::new(format!(
                         "{CLOSED_BEFORE_RESPONSE}: {error}"
                     ))));
+                }
+                _ if modern_request(message).is_some() => {
+                    return Err(PostError::Failed(CLOSED_BEFORE_RESPONSE.into()));
                 }
                 _ if cursor.last_event_id.is_none() => {
                     nanocode_trace::debug!(
@@ -1004,8 +1037,12 @@ impl Shared {
         &self,
         mut response: Reply,
         cursor: &mut Cursor,
-        close_on_response: bool,
+        request: Option<&Message>,
     ) -> StreamEnd {
+        let close_on_response = request.is_some();
+        let event_stream = request
+            .filter(|request| request.method() == Some(EVENTS_STREAM))
+            .and_then(Message::request_id);
         let mut parser = sse::Parser::new(self.event_limit());
         let mut events = Vec::new();
         let mut read = 0_usize;
@@ -1017,6 +1054,7 @@ impl Shared {
             };
             read = read.saturating_add(chunk.len());
             if close_on_response
+                && event_stream.is_none()
                 && let Some(limit) = self
                     .options
                     .max_response_bytes
@@ -1026,6 +1064,9 @@ impl Shared {
             }
             if let Err(error) = parser.feed(&chunk, &mut events) {
                 return StreamEnd::Fatal(error.to_string());
+            }
+            if event_stream.is_some() && parser.invalid_utf8() {
+                return StreamEnd::Fatal("invalid UTF-8 in events/stream".to_owned());
             }
             for event in events.drain(..) {
                 if let Some(retry) = event.retry {
@@ -1042,6 +1083,9 @@ impl Shared {
                 };
                 let message = match Message::from_slice(data.as_bytes()) {
                     Ok(message) => message,
+                    Err(error) if event_stream.is_some() => {
+                        return StreamEnd::Fatal(error.to_string());
+                    }
                     Err(error) => {
                         nanocode_trace::debug!(
                             last_event_id = cursor.last_event_id.as_deref().unwrap_or(""),
@@ -1050,6 +1094,11 @@ impl Shared {
                         continue;
                     }
                 };
+                if let Some(id) = event_stream
+                    && !belongs_to_stream(&message, id)
+                {
+                    return StreamEnd::Fatal("unmatched events/stream frame".to_owned());
+                }
                 let is_response = message.is_response();
                 if !self.inbound.deliver(message) {
                     return StreamEnd::Closed;
@@ -1158,7 +1207,7 @@ impl Shared {
             }
         };
         loop {
-            let wait = match self.consume(response, &mut cursor, false).await {
+            let wait = match self.consume(response, &mut cursor, None).await {
                 StreamEnd::Fatal(error) => {
                     nanocode_trace::warn!("sse client event stream terminated with error: {error}");
                     return;
@@ -1210,6 +1259,34 @@ impl Shared {
             ),
         }
     }
+}
+
+fn modern_request(message: &Message) -> Option<(&str, &nanocode_mcp::protocol::JsonObject)> {
+    let Message::Request {
+        method,
+        params: Some(params),
+        ..
+    } = message
+    else {
+        return None;
+    };
+    let params = params.as_object()?;
+    (params.get("_meta")?.get(PROTOCOL_VERSION_META_KEY)? == STATELESS_PROTOCOL_VERSION)
+        .then_some((method, params))
+}
+
+fn belongs_to_stream(message: &Message, id: &RequestId) -> bool {
+    if let Message::Notification {
+        params: Some(params),
+        ..
+    } = message
+    {
+        return params
+            .get("_meta")
+            .and_then(|meta| meta.get(SUBSCRIPTION_ID_META_KEY))
+            == Some(&serde_json::json!(id));
+    }
+    message.response_id() == Some(id)
 }
 
 fn session_headers(state: &SessionState) -> HeaderMap {

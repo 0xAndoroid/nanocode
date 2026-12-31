@@ -1784,6 +1784,7 @@ default_table='
 1 canary_mcp_events_skip_webhook_sig_check canary:16 --scenario mcp_events --mutation skip_webhook_sig_check
 1 canary_mcp_events_skip_task_input_dedupe canary:16 --scenario mcp_events --mutation skip_task_input_dedupe
 1 canary_mcp_events_terminal_task_overwritten canary:16 --scenario mcp_events --mutation terminal_task_overwritten
+1 canary_mcp_events_accept_early_heartbeat canary:16 --scenario mcp_events --mutation accept_early_heartbeat
 4 computer_fast pass --scenario computer_fast
 1 computer_fast_twice pass --scenario computer_fast --twice
 1 canary_computer_fast_accept_stale_frame canary:16 --scenario computer_fast --mutation accept_stale_frame

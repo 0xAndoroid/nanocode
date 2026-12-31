@@ -9,15 +9,17 @@ pub enum Mutation {
     SkipWebhookSigCheck,
     SkipTaskInputDedupe,
     TerminalTaskOverwritten,
+    AcceptEarlyHeartbeat,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::SkipEventDedupe,
         Self::SkipCursorAdvanceOnHeartbeat,
         Self::SkipWebhookSigCheck,
         Self::SkipTaskInputDedupe,
         Self::TerminalTaskOverwritten,
+        Self::AcceptEarlyHeartbeat,
     ];
 
     #[must_use]
@@ -29,6 +31,7 @@ impl Mutation {
             Self::SkipWebhookSigCheck => "skip_webhook_sig_check",
             Self::SkipTaskInputDedupe => "skip_task_input_dedupe",
             Self::TerminalTaskOverwritten => "terminal_task_overwritten",
+            Self::AcceptEarlyHeartbeat => "accept_early_heartbeat",
         }
     }
 

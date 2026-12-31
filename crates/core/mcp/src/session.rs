@@ -14,6 +14,10 @@ use nanocode_sync::{mpsc, oneshot, unbounded};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use crate::protocol::{
+    self, CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, EVENTS_EXTENSION,
+    PROTOCOL_VERSION_META_KEY, SERVER_DISCOVER, STATELESS_PROTOCOL_VERSION,
+};
 use crate::{
     events::{
         EventOccurrence, EventStreamMessage, EventsActiveParams, EventsErrorParams,
@@ -159,7 +163,29 @@ type Reply = oneshot::Sender<Result<Value, Error>>;
 pub type Outgoing = unbounded::Receiver<Message>;
 
 type Pending = HashMap<RequestId, Arc<Slot<Reply>>>;
-type Streams = HashMap<RequestId, mpsc::Sender<StreamFrame>>;
+type Streams = HashMap<RequestId, StreamSender>;
+
+#[derive(Clone)]
+struct StreamSender {
+    frames: mpsc::Sender<StreamFrame>,
+    terminal: Arc<Slot<StreamFrame>>,
+}
+
+enum Negotiated {
+    Legacy(InitializeResult),
+    Modern {
+        server: InitializeResult,
+        client: Implementation,
+    },
+}
+
+impl Negotiated {
+    const fn server(&self) -> &InitializeResult {
+        match self {
+            Self::Legacy(server) | Self::Modern { server, .. } => server,
+        }
+    }
+}
 type Listeners = Vec<mpsc::Sender<ServerNotification>>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +210,7 @@ pub struct StreamHandle {
     shared: Arc<Shared>,
     id: RequestId,
     receiver: mpsc::Receiver<StreamFrame>,
+    terminal: Arc<Slot<StreamFrame>>,
 }
 
 impl StreamHandle {
@@ -193,18 +220,14 @@ impl StreamHandle {
     }
 
     pub async fn next(&mut self) -> Option<StreamFrame> {
-        self.receiver.recv().await
+        self.receiver.recv().await.or_else(|| self.terminal.take())
     }
 }
 
 impl Drop for StreamHandle {
     fn drop(&mut self) {
-        let active = self.shared.take_stream(&self.id).is_some() && !self.shared.is_closed();
-        if active {
-            let _ = self.shared.outbound.send(Message::notification(
-                CANCELLED,
-                Some(json!({"requestId": self.id, "reason": CLIENT_CANCELLED_REASON})),
-            ));
+        if self.shared.take_stream(&self.id).is_some() {
+            self.shared.cancel(&self.id);
         }
     }
 }
@@ -219,7 +242,7 @@ struct Shared {
     closed: AtomicBool,
     retired: AtomicBool,
     cause: OnceLock<String>,
-    server: SwapOption<InitializeResult>,
+    server: SwapOption<Negotiated>,
     observation: SwapOption<Observation>,
 }
 
@@ -235,6 +258,15 @@ impl Drop for Observation {
 }
 
 impl Shared {
+    fn cancel(&self, id: &RequestId) {
+        if !self.is_closed() {
+            let _ = self.outbound.send(Message::notification(
+                CANCELLED,
+                Some(json!({"requestId": id, "reason": CLIENT_CANCELLED_REASON})),
+            ));
+        }
+    }
+
     fn take_pending(&self, id: &RequestId) -> Option<Reply> {
         let numeric = id.numeric_equivalent();
         let mut taken = None;
@@ -248,7 +280,7 @@ impl Shared {
         taken.and_then(|slot| slot.take())
     }
 
-    fn take_stream(&self, id: &RequestId) -> Option<mpsc::Sender<StreamFrame>> {
+    fn take_stream(&self, id: &RequestId) -> Option<StreamSender> {
         let numeric = id.numeric_equivalent();
         let mut taken = None;
         self.streams.rcu(|streams| {
@@ -261,7 +293,7 @@ impl Shared {
         taken
     }
 
-    fn find_stream(&self, id: &RequestId) -> Option<mpsc::Sender<StreamFrame>> {
+    fn find_stream(&self, id: &RequestId) -> Option<StreamSender> {
         let streams = self.streams.load();
         streams
             .get(id)
@@ -283,7 +315,7 @@ impl Shared {
         }
         let streams = self.streams.swap(Arc::default());
         for sender in streams.values() {
-            let _ = sender.try_send(StreamFrame::Error(Error::Closed));
+            sender.terminal.put(StreamFrame::Error(Error::Closed));
         }
         drop(self.listeners.swap(Arc::default()));
         self.outbound.close();
@@ -316,12 +348,8 @@ impl Drop for PendingGuard<'_> {
         let Some(id) = self.id.take() else {
             return;
         };
-        let pending = self.shared.take_pending(&id).is_some() && !self.shared.is_closed();
-        if pending && self.cancellable {
-            let _ = self.shared.outbound.send(Message::notification(
-                CANCELLED,
-                Some(json!({"requestId": id, "reason": CLIENT_CANCELLED_REASON})),
-            ));
+        if self.shared.take_pending(&id).is_some() && self.cancellable {
+            self.shared.cancel(&id);
         }
     }
 }
@@ -385,7 +413,11 @@ impl Session {
 
     #[must_use]
     pub fn server(&self) -> Option<InitializeResult> {
-        self.shared.server.load().as_deref().cloned()
+        self.shared
+            .server
+            .load()
+            .as_ref()
+            .map(|state| state.server().clone())
     }
 
     #[must_use]
@@ -399,7 +431,7 @@ impl Session {
             .server
             .load()
             .as_ref()
-            .is_some_and(|server| server.capabilities.supports_tools())
+            .is_some_and(|server| server.server().capabilities.supports_tools())
     }
 
     #[must_use]
@@ -408,7 +440,7 @@ impl Session {
             .server
             .load()
             .as_ref()
-            .is_some_and(|server| server.capabilities.supports_resources())
+            .is_some_and(|server| server.server().capabilities.supports_resources())
     }
 
     #[must_use]
@@ -417,7 +449,7 @@ impl Session {
             .server
             .load()
             .as_ref()
-            .is_some_and(|server| server.capabilities.supports_tasks())
+            .is_some_and(|server| server.server().capabilities.supports_tasks())
     }
 
     #[must_use]
@@ -426,7 +458,7 @@ impl Session {
             .server
             .load()
             .as_ref()
-            .is_some_and(|server| server.capabilities.supports_events())
+            .is_some_and(|server| matches!(server.as_ref(), Negotiated::Modern { server, .. } if server.capabilities.supports_events()))
     }
 
     #[must_use]
@@ -452,10 +484,15 @@ impl Session {
         if self.shared.is_closed() {
             return Err(unsent_closed());
         }
+        let params = self.request_params(method, params)?;
         let id = RequestId::Number(i64::from(
             self.shared.next_id.fetch_add(1, Ordering::Relaxed),
         ));
-        let (sender, receiver) = mpsc::channel(capacity);
+        let (frames, receiver) = mpsc::channel(capacity);
+        let sender = StreamSender {
+            frames,
+            terminal: Arc::default(),
+        };
         self.shared.streams.rcu(|streams| {
             let mut streams = Streams::clone(streams);
             streams.insert(id.clone(), sender.clone());
@@ -478,6 +515,7 @@ impl Session {
             shared: Arc::clone(&self.shared),
             id,
             receiver,
+            terminal: sender.terminal,
         })
     }
 
@@ -495,6 +533,7 @@ impl Session {
         if self.shared.is_closed() {
             return Err(unsent_closed().into());
         }
+        let params = self.request_params(method, params)?;
         let id = RequestId::Number(i64::from(
             self.shared.next_id.fetch_add(1, Ordering::Relaxed),
         ));
@@ -518,7 +557,7 @@ impl Session {
             .outbound
             .send(Message::request(id, method, params))
             .map_err(|_| unsent_closed())?;
-        guard.cancellable = method != INITIALIZE;
+        guard.cancellable = !matches!(method, INITIALIZE | SERVER_DISCOVER);
         let result = response.await.map_err(|_| Error::Closed)?;
         guard.id = None;
         result.map_err(Into::into)
@@ -551,11 +590,74 @@ impl Session {
             .map_err(|_| Error::Closed)
     }
 
+    pub async fn discover(
+        &self,
+        client: Implementation,
+    ) -> Result<Option<InitializeResult>, Error> {
+        let params = modern_params(SERVER_DISCOVER, None, &client)?;
+        let value = match self.request_value(SERVER_DISCOVER, Some(params)).await {
+            Ok(value) => value,
+            Err(Error::Rpc(error)) if legacy_probe_error(&error) => return Ok(None),
+            Err(Error::Transport(error)) if matches!(error.status(), Some(400 | 404 | 405)) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let invalid = |error: String| Error::InvalidResult {
+            method: SERVER_DISCOVER.to_owned(),
+            error,
+        };
+        let versions = value
+            .get("supportedVersions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("missing supportedVersions".to_owned()))?;
+        if !versions
+            .iter()
+            .any(|version| version == STATELESS_PROTOCOL_VERSION)
+        {
+            return Err(invalid(format!(
+                "no mutually supported modern version: {versions:?}"
+            )));
+        }
+        let mut value = value;
+        value["protocolVersion"] = STATELESS_PROTOCOL_VERSION.into();
+        let server: InitializeResult =
+            serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
+        self.shared.server.store(Some(Arc::new(Negotiated::Modern {
+            server: server.clone(),
+            client,
+        })));
+        Ok(Some(server))
+    }
+
+    fn request_params(&self, method: &str, params: Option<Value>) -> Result<Option<Value>, Error> {
+        let negotiated = self.shared.server.load();
+        let modern = match negotiated.as_deref() {
+            Some(Negotiated::Modern { server, client }) => Some((server, client)),
+            _ => None,
+        };
+        if method.starts_with("events/")
+            && !modern.is_some_and(|(server, _)| server.capabilities.supports_events())
+        {
+            return Err(Error::Transport(TransportError::unsent(
+                "server/discover did not advertise MCP Events",
+            )));
+        }
+        match modern {
+            Some((_, client)) if !matches!(method, SERVER_DISCOVER | INITIALIZE) => {
+                modern_params(method, params, client).map(Some)
+            }
+            _ => Ok(params),
+        }
+    }
+
     pub async fn initialize(&self, client_info: Implementation) -> Result<InitializeResult, Error> {
         let result: InitializeResult = self
             .request(INITIALIZE, &InitializeParams::new(client_info))
             .await?;
-        self.shared.server.store(Some(Arc::new(result.clone())));
+        self.shared
+            .server
+            .store(Some(Arc::new(Negotiated::Legacy(result.clone()))));
         self.notify(INITIALIZED, None)?;
         Ok(result)
     }
@@ -794,6 +896,16 @@ impl Inbound {
         }
     }
 
+    #[must_use]
+    pub fn is_modern(&self) -> bool {
+        self.shared.upgrade().is_some_and(|shared| {
+            matches!(
+                shared.server.load().as_deref(),
+                Some(Negotiated::Modern { .. })
+            )
+        })
+    }
+
     pub fn tools_changed(&self) {
         if let Some(shared) = self.shared.upgrade() {
             shared.tools_revision.fetch_add(1, Ordering::Release);
@@ -834,6 +946,51 @@ impl Inbound {
     }
 }
 
+fn legacy_probe_error(error: &RpcError) -> bool {
+    !matches!(
+        error.code,
+        protocol::HEADER_MISMATCH
+            | protocol::MISSING_REQUIRED_CLIENT_CAPABILITY
+            | protocol::UNSUPPORTED_PROTOCOL_VERSION
+    ) && error
+        .status()
+        .is_none_or(|status| matches!(status, 400 | 404 | 405))
+}
+
+fn modern_params(
+    method: &str,
+    params: Option<Value>,
+    client: &Implementation,
+) -> Result<Value, Error> {
+    let invalid = || Error::Transport(TransportError::unsent(format!("invalid {method} metadata")));
+    let mut params = params.unwrap_or_else(|| json!({}));
+    let meta = params
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .entry("_meta")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(invalid)?;
+    meta.insert(
+        PROTOCOL_VERSION_META_KEY.to_owned(),
+        STATELESS_PROTOCOL_VERSION.into(),
+    );
+    meta.insert(CLIENT_INFO_META_KEY.to_owned(), json!(client));
+    let capabilities = meta
+        .entry(CLIENT_CAPABILITIES_META_KEY)
+        .or_insert_with(|| json!({}));
+    let extensions = capabilities
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .entry("extensions")
+        .or_insert_with(|| json!({}));
+    extensions
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .insert(EVENTS_EXTENSION.to_owned(), json!({}));
+    Ok(params)
+}
+
 fn complete(shared: &Shared, id: &RequestId, result: Result<Value, Error>) {
     match shared.take_pending(id) {
         Some(reply) => {
@@ -845,7 +1002,7 @@ fn complete(shared: &Shared, id: &RequestId, result: Result<Value, Error>) {
                     Ok(value) => StreamFrame::Completed(value),
                     Err(error) => StreamFrame::Error(error),
                 };
-                let _ = stream.try_send(frame);
+                stream.terminal.put(frame);
             }
             None => nanocode_trace::debug!(%id, "MCP response did not match a pending request"),
         },
@@ -862,6 +1019,22 @@ fn dispatch_notification(shared: &Shared, method: String, params: Option<Value>)
         .and_then(|meta| meta.get(SUBSCRIPTION_ID_META_KEY))
         .cloned()
         .and_then(|value| serde_json::from_value::<RequestId>(value).ok());
+    if subscription_id.is_none()
+        && matches!(
+            method.as_str(),
+            EVENTS_ACTIVE | EVENTS_EVENT | EVENTS_ERROR | EVENTS_HEARTBEAT | EVENTS_TERMINATED
+        )
+        && matches!(
+            shared.server.load().as_deref(),
+            Some(Negotiated::Modern { .. })
+        )
+    {
+        let _ = shared
+            .cause
+            .set("missing or invalid MCP event subscriptionId".to_owned());
+        shared.close();
+        return;
+    }
     let notification = ServerNotification { method, params };
     if let Some(observation) = shared.observation.load_full()
         && !shared.is_closed()
@@ -870,8 +1043,17 @@ fn dispatch_notification(shared: &Shared, method: String, params: Option<Value>)
     }
     if let Some(id) = subscription_id
         && let Some(stream) = shared.find_stream(&id)
+        && let Err(mpsc::error::TrySendError::Full(_)) = stream
+            .frames
+            .try_send(StreamFrame::Notification(notification.clone()))
+        && let Some(removed) = shared.take_stream(&id)
     {
-        let _ = stream.try_send(StreamFrame::Notification(notification.clone()));
+        removed
+            .terminal
+            .put(StreamFrame::Error(Error::Transport(TransportError::new(
+                "MCP stream overflow; resume from the last committed cursor",
+            ))));
+        shared.cancel(&id);
     }
     let listeners = shared.listeners.load();
     for listener in listeners.iter() {

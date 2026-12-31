@@ -466,6 +466,29 @@ impl McpDispatch {
         }
     }
 
+    pub async fn discover_events(
+        &self,
+        name: &str,
+    ) -> Result<Option<super::McpEventCatalog>, String> {
+        let dispatch = Dispatch {
+            shared: Arc::clone(&self.shared),
+            routes: self.shared.state.read(|state| Arc::clone(&state.routes)),
+        };
+        let server = dispatch.routes.server(name)?;
+        if !server.config.events {
+            return Ok(None);
+        }
+        let (running, _) = dispatch
+            .ready(server, &mut CallBudget::new(server), Access::Call, None)
+            .await
+            .map_err(|error| match error {
+                DiscoveryError::Starting => still_starting(name),
+                DiscoveryError::Failed(message) => message,
+            })?;
+        let session = running.connection.client.session();
+        super::McpEventCatalog::discover(session, server.config.tool_timeout).await
+    }
+
     pub fn stop(&self) -> Vec<String> {
         let stopped = self.shared.state.update(|state| {
             let mut stopped = Vec::new();
@@ -689,6 +712,7 @@ impl Routes {
             && self.servers.iter().any(|server| {
                 server.name == next.name
                     && server.model_namespace == next.model_namespace
+                    && server.config.events == next.config.events
                     && server.config.identity == next.config.identity
             })
     }

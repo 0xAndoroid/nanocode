@@ -39,6 +39,7 @@ pub struct Parser {
     line: Vec<u8>,
     retained_size: usize,
     previous_was_cr: bool,
+    invalid_utf8: bool,
     start: Start,
     current: Option<Event>,
 }
@@ -56,9 +57,15 @@ impl Parser {
             line: Vec::new(),
             retained_size: 0,
             previous_was_cr: false,
+            invalid_utf8: false,
             start: Start::Bom(0),
             current: None,
         }
+    }
+
+    #[must_use]
+    pub const fn invalid_utf8(&self) -> bool {
+        self.invalid_utf8
     }
 
     pub fn feed(&mut self, chunk: &[u8], events: &mut Vec<Event>) -> Result<(), EventTooLarge> {
@@ -180,6 +187,7 @@ impl Parser {
             .saturating_add(1);
         self.check_limit()?;
         let line = String::from_utf8_lossy(line);
+        self.invalid_utf8 |= matches!(line, std::borrow::Cow::Owned(_));
         let (field, value) = match line.split_once(':') {
             Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
             None => (line.as_ref(), ""),

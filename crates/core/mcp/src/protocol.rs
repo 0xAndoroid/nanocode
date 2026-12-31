@@ -143,7 +143,10 @@ impl ServerCapabilities {
 
     #[must_use]
     pub fn supports_events(&self) -> bool {
-        self.supports_extension(EVENTS_EXTENSION)
+        self.extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get(EVENTS_EXTENSION))
+            .is_some_and(Value::is_object)
     }
 
     #[must_use]

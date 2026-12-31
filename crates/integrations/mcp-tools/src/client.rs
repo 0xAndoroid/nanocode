@@ -755,22 +755,45 @@ async fn connect_session(
     );
 
     let client_info = Implementation::new(MCP_CLIENT_NAME, env!("CARGO_PKG_VERSION"));
-    let result =
-        match nanocode_platform::timeout(server.startup_timeout, session.initialize(client_info))
-            .await
+    let probe = if server.events {
+        match nanocode_platform::timeout(
+            server.startup_timeout,
+            session.discover(client_info.clone()),
+        )
+        .await
         {
-            Ok(Ok(_)) => Ok(session),
-            Ok(Err(error)) => Err(McpServerError {
-                message: format!(
-                    "MCP initialize failed: {}",
-                    session
-                        .close_cause()
-                        .map_or_else(|| error_chain(&error), str::to_owned)
-                ),
-                refused: is_refusal(&error),
-            }),
-            Err(_) => Err(operation_timeout(server.startup_timeout, "initialize").into()),
-        };
+            Ok(Ok(None)) => None,
+            Ok(result) => Some(result),
+            Err(_) if matches!(server.transport, McpTransport::Stdio { .. }) => None,
+            Err(_) => {
+                return Err(operation_timeout(server.startup_timeout, "server/discover").into());
+            }
+        }
+    } else {
+        None
+    };
+    let (method, handshake) = match probe {
+        Some(result) => ("server/discover", result),
+        None => (
+            "initialize",
+            nanocode_platform::timeout(server.startup_timeout, session.initialize(client_info))
+                .await
+                .map_err(|_| operation_timeout(server.startup_timeout, "initialize"))?
+                .map(Some),
+        ),
+    };
+    let result = match handshake {
+        Ok(_) => Ok(session),
+        Err(error) => Err(McpServerError {
+            message: format!(
+                "MCP {method} failed: {}",
+                session
+                    .close_cause()
+                    .map_or_else(|| error_chain(&error), str::to_owned)
+            ),
+            refused: is_refusal(&error),
+        }),
+    };
     span.record(
         "status",
         if result.is_ok() {

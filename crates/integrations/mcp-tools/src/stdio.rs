@@ -123,6 +123,10 @@ async fn read_messages(stdout: impl AsyncRead + Unpin, inbound: Inbound) {
                     return;
                 }
             }
+            Err(error) if inbound.is_modern() => {
+                inbound.close_because(format!("invalid modern MCP message: {error}"));
+                return;
+            }
             Err(error) if ignorable_notification(content) => {
                 nanocode_trace::trace!("ignoring non-standard MCP stdio notification: {error}");
             }

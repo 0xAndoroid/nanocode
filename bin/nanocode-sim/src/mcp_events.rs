@@ -26,7 +26,7 @@ use nanocode_mcp_events::{
     SubscriptionStatus, TaskCallResult, TaskDriverConfig, WebhookAck, delivery_to_wake,
     sim::{self as mcp_sim, Mutation as McpEventsMutation},
 };
-use nanocode_sync::{Atom, block_on};
+use nanocode_sync::{Atom, StreamExt, block_on, future::join};
 use rusqlite::{Connection, types::ValueRef};
 use serde_json::json;
 
@@ -668,6 +668,26 @@ async fn check_push(
         .subscribe(transport, &spec, now_ms)
         .await
         .map_err(|error| error.to_string())?;
+    transport.state.update(|state| {
+        state
+            .stream_frames
+            .push_back(VecDeque::from([EventStreamMessage::Heartbeat(
+                EventsHeartbeatParams {
+                    cursor: Some("unconfirmed".to_owned()),
+                    meta: None,
+                },
+            )]))
+    });
+    if !matches!(
+        driver
+            .drive_stream_once(transport, &sub.sub_key, None)
+            .await,
+        Err(nanocode_mcp_events::DriverError::Transport(
+            McpTransportError::Protocol(_)
+        ))
+    ) {
+        return Err("accepted heartbeat before activation".to_owned());
+    }
     let mut stream1 = VecDeque::new();
     stream1.push_back(EventStreamMessage::Active(EventsActiveParams {
         cursor: Some("s_cur_0".to_owned()),
@@ -718,7 +738,7 @@ async fn check_push(
         state.stream_frames.push_back(stream2.clone());
     });
     let first = driver
-        .drive_stream_once(transport, &sub.sub_key, None)
+        .resume_push(transport, &spec)
         .await
         .map_err(|error| error.to_string())?;
     if first != 1 {
@@ -736,7 +756,7 @@ async fn check_push(
         ));
     }
     let second = driver
-        .drive_stream_once(transport, &sub.sub_key, None)
+        .resume_push(transport, &spec)
         .await
         .map_err(|error| error.to_string())?;
     if second != 0 {
@@ -1106,7 +1126,8 @@ async fn check_tasks(
 }
 
 async fn check_session_stream_demux() -> Result<(), String> {
-    let (session, _outgoing, inbound) = Session::new();
+    let (session, mut outgoing, inbound) = Session::new();
+    check_discovery(&session, &mut outgoing, &inbound).await?;
     let mut stream = session
         .stream_events(&StreamEventsParams {
             name: EVENT_PUSH.to_owned(),
@@ -1117,6 +1138,7 @@ async fn check_session_stream_demux() -> Result<(), String> {
         })
         .map_err(|error| error.to_string())?;
     let sub_id = stream.id().clone();
+    check_request(outgoing.next().await, "events/stream")?;
     let delivered_active = inbound.deliver(Message::Notification {
         method: EVENTS_ACTIVE.to_owned(),
         params: Some(json!({
@@ -1138,7 +1160,7 @@ async fn check_session_stream_demux() -> Result<(), String> {
         })),
     });
     let _ = inbound.deliver(Message::Response {
-        id: RequestId::Number(0),
+        id: sub_id,
         result: json!({"resultType": "complete"}),
     });
     if !delivered_active || !delivered_event {
@@ -1165,6 +1187,100 @@ async fn check_session_stream_demux() -> Result<(), String> {
     let decoded = decode_event_stream_message(&notif).map_err(|error| error.to_string())?;
     if !matches!(decoded, Some(EventStreamMessage::Event(_))) {
         return Err(format!("expected Event, got {decoded:?}"));
+    }
+    if !matches!(stream.next().await, Some(StreamFrame::Completed(_))) {
+        return Err("missing stream completion".to_owned());
+    }
+    check_overflow(&session, &mut outgoing, &inbound).await
+}
+
+fn check_request(message: Option<Message>, expected: &str) -> Result<RequestId, String> {
+    let Some(Message::Request {
+        id,
+        method,
+        params: Some(params),
+    }) = message
+    else {
+        return Err(format!("missing {expected}"));
+    };
+    let meta = &params["_meta"];
+    if method != expected
+        || meta["io.modelcontextprotocol/protocolVersion"] != "2026-07-28"
+        || meta["io.modelcontextprotocol/clientInfo"]["name"] != "fixture"
+        || meta["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/events"]
+            != json!({})
+    {
+        return Err(format!("wrong {expected} request: {method} {params}"));
+    }
+    Ok(id)
+}
+
+async fn check_discovery(
+    session: &Session,
+    outgoing: &mut nanocode_mcp::Outgoing,
+    inbound: &nanocode_mcp::Inbound,
+) -> Result<(), String> {
+    let client = nanocode_mcp::Implementation::new("fixture", "1");
+    if session.list_events(None).await.is_ok() {
+        return Err("allowed events before discovery".to_owned());
+    }
+    let (result, served) = join(session.discover(client), async {
+        let id = check_request(outgoing.next().await, "server/discover")?;
+        inbound.deliver(Message::Response { id, result: json!({
+            "supportedVersions":["2026-07-28"],"capabilities":{"extensions":{"io.modelcontextprotocol/events":{}}}
+        }) });
+        Ok::<_, String>(())
+    }).await;
+    served?;
+    if !matches!(result, Ok(Some(_))) || !session.supports_events() {
+        return Err(format!("discovery failed: {result:?}"));
+    }
+    let (page, served) = join(session.list_events(None), async {
+        let id = check_request(outgoing.next().await, "events/list")?;
+        inbound.deliver(Message::Response { id, result: json!({"events":[{
+            "name":EVENT_PUSH,"delivery":["push"],"inputSchema":{"type":"object"},"payloadSchema":{"type":"object"}
+        }]}) });
+        Ok::<_, String>(())
+    }).await;
+    served?;
+    if !page
+        .map_err(|error| error.to_string())?
+        .events
+        .iter()
+        .any(|event| event.supports(DeliveryMode::Push))
+    {
+        return Err("push not discovered".to_owned());
+    }
+    Ok(())
+}
+
+async fn check_overflow(
+    session: &Session,
+    outgoing: &mut nanocode_mcp::Outgoing,
+    inbound: &nanocode_mcp::Inbound,
+) -> Result<(), String> {
+    let mut stream = session
+        .open_stream("events/stream", Some(json!({"name":EVENT_PUSH})), 1)
+        .map_err(|error| error.to_string())?;
+    let id = check_request(outgoing.next().await, "events/stream")?;
+    for cursor in ["first", "overflow", "later"] {
+        inbound.deliver(Message::notification(
+            "notifications/events/heartbeat",
+            Some(json!({
+                "cursor": cursor, "_meta": {SUBSCRIPTION_ID_META_KEY: id}
+            })),
+        ));
+    }
+    if inbound.is_pending(&id)
+        || !matches!(stream.next().await, Some(StreamFrame::Notification(frame)) if frame.params.as_ref().is_some_and(|p| p["cursor"] == "first"))
+        || !matches!(stream.next().await, Some(StreamFrame::Error(_)))
+        || stream.next().await.is_some()
+    {
+        return Err("overflow did not stop at the last contiguous frame".to_owned());
+    }
+    if !matches!(outgoing.next().await, Some(Message::Notification { method, params:Some(params) }) if method == "notifications/cancelled" && params["requestId"] == json!(id))
+    {
+        return Err("overflow did not cancel the affected stream".to_owned());
     }
     Ok(())
 }
