@@ -63,7 +63,10 @@ pub use config::{
     McpSecrets, McpServer, McpToolExposure,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use dispatch::{CommitDescriptionFn, CompactionDescriptionFn, McpCatalogObserver, McpDispatch};
+pub use dispatch::{
+    CommitDescriptionFn, CompactionDescriptionFn, McpCatalogObserver, McpDispatch,
+    McpDispatchEvents,
+};
 pub use embedded::McpEmbeddedTransport;
 pub use nanocode_mcp::{NotificationObserver, ServerNotification};
 #[cfg(not(target_family = "wasm"))]

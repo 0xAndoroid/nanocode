@@ -59,6 +59,8 @@ pub struct McpServer {
     pub(crate) http: nanocode_mcp_http::streamable_http::HttpOptions,
     pub(crate) task_inline_wait: Option<Duration>,
     pub(crate) events: bool,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) dispatch_listener: Option<Arc<dyn super::McpDispatchEvents>>,
     pub(crate) event_sink: Option<Arc<dyn McpEventSink>>,
     pub(crate) state_store: Option<Arc<dyn McpStateStore>>,
     pub(crate) call_observer: Option<Arc<dyn super::McpCallObserver>>,
@@ -194,6 +196,8 @@ impl McpServer {
             http: nanocode_mcp_http::streamable_http::HttpOptions::default(),
             task_inline_wait: None,
             events: false,
+            #[cfg(not(target_family = "wasm"))]
+            dispatch_listener: None,
             event_sink: None,
             state_store: None,
             call_observer: None,
@@ -335,6 +339,13 @@ impl McpServer {
     pub const fn events(mut self) -> Self {
         self.events = true;
         self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn dispatch_events(mut self, listener: Arc<dyn super::McpDispatchEvents>) -> Self {
+        self.dispatch_listener = Some(listener);
+        self.events()
     }
 
     #[must_use]

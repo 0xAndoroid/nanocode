@@ -35,6 +35,16 @@ use super::{
     result_output, tools_list_entry,
 };
 
+pub trait McpDispatchEvents: Send + Sync {
+    fn unavailable(&self) {}
+
+    fn listen<'a>(
+        &'a self,
+        session: &'a nanocode_mcp::Session,
+        timeout: Duration,
+    ) -> super::McpFuture<'a, ()>;
+}
+
 pub trait McpCatalogObserver: Send + Sync {
     fn observed(&self, server: &str, tools: &[Value]);
 }
@@ -90,6 +100,12 @@ enum Phase {
     Stopped,
     Listing(Arc<Listing>),
     Ready(Arc<Running>),
+}
+
+enum Admission {
+    Stopped,
+    Kept,
+    Opened,
 }
 
 struct Listing {
@@ -149,7 +165,11 @@ impl ServerState {
         }
     }
 
-    fn finish(&mut self, listing: &Arc<Listing>, listed: Option<&Arc<Running>>) -> Option<()> {
+    fn finish(
+        &mut self,
+        listing: &Arc<Listing>,
+        listed: Option<&Arc<Running>>,
+    ) -> Option<Admission> {
         if !matches!(&self.phase, Phase::Listing(active) if Arc::ptr_eq(active, listing)) {
             return None;
         }
@@ -159,11 +179,25 @@ impl ServerState {
         {
             self.draining.push(Arc::downgrade(&previous.connection));
         }
-        self.phase = match listed.or(listing.previous.as_ref()) {
-            Some(kept) if kept.connection.available() => Phase::Ready(Arc::clone(kept)),
-            _ => Phase::Stopped,
+        let Some(ready) = listed
+            .or(listing.previous.as_ref())
+            .filter(|r| r.connection.available())
+        else {
+            self.phase = Phase::Stopped;
+            return Some(Admission::Stopped);
         };
-        Some(())
+        self.phase = Phase::Ready(Arc::clone(ready));
+        Some(
+            if listing
+                .previous
+                .as_ref()
+                .is_some_and(|prior| Arc::ptr_eq(&prior.connection, &ready.connection))
+            {
+                Admission::Kept
+            } else {
+                Admission::Opened
+            },
+        )
     }
 }
 
@@ -172,9 +206,51 @@ struct Connection {
     #[cfg(unix)]
     executables: Option<Vec<executable::Executable>>,
     retired: AtomicBool,
+    stop_events: Option<Arc<Signal>>,
 }
 
 impl Connection {
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.cancel_events();
+    }
+
+    fn cancel_events(&self) {
+        if let Some(stop) = &self.stop_events {
+            stop.fire();
+        }
+    }
+
+    fn listen(&self, config: &McpServer) {
+        let (Some(listener), Some(stop)) = (&config.dispatch_listener, &self.stop_events) else {
+            return;
+        };
+        let session = self.client.session();
+        if !session.supports_events() {
+            return;
+        }
+        let session = session.clone();
+        let listener = Arc::clone(listener);
+        let stop = Arc::clone(stop);
+        let timeout = config.tool_timeout;
+        drop(nanocode_platform::spawn_task(async move {
+            if stop.is_fired() {
+                return;
+            }
+            if session.is_closed() {
+                if !session.closed_by_client() {
+                    listener.unavailable();
+                }
+                return;
+            }
+            nanocode_sync::select! {
+                () = stop.wait() => (),
+                () = session.closed() => (),
+                () = async { listener.listen(&session, timeout).await } => (),
+            }
+        }));
+    }
+
     fn open(&self) -> bool {
         !self.client.session().is_closed()
     }
@@ -458,6 +534,9 @@ impl McpDispatch {
         });
         for server in replaced.values() {
             server.cancel_listing();
+            if let Some(connection) = server.connection() {
+                connection.cancel_events();
+            }
         }
         if let Some(observer) = &replacement.observer {
             for (name, catalog) in kept {
@@ -714,6 +793,8 @@ impl Routes {
                 server.name == next.name
                     && server.model_namespace == next.model_namespace
                     && server.config.events == next.config.events
+                    && server.config.dispatch_listener.is_some()
+                        == next.config.dispatch_listener.is_some()
                     && server.config.identity == next.config.identity
             })
     }
@@ -813,12 +894,18 @@ impl Dispatch {
         result: &Result<Arc<Running>, String>,
     ) -> bool {
         let Ok(running) = result else {
-            let Some((observer, routes)) = self.shared.state.try_update(|state| {
-                state.servers.get_mut(&name)?.finish(active, None)?;
-                Some((state.observer.clone(), Arc::clone(&state.routes)))
+            let Some((observer, routes, admission)) = self.shared.state.try_update(|state| {
+                let admission = state.servers.get_mut(&name)?.finish(active, None)?;
+                Some((state.observer.clone(), Arc::clone(&state.routes), admission))
             }) else {
                 return false;
             };
+            if matches!(admission, Admission::Stopped)
+                && let Ok(server) = routes.server(&name)
+                && let Some(listener) = &server.config.dispatch_listener
+            {
+                listener.unavailable();
+            }
             if !Arc::ptr_eq(&self.routes, &routes)
                 && let (Some(observer), Some(previous)) = (observer, &active.previous)
             {
@@ -829,38 +916,51 @@ impl Dispatch {
         };
         let listing = Arc::downgrade(active);
         let catalog = Arc::downgrade(running);
+        let key = name.clone();
         let published = self.shared.catalogs.call(move |state| {
-            let (Some(listing), Some(running)) = (listing.upgrade(), catalog.upgrade()) else {
-                return false;
-            };
-            let committed = state.try_update(|state| {
-                state
+            let listing = listing.upgrade()?;
+            let running = catalog.upgrade()?;
+            let (observer, routes, admission) = state.try_update(|state| {
+                let admission = state
                     .servers
-                    .get_mut(&name)?
+                    .get_mut(&key)?
                     .finish(&listing, Some(&running))?;
-                Some((state.observer.clone(), Arc::clone(&state.routes)))
-            });
-            let Some((observer, routes)) = committed else {
-                return false;
-            };
+                Some((state.observer.clone(), Arc::clone(&state.routes), admission))
+            })?;
             if let Some(observer) = observer
-                && let Ok(server) = routes.server(&name)
+                && let Ok(server) = routes.server(&key)
                 && running.fresh()
             {
                 let tools = running
                     .permitted(&server.config)
                     .map(|entry| describe(entry))
                     .collect::<Vec<_>>();
-                if state.read(|state| state.owns(&name, &running.connection)) && running.fresh() {
-                    observer.observed(&name, &tools);
+                if state.read(|state| state.owns(&key, &running.connection)) && running.fresh() {
+                    observer.observed(&key, &tools);
                 }
             }
-            state.read(|state| state.owns(&name, &running.connection))
+            Some((admission, routes))
         });
-        nanocode_sync::select! {
-            () = active.stopped.wait() => false,
+        let Some((admission, routes)) = (nanocode_sync::select! {
+            () = active.stopped.wait() => None,
             committed = published => committed,
+        }) else {
+            return false;
+        };
+        if let Ok(server) = routes.server(&name) {
+            match admission {
+                Admission::Stopped => {
+                    if let Some(listener) = &server.config.dispatch_listener {
+                        listener.unavailable();
+                    }
+                }
+                Admission::Opened => running.connection.listen(&server.config),
+                Admission::Kept => (),
+            }
         }
+        self.shared
+            .state
+            .read(|state| state.owns(&name, &running.connection))
     }
 
     async fn catalog(
@@ -885,7 +985,7 @@ impl Dispatch {
             if connection.executables == executables {
                 return true;
             }
-            connection.retired.store(true, Ordering::Release);
+            connection.retire();
             false
         });
         let span = info_span!(
@@ -920,7 +1020,7 @@ impl Dispatch {
                 )
                 .await;
                 if refreshed.is_err() && connection.client.session().is_retired() {
-                    connection.retired.store(true, Ordering::Release);
+                    connection.retire();
                     (None, connect().await)
                 } else {
                     (Some(connection), refreshed)
@@ -940,7 +1040,7 @@ impl Dispatch {
         #[cfg(unix)]
         if executables.is_some() && executable::inspect(config, timeout).await? != executables {
             if let Some(connection) = reuse {
-                connection.retired.store(true, Ordering::Release);
+                connection.retire();
             }
             return Err("MCP executable changed while listing tools; retry the request".to_owned());
         }
@@ -958,6 +1058,7 @@ impl Dispatch {
                     #[cfg(unix)]
                     executables,
                     retired: AtomicBool::new(false),
+                    stop_events: config.dispatch_listener.as_ref().map(|_| Arc::default()),
                 })
             }),
             revision: connected.revision,

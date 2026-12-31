@@ -273,6 +273,7 @@ struct Shared {
     event_headers: nanocode_sync::AtomMap<String, Arc<crate::events::HeaderPaths>>,
     listeners: Swap<Listeners>,
     closed: OnceLock<CloseOrigin>,
+    close_signal: nanocode_sync::Signal,
     cause: OnceLock<String>,
     server: SwapOption<Negotiated>,
     observation: SwapOption<Observation>,
@@ -339,6 +340,7 @@ impl Shared {
 
     fn close(&self, origin: CloseOrigin) {
         let _ = self.closed.set(origin);
+        self.close_signal.fire();
         let pending = self.pending.swap(Arc::default());
         for slot in pending.values() {
             if let Some(reply) = slot.take() {
@@ -404,6 +406,7 @@ impl Session {
             event_headers: nanocode_sync::AtomMap::new(),
             listeners: Swap::default(),
             closed: OnceLock::new(),
+            close_signal: nanocode_sync::Signal::new(),
             cause: OnceLock::new(),
             server: SwapOption::empty(),
             observation: SwapOption::from_pointee(observer.map(|observer| Observation {
@@ -427,6 +430,10 @@ impl Session {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.shared.is_closed()
+    }
+
+    pub async fn closed(&self) {
+        self.shared.close_signal.wait().await;
     }
 
     pub fn close(&self) {
