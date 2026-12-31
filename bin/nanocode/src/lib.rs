@@ -241,9 +241,10 @@ pub fn run_exec() -> ExitCode {
 fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
     match &cli.command {
         Some(Command::Default { words })
-            if words.is_empty()
-                && session_gateway(cli).is_none_or(|args| args.gateway.is_none())
-                && !custom_endpoint::may_list_models(clients) =>
+            if words.is_empty() && {
+                let args = session_gateway(cli).unwrap_or_default();
+                args.gateway.is_none() && !custom_endpoint::may_list_models(clients, &args)
+            } =>
         {
             let home = match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => home,
@@ -330,16 +331,14 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let gateway = session_gateway(&cli);
-    let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
+    let endpoint = gateway.clone().unwrap_or_default();
     let auth_home = match &cli.command {
         Some(Command::Exec(args)) => args.auth_home.as_deref(),
         _ => None,
     };
     let configured = match auth_home {
-        Some(home) => custom_endpoint::subscriptions(clients, requested, home),
-        None => custom_endpoint::apply(clients, requested)
-            .and_then(opencode_go::apply)
-            .and_then(openrouter::apply),
+        Some(home) => custom_endpoint::subscriptions(clients, &endpoint, home),
+        None => custom_endpoint::apply(clients, &endpoint),
     };
     let clients = match configured {
         Ok(clients) => clients,
@@ -779,7 +778,7 @@ async fn escalation_model(
     }
     let (escalated, model) = host.config.clients.resolve(name)?;
     let family = session.family();
-    let model = match host::follows_harness(escalated, &model, &family) {
+    let model = match host::follows_harness(&host.config.clients, escalated, &model, &family) {
         true => host::on_harness(&model, &family),
         false => model,
     };

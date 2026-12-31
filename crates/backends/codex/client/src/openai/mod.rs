@@ -213,6 +213,17 @@ fn validate_responses_gateway(
     Ok(())
 }
 
+fn reaches_custom_endpoint(config: &ModelConfig) -> bool {
+    match config.chat_gateway.as_deref() {
+        Some(gateway) => gateway.allows_keyless_auth(),
+        None => {
+            config.responses_gateway.is_none()
+                && matches!(config.responses_transport, ResponsesTransport::Https)
+                && crate::client::transport::endpoint::is_custom(&config.api_base_url)
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
     config.auth.validate()?;
@@ -223,13 +234,14 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
     if config.auth.is_gateway_managed()
         && config.host_transport.is_none()
         && !layered
+        && !reaches_custom_endpoint(config)
         && !config
             .responses_gateway
             .as_deref()
             .is_some_and(ResponsesGateway::authenticates_requests)
     {
         return Err(OpenAiError::InvalidConfiguration {
-            detail: "gateway-managed authentication requires a Responses host transport, an HTTP layer or a Cloudflare provider-native gateway with a gateway token",
+            detail: "gateway-managed authentication requires a Responses host transport, an HTTP layer, a custom endpoint over HTTPS requests or a Cloudflare provider-native gateway with a gateway token",
         });
     }
     if !config.model.supports_thinking(config.thinking) {
@@ -308,7 +320,7 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
     if let Some(gateway) = config.chat_gateway.as_deref() {
         if !gateway.api_base_url_is_allowed(&config.api_base_url) {
             return Err(OpenAiError::InvalidConfiguration {
-                detail: "the gateway endpoint is fixed; only a loopback test base URL may replace it",
+                detail: gateway.api_base_url_rule(&config.api_base_url),
             });
         }
         if !gateway.stall_timeout_is_valid() {

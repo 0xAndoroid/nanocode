@@ -129,7 +129,7 @@ impl OfflineServer {
     pub(crate) fn openai(&self) -> nanocode::codex::OpenAiBuilder {
         nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("offline"))
             .chat_gateway(
-                nanocode::codex::transport::ChatGateway::opencode_go()
+                nanocode::codex::transport::ChatGateway::custom(self.base_url.to_string())
                     .stall_timeout(Duration::from_secs(STALL_TIMEOUT_SECS)),
             )
             .api_base_url(self.base_url.to_string())

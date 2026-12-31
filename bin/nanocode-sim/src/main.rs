@@ -30,6 +30,8 @@ mod drive;
 mod durable;
 #[cfg(unix)]
 mod egress;
+#[path = "../../nanocode/src/custom_endpoint/resolve.rs"]
+mod endpoint_resolve;
 mod eventcursor;
 mod executor;
 mod external;

@@ -101,7 +101,7 @@ impl ResponsesHttp {
             return Ok(());
         }
         self.client
-            .preconnect(format!("{}/responses", api_base_url.trim_end_matches('/')))
+            .preconnect(super::endpoint::responses_url(api_base_url))
             .await
             .map_err(map_http_error)
     }
@@ -199,7 +199,7 @@ impl ResponsesHttp {
                 )
                 .await;
         }
-        let endpoint = format!("{}/responses", api_base_url.trim_end_matches('/'));
+        let endpoint = super::endpoint::responses_url(api_base_url);
         let mut builder = self
             .client
             .post(endpoint)
@@ -731,7 +731,7 @@ impl ResponsesHttp {
             .host
             .as_deref()
             .ok_or(ResponsesError::HostUnavailable)?;
-        let endpoint = format!("{}/responses", api_base_url.trim_end_matches('/'));
+        let endpoint = super::endpoint::responses_url(api_base_url);
         let turn_state =
             turn_state.filter(|value| header::HeaderValue::from_bytes(value.as_bytes()).is_ok());
         let headers = self.gateway.as_deref().map_or_else(Vec::new, |gateway| {

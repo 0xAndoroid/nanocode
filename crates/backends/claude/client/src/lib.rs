@@ -2990,6 +2990,7 @@ pub struct ClaudeClient {
     http_layer: Option<Arc<dyn transport::Layer>>,
     root: Option<Arc<Root>>,
     responses_api: bool,
+    custom_endpoint: bool,
 }
 
 struct Root {
@@ -3049,12 +3050,29 @@ impl ClaudeClient {
             http_layer: None,
             root: None,
             responses_api: false,
+            custom_endpoint: false,
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn http_client() -> HttpClient {
+        Self::http_client_builder()
+            .build()
+            .expect("the Claude HTTP client builds")
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn custom_endpoint_http_client() -> HttpClient {
+        Self::http_client_builder()
+            .redirect(nanocode_http::redirect::Policy::none())
+            .build()
+            .expect("the custom endpoint HTTP client builds")
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn http_client_builder() -> nanocode_http::ClientBuilder {
         nanocode_tls::install_default_rustls_crypto_provider();
         nanocode_http::Client::builder()
             .http1_header_order(transport::HTTP1_HEADER_ORDER)
@@ -3064,8 +3082,6 @@ impl ClaudeClient {
             .default_headers(nanocode_http::accept_encoding(
                 nanocode_http::header::HeaderMap::new(),
             ))
-            .build()
-            .expect("the Claude HTTP client builds")
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -3108,6 +3124,7 @@ impl ClaudeClient {
             http_layer: None,
             root: None,
             responses_api: false,
+            custom_endpoint: false,
         }
     }
 
@@ -3131,6 +3148,7 @@ impl ClaudeClient {
             http_layer: None,
             root: None,
             responses_api: false,
+            custom_endpoint: false,
         }
     }
 
@@ -3140,8 +3158,14 @@ impl ClaudeClient {
         self
     }
 
+    #[must_use]
+    pub const fn with_custom_endpoint(mut self) -> Self {
+        self.custom_endpoint = true;
+        self
+    }
+
     const fn speaks_responses(&self, wire: &PreparedWire) -> bool {
-        self.responses_api || wire.openai
+        self.responses_api || (!self.custom_endpoint && wire.openai)
     }
 
     #[must_use]
@@ -3557,14 +3581,25 @@ impl ClaudeClient {
         if self.speaks_responses(wire) {
             return openai_responses::wire_headers(headers, hedge);
         }
-        messages_headers(
+        let mut headers = messages_headers(
             headers,
             wire,
             self.subscription_compatibility
                 .then_some(&*self.subscription_identity),
             &self.subscription_session,
             hedge,
-        )
+        )?;
+        if self.custom_endpoint {
+            headers.entry("anthropic-version").or_insert(
+                nanocode_http::types::header::HeaderValue::from_static(ANTHROPIC_VERSION),
+            );
+            headers
+                .entry(nanocode_http::types::header::CONTENT_TYPE)
+                .or_insert(nanocode_http::types::header::HeaderValue::from_static(
+                    "application/json",
+                ));
+        }
+        Ok(headers)
     }
 
     async fn post_admitted(

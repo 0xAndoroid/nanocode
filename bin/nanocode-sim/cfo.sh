@@ -1030,6 +1030,11 @@ default_table='
 1 canary_wire_parity_drop_images_on_frame_cut canary:8 --scenario wire_parity --mutation drop_images_on_frame_cut
 1 canary_wire_parity_subagent_inherits_fast_mode canary:8 --scenario wire_parity --mutation subagent_inherits_fast_mode
 1 canary_wire_parity_subagent_inherits_one_hour_cache canary:8 --scenario wire_parity --mutation subagent_inherits_one_hour_cache
+1 canary_wire_parity_custom_endpoint_path_doubled canary:4 --scenario wire_parity --mutation custom_endpoint_path_doubled
+1 canary_wire_parity_custom_endpoint_version_forced canary:4 --scenario wire_parity --mutation custom_endpoint_version_forced
+1 canary_wire_parity_custom_chat_vendor_fields canary:4 --scenario wire_parity --mutation custom_chat_vendor_fields
+1 canary_wire_parity_custom_claude_beta_dropped canary:4 --scenario wire_parity --mutation custom_claude_beta_dropped
+1 canary_wire_parity_custom_endpoint_reads_saved_key canary:4 --scenario wire_parity --mutation custom_endpoint_reads_saved_key
 4 harness_bisect pass --scenario harness_bisect
 1 harness_bisect_twice pass --scenario harness_bisect --twice
 1 canary_harness_bisect_drop_cold_thinking_max canary:8 --scenario harness_bisect --mutation drop_cold_thinking_max
