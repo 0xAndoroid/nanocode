@@ -78,6 +78,7 @@ pub enum Mutation {
     CompactionContextDropped,
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
+    CellsOutliveTurn,
     ResumeRebuildsPrefix,
     ForkPrefixDiverges,
     ToolsOrderShuffled,

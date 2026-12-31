@@ -546,7 +546,12 @@ impl Inner {
             Box::pin(turn.stop.wait()),
         ));
         match select(work, signals).await {
-            Either::Left((result, _)) => Ended::Finished(result),
+            Either::Left((result, _)) => {
+                if !crate::sim::mutated(crate::sim::Mutation::CellsOutliveTurn) {
+                    self.config.nano.cancel_turn().await;
+                }
+                Ended::Finished(result)
+            }
             Either::Right((Either::Left(_), _)) if self.life() == OPEN => Ended::Cancelled,
             Either::Right(_) => Ended::Stopped,
         }

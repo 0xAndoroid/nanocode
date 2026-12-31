@@ -1,4 +1,5 @@
 mod cancel;
+mod cells;
 mod clearing;
 mod close;
 mod compact_overflow;
@@ -137,6 +138,7 @@ pub enum AntigravityMutation {
     CodeModeReminded,
     LocalSettlementUnlogged,
     CancelAdmissionSkipsAttempt,
+    CellsOutliveTurn,
     RetryHintKept,
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
@@ -173,7 +175,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 94] = [
+    const ALL: [Self; 95] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -235,6 +237,7 @@ impl AntigravityMutation {
         Self::CodeModeReminded,
         Self::LocalSettlementUnlogged,
         Self::CancelAdmissionSkipsAttempt,
+        Self::CellsOutliveTurn,
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
@@ -339,6 +342,7 @@ impl AntigravityMutation {
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
             Self::LocalSettlementUnlogged => "antigravity_local_settlement_unlogged",
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
+            Self::CellsOutliveTurn => "antigravity_cells_outlive_turn",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
@@ -433,6 +437,7 @@ impl AntigravityMutation {
             Self::CompactionContextDropped => Production::CompactionContextDropped,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
+            Self::CellsOutliveTurn => Production::CellsOutliveTurn,
             Self::UserRulesDropped => Production::UserRulesDropped,
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
             Self::ReopenRepeatsContext => Production::ReopenRepeatsContext,
@@ -627,6 +632,7 @@ impl AntigravityMutation {
             | Self::CompactionContextDropped
             | Self::CodeModeReminded
             | Self::CancelAdmissionSkipsAttempt
+            | Self::CellsOutliveTurn
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::NeonAliasUnresolved
@@ -1754,6 +1760,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = cancel::simulate(seed);
     stats.cases += 4;
     stats.epochs += 6;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = cells::simulate(seed);
+    stats.cases += cells::CASES;
+    stats.epochs += cells::CASES;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
