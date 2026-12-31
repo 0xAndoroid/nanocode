@@ -6,10 +6,11 @@ use nanocode_http::types::{
     header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE},
 };
 use nanocode_mcp::{
-    Error as SessionError, Inbound, Message, Outgoing, RequestId, TransportError,
+    Error as SessionError, Inbound, Message, Outgoing, RequestId, RpcError, TransportError,
     TransportErrorKind,
+    jsonrpc::INVALID_PARAMS,
     protocol::{
-        CANCELLED, EVENTS_STREAM, INITIALIZE, INITIALIZED, PROTOCOL_VERSION_META_KEY,
+        CANCELLED, EVENTS_POLL, EVENTS_STREAM, INITIALIZE, INITIALIZED, PROTOCOL_VERSION_META_KEY,
         STATELESS_PROTOCOL_VERSION, SUBSCRIPTION_ID_META_KEY,
     },
     sse,
@@ -156,6 +157,7 @@ struct Shared {
 }
 
 enum PostError {
+    EventParamsRejected(RequestId),
     SessionExpired,
     Failed(TransportError),
 }
@@ -165,6 +167,9 @@ const SESSION_EXPIRED: &str = "Session expired (HTTP 404)";
 impl From<PostError> for TransportError {
     fn from(error: PostError) -> Self {
         match error {
+            PostError::EventParamsRejected(_) => {
+                Self::with_status("unexpected server response: HTTP 400", 400)
+            }
             PostError::SessionExpired => Self::with_status(SESSION_EXPIRED, 404),
             PostError::Failed(error) => error,
         }
@@ -689,6 +694,23 @@ impl Shared {
             return Err(PostError::SessionExpired);
         }
         if source && !status.is_success() {
+            let retry_after = nanocode_http::layer::retry::retry_after(&response.headers);
+            if status == StatusCode::BAD_REQUEST
+                && let Some((EVENTS_STREAM | EVENTS_POLL, params)) = modern_request(message)
+                && params
+                    .get("cursor")
+                    .is_some_and(serde_json::Value::is_string)
+                && content_type(&response).is_some_and(|value| {
+                    let mime = value
+                        .split_once(';')
+                        .map_or(value.as_str(), |(mime, _)| mime);
+                    mime.trim_ascii().eq_ignore_ascii_case(JSON_MIME_TYPE)
+                })
+                && let Some(id) = request
+                && refused_event_params(response, id, self.event_limit()).await
+            {
+                return Err(PostError::EventParamsRejected(id.clone()));
+            }
             let message = match status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                     "authorization refused; login required".to_owned()
@@ -696,8 +718,7 @@ impl Shared {
                 _ => format!("unexpected server response: HTTP {}", status.as_u16()),
             };
             return Err(PostError::Failed(
-                TransportError::with_status(message, status.as_u16())
-                    .with_retry_after(nanocode_http::layer::retry::retry_after(&response.headers)),
+                TransportError::with_status(message, status.as_u16()).with_retry_after(retry_after),
             ));
         }
         Ok(response)
@@ -869,6 +890,11 @@ impl Shared {
     async fn post_with_recovery(self: &Arc<Self>, message: &Message) -> Result<(), TransportError> {
         let state = self.state();
         match self.post(message, &state).await {
+            Err(PostError::EventParamsRejected(id)) => {
+                let error = RpcError::new(INVALID_PARAMS, "Invalid params").with_status(400);
+                self.inbound.fail(&id, SessionError::Rpc(error));
+                Ok(())
+            }
             Err(PostError::SessionExpired) if state.initialize.is_some() => {
                 nanocode_trace::info!(
                     "session expired (HTTP 404), attempting transparent re-initialization"
@@ -1296,6 +1322,30 @@ impl Shared {
             ),
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventRefusal<'a> {
+    jsonrpc: String,
+    id: RequestId,
+    #[serde(borrow)]
+    error: &'a serde_json::value::RawValue,
+}
+
+async fn refused_event_params(response: Reply, request: &RequestId, limit: usize) -> bool {
+    let Ok(body) = response.bytes(Some(limit)).await else {
+        return false;
+    };
+    let Ok(envelope) = serde_json::from_slice::<EventRefusal<'_>>(&body) else {
+        return false;
+    };
+    body.trim_ascii_start().starts_with(b"{")
+        && envelope.jsonrpc == nanocode_mcp::jsonrpc::JSONRPC_VERSION
+        && &envelope.id == request
+        && envelope.error.get().starts_with('{')
+        && serde_json::from_str::<RpcError>(envelope.error.get())
+            .is_ok_and(|error| error.code == INVALID_PARAMS)
 }
 
 fn modern_request(message: &Message) -> Option<(&str, &nanocode_mcp::protocol::JsonObject)> {
