@@ -593,6 +593,7 @@ impl State {
         head.extend(tail);
         next.messages = head.into();
         next.summary.clear();
+        next.main_cached_prefix = None;
         if self.archives_compacted() {
             let mut replaced = match stripped_thinking {
                 true => without_thinking(summarized),

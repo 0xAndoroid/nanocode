@@ -839,47 +839,31 @@ impl State {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub(super) fn fact_model<'a>(
         &'a self,
         turn: &'a str,
-        response: &'a crate::MessageResponse,
-        record: Option<&'a nanocode_durability_core::EncodedPayload>,
-        replayed: bool,
-        duration_ns: Option<u64>,
-        attempt: Option<u32>,
-        time_to_first_event_ns: Option<u64>,
-        time_to_first_output_ns: Option<u64>,
+        requested: &'a str,
+        outcome: &'a ResponseOutcome,
+        conversation: &'a mut Conversation,
+        messages: usize,
     ) -> AgentFuture<'a, Result<()>> {
-        Box::pin(self.fact_model_inner(
-            turn,
-            response,
-            record,
-            replayed,
-            duration_ns,
-            attempt,
-            time_to_first_event_ns,
-            time_to_first_output_ns,
-        ))
+        Box::pin(self.fact_model_inner(turn, requested, outcome, conversation, messages))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fact_model_inner(
         &self,
         turn: &str,
-        response: &crate::MessageResponse,
-        record: Option<&crate::durability_rt::EncodedPayload>,
-        replayed: bool,
-        duration_ns: Option<u64>,
-        attempt: Option<u32>,
-        time_to_first_event_ns: Option<u64>,
-        time_to_first_output_ns: Option<u64>,
+        requested: &str,
+        outcome: &ResponseOutcome,
+        conversation: &mut Conversation,
+        messages: usize,
     ) -> Result<()> {
-        let Some(facts) = self.facts() else {
-            return Ok(());
-        };
+        let response = &outcome.message;
+        let replayed = outcome.replayed;
+        let facts = self.facts();
         if replayed
+            && let Some(facts) = facts
             && facts
                 .read({
                     let id = response.id.clone();
@@ -889,6 +873,41 @@ impl State {
         {
             return Ok(());
         }
+        let prior = conversation.main_cached_prefix;
+        if outcome.upgrade.is_none() {
+            let model = if replayed && !response.model.is_empty() {
+                &response.model
+            } else {
+                requested
+            };
+            if model != self.model()
+                || (response.stop_reason == Some(StopReason::Refusal)
+                    && response.usage.output_tokens == 0)
+            {
+                if let Some(prefix) = &mut conversation.main_cached_prefix {
+                    prefix.stale = true;
+                }
+            } else {
+                conversation.main_cached_prefix = (messages > 0).then_some(MainCachedPrefix {
+                    messages,
+                    stale: false,
+                });
+            }
+        }
+        let Some(facts) = facts else { return Ok(()) };
+        if facts.facts_only() && prior != conversation.main_cached_prefix {
+            facts
+                .decide(turn, ClaudeDecision::Course(self.course(conversation)))
+                .await?;
+        }
+        let ResponseOutcome {
+            duration_ns,
+            attempt,
+            time_to_first_event_ns,
+            time_to_first_output_ns,
+            ..
+        } = *outcome;
+        let record = outcome.record.as_ref();
         let referred = match record {
             Some(record) if facts.refers().await? => {
                 Some(crate::durability::content_ref(record).map_err(provider_error)?)

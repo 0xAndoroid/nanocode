@@ -56,6 +56,8 @@ mod web;
 use crate::execution::{Admission, ClaudeExecutionPolicy, Step};
 #[cfg(not(nanocode_gates_only))]
 pub use durable::checkpoint_thinking;
+#[cfg(not(nanocode_gates_only))]
+pub use durable::paged_cache_for_sim;
 pub use durable::{
     ClaudeCheckpointView, decode_checkpoint, decode_session_checkpoint, rewind_checkpoint,
     session_checkpoint,
@@ -74,7 +76,7 @@ use nanocode_sync::{Notify, oneshot, watch};
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use nanocode_trace::Instrument as _;
 use owner::{Desk, Owner};
-pub use request::{ImageElision, RenderPolicy, ThinkingRetention};
+pub use request::{ImageElision, RenderPolicy, ThinkingRetention, cache_wires_for_sim};
 pub(crate) use request::{rendered_body, rendered_wire};
 use std::{
     collections::{HashMap, HashSet},
@@ -1497,8 +1499,7 @@ impl ClaudeBuilder {
             && !crate::sim::mutated(crate::sim::Mutation::SwitchKeepsLatch)
             && let Some(snapshot) = &mut restored
         {
-            snapshot.conversation.fallback_latch = FallbackLatch::Main;
-            snapshot.conversation.escalated = false;
+            snapshot.conversation.reset_model();
         }
 
         if let Some(snapshot) = &restored
@@ -3626,6 +3627,9 @@ struct Conversation {
     #[serde(default, skip_serializing_if = "FallbackLatch::is_main")]
     fallback_latch: FallbackLatch,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) main_cached_prefix: Option<MainCachedPrefix>,
+
     admitted_tool_ids: history::AdmittedIds,
     #[serde(default)]
     recovery_notices: Vec<String>,
@@ -3672,7 +3676,22 @@ struct Conversation {
     #[serde(skip)]
     summary_refused: bool,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct MainCachedPrefix {
+    pub(super) messages: usize,
+    pub(super) stale: bool,
+}
 impl Conversation {
+    fn reset_model(&mut self) {
+        self.fallback_latch = FallbackLatch::Main;
+        self.escalated = false;
+        self.main_cached_prefix = None;
+        if let Some(deferred) = &mut self.deferred {
+            deferred.reset_model = true;
+        }
+    }
+
     const CODE_CALL_ROUNDS: usize = 256;
     const CODE_CALLS_PER_ROUND: usize = 64;
 
@@ -3993,6 +4012,7 @@ struct WireScratch {
     elision_policy: request::ImageElision,
     elision_boundary: usize,
     elision_floor: Option<u64>,
+    main_cache_floor: Option<usize>,
     source_stamp: Option<crate::WireStamp>,
     source_len: usize,
     effort_updates: bool,
@@ -4000,7 +4020,6 @@ struct WireScratch {
     floor_edit_at: Option<usize>,
     floor_control: Option<crate::CacheControl>,
     floor_marked: Vec<(usize, usize)>,
-    released_system: bool,
     floor_dirty: bool,
     any_paged: bool,
     dirty: bool,
@@ -4033,7 +4052,6 @@ impl WireScratch {
     fn record_floor_edit(
         &mut self,
         control: Option<&crate::CacheControl>,
-        released_system: bool,
         dirty: bool,
         at: usize,
         marked: Vec<(usize, usize)>,
@@ -4041,7 +4059,6 @@ impl WireScratch {
         self.floor_edited = true;
         self.floor_edit_at = Some(self.floor_edit_at.map_or(at, |prev| prev.min(at)));
         self.floor_control = control.cloned();
-        self.released_system |= released_system;
         for slot in marked {
             if !self.floor_marked.contains(&slot) {
                 self.floor_marked.push(slot);
@@ -4059,6 +4076,25 @@ impl std::ops::Deref for WireScratch {
     fn deref(&self) -> &[HistoryMessage] {
         &self.sent
     }
+}
+
+fn resolve_main_cache_floor_idx(
+    messages: &[HistoryMessage],
+    messages_len: usize,
+    wire_sources: &[u64],
+) -> Option<usize> {
+    if messages_len == 0 || messages_len >= messages.len() || wire_sources.is_empty() {
+        return None;
+    }
+    let cached: HashSet<_> = messages[..messages_len]
+        .iter()
+        .map(HistoryMessage::wire)
+        .collect();
+    wire_sources
+        .iter()
+        .rposition(|source| cached.contains(source))
+        .map(|position| position + 1)
+        .filter(|&floor| floor < wire_sources.len())
 }
 
 fn wire_messages_into_tracked(
@@ -5881,6 +5917,7 @@ struct ResponseContext<'a> {
     preempt: Option<&'a mut watch::Receiver<u64>>,
     scope: WireScope<'a>,
     stored: Option<&'a [HistoryMessage]>,
+    main_cached_prefix: Option<MainCachedPrefix>,
 }
 const DEVELOPER_NOTICE: &str = "<system-reminder>";
 const DEVELOPER_NOTICE_OPEN: &str = "<system-reminder>\n";
@@ -7456,6 +7493,10 @@ impl State {
         Ok(separated)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wire clearing keeps request inputs explicit"
+    )]
     async fn wire_cleared(
         &self,
         messages: &[HistoryMessage],
@@ -7464,6 +7505,7 @@ impl State {
         effort_updates: bool,
         cache_control: Option<&crate::CacheControl>,
         elision: &images::StoredElision,
+        main_cache_messages: Option<usize>,
     ) -> Result<WireScratch> {
         let policy = self.render_policy();
         let (source_stamp, lineage) = match scope {
@@ -7479,8 +7521,13 @@ impl State {
         };
         let prev_floor_edit = scratch.floor_edit_at;
         let prev_sent_len_before = scratch.sent.len();
-        let track_sources = elision.policy == request::ImageElision::FinishedTurns;
-        let floor_changed = scratch.floor_edited && scratch.elision_floor != elision.floor;
+        let track_sources =
+            elision.policy == request::ImageElision::FinishedTurns || main_cache_messages.is_some();
+        let main_cache_floor = main_cache_messages.and_then(|messages_len| {
+            resolve_main_cache_floor_idx(messages, messages_len, &scratch.wire_sources)
+        });
+        let floor_changed = (scratch.floor_edited && scratch.elision_floor != elision.floor)
+            || scratch.main_cache_floor != main_cache_floor;
         let policy_changed = scratch.elision_policy != elision.policy;
         let boundary_regressed = elision.finished_end < scratch.elision_boundary;
         if scratch.floor_dirty || floor_changed {
@@ -7500,6 +7547,12 @@ impl State {
             && !floor_changed
             && !policy_changed
             && !boundary_regressed
+            && !(scratch.main_cache_floor.is_some()
+                && scratch.source_len < messages.len()
+                && scratch
+                    .sent
+                    .last()
+                    .is_some_and(|message| message.role() == Role::System))
             && (!track_sources || scratch.wire_sources.len() == scratch.sent.len())
             && scratch.sent.wire_stamp() == current_stamp
             && source_stamp.is_some()
@@ -7596,6 +7649,9 @@ impl State {
                     }
                 }
                 scratch.source_len = messages.len();
+                scratch.main_cache_floor = main_cache_messages.and_then(|messages_len| {
+                    resolve_main_cache_floor_idx(messages, messages_len, &scratch.wire_sources)
+                });
                 self.wire_lineage.set(WireLineage {
                     list: lineage.list,
                     edits: scratch.sent.wire_stamp().edits,
@@ -7743,12 +7799,16 @@ impl State {
             effort_updates,
             floor_edited: false,
         });
+        let main_cache_floor = main_cache_messages.and_then(|messages_len| {
+            resolve_main_cache_floor_idx(messages, messages_len, &wire_sources)
+        });
         let scratch = WireScratch {
             sent,
             wire_sources,
             elision_policy: request::ImageElision::Off,
             elision_boundary: 0,
             elision_floor: None,
+            main_cache_floor,
             source_stamp: reusable.then_some(source_stamp).flatten(),
             source_len: if reusable { messages.len() } else { 0 },
             effort_updates,
@@ -7756,7 +7816,6 @@ impl State {
             floor_edit_at: None,
             floor_control: None,
             floor_marked: Vec::new(),
-            released_system: false,
             floor_dirty: false,
             any_paged,
             dirty: !reusable,

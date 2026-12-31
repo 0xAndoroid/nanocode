@@ -171,6 +171,12 @@ pub(super) fn run_rounds<'a>(
             )
             .await?;
         }
+        if conversation
+            .main_cached_prefix
+            .is_some_and(|prefix| prefix.messages == 0 || prefix.messages > pending.len())
+        {
+            conversation.main_cached_prefix = None;
+        }
         emit_fallback(state, &request.events, &conversation.fallback_latch, None);
         let mut previous_message_id = conversation.previous_message_id.clone();
         let mut consecutive_pause_turns: u32 = 0;
@@ -393,6 +399,7 @@ pub(super) fn run_rounds<'a>(
                             preempt: preempt.as_mut(),
                             scope: WireScope::Main(Some(pending.wire_stamp())),
                             stored: None,
+                            main_cached_prefix: conversation.main_cached_prefix,
                         },
                     )
                     .await;
@@ -509,18 +516,21 @@ pub(super) fn run_rounds<'a>(
                 }
             };
 
-            state
-                .fact_model(
-                    cursor.operation.as_deref().unwrap_or_default(),
-                    &response.message,
-                    response.record.as_ref(),
-                    response.replayed,
-                    response.duration_ns,
-                    response.attempt,
-                    response.time_to_first_event_ns,
-                    response.time_to_first_output_ns,
-                )
-                .await?;
+            if cursor
+                .unresolved
+                .as_ref()
+                .is_none_or(|(at, _)| *at != index)
+            {
+                state
+                    .fact_model(
+                        cursor.operation.as_deref().unwrap_or_default(),
+                        &cursor.template.model,
+                        &response,
+                        conversation,
+                        pending.len(),
+                    )
+                    .await?;
+            }
             if !response.replayed && cursor.recovered_code_index == Some(index) {
                 cursor.recovered_code_index = None;
             }
@@ -599,6 +609,9 @@ pub(super) fn run_rounds<'a>(
                     refusing: &cursor.template.model,
                     scope: state.refusal_fallback_scope,
                 });
+                if let Some(prefix) = conversation.main_cached_prefix.as_mut() {
+                    prefix.stale = true;
+                }
                 state.retarget_template_model(&mut cursor.template, fallback);
                 emit_fallback(
                     state,
@@ -1863,6 +1876,7 @@ fn finish_turn_round<'a>(
                 }
                 message.content.push(ContentBlock::text(notice));
             }
+            conversation.main_cached_prefix = None;
             let superseded = std::mem::take(pending);
             if state.archives_compacted() {
                 conversation.compacted.extend(

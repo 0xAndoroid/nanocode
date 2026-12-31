@@ -125,6 +125,7 @@ impl ClaudeFold {
             if refusal.is_some() {
                 course.fallback_latch = FallbackLatch::Main;
             }
+            course.main_cached_prefix = None;
             if &course != current.course() {
                 decisions.push(ClaudeDecision::Course(course));
             }

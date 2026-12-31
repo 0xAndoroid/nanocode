@@ -2762,6 +2762,8 @@ struct LegacySnapshot {
 #[derive(Deserialize)]
 struct LegacyConversation {
     #[serde(default)]
+    main_cached_prefix: Option<crate::agent::MainCachedPrefix>,
+    #[serde(default)]
     context_step: u8,
     #[serde(default, deserialize_with = "crate::agent::stored_messages")]
     messages: Vec<Message>,
@@ -3228,6 +3230,7 @@ impl ClaudeFold {
             &rendering.wire_profile,
             request,
             messages,
+            self.course.main_cached_prefix,
         )
         .map(String::into_bytes)
         .map_err(|error| FoldError::Encode(error.to_string()))
@@ -3289,6 +3292,7 @@ impl ClaudeFold {
             &rendering.wire_profile,
             request,
             messages,
+            self.course.main_cached_prefix,
         )
         .map(Some)
         .map_err(|error| FoldError::Encode(error.to_string()))
@@ -3855,6 +3859,8 @@ impl ClaudeFold {
         #[derive(Deserialize)]
         struct SplicedSkeleton<'a> {
             #[serde(default)]
+            course: ClaudeCourse,
+            #[serde(default)]
             indexed: bool,
             #[serde(default)]
             continuing: bool,
@@ -3883,7 +3889,8 @@ impl ClaudeFold {
         };
         let skeleton = reader.text("skeleton").ok()?;
         let parsed: SplicedSkeleton<'_> = serde_json::from_str(&skeleton).ok()?;
-        if parsed.indexed
+        if parsed.course.has_stale_prefix()
+            || parsed.indexed
             || parsed.continuing
             || parsed.open.is_some()
             || !parsed.inputs.is_empty()
@@ -3919,7 +3926,8 @@ impl ClaudeFold {
     }
 
     pub(crate) fn render_spliced(&self, thinking_kept: bool, out: &mut Vec<u8>) -> Option<bool> {
-        if self.indexed
+        if self.course.has_stale_prefix()
+            || self.indexed
             || self.continuing
             || self.open.is_some()
             || !self.inputs.is_empty()
@@ -4668,6 +4676,7 @@ impl ClaudeFold {
         self.prepared_usage = prepared_usage;
         self.course = course;
         self.course.context_step = 0;
+        self.course.main_cached_prefix = None;
         self.tasks = tasks;
         self.code_calls = code_calls;
         self.continuing = true;
@@ -4877,6 +4886,7 @@ impl ClaudeFold {
         self.previous_message_id = conversation.previous_message_id;
         self.container = conversation.container;
         self.course.context_step = conversation.context_step;
+        self.course.main_cached_prefix = conversation.main_cached_prefix;
         self.template = legacy.template.map(|mut request| {
             request.messages.clear();
             Template {
@@ -5270,6 +5280,7 @@ impl ClaudeFold {
         self.answered = None;
         self.rounds = 0;
         self.course.context_step = 0;
+        self.course.main_cached_prefix = None;
         if !self.indexed {
             self.messages = FoldMessages::from_vec(
                 summarized(
@@ -5961,6 +5972,8 @@ pub struct ClaudeCourse {
     pub(crate) context_step: u8,
     #[serde(default, skip_serializing_if = "crate::agent::FallbackLatch::is_main")]
     pub(crate) fallback_latch: crate::agent::FallbackLatch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) main_cached_prefix: Option<crate::agent::MainCachedPrefix>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) escalated: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -5970,6 +5983,11 @@ pub struct ClaudeCourse {
 }
 
 impl ClaudeCourse {
+    pub(super) fn has_stale_prefix(&self) -> bool {
+        self.main_cached_prefix
+            .is_some_and(|prefix| prefix.stale && prefix.messages > 0)
+    }
+
     fn is_initial(&self) -> bool {
         *self == Self::default()
     }

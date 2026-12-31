@@ -33,7 +33,7 @@ const REQUEST_FIELDS: [&str; 11] = [
     "effort_updates",
 ];
 const TOOL_FIELDS: [&str; 4] = ["name", "description", "input_schema", "strict"];
-const IGNORED_DECISIONS: [&str; 3] = ["course", "tasks", "code_calls"];
+const IGNORED_DECISIONS: [&str; 2] = ["tasks", "code_calls"];
 const CACHE_BREAKPOINTS: usize = 4;
 
 type Fields<'a> = Vec<(&'a [u8], Range<usize>)>;
@@ -461,6 +461,7 @@ struct Log<'a> {
     queued: Vec<Queued>,
     route: Option<String>,
     settled: bool,
+    stale_prefix: bool,
     summary: Option<Vec<Vec<u8>>>,
     thinking: bool,
     tool_result_tokens: u64,
@@ -572,6 +573,11 @@ impl Log<'_> {
                 if !container_free(value, &carried) {
                     return None;
                 }
+            }
+            b"course" if !crate::sim::mutated(crate::sim::Mutation::SplicedHarnessDeclined) => {
+                let course: super::ClaudeCourse =
+                    serde_json::from_slice(&value[inner.clone()]).ok()?;
+                self.stale_prefix = course.has_stale_prefix();
             }
             tag if IGNORED_DECISIONS
                 .iter()
@@ -1044,12 +1050,14 @@ async fn spliced_inner(
         queued: Vec::new(),
         route: None,
         settled: true,
+        stale_prefix: false,
         summary: None,
         thinking: false,
         tool_result_tokens: template.tool_result_tokens,
         tool_output_max_chars: template.tool_output_max_chars,
     };
     if walk(&gates, &mut log).await?.is_none()
+        || log.stale_prefix
         || log.open.is_some()
         || !log.settled
         || !log.queued.is_empty()

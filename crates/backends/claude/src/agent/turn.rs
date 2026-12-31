@@ -437,6 +437,7 @@ impl SummaryRequest<'_> {
                         preempt: None,
                         scope: WireScope::Side(self.side),
                         stored,
+                        main_cached_prefix: None,
                     },
                 )
                 .await

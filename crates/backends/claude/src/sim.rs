@@ -1,4 +1,6 @@
-pub use crate::agent::{media_history_eliding_for_sim, media_history_for_sim};
+#[cfg(not(nanocode_gates_only))]
+pub use crate::agent::paged_cache_for_sim;
+pub use crate::agent::{cache_wires_for_sim, media_history_eliding_for_sim, media_history_for_sim};
 pub use crate::durability::fold::media_fold_for_sim;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -130,6 +132,7 @@ pub enum Mutation {
     PromptImageUnbounded,
     PromptImageBoundFirst,
     PythonOnlyOffersDirect,
+    DropMainCachePin,
     ServedFallbackCourseUnsynced,
     ServedFallbackCourseMarksAnswered,
     StickyFallbackEvent,

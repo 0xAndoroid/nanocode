@@ -1598,6 +1598,7 @@ default_table='
 1 canary_refusal_fallback_compaction_keeps_latch canary:4 --scenario refusal_fallback --mutation compaction_keeps_latch
 1 canary_refusal_fallback_tail_refusal_unlatches canary:4 --scenario refusal_fallback --mutation tail_refusal_unlatches
 1 refusal_fallback_twice pass --scenario refusal_fallback --twice
+1 canary_drop_main_cache_pin canary:4 --scenario refusal_fallback --mutation drop_main_cache_pin
 1 canary_refusal_fallback_course_unsynced canary:4 --scenario refusal_fallback --mutation served_fallback_course_unsynced
 1 canary_refusal_fallback_course_marks_answered canary:4 --scenario refusal_fallback --mutation served_fallback_course_marks_answered
 1 canary_refusal_fallback_turn_latch_leaks canary:4 --scenario refusal_fallback --mutation turn_latch_leaks_across_turns

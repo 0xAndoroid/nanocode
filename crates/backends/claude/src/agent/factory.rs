@@ -180,6 +180,7 @@ pub(super) fn fork(
         snapshot.conversation.container = None;
         snapshot.conversation.lifecycle_started = false;
         snapshot.conversation.fallback_latch = FallbackLatch::Main;
+        snapshot.conversation.main_cached_prefix = None;
         if origin == Origin::SideConversation {
             snapshot.conversation.auto_compaction_suppressed = true;
         }

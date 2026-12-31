@@ -384,6 +384,11 @@ pub(super) fn request_response<'a>(
         let policy = state.render_policy();
         let main = matches!(context.scope, WireScope::Main(_));
         let apart = compacting && !main;
+        let main_cache_messages = if main && !compacting {
+            policy.main_cache_messages(&request, context.main_cached_prefix)
+        } else {
+            None
+        };
         let (cache, memo_store) = match context.scope {
             WireScope::Main(_) => (&state.wire_cache, &state.elided_memo),
             WireScope::Side(side) => (&side.cache, &side.elided_memo),
@@ -442,6 +447,7 @@ pub(super) fn request_response<'a>(
                 request.effort_updates,
                 request.cache_control.as_ref(),
                 &elision,
+                main_cache_messages,
             )
             .await?;
         let blob_sizes = images::stored_sizes(&state.images, &cleared.sent).await?;
@@ -616,6 +622,7 @@ pub(super) fn request_response<'a>(
                     request.effort_updates,
                     request.cache_control.as_ref(),
                     &upgrade_elision,
+                    None,
                 )
                 .await?;
             let wire_loaded = state
@@ -1363,6 +1370,23 @@ pub struct RenderPolicy {
 }
 
 impl RenderPolicy {
+    fn main_cache_messages(
+        &self,
+        request: &MessagesRequest,
+        prefix: Option<MainCachedPrefix>,
+    ) -> Option<usize> {
+        prefix
+            .filter(|p| {
+                p.stale
+                    && !crate::sim::mutated(crate::sim::Mutation::DropMainCachePin)
+                    && p.messages > 0
+                    && request.cache_control.is_some()
+                    && request.model == self.model
+                    && !crate::openai_responses::is_openai_model(&request.model)
+            })
+            .map(|p| p.messages)
+    }
+
     pub(super) fn thinking_end(&self, messages: &[HistoryMessage]) -> usize {
         if self.omit_custom_model_thinking
             && self
@@ -1409,8 +1433,9 @@ pub(crate) fn rendered_body(
     profile: &crate::FrozenWireProfile,
     request: MessagesRequest,
     messages: Vec<Message>,
+    prefix: Option<MainCachedPrefix>,
 ) -> Result<String> {
-    rendered_wire(policy, profile, request, messages).map(|wire| wire.body().to_owned())
+    rendered_wire(policy, profile, request, messages, prefix).map(|wire| wire.body().to_owned())
 }
 
 pub(crate) fn rendered_wire(
@@ -1418,13 +1443,15 @@ pub(crate) fn rendered_wire(
     profile: &crate::FrozenWireProfile,
     mut request: MessagesRequest,
     messages: Vec<Message>,
+    prefix: Option<MainCachedPrefix>,
 ) -> Result<crate::PreparedWire> {
     let messages = messages
         .into_iter()
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
     let elision = images::plan_stored_elision(policy.image_elision, &messages, None);
-    let track = elision.policy == ImageElision::FinishedTurns;
+    let main_cache_messages = policy.main_cache_messages(&request, prefix);
+    let track = elision.policy == ImageElision::FinishedTurns || main_cache_messages.is_some();
     let cache = crate::WireCache::default();
     let (mut wire_list, mut wire_sources) =
         wire_messages_tracked(&messages, &[], request.effort_updates, track);
@@ -1437,10 +1464,13 @@ pub(crate) fn rendered_wire(
         history::History::from(wire_list),
         track.then_some(&mut wire_sources),
     );
+    let mut scratch = WireScratch::from_history_with_sources(cleared, wire_sources);
+    scratch.main_cache_floor = main_cache_messages
+        .and_then(|len| resolve_main_cache_floor_idx(&messages, len, &scratch.wire_sources));
     let render = policy.render(&cache, profile.view());
     let (sent, _) = render.prepare(
         &mut request,
-        WireScratch::from_history_with_sources(cleared, wire_sources),
+        scratch,
         Prefix::Live,
         &messages,
         &elision,
@@ -1588,15 +1618,16 @@ impl Render<'_> {
             return Ok((cleared, total > 0));
         }
         let elision_floor_idx = resolve_elision_floor_idx(&cleared, elision, stored);
-        let floors = [elision_floor_idx, kept[0], kept[1]];
-        if cleared.released_system {
-            request.release_system_marker_for(subscription);
-        }
-        if !cleared.released_system && floors.iter().any(Option::is_some) {
+        let floors = [
+            cleared.main_cache_floor,
+            elision_floor_idx,
+            kept[0],
+            kept[1],
+        ];
+        if floors.iter().any(Option::is_some) {
             let layout = self
                 .cache
                 .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
-            let system_before = request.system.as_ref().map(Arc::as_ptr);
             let floor_edited = std::cell::Cell::new(false);
             let first_edited = std::cell::Cell::new(usize::MAX);
             let marked = std::cell::RefCell::new(Vec::new());
@@ -1638,13 +1669,11 @@ impl Render<'_> {
                 })
                 .map_err(provider_error)?;
             if floor_edited.get() {
-                let released_system = request.system.as_ref().map(Arc::as_ptr) != system_before;
                 let has_window_floor = kept.iter().any(Option::is_some);
                 let dirty = has_window_floor
                     || crate::sim::mutated(crate::sim::Mutation::ImageElisionRebuildsEveryRequest);
                 cleared.record_floor_edit(
                     request.cache_control.as_ref(),
-                    released_system,
                     dirty,
                     first_edited.get(),
                     marked.into_inner(),
@@ -1728,6 +1757,75 @@ impl Render<'_> {
     }
 }
 
+pub async fn cache_wires_for_sim(
+    claude: Claude,
+    subscription: bool,
+    mut template: MessagesRequest,
+    cached: usize,
+    elision_at: Option<usize>,
+) -> Result<Vec<String>> {
+    let (state, _agent, _events) =
+        assemble::build_inner(ClaudeBuilder::new(claude).headless(true))?;
+    let conversation = Conversation {
+        summary: "summary".into(),
+        messages: std::mem::take(&mut template.messages)
+            .into_iter()
+            .map(HistoryMessage::from)
+            .collect(),
+        ..Conversation::default()
+    };
+    let mut messages = conversation.packed_messages();
+    let profile = crate::FrozenWireProfile::for_sim(subscription, state.session_id.clone());
+    let policy = state.render_policy();
+    let render = policy.render(&state.wire_cache, profile.view());
+    let elision = match elision_at {
+        Some(at) => images::StoredElision {
+            policy: ImageElision::FinishedTurns,
+            floor: Some(messages[at].wire()),
+            ..Default::default()
+        },
+        None => images::StoredElision::default(),
+    };
+    let mut bodies = Vec::new();
+    for stale in [true, true, false] {
+        let mut request = template.clone();
+        let prefix = Some(MainCachedPrefix {
+            messages: cached,
+            stale,
+        });
+        let cleared = state
+            .wire_cleared(
+                &messages,
+                WireScope::Main(Some(messages.wire_stamp())),
+                &[],
+                request.effort_updates,
+                request.cache_control.as_ref(),
+                &elision,
+                policy.main_cache_messages(&request, prefix),
+            )
+            .await?;
+        if bodies.len() == 1 && !cleared.floor_edited {
+            return Err(provider_error(
+                "expected retained message markers on append",
+            ));
+        }
+        let (sent, _) = render.prepare(
+            &mut request,
+            cleared,
+            Prefix::Live,
+            &messages,
+            &elision,
+            None,
+        )?;
+        let wire = render.body(&request, &sent, Some(sent.sent.wire_stamp()))?;
+        bodies.push(wire.sent_body().to_owned());
+        state.sync_wire_lineage(&sent);
+        state.recycle_wire(&Arc::new(sent));
+        messages.push(Message::text(Role::User, "steer").into());
+    }
+    Ok(bodies)
+}
+
 fn resolve_elision_floor_idx(
     cleared: &WireScratch,
     elision: &images::StoredElision,
@@ -1760,42 +1858,48 @@ impl State {
         memo: Option<&HashMap<u64, HistoryMessage>>,
         has_cache_control: bool,
     ) -> Result<Vec<HistoryMessage>> {
-        if elision.policy != ImageElision::FinishedTurns {
-            return Ok(Vec::new());
-        }
         let mut indices = Vec::new();
-        let has_unmemoized = elision
-            .elided
-            .iter()
-            .any(|entry| !memo.is_some_and(|m| m.contains_key(&entry.message_id)));
-        if has_unmemoized {
-            let mut wire_pos = HashMap::with_capacity(cleared.wire_sources.len());
-            for (wire_idx, &source_id) in cleared.wire_sources.iter().enumerate() {
-                if source_id != 0 {
-                    wire_pos.entry(source_id).or_insert(wire_idx);
+        if elision.policy == ImageElision::FinishedTurns {
+            let has_unmemoized = elision
+                .elided
+                .iter()
+                .any(|entry| !memo.is_some_and(|m| m.contains_key(&entry.message_id)));
+            if has_unmemoized {
+                let mut wire_pos = HashMap::with_capacity(cleared.wire_sources.len());
+                for (wire_idx, &source_id) in cleared.wire_sources.iter().enumerate() {
+                    if source_id != 0 {
+                        wire_pos.entry(source_id).or_insert(wire_idx);
+                    }
                 }
-            }
-            for entry in &elision.elided {
-                if memo.is_some_and(|m| m.contains_key(&entry.message_id)) {
-                    continue;
-                }
-                if let Some(&wire_idx) = wire_pos.get(&entry.message_id)
-                    && cleared.sent[wire_idx].is_unloaded()
-                {
-                    indices.push(wire_idx);
+                for entry in &elision.elided {
+                    if memo.is_some_and(|m| m.contains_key(&entry.message_id)) {
+                        continue;
+                    }
+                    if let Some(&wire_idx) = wire_pos.get(&entry.message_id)
+                        && cleared.sent[wire_idx].is_unloaded()
+                    {
+                        indices.push(wire_idx);
+                    }
                 }
             }
         }
-        if !cleared.released_system
-            && has_cache_control
-            && let Some(floor_idx) = resolve_elision_floor_idx(cleared, elision, stored)
-            && let Some(landing_idx) = cleared.sent[..floor_idx]
-                .iter()
-                .rposition(|message| crate::WireMessage::layout(message).has_cacheable_block())
-            && crate::WireMessage::layout(&cleared.sent[landing_idx]).last_cacheable_unmarked()
-            && cleared.sent[landing_idx].is_unloaded()
-        {
-            indices.push(landing_idx);
+        if has_cache_control {
+            for floor in [
+                cleared.main_cache_floor,
+                resolve_elision_floor_idx(cleared, elision, stored),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(landing) = cleared.sent[..floor]
+                    .iter()
+                    .rposition(|message| crate::WireMessage::layout(message).has_cacheable_block())
+                    && cleared.sent[landing].is_unloaded()
+                    && crate::WireMessage::layout(&cleared.sent[landing]).last_cacheable_unmarked()
+                {
+                    indices.push(landing);
+                }
+            }
         }
         if indices.is_empty() {
             return Ok(Vec::new());

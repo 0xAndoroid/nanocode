@@ -2230,24 +2230,14 @@ impl MessagesRequest {
                 ClaudeError::Protocol("at most four cache breakpoints are allowed".into())
             })
         };
-        let mut spare = match room(self) {
-            Ok(spare) => spare,
-            Err(err) => {
-                if self.release_tools_marker()
-                    && let Ok(spare) = room(self)
-                {
-                    spare
-                } else {
-                    let system = self.system.clone();
-                    if self.release_system_marker_for(subscription) {
-                        room(self)?
-                    } else {
-                        self.system = system;
-                        return Err(err);
-                    }
-                }
-            }
-        };
+        let mut available = room(self);
+        while available.is_err() && self.release_tools_marker() {
+            available = room(self);
+        }
+        if available.is_err() && self.release_system_marker_for(subscription) {
+            available = room(self);
+        }
+        let mut spare = available?;
         while blocks.len() > spare && self.release_tools_marker() {
             let next = room(self)?;
             if next > spare {

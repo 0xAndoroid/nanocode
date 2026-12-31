@@ -46,6 +46,7 @@ const TOOL_ROUNDS: u64 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalFallbackMutation {
     None,
+    DropMainCachePin,
     ServedFallbackCourseUnsynced,
     ServedFallbackCourseMarksAnswered,
     StickyFallbackEvent,
@@ -61,6 +62,7 @@ impl RefusalFallbackMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "drop_main_cache_pin" => Some(Self::DropMainCachePin),
             "sticky_fallback_event" => Some(Self::StickyFallbackEvent),
             "refusal_untyped" => Some(Self::RefusalUntyped),
             "compaction_keeps_latch" => Some(Self::CompactionKeepsLatch),
@@ -79,6 +81,7 @@ impl RefusalFallbackMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::DropMainCachePin => "drop_main_cache_pin",
             Self::StickyFallbackEvent => "sticky_fallback_event",
             Self::RefusalUntyped => "refusal_untyped",
             Self::CompactionKeepsLatch => "compaction_keeps_latch",
@@ -111,6 +114,9 @@ impl RefusalFallbackStats {
 
 fn apply_mutation(mutation: RefusalFallbackMutation) {
     nanocode::claude::sim::mutate(match mutation {
+        RefusalFallbackMutation::DropMainCachePin => {
+            nanocode::claude::sim::Mutation::DropMainCachePin
+        }
         RefusalFallbackMutation::ServedFallbackCourseUnsynced => {
             nanocode::claude::sim::Mutation::ServedFallbackCourseUnsynced
         }
@@ -249,6 +255,7 @@ struct MockClaude {
     seed: u64,
     rounds: AtomicU64,
     log: ClaudeLog,
+    markers: Atom<Vec<Vec<Value>>>,
     held: Arc<Atom<Option<Arc<Signal>>>>,
 }
 
@@ -259,6 +266,7 @@ impl MockClaude {
             seed,
             rounds: AtomicU64::new(0),
             log: ClaudeLog::default(),
+            markers: Atom::default(),
             held: Arc::new(Atom::new(None)),
         })
     }
@@ -269,6 +277,9 @@ impl MockClaude {
 
     async fn respond(self: Arc<Self>, body: Vec<u8>) -> WireResponse {
         let (call, parsed) = self.log.record(&body);
+        let markers = message_markers(&parsed).expect("Claude request has messages");
+        self.markers
+            .update(|seen| seen.push(markers.iter().copied().cloned().collect()));
         let model = parsed
             .get("model")
             .and_then(Value::as_str)
@@ -330,7 +341,9 @@ impl MockClaude {
                 }
             }
             MockMode::TextOnly => {
-                if every_model_refuses || (current_refuses && model != FABLE_FALLBACK) {
+                if current_turn_contains(&parsed, "child REFUSE") && model != FABLE_FALLBACK {
+                    anthropic_refusal_sse(&id, model, None, 16, 0)
+                } else if every_model_refuses || (current_refuses && model != FABLE_FALLBACK) {
                     refusal()
                 } else {
                     answer(&format!("reply-{call}"))
@@ -358,7 +371,7 @@ impl MockClaude {
             }
             MockMode::ToolOnFallback => {
                 if current_refuses && !has_tool_result && model != FALLBACK_MODEL {
-                    refusal()
+                    anthropic_refusal_sse(&id, model, None, 16, 0)
                 } else if !has_tool_result && model == FALLBACK_MODEL {
                     tool(&format!("toolu_probe_{}", self.seed))
                 } else {
@@ -664,6 +677,163 @@ async fn check_refusal_never_returns_to_a_model_that_refused(
     Ok(fnv(FNV_OFFSET, asked.join(",").as_bytes()))
 }
 
+async fn check_cache_wires(mock: &Arc<MockClaude>) -> Result<(), String> {
+    use nanocode::claude::{Message, Role, sim};
+    let transport = Arc::clone(mock);
+    let client = claude_client(scripted(move |_, body| {
+        Arc::clone(&transport).respond(body)
+    }))?;
+    let claude = nanocode::Claude::new(client, OPUS56_MODEL, crate::context());
+    let paging = sim::paged_cache_for_sim(claude.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    if paging["live"] != json!({"messages":1,"stale":true})
+        || paging["stored"] != paging["live"]
+        || !paging["switched"].is_null()
+        || !paging["rewound"].is_null()
+    {
+        return Err(format!(
+            "paged cursor changed the pin or switch kept it: {paging}"
+        ));
+    }
+    let control = json!({"type":"ephemeral"});
+    let template: nanocode::claude::MessagesRequest = serde_json::from_value(json!({
+        "model": OPUS56_MODEL, "max_tokens": 1024, "cache_control":control,
+        "system":[{"type":"text","text":"instructions","cache_control":control}],
+        "tools":[{"name":"probe","description":"probe","input_schema":{"type":"object"},"cache_control":control}],
+        "messages":[Message::effort(nanocode::claude::Effort::High), Message::text(Role::System,"notice"),
+            Message::text(Role::User,"steer"),Message::text(Role::Assistant,"image floor"),
+            Message::text(Role::User,"new turn")]
+    })).map_err(|e| e.to_string())?;
+    let mut two_tools = template.clone();
+    two_tools.system = Some(Arc::new(
+        json!([{"type":"text", "text":"custom instructions"}]),
+    ));
+    two_tools.tools.push(
+        serde_json::from_value(json!({
+            "name":"second", "description":"second probe", "input_schema":{"type":"object"},
+            "cache_control":control
+        }))
+        .map_err(|e| e.to_string())?,
+    );
+    for (subscription, template) in [(false, &template), (true, &template), (true, &two_tools)] {
+        for elision in [None, Some(5)] {
+            let bodies = sim::cache_wires_for_sim(
+                claude.clone(),
+                subscription,
+                template.clone(),
+                4,
+                elision,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            for (round, body) in bodies.iter().enumerate() {
+                let value: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+                let marked = message_markers(&value)?;
+                let pins = |text| marked.iter().filter(|b| b["text"] == text).count();
+                if pins("notice") != usize::from(round < 2)
+                    || pins("image floor") != usize::from(elision.is_some())
+                    || body.matches("\"cache_control\":").count() > 4
+                {
+                    return Err(format!(
+                        "wrong markers on render {round}, subscription={subscription}, elision={elision:?}, tools={}: {body}",
+                        template.tools.len()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_folded_pin(
+    gates: &Arc<MemoryGates>,
+    session: &str,
+    next: &str,
+) -> Result<(), String> {
+    use nanocode::claude::durability::{Resumed, resumed, spliced};
+    let policy = nanocode_gates::Policy {
+        codec: nanocode_gatelog::Codec::Plain,
+        at_risk: Default::default(),
+        seen: nanocode_gates::Window::Turns(16),
+        thinking: nanocode_gatelog::ThinkingRetention::Session,
+    };
+    let prompt = nanocode::backend::Prompt::new(next);
+    let session = nanocode_gatelog::Session::new(session);
+    let walked = spliced(
+        gates.clone(),
+        session.clone(),
+        policy,
+        Vec::new(),
+        "f3",
+        &prompt,
+    )
+    .await?;
+    if !matches!(walked, Resumed::Declined(_)) {
+        return Err("spliced rendering dropped a stale main pin".into());
+    }
+    let Resumed::Rendered { body, .. } = resumed(
+        gates.clone(),
+        session,
+        policy,
+        None,
+        &crate::mocks::ExternalEffects,
+        Vec::new(),
+        "f3",
+        &prompt,
+    )
+    .await?
+    else {
+        return Err("folded return declined".into());
+    };
+    let request: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let marked = message_markers(&request)?;
+    if marked.len() != 1 || !marked[0].to_string().contains("bravo REFUSE") {
+        return Err(format!(
+            "folded return missed last cached request: {marked:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn check_fork_pin(parent: &Opened, mock: &MockClaude) -> Result<(), String> {
+    let (child, _events) = parent
+        .0
+        .agent
+        .fork(nanocode::ForkRequest::latest().transient())
+        .await
+        .map_err(|e| e.to_string())?;
+    let before = mock.log.requests().len();
+    for text in [
+        "child warmup",
+        "child REFUSE",
+        "child return",
+        "child healed",
+    ] {
+        child
+            .prompt(PromptRequest::new(text).request_id(text))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    child.shutdown().await.map_err(|e| e.to_string())?;
+    let pins = mock.markers.get();
+    let child = &pins[before..];
+    if child.len() != 5
+        || !child[0].is_empty()
+        || child[3].len() != 1
+        || !child[3][0].to_string().contains("child warmup")
+        || !child[4].is_empty()
+    {
+        return Err(format!(
+            "fork inherited a pin, forgot its own or failed to heal: {child:?}"
+        ));
+    }
+    Ok(())
+}
+
 async fn check_single_refusal_reopen_returns_to_main(
     seed: u64,
     stats: &mut RefusalFallbackStats,
@@ -674,6 +844,7 @@ async fn check_single_refusal_reopen_returns_to_main(
     let gates = Arc::new(MemoryGates::new());
     let mock = MockClaude::new(MockMode::TextOnly, seed);
     let recovered = Arc::new(AtomicU64::new(0));
+    check_cache_wires(&mock).await?;
     let f1 = format!("safe-alpha-{seed}");
     let f2 = format!("bravo REFUSE-{seed}");
     let f3 = format!("charlie-benign-{seed}");
@@ -704,7 +875,9 @@ async fn check_single_refusal_reopen_returns_to_main(
     first
         .turn("f2", &f2, Some(&[Main, serving.clone(), Returned]))
         .await?;
+    check_fork_pin(&first, &mock).await?;
     first.close().await?;
+    check_folded_pin(&gates, &session, &f3).await?;
 
     if models(&mock.asking(&f1)) != [FABLE_MODEL] {
         return Err(format!(
@@ -1112,11 +1285,26 @@ async fn check_compaction_returns_to_main(
     ))
 }
 
+fn message_markers(request: &Value) -> Result<Vec<&Value>, String> {
+    Ok(request["messages"]
+        .as_array()
+        .ok_or("missing messages")?
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block.get("cache_control").is_some())
+        .collect())
+}
+
 fn check_crash_after_served_tool_intent_replays_settled(
     seed: u64,
     clock: &Arc<Clock>,
     stats: &mut RefusalFallbackStats,
 ) -> Result<u64, String> {
+    let (main, expected) = if seed.is_multiple_of(2) {
+        (nanocode::ClaudeModel::Haiku55, HAIKU_MODEL)
+    } else {
+        (nanocode::ClaudeModel::Opus56, OPUS56_MODEL)
+    };
     let session = format!("0190f5a2-7c1e-7000-8601-{seed:012x}");
     let gates = Arc::new(MemoryGates::new());
     let crashed = Arc::new(AtomicBool::new(false));
@@ -1131,7 +1319,7 @@ fn check_crash_after_served_tool_intent_replays_settled(
         let opened = Opened::open(
             &session,
             true,
-            nanocode::ClaudeModel::Haiku55,
+            main,
             true,
             open_facts(
                 Arc::clone(&crash_gates) as SharedGates,
@@ -1142,6 +1330,7 @@ fn check_crash_after_served_tool_intent_replays_settled(
             Some(Arc::clone(&tool_runs)),
         )
         .await?;
+        opened.turn("warmup", "cached main prompt", None).await?;
         opened.turn("t1", &prompt, None).await?;
         opened.close().await?;
         Ok(())
@@ -1157,9 +1346,9 @@ fn check_crash_after_served_tool_intent_replays_settled(
         ));
     }
     let before_reopen = mock.log.requests().len();
-    if before_reopen != 2 {
+    if before_reopen != 3 {
         return Err(format!(
-            "expected 2 model requests before crash (refusal + fallback tool_use), got {before_reopen}"
+            "expected warmup, refusal and fallback tool_use before crash, got {before_reopen} requests"
         ));
     }
 
@@ -1167,7 +1356,7 @@ fn check_crash_after_served_tool_intent_replays_settled(
         let opened = Opened::open(
             &session,
             true,
-            nanocode::ClaudeModel::Haiku55,
+            main,
             true,
             open_facts(
                 Arc::clone(&gates) as SharedGates,
@@ -1210,9 +1399,20 @@ fn check_crash_after_served_tool_intent_replays_settled(
     let requests = mock.log.requests();
     let resumed = &requests[before_reopen..];
     let resumed_models = models(resumed);
-    if resumed_models != [HAIKU_MODEL] {
+    if resumed_models != [expected] {
         return Err(format!(
-            "resumed request after served-tool crash ran on {resumed_models:?}, expected [{HAIKU_MODEL}]"
+            "resumed request after served-tool crash ran on {resumed_models:?}, expected [{expected}]"
+        ));
+    }
+    let pins = mock.markers.get();
+    let marked = &pins[before_reopen];
+    let warm_tail = requests[0]["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .ok_or("missing warm prompt")?;
+    if marked.len() != 1 || marked[0]["text"] != warm_tail["content"][0]["text"] {
+        return Err(format!(
+            "served-tool replay lost the warm main prefix: {marked:?}, expected {warm_tail}"
         ));
     }
     let wire = resumed[0].to_string();
@@ -1221,7 +1421,7 @@ fn check_crash_after_served_tool_intent_replays_settled(
             "resumed request missing reconciled tool result: {wire}"
         ));
     }
-    if !current_turn_contains(&resumed[0], "<total_tokens>") {
+    if expected == HAIKU_MODEL && !current_turn_contains(&resumed[0], "<total_tokens>") {
         return Err(format!(
             "resumed request dropped <total_tokens> settled-round notice after served fallback course: {wire}"
         ));

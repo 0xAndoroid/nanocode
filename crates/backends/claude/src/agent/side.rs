@@ -334,6 +334,7 @@ impl State {
                     preempt: None,
                     scope: super::WireScope::Side(&render),
                     stored: Some(&stored_transcript),
+                    main_cached_prefix: None,
                 },
             )
             .await

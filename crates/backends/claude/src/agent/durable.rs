@@ -354,6 +354,7 @@ fn restored_history(
 pub(super) struct Deferred {
     messages: bool,
     strip: bool,
+    pub(super) reset_model: bool,
 }
 
 impl Deferred {
@@ -362,6 +363,14 @@ impl Deferred {
         Self {
             messages,
             strip: false,
+            reset_model: false,
+        }
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    fn restore_model(self, conversation: &mut Conversation) {
+        if self.reset_model {
+            conversation.reset_model();
         }
     }
 
@@ -1070,6 +1079,7 @@ impl State {
             }
             false => None,
         };
+        deferred.restore_model(&mut restored);
         if deferred.strip {
             match Option::clone(&self.folded_request.get()) {
                 Some(folded) => {
@@ -2586,6 +2596,57 @@ pub(super) async fn retain_code_calls(
             conversation.code_calls_omitted_rounds.saturating_add(1);
     }
     Ok(())
+}
+
+#[cfg(not(nanocode_gates_only))]
+pub async fn paged_cache_for_sim(claude: Claude) -> Result<Value> {
+    let builder = ClaudeBuilder::new(claude).headless(true);
+    let (state, _agent, _events) = assemble::build_inner(builder.clone())?;
+    let mut conversation = Conversation::default();
+    conversation
+        .messages
+        .push(Message::text(Role::User, "cached").into());
+    conversation.main_cached_prefix = Some(MainCachedPrefix {
+        messages: 1,
+        stale: true,
+    });
+    let mut cursor = state
+        .cursor(
+            &mut conversation,
+            None,
+            None,
+            None,
+            HashSet::new(),
+            &mut Journal::default(),
+        )
+        .await?;
+    cursor.snapshot.conversation = conversation;
+    let encoded = encode_cursor(&mut cursor, true, &mut Paging::default())?;
+    let mut encoded: Value = serde_json::from_str(encoded.json.get()).map_err(provider_error)?;
+    let decoded: Cursor =
+        serde_json::from_value(encoded["cursor"].take()).map_err(provider_error)?;
+    let mut head = cursor.snapshot;
+    let checkpoint = serde_json::to_value(&head).map_err(provider_error)?;
+    let rewound = rewind_checkpoint(&state.session_id, Some(checkpoint.clone()), checkpoint)?;
+    let mut hydrated = decoded.snapshot.conversation;
+    let live = head.conversation.main_cached_prefix;
+    let stored = hydrated.main_cached_prefix;
+    head.model = Some("claude-opus-4-8".into());
+    head.conversation.deferred = Some(Deferred::new(true));
+    let mut switched = builder;
+    switched.model_choice = ModelChoice::Requested;
+    let deferred = switched
+        .apply_restored(Some(head))?
+        .restored
+        .and_then(|s| s.conversation.deferred)
+        .ok_or_else(|| provider_error("missing deferred conversation"))?;
+    deferred.restore_model(&mut hydrated);
+    Ok(json!({
+        "live": live,
+        "stored": stored,
+        "switched": hydrated.main_cached_prefix,
+        "rewound": rewound["conversation"]["main_cached_prefix"]
+    }))
 }
 
 #[cfg(not(nanocode_gates_only))]
@@ -4200,6 +4261,7 @@ pub fn rewind_checkpoint(
     }
     selected.conversation.lifecycle_started = false;
     selected.conversation.fallback_latch = FallbackLatch::Main;
+    selected.conversation.main_cached_prefix = None;
     selected.conversation.container = None;
     selected.conversation.previous_message_id = None;
 
@@ -4468,6 +4530,9 @@ impl ClaudeBuilder {
         {
             conversation.fallback_latch = course.fallback_latch;
             conversation.escalated = course.escalated;
+            conversation.main_cached_prefix = course.main_cached_prefix;
+        } else {
+            conversation.main_cached_prefix = None;
         }
         conversation.summary_refused = course.summary_refused
             && !crate::sim::mutated(crate::sim::Mutation::SummaryRefusalForgotten);
@@ -4509,6 +4574,7 @@ impl State {
     pub(super) fn course(&self, conversation: &Conversation) -> crate::durability::ClaudeCourse {
         crate::durability::ClaudeCourse {
             fallback_latch: conversation.fallback_latch.clone(),
+            main_cached_prefix: conversation.main_cached_prefix,
             escalated: conversation.escalated,
             context_step: conversation.context_step,
             tool_error_streak: conversation.tool_error_streak,
