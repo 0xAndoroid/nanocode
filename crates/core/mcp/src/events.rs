@@ -93,45 +93,93 @@ impl EventDescriptor {
     }
 
     pub fn header_params(&self) -> Result<BTreeMap<String, String>, HeaderParamError> {
-        let mut mapped = BTreeMap::new();
-        let mut seen = BTreeMap::new();
-        let Some(properties) = self
-            .input_schema
-            .get("properties")
-            .and_then(Value::as_object)
-        else {
-            return Ok(mapped);
-        };
-        for (property, schema) in properties {
-            let Some(header) = schema.get(HEADER_ANNOTATION_KEY).and_then(Value::as_str) else {
-                continue;
-            };
-            if !valid_header_suffix(header) {
-                return Err(HeaderParamError::InvalidHeaderName {
-                    property: property.clone(),
-                    header: header.to_owned(),
-                });
+        Ok(self
+            .header_paths()?
+            .into_iter()
+            .filter_map(|(header, path)| {
+                let [property] = path.as_slice() else {
+                    return None;
+                };
+                Some((property.clone(), header))
+            })
+            .collect())
+    }
+
+    pub(crate) fn header_paths(&self) -> Result<HeaderPaths, HeaderParamError> {
+        let mut headers = BTreeMap::new();
+        let mut pending = vec![(&self.input_schema, Some(Vec::<String>::new()))];
+        while let Some((schema, path)) = pending.pop() {
+            if let Some(annotation) = schema.get(HEADER_ANNOTATION_KEY) {
+                let header = annotation.as_str().unwrap_or_default();
+                let property = path.as_deref().unwrap_or_default();
+                if property.is_empty()
+                    || !valid_header_suffix(header)
+                    || !matches!(
+                        schema.get("type").and_then(Value::as_str),
+                        Some("string" | "integer" | "boolean")
+                    )
+                {
+                    return Err(HeaderParamError::InvalidHeaderName {
+                        property: property.join("."),
+                        header: header.to_owned(),
+                    });
+                }
+                let key = format!("{HEADER_PARAM_PREFIX}{}", header.to_ascii_lowercase());
+                if headers.insert(key, property.to_vec()).is_some() {
+                    return Err(HeaderParamError::DuplicateHeaderName {
+                        header: header.to_owned(),
+                    });
+                }
             }
-            let normalized = header.to_ascii_lowercase();
-            if seen.insert(normalized, property.clone()).is_some() {
-                return Err(HeaderParamError::DuplicateHeaderName {
-                    header: header.to_owned(),
-                });
+            for (keyword, value) in schema {
+                match value {
+                    Value::Object(properties) if keyword == "properties" => {
+                        for (name, child) in properties {
+                            if let Some(child) = child.as_object() {
+                                let mut next = path.clone();
+                                if let Some(segments) = &mut next {
+                                    segments.push(name.clone());
+                                }
+                                pending.push((child, next));
+                            }
+                        }
+                    }
+                    Value::Object(other) => pending.push((other, None)),
+                    Value::Array(items) => pending.extend(
+                        items
+                            .iter()
+                            .filter_map(Value::as_object)
+                            .map(|item| (item, None)),
+                    ),
+                    _ => {}
+                }
             }
-            mapped.insert(
-                property.clone(),
-                format!("{HEADER_PARAM_PREFIX}{}", header.to_ascii_lowercase()),
-            );
         }
-        Ok(mapped)
+        Ok(headers)
     }
 }
+
+pub(crate) type HeaderPaths = BTreeMap<String, Vec<String>>;
 
 fn valid_header_suffix(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+#[must_use]
+pub fn encode_header_value(value: &str) -> String {
+    if value.trim() == value
+        && value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        && !(value.starts_with("=?base64?") && value.ends_with("?="))
+    {
+        return value.to_owned();
+    }
+    let mut encoded = String::from("=?base64?");
+    STANDARD.encode_string(value.as_bytes(), &mut encoded);
+    encoded.push_str("?=");
+    encoded
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

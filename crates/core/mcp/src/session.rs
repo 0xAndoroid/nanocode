@@ -238,6 +238,7 @@ struct Shared {
     tools_revision: AtomicU32,
     pending: Swap<Pending>,
     streams: Swap<Streams>,
+    event_headers: nanocode_sync::AtomMap<String, Arc<crate::events::HeaderPaths>>,
     listeners: Swap<Listeners>,
     closed: AtomicBool,
     retired: AtomicBool,
@@ -369,6 +370,7 @@ impl Session {
             tools_revision: AtomicU32::new(0),
             pending: Swap::default(),
             streams: Swap::default(),
+            event_headers: nanocode_sync::AtomMap::new(),
             listeners: Swap::default(),
             closed: AtomicBool::new(false),
             retired: AtomicBool::new(false),
@@ -750,7 +752,21 @@ impl Session {
     }
 
     pub async fn list_events(&self, cursor: Option<String>) -> Result<ListEventsResult, Error> {
-        self.paginated(EVENTS_LIST, cursor).await
+        let mut page: ListEventsResult = self.paginated(EVENTS_LIST, cursor).await?;
+        page.events.retain(|event| match event.header_paths() {
+            Ok(paths) => {
+                self.shared
+                    .event_headers
+                    .insert(event.name.clone(), Arc::new(paths));
+                true
+            }
+            Err(error) => {
+                self.shared.event_headers.remove_if(&event.name, |_| true);
+                nanocode_trace::warn!(%error, "invalid MCP event parameter headers");
+                false
+            }
+        });
+        Ok(page)
     }
 
     pub async fn poll_events(&self, params: &PollEventsParams) -> Result<PollEventsResult, Error> {
@@ -894,6 +910,45 @@ impl Inbound {
         if let Some(shared) = self.shared.upgrade() {
             shared.close();
         }
+    }
+
+    pub fn event_headers(
+        &self,
+        params: &protocol::JsonObject,
+    ) -> Result<Vec<(String, String)>, TransportError> {
+        let mut headers = Vec::new();
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return Ok(headers);
+        };
+        let Some(paths) = self
+            .shared
+            .upgrade()
+            .and_then(|shared| shared.event_headers.get(name))
+        else {
+            return Ok(headers);
+        };
+        for (header, path) in paths.iter() {
+            let Some(value) = params.get("arguments").and_then(|arguments| {
+                path.iter()
+                    .try_fold(arguments, |value, segment| value.get(segment))
+            }) else {
+                continue;
+            };
+            let text = match value {
+                Value::String(text) => crate::events::encode_header_value(text),
+                Value::Bool(flag) => flag.to_string(),
+                Value::Number(number)
+                    if number
+                        .as_i64()
+                        .is_some_and(|n| n.unsigned_abs() < (1_u64 << 53)) =>
+                {
+                    number.to_string()
+                }
+                _ => return Err(TransportError::unsent("invalid MCP event header argument")),
+            };
+            headers.push((header.clone(), text));
+        }
+        Ok(headers)
     }
 
     #[must_use]

@@ -479,16 +479,14 @@ impl McpEventDriver {
         };
         let result = transport.subscribe_events(&params).await?;
         record.webhook_id = Some(result.id);
-        if let Some(cursor) = result.cursor.clone() {
-            record.cursor = Some(cursor);
-        }
+        record.cursor.clone_from(&result.cursor);
         record.refresh_before_ms = result
             .refresh_before
             .as_deref()
             .and_then(parse_iso8601_millis);
         record.updated_at_ms = now_ms;
         self.store.upsert_subscription(record).await?;
-        if result.truncated {
+        if result.truncated && result.cursor.is_some() {
             self.emit_gap(record, result.cursor, now_ms).await?;
         }
         Ok(())
@@ -528,7 +526,7 @@ impl McpEventDriver {
                 }
                 Err(error) => return Err(DriverError::Transport(error)),
             };
-            if result.truncated {
+            if result.truncated && result.cursor.is_some() {
                 self.emit_gap(&record, result.cursor.clone(), now_ms)
                     .await?;
             }
@@ -540,9 +538,7 @@ impl McpEventDriver {
                     delivered = delivered.saturating_add(1);
                 }
             }
-            if let Some(cursor) = result.cursor {
-                record.cursor = Some(cursor);
-            }
+            record.cursor = result.cursor;
             let wait_ms = result
                 .next_poll_ms
                 .unwrap_or(self.config.min_poll_ms)
@@ -658,7 +654,7 @@ impl McpEventDriver {
             let now_ms = unix_millis();
             let cursor = match message {
                 EventStreamMessage::Active(active) => {
-                    if active.truncated || active.cursor.is_none() {
+                    if active.truncated && active.cursor.is_some() {
                         self.emit_gap(&record, active.cursor.clone(), now_ms)
                             .await?;
                     }
@@ -697,21 +693,16 @@ impl McpEventDriver {
                 }
                 EventStreamMessage::Closed => break,
             };
-            if let Some(cursor) = cursor {
-                self.store
-                    .advance_subscription_cursor(
-                        &record.sub_key,
-                        Some(&cursor),
-                        record.next_poll_ms,
-                        None,
-                        now_ms,
-                    )
-                    .await?;
-                record.cursor = Some(cursor);
-            } else if record.cursor.take().is_some() {
-                record.updated_at_ms = now_ms;
-                self.store.upsert_subscription(&record).await?;
-            }
+            self.store
+                .advance_subscription_cursor(
+                    &record.sub_key,
+                    cursor.as_deref(),
+                    record.next_poll_ms,
+                    None,
+                    now_ms,
+                )
+                .await?;
+            record.cursor = cursor;
         }
         Ok(delivered)
     }
@@ -811,17 +802,15 @@ impl McpEventDriver {
                     cursor: cursor.clone(),
                 };
                 let outcome = self.store.record_event_if_new(&incoming).await?;
-                if let Some(cursor) = cursor.as_deref() {
-                    self.store
-                        .advance_subscription_cursor(
-                            &record.sub_key,
-                            Some(cursor),
-                            record.next_poll_ms,
-                            None,
-                            now_ms,
-                        )
-                        .await?;
-                }
+                self.store
+                    .advance_subscription_cursor(
+                        &record.sub_key,
+                        cursor.as_deref(),
+                        record.next_poll_ms,
+                        None,
+                        now_ms,
+                    )
+                    .await?;
                 match outcome {
                     EventInsertOutcome::Inserted { seq } => {
                         self.sink
@@ -841,17 +830,15 @@ impl McpEventDriver {
                 let Some(record) = subscription else {
                     return Ok(WebhookAck::UnknownSubscription);
                 };
-                if let Some(cursor_str) = cursor.as_deref() {
-                    self.store
-                        .advance_subscription_cursor(
-                            &record.sub_key,
-                            Some(cursor_str),
-                            record.next_poll_ms,
-                            None,
-                            now_ms,
-                        )
-                        .await?;
-                }
+                self.store
+                    .advance_subscription_cursor(
+                        &record.sub_key,
+                        cursor.as_deref(),
+                        record.next_poll_ms,
+                        None,
+                        now_ms,
+                    )
+                    .await?;
                 let seq = self.emit_gap(&record, cursor, now_ms).await?;
                 Ok(WebhookAck::Accepted { seq })
             }

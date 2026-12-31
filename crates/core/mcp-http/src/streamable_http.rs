@@ -643,6 +643,21 @@ impl Shared {
                 &headers,
             )
             .map_err(|error| PostError::Failed(TransportError::unsent(error.to_string())))?;
+            if method.starts_with("events/") {
+                for (name, value) in self
+                    .inbound
+                    .event_headers(params)
+                    .map_err(PostError::Failed)?
+                {
+                    let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                        PostError::Failed(TransportError::unsent(error.to_string()))
+                    })?;
+                    let value = HeaderValue::from_str(&value).map_err(|error| {
+                        PostError::Failed(TransportError::unsent(error.to_string()))
+                    })?;
+                    headers.insert(name, value);
+                }
+            }
         }
         let response = self
             .send(&Method::POST, post_headers(headers), body, request)

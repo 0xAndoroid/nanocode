@@ -107,9 +107,7 @@ impl McpStateStore for MemoryMcpStore {
                 let Some(sub) = state.subscriptions.get_mut(sub_key) else {
                     return false;
                 };
-                if let Some(cursor) = cursor {
-                    sub.cursor = Some(cursor.to_owned());
-                }
+                sub.cursor = cursor.map(str::to_owned);
                 sub.next_poll_ms = next_poll_ms;
                 if refresh_before_ms.is_some() {
                     sub.refresh_before_ms = refresh_before_ms;

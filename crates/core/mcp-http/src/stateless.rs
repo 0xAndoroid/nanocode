@@ -42,7 +42,6 @@ const HEADER_NAME: HeaderName = HeaderName::from_static("mcp-name");
 const ACCEPT_STATELESS: &str = "application/json, text/event-stream";
 const REQUEST_ID: i64 = 1;
 const CLOUDFLARE_TIMEOUT: u16 = 524;
-const HEADER_NAME_BYTES: std::ops::Range<u8> = 0x20..0x7f;
 const SSE_EVENT_END: &[u8] = b"\n\n";
 
 pub struct StatelessOptions {
@@ -703,10 +702,7 @@ fn call_name<'a>(method: &str, params: &'a JsonObject) -> Option<&'a str> {
         TASKS_GET | TASKS_UPDATE | TASKS_CANCEL => "taskId",
         _ => return None,
     };
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|name| name.bytes().all(|byte| HEADER_NAME_BYTES.contains(&byte)))
+    params.get(key).and_then(Value::as_str)
 }
 
 pub fn add_param_headers(
@@ -720,7 +716,7 @@ pub fn add_param_headers(
         };
         let encoded = match value {
             Value::Null => continue,
-            Value::String(text) => text.clone(),
+            Value::String(text) => nanocode_mcp::events::encode_header_value(text),
             Value::Bool(flag) => flag.to_string(),
             Value::Number(number) => number.to_string(),
             other => other.to_string(),
@@ -900,7 +896,11 @@ pub(crate) fn request_headers(
         headers.insert(HEADER_PROTOCOL_VERSION, HeaderValue::from_static(version));
     }
     if let Some(name) = call_name(method, params) {
-        headers.insert(HEADER_NAME, HeaderValue::from_str(name).map_err(invalid)?);
+        headers.insert(
+            HEADER_NAME,
+            HeaderValue::from_str(&nanocode_mcp::events::encode_header_value(name))
+                .map_err(invalid)?,
+        );
     }
     Ok(headers)
 }

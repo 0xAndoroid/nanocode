@@ -322,7 +322,7 @@ impl McpTransport for FakeTransport {
             Ok(SubscribeEventsResult {
                 id,
                 refresh_before: Some("2026-12-03T18:00:00Z".to_owned()),
-                cursor: cursor.or_else(|| Some("wh_cur_0".to_owned())),
+                cursor: cursor.is_none().then(|| "wh_cur_0".to_owned()),
                 truncated: false,
                 delivery_status: None,
             })
@@ -493,6 +493,9 @@ async fn simulate(seed: u64) -> Result<(u64, McpEventsStats), String> {
 
     let mut delivered_events = BTreeSet::new();
     while let Ok(delivery) = deliveries.try_recv() {
+        if matches!(&delivery, McpDelivery::Gap { name, cursor: None, .. } if name == EVENT_PUSH) {
+            return Err("non-replayable stream created a false gap".to_owned());
+        }
         let wake = delivery_to_wake(&delivery).map_err(|error| error.to_string())?;
         digest = fnv(digest, wake.topic.as_bytes());
         if let McpDelivery::Event {
@@ -587,6 +590,13 @@ async fn check_poll(
             has_more: false,
             next_poll_ms: Some(2_000),
         }));
+        state.poll_batches.push_back(Ok(PollEventsResult {
+            events: Vec::new(),
+            cursor: None,
+            truncated: false,
+            has_more: false,
+            next_poll_ms: None,
+        }));
         state
             .poll_batches
             .push_back(Err(McpTransportError::Rpc(RpcError::new(
@@ -634,6 +644,11 @@ async fn check_poll(
         )
         .await
         .map_err(|error| error.to_string())?;
+    check_cleared(store, &sub.sub_key).await?;
+    driver
+        .poll_once(transport, &sub.sub_key, None, None, now_ms + 6_000)
+        .await
+        .map_err(|error| error.to_string())?;
     let terminated = store
         .get_subscription(&sub.sub_key)
         .await
@@ -641,6 +656,18 @@ async fn check_poll(
         .ok_or_else(|| "missing terminated subscription".to_owned())?;
     if terminated.status != SubscriptionStatus::Terminated {
         return Err("forbidden poll did not terminate subscription".to_owned());
+    }
+    Ok(())
+}
+
+async fn check_cleared(store: &Arc<dyn McpStateStore>, key: &str) -> Result<(), String> {
+    if !store
+        .get_subscription(key)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some_and(|record| record.cursor.is_none())
+    {
+        return Err(format!("null cursor did not clear {key}"));
     }
     Ok(())
 }
@@ -728,6 +755,12 @@ async fn check_push(
         cursor: Some("s_cur_2".to_owned()),
         meta: None,
     }));
+    stream2.push_back(EventStreamMessage::Active(EventsActiveParams {
+        cursor: None,
+        truncated: false,
+        heartbeat_ms: Some(5_000),
+        meta: None,
+    }));
     stream2.push_back(EventStreamMessage::Terminated(EventsTerminatedParams {
         error: RpcError::new(FORBIDDEN, "ended"),
         meta: None,
@@ -770,6 +803,7 @@ async fn check_push(
             "stream did not resume at s_cur_2: {resumed_cursor:?}"
         ));
     }
+    check_cleared(store, &sub.sub_key).await?;
     stats.push_events += u64::from(first);
     Ok(())
 }
@@ -909,6 +943,11 @@ async fn check_webhook(
             persisted.cursor
         ));
     }
+    driver
+        .subscribe(transport, &spec, now_ms)
+        .await
+        .map_err(|error| error.to_string())?;
+    check_cleared(store, &sub.sub_key).await?;
     driver
         .unsubscribe_webhook(transport, &sub.sub_key)
         .await

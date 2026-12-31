@@ -109,8 +109,8 @@ const LIST_SUBS: Dialects = [
     "SELECT sub_key, server, principal, event_name, arguments_json, mode, webhook_id, webhook_url, secret_ref, cursor, status, CAST(next_poll_ms AS TEXT), CAST(refresh_before_ms AS TEXT), CAST(heartbeat_ms AS TEXT), lease_holder, CAST(lease_until_ms AS TEXT), CAST(updated_at_ms AS TEXT) FROM nc_mcp_subscriptions WHERE ($1::text = '' OR status = $1::text) ORDER BY sub_key",
 ];
 const ADVANCE_SUB_CURSOR: Dialects = [
-    "UPDATE nc_mcp_subscriptions SET cursor = CASE WHEN ?2 = '' THEN cursor ELSE ?2 END, next_poll_ms = CAST(?3 AS INTEGER), refresh_before_ms = CASE WHEN ?4 = '' THEN refresh_before_ms ELSE CAST(?4 AS INTEGER) END, updated_at_ms = CAST(?5 AS INTEGER) WHERE sub_key = ?1 RETURNING sub_key",
-    "UPDATE nc_mcp_subscriptions SET cursor = CASE WHEN $2::text = '' THEN cursor ELSE $2::text END, next_poll_ms = CAST($3::text AS BIGINT), refresh_before_ms = CASE WHEN $4::text = '' THEN refresh_before_ms ELSE CAST($4::text AS BIGINT) END, updated_at_ms = CAST($5::text AS BIGINT) WHERE sub_key = $1::text RETURNING sub_key",
+    "UPDATE nc_mcp_subscriptions SET cursor = NULLIF(?2, ''), next_poll_ms = CAST(?3 AS INTEGER), refresh_before_ms = CASE WHEN ?4 = '' THEN refresh_before_ms ELSE CAST(?4 AS INTEGER) END, updated_at_ms = CAST(?5 AS INTEGER) WHERE sub_key = ?1 RETURNING sub_key",
+    "UPDATE nc_mcp_subscriptions SET cursor = NULLIF($2::text, ''), next_poll_ms = CAST($3::text AS BIGINT), refresh_before_ms = CASE WHEN $4::text = '' THEN refresh_before_ms ELSE CAST($4::text AS BIGINT) END, updated_at_ms = CAST($5::text AS BIGINT) WHERE sub_key = $1::text RETURNING sub_key",
 ];
 const TERMINATE_SUB: Dialects = [
     "UPDATE nc_mcp_subscriptions SET status = 'terminated', updated_at_ms = CAST(?2 AS INTEGER) WHERE sub_key = ?1",
