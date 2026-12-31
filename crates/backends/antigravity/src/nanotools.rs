@@ -1,6 +1,6 @@
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_backend_antigravity_client::{InlineData, Json, Part};
-use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
+use nanocode_backend_antigravity_tools::{READ_FILE_CLAUDE, TRUNCATE_LIMIT, truncate};
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
 use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
 use nanocode_tool_host::runtime::ToolRuntime;
@@ -711,8 +711,12 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
 fn rendered(
     execution: nanocode_tool_host::embedded::CodeModeExecution,
 ) -> std::result::Result<ToolCallOutput, ToolCallOutput> {
-    let truncated = execution.truncated;
-    let (body, parts) = body_parts(&execution.output);
+    let (mut body, parts) = body_parts(&execution.output);
+    let cut = body.len() > TRUNCATE_LIMIT
+        && !crate::sim::mutated(crate::sim::Mutation::CodeOutputUnbounded);
+    if cut {
+        body = truncate(&body, None);
+    }
     let text = std::iter::once(body)
         .chain(
             execution
@@ -725,7 +729,7 @@ fn rendered(
     let result = ToolCallOutput {
         text,
         parts,
-        truncated,
+        truncated: execution.truncated || cut,
     };
     match execution.success {
         true => Ok(result),

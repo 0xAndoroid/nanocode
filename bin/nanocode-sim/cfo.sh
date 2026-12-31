@@ -456,6 +456,7 @@ default_table='
 1 canary_antigravity_web_search_uses_agent canary:8 --scenario antigravity_durable --mutation antigravity_web_search_uses_agent
 1 canary_antigravity_close_skipped canary:8 --scenario antigravity_durable --mutation antigravity_close_skipped
 1 canary_antigravity_cells_outlive_turn canary:8 --scenario antigravity_durable --mutation antigravity_cells_outlive_turn
+1 canary_antigravity_code_output_unbounded canary:8 --scenario antigravity_durable --mutation antigravity_code_output_unbounded
 1 canary_antigravity_steps_repeat canary:8 --scenario antigravity_durable --mutation antigravity_steps_repeat
 1 canary_antigravity_steer_boundary_per_process canary:8 --scenario antigravity_durable --mutation antigravity_steer_boundary_per_process
 1 canary_antigravity_run_steered_missing canary:8 --scenario antigravity_durable --mutation antigravity_run_steered_missing

@@ -3,6 +3,7 @@ mod cancel;
 mod cells;
 mod clearing;
 mod close;
+mod code_output;
 mod compact_overflow;
 mod compact_resume;
 mod defaults;
@@ -143,6 +144,7 @@ pub enum AntigravityMutation {
     LocalSettlementUnlogged,
     CancelAdmissionSkipsAttempt,
     CellsOutliveTurn,
+    CodeOutputUnbounded,
     RetryHintKept,
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
@@ -245,6 +247,7 @@ impl AntigravityMutation {
         Self::LocalSettlementUnlogged,
         Self::CancelAdmissionSkipsAttempt,
         Self::CellsOutliveTurn,
+        Self::CodeOutputUnbounded,
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
@@ -354,6 +357,7 @@ impl AntigravityMutation {
             Self::LocalSettlementUnlogged => "antigravity_local_settlement_unlogged",
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::CellsOutliveTurn => "antigravity_cells_outlive_turn",
+            Self::CodeOutputUnbounded => "antigravity_code_output_unbounded",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
@@ -452,6 +456,7 @@ impl AntigravityMutation {
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::CellsOutliveTurn => Production::CellsOutliveTurn,
+            Self::CodeOutputUnbounded => Production::CodeOutputUnbounded,
             Self::UserRulesDropped => Production::UserRulesDropped,
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
             Self::ReopenRepeatsContext => Production::ReopenRepeatsContext,
@@ -650,6 +655,7 @@ impl AntigravityMutation {
             | Self::CodeModeReminded
             | Self::CancelAdmissionSkipsAttempt
             | Self::CellsOutliveTurn
+            | Self::CodeOutputUnbounded
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::NeonAliasUnresolved
@@ -1785,6 +1791,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = cells::simulate(seed);
     stats.cases += cells::CASES;
     stats.epochs += cells::CASES;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = code_output::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);

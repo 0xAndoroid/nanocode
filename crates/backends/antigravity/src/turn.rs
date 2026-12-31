@@ -1185,7 +1185,7 @@ impl Inner {
                     body: output.text,
                     parts: output.parts,
                     wrapped: None,
-                    truncated: false,
+                    truncated: output.truncated,
                 };
             }
             Ok(output) => {
@@ -1253,7 +1253,7 @@ impl Inner {
                         body: output.text,
                         parts: output.parts,
                         wrapped: None,
-                        truncated: false,
+                        truncated: output.truncated,
                     });
                 }
                 RecoveredCall::Found(Err(output)) => {
