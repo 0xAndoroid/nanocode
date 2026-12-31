@@ -1357,6 +1357,11 @@ default_table='
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 1 canary_pi_chat_tool_index_ignored canary --scenario pi_parity --mutation chat_tool_index_ignored
+1 canary_pi_chat_reset_as_eof canary --scenario pi_parity --mutation chat_reset_as_eof
+1 canary_pi_chat_flat_error_missed canary --scenario pi_parity --mutation chat_flat_error_missed
+1 canary_pi_chat_usage_assumed canary --scenario pi_parity --mutation chat_usage_assumed
+1 canary_pi_chat_text_left_open canary --scenario pi_parity --mutation chat_text_left_open
+1 canary_pi_chat_name_appended canary --scenario pi_parity --mutation chat_name_appended
 2 pi_parity_twice pass --scenario pi_parity --twice
 1 canary_pi_parity_replay_text_block canary:17 --scenario pi_parity --mutation replay_text_block
 1 canary_pi_parity_claude_manual_compaction_keeps_open canary --scenario pi_parity --mutation claude_manual_compaction_keeps_open

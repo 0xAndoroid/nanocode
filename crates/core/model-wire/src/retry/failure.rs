@@ -206,13 +206,8 @@ impl Problem {
         transient
     }
 
-    pub(crate) fn frame(value: &Value) -> Self {
-        let response = &value["response"];
-        let fields = [&response["error"], &value["error"], response, value];
-        let error = fields[..2].iter().find(|field| !field.is_null());
-        let diagnostic = error.map_or(value, |error| *error).to_string();
-        let details = Some(ProviderDetails::new(&fields, diagnostic));
-        let status = [
+    pub(crate) fn error_status(fields: &[&Value]) -> Option<u16> {
+        [
             "status",
             "status_code",
             "http_status",
@@ -220,7 +215,16 @@ impl Problem {
             "code",
         ]
         .into_iter()
-        .find_map(|key| fields.iter().find_map(|field| status_number(&field[key])));
+        .find_map(|key| fields.iter().find_map(|field| status_number(&field[key])))
+    }
+
+    pub(crate) fn frame(value: &Value) -> Self {
+        let response = &value["response"];
+        let fields = [&response["error"], &value["error"], response, value];
+        let error = fields[..2].iter().find(|field| !field.is_null());
+        let diagnostic = error.map_or(value, |error| *error).to_string();
+        let details = Some(ProviderDetails::new(&fields, diagnostic));
+        let status = Self::error_status(&fields);
         if fields.iter().any(|field| {
             ["code", "type", "message"]
                 .iter()

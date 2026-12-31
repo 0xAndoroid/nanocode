@@ -210,7 +210,11 @@ impl<'a> Call<'a> {
             .take()
             .or_else(|| (!response.usage.is_zero()).then(|| response.usage.event_usage()))
         {
-            self.reported();
+            if (usage["input_tokens"].is_u64() && usage["output_tokens"].is_u64())
+                || crate::sim::mutated(crate::sim::Mutation::ChatUsageAssumed)
+            {
+                self.reported();
+            }
             payload["usage"] = usage;
         }
         if let Some(tier) = &self.reported_service_tier {
@@ -407,6 +411,14 @@ impl<'a> Call<'a> {
         loop {
             let (frames, trailing) = match body.next().await {
                 Some(Ok(bytes)) => (decoder.push(&bytes), false),
+                Some(Err(_))
+                    if terminator.is_some()
+                        && !crate::sim::mutated(crate::sim::Mutation::ChatResetAsEof) =>
+                {
+                    drop(body);
+                    self.retry_cut().await?;
+                    return Ok(false);
+                }
                 Some(Err(_)) | None => (decoder.finish(), true),
             };
             for frame in frames {

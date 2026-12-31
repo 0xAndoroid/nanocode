@@ -340,7 +340,7 @@ async fn failures() -> Result<(), String> {
         ..Default::default()
     };
     let body = json!({"model":"custom-model"});
-    for case in ["http", "stream", "cut"] {
+    for case in ["http", "stream", "flat", "cut"] {
         let sender = scripted_sync(move |url, _| {
             if url != URL {
                 return WireResponse::Rejected(json!({"error":"wrong URL"}));
@@ -348,6 +348,9 @@ async fn failures() -> Result<(), String> {
             let provider = json!({"error":{"type":"invalid_request_error","code":"bad_schema","message":"bad tool"}});
             match case {
                 "http" => WireResponse::Rejected(provider),
+                "flat" => WireResponse::Sse(frame(
+                    json!({"status":400,"type":"invalid_request_error","code":"bad_schema","message":"bad tool"}),
+                )),
                 "stream" => {
                     WireResponse::Sse(frame(json!({"status":400,"error":provider["error"]})))
                 }
@@ -385,21 +388,164 @@ async fn failures() -> Result<(), String> {
     Ok(())
 }
 
+async fn stream_contract() -> Result<(), String> {
+    use super::{
+        ScriptedOpenAiSender,
+        ScriptedReply::{ReadError, Sse},
+    };
+    use nanocode_agent_core::events::WithheldToolInput;
+    use nanocode_model_wire::retry::Call;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let endpoint = OpenAiEndpoint {
+        wire: OpenAiWire::ChatCompletions,
+        ..Default::default()
+    };
+    let body = json!({"model":"custom-model"});
+    let mut wrong = Vec::new();
+    let tool = delta(
+        json!({"tool_calls":[{"index":0,"id":"call","function":{"name":"read","arguments":"{"}}]}),
+    ) + &delta(
+        json!({"tool_calls":[{"index":0,"function":{"name":"read","arguments":"}"}}]}),
+    ) + &finish("tool_calls");
+    let answer = delta(json!({"content":"done"})) + &finish("stop");
+    for (case, first) in [
+        ("read reset after tool finish", ReadError(tool.clone())),
+        (
+            "flat 429",
+            Sse(frame(json!({"status":429,"message":"busy"}))),
+        ),
+        (
+            "flat 503",
+            Sse(frame(json!({"status":503,"message":"busy"}))),
+        ),
+    ] {
+        let sender = ScriptedOpenAiSender::scripted(vec![first, Sse(answer.clone())]);
+        let (publisher, mut events) = AgentEventPublisher::channel("chat");
+        let result = openai::run_stream(&sender, &endpoint, "session", &body, &publisher).await;
+        let completed = std::iter::from_fn(|| events.try_recv())
+            .filter(|event| event.kind == AgentEventKind::ModelCallCompleted)
+            .count();
+        if !result
+            .as_ref()
+            .is_ok_and(|r| r.tool_calls().is_empty() && r.text() == "done")
+            || sender.captured().len() != 2
+            || completed != 1
+        {
+            wrong.push(format!("{case}: {result:?}, completed {completed}"));
+        }
+    }
+    let sender = scripted_sync(move |_, _| {
+        let tail = tool.clone();
+        WireResponse::Split {
+            head: delta(json!({"content":"look"})),
+            on_head: Box::new(|| {}),
+            tail: Box::pin(async move {
+                nanocode_platform::sleep(WithheldToolInput::INTERVAL).await;
+                tail
+            }),
+        }
+    });
+    let (publisher, mut events) = AgentEventPublisher::channel("chat");
+    let result = openai::run_stream(&sender, &endpoint, "session", &body, &publisher)
+        .await
+        .map_err(|e| e.to_string())?;
+    let order = std::iter::from_fn(|| events.try_recv())
+        .map(|e| e.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                AgentEventKind::AssistantDelta
+                    | AgentEventKind::AssistantTextBlockEnd
+                    | AgentEventKind::ToolInputDelta
+            )
+        })
+        .collect::<Vec<_>>();
+    if order
+        != [
+            AgentEventKind::AssistantDelta,
+            AgentEventKind::AssistantTextBlockEnd,
+            AgentEventKind::ToolInputDelta,
+        ]
+    {
+        wrong.push(format!("tool event order {order:?}"));
+    }
+    if !matches!(result.tool_calls().as_slice(), [tool] if tool.name == "read" && tool.arguments == json!({}))
+    {
+        wrong.push(format!("repeated tool name: {:?}", result.tool_calls()));
+    }
+    for (usage, expected, unreported) in [
+        (json!({"total_tokens":17}), json!({"total_tokens":17}), 1),
+        (
+            json!({"completion_tokens":2}),
+            json!({"output_tokens":2}),
+            1,
+        ),
+        (
+            json!({"prompt_tokens":17,"completion_tokens":2,"cached_tokens":10}),
+            json!({"input_tokens":17,"output_tokens":2,"input_tokens_details":{"cached_tokens":10}}),
+            0,
+        ),
+    ] {
+        let sender = ScriptedOpenAiSender::new(vec![
+            answer.clone() + &frame(json!({"choices":[],"usage":usage})),
+        ]);
+        let (publisher, mut events) = AgentEventPublisher::channel("chat");
+        let missing = AtomicU32::new(0);
+        let mut call =
+            Call::new(1, &publisher, "custom-model", "disabled", "none").counting(&missing);
+        let response = openai::stream(&sender, &endpoint, "session", &body, &mut call)
+            .await
+            .and_then(|response| call.complete(response))
+            .map_err(|e| e.to_string())?;
+        let done = std::iter::from_fn(|| events.try_recv())
+            .find(|e| e.kind == AgentEventKind::ModelCallCompleted)
+            .ok_or("missing Chat completion")?;
+        let data: Value = done.decode_payload().map_err(|e| e.to_string())?;
+        let outstanding = missing.load(Ordering::Acquire);
+        if data["usage"] != expected
+            || outstanding != unreported
+            || (usage["cached_tokens"] == 10
+                && (
+                    response.usage.cached_input_tokens,
+                    response.usage.input_tokens,
+                ) != (10, 7))
+        {
+            wrong.push(format!(
+                "{usage} produced {}, unreported {outstanding}, {:?}",
+                data["usage"], response.usage
+            ));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
+}
+
 pub(super) fn check(
     seed: u64,
     clock: &Arc<Clock>,
     mutation: PiParityMutation,
 ) -> Result<(), String> {
     requests()?;
-    if mutation == PiParityMutation::ChatToolIndexIgnored {
-        sim::mutate(Mutation::ChatToolIndexIgnored);
-    }
+    sim::mutate(match mutation {
+        PiParityMutation::ChatToolIndexIgnored => Mutation::ChatToolIndexIgnored,
+        PiParityMutation::ChatResetAsEof => Mutation::ChatResetAsEof,
+        PiParityMutation::ChatFlatErrorMissed => Mutation::ChatFlatErrorMissed,
+        PiParityMutation::ChatUsageAssumed => Mutation::ChatUsageAssumed,
+        PiParityMutation::ChatTextLeftOpen => Mutation::ChatTextLeftOpen,
+        PiParityMutation::ChatNameAppended => Mutation::ChatNameAppended,
+        _ => Mutation::None,
+    });
     let mut result = None;
     let task: Task<'_> = Box::pin(async {
         result = Some(
             async {
                 turns(seed, clock).await?;
-                failures().await
+                failures().await?;
+                stream_contract().await
             }
             .await,
         );

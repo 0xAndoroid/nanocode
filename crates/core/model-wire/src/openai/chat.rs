@@ -8,6 +8,7 @@ use super::{
     OpenAiEndpoint, OpenAiRequestOptions, emit_reasoning, reasoning_effort, tool_arguments,
 };
 use crate::retry::{Call, Cause, Problem};
+use crate::sim::{Mutation, mutated};
 use crate::types::{
     PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     canonicalize_json, file_notice,
@@ -236,8 +237,14 @@ impl Tool {
             self.id = Some(id);
         }
         if let Some(function) = part.function {
-            if let Some(name) = function.name {
-                self.name.push_str(&name);
+            if let Some(name) = function.name.filter(|name| !name.is_empty()) {
+                if mutated(Mutation::ChatNameAppended) {
+                    self.name.push_str(&name);
+                } else if self.name.is_empty() || self.name == name {
+                    self.name = name;
+                } else {
+                    return Err(invalid());
+                }
             }
             if let Some(args) = function.arguments {
                 self.arguments.push_str(&args);
@@ -276,7 +283,13 @@ impl Stream {
                 invalid()
             }
         })?;
-        if !value["error"].is_null() || value["type"] == "error" {
+        if !value["error"].is_null()
+            || value["type"] == "error"
+            || (!mutated(Mutation::ChatFlatErrorMissed)
+                && (value["message"].is_string()
+                    || (!value["code"].is_null() && value["choices"].is_null())
+                    || Problem::error_status(&[&value]).is_some()))
+        {
             return Err(Problem::frame(&value));
         }
         crate::retry::capture_model(&mut self.reported_model, &value["model"]);
@@ -333,7 +346,10 @@ impl Stream {
             self.text.push_str(&text);
         }
         for part in delta.tool_calls.into_iter().flatten() {
-            let index = if crate::sim::mutated(crate::sim::Mutation::ChatToolIndexIgnored) {
+            if !mutated(Mutation::ChatTextLeftOpen) {
+                call.end_text();
+            }
+            let index = if mutated(Mutation::ChatToolIndexIgnored) {
                 0
             } else {
                 part.index
@@ -392,7 +408,9 @@ fn usage(value: &Value, call: &mut Call<'_>) -> Result<PiUsage, Problem> {
     let input = count(&value["prompt_tokens"])?;
     let output = count(&value["completion_tokens"])?;
     let details = &value["prompt_tokens_details"];
-    let cached = count(&details["cached_tokens"])?.or(count(&value["prompt_cache_hit_tokens"])?);
+    let cached = count(&details["cached_tokens"])?
+        .or(count(&value["cached_tokens"])?)
+        .or(count(&value["prompt_cache_hit_tokens"])?);
     let written = count(&details["cache_write_tokens"])?;
     let reasoning = count(&value["completion_tokens_details"]["reasoning_tokens"])?;
     let mut event = json!({});
@@ -411,18 +429,23 @@ fn usage(value: &Value, call: &mut Call<'_>) -> Result<PiUsage, Problem> {
     if let Some(tokens) = reasoning {
         event["output_tokens_details"]["reasoning_tokens"] = json!(tokens);
     }
-    if let (Some(input), Some(output)) = (input, output) {
-        event["total_tokens"] = json!(input.checked_add(output).ok_or_else(invalid)?);
+    if let Some(tokens) = count(&value["total_tokens"])? {
+        event["total_tokens"] = json!(tokens);
     }
-    call.reported_usage = Some(event);
+    call.reported_usage = event
+        .as_object()
+        .is_some_and(|fields| !fields.is_empty())
+        .then_some(event);
     let cached = cached.unwrap_or_default();
     let written = written.unwrap_or_default();
     Ok(PiUsage {
-        input_tokens: input
-            .unwrap_or_default()
-            .checked_sub(cached)
-            .and_then(|n| n.checked_sub(written))
-            .ok_or_else(invalid)?,
+        input_tokens: match input {
+            Some(tokens) => tokens
+                .checked_sub(cached)
+                .and_then(|n| n.checked_sub(written))
+                .ok_or_else(invalid)?,
+            None => 0,
+        },
         cached_input_tokens: cached,
         cache_write_input_tokens: written,
         output_tokens: output.unwrap_or_default(),
