@@ -1,7 +1,7 @@
 use super::*;
 use crate::MessageView;
 use crate::durability::{ClaudeDecision, ClaudeFacts, ClaudeFold};
-use crate::durability_rt::facts::{EffectResult, Fact, Intent, IntentTarget, ModelOut};
+use crate::durability_rt::facts::{EffectResult, Fact, ModelOut};
 
 fn raw(value: &impl Serialize) -> Result<Box<serde_json::value::RawValue>> {
     serde_json::value::to_raw_value(value).map_err(provider_error)
@@ -884,30 +884,19 @@ impl State {
         let open = facts
             .read({
                 let id = id.to_owned();
-                move |fold| {
-                    fold.open_call(&id)
-                        .map(|call| (call.block, call.name.to_owned(), call.intended, call.output))
-                }
+                move |fold| fold.open_call(&id).map(|call| (call.intended, call.output))
             })
             .await?;
-        let open = match open {
-            Some((_, _, true, false)) if facts.facts_only() => return Ok(()),
-            Some((block, tool, false, _)) => Some((block, tool)),
-            Some(_) | None => None,
-        };
-        let Some((block, tool)) = open else {
-            return Err(durable::recovery_error(
-                "the Claude fact log holds no open call for a tool about to run",
-            ));
-        };
-        let fact = Fact::Intent(Intent {
-            turn: turn.map(str::to_owned),
-            call_id: id.to_owned(),
-            tool,
-            target: IntentTarget::ToolUse(block),
-            cell,
-        });
-        facts.commit(fact).await.map(drop)
+        match open {
+            Some((true, false)) if facts.facts_only() => return Ok(()),
+            Some((false, _)) => {}
+            Some(_) | None => {
+                return Err(durable::recovery_error(
+                    "the Claude fact log holds no open call for a tool about to run",
+                ));
+            }
+        }
+        facts.intend(turn, id, cell).await
     }
 
     #[allow(clippy::too_many_arguments)]

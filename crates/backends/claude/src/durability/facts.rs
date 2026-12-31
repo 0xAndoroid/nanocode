@@ -2,8 +2,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
 use crate::durability_rt::facts::{
-    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
-    commit_fact_with, fold_facts,
+    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, Intent, IntentTarget, OwnedFact,
+    PackSource, commit_fact_with, fold_facts,
 };
 use nanocode_sync::{future, mpsc, oneshot};
 
@@ -728,6 +728,28 @@ impl ClaudeFacts {
             })
         })
         .await?
+    }
+
+    pub(crate) async fn intend(&self, turn: Option<&str>, id: &str, cell: bool) -> Result<()> {
+        let (turn, id) = (turn.map(str::to_owned), id.to_owned());
+        let decide = move |fold: &ClaudeFold| {
+            let call = fold
+                .open_call(&id)
+                .filter(|call| !call.intended)
+                .ok_or_else(|| {
+                    FoldError::Encode("no open Claude call for a tool about to run".to_owned())
+                })?;
+            Ok(Some(Fact::Intent(Intent {
+                turn: turn.clone(),
+                call_id: id.clone(),
+                tool: call.name.to_owned(),
+                target: IntentTarget::ToolUse(call.block),
+                cell,
+            })))
+        };
+        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+            .await?
+            .map(drop)
     }
 
     #[doc(hidden)]

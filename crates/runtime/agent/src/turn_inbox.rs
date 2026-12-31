@@ -316,6 +316,7 @@ struct Requests {
     cost_usd: HashMap<String, f64>,
     completion: HashMap<String, completion::Completion>,
     holder: Option<String>,
+    interruption: Option<String>,
 }
 
 impl Requests {
@@ -2110,6 +2111,11 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         Ok(Driven::Finished(record))
     }
 
+    #[must_use]
+    pub fn take_interruption(&self) -> Option<String> {
+        self.shared.state.update(|state| state.interruption.take())
+    }
+
     async fn execute(&self, id: &str, prompt: Prompt, cancel: bool, run: Run) -> DurableOutcome {
         let claimed = self.shared.state.update(|state| {
             let request = state.requests.entry(id.to_owned()).or_default();
@@ -2128,8 +2134,10 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         if self.events.drained().await.is_err() {
             return DurableOutcome::Interrupted;
         }
+        let interruption = outcome.as_ref().err().map(ToString::to_string);
         self.shared.state.update(|state| {
             state.turns.retain(|_, request| request != id);
+            state.interruption.clone_from(&interruption);
         });
         self.runtime
             .durable_outcome(self.session_id(), id, outcome)
