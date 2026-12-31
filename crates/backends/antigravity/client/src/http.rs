@@ -819,7 +819,10 @@ impl Endpoint {
                     .map_err(ClientError::SubscriptionAuth)?;
                 (Some(resolved.access_token), Some(resolved.project))
             }
-            Auth::Plan(auth) => (Some(auth.token().await.map_err(ClientError::PlanAuth)?), None),
+            Auth::Plan(auth) => (
+                Some(auth.token().await.map_err(ClientError::PlanAuth)?),
+                None,
+            ),
             Auth::ApiKey(_) | Auth::Bearer(_) | Auth::Google(_) | Auth::None => (None, None),
         };
         if let Some(token) = token {
@@ -924,11 +927,7 @@ enum Payload<'a> {
 }
 
 impl Payload<'_> {
-    fn build(
-        &self,
-        client: &Client,
-        project: Option<&str>,
-    ) -> Result<RequestBody, ClientError> {
+    fn build(&self, client: &Client, project: Option<&str>) -> Result<RequestBody, ClientError> {
         match self {
             Self::Ready(body) => Ok(body.clone()),
             Self::Raw { model, body, kind } => client
@@ -1362,7 +1361,7 @@ impl Client {
             let body = self.request_body(model, body, GenerateKind::Agent, None)?;
             Payload::Ready(RequestBody::from(body.into_owned()))
         };
-        self.stream_request(model, &payload, &mut |event| {
+        self.stream_request(model, &payload, StreamRetry::BeforeParts, &mut |event| {
             if let StreamEvent::Part(part) = event {
                 on_part(part);
             }
@@ -1378,19 +1377,12 @@ impl Client {
         facts: &BodyFacts,
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, ClientError> {
-        if crate::sim::mutated(crate::sim::Mutation::SubscriptionStaleProject) {
-            let body = self.contents_body(model, body, facts, None)?;
-            let payload = Payload::Ready(body);
-            return self
-                .stream_request(model, &payload, &mut |event| {
-                    if let StreamEvent::Part(part) = event {
-                        on_part(part);
-                    }
-                })
-                .await
-                .map(|(reply, _, _)| reply);
-        }
-        self.stream_contents_with_tier(model, body, facts, &mut |event| {
+        let payload = if mutated(Mutation::SubscriptionStaleProject) {
+            Payload::Ready(self.contents_body(model, body, facts, None)?)
+        } else {
+            self.stream_payload(model, body, facts)?
+        };
+        self.stream_request(model, &payload, StreamRetry::BeforeParts, &mut |event| {
             if let StreamEvent::Part(part) = event {
                 on_part(part);
             }
@@ -1418,12 +1410,23 @@ impl Client {
         facts: &BodyFacts,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
-        let payload = if matches!(self.endpoint.auth, Auth::Subscription(_)) {
-            Payload::Contents { model, body, facts }
+        let payload = self.stream_payload(model, body, facts)?;
+        self.stream_request(model, &payload, StreamRetry::RestartIncomplete, on_event)
+            .await
+    }
+
+    fn stream_payload<'a>(
+        &self,
+        model: &'a str,
+        body: ContentsBody,
+        facts: &'a BodyFacts,
+    ) -> Result<Payload<'a>, ClientError> {
+        if matches!(self.endpoint.auth, Auth::Subscription(_)) {
+            Ok(Payload::Contents { model, body, facts })
         } else {
-            Payload::Ready(self.contents_body(model, body, facts, None)?)
-        };
-        self.stream_request(model, &payload, on_event).await
+            self.contents_body(model, body, facts, None)
+                .map(Payload::Ready)
+        }
     }
 
     fn contents_body(
@@ -1544,6 +1547,7 @@ impl Client {
         &self,
         model: &str,
         payload: &Payload<'_>,
+        retry: StreamRetry,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
         let path = self
@@ -1556,7 +1560,10 @@ impl Client {
         let mut disabled = self.service_disabled_backoff().iter();
         let result = loop {
             on_event(StreamEvent::AttemptStarted { attempt });
-            match self.stream_once(&path, payload, attempt, on_event).await {
+            match self
+                .stream_once(&path, payload, attempt, retry, on_event)
+                .await
+            {
                 Ok((reply, priority)) => break Ok((reply, attempt, priority)),
                 Err(Attempt::ServiceDisabled(error)) => {
                     let Some(wait) = disabled.next() else {
@@ -1611,6 +1618,7 @@ impl Client {
         path: &str,
         payload: &Payload<'_>,
         attempt: u32,
+        retry: StreamRetry,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, Option<bool>), Attempt> {
         let started = nanocode_platform::now();
@@ -1623,86 +1631,154 @@ impl Client {
                 .await
                 .map(|reply| (reply, None));
         }
-        let mut priority = response
-            .headers
-            .get("x-gemini-service-tier")
-            .and_then(|value| value.to_str().ok())
-            .and_then(priority_tier);
-        let mut body = response.body;
-        let mut decoder = SseDecoder::default();
-        let mut reply = Reply::default();
-        let mut chunks = Vec::new();
-        let mut delivered = false;
-        loop {
-            let (events, done) = match body.next().await {
-                Some(Ok(bytes)) => (decoder.push(&bytes), false),
-                Some(Err(error))
-                    if delivered
-                        && reply.finish_reason.is_none()
-                        && error.is_timeout()
-                        && !error.is_interrupted() =>
-                {
-                    return Err(Attempt::Retry(
-                        ClientError::Transport(error.detail().to_owned()),
-                        "stream_timeout",
-                    ));
-                }
-                Some(Err(error)) => {
-                    return Err(Attempt::transport(&error, !delivered));
-                }
-                None => (decoder.finish(), true),
-            };
-            for event in events {
-                if event.trim().is_empty() || event.trim() == "[DONE]" {
-                    continue;
-                }
-                if priority.is_none() && event.contains("\"serviceTier\"") {
-                    priority = serde_json::from_str::<Value>(&event)
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .get("usageMetadata")?
-                                .get("serviceTier")?
-                                .as_str()
-                                .and_then(priority_tier)
-                        });
-                }
-                let response = match self.endpoint.route {
-                    Route::Antigravity { .. } => {
-                        serde_json::from_str::<SubscriptionResponse>(&event)
-                            .map(|wrapped| wrapped.response)
-                    }
-                    _ => serde_json::from_str::<GenerateResponse>(&event),
-                }
-                .map_err(|error| {
-                    Attempt::Fatal(ClientError::Decode(format!("{error}: {event}")))
-                })?;
-                let start = chunks.len();
-                absorb(&mut reply, response, &mut chunks).map_err(Attempt::Fatal)?;
-                delivered |= matches!(self.endpoint.route, Route::Antigravity { .. })
-                    && reply.finish_reason.is_some();
-                for part in &chunks[start..] {
-                    delivered = true;
-                    on_event(StreamEvent::Part(part));
-                }
-            }
-            if done {
-                break;
-            }
-        }
-        reply.parts = merge_parts(chunks);
-        if reply.finish_reason.is_none() {
-            let error = ClientError::Decode(match delivered {
-                false => "stream ended without a candidate".to_owned(),
-                true => "stream ended before finishReason".to_owned(),
-            });
-            return Err(match delivered {
-                false => Attempt::Retry(error, "incomplete_stream"),
-                true => Attempt::Fatal(error),
-            });
-        }
-        Ok((reply, priority))
+        let wrapped = matches!(self.endpoint.route, Route::Antigravity { .. });
+        let retry = if mutated(Mutation::PartialStreamFatal) {
+            StreamRetry::BeforeParts
+        } else {
+            retry
+        };
+        generate_events(response, wrapped, retry, on_event).await
     }
+}
+
+async fn generate_events(
+    response: nanocode_http::layer::Response,
+    wrapped: bool,
+    retry: StreamRetry,
+    on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+) -> Result<(Reply, Option<bool>), Attempt> {
+    let mut priority = response
+        .headers
+        .get("x-gemini-service-tier")
+        .and_then(|value| value.to_str().ok())
+        .and_then(priority_tier);
+    let mut body = response.body;
+    let mut decoder = SseDecoder::default();
+    let mut reply = Reply::default();
+    let mut chunks = Vec::new();
+    let mut delivered = false;
+    loop {
+        let (events, done) = match body.next().await {
+            Some(Ok(bytes)) => (decoder.push(&bytes), false),
+            Some(Err(error))
+                if delivered
+                    && reply.finish_reason.is_none()
+                    && error.is_timeout()
+                    && !error.is_interrupted() =>
+            {
+                return Err(Attempt::Retry(
+                    ClientError::Transport(error.detail().to_owned()),
+                    "stream_timeout",
+                ));
+            }
+            Some(Err(error)) => {
+                return Err(Attempt::transport(&error, retry.permits(delivered, &reply)));
+            }
+            None => (decoder.finish(), true),
+        };
+        for event in events {
+            if event.trim().is_empty() || event.trim() == "[DONE]" {
+                continue;
+            }
+            if priority.is_none() {
+                priority = event_priority(&event);
+            }
+            let response = stream_response(&event, wrapped, retry.permits(delivered, &reply))?;
+            let start = chunks.len();
+            absorb(&mut reply, response, &mut chunks).map_err(Attempt::Fatal)?;
+            delivered |= wrapped && reply.finish_reason.is_some();
+            for part in &chunks[start..] {
+                delivered = true;
+                on_event(StreamEvent::Part(part));
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if reply.finish_reason.is_none() {
+        let error = ClientError::Decode(match delivered {
+            false => "stream ended without a candidate".to_owned(),
+            true => "stream ended before finishReason".to_owned(),
+        });
+        return Err(if retry.permits(delivered, &reply) {
+            Attempt::Retry(error, "incomplete_stream")
+        } else {
+            Attempt::Fatal(error)
+        });
+    }
+    reply.parts = merge_parts(chunks);
+    Ok((reply, priority))
+}
+
+#[derive(Clone, Copy)]
+enum StreamRetry {
+    BeforeParts,
+    RestartIncomplete,
+}
+
+impl StreamRetry {
+    const fn permits(self, delivered: bool, reply: &Reply) -> bool {
+        !delivered || (matches!(self, Self::RestartIncomplete) && reply.finish_reason.is_none())
+    }
+}
+
+fn event_priority(event: &str) -> Option<bool> {
+    if !event.contains("\"serviceTier\"") {
+        return None;
+    }
+    serde_json::from_str::<Value>(event)
+        .ok()?
+        .pointer("/usageMetadata/serviceTier")?
+        .as_str()
+        .and_then(priority_tier)
+}
+
+fn stream_response(
+    event: &str,
+    wrapped: bool,
+    retryable: bool,
+) -> Result<GenerateResponse, Attempt> {
+    if let Some(error) = stream_error(event, wrapped) {
+        return Err(match &error {
+            ClientError::Status { status, .. } if retryable && error.retryable() => {
+                let class = status_class(*status);
+                Attempt::Retry(error, class)
+            }
+            _ => Attempt::Fatal(error),
+        });
+    }
+    let response = if wrapped {
+        serde_json::from_str::<SubscriptionResponse>(event).map(|wrapped| wrapped.response)
+    } else {
+        serde_json::from_str::<GenerateResponse>(event)
+    };
+    response.map_err(|error| Attempt::Fatal(ClientError::Decode(format!("{error}: {event}"))))
+}
+
+fn stream_error(event: &str, wrapped: bool) -> Option<ClientError> {
+    if !event.contains("\"error\"") {
+        return None;
+    }
+    let frame = serde_json::from_str::<Value>(event).ok()?;
+    let body = if wrapped && frame.get("error").is_none() {
+        frame.get("response")?
+    } else {
+        &frame
+    };
+    let error = body.get("error")?;
+    let status = error
+        .get("code")
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok());
+    Some(match status {
+        Some(status) => ClientError::Status {
+            status,
+            body: body.to_string(),
+            hint: None,
+        },
+        None => ClientError::Decode(error.to_string()),
+    })
 }
 
 const fn priority_tier(value: &str) -> Option<bool> {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use nanocode::{
     Agent, Claude, ClaudeClient, ForkRequest, Nanocode, PromptRequest, Thinking,
-    antigravity::{AntigravityHarness, Auth, Endpoint, GoogleBuilder, Profile, Route},
+    antigravity::{AntigravityHarness, Auth, Endpoint, GoogleBuilder, Profile, RetryPolicy, Route},
     backend::{Prompt, SpawnOptions},
     claude::{
         ContentBlock, ContentDelta, MessageAccumulator, MessageChange, MessageResponse, Role,
@@ -259,11 +259,13 @@ async fn check_antigravity_resume_session_id(kv: SimSql) -> Result<(), String> {
 }
 
 async fn check_antigravity_eof_and_blocks(kv: SimSql) -> Result<(), String> {
-    let eof_sender = ScriptedSender::new(vec![finish_chunk(
-        vec![json!({"text": "partial before drop"})],
-        None,
-    )]);
-    let eof_rt = build_agy_runtime(&kv, Arc::clone(&eof_sender) as Arc<dyn Sender>, false)?;
+    let truncated = finish_chunk(vec![json!({"text": "partial before drop"})], None);
+    let eof_sender = ScriptedSender::new(vec![truncated.clone(), truncated]);
+    let harness = agy_harness(Arc::clone(&eof_sender) as Arc<dyn Sender>).retry(RetryPolicy {
+        max_retries: 1,
+        ..RetryPolicy::default()
+    });
+    let eof_rt = agy_runtime(&kv, harness, false)?;
     let (agent, _events) = eof_rt
         .spawn()
         .build()
@@ -275,11 +277,19 @@ async fn check_antigravity_eof_and_blocks(kv: SimSql) -> Result<(), String> {
         .map_err(|error| format!("eof admit: {error}"))?
         .result()
         .await;
-    if outcome.is_ok() {
+    let Err(error) = outcome else {
         return Err("NC-S2: mid-stream EOF without finishReason succeeded".to_owned());
+    };
+    if !error
+        .to_string()
+        .contains("stream ended before finishReason")
+    {
+        return Err(format!(
+            "NC-S2: wrong terminal error for a truncated stream: {error}"
+        ));
     }
-    if eof_sender.bodies.get().len() != 1 {
-        return Err("NC-S2: delivered partial stream should not retry".to_owned());
+    if eof_sender.bodies.get().len() != 2 {
+        return Err("NC-S2: truncated stream did not exhaust its single retry".to_owned());
     }
 
     let blocked_sender = ScriptedSender::new(vec![json!({

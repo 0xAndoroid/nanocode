@@ -146,6 +146,7 @@ pub enum AntigravityMutation {
     CellsOutliveTurn,
     CodeOutputUnbounded,
     RetryHintKept,
+    PartialStreamFatal,
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
     RoutedSessionIdDropped,
@@ -249,6 +250,7 @@ impl AntigravityMutation {
         Self::CellsOutliveTurn,
         Self::CodeOutputUnbounded,
         Self::RetryHintKept,
+        Self::PartialStreamFatal,
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
         Self::RoutedSessionIdDropped,
@@ -359,6 +361,7 @@ impl AntigravityMutation {
             Self::CellsOutliveTurn => "antigravity_cells_outlive_turn",
             Self::CodeOutputUnbounded => "antigravity_code_output_unbounded",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
+            Self::PartialStreamFatal => "antigravity_partial_stream_fatal",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
@@ -489,6 +492,7 @@ impl AntigravityMutation {
             | Self::RoutedSessionIdDropped
             | Self::NeonAliasUnresolved
             | Self::RetryHintKept
+            | Self::PartialStreamFatal
             | Self::ModelRetriesKeepsStale
             | Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
@@ -543,6 +547,9 @@ impl AntigravityMutation {
         match self {
             Self::RetryHintKept => {
                 nanocode_backend_antigravity_client::sim::Mutation::RetryHintKept
+            }
+            Self::PartialStreamFatal => {
+                nanocode_backend_antigravity_client::sim::Mutation::PartialStreamFatal
             }
             Self::NeonAliasUnresolved => {
                 nanocode_backend_antigravity_client::sim::Mutation::NeonAliasUnresolved
@@ -657,6 +664,7 @@ impl AntigravityMutation {
             | Self::CellsOutliveTurn
             | Self::CodeOutputUnbounded
             | Self::RetryHintKept
+            | Self::PartialStreamFatal
             | Self::ModelRetriesKeepsStale
             | Self::NeonAliasUnresolved
             | Self::RoutedSessionIdDropped
