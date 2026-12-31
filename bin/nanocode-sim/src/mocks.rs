@@ -635,8 +635,7 @@ pub fn pi_openai_harness(sender: Arc<dyn nanocode::http::Sender>, workspace: Pat
             base_url: OPENAI_URL.to_owned(),
             api_key: Some("sim-key".to_owned()),
             subscription: false,
-            model_prefix: None,
-            provider_routing: None,
+            ..Default::default()
         })
         .sender(sender)
         .workspace(workspace)

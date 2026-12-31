@@ -25,6 +25,7 @@ pub use nanocode::compaction::{
     CompactionTail, CompactionTicket, CompactionTrigger, InstalledCompaction, InstructionsFor,
     InstructionsSource, Stale, SummaryUsage,
 };
+pub use nanocode::pi::OpenAiWire;
 use nanocode::{Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn};
 pub use nanocode_agent::CompactionRefusal;
 pub use nanocode_agent::events::{AttemptBoundary, AttemptDecision, BeforeAttempt};

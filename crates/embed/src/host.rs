@@ -83,6 +83,7 @@ pub(crate) enum Subagents {
 pub struct PiEndpointConfig {
     pub provider: Option<String>,
     pub base_url: Option<String>,
+    pub openai_wire: nanocode::pi::OpenAiWire,
     pub provider_routing: Option<serde_json::Value>,
 }
 
@@ -113,6 +114,14 @@ pub fn configure_pi_harness(
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
 
+    if cfg.openai_wire == nanocode::pi::OpenAiWire::ChatCompletions
+        && matches!(
+            provider.as_deref(),
+            Some("anthropic" | "claude" | "google" | "gemini")
+        )
+    {
+        return Err("Chat Completions requires an OpenAI-compatible endpoint".into());
+    }
     if let Some(routing) = &cfg.provider_routing {
         if provider.as_deref() != Some("openrouter") {
             return Err("provider_routing requires the openrouter provider".into());
@@ -122,11 +131,23 @@ pub fn configure_pi_harness(
         }
     }
 
-    if provider.is_none() && base_url.is_none() {
-        return Ok(pi);
-    }
+    let openai = |pi: nanocode::pi::PiHarness, base_url, api_key| {
+        pi.provider_kind(nanocode::pi::ProviderKind::OpenAi)
+            .openai(nanocode::pi::OpenAiEndpoint {
+                base_url,
+                api_key,
+                wire: cfg.openai_wire,
+                provider_routing: cfg.provider_routing.clone(),
+                ..Default::default()
+            })
+    };
+    let provider = match (provider.as_deref(), &base_url, cfg.openai_wire) {
+        (None, None, nanocode::pi::OpenAiWire::Responses) => return Ok(pi),
+        (None, None, nanocode::pi::OpenAiWire::ChatCompletions) => Some("openai"),
+        (name, _, _) => name,
+    };
 
-    match provider.as_deref() {
+    match provider {
         Some("anthropic" | "claude") => {
             let url = base_url
                 .or_else(|| lookup("ANTHROPIC_BASE_URL"))
@@ -157,30 +178,14 @@ pub fn configure_pi_harness(
                 .or_else(|| lookup("OPENROUTER_BASE_URL"))
                 .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_owned());
             let api_key = lookup("OPENROUTER_API_KEY").or_else(|| lookup("OPENAI_API_KEY"));
-            pi = pi.provider_kind(nanocode::pi::ProviderKind::OpenAi).openai(
-                nanocode::pi::OpenAiEndpoint {
-                    base_url: url,
-                    api_key,
-                    subscription: false,
-                    model_prefix: None,
-                    provider_routing: cfg.provider_routing.clone(),
-                },
-            );
+            pi = openai(pi, url, api_key);
         }
         Some("openai") => {
             let url = base_url
                 .or_else(|| lookup("OPENAI_BASE_URL"))
                 .unwrap_or_else(|| nanocode::pi::DEFAULT_OPENAI_BASE_URL.to_owned());
             let api_key = lookup("OPENAI_API_KEY");
-            pi = pi.provider_kind(nanocode::pi::ProviderKind::OpenAi).openai(
-                nanocode::pi::OpenAiEndpoint {
-                    base_url: url,
-                    api_key,
-                    subscription: false,
-                    model_prefix: None,
-                    provider_routing: None,
-                },
-            );
+            pi = openai(pi, url, api_key);
         }
         Some(custom) => {
             let env_prefix = custom
@@ -204,30 +209,14 @@ pub fn configure_pi_harness(
             let api_key = lookup(&format!("{env_prefix}_API_KEY"))
                 .or_else(|| lookup("OPENROUTER_API_KEY").filter(|_| url.contains("openrouter.ai")))
                 .or_else(|| lookup("OPENAI_API_KEY"));
-            pi = pi.provider_kind(nanocode::pi::ProviderKind::OpenAi).openai(
-                nanocode::pi::OpenAiEndpoint {
-                    base_url: url,
-                    api_key,
-                    subscription: false,
-                    model_prefix: None,
-                    provider_routing: None,
-                },
-            );
+            pi = openai(pi, url, api_key);
         }
         None => {
             if let Some(url) = base_url {
                 let api_key = lookup("OPENROUTER_API_KEY")
                     .filter(|_| url.contains("openrouter.ai"))
                     .or_else(|| lookup("OPENAI_API_KEY"));
-                pi = pi.provider_kind(nanocode::pi::ProviderKind::OpenAi).openai(
-                    nanocode::pi::OpenAiEndpoint {
-                        base_url: url,
-                        api_key,
-                        subscription: false,
-                        model_prefix: None,
-                        provider_routing: None,
-                    },
-                );
+                pi = openai(pi, url, api_key);
             }
         }
     }
@@ -888,6 +877,7 @@ mod tests {
             Some(&PiEndpointConfig {
                 provider: Some("openrouter".to_owned()),
                 base_url: None,
+                openai_wire: Default::default(),
                 provider_routing: Some(routing.clone()),
             }),
             &env,
@@ -903,6 +893,7 @@ mod tests {
             Some(&PiEndpointConfig {
                 provider: Some("openai".to_owned()),
                 base_url: None,
+                openai_wire: Default::default(),
                 provider_routing: Some(routing),
             }),
             &[("OPENAI_API_KEY".to_owned(), "sk-test".to_owned())],
@@ -917,6 +908,7 @@ mod tests {
             Some(&PiEndpointConfig {
                 provider: Some("openrouter".to_owned()),
                 base_url: None,
+                openai_wire: Default::default(),
                 provider_routing: Some(json!(["fireworks/ultrafast"])),
             }),
             &env,

@@ -1356,6 +1356,7 @@ default_table='
 1 canary_fork_transient_pi_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation pi_transient_fork_changes_cache_key
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
+1 canary_pi_chat_tool_index_ignored canary --scenario pi_parity --mutation chat_tool_index_ignored
 2 pi_parity_twice pass --scenario pi_parity --twice
 1 canary_pi_parity_replay_text_block canary:17 --scenario pi_parity --mutation replay_text_block
 1 canary_pi_parity_claude_manual_compaction_keeps_open canary --scenario pi_parity --mutation claude_manual_compaction_keeps_open

@@ -151,7 +151,7 @@ impl Cause {
 pub(crate) struct Problem {
     cause: Cause,
     status: Option<u16>,
-    pub(super) message: Option<String>,
+    details: Option<Box<ProviderDetails>>,
     pub(super) retry_after: Option<Duration>,
     should_retry: Option<bool>,
 }
@@ -161,7 +161,7 @@ impl Problem {
         Self {
             cause,
             status: None,
-            message: None,
+            details: None,
             retry_after: None,
             should_retry: None,
         }
@@ -169,14 +169,13 @@ impl Problem {
 
     pub(super) fn http(status: u16, body: &str, headers: &HeaderMap) -> Self {
         let parsed = serde_json::from_str::<Value>(body).ok();
-        let code = parsed.as_ref().and_then(|value| {
-            Self::code(
-                &[&value["response"]["error"], &value["error"], value],
-                Some(status),
-            )
-        });
+        let value = parsed.as_ref().unwrap_or(&Value::Null);
+        let fields = [&value["response"]["error"], &value["error"], value];
+        let code = Self::code(&fields, Some(status));
+        let diagnostic = body.trim();
         Self {
-            message: Some(body.trim().to_owned()).filter(|body| !body.is_empty()),
+            details: (!diagnostic.is_empty())
+                .then(|| ProviderDetails::new(&fields, diagnostic.to_owned())),
             retry_after: retry::retry_after(headers),
             should_retry: retry::should_retry(headers),
             ..Self::classify(Some(status), code, body)
@@ -211,7 +210,8 @@ impl Problem {
         let response = &value["response"];
         let fields = [&response["error"], &value["error"], response, value];
         let error = fields[..2].iter().find(|field| !field.is_null());
-        let diagnostic = Some(error.map_or(value, |error| *error).to_string());
+        let diagnostic = error.map_or(value, |error| *error).to_string();
+        let details = Some(ProviderDetails::new(&fields, diagnostic));
         let status = [
             "status",
             "status_code",
@@ -228,7 +228,7 @@ impl Problem {
         }) {
             return Self {
                 status,
-                message: diagnostic,
+                details,
                 ..Self::new(Cause::Overflow)
             };
         }
@@ -237,7 +237,7 @@ impl Problem {
             .find_map(|field| field["message"].as_str().or_else(|| field.as_str()))
             .unwrap_or_default();
         Self {
-            message: diagnostic,
+            details,
             retry_after: fields.into_iter().find_map(retry_after),
             ..Self::classify(status, Self::code(&fields, status), message)
         }
@@ -269,6 +269,24 @@ impl Problem {
             Some(value) => value,
             None => self.cause.transient(),
         }
+    }
+
+    pub(super) fn diagnostic(&mut self, api_key: Option<&str>) -> Option<String> {
+        let details = self.details.as_deref_mut()?;
+        if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+            for value in [
+                &mut details.error_type,
+                &mut details.code,
+                &mut details.message,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                *value = value.replace(key, "[REDACTED]");
+            }
+            details.diagnostic = details.diagnostic.replace(key, "[REDACTED]");
+        }
+        Some(std::mem::take(&mut details.diagnostic))
     }
 
     pub(super) fn failure(self, attempts: u32, elapsed: Duration) -> NanocodeError {
@@ -347,6 +365,45 @@ pub fn context_overflow(text: &str) -> bool {
             && lower.contains("exceed"))
 }
 
+#[derive(Clone)]
+struct ProviderDetails {
+    diagnostic: String,
+    error_type: Option<String>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl ProviderDetails {
+    fn new(fields: &[&Value], diagnostic: String) -> Box<Self> {
+        let field = |key: &str| {
+            fields.iter().find_map(|v| match &v[key] {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+        };
+        let message =
+            field("message").or_else(|| fields.iter().find_map(|v| v.as_str().map(str::to_owned)));
+        Box::new(Self {
+            error_type: field("type"),
+            code: field("code"),
+            message: message.or_else(|| {
+                fields
+                    .iter()
+                    .all(|v| v.is_null())
+                    .then(|| diagnostic.clone())
+            }),
+            diagnostic,
+        })
+    }
+}
+
+impl fmt::Debug for ProviderDetails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 #[derive(Debug)]
 pub struct ProviderFailure {
     problem: Problem,
@@ -355,6 +412,21 @@ pub struct ProviderFailure {
 }
 
 impl ProviderFailure {
+    #[must_use]
+    pub fn error_type(&self) -> Option<&str> {
+        self.problem.details.as_ref()?.error_type.as_deref()
+    }
+
+    #[must_use]
+    pub fn code(&self) -> Option<&str> {
+        self.problem.details.as_ref()?.code.as_deref()
+    }
+
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        self.problem.details.as_ref()?.message.as_deref()
+    }
+
     #[must_use]
     pub const fn cause(&self) -> Cause {
         self.problem.cause

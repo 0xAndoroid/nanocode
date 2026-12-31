@@ -1555,7 +1555,7 @@ mod tests {
                 Some(&host::PiEndpointConfig {
                     provider: Some("sparks".to_owned()),
                     base_url: None,
-                    provider_routing: None,
+                    ..Default::default()
                 }),
                 &[],
             )

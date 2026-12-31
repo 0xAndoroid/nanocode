@@ -465,12 +465,17 @@ fn reasoning_mode(model: &str, provider: ProviderKind, thinking: Thinking) -> &'
     }
 }
 
-fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) -> Value {
+fn run_started_payload(
+    model: &str,
+    provider: ProviderKind,
+    thinking: Thinking,
+    transport: &str,
+) -> Value {
     json!({
         "model": model,
         "reasoning_mode": reasoning_mode(model, provider, thinking),
         "effort": thinking.as_str(),
-        "transport": provider.transport_label(),
+        "transport": transport,
         "orchestration": FAMILY,
     })
 }
@@ -1354,6 +1359,20 @@ impl Inner {
         }
     }
 
+    fn transport_label(&self, provider: ProviderKind) -> &'static str {
+        if provider == ProviderKind::OpenAi
+            && self
+                .config
+                .openai
+                .as_ref()
+                .is_some_and(|endpoint| endpoint.wire == openai::OpenAiWire::ChatCompletions)
+        {
+            "openai_chat_completions_sse"
+        } else {
+            provider.transport_label()
+        }
+    }
+
     fn provider_kind(&self) -> ProviderKind {
         self.provider_for_model(self.model_name())
     }
@@ -2041,7 +2060,7 @@ impl Inner {
                     json!({
                         "status": "completed",
                         "model": self.model_name(),
-                        "transport": provider.transport_label(),
+                        "transport": self.transport_label(provider),
                         "orchestration": FAMILY,
                         "duration_ns": elapsed_ns,
                         "final_message": result.final_message,
@@ -2072,7 +2091,7 @@ impl Inner {
                         _ => "failed",
                     },
                     "model": self.model_name(),
-                    "transport": provider.transport_label(),
+                    "transport": self.transport_label(provider),
                     "orchestration": FAMILY,
                     "duration_ns": elapsed_ns,
                 });
@@ -2184,7 +2203,12 @@ impl Inner {
         emit_event(
             &events,
             AgentEventKind::RunStarted,
-            run_started_payload(self.model_name(), provider, self.thinking()),
+            run_started_payload(
+                self.model_name(),
+                provider,
+                self.thinking(),
+                self.transport_label(provider),
+            ),
         );
 
         if let Some(prompt_content) = prompt_content {
@@ -3109,7 +3133,7 @@ impl Inner {
             if prompt.cancel_on_admission {
                 let events = prompt.events;
                 let model = self.model_name().to_owned();
-                let transport = self.provider_kind().transport_label();
+                let transport = self.transport_label(self.provider_kind());
                 return Ok((
                     BackendTurn {
                         request_id: prompt.request_id,
@@ -4010,7 +4034,8 @@ mod tests {
         ];
         for (model, provider, expected_mode) in models {
             for (thinking, expected_effort) in levels {
-                let payload = run_started_payload(model, provider, thinking);
+                let payload =
+                    run_started_payload(model, provider, thinking, provider.transport_label());
                 assert_eq!(payload["model"], model);
                 assert_eq!(payload["effort"], expected_effort);
                 assert_eq!(payload["reasoning_mode"], expected_mode);

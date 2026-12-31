@@ -9,7 +9,7 @@ use std::{
 use nanocode::{
     CacheTtlOption, ModelSelection, ModelTransport, ServiceTier, Thinking,
     durability::SessionStore,
-    pi::{PiHarness, ProviderKind},
+    pi::{OpenAiWire, PiHarness, ProviderKind},
     tools::attachment::is_absolute_remote_workspace,
 };
 use nanocode_agent_host::GateLogs;
@@ -42,6 +42,7 @@ pub struct OpenOptions {
     pub cache_ttl: Option<CacheTtlOption>,
     pub provider: Option<String>,
     pub base_url: Option<String>,
+    pub openai_wire: OpenAiWire,
     pub provider_routing: Option<serde_json::Value>,
     pub auth_mode: Option<String>,
     pub account: Option<String>,
@@ -376,6 +377,9 @@ impl OpenOptions {
                 "a custom base URL requires the Pi harness and API key authentication".into(),
             );
         }
+        if self.openai_wire == OpenAiWire::ChatCompletions && !pi {
+            return Err("openai_wire requires the Pi harness".into());
+        }
         if self.provider_routing.is_some() && !pi {
             return Err("provider_routing requires the Pi harness".into());
         }
@@ -411,6 +415,7 @@ impl OpenOptions {
             let endpoint = PiEndpointConfig {
                 provider,
                 base_url: self.base_url.clone(),
+                openai_wire: self.openai_wire,
                 provider_routing: self.provider_routing.clone(),
             };
             clients.pi = Some(

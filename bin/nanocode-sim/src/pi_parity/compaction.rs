@@ -1,7 +1,7 @@
 use std::{cell::RefCell, sync::Arc};
 
 use nanocode::pi::{
-    DEFAULT_KEEP_RECENT_TOKENS, OpenAiEndpoint, Pi, PiBuilder, PiHarness,
+    DEFAULT_KEEP_RECENT_TOKENS, OpenAiEndpoint, OpenAiWire, Pi, PiBuilder, PiHarness,
     SUMMARIZATION_SYSTEM_PROMPT,
 };
 use nanocode_agent_core::events::AgentEventKind;
@@ -26,7 +26,15 @@ enum Case {
     RejectedSummary,
 }
 
-fn reply(text: &str, input: u64, output: u64, truncated: bool) -> String {
+fn reply(wire: OpenAiWire, text: &str, input: u64, output: u64, truncated: bool) -> String {
+    if wire == OpenAiWire::ChatCompletions {
+        let reason = if truncated { "length" } else { "stop" };
+        return super::chat::frame(
+            json!({"choices":[{"delta":{"content":text},"finish_reason":reason}]}),
+        ) + &super::chat::frame(
+            json!({"choices":[],"usage":{"prompt_tokens":input,"completion_tokens":output}}),
+        );
+    }
     let (event, status) = if truncated {
         ("response.incomplete", "incomplete")
     } else {
@@ -60,7 +68,10 @@ impl Sender for Script {
             .body
             .as_bytes()
             .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
-            .is_some_and(|body| body["input"][0]["content"] == SUMMARIZATION_SYSTEM_PROMPT);
+            .is_some_and(|body| {
+                body["input"][0]["content"] == SUMMARIZATION_SYSTEM_PROMPT
+                    || body["messages"][0]["content"] == SUMMARIZATION_SYSTEM_PROMPT
+            });
         if summary {
             self.summaries.send(request)
         } else {
@@ -69,7 +80,8 @@ impl Sender for Script {
     }
 }
 
-fn scripted(case: Case) -> Arc<Script> {
+fn scripted(case: Case, wire: OpenAiWire) -> Arc<Script> {
+    let reply = |text, input, output, truncated| reply(wire, text, input, output, truncated);
     let mut replies = vec![reply(FINAL, 20, 5, false), reply(FINAL, 25_000, 5, false)];
     if matches!(case, Case::Overflow) {
         replies.push(
@@ -86,15 +98,14 @@ fn scripted(case: Case) -> Arc<Script> {
     })
 }
 
-async fn run(seed: u64, clock: &Arc<Clock>, case: Case) -> Result<(), String> {
-    let sender = scripted(case);
+async fn run(seed: u64, clock: &Arc<Clock>, case: Case, wire: OpenAiWire) -> Result<(), String> {
+    let sender = scripted(case, wire);
     let harness = PiHarness::new()
         .openai(OpenAiEndpoint {
             base_url: "https://pi.invalid/v1".to_owned(),
             api_key: Some("test-key".to_owned()),
-            subscription: false,
-            model_prefix: None,
-            provider_routing: None,
+            wire,
+            ..Default::default()
         })
         .sender(sender.clone());
     let harness = if matches!(case, Case::Threshold) {
@@ -211,8 +222,10 @@ pub(super) fn check(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
     let task: Task<'_> = Box::pin(async {
         let mut failures = Vec::new();
         for case in [Case::Threshold, Case::Overflow, Case::RejectedSummary] {
-            if let Err(error) = run(seed, clock, case).await {
-                failures.push(error);
+            for wire in [OpenAiWire::Responses, OpenAiWire::ChatCompletions] {
+                if let Err(error) = run(seed, clock, case, wire).await {
+                    failures.push(format!("{wire:?}: {error}"));
+                }
             }
         }
         result.replace(Some(failures));
