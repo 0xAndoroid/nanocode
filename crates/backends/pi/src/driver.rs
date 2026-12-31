@@ -30,7 +30,7 @@ use nanocode_agent_core::{
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         CompactionContent, ContextBudget, LifecycleBackend, StagedToolDescription,
-        SteerReceiptStatus, TurnClose,
+        SteerReceiptStatus, TurnBoundary, TurnClose,
     },
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
@@ -602,6 +602,20 @@ struct ActiveTurn {
     key: u64,
     cancel: Arc<Signal>,
     progress: TurnProgress,
+    gated: Option<AgentEventPublisher>,
+}
+
+impl ActiveTurn {
+    fn cancel(&self) {
+        if let Some(gate) = self
+            .gated
+            .as_ref()
+            .and_then(AgentEventPublisher::attempt_gate)
+        {
+            gate.invalidate();
+        }
+        self.cancel.fire();
+    }
 }
 
 struct TurnEnd {
@@ -1582,6 +1596,9 @@ impl Inner {
         if result.is_err() {
             call.fail(false);
         }
+        if matches!(result, Err(NanocodeError::InvalidAttemptState { .. })) {
+            return result;
+        }
         let cache_retention = request.cache_retention;
         if (cache_retention != CacheRetention::None
             || crate::sim::mutated(crate::sim::Mutation::SummaryLogged))
@@ -2118,10 +2135,7 @@ impl Inner {
         self.mark_ending(None);
         self.write(move |writer| async move {
             let mut outcome = match writer.check_turn().and(outcome) {
-                Ok(end) => writer
-                    .finish(end.request_id, end.finished, end.outcome.is_ok())
-                    .await
-                    .and(end.outcome),
+                Ok(end) => writer.finish(end, &events).await,
                 Err(error) => Err(error),
             };
             if let Some(close) = close
@@ -2269,27 +2283,22 @@ impl Inner {
         let mut batched = false;
         let mut told = crate::sim::mutated(crate::sim::Mutation::TurnUnchecked);
 
+        let completed = |final_message, usage: &PiUsage| TurnResult {
+            request_id: prompt.request_id.clone(),
+            turn_id: Some(turn_id.clone()),
+            final_message,
+            usage: Some(usage.to_turn_usage(None)),
+            boundary: None,
+        };
         let outcome = 'turn: loop {
             if resuming_turn && let Some(text) = resumed_completed_text {
-                break Ok(TurnResult {
-                    request_id: prompt.request_id.clone(),
-                    turn_id: Some(turn_id.clone()),
-                    final_message: text,
-                    usage: Some(total_usage.to_turn_usage(None)),
-                    boundary: None,
-                });
+                break Ok(completed(text, &total_usage));
             }
             if cancel.is_fired() || self.life() != OPEN {
                 break Err(NanocodeError::TurnCancelled);
             }
             if std::mem::take(&mut batched) && self.ending_after_tools() {
-                break Ok(TurnResult {
-                    request_id: prompt.request_id.clone(),
-                    turn_id: Some(turn_id.clone()),
-                    final_message: String::new(),
-                    usage: Some(total_usage.to_turn_usage(None)),
-                    boundary: None,
-                });
+                break Ok(completed(String::new(), &total_usage));
             }
             if let Some(reason) = continuation.take() {
                 if output_limits > MAX_OUTPUT_CONTINUATIONS {
@@ -2476,6 +2485,15 @@ impl Inner {
                     round.accepted();
                     resp
                 }
+                Err(NanocodeError::InvalidAttemptState { .. })
+                    if events.attempt_gate().is_some_and(|gate| gate.interrupted())
+                        || cancel.is_fired() =>
+                {
+                    break Err(NanocodeError::TurnCancelled);
+                }
+                Err(NanocodeError::InvalidAttemptState { .. }) if events.attempt_finished() => {
+                    break Ok(completed(String::new(), &total_usage));
+                }
                 Err(error) => {
                     if auto_compact
                         && ProviderFailure::get(&error).is_some_and(ProviderFailure::overflow)
@@ -2625,14 +2643,7 @@ impl Inner {
                 } else if !ending && text.trim().is_empty() {
                     break Err(NanocodeError::InvalidRequest(EMPTY_RESPONSE.into()));
                 }
-                let turn_usage = total_usage.to_turn_usage(None);
-                break Ok(TurnResult {
-                    request_id: prompt.request_id.clone(),
-                    turn_id: Some(turn_id.clone()),
-                    final_message: text,
-                    usage: Some(turn_usage),
-                    boundary: None,
-                });
+                break Ok(completed(text, &total_usage));
             }
 
             output_limits = 0;
@@ -3175,6 +3186,7 @@ impl Inner {
             key: prompt.key.0,
             cancel: Arc::clone(&cancel),
             progress: TurnProgress::Running,
+            gated: prompt.events.attempt_gate().map(|_| prompt.events.clone()),
         };
         let request_id = prompt.request_id.clone();
         let fut = async move {
@@ -3368,6 +3380,10 @@ impl LifecycleBackend for Driver {
         caps
     }
 
+    fn supports_attempt_gate(&self) -> bool {
+        true
+    }
+
     fn persistence(&self) -> Option<Persistence> {
         self.inner
             .config
@@ -3533,7 +3549,7 @@ impl LifecycleBackend for Driver {
             if let Some(active) = (*inner.active.get()).as_ref()
                 && active.key == key.0
             {
-                active.cancel.fire();
+                active.cancel();
             }
             Ok(())
         })
@@ -3543,7 +3559,7 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             if let Some(active) = (*inner.active.get()).as_ref() {
-                active.cancel.fire();
+                active.cancel();
             }
             Ok(())
         })
@@ -3684,7 +3700,7 @@ impl LifecycleBackend for Driver {
                 inner.compactor.close()
             };
             if let Some(active) = (*inner.active.get()).as_ref() {
-                active.cancel.fire();
+                active.cancel();
             }
             if let Some(ticket) = ticket {
                 if crate::sim::mutated(crate::sim::Mutation::ShutdownHoldsWriter) {
