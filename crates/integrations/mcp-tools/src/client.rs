@@ -33,7 +33,10 @@ use super::embedded::{Connection, McpEmbeddedTransport};
 use super::pagination::{DEFAULT_MCP_PAGINATION_TIMEOUT, collect_paginated};
 #[cfg(not(target_family = "wasm"))]
 use super::stdio;
-use super::{McpCallError, McpServerError};
+use super::{
+    McpCallError, McpCallObserver, McpServerError,
+    observation::{Attempt, Call, unsent},
+};
 
 const MCP_CLIENT_NAME: &str = "nanocode-mcp-client";
 const MCP_USER_AGENT: &str = concat!("nanocode-mcp-client/", env!("CARGO_PKG_VERSION"));
@@ -71,6 +74,7 @@ pub(crate) type Client = Arc<ClientInner>;
 pub(crate) struct ClientInner {
     session: Session,
     oauth: Option<Arc<OAuthRuntime>>,
+    observer: Option<Arc<dyn McpCallObserver>>,
     payment: Option<Arc<dyn McpPaymentProvider>>,
     task_inline_wait: Option<std::time::Duration>,
     event_sink: Option<Arc<dyn McpEventSink>>,
@@ -103,27 +107,42 @@ impl ClientInner {
         self.session.server().and_then(|result| result.instructions)
     }
 
+    pub(super) async fn begin(
+        &self,
+        tool: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Attempt<'_>, McpCallError> {
+        Call::new(self.observer.as_deref(), timeout, timeout)
+            .begin(tool)
+            .await
+            .map_err(unsent)
+    }
+
     pub(crate) async fn call_tool_outcome(
         &self,
         params: CallToolParams,
+        timeout: std::time::Duration,
     ) -> Result<CallToolOutcome, McpCallError> {
-        let first = self.session.call_tool_outcome(&params).await;
-        self.finish_tool_call(params, first).await
+        let attempt = self.begin(&params.name, timeout).await?;
+        let call = attempt.call;
+        let first = attempt
+            .send(&self.session, self.session.call_tool_outcome(&params))
+            .await;
+        self.finish_tool_call(params, first, call).await
     }
 
     pub(super) async fn finish_tool_call(
         &self,
         params: CallToolParams,
-        first: Result<CallToolOutcome, SessionError>,
+        first: Result<CallToolOutcome, McpCallError>,
+        call: Call<'_>,
     ) -> Result<CallToolOutcome, McpCallError> {
-        if matches!(first, Ok(CallToolOutcome::Task(_))) {
-            return first.map_err(McpCallError::Session);
-        }
-        let first = first.map(|outcome| match outcome {
-            CallToolOutcome::Complete(result) => result,
-            CallToolOutcome::Task(_) => unreachable!(),
-        });
-        self.finish_payment_flow(params, first)
+        let first = match first {
+            Ok(CallToolOutcome::Task(task)) => return Ok(CallToolOutcome::Task(task)),
+            Ok(CallToolOutcome::Complete(result)) => Ok(result),
+            Err(error) => Err(error),
+        };
+        self.finish_payment_flow(params, first, call)
             .await
             .map(CallToolOutcome::Complete)
     }
@@ -131,75 +150,84 @@ impl ClientInner {
     pub(crate) async fn call_tool(
         &self,
         params: CallToolParams,
+        attempt: Attempt<'_>,
     ) -> Result<CallToolResult, McpCallError> {
-        let first = self.session.call_tool(&params).await;
-        self.finish_payment_flow(params, first).await
+        let call = attempt.call;
+        let first = attempt
+            .send(&self.session, self.session.call_tool(&params))
+            .await;
+        self.finish_payment_flow(params, first, call).await
     }
 
     async fn finish_payment_flow(
         &self,
         params: CallToolParams,
-        first: Result<CallToolResult, SessionError>,
+        first: Result<CallToolResult, McpCallError>,
+        call: Call<'_>,
     ) -> Result<CallToolResult, McpCallError> {
-        let (payment_required, payment) = match (&first, &self.payment) {
-            (Err(SessionError::Rpc(error)), Some(payment))
-                if error.code == MCP_PAYMENT_REQUIRED_CODE =>
+        let Some(payment) = &self.payment else {
+            return first;
+        };
+        let required = match &first {
+            Err(McpCallError::Session(SessionError::Rpc(error)))
+                if error.code == MCP_PAYMENT_REQUIRED_CODE
+                    && !matches!(error.status(), Some(500..=599)) =>
             {
-                let Some(data) = error.data.as_ref() else {
-                    return first.map_err(McpCallError::Session);
-                };
-                (data, payment)
+                error.data.as_ref()
             }
-            (Ok(result), Some(payment)) => {
-                let Some(data) = payment_required_result(result) else {
-                    return first.map_err(McpCallError::Session);
-                };
-                (data, payment)
-            }
-            _ => return first.map_err(McpCallError::Session),
+            Ok(result) => payment_required_result(result),
+            _ => None,
+        };
+        let Some(required) = required else {
+            return first;
         };
         let management = ToolManagement {
             session: &self.session,
             params: params.clone(),
+            call,
         };
-        let Some(pending) = payment
-            .prepare_with_management(payment_required, &management)
-            .await
+        let Some(mut pending) = call
+            .timed(payment.prepare_with_management(required, &management))
+            .await?
             .map_err(McpCallError::Payment)?
         else {
-            return first.map_err(McpCallError::Session);
+            return first;
         };
-
         let mut paid = params;
         paid.insert_meta(MCP_CREDENTIAL_META_KEY, pending.credential().clone());
-        match self.session.call_tool(&paid).await {
-            Ok(result) if payment_required_result(&result).is_some() => {
+        let attempt = match call.begin(&paid.name).await {
+            Ok(attempt) => attempt,
+            Err(error) => {
                 pending.rollback().await.map_err(McpCallError::Payment)?;
-                Ok(result)
+                return Err(McpCallError::Payment(error));
             }
-            Ok(result) => {
-                let mut pending = pending;
-                match result
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get(MCP_RECEIPT_META_KEY))
-                {
-                    Some(receipt) => pending.receipt(receipt),
-                    None if result.is_error() => {
-                        pending.rollback().await.map_err(McpCallError::Payment)?;
-                        return Ok(result);
-                    }
-                    None => {}
+        };
+        let result = attempt
+            .send(&self.session, self.session.call_tool(&paid))
+            .await;
+        let settle = match &result {
+            Ok(result) if payment_required_result(result).is_some() => pending.rollback(),
+            Ok(result) => match result
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(MCP_RECEIPT_META_KEY))
+            {
+                Some(receipt) => {
+                    pending.receipt(receipt);
+                    pending.commit()
                 }
-                pending.commit().await.map_err(McpCallError::Payment)?;
-                Ok(result)
+                None if result.is_error() => pending.rollback(),
+                None => pending.commit(),
+            },
+            Err(McpCallError::Session(SessionError::Rpc(error)))
+                if !matches!(error.status(), Some(500..=599)) =>
+            {
+                pending.rollback()
             }
-            Err(error @ SessionError::Rpc(_)) => {
-                pending.rollback().await.map_err(McpCallError::Payment)?;
-                Err(McpCallError::Session(error))
-            }
-            Err(error) => Err(McpCallError::Session(error)),
-        }
+            Err(_) => return result,
+        };
+        call.timed(settle).await?.map_err(McpCallError::Payment)?;
+        result
     }
 
     async fn list_all_tools(
@@ -303,6 +331,7 @@ fn payment_required_result(result: &CallToolResult) -> Option<&Value> {
 }
 
 struct ToolManagement<'a> {
+    call: Call<'a>,
     session: &'a Session,
     params: CallToolParams,
 }
@@ -320,9 +349,9 @@ impl McpPaymentManagement for ToolManagement<'_> {
             let output: Result<Option<Value>, String> = {
                 let mut params = self.params.clone();
                 params.insert_meta(MCP_CREDENTIAL_META_KEY, credential);
-                let result = self
-                    .session
-                    .call_tool(&params)
+                let attempt = self.call.start(&params.name).await?;
+                let result = attempt
+                    .complete(self.session, self.session.call_tool(&params).await)
                     .await
                     .map_err(|error| error.to_string())?;
                 if payment_required_result(&result).is_some() {
@@ -864,6 +893,7 @@ async fn finish_startup(
     let client = Arc::new(ClientInner {
         session,
         oauth,
+        observer: server.call_observer.clone(),
         payment: server.payment.clone(),
         task_inline_wait: server.task_inline_wait,
         event_sink: server.event_sink.clone(),

@@ -182,27 +182,33 @@ impl McpHandle {
         }
         entry.client.refresh_oauth().await?;
 
+        let attempt = entry
+            .client
+            .begin(&params.name, entry.timeout)
+            .await
+            .map_err(|error| error.to_string())?;
         let current = self
             .state
             .ready_entry(name)
             .await
-            .filter(|current| current.tool_exposure.is_deferred())
-            .ok_or_else(|| format!("MCP tool is unavailable: {name}"))?;
-        if !std::sync::Arc::ptr_eq(&current.client, &entry.client)
-            || definition(&current) != definition(&entry)
-        {
+            .filter(|current| current.tool_exposure.is_deferred());
+        if !current.is_some_and(|current| {
+            std::sync::Arc::ptr_eq(&current.client, &entry.client)
+                && definition(&current) == definition(&entry)
+        }) {
+            attempt.end(super::McpCallResponse::Local).await;
             return Err(format!(
                 "MCP tool {name} changed since admission; rediscover before executing"
             ));
         }
-        let result = nanocode_platform::timeout(entry.timeout, entry.client.call_tool(params))
-            .await
-            .map_err(|_| {
-                format!(
+        let result = entry.client.call_tool(params, attempt).await.map_err(
+            |error| match error {
+                super::McpCallError::Timeout(_) => format!(
                     "MCP tool {name} timed out; outcome may be unknown, do not retry automatically"
-                )
-            })?
-            .map_err(|error| error.to_string())?;
+                ),
+                _ => error.to_string(),
+            },
+        )?;
         serde_json::to_value(result).map_err(|e| e.to_string())
     }
 

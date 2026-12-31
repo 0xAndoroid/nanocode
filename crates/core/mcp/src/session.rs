@@ -3,7 +3,7 @@ use std::{
     fmt,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -69,11 +69,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportErrorKind {
+    Transport,
+    Local,
+    Timeout,
+    Cancelled,
+    InvalidResponse,
+    HttpStatus(u16),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportError {
     message: String,
     unsent: bool,
-    status: Option<u16>,
+    kind: TransportErrorKind,
     retry_after: Option<Duration>,
 }
 
@@ -83,7 +93,7 @@ impl TransportError {
         Self {
             message: message.into(),
             unsent: false,
-            status: None,
+            kind: TransportErrorKind::Transport,
             retry_after: None,
         }
     }
@@ -92,6 +102,7 @@ impl TransportError {
     pub fn unsent(message: impl Into<String>) -> Self {
         Self {
             unsent: true,
+            kind: TransportErrorKind::Local,
             ..Self::new(message)
         }
     }
@@ -99,7 +110,7 @@ impl TransportError {
     #[must_use]
     pub fn with_status(message: impl Into<String>, status: u16) -> Self {
         Self {
-            status: Some(status),
+            kind: TransportErrorKind::HttpStatus(status),
             ..Self::new(message)
         }
     }
@@ -122,7 +133,21 @@ impl TransportError {
 
     #[must_use]
     pub const fn status(&self) -> Option<u16> {
-        self.status
+        match self.kind {
+            TransportErrorKind::HttpStatus(status) => Some(status),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> TransportErrorKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn with_kind(mut self, kind: TransportErrorKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     #[must_use]
@@ -232,6 +257,13 @@ impl Drop for StreamHandle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseOrigin {
+    Client,
+    Transport,
+    Retired,
+}
+
 struct Shared {
     outbound: unbounded::Sender<Message>,
     next_id: AtomicU32,
@@ -240,8 +272,7 @@ struct Shared {
     streams: Swap<Streams>,
     event_headers: nanocode_sync::AtomMap<String, Arc<crate::events::HeaderPaths>>,
     listeners: Swap<Listeners>,
-    closed: AtomicBool,
-    retired: AtomicBool,
+    closed: OnceLock<CloseOrigin>,
     cause: OnceLock<String>,
     server: SwapOption<Negotiated>,
     observation: SwapOption<Observation>,
@@ -303,11 +334,11 @@ impl Shared {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.get().is_some()
     }
 
-    fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+    fn close(&self, origin: CloseOrigin) {
+        let _ = self.closed.set(origin);
         let pending = self.pending.swap(Arc::default());
         for slot in pending.values() {
             if let Some(reply) = slot.take() {
@@ -372,8 +403,7 @@ impl Session {
             streams: Swap::default(),
             event_headers: nanocode_sync::AtomMap::new(),
             listeners: Swap::default(),
-            closed: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
+            closed: OnceLock::new(),
             cause: OnceLock::new(),
             server: SwapOption::empty(),
             observation: SwapOption::from_pointee(observer.map(|observer| Observation {
@@ -400,7 +430,12 @@ impl Session {
     }
 
     pub fn close(&self) {
-        self.shared.close();
+        self.shared.close(CloseOrigin::Client);
+    }
+
+    #[must_use]
+    pub fn closed_by_client(&self) -> bool {
+        self.shared.closed.get() == Some(&CloseOrigin::Client)
     }
 
     #[must_use]
@@ -410,7 +445,7 @@ impl Session {
 
     #[must_use]
     pub fn is_retired(&self) -> bool {
-        self.shared.retired.load(Ordering::Acquire)
+        self.shared.closed.get() == Some(&CloseOrigin::Retired)
     }
 
     #[must_use]
@@ -908,7 +943,7 @@ impl Inbound {
 
     pub fn close(&self) {
         if let Some(shared) = self.shared.upgrade() {
-            shared.close();
+            shared.close(CloseOrigin::Transport);
         }
     }
 
@@ -970,7 +1005,7 @@ impl Inbound {
     pub fn close_because(&self, cause: impl Into<String>) {
         if let Some(shared) = self.shared.upgrade() {
             let _ = shared.cause.set(cause.into());
-            shared.close();
+            shared.close(CloseOrigin::Transport);
         }
     }
 
@@ -981,8 +1016,7 @@ impl Inbound {
             let cause = cause.into();
             // Flags before any completion: a caller woken by its request reads them to decide
             // whether to replace the connection.
-            shared.retired.store(true, Ordering::Release);
-            shared.closed.store(true, Ordering::Release);
+            let _ = shared.closed.set(CloseOrigin::Retired);
             let _ = shared.cause.set(cause.clone());
             if let Some(id) = unsent {
                 complete(
@@ -991,7 +1025,7 @@ impl Inbound {
                     Err(Error::Transport(TransportError::unsent(cause))),
                 );
             }
-            shared.close();
+            shared.close(CloseOrigin::Retired);
         }
     }
 
@@ -1087,7 +1121,7 @@ fn dispatch_notification(shared: &Shared, method: String, params: Option<Value>)
         let _ = shared
             .cause
             .set("missing or invalid MCP event subscriptionId".to_owned());
-        shared.close();
+        shared.close(CloseOrigin::Transport);
         return;
     }
     let notification = ServerNotification { method, params };

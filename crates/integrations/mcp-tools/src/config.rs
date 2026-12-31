@@ -61,6 +61,7 @@ pub struct McpServer {
     pub(crate) events: bool,
     pub(crate) event_sink: Option<Arc<dyn McpEventSink>>,
     pub(crate) state_store: Option<Arc<dyn McpStateStore>>,
+    pub(crate) call_observer: Option<Arc<dyn super::McpCallObserver>>,
     pub(crate) notifications: Option<Arc<dyn McpNotificationObserver>>,
     pub(crate) secrets: Vec<(SecretUse, String)>,
     pub(crate) environment: StdioEnvironment,
@@ -195,6 +196,7 @@ impl McpServer {
             events: false,
             event_sink: None,
             state_store: None,
+            call_observer: None,
             notifications: None,
             secrets: Vec::new(),
             environment: StdioEnvironment::Inherited,
@@ -353,6 +355,12 @@ impl McpServer {
                 .as_ref()
                 .map(|observer| observer.opened()),
         )
+    }
+
+    #[must_use]
+    pub fn call_observer(mut self, observer: Arc<dyn super::McpCallObserver>) -> Self {
+        self.call_observer = Some(observer);
+        self
     }
 
     #[must_use]

@@ -22,6 +22,7 @@ mod dispatch;
 pub mod embedded;
 #[cfg(not(target_family = "wasm"))]
 mod native;
+mod observation;
 mod pagination;
 mod search;
 #[cfg(not(target_family = "wasm"))]
@@ -68,6 +69,7 @@ pub use nanocode_mcp::{NotificationObserver, ServerNotification};
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_mcp_http::oauth::{McpOAuthCredentials, McpOAuthRefreshGuard, McpOAuthStore};
 pub use nanocode_mcp_http::streamable_http::{BearerConnection, BearerError, BearerSource};
+pub use observation::{McpCallObservation, McpCallObserver, McpCallResponse};
 
 #[cfg(not(target_family = "wasm"))]
 pub type McpFuture<'a, T> = nanocode_sync::future::BoxFuture<'a, T>;
@@ -234,6 +236,21 @@ pub enum McpCallEffect {
 }
 
 impl McpCallError {
+    fn preserve_rpc(&self, mut output: ToolOutput) -> ToolOutput {
+        let Self::Session(nanocode_mcp::Error::Rpc(error)) = self else {
+            return output;
+        };
+        let mut envelope = match output.take_structured_result() {
+            Value::Object(fields) => Value::Object(fields),
+            message => json!({ "message": message }),
+        };
+        envelope["error"] = json!(error);
+        if let Some(status) = error.status() {
+            envelope["http_status"] = json!(status);
+        }
+        output.with_structured_result(envelope)
+    }
+
     #[must_use]
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -246,6 +263,11 @@ impl McpCallError {
     #[must_use]
     pub fn effect(&self) -> McpCallEffect {
         match self {
+            Self::Session(nanocode_mcp::Error::Rpc(error))
+                if matches!(error.status(), Some(500..=599)) =>
+            {
+                McpCallEffect::Unknown
+            }
             Self::Session(nanocode_mcp::Error::Rpc(error))
                 if error.status().is_some()
                     || matches!(
@@ -472,9 +494,8 @@ impl PreparedMcpTool {
                 .map_err(McpCallError::Auth)?;
             let params =
                 CallToolParams::new(self.entry.remote_name.clone()).with_arguments(arguments);
-            nanocode_platform::timeout(self.timeout, self.entry.client.call_tool(params))
-                .await
-                .map_err(|_| McpCallError::Timeout(self.timeout))?
+            let attempt = self.entry.client.begin(&params.name, self.timeout).await?;
+            self.entry.client.call_tool(params, attempt).await
         })
     }
 
@@ -490,9 +511,10 @@ impl PreparedMcpTool {
                 .map_err(McpCallError::Auth)?;
             let params =
                 CallToolParams::new(self.entry.remote_name.clone()).with_arguments(arguments);
-            nanocode_platform::timeout(self.timeout, self.entry.client.call_tool_outcome(params))
+            self.entry
+                .client
+                .call_tool_outcome(params, self.timeout)
                 .await
-                .map_err(|_| McpCallError::Timeout(self.timeout))?
         })
     }
 
@@ -1464,33 +1486,26 @@ async fn call_mcp_entry_outcome(
             entry.server_name, entry.remote_name
         )));
     }
-    let result = match nanocode_platform::timeout(
-        timeout,
-        entry
-            .client
-            .call_tool_outcome(params)
-            .instrument(span.clone()),
-    )
-    .await
+    let result = match entry
+        .client
+        .call_tool_outcome(params, timeout)
+        .instrument(span.clone())
+        .await
     {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => {
-            span.record("status", "failed");
+        Ok(result) => result,
+        Err(error) => {
+            let status = if matches!(error, McpCallError::Timeout(_)) {
+                "timeout"
+            } else {
+                "failed"
+            };
+            span.record("status", status);
             span.record("otel.status_code", "ERROR");
-            return Err(ToolOutput::error(format!(
+            let output = ToolOutput::error(format!(
                 "MCP tool {}/{} failed: {error}",
                 entry.server_name, entry.remote_name
-            )));
-        }
-        Err(_) => {
-            span.record("status", "timeout");
-            span.record("otel.status_code", "ERROR");
-            return Err(ToolOutput::error(format!(
-                "MCP tool {}/{} {}",
-                entry.server_name,
-                entry.remote_name,
-                McpCallError::Timeout(timeout)
-            )));
+            ));
+            return Err(error.preserve_rpc(output));
         }
     };
     let success = match &result {

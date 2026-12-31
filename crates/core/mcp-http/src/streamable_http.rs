@@ -7,6 +7,7 @@ use nanocode_http::types::{
 };
 use nanocode_mcp::{
     Error as SessionError, Inbound, Message, Outgoing, RequestId, TransportError,
+    TransportErrorKind,
     protocol::{
         CANCELLED, EVENTS_STREAM, INITIALIZE, INITIALIZED, PROTOCOL_VERSION_META_KEY,
         STATELESS_PROTOCOL_VERSION, SUBSCRIPTION_ID_META_KEY,
@@ -118,6 +119,7 @@ fn exceeded(limit: usize) -> TransportError {
     TransportError::new(format!(
         "MCP response exceeded its max_response_bytes of {limit} bytes; its outcome is unknown"
     ))
+    .with_kind(TransportErrorKind::Local)
 }
 
 #[derive(Clone, Default)]
@@ -464,19 +466,33 @@ pub(crate) fn is_mime(content_type: Option<&str>, mime: &str) -> bool {
 #[cfg(not(target_family = "wasm"))]
 fn client_error(error: &nanocode_http::Error) -> TransportError {
     let message = format!("Client error: {}", crate::error_chain(error));
-    if error.is_connect() || error.is_builder() {
+    let failure = if error.is_builder() {
         TransportError::unsent(message)
+    } else if error.is_connect() {
+        TransportError::unsent(message).with_kind(TransportErrorKind::Transport)
     } else {
         TransportError::new(message)
+    };
+    if error.is_timeout() {
+        failure.with_kind(TransportErrorKind::Timeout)
+    } else {
+        failure
     }
 }
 
 fn sender_error(error: &nanocode_http::layer::Error) -> TransportError {
     let message = format!("Client error: {}", error.detail());
-    if error.is_unsent() {
+    let failure = if error.is_unsent() {
         TransportError::unsent(message)
     } else {
         TransportError::new(message)
+    };
+    if error.is_interrupted() {
+        failure.with_kind(TransportErrorKind::Cancelled)
+    } else if error.is_timeout() {
+        failure.with_kind(TransportErrorKind::Timeout)
+    } else {
+        failure
     }
 }
 
@@ -511,7 +527,8 @@ impl Reply {
                 Ok(Some(chunk)) => Some((Ok(chunk.to_vec()), response)),
                 Ok(None) => None,
                 Err(error) => Some((
-                    Err(nanocode_http::layer::Error::new(crate::error_chain(&error))),
+                    Err(nanocode_http::layer::Error::new(crate::error_chain(&error))
+                        .timeout(error.is_timeout())),
                     response,
                 )),
             }
@@ -936,9 +953,14 @@ impl Shared {
                 .text(self.options.max_response_bytes)
                 .await
                 .unwrap_or_else(|error| format!("<failed to read response body: {error}>"));
-            if !status.is_server_error() && is_mime(content_type.as_deref(), JSON_MIME_TYPE) {
+            let tool_call = message.method() == Some(nanocode_mcp::protocol::TOOLS_CALL);
+            if (!status.is_server_error() || tool_call)
+                && is_mime(content_type.as_deref(), JSON_MIME_TYPE)
+            {
                 match Message::from_slice(body.as_bytes()) {
-                    Ok(Message::Error { id, error }) => {
+                    Ok(Message::Error { id, error })
+                        if !tool_call || id.is_none() || id.as_ref() == message.request_id() =>
+                    {
                         let error = Message::Error {
                             id,
                             error: error
@@ -979,18 +1001,20 @@ impl Shared {
                                 .response_id()
                                 .is_some_and(|id| Some(id) != message.request_id())) =>
                 {
-                    Err(PostError::Failed(TransportError::new(
-                        "unmatched modern MCP response",
-                    )))
+                    Err(PostError::Failed(
+                        TransportError::new("unmatched modern MCP response")
+                            .with_kind(TransportErrorKind::InvalidResponse),
+                    ))
                 }
                 Ok(reply) => {
                     self.inbound
                         .deliver(with_request_id(reply, message.request_id()));
                     Ok(())
                 }
-                Err(error) if message.is_request() => Err(PostError::Failed(TransportError::new(
-                    format!("Deserialize error: {error}"),
-                ))),
+                Err(error) if message.is_request() => Err(PostError::Failed(
+                    TransportError::new(format!("Deserialize error: {error}"))
+                        .with_kind(TransportErrorKind::InvalidResponse),
+                )),
                 Err(error) => {
                     nanocode_trace::warn!(
                         "could not parse JSON response as a JSON-RPC message, treating as accepted: {error}"
@@ -1000,9 +1024,10 @@ impl Shared {
             };
         }
         nanocode_trace::error!("unexpected content type: {content_type:?}");
-        Err(PostError::Failed(TransportError::new(format!(
-            "Unexpected content type: {content_type:?}"
-        ))))
+        Err(PostError::Failed(
+            TransportError::new(format!("Unexpected content type: {content_type:?}"))
+                .with_kind(TransportErrorKind::InvalidResponse),
+        ))
     }
 
     async fn follow_response_stream(

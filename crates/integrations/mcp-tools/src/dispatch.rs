@@ -30,6 +30,7 @@ use super::{
     client::{self, Client, ToolListing},
     config::{McpSecrets, McpServer, McpToolExposure, McpTransport, StdioEnvironment},
     handle_mcp_task,
+    observation::{Attempt, Call},
     pagination::CatalogPass,
     result_output, tools_list_entry,
 };
@@ -1133,6 +1134,15 @@ impl Dispatch {
                     "MCP tool `{tool}` timed out before dispatch; the call was not sent"
                 ));
             }
+            let call = Call::new(
+                server.config.call_observer.as_deref(),
+                remaining,
+                entry.timeout,
+            );
+            let attempt = match call.begin(&entry.remote_name).await {
+                Ok(attempt) => attempt,
+                Err(error) => return ToolOutput::error(error),
+            };
             let admit = || {
                 if self.shared.state.read(|state| {
                     state.owns(&server.name, &running.connection)
@@ -1145,7 +1155,7 @@ impl Dispatch {
                     Err(AdmissionError::Changed)
                 }
             };
-            let error = match invoke(&entry, &arguments, remaining, admit).await {
+            let error = match invoke(&entry, &arguments, attempt, admit).await {
                 Ok(None) => {
                     if running.fresh() || budget.remaining().is_zero() {
                         return ToolOutput::error(format!(
@@ -1172,7 +1182,7 @@ impl Dispatch {
                 .close_cause()
                 .map_or_else(|| error.to_string(), str::to_owned);
             let name = &server.name;
-            return match error.effect() {
+            let output = match error.effect() {
                 McpCallEffect::Unsent if !resent => {
                     held = Some(Arc::clone(&running));
                     resent = true;
@@ -1188,7 +1198,7 @@ impl Dispatch {
                 McpCallEffect::Unauthorized => ToolOutput::error(format!(
                     "MCP server `{name}` rejected the credentials for `{tool}`: {error}"
                 )),
-                McpCallEffect::Unknown => ToolOutput::outcome_unknown(match error {
+                McpCallEffect::Unknown => ToolOutput::outcome_unknown(match &error {
                     McpCallError::Timeout(limit) => format!(
                         "MCP server `{name}` did not answer `{tool}` within {:.1} seconds; cancellation was sent and the outcome is unknown, so it was not retried",
                         limit.as_secs_f64()
@@ -1198,6 +1208,7 @@ impl Dispatch {
                     ),
                 }),
             };
+            return error.preserve_rpc(output);
         }
     }
 
@@ -1316,7 +1327,7 @@ impl From<nanocode_mcp::Error> for AdmissionError {
 async fn invoke(
     entry: &ToolEntry,
     arguments: &JsonObject,
-    remaining: Duration,
+    attempt: Attempt<'_>,
     admit: impl FnOnce() -> Result<(), AdmissionError>,
 ) -> Result<Option<CallToolOutcome>, McpCallError> {
     let span = info_span!(
@@ -1326,30 +1337,33 @@ async fn invoke(
         mcp.server = %entry.server_name,
         mcp.tool = %entry.remote_name,
     );
-    let call = async {
-        let mut params =
-            CallToolParams::new(entry.remote_name.clone()).with_arguments(arguments.clone());
-        if entry.client.session().supports_tasks() {
-            params.insert_meta(
-                CLIENT_CAPABILITIES_META_KEY,
-                json!({ "extensions": { TASKS_EXTENSION: {} } }),
-            );
-        }
-        let first = match entry
-            .client
-            .session()
-            .call_tool_outcome_if(&params, admit)
-            .await
-        {
-            Ok(outcome) => Ok(outcome),
+    let session = entry.client.session();
+    let mut params =
+        CallToolParams::new(entry.remote_name.clone()).with_arguments(arguments.clone());
+    if session.supports_tasks() {
+        params.insert_meta(
+            CLIENT_CAPABILITIES_META_KEY,
+            json!({ "extensions": { TASKS_EXTENSION: {} } }),
+        );
+    }
+    let request = async {
+        match session.call_tool_outcome_if(&params, admit).await {
+            Ok(outcome) => Ok(Some(outcome)),
             Err(AdmissionError::Session(error)) => Err(error),
-            Err(AdmissionError::Changed) => return Ok(None),
-        };
-        entry.client.finish_tool_call(params, first).await.map(Some)
+            Err(AdmissionError::Changed) => Ok(None),
+        }
     };
-    nanocode_platform::timeout(remaining, call.instrument(span))
+    let call = attempt.call;
+    let first = match attempt.send(session, request.instrument(span)).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(outcome)) => Ok(outcome),
+        Err(error) => Err(error),
+    };
+    entry
+        .client
+        .finish_tool_call(params, first, call)
         .await
-        .map_err(|_| McpCallError::Timeout(entry.timeout))?
+        .map(Some)
 }
 
 fn withheld(name: &str, reason: &str) -> String {

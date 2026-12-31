@@ -29,8 +29,8 @@ pub use protocol::{
 };
 pub use session::{
     Error, Inbound, NotificationObserver, Outgoing, ServerNotification, Session, StreamFrame,
-    StreamHandle, TransportError, decode_event_stream_message, decode_subscription_acknowledged,
-    decode_task_notification,
+    StreamHandle, TransportError, TransportErrorKind, decode_event_stream_message,
+    decode_subscription_acknowledged, decode_task_notification,
 };
 pub use tasks::{
     CallToolOutcome, CancelTaskParams, DEFAULT_POLL_INTERVAL_MS, DetailedTask, GetTaskParams,
