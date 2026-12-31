@@ -1283,7 +1283,7 @@ impl Dispatch {
                 .close_cause()
                 .map_or_else(|| error.to_string(), str::to_owned);
             let name = &server.name;
-            let output = match error.effect() {
+            return match error.effect() {
                 McpCallEffect::Unsent if !resent => {
                     held = Some(Arc::clone(&running));
                     resent = true;
@@ -1299,7 +1299,7 @@ impl Dispatch {
                 McpCallEffect::Unauthorized => ToolOutput::error(format!(
                     "MCP server `{name}` rejected the credentials for `{tool}`: {error}"
                 )),
-                McpCallEffect::Unknown => ToolOutput::outcome_unknown(match &error {
+                McpCallEffect::Unknown => ToolOutput::outcome_unknown(match error {
                     McpCallError::Timeout(limit) => format!(
                         "MCP server `{name}` did not answer `{tool}` within {:.1} seconds; cancellation was sent and the outcome is unknown, so it was not retried",
                         limit.as_secs_f64()
@@ -1309,7 +1309,6 @@ impl Dispatch {
                     ),
                 }),
             };
-            return error.preserve_rpc(output);
         }
     }
 

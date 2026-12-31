@@ -239,21 +239,6 @@ pub enum McpCallEffect {
 }
 
 impl McpCallError {
-    fn preserve_rpc(&self, mut output: ToolOutput) -> ToolOutput {
-        let Self::Session(nanocode_mcp::Error::Rpc(error)) = self else {
-            return output;
-        };
-        let mut envelope = match output.take_structured_result() {
-            Value::Object(fields) => Value::Object(fields),
-            message => json!({ "message": message }),
-        };
-        envelope["error"] = json!(error);
-        if let Some(status) = error.status() {
-            envelope["http_status"] = json!(status);
-        }
-        output.with_structured_result(envelope)
-    }
-
     #[must_use]
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -1504,11 +1489,10 @@ async fn call_mcp_entry_outcome(
             };
             span.record("status", status);
             span.record("otel.status_code", "ERROR");
-            let output = ToolOutput::error(format!(
+            return Err(ToolOutput::error(format!(
                 "MCP tool {}/{} failed: {error}",
                 entry.server_name, entry.remote_name
-            ));
-            return Err(error.preserve_rpc(output));
+            )));
         }
     };
     let success = match &result {

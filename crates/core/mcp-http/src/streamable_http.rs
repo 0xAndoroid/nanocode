@@ -688,10 +688,7 @@ impl Shared {
         if status == StatusCode::NOT_FOUND && state.is_some_and(|state| state.id.is_some()) {
             return Err(PostError::SessionExpired);
         }
-        if source
-            && !status.is_success()
-            && (status != StatusCode::BAD_REQUEST || modern_request(message).is_none())
-        {
+        if source && !status.is_success() {
             let message = match status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                     "authorization refused; login required".to_owned()
