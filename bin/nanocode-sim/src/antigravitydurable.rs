@@ -178,7 +178,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 96] = [
+    const ALL: &'static [Self] = &[
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -280,7 +280,8 @@ impl AntigravityMutation {
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|mutation| mutation.name() == name)
     }
 
