@@ -482,11 +482,11 @@ class _NanocodeTools:
             return self._rpc({"op": "list"}).get("tools", [])
         return self._answer(f"list({server!r})", self._rpc({"op": "list", "server": server}))
 
-    def search(self, query, /, server=None, limit=None):
+    def search(self, query, server=None, limit=None):
         payload = {"op": "search", "query": query, "server": server, "limit": limit}
         return self._answer("search", self._rpc(payload))
 
-    def describe(self, name, /):
+    def describe(self, name):
         return self._answer(name, self._rpc({"op": "describe", "tool": name}))
 
     def call(self, name, /, *args, **kwargs):
@@ -1924,7 +1924,7 @@ for name, failure in [('mcp__alpha__fail', 'failed'), ('mcp__', 'failed'), ('mcp
 print(json.dumps({
     'listed': [entry['name'] for entry in tools.list()],
     'called': tools.mcp__alpha__echo(text='hi', hand='argument'),
-    'searched': tools.search('echo', server='alpha', limit=3),
+    'searched': tools.search(query='echo', server='alpha', limit=3),
     'per_server': tools.list(server='alpha'),
     'doc': 'Echo the given text back' in doc and '\"text\"' in doc,
     'native': tools.echo_text(text='still-native'),
