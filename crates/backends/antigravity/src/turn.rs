@@ -1568,6 +1568,9 @@ impl Inner {
             (replayed, binds)
         };
         self.bind_steers(turn, &binds, index).await?;
+        if !crate::sim::mutated(crate::sim::Mutation::RunSteeredEarly) {
+            Self::report_steers(turn, &binds);
+        }
         let call_index = state.calls;
         let recorded =
             !matches!(replayed, Replayed::None) && self.recorded(&turn.id, index).await?;

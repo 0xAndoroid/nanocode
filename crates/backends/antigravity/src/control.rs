@@ -1163,17 +1163,9 @@ impl Inner {
             if let Some(index) = steer.index {
                 state.progress.steers.push((index, call));
             }
-            let steered = turn.steered.fetch_add(1, Ordering::SeqCst) + 1;
-            let mut data = json!({
-                "steer_index": steer.index.unwrap_or(steered),
-                "instruction_bytes": steer.prompt.text_bytes(),
-            });
-            if let Some(id) = &steer.id {
-                data["message_id"] = json!(id);
-            }
-            if !crate::sim::mutated(crate::sim::Mutation::RunSteeredMissing) {
-                emit(&turn.events, AgentEventKind::RunSteered, data);
-            }
+        }
+        if crate::sim::mutated(crate::sim::Mutation::RunSteeredEarly) {
+            Self::report_steers(turn, &steers);
         }
         state.step += 1;
         match Arc::make_mut(&mut state.contents).last_mut() {
@@ -1193,6 +1185,22 @@ impl Inner {
             _ => state.push(Content::user(parts)),
         }
         Ok(steers)
+    }
+
+    pub(crate) fn report_steers(turn: &Turn, steers: &[Steer]) {
+        for steer in steers {
+            let steered = turn.steered.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut data = json!({
+                "steer_index": steer.index.unwrap_or(steered),
+                "instruction_bytes": steer.prompt.text_bytes(),
+            });
+            if let Some(id) = &steer.id {
+                data["message_id"] = json!(id);
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::RunSteeredMissing) {
+                emit(&turn.events, AgentEventKind::RunSteered, data);
+            }
+        }
     }
 
     pub(crate) async fn bind_steers(&self, turn: &Turn, steers: &[Steer], call: u32) -> Result<()> {

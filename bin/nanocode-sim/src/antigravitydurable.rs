@@ -1,3 +1,4 @@
+mod acknowledged_steer;
 mod cancel;
 mod cells;
 mod clearing;
@@ -112,6 +113,7 @@ pub enum AntigravityMutation {
     StepsRepeat,
     SteerBoundaryPerProcess,
     RunSteeredMissing,
+    RunSteeredEarly,
     EnvironmentDropped,
     CostDropped,
     PriorityOmitted,
@@ -175,7 +177,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 95] = [
+    const ALL: [Self; 96] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -211,6 +213,7 @@ impl AntigravityMutation {
         Self::StepsRepeat,
         Self::SteerBoundaryPerProcess,
         Self::RunSteeredMissing,
+        Self::RunSteeredEarly,
         Self::EnvironmentDropped,
         Self::CostDropped,
         Self::PriorityOmitted,
@@ -316,6 +319,7 @@ impl AntigravityMutation {
             Self::StepsRepeat => "antigravity_steps_repeat",
             Self::SteerBoundaryPerProcess => "antigravity_steer_boundary_per_process",
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
+            Self::RunSteeredEarly => "antigravity_run_steered_early",
             Self::EnvironmentDropped => "antigravity_environment_dropped",
             Self::CostDropped => "antigravity_cost_dropped",
             Self::PriorityOmitted => "antigravity_priority_omitted",
@@ -415,6 +419,7 @@ impl AntigravityMutation {
             Self::CloseSkipped => Production::CloseSkipped,
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
+            Self::RunSteeredEarly => Production::RunSteeredEarly,
             Self::CostDropped => Production::CostDropped,
             Self::PriorityOmitted => Production::PriorityOmitted,
             Self::TranscriptRewritten => Production::TranscriptRewritten,
@@ -607,6 +612,7 @@ impl AntigravityMutation {
             | Self::StepsRepeat
             | Self::SteerBoundaryPerProcess
             | Self::RunSteeredMissing
+            | Self::RunSteeredEarly
             | Self::EnvironmentDropped
             | Self::CostDropped
             | Self::PriorityOmitted
@@ -1306,6 +1312,21 @@ struct Media {
 }
 
 impl Media {
+    fn gate_facts(&self, tools: Arc<dyn nanocode_gates::Tools>) -> GateFacts {
+        GateFacts::new(GateConfig {
+            store: Arc::clone(&self.gates) as SharedGates,
+            policy: nanocode_gates::Policy {
+                codec: Codec::Plain,
+                at_risk: Default::default(),
+                seen: Window::Turns(8),
+                thinking: nanocode_gatelog::ThinkingRetention::Session,
+            },
+            extract: Arc::new(AntigravityExtract::new(Vec::new())),
+            tools,
+            workspace: None,
+        })
+    }
+
     async fn open(&self, store: Store) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
         self.open_with(store, Arc::new(NoEffects)).await
     }
@@ -1322,21 +1343,7 @@ impl Media {
                 Ok((store, None))
             }
             Store::GateLog => {
-                let facts = Arc::new(
-                    GateFacts::new(GateConfig {
-                        store: Arc::clone(&self.gates) as SharedGates,
-                        policy: nanocode_gates::Policy {
-                            codec: Codec::Plain,
-                            at_risk: Default::default(),
-                            seen: Window::Turns(8),
-                            thinking: nanocode_gatelog::ThinkingRetention::Session,
-                        },
-                        extract: Arc::new(AntigravityExtract::new(Vec::new())),
-                        tools,
-                        workspace: None,
-                    })
-                    .pin_model_boundaries(),
-                );
+                let facts = Arc::new(self.gate_facts(tools).pin_model_boundaries());
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((store, Some(facts)))
@@ -1810,6 +1817,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, error) = acknowledged_steer::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(error);
     let (calls, errors) = retry::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;

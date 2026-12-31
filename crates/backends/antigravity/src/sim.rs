@@ -28,6 +28,7 @@ pub enum Mutation {
     ContentsCopied,
     SteerBoundaryPerProcess,
     RunSteeredMissing,
+    RunSteeredEarly,
     CostDropped,
     PriorityOmitted,
     TranscriptRewritten,
