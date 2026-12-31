@@ -1026,7 +1026,9 @@ fn nested_concurrency(seed: u64, mutation: CellCallsMutation) -> Result<(), Stri
         u64::try_from(busy_ticks).expect("a tick count fits in u64") * OVERLAP_TICK_NS,
         u64::try_from(max_concurrent).expect("a call count fits in u64"),
     );
-    let measured = nested_overlap(&calls);
+    let measured =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nested_overlap(&calls)))
+            .map_err(|_| format!("nested_overlap panicked on calls (start, ticks) {spans:?}"))?;
     if measured != expected {
         return Err(format!(
             "nested_overlap: calls (start, ticks) {spans:?} measured (busy_ns, max_concurrent) {measured:?}, expected {expected:?}"

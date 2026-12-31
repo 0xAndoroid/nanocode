@@ -47,8 +47,8 @@ const RESULT_A: &str = "found-alpha";
 const RESULT_B: &str = "found-bravo";
 const ADDENDUM: &str = "one more detail";
 const COMPLETION_MARK: &str = "<subagent_completion";
-const WAIT_READ_FIRST_CHILD_DELAY: Duration = Duration::from_millis(50);
-const WAIT_READ_SECOND_CHILD_DELAY: Duration = Duration::from_millis(350);
+const WAIT_READ_EARLY_CHILD_DELAY: Duration = Duration::from_millis(50);
+const WAIT_READ_LATE_CHILD_DELAY: Duration = Duration::from_millis(350);
 const EPOCHS_MAX: u64 = 6;
 const CRASH_AFTER: Duration = Duration::from_secs(600);
 const DRIVES_MAX: u64 = 400;
@@ -193,9 +193,10 @@ enum Case {
     HostOwnedCancelCompletion,
     HostOwnedCancelPendingCompletion,
     WaitRead,
+    WaitReadSecondFirst,
 }
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 14] = [
     Case::NoCrash,
     Case::CrashWhileAwaitingChild,
     Case::CrashInContinuation,
@@ -209,6 +210,7 @@ const CASES: [Case; 13] = [
     Case::HostOwnedCancelCompletion,
     Case::HostOwnedCancelPendingCompletion,
     Case::WaitRead,
+    Case::WaitReadSecondFirst,
 ];
 
 #[derive(Default)]
@@ -219,6 +221,7 @@ struct Wire {
     held: AtomicBool,
     late: AtomicBool,
     waits: AtomicBool,
+    second_first: AtomicBool,
     cell_failure: Atom<Option<String>>,
     answered: AtomicBool,
     hold_completion: AtomicBool,
@@ -279,16 +282,18 @@ impl Wire {
             if messages.len() > 1 {
                 return say("child finished");
             }
-            if mark == CHILD_A && self.waits.load(Ordering::Acquire) {
-                nanocode_platform::sleep(WAIT_READ_FIRST_CHILD_DELAY).await;
-            }
             if mark == CHILD_B {
                 while !self.released.load(Ordering::Acquire) {
                     nanocode_platform::sleep(Duration::from_millis(5)).await;
                 }
-                if self.waits.load(Ordering::Acquire) {
-                    nanocode_platform::sleep(WAIT_READ_SECOND_CHILD_DELAY).await;
-                }
+            }
+            if self.waits.load(Ordering::Acquire) {
+                let early = (mark == CHILD_B) == self.second_first.load(Ordering::Acquire);
+                nanocode_platform::sleep(match early {
+                    true => WAIT_READ_EARLY_CHILD_DELAY,
+                    false => WAIT_READ_LATE_CHILD_DELAY,
+                })
+                .await;
             }
             return python(&format!(
                 "result = tools.submit_result(output=\"{result}\")\nprint(json.dumps(result))"
@@ -978,7 +983,11 @@ fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
             wire.hang
                 .set(Some((PROMPT.to_owned(), "spawned".to_owned())));
         }
-        Case::WaitRead => wire.waits.store(true, Ordering::Release),
+        Case::WaitRead | Case::WaitReadSecondFirst => {
+            wire.waits.store(true, Ordering::Release);
+            wire.second_first
+                .store(case == Case::WaitReadSecondFirst, Ordering::Release);
+        }
     }
     let mut run = Run::default();
     let mut done = false;
@@ -1147,7 +1156,7 @@ fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
                 ));
             }
         }
-        Case::WaitRead => {
+        Case::WaitRead | Case::WaitReadSecondFirst => {
             if let Some(failure) = wire.cell_failure.get().as_ref() {
                 run.wrong
                     .push(format!("the root Python cell failed: {failure}"));
