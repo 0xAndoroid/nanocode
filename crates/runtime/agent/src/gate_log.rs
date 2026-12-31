@@ -1045,8 +1045,10 @@ impl GateLog {
         let Some(Start { started, receipt }) = start else {
             return Ok(None);
         };
-        if let Some(receipt) = receipt {
-            receipt.settle().await?;
+        if let Some(receipt) = receipt
+            && let Err(error) = receipt.settle().await
+        {
+            nanocode_trace::warn!(%error, request_id, "the prompt is admitted but its session summary is stale");
         }
         Ok(Some(started))
     }

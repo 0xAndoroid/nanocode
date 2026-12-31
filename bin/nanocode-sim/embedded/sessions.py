@@ -2244,9 +2244,9 @@ print('x' * 9000)
                               if e["type"] == "tool.result"], ["one", "two"])
 
     @contextlib.contextmanager
-    def fail_writes(self):
+    def fail_writes(self, write="INSERT ON mws_gate"):
         with contextlib.closing(sqlite3.connect(self.home / "gates.sqlite")) as db:
-            db.execute("CREATE TRIGGER fail_write BEFORE INSERT ON mws_gate "
+            db.execute(f"CREATE TRIGGER fail_write BEFORE {write} "
                        "BEGIN SELECT RAISE(FAIL,'test write failure'); END")
             try:
                 yield
@@ -2299,6 +2299,22 @@ print('x' * 9000)
             self.reply(self.request(), responses())
             self.assertEqual(self.pi_history(), [("user", "first"), ("assistant", "done"), ("user", "new prompt")])
             self.terminal()
+
+    def test_failed_summary_write_keeps_the_admitted_prompt(self):
+        with self.session() as older:
+            self.reply(self.request(), responses())
+            self.terminal()
+        with self.session(prompt="newer session"):
+            self.reply(self.request(), responses())
+            self.terminal()
+        with contextlib.ExitStack() as failing:
+            failing.enter_context(self.fail_writes("UPDATE ON mws_template"))
+            with self.session(resume=older, prompt="second"):
+                held = self.request()
+                self.assertEqual(self.pi_history(), [("user", "first"), ("assistant", "done"), ("user", "second")])
+                failing.close()
+                self.reply(held, responses())
+                self.terminal()
 
     def test_failed_final_write(self):
         for harness in ("pi", "claude", "codex"):
