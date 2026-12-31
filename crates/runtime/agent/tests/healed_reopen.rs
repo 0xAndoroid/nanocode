@@ -2299,3 +2299,31 @@ fn failed_reopen_marks_owned_stale_and_heals_on_retry() {
         assert_eq!(reopens.load(Ordering::Acquire), 2);
     });
 }
+
+#[test]
+fn a_weak_agent_keeps_the_turn_log_attached_after_adoption() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let log: Arc<dyn DurableTurns> = Arc::new(
+            GateTurns::open(make_facts(&store).log(SESSION_ID), SESSION_ID)
+                .await
+                .expect("open GateTurns"),
+        );
+        let (runtime, _) = BackendRuntime::new(SESSION_ID);
+        let owner: Arc<dyn AgentOwner> = Arc::new(StoppedThenLiveOwner {
+            store,
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            submitted: Arc::new(Atom::new(Vec::new())),
+        });
+        let owned = adopt(runtime.bind(MockBackend::stopped()), &owner)
+            .await
+            .expect("adopt agent")
+            .with_durable_turns(Arc::clone(&log));
+        let held = Arc::strong_count(&log);
+
+        let upgraded = owned.downgrade().upgrade().expect("the agent is alive");
+
+        assert_eq!(Arc::strong_count(&log), held + 1);
+        drop(upgraded);
+    });
+}

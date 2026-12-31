@@ -787,6 +787,63 @@ async fn prompt(session: &mut Session, text: &str) -> crate::host::Result<()> {
 }
 
 #[test]
+fn a_closed_session_releases_its_gate_store() -> crate::host::Result<()> {
+    let runtime = nanocode_executor::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    for (harness, compacts) in [
+        ("claude", true),
+        ("codex", false),
+        ("pi", true),
+        ("antigravity", true),
+    ] {
+        let dir = TempDir::new();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (options, clients, _) = scripted_model(&dir.0, harness, url, "true");
+        let wal = options.home.join("gates.sqlite-wal");
+        let replies: Vec<String> = (0..4)
+            .map(|step| {
+                fork_response(harness, step, None).replace("done", "<summary>done</summary>")
+            })
+            .collect();
+        std::thread::spawn(move || serve_model(listener, replies, drop));
+        runtime.block_on(async {
+            let mut session = match clients {
+                Some(clients) => Session::open_with_clients(options, clients).await?,
+                None => Session::open(options).await?,
+            };
+            for text in ["first", "second"] {
+                prompt(&mut session, text).await?;
+            }
+            let agent = session.agent().downgrade();
+            if compacts {
+                let ticket = session
+                    .begin_compaction(None)
+                    .await?
+                    .ok_or("nothing to compact")?;
+                let receipt =
+                    nanocode_platform::timeout(Duration::from_secs(60), ticket.receipt()).await?;
+                assert_eq!(receipt.status(), "installed", "{harness}");
+            }
+            assert!(wal.exists());
+            session.close(false, Cancel).await?;
+            let released = async {
+                while wal.exists() {
+                    nanocode_platform::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            nanocode_platform::timeout(Duration::from_secs(5), released)
+                .await
+                .map_err(|_| format!("a weak {harness} agent kept the gate store open"))?;
+            assert!(agent.upgrade().is_none());
+            Ok::<_, crate::host::Error>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reading_a_committed_binding_closes_the_gate_store() -> crate::host::Result<()> {
     let dir = TempDir::new();
     let runtime = nanocode_executor::Builder::new_multi_thread()

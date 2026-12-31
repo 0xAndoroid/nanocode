@@ -608,8 +608,23 @@ pub struct WeakAgent {
     seed: Arc<Swap<SeedState>>,
     interrupted: Arc<Interrupted>,
     requests: Arc<Requests>,
-    ownership: Option<OwnershipProbe>,
-    turns: Option<Turns>,
+    ownership: Option<std::sync::Weak<dyn super::backend::SessionDurability>>,
+    turns: Option<WeakTurns>,
+}
+
+#[derive(Clone)]
+struct WeakTurns {
+    log: std::sync::Weak<dyn super::backend::DurableTurns>,
+    open: Arc<Atom<Option<Arc<Signal>>>>,
+}
+
+impl WeakTurns {
+    fn upgrade(&self) -> Option<Turns> {
+        Some(Turns {
+            log: self.log.upgrade()?,
+            open: Arc::clone(&self.open),
+        })
+    }
 }
 
 impl WeakAgent {
@@ -626,6 +641,14 @@ impl WeakAgent {
     #[must_use]
     pub fn upgrade(&self) -> Option<Agent> {
         let backend = self.backend.upgrade()?;
+        let turns = match &self.turns {
+            Some(turns) => Some(turns.upgrade()?),
+            None => None,
+        };
+        let ownership = match &self.ownership {
+            Some(ownership) => Some(ownership.upgrade()?),
+            None => None,
+        };
         let events = self.events.upgrade().unwrap_or_else(|| {
             nanocode_types::events::AgentEventPublisher::channel(self.events.request_id()).0
         });
@@ -641,8 +664,8 @@ impl WeakAgent {
             seed: Arc::clone(&self.seed),
             interrupted: Arc::clone(&self.interrupted),
             requests: Arc::clone(&self.requests),
-            ownership: self.ownership.clone(),
-            turns: self.turns.clone(),
+            ownership,
+            turns,
         })
     }
 
@@ -997,8 +1020,11 @@ impl Agent {
             seed: Arc::clone(&self.seed),
             interrupted: Arc::clone(&self.interrupted),
             requests: Arc::clone(&self.requests),
-            ownership: self.ownership.clone(),
-            turns: self.turns.clone(),
+            ownership: self.ownership.as_ref().map(Arc::downgrade),
+            turns: self.turns.as_ref().map(|turns| WeakTurns {
+                log: Arc::downgrade(&turns.log),
+                open: Arc::clone(&turns.open),
+            }),
         }
     }
 

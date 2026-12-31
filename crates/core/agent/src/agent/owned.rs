@@ -193,7 +193,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
     let turns = agent
         .turns
         .as_ref()
-        .map(|turns| Arc::new(Swap::from_pointee(Arc::clone(&turns.log))));
+        .map(|turns| Arc::new(OwnedTurns(Swap::from_pointee(Arc::clone(&turns.log)))));
     let shared = Arc::new(Shared {
         inner: Swap::from_pointee(Arc::clone(&agent.backend)),
         probe: SwapOption::from(agent.ownership.clone().map(Arc::new)),
@@ -222,7 +222,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         interrupted: Arc::clone(&agent.interrupted),
         requests: Arc::clone(&agent.requests),
         ownership: None,
-        turns: turns.map(|turns| Turns::new(Arc::new(OwnedTurns(turns)))),
+        turns: turns.map(|turns| Turns::new(turns)),
     };
     if owner.adopt(key, owned.clone()) {
         return Ok(owned);
@@ -263,7 +263,7 @@ async fn adopt_created(
 pub(super) struct Shared {
     inner: Swap<Arc<dyn LifecycleBackend>>,
     probe: SwapOption<OwnershipProbe>,
-    turns: Option<Arc<Swap<Arc<dyn DurableTurns>>>>,
+    turns: Option<Arc<OwnedTurns>>,
     owner: std::sync::Weak<dyn AgentOwner>,
     key: usize,
     session_id: Arc<str>,
@@ -301,7 +301,9 @@ impl Shared {
     }
 
     pub(super) fn turns(&self) -> Option<Arc<dyn DurableTurns>> {
-        self.turns.as_ref().map(|turns| Arc::clone(&**turns.load()))
+        self.turns
+            .as_ref()
+            .map(|turns| Arc::clone(&**turns.0.load()))
     }
 
     pub(super) fn is_healing(&self) -> bool {
@@ -524,7 +526,7 @@ impl Shared {
         if let (Some(turns), Some(next)) = (&self.turns, &agent.turns)
             && !mutated(Mutation::ReopenedTurnsKept)
         {
-            turns.store(Arc::new(Arc::clone(&next.log)));
+            turns.0.store(Arc::new(Arc::clone(&next.log)));
         }
         if let (Ok(failed), Ok(next)) = (self.backend().compactions(), backend.compactions()) {
             next.set_attempt_gate(failed.attempt_gate());
@@ -578,7 +580,7 @@ impl Drop for Owned {
     }
 }
 
-struct OwnedTurns(Arc<Swap<Arc<dyn DurableTurns>>>);
+struct OwnedTurns(Swap<Arc<dyn DurableTurns>>);
 
 impl OwnedTurns {
     fn current(&self) -> Arc<dyn DurableTurns> {
@@ -721,7 +723,7 @@ impl LifecycleBackend for Owned {
             let backend = shared.backend();
             let unanswered = match &shared.turns {
                 Some(turns) if !mutated(Mutation::UnansweredTurnsKept) => {
-                    let turns = Arc::clone(&turns.load());
+                    let turns = Arc::clone(&turns.0.load());
                     turns.unanswered().await?
                 }
                 _ => false,
