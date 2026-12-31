@@ -1187,6 +1187,7 @@ default_table='
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped
 1 canary_cold_resume_wire_claude_compaction_without_template canary:4 --scenario cold_resume_wire --mutation claude_compaction_without_template
+1 canary_cold_resume_wire_claude_context_overflow_ignored canary:4 --scenario cold_resume_wire --mutation claude_context_overflow_ignored
 1 canary_cold_resume_wire_codex_compaction_without_template canary:4 --scenario cold_resume_wire --mutation codex_compaction_without_template
 1 canary_cold_resume_wire_claude_folded_cache_one_hour_dropped canary:4 --scenario cold_resume_wire --mutation claude_folded_cache_one_hour_dropped
 1 canary_cold_resume_wire_claude_folded_date_refreshed canary:4 --scenario cold_resume_wire --mutation claude_folded_date_refreshed

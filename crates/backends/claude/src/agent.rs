@@ -15,7 +15,7 @@ use nanocode_agent_core::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
         BackendTurn, BackendTurnKey, BuilderBackend, LifecycleBackend, TurnBoundary,
     },
-    events::{AgentEventKind, AgentEventPublisher, TextDeltaRef},
+    events::{AgentEventKind, AgentEventPublisher, RunFailureKind, TextDeltaRef},
     hedge::HedgeOutcome,
     input::Prompt,
 };
@@ -5052,10 +5052,15 @@ fn unsupported(message: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(message.into())
 }
 fn request_too_large(error: &NanocodeError) -> bool {
-    if !matches!(error, NanocodeError::Response(_)) {
+    let NanocodeError::Response(response) = error else {
         return false;
+    };
+    if !crate::sim::mutated(crate::sim::Mutation::ContextOverflowIgnored)
+        && response.run_failure().kind == RunFailureKind::ContextWindowExceeded
+    {
+        return true;
     }
-    let text = error.to_string();
+    let text = response.to_string();
     text.contains("request_too_large") || text.contains("context_length_exceeded")
 }
 fn unsigned_thinking(error: &NanocodeError) -> bool {
