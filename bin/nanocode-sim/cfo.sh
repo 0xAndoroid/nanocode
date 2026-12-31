@@ -468,6 +468,7 @@ default_table='
 1 canary_antigravity_steer_boundary_races canary:8 --scenario antigravity_durable --mutation antigravity_steer_boundary_races
 1 canary_antigravity_steer_retain_duplicates canary:8 --scenario antigravity_durable --mutation antigravity_steer_retain_duplicates
 1 canary_antigravity_steer_order_broken canary:8 --scenario antigravity_durable --mutation antigravity_steer_order_broken
+1 canary_antigravity_steer_close_skips_drain canary:8 --scenario antigravity_durable --mutation antigravity_steer_close_skips_drain
 1 canary_antigravity_carry_before_attempt canary:8 --scenario antigravity_durable --mutation antigravity_carry_before_attempt
 1 canary_antigravity_redispatch_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_redispatch_on_resume
 1 canary_antigravity_recover_skipped canary:8 --scenario antigravity_durable --mutation antigravity_recover_skipped

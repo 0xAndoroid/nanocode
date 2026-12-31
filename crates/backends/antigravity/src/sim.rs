@@ -65,6 +65,7 @@ pub enum Mutation {
     SteerBoundaryRaces,
     SteerRetainDuplicates,
     SteerOrderBroken,
+    SteerCloseSkipsDrain,
     CarryBeforeAttempt,
     RetryEventMissing,
     RetryAttemptLost,

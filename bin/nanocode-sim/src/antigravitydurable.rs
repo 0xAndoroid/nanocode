@@ -8,6 +8,7 @@ mod compact_resume;
 mod defaults;
 mod delegation;
 mod environment;
+mod late_steer;
 mod notices;
 mod output;
 mod placement;
@@ -123,6 +124,7 @@ pub enum AntigravityMutation {
     SteerBoundaryRaces,
     SteerRetainDuplicates,
     SteerOrderBroken,
+    SteerCloseSkipsDrain,
     CarryBeforeAttempt,
     RedispatchOnResume,
     RecoverSkipped,
@@ -224,6 +226,7 @@ impl AntigravityMutation {
         Self::SteerBoundaryRaces,
         Self::SteerRetainDuplicates,
         Self::SteerOrderBroken,
+        Self::SteerCloseSkipsDrain,
         Self::CarryBeforeAttempt,
         Self::RedispatchOnResume,
         Self::RecoverSkipped,
@@ -332,6 +335,7 @@ impl AntigravityMutation {
             Self::SteerBoundaryRaces => "antigravity_steer_boundary_races",
             Self::SteerRetainDuplicates => "antigravity_steer_retain_duplicates",
             Self::SteerOrderBroken => "antigravity_steer_order_broken",
+            Self::SteerCloseSkipsDrain => "antigravity_steer_close_skips_drain",
             Self::CarryBeforeAttempt => "antigravity_carry_before_attempt",
             Self::RedispatchOnResume => "antigravity_redispatch_on_resume",
             Self::RecoverSkipped => "antigravity_recover_skipped",
@@ -432,6 +436,7 @@ impl AntigravityMutation {
             Self::SteerBoundaryRaces => Production::SteerBoundaryRaces,
             Self::SteerRetainDuplicates => Production::SteerRetainDuplicates,
             Self::SteerOrderBroken => Production::SteerOrderBroken,
+            Self::SteerCloseSkipsDrain => Production::SteerCloseSkipsDrain,
             Self::CarryBeforeAttempt => Production::CarryBeforeAttempt,
             Self::RetryEventMissing => Production::RetryEventMissing,
             Self::RetryAttemptLost => Production::RetryAttemptLost,
@@ -627,6 +632,7 @@ impl AntigravityMutation {
             | Self::SteerBoundaryRaces
             | Self::SteerRetainDuplicates
             | Self::SteerOrderBroken
+            | Self::SteerCloseSkipsDrain
             | Self::CarryBeforeAttempt
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -1823,6 +1829,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, error) = late_steer::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(error);
     let (calls, error) = acknowledged_steer::simulate(seed);
     stats.cases += 1;
     stats.epochs += 2;

@@ -1354,8 +1354,7 @@ impl Inner {
         loop {
             self.rounds(&mut state, turn, recovering).await?;
             recovering = false;
-            turn.accepting.store(false, Ordering::SeqCst);
-            std::sync::atomic::fence(Ordering::SeqCst);
+            self.close_steer_admission(turn).await?;
             if turn.steers.get().is_empty() {
                 break;
             }

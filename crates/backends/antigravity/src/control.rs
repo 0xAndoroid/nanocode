@@ -767,6 +767,26 @@ impl Inner {
             .ok_or(NanocodeError::TurnNotSteerable)
     }
 
+    pub(crate) async fn close_steer_admission(&self, turn: &Turn) -> Result<()> {
+        turn.accepting.store(false, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.config.durable.is_none()
+            || crate::sim::mutated(crate::sim::Mutation::SteerCloseSkipsDrain)
+        {
+            return Ok(());
+        }
+        let (sender, receiver) = nanocode_sync::oneshot::channel();
+        let job: crate::driver::Job = Box::new(move || {
+            Box::pin(async move {
+                let _ = sender.send(());
+            })
+        });
+        if self.steer_jobs.send(job).is_err() {
+            return Err(stopped());
+        }
+        receiver.await.map_err(|_| stopped())
+    }
+
     pub(crate) async fn steer(
         self: &Arc<Self>,
         key: u64,
