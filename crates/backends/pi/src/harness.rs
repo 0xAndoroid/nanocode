@@ -24,6 +24,8 @@ use nanocode_agent_core::{
 use nanocode_durability::{
     CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error, facts::fold_facts,
 };
+#[cfg(not(target_family = "wasm"))]
+use nanocode_http::layer;
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
 use nanocode_tool_host::Tools;
@@ -130,17 +132,22 @@ impl AgentFactory for PiFactory {
 }
 
 #[cfg(not(target_family = "wasm"))]
-struct NativeSender(nanocode_http::Client);
+pub(crate) struct NativeSender(pub(crate) nanocode_http::Client);
+
+#[cfg(not(target_family = "wasm"))]
+type SendFuture<'a> = layer::BoxFuture<'a, std::result::Result<layer::Response, layer::Error>>;
 
 #[cfg(not(target_family = "wasm"))]
 impl Sender for NativeSender {
-    fn send(
-        &self,
-        request: nanocode_http::layer::Request,
-    ) -> nanocode_http::layer::BoxFuture<
-        '_,
-        std::result::Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
-    > {
+    fn send_once(&self, request: layer::Request) -> SendFuture<'_> {
+        Box::pin(async move {
+            nanocode_http::ClientSender::new(&self.0)
+                .send_once(request)
+                .await
+        })
+    }
+
+    fn send(&self, request: layer::Request) -> SendFuture<'_> {
         Box::pin(async move {
             nanocode_http::ClientSender::new(&self.0)
                 .send(request)

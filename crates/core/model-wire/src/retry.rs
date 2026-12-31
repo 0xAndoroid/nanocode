@@ -362,9 +362,9 @@ impl<'a> Call<'a> {
     ) -> Result<Option<Response>> {
         self.api_key = api_key.map(str::to_owned);
         self.ensure_started();
-        if !crate::sim::mutated(crate::sim::Mutation::AttemptUngated)
-            && !self.events.before_attempt().await
-        {
+        let gated = self.events.attempt_gate().is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::AttemptUngated);
+        if gated && !self.events.before_attempt().await {
             return Err(NanocodeError::InvalidAttemptState {
                 detail: "host did not admit the attempt",
             });
@@ -372,13 +372,18 @@ impl<'a> Call<'a> {
         if let Some(unreported) = self.unreported {
             unreported.fetch_add(1, Ordering::AcqRel);
         }
-        let Ok(response) = sender.send(request).await else {
+        let sent = if gated {
+            sender.send_once(request)
+        } else {
+            sender.send(request)
+        };
+        let Ok(response) = sent.await else {
             self.retry("transport", Problem::new(Cause::Transport))
                 .await?;
             return Ok(None);
         };
         let status = response.status.as_u16();
-        if status < 400 {
+        if response.status.is_success() || (!gated && status < 400) {
             return Ok(Some(response));
         }
         self.reported();

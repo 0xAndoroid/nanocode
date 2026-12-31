@@ -117,3 +117,8 @@ pub fn mutate(mutation: Mutation) {
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
+
+#[cfg(not(target_family = "wasm"))]
+pub fn native_sender(client: nanocode_http::Client) -> impl nanocode_http::layer::Sender {
+    crate::harness::NativeSender(client)
+}

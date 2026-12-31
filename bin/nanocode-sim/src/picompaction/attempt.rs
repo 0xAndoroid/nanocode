@@ -203,3 +203,116 @@ pub(super) async fn turns() -> Result<(), String> {
     }
     Ok(())
 }
+
+struct Redirect {
+    status: u16,
+    wire: OpenAiWire,
+    posts: Arc<Atom<Vec<String>>>,
+}
+
+impl nanocode_http::Connect for Redirect {
+    fn connect(&self, host: &str, _: u16, _: bool) -> nanocode_http::Connecting {
+        use nanocode_http::wire::{Io, READ_BYTES};
+        let posts = Arc::clone(&self.posts);
+        let status = self.status;
+        let body = response(self.wire, false);
+        let rng = crate::rng::Rng::derive(u64::from(status), host);
+        Box::pin(async move {
+            let (client, side) = crate::socket::pair(rng, READ_BYTES, READ_BYTES);
+            nanocode_platform::spawn(async move {
+                let request = crate::httpd::request(&side, &mut Vec::new(), SETTLED)
+                    .await
+                    .expect("valid HTTP")
+                    .expect("model request");
+                assert_eq!(request.head.method, nanocode_http::Method::POST);
+                let path = request.head.target;
+                posts.update(|seen| seen.push(path.clone()));
+                let head = if path == "/second" {
+                    "200 OK".to_owned()
+                } else {
+                    format!("{status} Redirect\r\nLocation: /second")
+                };
+                let message = format!(
+                    "HTTP/1.1 {head}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                side.write(message.as_bytes()).expect("send response");
+            });
+            Ok(Box::new(client) as Io)
+        })
+    }
+}
+
+pub(super) async fn redirects() -> Result<(), String> {
+    use nanocode::pi::{ProviderFailure, openai};
+    use nanocode_agent_core::events::{AgentEventPublisher, AttemptGate};
+    for (wire, path) in [
+        (OpenAiWire::ChatCompletions, "/v1/chat/completions"),
+        (OpenAiWire::Responses, "/v1/responses"),
+    ] {
+        for status in [307, 308] {
+            let posts = Arc::new(Atom::new(Vec::new()));
+            let client = nanocode_http::Client::builder()
+                .no_proxy()
+                .connector(Redirect {
+                    status,
+                    wire,
+                    posts: Arc::clone(&posts),
+                })
+                .build()
+                .map_err(failed("client"))?;
+            let sender = nanocode_backend_pi::sim::native_sender(client);
+            let endpoint = OpenAiEndpoint {
+                base_url: "http://model.sim/v1".into(),
+                wire,
+                ..Default::default()
+            };
+            let (events, _stream) = AgentEventPublisher::channel(SESSION);
+            let asked = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&asked);
+            let gate = AttemptGate::new(
+                SESSION.into(),
+                "request".into(),
+                "turn".into(),
+                Arc::new(move |boundary| {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    let decision = if boundary.attempt == 1 {
+                        AttemptDecision::Continue
+                    } else {
+                        AttemptDecision::Finish
+                    };
+                    Box::pin(async move { Some((boundary, decision)) })
+                }),
+            );
+            let (gated, _turn) = events.turn_channel(Some(Arc::new(gate)));
+            let body = json!({"model":"gpt-6.2-astra"});
+            let result = openai::run_stream(&sender, &endpoint, SESSION, &body, &gated).await;
+            let attempts = asked.load(Ordering::Relaxed);
+            if result
+                .as_ref()
+                .err()
+                .and_then(ProviderFailure::get)
+                .and_then(ProviderFailure::status)
+                != Some(status)
+                || attempts != 1
+                || posts.get().as_slice() != [path]
+            {
+                return Err(format!(
+                    "gated {status}: {attempts} checks, POSTs {:?}, result {result:?}",
+                    posts.get()
+                ));
+            }
+            posts.set(Vec::new());
+            let answer = openai::run_stream(&sender, &endpoint, SESSION, &body, &events)
+                .await
+                .map_err(failed("ungated"))?;
+            if answer.text() != "done" || posts.get().as_slice() != [path, "/second"] {
+                return Err(format!(
+                    "ungated {status}: POSTs {:?}, answer {answer:?}",
+                    posts.get()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
