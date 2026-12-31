@@ -74,6 +74,8 @@ pub enum Mutation {
     CompactionAdvancesOnResume,
     OverflowCompactionSkipped,
     CompactionOverflowNotRecovered,
+    CompactionSnapshotMissing,
+    CompactionContextDropped,
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
     ResumeRebuildsPrefix,

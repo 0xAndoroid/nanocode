@@ -1024,6 +1024,7 @@ impl Inner {
     ) -> Result<()> {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
         self.write_transcript(state).await;
+        self.before_compaction(state).await;
         let extra = Content::user(vec![match instructions {
             Some(text) => Part::text(format!(
                 "{}\n\n## Compact Instructions\n{text}",
@@ -1065,23 +1066,36 @@ impl Inner {
             );
             return Err(error);
         }
-        let keep = self.profile.get().max_user_requests;
-        let requests = state.requests[state.requests.len().saturating_sub(keep)..].to_vec();
-        let text = prompts::context_summary(
-            &local_timestamp(Self::now()),
-            &requests,
-            summary.trim(),
-            self.config.logs.is_some(),
-        );
-        state.contents = Arc::new(vec![Content::user(vec![Part::text(text.clone())])]);
+        let summary = self.compaction_content(state, summary.trim()).await;
         if let Some(transcript) = state.transcript.as_mut() {
-            transcript.push(Content::user(vec![Part::text(text)]));
+            transcript.push(summary.clone());
         }
+        state.contents = Arc::new(vec![summary]);
         state.step += 1;
         state.prompt_tokens = 0;
         state.streak = 0;
         emit(events, AgentEventKind::ModelCompactionCompleted, json!({}));
         Ok(())
+    }
+
+    async fn compaction_content(&self, state: &State, summary: &str) -> Content {
+        let keep = self.profile.get().max_user_requests;
+        let requests = &state.requests[state.requests.len().saturating_sub(keep)..];
+        let mut text = prompts::context_summary(
+            &local_timestamp(Self::now()),
+            requests,
+            summary,
+            self.config.logs.is_some(),
+        );
+        if let Some(hook) = &self.config.compaction_hooks.after
+            && let Some(context) = hook(self.config.session.clone()).await
+            && !context.trim().is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionContextDropped)
+        {
+            text.push_str("\n\n");
+            text.push_str(&system_message(&context));
+        }
+        Content::user(vec![Part::text(text)])
     }
 
     fn context<'a>(

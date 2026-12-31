@@ -154,7 +154,7 @@ impl AntigravityFactory {
         let invalid =
             |error: serde_json::Error| NanocodeError::InvalidCheckpoint(error.to_string());
         let payload = match point {
-            ForkPoint::Latest => inner.payload(&inner.settled.get()),
+            ForkPoint::Latest => inner.at_latest_boundary(|state| inner.payload(state)),
             ForkPoint::Turn(result) => {
                 let checkpoint = result
                     .checkpoint()

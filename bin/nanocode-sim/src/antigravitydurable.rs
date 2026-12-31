@@ -132,6 +132,8 @@ pub enum AntigravityMutation {
     CompactionAdvancesOnResume,
     OverflowCompactionSkipped,
     CompactionOverflowNotRecovered,
+    CompactionSnapshotMissing,
+    CompactionContextDropped,
     CodeModeReminded,
     LocalSettlementUnlogged,
     CancelAdmissionSkipsAttempt,
@@ -171,7 +173,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 92] = [
+    const ALL: [Self; 94] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -228,6 +230,8 @@ impl AntigravityMutation {
         Self::CompactionAdvancesOnResume,
         Self::OverflowCompactionSkipped,
         Self::CompactionOverflowNotRecovered,
+        Self::CompactionSnapshotMissing,
+        Self::CompactionContextDropped,
         Self::CodeModeReminded,
         Self::LocalSettlementUnlogged,
         Self::CancelAdmissionSkipsAttempt,
@@ -330,6 +334,8 @@ impl AntigravityMutation {
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
             Self::OverflowCompactionSkipped => "antigravity_overflow_compaction_skipped",
             Self::CompactionOverflowNotRecovered => "antigravity_compaction_overflow_not_recovered",
+            Self::CompactionSnapshotMissing => "antigravity_compaction_snapshot_missing",
+            Self::CompactionContextDropped => "antigravity_compaction_context_dropped",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
             Self::LocalSettlementUnlogged => "antigravity_local_settlement_unlogged",
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
@@ -423,6 +429,8 @@ impl AntigravityMutation {
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
             Self::OverflowCompactionSkipped => Production::OverflowCompactionSkipped,
             Self::CompactionOverflowNotRecovered => Production::CompactionOverflowNotRecovered,
+            Self::CompactionSnapshotMissing => Production::CompactionSnapshotMissing,
+            Self::CompactionContextDropped => Production::CompactionContextDropped,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::UserRulesDropped => Production::UserRulesDropped,
@@ -615,6 +623,8 @@ impl AntigravityMutation {
             | Self::CompactionAdvancesOnResume
             | Self::OverflowCompactionSkipped
             | Self::CompactionOverflowNotRecovered
+            | Self::CompactionSnapshotMissing
+            | Self::CompactionContextDropped
             | Self::CodeModeReminded
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
@@ -1147,6 +1157,15 @@ fn runtime(
     tools: Tools,
     direct: bool,
 ) -> Result<Nanocode, String> {
+    runtime_with_harness(harness(sender, direct), store, facts, tools)
+}
+
+fn runtime_with_harness(
+    harness: AntigravityHarness,
+    store: SessionStore,
+    facts: Option<Arc<GateFacts>>,
+    tools: Tools,
+) -> Result<Nanocode, String> {
     let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
@@ -1157,7 +1176,7 @@ fn runtime(
         None => builder.durability(store),
     };
     builder
-        .google(harness(sender, direct))
+        .google(harness)
         .for_backend::<Gemini>()
         .model(MODEL)
         .build()

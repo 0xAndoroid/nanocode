@@ -50,6 +50,7 @@ pub struct Config {
     pub images: nanocode_tool_host::image::ImageHistory,
     pub pinned_template: crate::fold::PinnedTemplate,
     pub pending_system_notice: Option<String>,
+    pub(crate) compaction_hooks: crate::harness::CompactionHooks,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -133,6 +134,7 @@ pub(crate) struct Inner {
     pub(crate) config: Config,
     pub(crate) state: Atom<State>,
     pub(crate) settled: Atom<State>,
+    pre_compaction: Atom<Option<State>>,
     pub(crate) profile: Atom<Profile>,
     pub(crate) thinking: Atom<Thinking>,
     fast_mode: AtomicBool,
@@ -147,6 +149,14 @@ pub(crate) struct Inner {
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
     pub(crate) unplaced: nanocode_sync::Slot<Vec<(String, String)>>,
+}
+
+struct PreCompaction<'a>(&'a Atom<Option<State>>);
+
+impl Drop for PreCompaction<'_> {
+    fn drop(&mut self) {
+        drop(self.0.set(None));
+    }
 }
 
 pub struct Driver {
@@ -201,6 +211,21 @@ impl State {
             }
         }
         contents.push(content);
+    }
+
+    fn forkable(&self) -> Self {
+        Self {
+            contents: Arc::clone(&self.contents),
+            step: self.step,
+            calls: self.calls,
+            streak: self.streak,
+            requests: self.requests.clone(),
+            settings_sent: self.settings_sent,
+            prompt_tokens: self.prompt_tokens,
+            last_execution: self.last_execution.clone(),
+            executions: self.executions,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn settle(&mut self) {
@@ -461,12 +486,33 @@ impl Inner {
         .with_service_tier(Some(ServiceTier::from_fast_mode(self.fast_mode())))
     }
 
+    pub(crate) async fn before_compaction(&self, state: &State) {
+        let Some(hook) = &self.config.compaction_hooks.before else {
+            return;
+        };
+        let _scope =
+            (!crate::sim::mutated(crate::sim::Mutation::CompactionSnapshotMissing)).then(|| {
+                let previous = self.pre_compaction.set(Some(state.forkable()));
+                assert!(previous.is_none());
+                PreCompaction(&self.pre_compaction)
+            });
+        hook(self.config.session.clone()).await;
+    }
+
+    pub(crate) fn at_latest_boundary<T>(&self, read: impl FnOnce(&State) -> T) -> T {
+        let pre_compaction = self.pre_compaction.get();
+        match pre_compaction.as_ref() {
+            Some(state) => read(state),
+            None => read(&self.settled.get()),
+        }
+    }
+
     pub(crate) fn checkpoint(&self) -> SessionCheckpoint {
-        self.checkpoint_of(&self.settled.get())
+        self.at_latest_boundary(|state| self.checkpoint_of(state))
     }
 
     pub(crate) fn boundary(&self) -> TurnBoundary {
-        TurnBoundary::portable(self.checkpoint())
+        TurnBoundary::portable(self.checkpoint_of(&self.settled.get()))
     }
 }
 
@@ -496,6 +542,7 @@ impl Driver {
                 config,
                 state: Atom::new(fresh.clone()),
                 settled: Atom::new(fresh),
+                pre_compaction: Atom::default(),
                 profile: Atom::new(profile),
                 thinking: Atom::new(thinking),
                 fast_mode: AtomicBool::new(false),
