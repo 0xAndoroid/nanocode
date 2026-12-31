@@ -786,6 +786,20 @@ async fn prompt(session: &mut Session, text: &str) -> crate::host::Result<()> {
     Ok(())
 }
 
+#[test]
+fn reading_a_committed_binding_closes_the_gate_store() -> crate::host::Result<()> {
+    let dir = TempDir::new();
+    let runtime = nanocode_executor::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    for _ in 0..20 {
+        let binding = runtime.block_on(crate::read_committed_host_binding(&dir.0, "missing"))?;
+        assert!(binding.is_none());
+        assert!(!dir.0.join("gates.sqlite-wal").exists());
+    }
+    Ok(())
+}
+
 fn assert_same_body(a: &[u8], b: &[u8]) {
     if a != b {
         let at = a

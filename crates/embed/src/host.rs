@@ -716,9 +716,24 @@ pub async fn read_committed_host_binding(
     home: &Path,
     session_id: &str,
 ) -> Result<Option<crate::StagedToolDescription>> {
+    let sqlite = Arc::new(nanocode_store_sqlite::home_sqlite(home).await?);
+    let binding = async {
+        let store = nanocode::gates::log::SqlGates::sole(Arc::clone(&sqlite)).await?;
+        committed_host_binding(Arc::new(store), session_id).await
+    }
+    .await;
+    let closed = sqlite.close().await;
+    let binding = binding?;
+    closed?;
+    Ok(binding)
+}
+
+async fn committed_host_binding(
+    store: nanocode::gates::SharedGates,
+    session_id: &str,
+) -> Result<Option<crate::StagedToolDescription>> {
     use nanocode::durability::facts::fold_facts;
     use nanocode::gates::{AntigravityFold, ClaudeFold, CodexFold, PiFold};
-    let store = home_gates(home).await?;
     let (_, gates) = nanocode_agent_host::gate_sessions(
         store,
         Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
