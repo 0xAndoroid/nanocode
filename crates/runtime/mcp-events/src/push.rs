@@ -61,15 +61,6 @@ impl PushStream {
         &mut self,
         message: EventStreamMessage,
     ) -> Result<EventStreamMessage, McpTransportError> {
-        let cursor = match &message {
-            EventStreamMessage::Active(active) => active.cursor.as_deref(),
-            EventStreamMessage::Event(event) => event.cursor.as_deref(),
-            EventStreamMessage::Heartbeat(heartbeat) => heartbeat.cursor.as_deref(),
-            _ => None,
-        };
-        if cursor.is_some_and(|cursor| cursor.is_empty() || cursor.chars().any(char::is_control)) {
-            return Err(protocol("invalid event cursor"));
-        }
         match &message {
             EventStreamMessage::Active(active) => {
                 let millis = active

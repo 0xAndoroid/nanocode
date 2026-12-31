@@ -463,6 +463,9 @@ async fn simulate(seed: u64) -> Result<(u64, McpEventsStats), String> {
     let mut digest = FNV_OFFSET;
     let mut last_seq = 0_u64;
     for row in &tailed {
+        if row.event_id == "push_evt_1" && row.cursor.as_deref() != Some("") {
+            return Err("empty event cursor lost in storage".to_owned());
+        }
         if row.seq <= last_seq {
             return Err(format!(
                 "non-monotonic nc_events seq {} <= {last_seq}",
@@ -727,7 +730,7 @@ async fn check_push(
         name: EVENT_PUSH.to_owned(),
         timestamp: "2026-12-03T16:01:00Z".to_owned(),
         data: json!({"status": "green"}),
-        cursor: Some("s_cur_1".to_owned()),
+        cursor: Some(String::new()),
         meta: None,
     }));
     stream1.push_back(EventStreamMessage::Error(EventsErrorParams {
@@ -735,14 +738,18 @@ async fn check_push(
         meta: None,
     }));
     stream1.push_back(EventStreamMessage::Heartbeat(EventsHeartbeatParams {
-        cursor: Some("s_cur_2".to_owned()),
+        cursor: Some("checkpoint".to_owned()),
+        meta: None,
+    }));
+    stream1.push_back(EventStreamMessage::Heartbeat(EventsHeartbeatParams {
+        cursor: Some(String::new()),
         meta: None,
     }));
     stream1.push_back(EventStreamMessage::Closed);
 
     let mut stream2 = VecDeque::new();
     stream2.push_back(EventStreamMessage::Active(EventsActiveParams {
-        cursor: Some("s_cur_2".to_owned()),
+        cursor: Some(String::new()),
         truncated: false,
         heartbeat_ms: Some(5_000),
         meta: None,
@@ -752,7 +759,7 @@ async fn check_push(
         name: EVENT_PUSH.to_owned(),
         timestamp: "2026-12-03T16:01:00Z".to_owned(),
         data: json!({"status": "green"}),
-        cursor: Some("s_cur_2".to_owned()),
+        cursor: Some(String::new()),
         meta: None,
     }));
     stream2.push_back(EventStreamMessage::Active(EventsActiveParams {
@@ -782,12 +789,16 @@ async fn check_push(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "missing push subscription".to_owned())?;
-    if after_hb.cursor.as_deref() != Some("s_cur_2") {
+    if after_hb.cursor.as_deref() != Some("") {
         return Err(format!(
             "heartbeat did not advance persisted cursor: {:?}",
             after_hb.cursor
         ));
     }
+    store
+        .upsert_subscription(&after_hb)
+        .await
+        .map_err(|error| error.to_string())?;
     let second = driver
         .resume_push(transport, &spec)
         .await
@@ -798,9 +809,9 @@ async fn check_push(
     let resumed_cursor = transport
         .state
         .read(|state| state.last_stream_cursors.last().cloned().flatten());
-    if resumed_cursor.as_deref() != Some("s_cur_2") {
+    if resumed_cursor.as_deref() != Some("") {
         return Err(format!(
-            "stream did not resume at s_cur_2: {resumed_cursor:?}"
+            "stream did not resume at the empty cursor: {resumed_cursor:?}"
         ));
     }
     check_cleared(store, &sub.sub_key).await?;
@@ -1278,17 +1289,17 @@ async fn check_discovery(
         let id = check_request(outgoing.next().await, "events/list")?;
         inbound.deliver(Message::Response { id, result: json!({"events":[{
             "name":EVENT_PUSH,"delivery":["push"],"inputSchema":{"type":"object"},"payloadSchema":{"type":"object"}
+        }, {
+            "name":"bad.path", "delivery":["push"], "payloadSchema":{"type":"object"},
+            "inputSchema":{"type":"object", "oneOf":[{"properties":{"tenant":{"type":"string","x-mcp-header":"Tenant"}}}]}
         }]}) });
         Ok::<_, String>(())
     }).await;
     served?;
-    if !page
-        .map_err(|error| error.to_string())?
-        .events
-        .iter()
-        .any(|event| event.supports(DeliveryMode::Push))
+    let events = page.map_err(|error| error.to_string())?.events;
+    if !matches!(events.as_slice(), [event] if event.name == EVENT_PUSH && event.supports(DeliveryMode::Push))
     {
-        return Err("push not discovered".to_owned());
+        return Err("expected only the valid push descriptor".to_owned());
     }
     Ok(())
 }

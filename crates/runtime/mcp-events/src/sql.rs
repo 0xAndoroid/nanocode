@@ -93,8 +93,8 @@ const MIGRATIONS: [Migration; 1] = [Migration {
 }];
 
 const UPSERT_SUBSCRIPTION: Dialects = [
-    "INSERT INTO nc_mcp_subscriptions (sub_key, server, principal, event_name, arguments_json, mode, webhook_id, webhook_url, secret_ref, cursor, status, next_poll_ms, refresh_before_ms, heartbeat_ms, lease_holder, lease_until_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7, ''), NULLIF(?8, ''), NULLIF(?9, ''), NULLIF(?10, ''), ?11, CAST(?12 AS INTEGER), CASE WHEN ?13 = '' THEN NULL ELSE CAST(?13 AS INTEGER) END, CASE WHEN ?14 = '' THEN NULL ELSE CAST(?14 AS INTEGER) END, NULLIF(?15, ''), CAST(?16 AS INTEGER), CAST(?17 AS INTEGER)) ON CONFLICT (sub_key) DO UPDATE SET server = excluded.server, principal = excluded.principal, event_name = excluded.event_name, arguments_json = excluded.arguments_json, mode = excluded.mode, webhook_id = excluded.webhook_id, webhook_url = excluded.webhook_url, secret_ref = excluded.secret_ref, cursor = excluded.cursor, status = excluded.status, next_poll_ms = excluded.next_poll_ms, refresh_before_ms = excluded.refresh_before_ms, heartbeat_ms = excluded.heartbeat_ms, lease_holder = excluded.lease_holder, lease_until_ms = excluded.lease_until_ms, updated_at_ms = excluded.updated_at_ms",
-    "INSERT INTO nc_mcp_subscriptions (sub_key, server, principal, event_name, arguments_json, mode, webhook_id, webhook_url, secret_ref, cursor, status, next_poll_ms, refresh_before_ms, heartbeat_ms, lease_holder, lease_until_ms, updated_at_ms) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, NULLIF($7::text, ''), NULLIF($8::text, ''), NULLIF($9::text, ''), NULLIF($10::text, ''), $11::text, CAST($12::text AS BIGINT), CAST(NULLIF($13::text, '') AS BIGINT), CAST(NULLIF($14::text, '') AS BIGINT), NULLIF($15::text, ''), CAST($16::text AS BIGINT), CAST($17::text AS BIGINT)) ON CONFLICT (sub_key) DO UPDATE SET server = excluded.server, principal = excluded.principal, event_name = excluded.event_name, arguments_json = excluded.arguments_json, mode = excluded.mode, webhook_id = excluded.webhook_id, webhook_url = excluded.webhook_url, secret_ref = excluded.secret_ref, cursor = excluded.cursor, status = excluded.status, next_poll_ms = excluded.next_poll_ms, refresh_before_ms = excluded.refresh_before_ms, heartbeat_ms = excluded.heartbeat_ms, lease_holder = excluded.lease_holder, lease_until_ms = excluded.lease_until_ms, updated_at_ms = excluded.updated_at_ms",
+    "INSERT INTO nc_mcp_subscriptions (sub_key, server, principal, event_name, arguments_json, mode, webhook_id, webhook_url, secret_ref, cursor, status, next_poll_ms, refresh_before_ms, heartbeat_ms, lease_holder, lease_until_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7, ''), NULLIF(?8, ''), NULLIF(?9, ''), CASE WHEN ?18 = 'present' THEN ?10 ELSE NULL END, ?11, CAST(?12 AS INTEGER), CASE WHEN ?13 = '' THEN NULL ELSE CAST(?13 AS INTEGER) END, CASE WHEN ?14 = '' THEN NULL ELSE CAST(?14 AS INTEGER) END, NULLIF(?15, ''), CAST(?16 AS INTEGER), CAST(?17 AS INTEGER)) ON CONFLICT (sub_key) DO UPDATE SET server = excluded.server, principal = excluded.principal, event_name = excluded.event_name, arguments_json = excluded.arguments_json, mode = excluded.mode, webhook_id = excluded.webhook_id, webhook_url = excluded.webhook_url, secret_ref = excluded.secret_ref, cursor = excluded.cursor, status = excluded.status, next_poll_ms = excluded.next_poll_ms, refresh_before_ms = excluded.refresh_before_ms, heartbeat_ms = excluded.heartbeat_ms, lease_holder = excluded.lease_holder, lease_until_ms = excluded.lease_until_ms, updated_at_ms = excluded.updated_at_ms",
+    "INSERT INTO nc_mcp_subscriptions (sub_key, server, principal, event_name, arguments_json, mode, webhook_id, webhook_url, secret_ref, cursor, status, next_poll_ms, refresh_before_ms, heartbeat_ms, lease_holder, lease_until_ms, updated_at_ms) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, NULLIF($7::text, ''), NULLIF($8::text, ''), NULLIF($9::text, ''), CASE WHEN $18::text = 'present' THEN $10::text ELSE NULL END, $11::text, CAST($12::text AS BIGINT), CAST(NULLIF($13::text, '') AS BIGINT), CAST(NULLIF($14::text, '') AS BIGINT), NULLIF($15::text, ''), CAST($16::text AS BIGINT), CAST($17::text AS BIGINT)) ON CONFLICT (sub_key) DO UPDATE SET server = excluded.server, principal = excluded.principal, event_name = excluded.event_name, arguments_json = excluded.arguments_json, mode = excluded.mode, webhook_id = excluded.webhook_id, webhook_url = excluded.webhook_url, secret_ref = excluded.secret_ref, cursor = excluded.cursor, status = excluded.status, next_poll_ms = excluded.next_poll_ms, refresh_before_ms = excluded.refresh_before_ms, heartbeat_ms = excluded.heartbeat_ms, lease_holder = excluded.lease_holder, lease_until_ms = excluded.lease_until_ms, updated_at_ms = excluded.updated_at_ms",
 ];
 const SELECT_SUB_BY_KEY: Dialects = [
     "SELECT sub_key, server, principal, event_name, arguments_json, mode, webhook_id, webhook_url, secret_ref, cursor, status, CAST(next_poll_ms AS TEXT), CAST(refresh_before_ms AS TEXT), CAST(heartbeat_ms AS TEXT), lease_holder, CAST(lease_until_ms AS TEXT), CAST(updated_at_ms AS TEXT) FROM nc_mcp_subscriptions WHERE sub_key = ?1",
@@ -109,8 +109,8 @@ const LIST_SUBS: Dialects = [
     "SELECT sub_key, server, principal, event_name, arguments_json, mode, webhook_id, webhook_url, secret_ref, cursor, status, CAST(next_poll_ms AS TEXT), CAST(refresh_before_ms AS TEXT), CAST(heartbeat_ms AS TEXT), lease_holder, CAST(lease_until_ms AS TEXT), CAST(updated_at_ms AS TEXT) FROM nc_mcp_subscriptions WHERE ($1::text = '' OR status = $1::text) ORDER BY sub_key",
 ];
 const ADVANCE_SUB_CURSOR: Dialects = [
-    "UPDATE nc_mcp_subscriptions SET cursor = NULLIF(?2, ''), next_poll_ms = CAST(?3 AS INTEGER), refresh_before_ms = CASE WHEN ?4 = '' THEN refresh_before_ms ELSE CAST(?4 AS INTEGER) END, updated_at_ms = CAST(?5 AS INTEGER) WHERE sub_key = ?1 RETURNING sub_key",
-    "UPDATE nc_mcp_subscriptions SET cursor = NULLIF($2::text, ''), next_poll_ms = CAST($3::text AS BIGINT), refresh_before_ms = CASE WHEN $4::text = '' THEN refresh_before_ms ELSE CAST($4::text AS BIGINT) END, updated_at_ms = CAST($5::text AS BIGINT) WHERE sub_key = $1::text RETURNING sub_key",
+    "UPDATE nc_mcp_subscriptions SET cursor = CASE WHEN ?6 = 'present' THEN ?2 ELSE NULL END, next_poll_ms = CAST(?3 AS INTEGER), refresh_before_ms = CASE WHEN ?4 = '' THEN refresh_before_ms ELSE CAST(?4 AS INTEGER) END, updated_at_ms = CAST(?5 AS INTEGER) WHERE sub_key = ?1 RETURNING sub_key",
+    "UPDATE nc_mcp_subscriptions SET cursor = CASE WHEN $6::text = 'present' THEN $2::text ELSE NULL END, next_poll_ms = CAST($3::text AS BIGINT), refresh_before_ms = CASE WHEN $4::text = '' THEN refresh_before_ms ELSE CAST($4::text AS BIGINT) END, updated_at_ms = CAST($5::text AS BIGINT) WHERE sub_key = $1::text RETURNING sub_key",
 ];
 const TERMINATE_SUB: Dialects = [
     "UPDATE nc_mcp_subscriptions SET status = 'terminated', updated_at_ms = CAST(?2 AS INTEGER) WHERE sub_key = ?1",
@@ -125,8 +125,8 @@ const CLAIM_SUB_LEASE: Dialects = [
     "UPDATE nc_mcp_subscriptions SET lease_holder = $2::text, lease_until_ms = CAST($3::text AS BIGINT), updated_at_ms = CAST($4::text AS BIGINT) WHERE sub_key = $1::text AND (lease_holder IS NULL OR lease_holder = $2::text OR lease_until_ms <= CAST($4::text AS BIGINT)) RETURNING sub_key",
 ];
 const INSERT_EVENT: Dialects = [
-    "INSERT INTO nc_events (kind, subscription_key, event_id, server, name, occurred_at_ms, received_at_ms, payload_json, cursor) VALUES (?1, ?2, ?3, ?4, ?5, CAST(?6 AS INTEGER), CAST(?7 AS INTEGER), ?8, NULLIF(?9, '')) ON CONFLICT (subscription_key, event_id) DO NOTHING RETURNING CAST(seq AS TEXT)",
-    "INSERT INTO nc_events (kind, subscription_key, event_id, server, name, occurred_at_ms, received_at_ms, payload_json, cursor) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, CAST($6::text AS BIGINT), CAST($7::text AS BIGINT), $8::text, NULLIF($9::text, '')) ON CONFLICT (subscription_key, event_id) DO NOTHING RETURNING CAST(seq AS TEXT)",
+    "INSERT INTO nc_events (kind, subscription_key, event_id, server, name, occurred_at_ms, received_at_ms, payload_json, cursor) VALUES (?1, ?2, ?3, ?4, ?5, CAST(?6 AS INTEGER), CAST(?7 AS INTEGER), ?8, CASE WHEN ?10 = 'present' THEN ?9 ELSE NULL END) ON CONFLICT (subscription_key, event_id) DO NOTHING RETURNING CAST(seq AS TEXT)",
+    "INSERT INTO nc_events (kind, subscription_key, event_id, server, name, occurred_at_ms, received_at_ms, payload_json, cursor) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, CAST($6::text AS BIGINT), CAST($7::text AS BIGINT), $8::text, CASE WHEN $10::text = 'present' THEN $9::text ELSE NULL END) ON CONFLICT (subscription_key, event_id) DO NOTHING RETURNING CAST(seq AS TEXT)",
 ];
 const NOTIFY_PG: &str = "SELECT pg_notify('nc_events', $1::text)";
 const TAIL_EVENTS: Dialects = [
@@ -246,6 +246,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
                             lease_holder,
                             &lease_until,
                             &updated_at,
+                            cursor_presence(record.cursor.as_deref()),
                         ],
                     }],
                 )
@@ -341,7 +342,14 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
                     "mcp_sub_advance",
                     &[SqlStatement {
                         sql: dialect.pick(&ADVANCE_SUB_CURSOR),
-                        params: vec![sub_key, cursor.unwrap_or(""), &next_poll, &refresh, &now],
+                        params: vec![
+                            sub_key,
+                            cursor.unwrap_or(""),
+                            &next_poll,
+                            &refresh,
+                            &now,
+                            cursor_presence(cursor),
+                        ],
                     }],
                 )
                 .await?;
@@ -457,6 +465,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
                             &received,
                             &payload_json,
                             cursor,
+                            cursor_presence(event.cursor.as_deref()),
                         ],
                     }],
                 )
@@ -730,6 +739,14 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpEventSink for SqlMcpStore<H> {
                 .map(|_| ())
                 .map_err(|error| McpSinkError::Backend(error.to_string()))
         })
+    }
+}
+
+const fn cursor_presence(cursor: Option<&str>) -> &'static str {
+    if cursor.is_some() {
+        "present"
+    } else {
+        "absent"
     }
 }
 
