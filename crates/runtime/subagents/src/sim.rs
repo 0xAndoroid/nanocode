@@ -74,10 +74,12 @@ pub enum Mutation {
     FailedStartDropsResult,
     LostCheckpointDropsResult,
     FactsUsageDropped,
+    FactsReattachAlways,
+    FactsReattachIgnored,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 73] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -149,6 +151,8 @@ impl Mutation {
         Self::FailedStartDropsResult,
         Self::LostCheckpointDropsResult,
         Self::FactsUsageDropped,
+        Self::FactsReattachAlways,
+        Self::FactsReattachIgnored,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -224,6 +228,8 @@ impl Mutation {
             Self::FailedStartDropsResult => "subagents_failed_start_drops_result",
             Self::LostCheckpointDropsResult => "subagents_lost_checkpoint_drops_result",
             Self::FactsUsageDropped => "subagents_facts_usage_dropped",
+            Self::FactsReattachAlways => "subagents_facts_reattach_always",
+            Self::FactsReattachIgnored => "subagents_facts_reattach_ignored",
         }
     }
 }

@@ -270,7 +270,7 @@ fn refuse_cross_vendor(
     })
 }
 
-fn is_openai_default_url(url: &str) -> bool {
+pub(super) fn is_openai_default_url(url: &str) -> bool {
     if let Ok(uri) = url.parse::<nanocode_http::types::Uri>()
         && let Some(host) = uri.host()
     {

@@ -53,6 +53,10 @@ impl App {
             );
             return;
         }
+        if let Err(error) = self.host.config.clients.check_auth_model(route, &model) {
+            self.notice(NoticeLevel::Error, error.to_string());
+            return;
+        }
         let capabilities = model.capabilities(nanocode::ModelTransport::Native);
         if let Err(error) = capabilities
             .check_thinking(thinking)

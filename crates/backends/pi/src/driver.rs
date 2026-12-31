@@ -15,7 +15,6 @@ use crate::prompts::{
     SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions, TURN_PREFIX_SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT, build_system_prompt,
 };
-use crate::retry::{Call, ProviderFailure};
 use crate::tools::tool_output_to_pi_content;
 use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
@@ -51,6 +50,7 @@ use nanocode_durability::{
 };
 use nanocode_gatelog::Hash;
 use nanocode_http::layer::Sender;
+use nanocode_model_wire::retry::{Call, ProviderFailure};
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{Atom, Signal, Slot, join_in_order, watch};
 use nanocode_tool_contracts::{ToolContext, ToolDefinition, ToolInput};
@@ -1566,7 +1566,7 @@ impl Inner {
         let cache_retention = request.cache_retention;
         if (cache_retention != CacheRetention::None
             || crate::sim::mutated(crate::sim::Mutation::SummaryLogged))
-            && self.provider_for_model(call.model) != ProviderKind::Google
+            && self.provider_for_model(call.model()) != ProviderKind::Google
         {
             let now_ms = nanocode_platform::unix_millis();
             self.last_request_unix_ms.store(now_ms, Ordering::Release);
@@ -1600,7 +1600,7 @@ impl Inner {
             cache_retention,
             private,
         } = request;
-        let model = call.model;
+        let model = call.model();
         let max_tokens = self
             .config
             .max_output_tokens
@@ -2445,7 +2445,7 @@ impl Inner {
                     call.fail(true);
                     continue;
                 };
-                (u64::from(call.index), result)
+                (u64::from(call.index()), result)
             };
             let mut response = match model_result {
                 Ok(resp) => {
@@ -3228,10 +3228,16 @@ impl PreparedCompaction for Inner {
             let mut usage = PiUsage::default();
             let unreported = AtomicU32::new(0);
             let summary = {
+                let events = if crate::sim::mutated(crate::sim::Mutation::CompactionOutputPublished)
+                {
+                    &self.config.events
+                } else {
+                    run.events()
+                };
                 let generation = self.summarize(
                     ticket.snapshot(),
                     &mut usage,
-                    run.events(),
+                    events,
                     run.focus.as_deref(),
                     || run.is_cancelled(),
                     &unreported,
@@ -3241,6 +3247,9 @@ impl PreparedCompaction for Inner {
                     summary = generation => summary,
                 }
             };
+            if crate::sim::mutated(crate::sim::Mutation::CompactionUsageDropped) {
+                usage = PiUsage::default();
+            }
             let usage = usage.to_turn_usage(None);
             Preparation {
                 usage: match unreported.load(Ordering::Acquire) {
@@ -3947,13 +3956,13 @@ mod tests {
 
     #[test]
     fn context_window_exceeded_detector_and_reasoning_preservation_work() {
-        assert!(crate::retry::failure::context_overflow(
+        assert!(nanocode_model_wire::retry::context_overflow(
             "OpenAI HTTP 400: context_length_exceeded"
         ));
-        assert!(crate::retry::failure::context_overflow(
+        assert!(nanocode_model_wire::retry::context_overflow(
             "Anthropic HTTP 400: prompt is too long: 210000 tokens > 200000 maximum"
         ));
-        assert!(!crate::retry::failure::context_overflow(
+        assert!(!nanocode_model_wire::retry::context_overflow(
             "invalid tool schema"
         ));
         let openai_reasoning = vec![PiContent::ReasoningItem {

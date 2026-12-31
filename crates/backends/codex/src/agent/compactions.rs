@@ -28,6 +28,45 @@ pub(crate) struct Compactions {
     pub(super) shutdown: super::driver::DriverShutdown,
 }
 
+#[derive(Clone)]
+pub(crate) struct SummarySource {
+    commands: mpsc::WeakSender<Command>,
+    pub(super) ticket: Arc<Ticket<Compactions>>,
+}
+
+thread_local! {
+    static PRESERVING: std::cell::RefCell<Option<SummarySource>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+pub(crate) struct Entered(Option<SummarySource>);
+
+impl nanocode_sys::Scope for SummarySource {
+    type Entered<'a> = Entered;
+
+    fn enter(&self) -> Entered {
+        Entered(PRESERVING.replace(Some(self.clone())))
+    }
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        PRESERVING.set(self.0.take());
+    }
+}
+
+pub(super) fn preserving(commands: &mpsc::Sender<Command>) -> Option<Arc<Ticket<Compactions>>> {
+    PRESERVING.with_borrow(|source| {
+        let source = source.as_ref()?;
+        source
+            .commands
+            .upgrade()?
+            .same_channel(commands)
+            .then(|| Arc::clone(&source.ticket))
+    })
+}
+
 pub(crate) struct IdleInstall<'a> {
     pub(crate) execution: &'a Execution,
     pub(super) lineage_id: &'a Arc<str>,
@@ -149,7 +188,10 @@ impl PreparedCompaction for Compactions {
             let (result, prepared) = oneshot::channel();
             if let Some(commands) = self.commands.upgrade() {
                 let command = Command::PrepareCompaction {
-                    ticket,
+                    source: SummarySource {
+                        commands: self.commands.clone(),
+                        ticket,
+                    },
                     run,
                     result,
                 };

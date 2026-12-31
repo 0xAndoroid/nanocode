@@ -140,7 +140,7 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
                 false => ForkKeep::Stored(None),
             };
             let (point, origin) = request.into_parts();
-            let point = super::backend::resolve_fork_point(point, &conversation_id)?;
+            let point = super::backend::resolve_fork_point(&commands, point, &conversation_id)?;
             created(request_fork(&commands, &shutdown, point, origin, session_id, keep).await).await
         })
     }

@@ -103,7 +103,7 @@ impl ResponsesHttp {
             return Ok(());
         }
         self.client
-            .preconnect(format!("{}/responses", api_base_url.trim_end_matches('/')))
+            .preconnect(super::endpoint::responses_url(api_base_url))
             .await
             .map_err(map_http_error)
     }
@@ -194,7 +194,7 @@ impl ResponsesHttp {
                 .send_host(api_base_url, auth, profile, routing, request)
                 .await;
         }
-        let endpoint = format!("{}/responses", api_base_url.trim_end_matches('/'));
+        let endpoint = super::endpoint::responses_url(api_base_url);
         let mut builder = client
             .post(endpoint)
             .header(header::CONTENT_TYPE, "application/json")
@@ -735,7 +735,7 @@ impl ResponsesHttp {
             .host
             .as_deref()
             .ok_or(ResponsesError::HostUnavailable)?;
-        let endpoint = format!("{}/responses", api_base_url.trim_end_matches('/'));
+        let endpoint = super::endpoint::responses_url(api_base_url);
         let turn_state = routing
             .turn_state
             .filter(|value| header::HeaderValue::from_bytes(value.as_bytes()).is_ok());

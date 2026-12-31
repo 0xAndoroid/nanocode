@@ -299,6 +299,10 @@ pub fn fork_cut_key(id: &str) -> Vec<u8> {
     [FORK_CUT_PREFIX, id.as_bytes()].concat()
 }
 
+pub const STORED_CELLS_SESSION_PREFIX: &str = "\0stored\0";
+
+pub const JOURNAL_CELLS_SESSION_PREFIX: &str = "\0journal\0";
+
 #[must_use]
 pub fn cells_key(session: &Session) -> Vec<u8> {
     [CELLS_PREFIX, session.id().as_bytes()].concat()
@@ -348,6 +352,14 @@ pub struct PruneOutcome {
 type SessionRecord = (String, Vec<u8>);
 
 pub trait GateStore: MaybeSend + MaybeSync {
+    fn forget<'a>(&'a self, _session: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async {
+            Err(StoreError::Backend(
+                "this gate store cannot delete sessions".to_owned(),
+            ))
+        })
+    }
+
     fn keeps_records(&self) -> bool {
         false
     }
@@ -891,6 +903,16 @@ impl<S> NotifyingGates<S> {
 }
 
 impl<S: GateStore> GateStore for NotifyingGates<S> {
+    fn forget<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let deleted = self.inner.forget(session).await?;
+            self.dirty.update(|dirty| {
+                dirty.remove(session.id());
+            });
+            Ok(deleted)
+        })
+    }
+
     fn keeps_records(&self) -> bool {
         self.inner.keeps_records()
     }

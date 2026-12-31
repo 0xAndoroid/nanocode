@@ -27,6 +27,7 @@ pub(super) fn open_session<'a>(
             )
             .into());
         }
+        host.config.clients.check_auth_model(route, &model)?;
         let checkpoint_thinking = stored.checkpoint_thinking()?;
         let recorded_tier = stored.checkpoint_service_tier()?.or_else(|| {
             stored

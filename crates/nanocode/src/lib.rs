@@ -103,6 +103,47 @@ pub mod pi {
         }
     }
 }
+#[cfg(all(
+    feature = "freehand",
+    not(any(nanocode_claude_only, nanocode_claude_codex_only))
+))]
+pub mod freehand {
+    pub use nanocode_backend_freehand::{
+        AnthropicEndpoint, BASH_DESCRIPTION, CacheRetention, DEFAULT_ANTHROPIC_BASE_URL,
+        DEFAULT_CODEX_BASE_URL, DEFAULT_GOOGLE_BASE_URL, DEFAULT_MODEL, DEFAULT_OPENAI_BASE_URL,
+        Deadline, Endpoints, FAMILY, FORMAT, FreehandCheckpoint, FreehandCheckpointFormat,
+        FreehandDecision, FreehandExtract, FreehandFold, FreehandHarness, GoogleEndpoint,
+        HAND_TOOLS, OpenAiEndpoint, ProviderKind, SYSTEM_PROMPT, Spend, SpendCapReached, UsdAmount,
+        Wire, default_context_window, default_max_output_tokens, host_tools, list_price,
+        local_tools, native_sender,
+    };
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct Freehand;
+
+    impl crate::BackendKind for Freehand {
+        type Model = String;
+
+        fn backend_id() -> crate::BackendId {
+            crate::BackendId::new(FAMILY)
+        }
+
+        fn model_id(model: &Self::Model) -> &str {
+            model.as_str()
+        }
+    }
+
+    pub trait FreehandBuilder {
+        #[must_use]
+        fn freehand(self, harness: impl Into<FreehandHarness>) -> Self;
+    }
+
+    impl<B> FreehandBuilder for crate::NanocodeBuilder<B> {
+        fn freehand(self, harness: impl Into<FreehandHarness>) -> Self {
+            self.harness(harness.into())
+        }
+    }
+}
 #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
 pub use nanocode_backend_codex::CodexHarness;
 pub type Harness = nanocode_agent::Harness<Defaults>;
@@ -280,6 +321,11 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
                 not(any(nanocode_claude_only, nanocode_claude_codex_only))
             ))]
             <pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats,
+            #[cfg(all(
+                feature = "freehand",
+                not(any(nanocode_claude_only, nanocode_claude_codex_only))
+            ))]
+            <freehand::FreehandHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats,
         ];
         formats.iter().flat_map(|formats| formats()).collect()
     }
@@ -297,6 +343,11 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
                 not(any(nanocode_claude_only, nanocode_claude_codex_only))
             ))]
             <pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts,
+            #[cfg(all(
+                feature = "freehand",
+                not(any(nanocode_claude_only, nanocode_claude_codex_only))
+            ))]
+            <freehand::FreehandHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts,
         ];
         extracts.iter().flat_map(|extracts| extracts()).collect()
     }
@@ -545,6 +596,11 @@ pub mod gates {
     #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
     pub use nanocode_backend_codex::durability::{CodexExtract, CodexFold};
     #[cfg(all(
+        feature = "freehand",
+        not(any(nanocode_claude_only, nanocode_claude_codex_only))
+    ))]
+    pub use nanocode_backend_freehand::{FreehandExtract, FreehandFold};
+    #[cfg(all(
         feature = "pi",
         not(any(nanocode_claude_only, nanocode_claude_codex_only))
     ))]
@@ -558,15 +614,15 @@ pub mod gates {
 
 pub mod session_host {
     pub use nanocode_agent::Guarded;
-    #[cfg(not(nanocode_gates_only))]
-    pub use nanocode_agent::{
-        Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
-    };
     pub use nanocode_agent::{
         Attach, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError, InboxHost,
         LogEntry, LogPage, LoggedEvent, MovedQueued, Next, PassEnd, Recording, Replaced,
         SessionLog, Started, Submission, Submitted, TurnInbox, TurnLog, TurnRecord, TurnRetry,
         TurnState, Verdict, Wake, inbox_sim, submission_digest,
+    };
+    #[cfg(not(nanocode_gates_only))]
+    pub use nanocode_agent::{
+        Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
     };
 }
 
@@ -656,6 +712,11 @@ pub mod prelude {
     #[cfg(not(nanocode_gates_only))]
     pub use crate::durability::MemoryStore;
     pub use crate::durability::SessionStore;
+    #[cfg(all(
+        feature = "freehand",
+        not(any(nanocode_claude_only, nanocode_claude_codex_only))
+    ))]
+    pub use crate::freehand::{FreehandBuilder, FreehandHarness};
     #[cfg(all(
         feature = "pi",
         not(any(nanocode_claude_only, nanocode_claude_codex_only))

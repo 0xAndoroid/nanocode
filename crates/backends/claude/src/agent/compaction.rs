@@ -561,7 +561,14 @@ impl State {
         {
             head.push(Message::effort(effort).into());
         }
-        let hook_at = head.len();
+        let hook_at = if install.trigger == CompactionTrigger::Threshold
+            && unfinished_server_turn_start(&tail).is_none()
+            && !crate::sim::mutated(crate::sim::Mutation::PostCompactContextBeforeRetained)
+        {
+            head.len() + tail.len()
+        } else {
+            head.len()
+        };
         let place = |at: usize| -> Result<u32> {
             let offset = at.saturating_sub(install.cut.items);
             let before = after

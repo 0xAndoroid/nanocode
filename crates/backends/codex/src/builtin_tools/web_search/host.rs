@@ -244,7 +244,13 @@ fn streamed(body: &[u8]) -> Result<Value, String> {
             Some("response.output_item.done") => output.push(event["item"].take()),
             Some("response.completed" | "response.incomplete" | "response.failed") => {
                 let mut response = event["response"].take();
-                response["output"] = Value::Array(output);
+                let incomplete = event["type"] == "response.incomplete";
+                if !incomplete || response["output"].as_array().is_none_or(Vec::is_empty) {
+                    response["output"] = Value::Array(output);
+                }
+                if incomplete {
+                    response["status"] = Value::String("incomplete".to_owned());
+                }
                 return Ok(response);
             }
             Some("error") => return Err(format!("web search failed: {event}")),
@@ -257,6 +263,17 @@ fn streamed(body: &[u8]) -> Result<Value, String> {
 fn answer(response: &Value) -> Result<String, String> {
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         return Err(format!("web search failed: {error}"));
+    }
+    let incomplete = response["status"] == "incomplete"
+        && !crate::sim::mutated(crate::sim::Mutation::WebSearchIncompleteAsSuccess);
+    if incomplete {
+        let reason = response["incomplete_details"]["reason"].as_str();
+        if reason != Some("max_output_tokens") {
+            return Err(format!(
+                "web search response incomplete: {}",
+                reason.unwrap_or("no reason reported")
+            ));
+        }
     }
     let mut text = String::new();
     let mut sources: Vec<(String, String)> = Vec::new();
@@ -295,6 +312,9 @@ fn answer(response: &Value) -> Result<String, String> {
     } else {
         text.trim().to_owned()
     };
+    if incomplete {
+        out.push_str("\n\n(Cut off at the output limit.)");
+    }
     if !sources.is_empty() {
         out.push_str("\n\nSources:");
         for (url, title) in sources.iter().take(MAX_SOURCES) {

@@ -34,8 +34,10 @@ pub enum Mutation {
     FactsForkInMemory,
     FactsDeferredChildInMemory,
     FactsForkOverHistory,
+    FactsForkSeedSkipped,
     FactsChildUnrecorded,
     FactsCacheKeyUnrestored,
+    FactsUsageUnrestored,
     FactsContextUnreinjected,
     SharedPrefixCacheKey,
     TurnEnvelopeDropped,
@@ -123,6 +125,10 @@ pub enum Mutation {
     CompactionUnbounded,
     TitleThinkingIgnored,
     ReopenErrorDropped,
+    PreCompactionSnapshotStale,
+    PostCompactionContextDropped,
+    WebSearchIncompleteAsSuccess,
+    ImageOriginMissing,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

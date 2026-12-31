@@ -142,7 +142,7 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
             "replayed":true,"model_calls":0,"tool_calls":0,
             "duration_ms":0,"duration_ns":0,
             "final_message":result.as_ref().ok().map(TurnResult::final_message),
-            "usage":event::RunUsage::from(usage),
+            "usage":usage.unwrap_or(&TurnUsage::default()),
             "error":result.as_ref().err().map(ToString::to_string),
             "estimated_cost":cost,
             "cost_usd":cost.map(|cost| cost.amount().as_f64()),

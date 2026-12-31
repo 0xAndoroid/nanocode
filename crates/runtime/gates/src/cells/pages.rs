@@ -17,7 +17,9 @@ pub(super) struct Pages {
 }
 
 fn key(id: &str, lane: u64, offset: usize) -> Session {
-    Session::new(format!("\0journal\0{lane}\0{offset}\0{id}"))
+    Session::new(format!(
+        "{JOURNAL_CELLS_SESSION_PREFIX}{lane}\0{offset}\0{id}"
+    ))
 }
 
 impl Head {

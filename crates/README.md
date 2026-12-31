@@ -39,6 +39,7 @@
 | `nanocode-http`, `nanocode-zstd`, `nanocode-tls` | HTTP layer contracts and retry rules, a streaming zstd decoder, cached TLS configuration |
 | `nanocode-mcp`, `nanocode-mcp-http` | The MCP client: portable session engine; native Streamable HTTP and OAuth |
 | `nanocode-google-auth` | Google Cloud access tokens from Application Default Credentials: user, service account, impersonated and workload identity credentials, the metadata server, gcloud |
+| `nanocode-model-wire` | One message model over the Anthropic Messages, OpenAI Responses and Gemini wires: request builders, streaming, retries and response events, for the drivers that run any of them (Pi, Freehand) |
 | `nanocode-schema` | JSON Schema validation for output contracts |
 | `nanocode-home` | The Nanocode home, AGENTS.md and skill discovery, shell detection, user services |
 | `nanocode-image`, `nanocode-audio` | Prompt image preparation; audio token accounting |
@@ -67,6 +68,7 @@
 | `nanocode-backend-antigravity-client` | The Gemini wire format, SSE streaming, retries, explicit context caching |
 | `nanocode-backend-antigravity-tools` | Antigravity's engine tools, their declarations and output formats |
 | `nanocode-backend-antigravity` | The Antigravity driver, its pinned prompts, reminders and compaction |
+| `nanocode-backend-freehand` | The Freehand driver: its pinned prompt and bash tool, the transcript file the model edits and its durable replacement, the meter and the spend cap |
 | `nanocode-backend-claude-client` | The Messages wire format, authentication, credential pools, the subscription wire, streaming, message threads |
 | `nanocode-backend-claude-tools` | Claude's tool definitions and handlers |
 | `nanocode-backend-claude-host` | Claude's tool handlers bound to the tool host and process runner: Bash and background jobs, file tools, Code Mode policy, hand and runner tool sets |

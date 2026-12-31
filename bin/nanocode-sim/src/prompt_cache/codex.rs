@@ -7,14 +7,14 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use nanocode::{
     Agent, CodexHarness, CustomModel, ForkRequest, FunctionTool, HarnessFamily, ModelSelection,
-    Nanocode, OpenAi, PromptRequest, ReasoningSummary, ServiceTier, Thinking, Tools,
+    Nanocode, OpenAi, PromptRequest, ReasoningSummary, ServiceTier, Thinking, Tools, WeakAgent,
 };
 use nanocode_agent::TurnLog as _;
 use nanocode_backend_codex::{
@@ -34,7 +34,10 @@ use nanocode_backend_codex::{
         },
     },
     durability::{CodexDecision, CodexExtract, CodexFacts, CodexFold},
-    execution::{BeforeToolCall, ExecutionFuture, ToolCallDecision, ToolCallRequest},
+    execution::{
+        AfterCompaction, AfterCompactionRequest, BeforeCompaction, BeforeCompactionRequest,
+        BeforeToolCall, CompactionReceipt, ExecutionFuture, ToolCallDecision, ToolCallRequest,
+    },
     sim::prefix_key_for_sim,
 };
 use nanocode_durability::{
@@ -43,7 +46,7 @@ use nanocode_durability::{
 };
 use nanocode_gatelog::{AtRisk, Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
-use nanocode_sync::Slot;
+use nanocode_sync::{Slot, oneshot};
 use nanocode_sys::base64::STANDARD;
 use nanocode_tool_host::image::{Image, ImageHistory, Pixels, encode_png};
 use nanocode_tool_runtime::{
@@ -93,6 +96,7 @@ pub fn run(
     check_pdf_compaction_budget(seed, digest, stats)?;
     interrupted::check(seed, digest, stats)?;
     check_compaction_usage_reported(seed, digest, stats)?;
+    check_fork_during_summary(seed)?;
     Ok(())
 }
 
@@ -218,8 +222,8 @@ struct RecordedWsMessage {
     json: Value,
 }
 
-#[derive(Clone)]
 enum HttpPlan {
+    Hold(oneshot::Sender<oneshot::Sender<Vec<u8>>>),
     ResponsesText {
         response_id: String,
         text: String,
@@ -540,6 +544,15 @@ impl HostTransport for ArcSimWire {
                 st.http_plans.pop_front()
             });
             let bytes = match plan {
+                Some(HttpPlan::Hold(entered)) => {
+                    let (send, reply) = oneshot::channel();
+                    entered
+                        .send(send)
+                        .map_err(|_| HostError::new("no observer for held request"))?;
+                    reply
+                        .await
+                        .map_err(|_| HostError::new("held request lost its reply"))?
+                }
                 Some(HttpPlan::ResponsesText { response_id, text }) => {
                     let item = json!({
                         "type": "message",
@@ -3570,6 +3583,203 @@ fn assert_call_payload(
     Ok(())
 }
 
+struct CheckCompactionBoundary(Arc<Slot<WeakAgent>>);
+
+impl BeforeCompaction for CheckCompactionBoundary {
+    fn preserve(
+        &self,
+        request: BeforeCompactionRequest,
+    ) -> ExecutionFuture<'_, Result<CompactionReceipt, nanocode::NanocodeError>> {
+        Box::pin(async move {
+            if request
+                .messages
+                .iter()
+                .any(|message| message.text == "turn 3")
+            {
+                let agent = self
+                    .0
+                    .take()
+                    .and_then(|agent| agent.upgrade())
+                    .ok_or_else(|| {
+                        nanocode::NanocodeError::BeforeCompactionFailed(
+                            "missing parent agent".into(),
+                        )
+                    })?;
+                let parent_has_tool = checkpoint_has_tool_round(&agent).await?;
+                let (child, _) = agent.fork(ForkRequest::latest()).await?;
+                let fork_has_tool = checkpoint_has_tool_round(&child).await?;
+                if !parent_has_tool || !fork_has_tool {
+                    return Err(nanocode::NanocodeError::BeforeCompactionFailed(format!(
+                        "missing recent tool round: parent={parent_has_tool}, fork={fork_has_tool}"
+                    )));
+                }
+            }
+            Ok(CompactionReceipt {
+                receipt_id: request.boundary_id,
+            })
+        })
+    }
+}
+
+async fn checkpoint_has_tool_round(agent: &Agent) -> Result<bool, nanocode::NanocodeError> {
+    let payload: Value = agent
+        .checkpoint()
+        .await?
+        .payload()
+        .decode()
+        .map_err(|error| nanocode::NanocodeError::InvalidCheckpoint(error.to_string()))?;
+    let text = payload.to_string();
+    Ok(text.contains("call_cu_t3_") && text.contains("\"pong\""))
+}
+
+const COMPACTION_CONTEXT: &str = "Read the host's compacted history note.";
+
+#[derive(Default)]
+struct CompactionNote(AtomicU32);
+
+impl AfterCompaction for CompactionNote {
+    fn additional_context(
+        &self,
+        request: AfterCompactionRequest,
+    ) -> ExecutionFuture<'_, Result<Option<String>, nanocode::NanocodeError>> {
+        Box::pin(async move {
+            if request.root_session_id.is_empty() {
+                return Err(nanocode::NanocodeError::InvalidRequest(
+                    "missing post-compaction session ID".into(),
+                ));
+            }
+            let number = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Some(format!("{COMPACTION_CONTEXT} {number}")))
+        })
+    }
+}
+
+fn check_compaction_note(label: &str, request: &Value, number: u32) -> Result<(), String> {
+    let note = format!("{COMPACTION_CONTEXT} {number}");
+    let items = request["input"]
+        .as_array()
+        .ok_or("missing Codex request input")?;
+    let mut compaction = false;
+    for item in items {
+        compaction |= item["type"] == "compaction";
+        if item["role"] == "user" && item["content"][0]["text"] == note.as_str() {
+            return if compaction {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label}: post-compaction context preceded the summary"
+                ))
+            };
+        }
+    }
+    Err(format!("{label}: missing post-compaction context"))
+}
+
+fn check_fork_during_summary(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    let wire = SimWire::new(Arc::clone(&clock));
+    let (hold_summary, summary) = oneshot::channel();
+    let (hold_generation, generation) = oneshot::channel();
+    wire.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_before_summary_{seed}"),
+        text: "finished before summary".into(),
+    });
+    wire.push_http(HttpPlan::Hold(hold_summary));
+    wire.push_http(HttpPlan::Hold(hold_generation));
+    run_to_completion(seed, &clock, async move {
+        let env = SimGateEnv::new(&format!("codex-fork-summary-{seed}"))?;
+        let client = base_openai_https(&wire, Model::Sol62, false)?;
+        let runtime = Nanocode::builder(crate::context())
+            .runner_management(false)
+            .without_cua()
+            .gates(Arc::clone(&env.facts))
+            .acknowledge_started_turns()
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .openai(
+                CodexHarness::new(client)
+                    .direct_tools_for(|_| true)
+                    .configure(|builder| {
+                        Ok(builder.before_compaction(CheckCompactionBoundary(Arc::default())))
+                    }),
+            )
+            .build()
+            .map_err(|err| err.to_string())?;
+        let (agent, _events) = runtime
+            .spawn()
+            .harness_model(ModelSelection::Codex(Model::Sol62))
+            .build()
+            .await
+            .map_err(|err| err.to_string())?;
+        run_turn(&agent, "first turn", "before-summary").await?;
+        let ticket = agent
+            .begin_compaction(None)
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or("no summary after completed turn")?;
+        let summary = summary.await.map_err(|_| "summary did not start")?;
+        let turn = agent
+            .prompt(PromptRequest::new("unfinished during summary").request_id("during-summary"))
+            .await
+            .map_err(|err| err.to_string())?;
+        let generation = generation.await.map_err(|_| "generation did not start")?;
+        let (child, _) = agent
+            .fork(ForkRequest::latest())
+            .await
+            .map_err(|err| err.to_string())?;
+        let checkpoint = child.checkpoint().await.map_err(|err| err.to_string())?;
+        let payload: Value = checkpoint
+            .payload()
+            .decode()
+            .map_err(|err| err.to_string())?;
+        let text = payload.to_string();
+        let requests = wire.http_requests();
+        if !matches!(requests.as_slice(), [_, compact, next]
+            if compact.body.contains("compaction_trigger") && next.body.contains("unfinished during summary"))
+            || summary.is_closed()
+            || generation.is_closed()
+        {
+            return Err(format!(
+                "fork needed both requests pending: {} sends, summary closed={}, generation closed={}",
+                requests.len(),
+                summary.is_closed(),
+                generation.is_closed()
+            ));
+        }
+        if !text.contains("finished before summary") || text.contains("unfinished during summary") {
+            return Err("ordinary fork during summary did not stop at the completed turn".into());
+        }
+        generation
+            .send(responses_sse(
+                "resp_after_fork",
+                [json!({
+                    "type": "message", "id": "msg_after_fork", "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "finished after fork" }]
+                })],
+            ))
+            .map_err(|_| "generation ended before release")?;
+        let result = turn
+            .result()
+            .await
+            .map_err(|err| format!("turn after fork: {err}"))?;
+        if result.final_message() != "finished after fork" {
+            return Err("the held turn did not receive its reply".into());
+        }
+        ticket.cancel();
+        let receipt = ticket.receipt().await;
+        match &receipt.outcome {
+            nanocode::compaction::CompactionOutcome::Cancelled => {}
+            nanocode::compaction::CompactionOutcome::Failed(error) => {
+                return Err(format!("held summary failed: {error}"));
+            }
+            nanocode::compaction::CompactionOutcome::Installed(_) => {
+                return Err("held summary installed without a reply".into());
+            }
+        }
+        Ok(())
+    })
+}
+
 fn check_compaction_usage_reported(
     seed: u64,
     digest: &mut u64,
@@ -3711,6 +3921,11 @@ fn check_compaction_usage_reported(
         usage: explicit_cmp_usage.wire_json(),
     });
 
+    wire_exp.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_cu_exp_reopened_{seed}"),
+        text: "reopened".to_owned(),
+    });
+
     let state_id_exp = format!("codex-cmp-usage-exp-{seed}-{:x}", rng.draw());
     let wire_run = Arc::clone(&wire);
     let wire_exp_run = Arc::clone(&wire_exp);
@@ -3734,7 +3949,10 @@ fn check_compaction_usage_reported(
             .tool(PingTool)
             .build()
             .map_err(|err| format!("compaction usage tools build: {err}"))?;
+        let boundary = Arc::new(Slot::new(None));
         let (agent, events) = CodexBuilder::new(openai, crate::context())
+            .before_compaction(CheckCompactionBoundary(Arc::clone(&boundary)))
+            .after_compaction(CompactionNote::default())
             .workspace(sim_workspace())
             .tools(tools)
             .durability(durable)
@@ -3742,6 +3960,7 @@ fn check_compaction_usage_reported(
             .map_err(|err| format!("compaction usage durability: {err}"))?
             .build()
             .map_err(|err| format!("compaction usage agent build: {err}"))?;
+        let _ = boundary.put(agent.downgrade());
 
         let gate_log = nanocode_agent::GateLog::open(env.facts.log(&state_id), &state_id)
             .await
@@ -3851,6 +4070,9 @@ fn check_compaction_usage_reported(
             .finish("t3", nanocode_agent::TurnState::Completed, &Map::new())
             .await
             .map_err(|err| format!("finish t3: {err}"))?;
+        if !boundary.is_empty() {
+            return Err("mid-turn preservation hook did not run".to_owned());
+        }
         assert_turn_usage("t3", t3.usage.as_ref(), t3_call1_usage.add(t3_call2_usage))?;
 
         assert_summary_usage(&agent, "mid-turn compaction", mid_cmp_usage)?;
@@ -3897,6 +4119,7 @@ fn check_compaction_usage_reported(
             .map_err(|err| format!("explicit compaction openai build: {err}"))?;
         let exp_durable = exp_env.open_durable(&state_id_exp).await?;
         let (exp_agent, exp_events) = CodexBuilder::new(exp_openai, crate::context())
+            .after_compaction(CompactionNote::default())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(exp_durable)
@@ -3989,6 +4212,17 @@ fn check_compaction_usage_reported(
             explicit_cmp_usage,
         )?;
 
+        let openai = base_openai_https(&wire_exp_run, Model::Sol62, false)?;
+        let (reopened, _events) = CodexBuilder::new(openai, crate::context())
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .durability(exp_env.reopen_durable(&state_id_exp).await?)
+            .await
+            .map_err(|err| format!("reopen compacted agent durability: {err}"))?
+            .build()
+            .map_err(|err| format!("reopen compacted agent: {err}"))?;
+        let _ = run_turn(&reopened, "after reopen", "exp-t2").await?;
+
         Ok((
             t2_calls[0].1.to_string(),
             t3_calls[mid_idx].1.to_string(),
@@ -3997,19 +4231,22 @@ fn check_compaction_usage_reported(
     })?;
 
     let reqs = wire.http_requests();
-    if reqs.len() != 6 {
+    let [_, _, pre_turn, _, _, mid_turn] = reqs.as_slice() else {
         return Err(format!(
             "compaction usage: expected 6 auto-compaction HTTP requests, got {}",
             reqs.len()
         ));
-    }
+    };
+    check_compaction_note("pre-turn", &pre_turn.json, 1)?;
+    check_compaction_note("mid-turn", &mid_turn.json, 2)?;
     let exp_reqs = wire_exp.http_requests();
-    if exp_reqs.len() != 2 {
+    let [_, _, after_reopen] = exp_reqs.as_slice() else {
         return Err(format!(
-            "compaction usage: expected 2 explicit-compaction HTTP requests, got {}",
+            "compaction usage: expected 3 explicit-compaction HTTP requests, got {}",
             exp_reqs.len()
         ));
-    }
+    };
+    check_compaction_note("reopened explicit", &after_reopen.json, 1)?;
     feed_bytes(digest, recorded.0.as_bytes());
     feed_bytes(digest, recorded.1.as_bytes());
     feed_bytes(digest, recorded.2.as_bytes());

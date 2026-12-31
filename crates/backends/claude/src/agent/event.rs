@@ -38,32 +38,6 @@ pub(super) struct RunStarted<'a> {
     pub(super) instruction_bytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-pub(super) struct RunUsage {
-    pub(super) input_tokens: u64,
-    pub(super) cached_input_tokens: u64,
-    pub(super) cache_write_input_tokens: u64,
-    pub(super) output_tokens: u64,
-    pub(super) reasoning_output_tokens: u64,
-    pub(super) total_tokens: u64,
-}
-
-impl From<Option<&TurnUsage>> for RunUsage {
-    fn from(usage: Option<&TurnUsage>) -> Self {
-        match usage {
-            Some(usage) => Self {
-                input_tokens: usage.input_tokens(),
-                cached_input_tokens: usage.cached_input_tokens(),
-                cache_write_input_tokens: usage.cache_write_input_tokens(),
-                output_tokens: usage.output_tokens(),
-                reasoning_output_tokens: usage.reasoning_output_tokens(),
-                total_tokens: usage.total_tokens(),
-            },
-            None => Self::default(),
-        }
-    }
-}
-
 #[derive(Serialize)]
 pub(super) struct RunFinished<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,7 +52,8 @@ pub(super) struct RunFinished<'a> {
     pub(super) orchestration: &'static str,
     pub(super) duration_ms: u64,
     pub(super) duration_ns: u64,
-    pub(super) usage: RunUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) usage: Option<&'a TurnUsage>,
     pub(super) estimated_cost: Option<&'a EstimatedUsdCost>,
     pub(super) cost_usd: Option<f64>,
     pub(super) cost_status: CostStatus,
@@ -725,7 +700,7 @@ mod tests {
             orchestration: "claude",
             duration_ms: 42,
             duration_ns: 42_000_000,
-            usage: RunUsage::from(Some(&usage)),
+            usage: Some(&usage),
             estimated_cost: usage.estimated_cost(),
             cost_usd: usage.estimated_cost().map(|cost| cost.amount().as_f64()),
             cost_status: usage.cost_status(),

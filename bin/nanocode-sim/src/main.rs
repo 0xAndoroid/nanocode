@@ -35,6 +35,8 @@ mod durable;
 #[cfg(unix)]
 mod egress;
 mod endaftertools;
+#[path = "../../nanocode/src/custom_endpoint/resolve.rs"]
+mod endpoint_resolve;
 mod eventcursor;
 mod executor;
 mod external;
@@ -44,6 +46,7 @@ mod forkboundary;
 mod forkdriver;
 mod forktransient;
 mod formats;
+mod freehand;
 mod gatecancel;
 mod gatelog_sim;
 mod gatetable;
@@ -174,7 +177,9 @@ use crate::{
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
+    eventcursor::{EventCursorMutation, EventCursorStats},
     formats::{FormatsMutation, FormatsStats},
+    freehand::{FreehandMutation, FreehandStats},
     gcunwind::{GcUnwindMutation, GcUnwindStats},
     gitremote::{GitRemoteMutation, GitRemoteStats},
     handauto::{HandAutoMutation, HandAutoStats},
@@ -184,7 +189,6 @@ use crate::{
     hostinterrupt::{HostInterruptMutation, HostInterruptStats},
     httpd::WireMutation,
     httpserver::{HttpServerMutation, HttpServerStats},
-    eventcursor::{EventCursorMutation, EventCursorStats},
     inboxstress::{InboxStressMutation, InboxStressStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
     lease::{LeaseMutation, LeaseStats},
@@ -314,6 +318,7 @@ struct Args {
     pi_parity: PiParityMutation,
     compaction_cache: compaction_cache::Mutation,
     fork: Option<forkdriver::Selected>,
+    freehand: FreehandMutation,
     cold_resume_wire: ColdResumeWireMutation,
     prompt_cache: PromptCacheMutation,
     wire_parity: WireParityMutation,
@@ -563,6 +568,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
     let mut compaction_cache = compaction_cache::Mutation::NONE;
+    let mut freehand = FreehandMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut prompt_cache = PromptCacheMutation::None;
     let mut wire_parity = WireParityMutation::None;
@@ -772,6 +778,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::CompactionCache, Some(name)) => {
             compaction_cache = compaction_cache::Mutation::parse(name)?;
         }
+        (Scenario::Freehand, Some(name)) => freehand = FreehandMutation::parse(name)?,
         (Scenario::ColdResumeWire, Some(name)) => {
             cold_resume_wire = ColdResumeWireMutation::parse(name)?;
         }
@@ -882,6 +889,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         pi_parity,
         compaction_cache,
         fork,
+        freehand,
         cold_resume_wire,
         prompt_cache,
         wire_parity,
@@ -1066,6 +1074,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if let Some(fork) = args.fork {
         return fork.replay(seed);
+    }
+    if args.scenario == Scenario::Freehand {
+        return freehand::replay(seed, args.freehand);
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::replay(seed, args.cold_resume_wire);
@@ -1469,6 +1480,7 @@ fn mutations() -> ExitCode {
     );
     add("pi_parity", PiParityMutation::names());
     forkdriver::mutations(&mut add);
+    add("freehand", FreehandMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
     add("formats", FormatsMutation::names());
@@ -1575,6 +1587,7 @@ struct Totals {
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
     fork_totals: forkdriver::Totals,
+    freehand_totals: FreehandStats,
     cold_resume_wire_totals: ColdResumeWireStats,
     prompt_cache_totals: PromptCacheStats,
     wire_parity_totals: WireParityStats,
@@ -1658,6 +1671,7 @@ impl Totals {
             .add(&other.cross_provider_parity_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
         self.fork_totals.add(&other.fork_totals);
+        self.freehand_totals.add(&other.freehand_totals);
         self.cold_resume_wire_totals
             .add(&other.cold_resume_wire_totals);
         self.prompt_cache_totals.merge(&other.prompt_cache_totals);
@@ -2094,6 +2108,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.fork_totals,
         ),
+        Scenario::Freehand => freehand::judge(
+            seed,
+            args.freehand,
+            args.twice,
+            args.options.verbose,
+            &mut totals.freehand_totals,
+        ),
         Scenario::ColdResumeWire => cold_resume_wire::judge(
             seed,
             args.cold_resume_wire,
@@ -2427,6 +2448,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::CompactionCache
             && args.compaction_cache != compaction_cache::Mutation::NONE)
         || args.fork.is_some_and(forkdriver::Selected::is_experiment)
+        || (args.scenario == Scenario::Freehand && args.freehand != FreehandMutation::None)
         || (args.scenario == Scenario::ColdResumeWire
             && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::PromptCache
@@ -2549,6 +2571,7 @@ fn main() -> ExitCode {
         cross_provider_parity_totals,
         pi_parity_totals,
         fork_totals,
+        freehand_totals,
         cold_resume_wire_totals,
         prompt_cache_totals,
         wire_parity_totals,
@@ -3073,6 +3096,16 @@ fn main() -> ExitCode {
     }
     if let Some(fork) = args.fork {
         return fork.report(&args.seeds, passed, failed, args.twice, &fork_totals);
+    }
+    if args.scenario == Scenario::Freehand {
+        return freehand::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.freehand,
+            &freehand_totals,
+        );
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::report(

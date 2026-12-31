@@ -112,6 +112,7 @@ pub enum Mutation {
     OpenAiForkChangesCacheKey,
     CompactionDropsEffortUpdates,
     CompactionLowersTopLevelEffort,
+    SystemNoteStopsAtEffortUpdate,
     CompactionRewritesCachedMedia,
     CompactionDropsInstructions,
     ToolSchemaKeysUncanonicalized,
@@ -230,6 +231,7 @@ pub enum Mutation {
     SummarySkipsFallback,
     StoredNoticesIgnored,
     PostCompactContextDropped,
+    PostCompactContextBeforeRetained,
 }
 
 type Loan = (

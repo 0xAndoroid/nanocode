@@ -188,6 +188,7 @@ dependencies = [
  "nanocode-backend-claude",
  "nanocode-backend-codex",
  "nanocode-backend-codex-client",
+ "nanocode-backend-freehand",
  "nanocode-backend-pi",
  "nanocode-code-mode",
  "nanocode-computer",
@@ -576,6 +577,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-backend-freehand"
+version = "1.0.0"
+dependencies = [
+ "nanocode-agent-config",
+ "nanocode-agent-core",
+ "nanocode-digest",
+ "nanocode-durability",
+ "nanocode-gatelog",
+ "nanocode-gates",
+ "nanocode-http",
+ "nanocode-model-wire",
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tls",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-backend-pi"
 version = "1.0.0"
 dependencies = [
@@ -590,10 +615,10 @@ dependencies = [
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
+ "nanocode-model-wire",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
- "nanocode-sys",
  "nanocode-tls",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
@@ -1286,6 +1311,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-model-wire"
+version = "1.0.0"
+dependencies = [
+ "nanocode-agent-core",
+ "nanocode-executor",
+ "nanocode-http",
+ "nanocode-image",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-mpp"
 version = "1.0.0"
 dependencies = [
@@ -1604,6 +1645,7 @@ dependencies = [
  "nanocode-backend-claude-host",
  "nanocode-backend-codex",
  "nanocode-backend-codex-tools",
+ "nanocode-backend-freehand",
  "nanocode-backend-pi",
  "nanocode-backend-pi-tools",
  "nanocode-board",
@@ -1636,6 +1678,7 @@ dependencies = [
  "nanocode-mcp",
  "nanocode-mcp-events",
  "nanocode-mcp-http",
+ "nanocode-model-wire",
  "nanocode-mpp",
  "nanocode-partitions",
  "nanocode-platform",

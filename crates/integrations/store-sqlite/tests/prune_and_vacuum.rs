@@ -757,6 +757,11 @@ fn prune_session_resumes_from_durable_cursor_after_interruption() {
         )
         .await
         .expect("drop trigger");
+        assert!(matches!(
+            store.forget(&session).await,
+            Err(StoreError::NotCommitted(_))
+        ));
+        assert_eq!(count_rows(&db_path, "SELECT count(*) FROM mws_gate"), 8);
         let resumed = store.prune_session(&session).await.expect("resume prune");
         assert!(resumed.deleted);
         assert_eq!(count_rows(&db_path, "SELECT count(*) FROM mws_gate"), 0);

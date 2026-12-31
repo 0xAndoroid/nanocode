@@ -302,7 +302,11 @@ impl CodexFacts {
         .await?
     }
 
-    pub(crate) async fn seed(&self, snapshot: crate::session::SessionSnapshot) -> Result<()> {
+    pub(crate) async fn seed(
+        &self,
+        snapshot: crate::session::SessionSnapshot,
+        initial: super::InitialFacts,
+    ) -> Result<()> {
         let turn = nanocode_platform::uuid_v7().to_string();
         let seed = snapshot
             .seeded()
@@ -317,6 +321,9 @@ impl CodexFacts {
                     .await
                     .map_err(store_error)?;
                 owner.folded = Some(seeded);
+                if matches!(initial, super::InitialFacts::InheritedHistory) {
+                    owner.log.seal_initial().await.map_err(store_error)?;
+                }
                 Ok(())
             })
         })

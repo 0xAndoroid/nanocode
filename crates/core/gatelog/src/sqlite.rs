@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 use nanocode_durability_core::{
     Settle, Sql, SqlAccess, SqlOperation, SqlParam, SqlQuery, SqlSink, SqlStatement, StateSummary,
@@ -10,10 +11,10 @@ use crate::delta::{Undelta, Undone, is_delta, keyframe_floor, keyframed};
 use crate::dictionary::Level;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, Head, LiveSink, OpenedLive, PruneOutcome, RECORD_END,
-    RECORD_PREFIX, Resolution, Session, SnapshotRows, SnapshotSink, Tip, cells_key, check,
-    fork_cut_key, record_id, record_key, resolve, snapshot_chunks_range, snapshot_key,
-    snapshot_rows_range,
+    CELLS_PREFIX, ChunkKey, ChunkSink, GateError, Head, JOURNAL_CELLS_SESSION_PREFIX, LiveSink,
+    OpenedLive, PruneOutcome, RECORD_END, RECORD_PREFIX, Resolution, STORED_CELLS_SESSION_PREFIX,
+    Session, SnapshotRows, SnapshotSink, Tip, cells_key, check, fork_cut_key, record_id,
+    record_key, resolve, snapshot_chunks_range, snapshot_key, snapshot_rows_range,
 };
 use crate::wire::{
     CHECK_BYTES, Encoded, GateChunks, Hash, Kind, open_template, pack_chunks, seal_template,
@@ -148,8 +149,6 @@ const PRUNE_ELIGIBLE_TEXT: &str = "SELECT CAST((EXISTS (SELECT 1 FROM mws_root W
 
 pub const SESSION_IDS: &str = "SELECT id FROM mws_root WHERE root >= 0 ORDER BY id";
 
-const CHANGES: &str = "SELECT CAST(changes() AS TEXT)";
-
 const ROOT_PRESENT: &str = "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate' AND instr(sql, ' root INTEGER') > 0";
 
 pub const ADD_ROOT: &str = "ALTER TABLE mws_gate ADD COLUMN root INTEGER";
@@ -253,6 +252,39 @@ const ENROL: &str = "INSERT INTO mws_root (session, slot, root, id) VALUES (CAST
 
 const ENROL_RETURNING: &str = "INSERT INTO mws_root (session, slot, root, id) VALUES (CAST(?1 AS INTEGER), (SELECT coalesce(max(slot), 0) + 1 FROM mws_root), 0, ?2) ON CONFLICT (session) DO NOTHING RETURNING CAST(slot AS TEXT)";
 
+macro_rules! forget_range {
+    ($table:literal, $column:literal) => {
+        concat!(
+            "DELETE FROM ", $table, " WHERE ", $column,
+            " >= (SELECT slot * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root >= 0)",
+            " AND ", $column,
+            " < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root >= 0)"
+        )
+    };
+}
+
+const FORGET_GATES: &str = forget_range!("mws_gate", "id");
+const FORGET_SPILL: &str = forget_range!("mws_spill", "gate");
+const FORGET_ROOT: &str =
+    "DELETE FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root >= 0";
+
+macro_rules! forget_journals {
+    ($args:literal) => {
+        concat!(
+            "WITH args(lo,hi,id,head) AS (VALUES ", $args, "), lanes AS (",
+            "SELECT digest, substr(digest,length(lo)+1) AS lane FROM args JOIN mws_template ",
+            "ON digest >= lo AND digest < hi WHERE EXISTS (SELECT 1 FROM mws_template WHERE digest = head)",
+            "), offsets AS (SELECT digest, substr(lane,instr(lane,x'00')+1) AS tail FROM lanes ",
+            "WHERE instr(lane,x'00') > 0) DELETE FROM mws_template WHERE digest IN (",
+            "SELECT digest FROM offsets CROSS JOIN args WHERE instr(tail,x'00') > 0 ",
+            "AND substr(tail,instr(tail,x'00')+1) = id) ",
+            "AND NOT EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?5 AS INTEGER) AND root < 0)"
+        )
+    };
+}
+
+const CHANGES: &str = "SELECT CAST(changes() AS TEXT)";
+
 pub const RETIRED_GATE_BYTES: i64 = 4096;
 
 const RETIRE_SPILLED: &str = concat!(
@@ -329,6 +361,8 @@ pub(crate) struct Statements {
     insert_record: &'static str,
     replace_record: &'static str,
     put_snapshot: &'static str,
+    forget_metadata: &'static str,
+    forget_journals: &'static str,
     drop_record: &'static str,
     drop_records: &'static str,
     records: &'static str,
@@ -388,6 +422,8 @@ pub(crate) const HEX: Statements = Statements {
     insert_record: "INSERT INTO mws_template (digest, body) SELECT unhex(?1), unhex(?2) WHERE NOT EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?3 AS INTEGER) AND root < 0) ON CONFLICT (digest) DO NOTHING RETURNING '1'",
     replace_record: "UPDATE mws_template SET body = unhex(?2) WHERE digest = unhex(?1) AND body = unhex(?3) RETURNING '1'",
     put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2))",
+    forget_metadata: "DELETE FROM mws_template WHERE (digest IN (unhex(?1), unhex(?2)) OR (digest >= unhex(?3) AND digest < unhex(?4)) OR (digest >= unhex(?5) AND digest < unhex(?6))) AND NOT EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?7 AS INTEGER) AND root < 0)",
+    forget_journals: forget_journals!("(unhex(?1), unhex(?2), unhex(?3), unhex(?4))"),
     drop_record: "DELETE FROM mws_template WHERE digest = unhex(?1)",
     drop_records: "DELETE FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2)",
     records: "SELECT hex(digest), hex(body) FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2) ORDER BY digest",
@@ -451,6 +487,8 @@ pub(crate) const RAW: Statements = Statements {
     insert_record: "INSERT INTO mws_template (digest, body) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?3 AS INTEGER) AND root < 0) ON CONFLICT (digest) DO NOTHING RETURNING '1'",
     replace_record: "UPDATE mws_template SET body = ?2 WHERE digest = ?1 AND body = ?3 RETURNING '1'",
     put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (?1, ?2)",
+    forget_metadata: "DELETE FROM mws_template WHERE (digest IN (?1, ?2) OR (digest >= ?3 AND digest < ?4) OR (digest >= ?5 AND digest < ?6)) AND NOT EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?7 AS INTEGER) AND root < 0)",
+    forget_journals: forget_journals!("(?1, ?2, ?3, ?4)"),
     drop_record: "DELETE FROM mws_template WHERE digest = ?1",
     drop_records: "DELETE FROM mws_template WHERE digest >= ?1 AND digest < ?2",
     records: "SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest",
@@ -594,6 +632,74 @@ pub(crate) fn blob<'c>(
     match rows {
         Rows::Text => unhex(bytes).map(Cow::Owned),
         Rows::Binary => Ok(Cow::Borrowed(bytes)),
+    }
+}
+
+struct ForgetMetadata {
+    record: Vec<u8>,
+    cells: Vec<u8>,
+    snap: Vec<u8>,
+    snap_end: Vec<u8>,
+    stored: Vec<u8>,
+    stored_end: Vec<u8>,
+    journal: Vec<u8>,
+    journal_end: Vec<u8>,
+}
+
+impl ForgetMetadata {
+    fn new(session: &Session) -> Self {
+        let (snap, snap_end) = snapshot_rows_range(session);
+        let stored = [
+            CELLS_PREFIX,
+            STORED_CELLS_SESSION_PREFIX.as_bytes(),
+            session.id().as_bytes(),
+        ]
+        .concat();
+        let stored_end = [stored.as_slice(), &[1]].concat();
+        let prefix = JOURNAL_CELLS_SESSION_PREFIX.as_bytes();
+        let journal = [CELLS_PREFIX, prefix].concat();
+        let journal_end = [CELLS_PREFIX, &prefix[..prefix.len() - 1], &[1]].concat();
+        Self {
+            record: record_key(session),
+            cells: cells_key(session),
+            snap,
+            snap_end,
+            stored,
+            stored_end,
+            journal,
+            journal_end,
+        }
+    }
+
+    fn delete(&self, rows: Rows, session: &Session) -> SqlQuery<'_> {
+        SqlQuery {
+            sql: statements(rows).forget_metadata,
+            params: [
+                &self.record,
+                &self.cells,
+                &self.snap,
+                &self.snap_end,
+                &self.stored,
+                &self.stored_end,
+            ]
+            .into_iter()
+            .map(|key| SqlParam::Bytes(key))
+            .chain([SqlParam::Int(signed(session.key()))])
+            .collect(),
+        }
+    }
+
+    fn journals<'a>(&'a self, rows: Rows, session: &'a Session) -> SqlQuery<'a> {
+        SqlQuery {
+            sql: statements(rows).forget_journals,
+            params: vec![
+                SqlParam::Bytes(&self.journal),
+                SqlParam::Bytes(&self.journal_end),
+                SqlParam::Bytes(session.id().as_bytes()),
+                SqlParam::Bytes(&self.cells),
+                SqlParam::Int(signed(session.key())),
+            ],
+        }
     }
 }
 
@@ -876,6 +982,96 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             "session {} shares its key with another session",
             session.id()
         )))
+    }
+
+    async fn spill_forget_present(&self) -> Result<bool, StoreError> {
+        if self.spill.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let mut present = false;
+        let mut sink = |_: usize, row: &[Option<&[u8]>]| {
+            present = int(row, 0)? != 0;
+            Ok(())
+        };
+        let query = SqlQuery {
+            sql: SPILL_PRESENT,
+            params: Vec::new(),
+        };
+        self.batch(SqlAccess::Read, "mws_spill_present", &[query], &mut sink)
+            .await?;
+        if present {
+            self.spill.store(true, Ordering::Release);
+        }
+        Ok(present)
+    }
+
+    pub(crate) async fn forget_sqlite(&self, session: &Session) -> Result<bool, StoreError> {
+        let key = session.key();
+        let owner = || vec![SqlParam::Int(signed(key)), SqlParam::Text(session.id())];
+        let range = |sql| {
+            let mut params = owner();
+            params.push(SqlParam::Int(SPAN));
+            SqlQuery { sql, params }
+        };
+        let changed = || SqlQuery {
+            sql: CHANGES,
+            params: Vec::new(),
+        };
+        let metadata = ForgetMetadata::new(session);
+        self.retire_store_rows(
+            &metadata.snap,
+            &SnapshotRows {
+                head: &[],
+                rows: &[],
+                dropped: &[],
+                cleared: true,
+            },
+        );
+        let mut queries = Vec::new();
+        if self.spill_forget_present().await? {
+            queries.push(range(FORGET_SPILL));
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::SqliteForgottenGatesKept) {
+            queries.push(range(FORGET_GATES));
+        }
+        queries.extend([
+            SqlQuery {
+                sql: FORGET_ROOT,
+                params: owner(),
+            },
+            changed(),
+            metadata.journals(self.sqlite_rows(), session),
+            metadata.delete(self.sqlite_rows(), session),
+            changed(),
+            SqlQuery {
+                sql: "SELECT CAST(EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND root < 0) AS TEXT)",
+                params: vec![SqlParam::Int(signed(key))],
+            },
+        ]);
+        let mut counts = Vec::new();
+        let mut sink = |_: usize, row: &[Option<&[u8]>]| {
+            counts.push(int(row, 0)?);
+            Ok(())
+        };
+        self.batch(SqlAccess::Write, "mws_forget", &queries, &mut sink)
+            .await?;
+        let [roots, metadata, retiring] = counts.as_slice() else {
+            return Err(invalid(
+                "mws_forget did not answer with row counts and retirement state",
+            ));
+        };
+        if *retiring != 0 {
+            return Err(StoreError::NotCommitted(format!(
+                "session {} is retiring",
+                session.id()
+            )));
+        }
+        if *roots != 0 {
+            self.slots.remove_if(&key, |_| true);
+            self.last_stored.remove_if(&key, |_| true);
+            self.deltas.remove_if(&key, |_| true);
+        }
+        Ok(*roots != 0 || *metadata != 0)
     }
 
     pub(crate) async fn claim_sqlite(&self, session: &Session) -> Result<Head, StoreError> {
@@ -2968,27 +3164,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         Ok(records)
     }
 
-    async fn has_spill(&self) -> Result<bool, StoreError> {
-        if self.spill.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(true);
-        }
-        let probe = [SqlQuery {
-            sql: SPILL_PRESENT,
-            params: Vec::new(),
-        }];
-        let mut present = false;
-        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
-            present = int(columns, 0)? > 0;
-            Ok(())
-        };
-        self.batch(SqlAccess::Read, "mws_spill_present", &probe, &mut sink)
-            .await?;
-        if present {
-            self.spill.store(true, std::sync::atomic::Ordering::Release);
-        }
-        Ok(present)
-    }
-
     async fn prune_count(
         &self,
         session: &Session,
@@ -3118,7 +3293,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             }
             return Ok(PruneOutcome::default());
         }
-        let has_spill = self.has_spill().await?;
+        let has_spill = self.spill_forget_present().await?;
         let sql = statements(self.sqlite_rows());
         let root = |sql| SqlQuery {
             sql,

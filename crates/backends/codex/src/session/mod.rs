@@ -398,7 +398,17 @@ impl SessionSnapshot {
         settings: Option<crate::durability::Settings>,
         reasoning: crate::reasoning::ReasoningState,
         context_step: u8,
+        context_tokens: Option<u64>,
     ) -> Self {
+        let total_tokens = context_tokens.unwrap_or_else(|| {
+            request_prefix
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .chain(history.iter())
+                .map(crate::client::session::estimate_item_tokens)
+                .fold(0, u64::saturating_add)
+        });
         Self {
             version: SESSION_SNAPSHOT_VERSION,
             model,
@@ -413,7 +423,14 @@ impl SessionSnapshot {
             history,
             client_authored,
             context_snapshot: None,
-            context_usage: None,
+            context_usage: Some(ContextUsage {
+                usage: Some(Usage {
+                    total_tokens,
+                    ..Usage::default()
+                }),
+                server_reasoning_included: false,
+                is_estimate: context_tokens.is_none(),
+            }),
             reasoning,
             context_step,
             thinking: settings.map(|settings| settings.thinking),

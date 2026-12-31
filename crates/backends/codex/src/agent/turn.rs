@@ -1,9 +1,9 @@
-use super::compactions::Compactions;
+use super::compactions::{Compactions, SummarySource};
 use super::*;
 use crate::model::run::Summary;
 use nanocode_agent_core::{
     backend::{ContextBudget, TurnBegun},
-    compaction::{Captured, CompactionId, CompactionRun, Preparation, Ticket},
+    compaction::{Captured, CompactionId, CompactionRun, Preparation},
 };
 #[derive(Clone, Copy, Eq, PartialEq)]
 
@@ -128,7 +128,7 @@ pub(super) enum Command {
         result: oneshot::Sender<Result<Option<Captured<Compactions>>>>,
     },
     PrepareCompaction {
-        ticket: Arc<Ticket<Compactions>>,
+        source: SummarySource,
         run: CompactionRun,
         result: oneshot::Sender<Preparation<Summary>>,
     },

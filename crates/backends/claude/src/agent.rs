@@ -4162,9 +4162,14 @@ fn wire_messages_into_tracked(
     }
     let changes =
         |message: &HistoryMessage| message.role() == Role::System && !message.is_effort_update();
+    let passes = |message: &HistoryMessage| {
+        message.role() == Role::User
+            || (message.is_effort_update()
+                && !crate::sim::mutated(crate::sim::Mutation::SystemNoteStopsAtEffortUpdate))
+    };
     for index in (0..sent.len().saturating_sub(1)).rev() {
         let mut at = index;
-        while at + 1 < sent.len() && changes(&sent[at]) && sent[at + 1].role() == Role::User {
+        while at + 1 < sent.len() && changes(&sent[at]) && passes(&sent[at + 1]) {
             sent.swap(at, at + 1);
             if let Some(sources) = wire_sources.as_deref_mut() {
                 sources.swap(at, at + 1);
@@ -4176,7 +4181,10 @@ fn wire_messages_into_tracked(
 }
 
 fn place_appended(sent: &mut history::History, message: HistoryMessage) -> usize {
-    let run = if message.role() == Role::User {
+    let run = if message.role() == Role::User
+        || (message.is_effort_update()
+            && !crate::sim::mutated(crate::sim::Mutation::SystemNoteStopsAtEffortUpdate))
+    {
         sent.iter()
             .rev()
             .take_while(|sent| sent.role() == Role::System && !sent.is_effort_update())
@@ -5447,7 +5455,7 @@ async fn abandon_deferred(
             "tool_calls": 0,
             "duration_ms": 0,
             "duration_ns": 0,
-            "usage": event::RunUsage::default(),
+            "usage": TurnUsage::default(),
             "error": error.to_string(),
             "estimated_cost": null,
             "cost_usd": null,
@@ -7392,7 +7400,7 @@ impl State {
                 orchestration: "claude",
                 duration_ms: ns / 1_000_000,
                 duration_ns: ns,
-                usage: event::RunUsage::from(usage),
+                usage,
                 estimated_cost: cost,
                 cost_usd: cost.map(|cost| cost.amount().as_f64()),
                 cost_status: usage.map_or(CostStatus::Other, TurnUsage::cost_status),
@@ -8659,19 +8667,20 @@ impl State {
                 if !outcome.additional_context.is_empty()
                     && !crate::sim::mutated(crate::sim::Mutation::PostCompactContextDropped)
                 {
-                    let added = outcome.additional_context.len();
-                    let at = hook_at.min(next.messages.len());
+                    if hook_at < next.messages.len() {
+                        let shift = u32::try_from(outcome.additional_context.len())
+                            .map_err(provider_error)?;
+                        for turn in &mut turns {
+                            turn.start = turn.start.map(|s| s.saturating_add(shift));
+                            turn.end = turn.end.map(|e| e.saturating_add(shift));
+                        }
+                        kept.clone_from(&turns);
+                    }
                     let messages = outcome
                         .additional_context
                         .drain(..)
                         .map(|text| Message::text(Role::User, text).into());
-                    next.messages.vec_mut().splice(at..at, messages);
-                    let shift = u32::try_from(added).map_err(provider_error)?;
-                    for turn in &mut turns {
-                        turn.start = turn.start.map(|s| s.saturating_add(shift));
-                        turn.end = turn.end.map(|e| e.saturating_add(shift));
-                    }
-                    kept.clone_from(&turns);
+                    next.messages.vec_mut().splice(hook_at..hook_at, messages);
                     if !self.archives_compacted() {
                         next.admitted_tool_ids = next.admitted_tool_ids.listed(&next.messages);
                     }

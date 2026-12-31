@@ -1,30 +1,20 @@
-use crate::host::ModelClients;
+pub(crate) mod resolve;
 
-const ANTHROPIC_BASE_URL: &str = "NANOCODE_ANTHROPIC_BASE_URL";
-const BASE_URL: &str = "NANOCODE_OPENAI_BASE_URL";
+use std::path::Path;
+
+use nanocode::codex::transport::{ApiFormat, ChatGateway, ResponsesTransport, models_endpoint};
+use nanocode_http::types::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+
+use crate::{cli::GatewayArgs, host::ModelClients};
+use resolve::{
+    ANTHROPIC_BASE_URLS, ANTHROPIC_CREDENTIALS, API_FORMAT, AnthropicEndpoint, AnthropicScheme,
+    Credential, Flags, OPENAI_BASE_URLS, OPENAI_CREDENTIALS, OpenAi, OpenAiEndpoint,
+    SAVED_OPENAI_API_KEY, SAVED_OPENAI_BASE_URL, SessionEndpoint,
+};
+
 const MODELS_URL: &str = "NANOCODE_MODELS_URL";
 const SAVED_ANTHROPIC_API_KEY: &str = "anthropic-api-key";
-const SAVED_OPENAI_API_KEY: &str = "openai-api-key";
-const SAVED_OPENAI_BASE_URL: &str = "openai-base-url";
-const OPENAI_CREDENTIALS: [&str; 2] = ["NANOCODE_OPENAI_API_KEY", "OPENAI_API_KEY"];
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-const ANTHROPIC_CREDENTIALS: [(&str, AnthropicCredential); 4] = [
-    ("NANOCODE_ANTHROPIC_API_KEY", AnthropicCredential::ApiKey),
-    ("NANOCODE_ANTHROPIC_AUTH_TOKEN", AnthropicCredential::Bearer),
-    ("ANTHROPIC_API_KEY", AnthropicCredential::ApiKey),
-    ("ANTHROPIC_AUTH_TOKEN", AnthropicCredential::Bearer),
-];
-
-enum OpenAiEndpoint {
-    Unset,
-    Default(String),
-    Custom(String),
-}
-
-enum AnthropicCredential {
-    ApiKey,
-    Bearer,
-}
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -33,37 +23,47 @@ fn env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub(crate) fn may_list_models(clients: &ModelClients, home: &std::path::Path) -> bool {
+fn flags(args: &GatewayArgs) -> Flags<'_> {
+    Flags {
+        base_url: args.base_url.as_deref(),
+        api_format: args.api_format,
+        gateway: args.gateway.is_some() || args.gateway_base_url.is_some(),
+    }
+}
+
+pub(crate) fn may_list_models(clients: &ModelClients, args: &GatewayArgs, home: &Path) -> bool {
+    if args.base_url.is_some() {
+        return resolve::requested_format(&flags(args), &env) != Ok(Some(ApiFormat::Anthropic));
+    }
     env(MODELS_URL).is_some()
         || (!clients.supplies_openai()
-            && (env(BASE_URL).is_some()
+            && (args.api_format.is_some()
+                || OPENAI_BASE_URLS.into_iter().any(|name| env(name).is_some())
                 || !matches!(home.join(SAVED_OPENAI_BASE_URL).try_exists(), Ok(false))))
 }
 
 pub(crate) fn subscriptions(
     clients: ModelClients,
-    gateway: bool,
-    home: &std::path::Path,
+    args: &GatewayArgs,
+    home: &Path,
 ) -> Result<ModelClients, String> {
     if !home.is_absolute() || !home.is_dir() {
         return Err("--auth-home must be an existing absolute directory".to_owned());
     }
-    if gateway || clients.supplies_openai() || clients.supplies_claude() {
+    if args.base_url.is_some() || args.api_format.is_some() {
+        return Err("--auth-home cannot be combined with --base-url or --api-format".to_owned());
+    }
+    if args.gateway.is_some() || clients.supplies_openai() || clients.supplies_claude() {
         return Err("--auth-home cannot be combined with a gateway or supplied client".to_owned());
     }
-    if let Some(name) = [
-        BASE_URL,
-        ANTHROPIC_BASE_URL,
-        MODELS_URL,
-        "OPENAI_BASE_URL",
-        "CODEX_AUTHAPI_BASE_URL",
-        "ANTHROPIC_BASE_URL",
-    ]
-    .into_iter()
-    .chain(OPENAI_CREDENTIALS)
-    .chain(ANTHROPIC_CREDENTIALS.map(|(name, _)| name))
-    .find(|name| env(name).is_some())
-    .or_else(|| crate::vertex_claude::enabled().then_some(crate::vertex_claude::USE_VERTEX))
+    if let Some(name) = [API_FORMAT, MODELS_URL, "CODEX_AUTHAPI_BASE_URL"]
+        .into_iter()
+        .chain(OPENAI_BASE_URLS)
+        .chain(ANTHROPIC_BASE_URLS)
+        .chain(OPENAI_CREDENTIALS)
+        .chain(ANTHROPIC_CREDENTIALS.map(|(name, _)| name))
+        .find(|name| env(name).is_some())
+        .or_else(|| crate::vertex_claude::enabled().then_some(crate::vertex_claude::USE_VERTEX))
     {
         return Err(format!(
             "unset {name} to use --auth-home for subscription logins"
@@ -77,125 +77,247 @@ pub(crate) fn subscriptions(
 
 pub fn apply(
     clients: ModelClients,
-    gateway: bool,
-    home: &std::path::Path,
+    args: &GatewayArgs,
+    home: &Path,
 ) -> Result<ModelClients, String> {
-    let mut clients = anthropic(clients, home)?;
-    let (endpoint, key) = openai(&clients, gateway, home)?;
-    let models_url = env(MODELS_URL).or_else(|| match &endpoint {
-        OpenAiEndpoint::Custom(base) => Some(format!("{base}/models")),
-        OpenAiEndpoint::Unset | OpenAiEndpoint::Default(_) => None,
-    });
-    if matches!(endpoint, OpenAiEndpoint::Unset) && models_url.is_none() {
-        return Ok(clients);
-    }
-    nanocode::codex::transport::install_default_rustls_crypto_provider();
-    if let Some(url) = models_url {
-        let listing = crate::host::Listing::default();
-        let filled = std::sync::Arc::clone(&listing);
-        let (listed_url, listed_key) = (url.clone(), key.clone());
-        std::thread::Builder::new()
-            .name("nanocode-models".to_owned())
-            .spawn(move || drop(filled.set(list(&listed_url, listed_key.as_ref()))))
-            .map_err(|error| format!("failed to start listing models from {url}: {error}"))?;
-        clients = clients.listing(url, listing);
-    }
-    match endpoint {
-        OpenAiEndpoint::Unset => {}
-        OpenAiEndpoint::Default(value) => {
-            if !signed_in_to_chatgpt(home, key.as_ref().map_or("the saved key", |(name, _)| name))?
-            {
-                let auth = nanocode::codex::OpenAiAuth::api_key(value);
-                clients = clients.openai(move || nanocode::OpenAi::builder(auth.clone()));
-            }
+    let flags = flags(args);
+    match resolve::session(&flags, &env)? {
+        Some(SessionEndpoint::OpenAi(endpoint)) if !clients.supplies_openai() => {
+            custom_openai(clients.for_session_endpoint(), endpoint, None)
         }
-        OpenAiEndpoint::Custom(base) => {
-            let native = signed_in_to_chatgpt(
-                home,
-                key.as_ref()
-                    .map_or("the configured endpoint", |(name, _)| name.as_str()),
-            )?;
-            clients = clients
-                .unlisted_models(nanocode::HarnessFamily::Codex)
-                .custom_openai(crate::host::CustomOpenAi {
-                    base_url: base.clone(),
-                    api_key: key.as_ref().map(|(_, key)| key.clone()),
-                });
-            if native {
-                let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, None)
-                    .map_err(|error| error.to_string())?;
-                clients = clients.native_openai(move || nanocode::OpenAi::builder(auth.clone()));
-            }
-            let auth = match key {
-                Some((_, key)) => nanocode::codex::OpenAiAuth::api_key(key),
-                None => nanocode::codex::OpenAiAuth::gateway_managed(),
-            };
-            clients = clients.openai(move || {
-                nanocode::OpenAi::builder(auth.clone())
-                    .api_base_url(base.clone())
-                    .custom_model_function_tools()
-                    .transport(nanocode::codex::transport::ResponsesTransport::Https)
-            });
+        Some(SessionEndpoint::Anthropic(endpoint)) if !clients.supplies_claude() => {
+            custom_anthropic(clients.for_session_endpoint(), endpoint)
+        }
+        Some(_) => {
+            Err("this binary supplies its own model client; --base-url is unavailable".to_owned())
+        }
+        None => {
+            let clients = openai(anthropic(clients, home)?, &flags, home)?;
+            let clients = crate::opencode_go::apply(clients, home)?;
+            crate::openrouter::apply(clients, home)
         }
     }
-    Ok(clients)
 }
 
-fn openai(
-    clients: &ModelClients,
-    gateway: bool,
-    home: &std::path::Path,
-) -> Result<(OpenAiEndpoint, Option<(String, String)>), String> {
-    let key = OPENAI_CREDENTIALS
-        .into_iter()
-        .find_map(|name| env(name).map(|key| (name.to_owned(), key)));
-    if clients.supplies_openai() {
-        return Ok((OpenAiEndpoint::Unset, key));
-    }
-    let base = env(BASE_URL).map(|url| url.trim_end_matches('/').to_owned());
-    if gateway {
-        return Ok((
-            base.map_or(OpenAiEndpoint::Unset, OpenAiEndpoint::Custom),
-            key,
-        ));
-    }
-    let key_path = home.join(SAVED_OPENAI_API_KEY);
-    let base_path = home.join(SAVED_OPENAI_BASE_URL);
-    let (base, key) = match (base, key) {
-        (base, Some((name, value))) => {
-            nanocode_http::types::header::HeaderValue::from_str(&value)
-                .map_err(|error| format!("{name}: {error}"))?;
-            let remembered = remember(&key_path, &value).and_then(|()| match &base {
-                Some(base) => remember(&base_path, base),
-                None => forget(&base_path),
-            });
-            if let Err(error) = remembered {
-                eprintln!(
-                    "nanocode: could not save {name} to {}: {error}",
-                    home.display()
-                );
-            }
-            (base, Some((name, value)))
-        }
-        (Some(base), None) => (Some(base), None),
-        (None, None) => match saved(&key_path)? {
-            Some(value) => (
-                saved(&base_path)?,
-                Some((key_path.display().to_string(), value)),
-            ),
-            None => (None, None),
-        },
+fn openai(clients: ModelClients, flags: &Flags<'_>, home: &Path) -> Result<ModelClients, String> {
+    let route = if clients.supplies_openai() {
+        OpenAi::Unset(OPENAI_CREDENTIALS.into_iter().find_map(|name| {
+            env(name).map(|secret| Credential {
+                source: name.to_owned(),
+                secret,
+            })
+        }))
+    } else {
+        resolve::openai(flags, &env, &|name| {
+            let path = home.join(name);
+            Ok(saved(&path)?.map(|secret| Credential {
+                source: path.display().to_string(),
+                secret,
+            }))
+        })?
     };
-    Ok(match (base, key) {
-        (Some(base), key) => (OpenAiEndpoint::Custom(base), key),
-        (None, Some((name, value))) => {
-            (OpenAiEndpoint::Default(value.clone()), Some((name, value)))
+    match route {
+        OpenAi::Unset(key) => match env(MODELS_URL) {
+            Some(url) => listing(clients, url, key),
+            None => Ok(clients),
+        },
+        OpenAi::Official { key, remember } => official_openai(clients, key, remember, home),
+        OpenAi::Custom(endpoint) => custom_openai(clients, endpoint, Some(home)),
+    }
+}
+
+fn official_openai(
+    clients: ModelClients,
+    key: Credential,
+    remembers: bool,
+    home: &Path,
+) -> Result<ModelClients, String> {
+    if remembers {
+        check_header(&key)?;
+        let path = home.join(SAVED_OPENAI_API_KEY);
+        let base_path = home.join(SAVED_OPENAI_BASE_URL);
+        if let Err(error) = remember(&path, &key.secret).and_then(|()| forget(&base_path)) {
+            eprintln!(
+                "nanocode: could not save {} to {}: {error}",
+                key.source,
+                path.display()
+            );
         }
-        (None, None) => (OpenAiEndpoint::Unset, None),
+    }
+    nanocode::codex::transport::install_default_rustls_crypto_provider();
+    let clients = match env(MODELS_URL) {
+        Some(url) => listing(clients, url, Some(key.clone()))?,
+        None => clients,
+    };
+    if signed_in_to_chatgpt(home, &key.source)? {
+        return Ok(clients);
+    }
+    let auth = nanocode::codex::OpenAiAuth::api_key(key.secret);
+    Ok(clients.openai(move || nanocode::OpenAi::builder(auth.clone())))
+}
+
+fn custom_openai(
+    clients: ModelClients,
+    endpoint: OpenAiEndpoint,
+    chatgpt_home: Option<&Path>,
+) -> Result<ModelClients, String> {
+    if let Some(key) = &endpoint.key {
+        check_header(key)?;
+    }
+    nanocode::codex::transport::install_default_rustls_crypto_provider();
+    let models_url = match env(MODELS_URL) {
+        Some(url) => url,
+        None => models_endpoint(&endpoint.url).map_err(|error| error.to_string())?,
+    };
+    let mut clients = listing(clients, models_url, endpoint.key.clone())?
+        .unlisted_models(nanocode::HarnessFamily::Codex)
+        .custom_openai(endpoint.clone());
+    if let Some(home) = chatgpt_home
+        && signed_in_to_chatgpt(
+            home,
+            endpoint
+                .key
+                .as_ref()
+                .map_or("the configured endpoint", |key| key.source.as_str()),
+        )?
+    {
+        let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, None)
+            .map_err(|error| error.to_string())?;
+        clients = clients.native_openai(move || nanocode::OpenAi::builder(auth.clone()));
+    }
+    let auth = match endpoint.key {
+        Some(key) => nanocode::codex::OpenAiAuth::api_key(key.secret),
+        None => nanocode::codex::OpenAiAuth::gateway_managed(),
+    };
+    if endpoint.format == ApiFormat::OpenAiChat {
+        let url = endpoint.url;
+        return Ok(clients.openai(move || {
+            nanocode::OpenAi::builder(auth.clone())
+                .chat_gateway(ChatGateway::custom(url.clone()))
+                .custom_model_function_tools()
+        }));
+    }
+    let base = endpoint
+        .format
+        .api_base_url(&endpoint.url)
+        .map_err(|error| error.to_string())?;
+    let http = no_redirect_http_client()?;
+    Ok(clients.openai(move || {
+        nanocode::OpenAi::builder(auth.clone())
+            .api_base_url(base.clone())
+            .custom_model_function_tools()
+            .http_client(http.clone())
+            .transport(ResponsesTransport::Https)
+    }))
+}
+
+pub(crate) fn no_redirect_http_client() -> Result<nanocode_http::Client, String> {
+    nanocode::codex::transport::install_default_rustls_crypto_provider();
+    nanocode_http::Client::builder()
+        .redirect(nanocode_http::redirect::Policy::none())
+        .default_headers(nanocode_http::accept_encoding(HeaderMap::new()))
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+fn forget(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn listing(
+    clients: ModelClients,
+    url: String,
+    key: Option<Credential>,
+) -> Result<ModelClients, String> {
+    nanocode::codex::transport::install_default_rustls_crypto_provider();
+    let listing = crate::host::Listing::default();
+    let filled = std::sync::Arc::clone(&listing);
+    let listed_url = url.clone();
+    std::thread::Builder::new()
+        .name("nanocode-models".to_owned())
+        .spawn(move || drop(filled.set(list(&listed_url, key.as_ref()))))
+        .map_err(|error| format!("failed to start listing models from {url}: {error}"))?;
+    Ok(clients.listing(url, listing))
+}
+
+fn check_header(credential: &Credential) -> Result<(), String> {
+    HeaderValue::from_str(&credential.secret)
+        .map(drop)
+        .map_err(|error| format!("{}: {error}", credential.source))
+}
+
+pub(crate) fn claude_openai(
+    clients: &ModelClients,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let route = match clients.custom_openai_endpoint() {
+        Some(endpoint) => OpenAi::Custom(endpoint.clone()),
+        None if clients.has_session_endpoint() => OpenAi::Unset(None),
+        None => resolve::openai(&Flags::default(), &env, &|_| Ok(None))?,
+    };
+    Ok(match route {
+        OpenAi::Unset(_) => None,
+        OpenAi::Custom(endpoint) if endpoint.format == ApiFormat::OpenAiChat => None,
+        OpenAi::Custom(endpoint) => Some((endpoint.url, endpoint.key.map(|key| key.secret))),
+        OpenAi::Official { key, .. } => {
+            let official = nanocode::codex::OpenAiAuthMode::ApiKey.default_api_base_url();
+            let url = ApiFormat::OpenAiResponses
+                .endpoint(official)
+                .map_err(|error| error.to_string())?;
+            Some((url, Some(key.secret)))
+        }
     })
 }
 
-fn signed_in_to_chatgpt(home: &std::path::Path, key: &str) -> Result<bool, String> {
+pub(crate) fn anthropic_bearer_source(clients: &ModelClients) -> Option<String> {
+    let endpoint = match clients.custom_claude_endpoint() {
+        Some(endpoint) => Some(endpoint.clone()),
+        None if clients.has_session_endpoint() => return None,
+        None => resolve::anthropic(&env).ok().flatten(),
+    };
+    endpoint
+        .and_then(|endpoint| endpoint.credential)
+        .filter(|(scheme, _)| *scheme == AnthropicScheme::Bearer)
+        .map(|(_, key)| key.source)
+}
+
+pub(crate) fn codex_anthropic(
+    clients: &ModelClients,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let endpoint = match clients.custom_claude_endpoint() {
+        Some(endpoint) => Some(endpoint.clone()),
+        None if clients.has_session_endpoint() => return Ok(None),
+        None => resolve::anthropic(&env)?,
+    };
+    Ok(match endpoint {
+        Some(endpoint) => match endpoint.credential {
+            Some((AnthropicScheme::Bearer, _)) => None,
+            Some((AnthropicScheme::ApiKey, key)) => Some((endpoint.url, Some(key.secret))),
+            None => Some((endpoint.url, None)),
+        },
+        None => anthropic_api_key().map(|key| {
+            let url = nanocode::claude::ANTHROPIC_MESSAGES_URL.to_owned();
+            (url, Some(key.secret))
+        }),
+    })
+}
+
+fn anthropic_api_key() -> Option<Credential> {
+    ANTHROPIC_CREDENTIALS
+        .iter()
+        .filter(|(_, scheme)| *scheme == AnthropicScheme::ApiKey)
+        .find_map(|(name, _)| {
+            env(name).map(|secret| Credential {
+                source: (*name).to_owned(),
+                secret,
+            })
+        })
+}
+
+fn signed_in_to_chatgpt(home: &Path, key: &str) -> Result<bool, String> {
     let path = nanocode::codex::auth::chatgpt_auth_file(home);
     if !path
         .try_exists()
@@ -218,7 +340,7 @@ fn signed_in_to_chatgpt(home: &std::path::Path, key: &str) -> Result<bool, Strin
     }
 }
 
-fn anthropic(clients: ModelClients, home: &std::path::Path) -> Result<ModelClients, String> {
+fn anthropic(clients: ModelClients, home: &Path) -> Result<ModelClients, String> {
     if clients.supplies_claude() {
         return Ok(clients);
     }
@@ -236,52 +358,49 @@ fn anthropic(clients: ModelClients, home: &std::path::Path) -> Result<ModelClien
             .with_http_layer(vertex.clone())
         }));
     }
-    let Some(base) = env(ANTHROPIC_BASE_URL) else {
-        return behind_login(clients, home);
-    };
-    let Some((name, credential, value)) = ANTHROPIC_CREDENTIALS
-        .iter()
-        .find_map(|(name, credential)| env(name).map(|value| (*name, credential, value)))
-    else {
-        return Err(format!(
-            "{ANTHROPIC_BASE_URL} needs NANOCODE_ANTHROPIC_API_KEY, NANOCODE_ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
-        ));
-    };
-    let clients = clients
-        .unlisted_models(nanocode::HarnessFamily::Claude)
-        .with_custom_claude_endpoint();
-    let url = format!("{}/messages", base.trim_end_matches('/'));
-    nanocode::codex::transport::install_default_rustls_crypto_provider();
-    let http = nanocode::claude::ClaudeClient::http_client();
-    match credential {
-        AnthropicCredential::ApiKey => Ok(clients.claude(move || {
-            nanocode::claude::ClaudeClient::new(http.clone(), url.clone(), value.clone())
-        })),
-        AnthropicCredential::Bearer => {
-            let mut headers = nanocode_http::types::header::HeaderMap::new();
-            let mut value =
-                nanocode_http::types::header::HeaderValue::from_str(&format!("Bearer {value}"))
-                    .map_err(|error| format!("{name}: {error}"))?;
-            value.set_sensitive(true);
-            headers.insert(nanocode_http::types::header::AUTHORIZATION, value);
-            Ok(clients.claude(move || {
-                nanocode::claude::ClaudeClient::with_auth_headers(
-                    http.clone(),
-                    url.clone(),
-                    headers.clone(),
-                )
-            }))
-        }
+    match resolve::anthropic(&env)? {
+        Some(endpoint) => custom_anthropic(clients, endpoint),
+        None => behind_login(clients, home),
     }
 }
 
-fn behind_login(clients: ModelClients, home: &std::path::Path) -> Result<ModelClients, String> {
+fn custom_anthropic(
+    clients: ModelClients,
+    endpoint: AnthropicEndpoint,
+) -> Result<ModelClients, String> {
+    let mut headers = HeaderMap::new();
+    if let Some((scheme, credential)) = &endpoint.credential {
+        let (name, value) = match scheme {
+            AnthropicScheme::ApiKey => (
+                HeaderName::from_static("x-api-key"),
+                credential.secret.clone(),
+            ),
+            AnthropicScheme::Bearer => (AUTHORIZATION, format!("Bearer {}", credential.secret)),
+        };
+        let mut value = HeaderValue::from_str(&value)
+            .map_err(|error| format!("{}: {error}", credential.source))?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
+    nanocode::codex::transport::install_default_rustls_crypto_provider();
+    let http = nanocode::claude::ClaudeClient::custom_endpoint_http_client();
+    let url = endpoint.url.clone();
+    Ok(clients
+        .unlisted_models(nanocode::HarnessFamily::Claude)
+        .with_custom_claude_endpoint(endpoint)
+        .claude(move || {
+            nanocode::claude::ClaudeClient::with_auth_headers(
+                http.clone(),
+                url.clone(),
+                headers.clone(),
+            )
+            .with_custom_endpoint()
+        }))
+}
+
+fn behind_login(clients: ModelClients, home: &Path) -> Result<ModelClients, String> {
     let path = home.join(SAVED_ANTHROPIC_API_KEY);
-    let (name, key) = match ANTHROPIC_CREDENTIALS
-        .iter()
-        .filter(|(_, credential)| matches!(credential, AnthropicCredential::ApiKey))
-        .find_map(|(name, _)| env(name).map(|key| (*name, key)))
-    {
+    let (name, key) = match anthropic_api_key().map(|key| (key.source, key.secret)) {
         Some((name, key)) => {
             nanocode_http::types::header::HeaderValue::from_str(&key)
                 .map_err(|error| format!("{name}: {error}"))?;
@@ -291,7 +410,7 @@ fn behind_login(clients: ModelClients, home: &std::path::Path) -> Result<ModelCl
                     path.display()
                 );
             }
-            (name.to_owned(), key)
+            (name, key)
         }
         None => match saved(&path)? {
             Some(key) => (path.display().to_string(), key),
@@ -315,7 +434,7 @@ fn behind_login(clients: ModelClients, home: &std::path::Path) -> Result<ModelCl
     }))
 }
 
-pub(crate) fn saved(path: &std::path::Path) -> Result<Option<String>, String> {
+pub(crate) fn saved(path: &Path) -> Result<Option<String>, String> {
     use std::io::Read as _;
     if !path
         .try_exists()
@@ -338,15 +457,7 @@ pub(crate) fn saved(path: &std::path::Path) -> Result<Option<String>, String> {
     Ok(Some(key.to_owned()))
 }
 
-fn forget(path: &std::path::Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("{}: {error}", path.display())),
-    }
-}
-
-pub(crate) fn remember(path: &std::path::Path, key: &str) -> Result<(), String> {
+pub(crate) fn remember(path: &Path, key: &str) -> Result<(), String> {
     if saved(path).ok().flatten().as_deref() == Some(key) {
         return Ok(());
     }
@@ -360,7 +471,7 @@ pub(crate) fn remember(path: &std::path::Path, key: &str) -> Result<(), String> 
     std::fs::write(path, key).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn list(url: &str, key: Option<&(String, String)>) -> Result<crate::host::Listed, String> {
+fn list(url: &str, key: Option<&Credential>) -> Result<crate::host::Listed, String> {
     let ids = fetch_models(url, key)?;
     if ids.is_empty() {
         return Err(format!("{url} listed no models"));
@@ -387,10 +498,7 @@ fn list(url: &str, key: Option<&(String, String)>) -> Result<crate::host::Listed
     })
 }
 
-fn fetch_models(
-    url: &str,
-    key: Option<&(String, String)>,
-) -> Result<Vec<(String, Option<u64>)>, String> {
+fn fetch_models(url: &str, key: Option<&Credential>) -> Result<Vec<(String, Option<u64>)>, String> {
     #[derive(serde::Deserialize)]
     struct List {
         data: Vec<Entry>,
@@ -405,9 +513,14 @@ fn fetch_models(
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let mut request = nanocode_http::client().get(url).timeout(LIST_TIMEOUT);
-        if let Some((_, key)) = key {
-            request = request.bearer_auth(key);
+        let client = nanocode_http::Client::builder()
+            .redirect(nanocode_http::redirect::Policy::none())
+            .default_headers(nanocode_http::accept_encoding(HeaderMap::new()))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let mut request = client.get(url).timeout(LIST_TIMEOUT);
+        if let Some(key) = key {
+            request = request.bearer_auth(&key.secret);
         }
         let response = request
             .send()
@@ -426,8 +539,9 @@ fn fetch_models(
                 | nanocode_http::StatusCode::FORBIDDEN
         ) {
             return Err(match key {
-                Some((name, _)) => format!(
-                    "{url} refused the key in {name} (HTTP {status}); set a valid key or unset {BASE_URL}"
+                Some(key) => format!(
+                    "{url} refused the key in {} (HTTP {status}); set a valid key or another base URL",
+                    key.source
                 ),
                 None => format!(
                     "{url} needs a key (HTTP {status}); set NANOCODE_OPENAI_API_KEY or OPENAI_API_KEY"

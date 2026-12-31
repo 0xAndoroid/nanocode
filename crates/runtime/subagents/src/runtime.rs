@@ -818,6 +818,7 @@ pub struct Registry {
 
     session_released: Atom<Option<SessionReleased>>,
     pending_turns: Atom<Option<PendingTurnResolver>>,
+    remote_reattach: Atom<Option<RemoteReattachResolver>>,
 
     pub(super) spawn_policy: Atom<crate::SpawnPolicy>,
 }
@@ -850,6 +851,12 @@ pub type PendingTurnResolver = Arc<
                 std::io::Result<Option<(String, serde_json::Value)>>,
             >,
         > + Send
+        + Sync,
+>;
+
+pub type RemoteReattachResolver = Arc<
+    dyn Fn(&str, &str) -> Option<durable::SubagentStoreFuture<'static, std::io::Result<bool>>>
+        + Send
         + Sync,
 >;
 
@@ -3655,6 +3662,7 @@ impl Registry {
             coordination: Atom::default(),
             session_released: Atom::default(),
             pending_turns: Atom::default(),
+            remote_reattach: Atom::default(),
             spawn_policy: Atom::default(),
         }
     }
@@ -3802,6 +3810,32 @@ impl Registry {
 
     pub fn set_pending_turn_resolver(&self, resolver: PendingTurnResolver) {
         self.pending_turns.set(Some(resolver));
+    }
+
+    pub fn set_remote_reattach_resolver(&self, resolver: RemoteReattachResolver) {
+        self.remote_reattach.set(Some(resolver));
+    }
+
+    pub(crate) async fn can_reattach_remote(&self, session_id: &str, request_id: &str) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::FactsReattachAlways) {
+            return true;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::FactsReattachIgnored) {
+            return false;
+        }
+        let Some(resolver) = Option::clone(&self.remote_reattach.get()) else {
+            return false;
+        };
+        let Some(check) = resolver(session_id, request_id) else {
+            return false;
+        };
+        match check.await {
+            Ok(reattach) => reattach,
+            Err(error) => {
+                nanocode_trace::warn!(%error, session_id, request_id, "could not check whether a remote child turn can reattach; leaving it interrupted");
+                false
+            }
+        }
     }
 
     pub(crate) fn continues_root(&self) -> bool {

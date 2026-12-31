@@ -348,6 +348,24 @@ impl SessionIndex {
             .read(|sessions| sessions.local.get(state_id).cloned())
     }
 
+    pub(super) async fn forget(self: &Arc<Self>, state_id: &str) -> Result<bool, StoreError> {
+        let mut turn = self.reserve(state_id)?;
+        turn.enter().await?;
+        let deleted = self.gates.forget(&Session::new(state_id)).await?;
+        self.sessions.update(|sessions| {
+            sessions.local.remove(state_id);
+            sessions.first.remove(state_id);
+            if sessions
+                .last_write
+                .as_ref()
+                .is_some_and(|(_, id)| id == state_id)
+            {
+                sessions.last_write = None;
+            }
+        });
+        Ok(deleted)
+    }
+
     pub(super) async fn family(&self, state_id: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .summary(state_id)

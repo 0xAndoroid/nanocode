@@ -22,6 +22,7 @@ pub(in crate::agent) struct BranchSpawner {
     pub(in crate::agent) prompt_cache_key_mode: PromptCacheKeyMode,
     pub(in crate::agent) shared_prompt_cache: Option<SharedPromptCache>,
     pub(in crate::agent) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
+    pub(in crate::agent) after_compaction: Option<Arc<dyn execution::AfterCompaction>>,
     pub(in crate::agent) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
     pub(in crate::agent) deadline: Option<crate::Deadline>,
     pub(in crate::agent) images: ImageHistory,
@@ -92,6 +93,7 @@ impl BranchSpawner {
             shared_prompt_cache: self.shared_prompt_cache.clone(),
 
             before_compaction: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: self.deadline,
             images: self.images.clone(),
@@ -197,7 +199,7 @@ impl BranchSpawner {
         mut self,
         store: nanocode_durability::SharedStore,
         session_id: SessionId,
-        workspace: Arc<str>,
+        mut workspace: Arc<str>,
         mut initial: InitialResume,
         latest_from: Option<String>,
     ) -> Result<(Agent, AgentEvents)> {
@@ -209,20 +211,18 @@ impl BranchSpawner {
                 .then_some(self.prompt_cache_key.as_deref())
                 .flatten()
                 .map(str::to_owned);
-            let (opened, journal) = crate::durability::open_child(
+            let (mut opened, journal) = crate::durability::open_child(
                 store,
                 session_id.to_string(),
                 record,
                 explicit_prompt_cache_key,
                 &self.context_source.session_context().settings,
+                crate::durability::InitialFacts::InheritedHistory,
             )
             .await?;
-            if opened.snapshot.is_some()
-                && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
-            {
-                return Err(NanocodeError::InvalidCheckpoint(
-                    "a fork opened on a session that already holds history".into(),
-                ));
+            if let Some(snapshot) = opened.snapshot.take() {
+                initial = self.restore_facts_child(&opened, snapshot, self.instructions.text())?;
+                workspace = Arc::from(initial.workspace());
             }
             self.child_journal = Some(journal);
             self.execution.set_policy(opened.policy);
@@ -383,27 +383,42 @@ impl BranchSpawner {
             .then_some(self.prompt_cache_key.as_deref())
             .flatten()
             .map(str::to_owned);
-        let (opened, journal) = crate::durability::open_child(
+        let (mut opened, journal) = crate::durability::open_child(
             store,
             session_id.to_string(),
             record,
             explicit_prompt_cache_key,
             &self.context_source.session_context().settings,
+            crate::durability::InitialFacts::Template,
         )
         .await?;
-        self.child_journal = Some(journal);
-        self.execution.set_policy(opened.policy);
-        let Some(snapshot) = opened.snapshot else {
-            let service = (self.service_factory)(Arc::clone(&self.config));
-            return spawn_agent_driver(
-                self,
-                session_id,
+        let (workspace, initial, start) = match opened.snapshot.take() {
+            Some(snapshot) => {
+                let initial = self.restore_facts_child(&opened, snapshot, parent_instructions)?;
+                (
+                    Some(Arc::from(initial.workspace())),
+                    Some(initial),
+                    crate::session::SessionStart::Restore,
+                )
+            }
+            None => (
                 workspace,
-                service,
                 None,
                 crate::session::SessionStart::New(crate::Origin::Subagent),
-            );
+            ),
         };
+        self.child_journal = Some(journal);
+        self.execution.set_policy(opened.policy);
+        let service = (self.service_factory)(Arc::clone(&self.config));
+        spawn_agent_driver(self, session_id, workspace, service, initial, start)
+    }
+
+    fn restore_facts_child(
+        &mut self,
+        opened: &crate::durability::FactsOpened,
+        snapshot: SessionSnapshot,
+        parent_instructions: Option<Arc<str>>,
+    ) -> Result<InitialResume> {
         let mut config = (*self.config).clone();
         let model = snapshot.model()?;
         if let Some(thinking) = snapshot.thinking() {
@@ -466,18 +481,7 @@ impl BranchSpawner {
         }
         self.lineage_id = Arc::clone(&resume.lineage_id);
         self.prompt_cache_key = Some(Arc::clone(&resume.prompt_cache_key));
-        let workspace = Some(Arc::<str>::from(resume.workspace.as_str()));
-        let initial =
-            InitialResume::from_resume(resume).provided_by(Arc::clone(&self.provider_session_id));
-        let service = (self.service_factory)(Arc::clone(&self.config));
-        spawn_agent_driver(
-            self,
-            session_id,
-            workspace,
-            service,
-            Some(initial),
-            crate::session::SessionStart::Restore,
-        )
+        Ok(InitialResume::from_resume(resume).provided_by(Arc::clone(&self.provider_session_id)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -552,6 +556,7 @@ impl BranchSpawner {
             shared_prompt_cache: self.shared_prompt_cache.clone(),
 
             before_compaction: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: self.deadline,
             images: self.images.clone(),

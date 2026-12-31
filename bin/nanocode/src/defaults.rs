@@ -271,7 +271,7 @@ fn merge(
     let mut next = current.clone();
     let chosen = match (update.model, update.harness) {
         (Some((route, model)), Some(harness))
-            if host::follows_harness(route, &model, &family(harness)) =>
+            if host::follows_harness(clients, route, &model, &family(harness)) =>
         {
             Some((route, host::on_harness(&model, &family(harness))))
         }
@@ -350,6 +350,8 @@ fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
         HarnessArg::Antigravity
     } else if family.as_str() == nanocode::pi::FAMILY {
         HarnessArg::Pi
+    } else if family.as_str() == nanocode::freehand::FAMILY {
+        HarnessArg::Freehand
     } else {
         HarnessArg::Codex
     }
@@ -381,7 +383,7 @@ fn effective_model(
     if let Some(saved) = &defaults.model {
         let (route, resolved) = model(saved, clients)?;
         let resolved = match defaults.harness()? {
-            Some(harness) if host::follows_harness(route, &resolved, &family(harness)) => {
+            Some(harness) if host::follows_harness(clients, route, &resolved, &family(harness)) => {
                 host::on_harness(&resolved, &family(harness))
             }
             _ => resolved,

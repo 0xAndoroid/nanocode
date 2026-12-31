@@ -1,8 +1,9 @@
 use super::*;
+use crate::agent::compactions::SummarySource;
 use crate::model::run::{Summary, SummaryPlace};
 use nanocode_agent_core::{
     backend::TurnBegun,
-    compaction::{CompactionRun, Preparation, SummaryUsage, Ticket},
+    compaction::{CompactionRun, Preparation, SummaryUsage},
 };
 
 type SharedShutdownResult = std::result::Result<(), Arc<NanocodeError>>;
@@ -528,11 +529,11 @@ fn spawn_side_question(
 pub(super) fn spawn_summary(
     spawner: &BranchSpawner,
     session_id: &str,
-    ticket: Arc<Ticket<Compactions>>,
+    source: SummarySource,
     run: CompactionRun,
     result: oneshot::Sender<Preparation<Summary>>,
 ) {
-    let client = (spawner.service_factory)(Arc::clone(&ticket.snapshot().config));
+    let client = (spawner.service_factory)(Arc::clone(&source.ticket.snapshot().config));
     let images = spawner.images.clone();
     let before_compaction = spawner.before_compaction.clone();
     let session_id = Arc::<str>::from(session_id);
@@ -547,10 +548,11 @@ pub(super) fn spawn_summary(
         let place = SummaryPlace {
             images: &images,
             before_compaction: before_compaction.as_deref(),
+            source: &source,
             session_id: &session_id,
         };
         let prepared = nanocode_sync::select! {
-            prepared = ticket.snapshot().summarize(place, client, &run) => prepared,
+            prepared = source.ticket.snapshot().summarize(place, client, &run) => prepared,
             () = run.cancelled() => Preparation {
                 usage: SummaryUsage::AtLeast(TurnUsage::default()),
                 summary: Err(NanocodeError::TurnCancelled),
@@ -898,10 +900,10 @@ pub(super) fn handle_idle_command(
             drop(result.send(Err(model_change_locked())));
         }
         Command::PrepareCompaction {
-            ticket,
+            source,
             run,
             result,
-        } => spawn_summary(spawner, session_id, ticket, run, result),
+        } => spawn_summary(spawner, session_id, source, run, result),
         Command::CaptureCompaction { .. }
         | Command::InstallCompaction { .. }
         | Command::Shutdown => {}

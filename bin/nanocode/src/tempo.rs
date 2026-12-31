@@ -70,6 +70,7 @@ const HELD_TOKENS: [&str; 3] = [
     "0x20c0000000000000000000000000000000000000",
 ];
 const MACH: u128 = 1_000_000;
+const NANO_USD_PER_UNIT: u128 = 1_000;
 const PREPAID_REQUESTS: u32 = 2;
 const SESSION_SLOTS: usize = 64;
 const CLOSE_ATTEMPTS: u32 = 12;
@@ -189,6 +190,42 @@ impl Layer for Mpp {
                     }),
             )
         })
+    }
+}
+
+struct PaidSender {
+    client: nanocode_http::Client,
+    layer: Mpp,
+}
+
+fn refuses(error: &layer::Error) -> bool {
+    !(error.is_retryable() || error.is_timeout() || error.is_unsent() || error.is_interrupted())
+}
+
+impl layer::Sender for PaidSender {
+    fn send(
+        &self,
+        request: layer::Request,
+    ) -> BoxFuture<'_, std::result::Result<layer::Response, layer::Error>> {
+        Box::pin(async move {
+            let sender = nanocode_http::ClientSender::new(&self.client);
+            match self.layer.send(request, Next::new(&sender)).await {
+                Err(error) if refuses(&error) => Ok(layer::Response::new(
+                    nanocode_http::StatusCode::PAYMENT_REQUIRED,
+                    Default::default(),
+                    Box::pin(nanocode_sync::stream::iter([Ok(error
+                        .to_string()
+                        .into_bytes())])),
+                )),
+                answered => answered,
+            }
+        })
+    }
+}
+
+impl nanocode::freehand::Spend for Payments {
+    fn spent(&self) -> Option<nanocode::UsdAmount> {
+        self.ledger.read(Ledger::spent_usd)
     }
 }
 
@@ -652,6 +689,20 @@ impl Ledger {
         service.spent = service.spent.saturating_add_signed(change);
         service.last = service.last.saturating_add_signed(change);
         service.charged(change);
+    }
+
+    fn spent_usd(&self) -> Option<nanocode::UsdAmount> {
+        let mut paid = self
+            .services
+            .values()
+            .filter(|service| dollars(&service.symbol))
+            .map(|service| service.spent)
+            .peekable();
+        paid.peek()?;
+        let nano_usd = paid.sum::<u128>().saturating_mul(NANO_USD_PER_UNIT);
+        Some(nanocode::UsdAmount::from_nano_usd(
+            u64::try_from(nano_usd).unwrap_or(u64::MAX),
+        ))
     }
 
     fn totals(&self) -> String {
@@ -1406,6 +1457,7 @@ pub(crate) struct Tempo {
     openai: OpenAiSource,
     claude: ClaudeSource,
     boundless: OpenAiSource,
+    freehand: [nanocode::freehand::FreehandHarness; 2],
     payments: Payments,
     listing: Arc<Listing>,
     catalog: Arc<Listing>,
@@ -1446,7 +1498,32 @@ impl Tempo {
         let messages =
             Mpp::new(wallet, (format!("{TEMPO_GATEWAY}/v1/messages"), None)).identified(identity);
         let (openai_client, claude_client) = (client.clone(), client.clone());
+        let paid = |layer: &Mpp| -> Arc<dyn layer::Sender> {
+            Arc::new(PaidSender {
+                client: client.clone(),
+                layer: layer.clone(),
+            })
+        };
+        let on_responses = |base_url: String, layer: &Mpp| {
+            nanocode::freehand::FreehandHarness::new()
+                .openai(nanocode::freehand::OpenAiEndpoint {
+                    base_url,
+                    ..Default::default()
+                })
+                .sender(paid(layer))
+                .spend(Arc::new(payments.clone()))
+        };
+        let freehand = [
+            on_responses(format!("{TEMPO_GATEWAY}/v1"), &responses)
+                .anthropic(nanocode::freehand::AnthropicEndpoint {
+                    base_url: TEMPO_GATEWAY.to_owned(),
+                    ..Default::default()
+                })
+                .anthropic_sender(paid(&messages)),
+            on_responses(BOUNDLESS.to_owned(), &boundless),
+        ];
         Ok(Self {
+            freehand,
             openai: Arc::new(move || {
                 nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::gateway_managed())
                     .api_base_url(format!("{TEMPO_GATEWAY}/v1"))
@@ -1488,6 +1565,16 @@ impl Tempo {
 
     pub(crate) fn boundless(&self) -> nanocode::codex::OpenAiBuilder {
         (self.boundless)()
+    }
+
+    pub(crate) fn freehand(&self) -> nanocode::freehand::FreehandHarness {
+        let [gateway, _] = &self.freehand;
+        gateway.clone()
+    }
+
+    pub(crate) fn freehand_boundless(&self) -> nanocode::freehand::FreehandHarness {
+        let [_, boundless] = &self.freehand;
+        boundless.clone()
     }
 
     pub(crate) async fn load(&self) {

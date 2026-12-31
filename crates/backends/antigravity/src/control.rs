@@ -1831,6 +1831,7 @@ mod notice_tests {
             system: Layout::Exact,
             instructions: None,
             session_context,
+            compaction_hooks: crate::harness::CompactionHooks::default(),
         });
         (driver, session)
     }

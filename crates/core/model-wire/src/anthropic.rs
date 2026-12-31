@@ -25,7 +25,8 @@ pub struct AnthropicRequestOptions {
     pub cache_retention: CacheRetention,
 }
 
-fn cache_control_value(retention: CacheRetention) -> Option<Value> {
+#[must_use]
+pub fn cache_control_value(retention: CacheRetention) -> Option<Value> {
     match retention {
         CacheRetention::None => None,
         CacheRetention::Short => {
@@ -955,7 +956,37 @@ fn publish_json(events: &AgentEventPublisher, kind: AgentEventKind, payload: Val
     }
 }
 
-pub(crate) async fn stream(
+pub async fn run_stream(
+    sender: &dyn Sender,
+    endpoint: &AnthropicEndpoint,
+    body: &Value,
+    tools: &[PiToolSpec],
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    run_stream_call(sender, endpoint, body, tools, 0, events).await
+}
+
+pub async fn run_stream_call(
+    sender: &dyn Sender,
+    endpoint: &AnthropicEndpoint,
+    body: &Value,
+    tools: &[PiToolSpec],
+    model_call_index: u32,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    let model = body["model"].as_str().unwrap_or_default();
+    let mode = match body["thinking"]["type"].as_str() {
+        Some("adaptive") => "adaptive",
+        Some("enabled") => "budget",
+        _ => "disabled",
+    };
+    let effort = body["output_config"]["effort"].as_str().unwrap_or_default();
+    let mut call = Call::new(model_call_index, events, model, mode, effort);
+    let response = stream(sender, endpoint, body, tools, &mut call).await?;
+    call.finish(response)
+}
+
+pub async fn stream(
     sender: &dyn Sender,
     endpoint: &AnthropicEndpoint,
     body: &Value,
@@ -1020,7 +1051,7 @@ pub(crate) async fn stream(
             body: RequestBody::from(payload.clone()),
         };
 
-        let Some(body_stream) = call
+        let Some(response) = call
             .send(sender, request, endpoint.api_key.as_deref())
             .await?
         else {
@@ -1028,7 +1059,7 @@ pub(crate) async fn stream(
         };
         let mut state = StreamAccumulator::default();
         if !call
-            .read_stream(body_stream, |data, _, call| {
+            .read_stream(response, |data, _, call| {
                 state.handle_sse(data, tools, endpoint.subscription, call)
             })
             .await?

@@ -541,18 +541,79 @@ impl Inner {
             .map(drop)
     }
 
+    pub(crate) async fn seed_fork(&self) -> Result<()> {
+        use crate::sim::{Mutation, mutated};
+        if mutated(Mutation::FactsForkSeedSkipped) {
+            return Ok(());
+        }
+        let facts = self
+            .config
+            .facts
+            .as_ref()
+            .filter(|facts| facts.keeps_only_facts())
+            .ok_or(NanocodeError::BackendContract {
+                detail: "a facts-only fork carries a fact log",
+            })?;
+        let settled = self.settled.get();
+        if settled.contents.is_empty() {
+            return Err(NanocodeError::ForkBeforeCompletedTurn);
+        }
+        let template = AntigravityDecision::Template(self.pinned.get().template.clone());
+        let settings = AntigravityDecision::Settings {
+            model: self.config.model.clone(),
+            thinking: self.thinking(),
+            fast_mode: self.fast_mode(),
+        };
+        let mut seed = vec![
+            decided(facts, "", template)?,
+            decided(facts, "", settings)?,
+            decided(facts, "", Self::fork_contents(&settled))?,
+        ];
+        let requests = self.inherited_requests(&settled);
+        if !requests.is_empty() {
+            let requests = AntigravityDecision::Requests(requests.to_vec());
+            seed.push(decided(facts, "", requests)?);
+        }
+        facts
+            .commit_batch_with(move |fold| {
+                if !fold.inherits() && !mutated(Mutation::FactsForkOverHistory) {
+                    return Err(FoldError::Encode(
+                        "a fork opened on a session that already holds history".to_owned(),
+                    ));
+                }
+                Ok(seed.clone())
+            })
+            .await?;
+        facts.seal_initial().await
+    }
+
+    fn fork_contents(state: &crate::driver::State) -> AntigravityDecision {
+        AntigravityDecision::Splice {
+            context_step: (state.context_step != 0).then_some(state.context_step),
+            from: 0,
+            to: 0,
+            contents: state.contents.as_ref().clone(),
+        }
+    }
+
+    fn inherited_requests<'a>(&self, state: &'a crate::driver::State) -> &'a [String] {
+        if crate::sim::mutated(crate::sim::Mutation::FactsForkRequestsDropped) {
+            return &[];
+        }
+        let inherited = crate::fold::inherited(&state.requests, &state.contents);
+        let keep = self.profile.get().max_user_requests;
+        &inherited[inherited.len().saturating_sub(keep)..]
+    }
+
     pub(crate) async fn sync_inherited(
         &self,
         turn: &str,
         state: &crate::driver::State,
     ) -> Result<()> {
-        if !self.facts_only() || crate::sim::mutated(crate::sim::Mutation::FactsForkRequestsDropped)
-        {
+        if !self.facts_only() {
             return Ok(());
         }
-        let inherited = crate::fold::inherited(&state.requests, &state.contents);
-        let keep = self.profile.get().max_user_requests;
-        let kept = &inherited[inherited.len().saturating_sub(keep)..];
+        let kept = self.inherited_requests(state);
         let Some(facts) = self
             .config
             .facts
@@ -565,12 +626,7 @@ impl Inner {
             return Ok(());
         }
         if state.context_step != 0 {
-            let seed = AntigravityDecision::Splice {
-                context_step: Some(state.context_step),
-                from: 0,
-                to: 0,
-                contents: state.contents.as_ref().clone(),
-            };
+            let seed = Self::fork_contents(state);
             facts.commit(decided(facts, turn, seed)?).await?;
         }
         if !kept.is_empty() {

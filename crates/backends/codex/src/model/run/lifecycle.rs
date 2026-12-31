@@ -1,10 +1,54 @@
 use super::*;
 use crate::agent::compactions::{Compactions, IdleInstall};
+use crate::execution::{AfterCompaction, AfterCompactionRequest};
 use nanocode_agent_core::compaction::{
     CompactionInstalled, CompactionTail, CompactionTrigger, ContextLoad, Install,
     InstalledCompaction, Round,
 };
 use nanocode_durability_core::TailTurn;
+
+struct PostCompaction<'a> {
+    hook: &'a dyn AfterCompaction,
+    steps: Option<&'a ExecutionSteps>,
+    step_id: String,
+    request: AfterCompactionRequest,
+}
+
+impl PostCompaction<'_> {
+    async fn context(self) -> Result<Option<ResponseItem>> {
+        if let Some(steps) = self.steps {
+            match steps
+                .begin::<_, Option<String>>(&self.step_id, "after_compaction", &self.request)
+                .await?
+            {
+                crate::agent::ExecutionStep::Replay(context) => {
+                    return Ok(post_compaction_item(context));
+                }
+                crate::agent::ExecutionStep::Interrupted => {
+                    return Err(NanocodeError::InvalidExecutionPolicy(
+                        "non-tool step was admitted with an interrupted tool outcome".into(),
+                    ));
+                }
+                crate::agent::ExecutionStep::Execute => {}
+            }
+        }
+        let context = self.hook.additional_context(self.request).await?;
+        if let Some(steps) = self.steps {
+            steps.complete(&self.step_id, &context).await?;
+        }
+        Ok(post_compaction_item(context))
+    }
+}
+
+fn post_compaction_item(context: Option<String>) -> Option<ResponseItem> {
+    if crate::sim::mutated(crate::sim::Mutation::PostCompactionContextDropped) {
+        return None;
+    }
+    context
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .map(context_notice)
+}
 
 pub(super) async fn cut_history(
     images: &ImageHistory,
@@ -348,6 +392,23 @@ impl ModelRun {
             let budget = self.turn_budget(&session.conversation, BudgetPhase::Compact)?;
             next.conversation.append(budget);
             next.conversation.commit_tail();
+        }
+        if let Some(hook) = self.after_compaction.as_deref() {
+            let session_id = self.events.request_id().to_owned();
+            let post = PostCompaction {
+                hook,
+                steps: self.execution_steps.as_ref().filter(|_| idle.is_none()),
+                step_id: format!("after-compaction-{}", installed.id),
+                request: AfterCompactionRequest {
+                    boundary_id: format!("{session_id}:{}:after-compaction", installed.id),
+                    session_id,
+                    root_session_id: self.provider_session_id.to_string(),
+                },
+            };
+            if let Some(item) = post.context().await? {
+                next.conversation.append([item]);
+                next.conversation.commit_tail();
+            }
         }
         let tail_turns = turns
             .into_iter()

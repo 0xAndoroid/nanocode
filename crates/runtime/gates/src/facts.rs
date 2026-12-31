@@ -4076,6 +4076,29 @@ const EMPTY: StoredState = StoredState {
 };
 
 impl StateStore for GateStateStore {
+    fn delete_session<'a>(
+        &'a mut self,
+        state: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            if !self.facts.config.store.keeps_records() {
+                return Err(StoreError::Backend(
+                    "deleting a session requires a gate store with session records".to_owned(),
+                ));
+            }
+            let deleted = self.facts.index.forget(state).await?;
+            self.facts.logs.remove_if(state, |_| true);
+            self.facts
+                .calls
+                .update(|calls| calls.retain(|_, session| session != state));
+            #[cfg(not(nanocode_gates_only))]
+            if let Some(cells) = self.facts.cell_journals() {
+                cells.evict(state);
+            }
+            Ok(deleted)
+        })
+    }
+
     fn facts(&self) -> Option<Arc<dyn FactLogs>> {
         Some(Arc::clone(&self.facts) as Arc<dyn FactLogs>)
     }

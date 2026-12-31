@@ -96,6 +96,7 @@ impl AgentDriver {
                 Arc::clone(&self.compactions),
             )
         });
+        model.set_after_compaction(self.spawner.after_compaction.clone());
         model.set_before_tool_call(self.spawner.before_tool_call.clone());
         model.set_deadline(
             self.spawner.deadline,
@@ -1568,8 +1569,8 @@ impl AgentDriver {
                                     estimated_input,
                                 ))));
                             }
-                            Some(Command::PrepareCompaction { ticket, run, result }) => {
-                                spawn_summary(&self.spawner, &session_id, ticket, run, result);
+                            Some(Command::PrepareCompaction { source, run, result }) => {
+                                spawn_summary(&self.spawner, &session_id, source, run, result);
                             }
                             Some(Command::InstallCompaction { ticket, result }) => {
                                 pending_install = Some((ticket, result));
@@ -2269,6 +2270,7 @@ fn model_from_prepared(
             Arc::clone(compactions),
         )
     };
+    model.set_after_compaction(spawner.after_compaction.clone());
     model.set_before_tool_call(spawner.before_tool_call.clone());
     model.set_deadline(
         spawner.deadline,

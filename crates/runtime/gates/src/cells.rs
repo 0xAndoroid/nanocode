@@ -6,7 +6,9 @@ use std::sync::Arc;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_gatelog::formats::{CELLS_SLOT_VERSION, CELLS_VERSION};
 #[cfg(not(nanocode_gates_only))]
-use nanocode_gatelog::{GateStore, Hash, Session};
+use nanocode_gatelog::{
+    GateStore, Hash, JOURNAL_CELLS_SESSION_PREFIX, STORED_CELLS_SESSION_PREFIX, Session,
+};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_sync::{Actor, Atom};
 #[cfg(not(nanocode_gates_only))]
@@ -96,7 +98,7 @@ enum Placed {
 #[cfg(not(nanocode_gates_only))]
 #[must_use]
 pub fn stored_session(session_id: &str) -> Session {
-    Session::new(["\0stored\0", session_id].concat())
+    Session::new([STORED_CELLS_SESSION_PREFIX, session_id].concat())
 }
 
 /// The session whose cells row holds one slot of a stored Code Mode value.
@@ -105,7 +107,7 @@ fn slot_session(session_id: &str, name: &str, slot: u32) -> Session {
     use std::fmt::Write as _;
     let digest = nanocode_gatelog::hash(name.as_bytes());
     let mut id = String::with_capacity(session_id.len() + 52);
-    id.push_str("\0stored\0");
+    id.push_str(STORED_CELLS_SESSION_PREFIX);
     id.push_str(session_id);
     let _ = write!(id, "\0{slot}\0");
     for byte in &digest[..16] {
@@ -530,6 +532,15 @@ impl GateCells {
             sync_sessions: Arc::default(),
             mode,
         })
+    }
+
+    pub(crate) fn evict(&self, session_id: &str) {
+        self.async_sessions.update(|sessions| {
+            sessions.remove(session_id);
+        });
+        self.sync_sessions.update(|sessions| {
+            sessions.remove(session_id);
+        });
     }
 
     fn session_async(&self, session_id: &str) -> Result<Actor<Held>, String> {

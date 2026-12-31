@@ -145,6 +145,7 @@ pub(crate) struct ModelRun {
     turn_compaction: TurnCompaction,
     pending_developer_messages: Vec<ResponseItem>,
     execution_steps: Option<ExecutionSteps>,
+    after_compaction: Option<Arc<dyn crate::execution::AfterCompaction>>,
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
     finish_check: bool,
@@ -457,6 +458,7 @@ impl ModelRun {
             turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: None,
             finish_check: false,
@@ -554,6 +556,7 @@ impl ModelRun {
             turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
+            after_compaction: None,
             before_tool_call: None,
             deadline: None,
             finish_check: false,
@@ -564,6 +567,13 @@ impl ModelRun {
             compaction_thinking: None,
             defaults: None,
         }
+    }
+
+    pub(crate) fn set_after_compaction(
+        &mut self,
+        after: Option<Arc<dyn crate::execution::AfterCompaction>>,
+    ) {
+        self.after_compaction = after;
     }
 
     pub(crate) fn set_before_tool_call(

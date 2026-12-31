@@ -111,11 +111,12 @@ pub enum HostInterruptMutation {
     TakenLogReopened,
     SendingKept,
     ForkTurnsUnhooked,
+    SqliteForgottenGatesKept,
     SubmitDropsPendingOutput,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::CodexReopenErrorDropped,
@@ -145,6 +146,7 @@ impl HostInterruptMutation {
         Self::TakenLogReopened,
         Self::SendingKept,
         Self::ForkTurnsUnhooked,
+        Self::SqliteForgottenGatesKept,
         Self::SubmitDropsPendingOutput,
     ];
 
@@ -180,6 +182,7 @@ impl HostInterruptMutation {
             Self::TakenLogReopened => "taken_log_reopened",
             Self::SendingKept => "sending_kept",
             Self::ForkTurnsUnhooked => "fork_turns_unhooked",
+            Self::SqliteForgottenGatesKept => "sqlite_forgotten_gates_kept",
             Self::SubmitDropsPendingOutput => "submit_drops_pending_output",
         }
     }
@@ -200,6 +203,12 @@ impl HostInterruptMutation {
 
     fn apply(self) {
         use nanocode_agent_core::backend::sim::{Mutation, mutate};
+        nanocode_gatelog::sim::mutate(match self {
+            Self::SqliteForgottenGatesKept => {
+                nanocode_gatelog::sim::Mutation::SqliteForgottenGatesKept
+            }
+            _ => nanocode_gatelog::sim::Mutation::None,
+        });
         mutate(match self {
             Self::UnansweredTurnsKept => Mutation::UnansweredTurnsKept,
             Self::ReopenedTurnsKept => Mutation::ReopenedTurnsKept,
@@ -1171,7 +1180,10 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    if mutation == HostInterruptMutation::ForkTurnsUnhooked {
+    if matches!(
+        mutation,
+        HostInterruptMutation::ForkTurnsUnhooked | HostInterruptMutation::SqliteForgottenGatesKept
+    ) {
         wrong.extend(forked::simulate(seed));
         return Outcome {
             digest,

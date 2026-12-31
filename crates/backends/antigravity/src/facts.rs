@@ -311,6 +311,13 @@ impl AntigravityFacts {
         self.run(move |owner| Box::pin(owner.commit(fact))).await?
     }
 
+    pub(crate) async fn seal_initial(&self) -> Result<()> {
+        self.run(|owner| {
+            Box::pin(async move { owner.log.seal_initial().await.map_err(store_error) })
+        })
+        .await?
+    }
+
     pub(crate) async fn pin(&self) -> Result<()> {
         self.run(|owner| Box::pin(async move { owner.log.pin().await.map_err(store_error) }))
             .await?

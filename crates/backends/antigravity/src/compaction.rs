@@ -12,6 +12,7 @@ use nanocode_agent_core::{
     },
 };
 use nanocode_backend_antigravity_client::{Auth, Content, Part};
+use nanocode_backend_antigravity_tools::system_message;
 use nanocode_durability::{agent_error, facts::TailTurn};
 use nanocode_sync::Signal;
 use std::sync::Arc;
@@ -283,6 +284,18 @@ impl Inner {
         )
     }
 
+    async fn compaction_content(&self, mut text: String) -> Content {
+        if let Some(hook) = &self.config.compaction_hooks.after
+            && let Some(context) = hook(self.config.session.clone()).await
+            && !context.trim().is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionContextDropped)
+        {
+            text.push_str("\n\n");
+            text.push_str(&system_message(&context));
+        }
+        Content::user(vec![Part::text(text)])
+    }
+
     async fn install_idle(&self) -> Result<Option<Busy>> {
         if !self.compactor.is_ready() {
             return Ok(None);
@@ -402,7 +415,7 @@ impl PreparedCompaction for Inner {
                 tokens: crate::clearing::estimate_tokens(&tail),
             };
             let mut next = live.state.clone();
-            let head = Content::user(vec![Part::text(summary.text)]);
+            let head = self.compaction_content(summary.text).await;
             if let Some(transcript) = next.transcript.as_mut() {
                 transcript.push(head.clone());
             }

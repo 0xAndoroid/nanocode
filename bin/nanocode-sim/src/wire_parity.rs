@@ -1,3 +1,5 @@
+mod custom_endpoint;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -104,6 +106,11 @@ pub enum WireParityMutation {
     CodexAnthropicCompactionCacheBust,
     CodexWsNonLiteHeaderLeak,
     ClaudeImageElisionSkipsSplicedDecline,
+    CustomEndpointPathDoubled,
+    CustomEndpointVersionForced,
+    CustomChatVendorFields,
+    CustomClaudeBetaDropped,
+    CustomEndpointReadsSavedKey,
 }
 
 impl WireParityMutation {
@@ -171,6 +178,11 @@ impl WireParityMutation {
         Self::CodexAnthropicCompactionCacheBust,
         Self::CodexWsNonLiteHeaderLeak,
         Self::ClaudeImageElisionSkipsSplicedDecline,
+        Self::CustomEndpointPathDoubled,
+        Self::CustomEndpointVersionForced,
+        Self::CustomChatVendorFields,
+        Self::CustomClaudeBetaDropped,
+        Self::CustomEndpointReadsSavedKey,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -243,6 +255,11 @@ impl WireParityMutation {
             "claude_image_elision_skips_spliced_decline" => {
                 Some(Self::ClaudeImageElisionSkipsSplicedDecline)
             }
+            "custom_endpoint_path_doubled" => Some(Self::CustomEndpointPathDoubled),
+            "custom_endpoint_version_forced" => Some(Self::CustomEndpointVersionForced),
+            "custom_chat_vendor_fields" => Some(Self::CustomChatVendorFields),
+            "custom_claude_beta_dropped" => Some(Self::CustomClaudeBetaDropped),
+            "custom_endpoint_reads_saved_key" => Some(Self::CustomEndpointReadsSavedKey),
             _ => None,
         }
     }
@@ -315,6 +332,11 @@ impl WireParityMutation {
             Self::ClaudeImageElisionSkipsSplicedDecline => {
                 "claude_image_elision_skips_spliced_decline"
             }
+            Self::CustomEndpointPathDoubled => "custom_endpoint_path_doubled",
+            Self::CustomEndpointVersionForced => "custom_endpoint_version_forced",
+            Self::CustomChatVendorFields => "custom_chat_vendor_fields",
+            Self::CustomClaudeBetaDropped => "custom_claude_beta_dropped",
+            Self::CustomEndpointReadsSavedKey => "custom_endpoint_reads_saved_key",
         }
     }
 
@@ -991,7 +1013,12 @@ fn check_codex(
 
 fn run_seed(seed: u64, mutation: WireParityMutation) -> Outcome {
     let clock = Arc::new(Clock::new());
-    host::entered(seed, &clock, || run_seed_inner(seed, mutation))
+    let mut outcome = host::entered(seed, &clock, || run_seed_inner(seed, mutation));
+    if outcome.wrong.is_none() {
+        outcome.wrong =
+            custom_endpoint::check(seed, mutation, &mut outcome.stats, &mut outcome.digest).err();
+    }
+    outcome
 }
 
 fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {

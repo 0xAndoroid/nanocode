@@ -45,6 +45,7 @@ use crate::{
 const BASE_URL: &str = "http://model.sim/v1";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const CODEX_STORED_MODEL: &str = "sim-custom";
+const CODEX_MOCK_INPUT_TOKENS: u64 = 100;
 const GEMINI_MODEL: &str = "gemini-4-neon";
 const PI_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
 const PI_OPENAI_MODEL: &str = "gpt-6.2-astra";
@@ -67,6 +68,7 @@ pub enum ColdResumeWireMutation {
     CodexResumedDeltaReplayed,
     CodexFactsCacheKeyUnrestored,
     CodexCompactionKeepsReasoning,
+    CodexFactsUsageUnrestored,
     CodexCheckpointMissingNoFallback,
     CodexCheckpointMissingReusesSocket,
     PiCacheStateUnrestored,
@@ -94,6 +96,7 @@ impl ColdResumeWireMutation {
             "codex_resumed_delta_replayed" => Some(Self::CodexResumedDeltaReplayed),
             "codex_facts_cache_key_unrestored" => Some(Self::CodexFactsCacheKeyUnrestored),
             "codex_compaction_keeps_reasoning" => Some(Self::CodexCompactionKeepsReasoning),
+            "codex_facts_usage_unrestored" => Some(Self::CodexFactsUsageUnrestored),
             "codex_checkpoint_missing_no_fallback" => Some(Self::CodexCheckpointMissingNoFallback),
             "codex_checkpoint_missing_reuses_socket" => {
                 Some(Self::CodexCheckpointMissingReusesSocket)
@@ -120,6 +123,7 @@ impl ColdResumeWireMutation {
             Self::CodexResumedDeltaReplayed => "codex_resumed_delta_replayed",
             Self::CodexFactsCacheKeyUnrestored => "codex_facts_cache_key_unrestored",
             Self::CodexCompactionKeepsReasoning => "codex_compaction_keeps_reasoning",
+            Self::CodexFactsUsageUnrestored => "codex_facts_usage_unrestored",
             Self::CodexCheckpointMissingNoFallback => "codex_checkpoint_missing_no_fallback",
             Self::CodexCheckpointMissingReusesSocket => "codex_checkpoint_missing_reuses_socket",
             Self::PiCacheStateUnrestored => "pi_cache_state_unrestored",
@@ -134,7 +138,8 @@ impl ColdResumeWireMutation {
             "claude_stored_notices_ignored|",
             "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
             "codex_resumed_delta_replayed|",
-            "codex_facts_cache_key_unrestored|codex_compaction_keeps_reasoning|codex_checkpoint_missing_no_fallback|",
+            "codex_facts_cache_key_unrestored|codex_facts_usage_unrestored|",
+            "codex_compaction_keeps_reasoning|codex_checkpoint_missing_no_fallback|",
             "codex_checkpoint_missing_reuses_socket|pi_cache_state_unrestored|",
             "context_step_repeated|context_step_window_ignored|gates_preloaded_tools_unbound|",
             "claude_compaction_without_template|codex_compaction_without_template"
@@ -215,6 +220,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         }
         ColdResumeWireMutation::CodexCompactionKeepsReasoning => {
             nanocode_backend_codex::sim::Mutation::CompactionKeepsReasoning
+        }
+        ColdResumeWireMutation::CodexFactsUsageUnrestored => {
+            nanocode_backend_codex::sim::Mutation::FactsUsageUnrestored
         }
         ColdResumeWireMutation::CodexCompactionWithoutTemplate => {
             nanocode_backend_codex::sim::Mutation::CompactionWithoutTemplate
@@ -1404,6 +1412,7 @@ struct CodexMock {
     hang: Option<(u64, Arc<Signal>)>,
     reject_next_previous_id: AtomicBool,
     compact_after_tool: AtomicBool,
+    first_input_tokens: AtomicU64,
     seed: u64,
 }
 
@@ -1416,6 +1425,7 @@ impl CodexMock {
             hang,
             reject_next_previous_id: AtomicBool::new(false),
             compact_after_tool: AtomicBool::new(false),
+            first_input_tokens: AtomicU64::new(CODEX_MOCK_INPUT_TOKENS),
             seed,
         })
     }
@@ -1440,19 +1450,9 @@ impl nanocode::http::Layer for CodexLayer {
             if parsed.get("previous_response_id").is_some()
                 && self.0.reject_next_previous_id.swap(false, Ordering::AcqRel)
             {
-                let err_body = json!({
-                    "error": {
-                        "type": "invalid_request_error",
-                        "code": "previous_response_not_found",
-                        "message": "Previous response not found"
-                    }
-                })
-                .to_string()
-                .into_bytes();
-                return Ok(Response::new(
-                    StatusCode::BAD_REQUEST,
-                    json_headers(),
-                    Box::pin(nanocode_sync::stream::once(async move { Ok(err_body) })),
+                return Ok(codex_bad_request(
+                    "previous_response_not_found",
+                    "Previous response not found",
                 ));
             }
             let call = self.0.calls.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1464,7 +1464,19 @@ impl nanocode::http::Layer for CodexLayer {
             }
             let id = format!("resp_crw_{}_{call}", self.0.seed);
             let compact_after_tool = self.0.compact_after_tool.swap(false, Ordering::AcqRel);
-            let compacting = String::from_utf8_lossy(&body).contains(COMPACTION_TRIGGER);
+            let body = String::from_utf8_lossy(&body);
+            let compacting = body.contains(COMPACTION_TRIGGER);
+            let first_input_tokens = self.0.first_input_tokens.load(Ordering::Acquire);
+            if call > 1
+                && first_input_tokens > CODEX_MOCK_INPUT_TOKENS
+                && !compacting
+                && !body.contains("CODEX_COMPACTED_")
+            {
+                return Ok(codex_bad_request(
+                    "context_length_exceeded",
+                    "The input exceeds the model context window",
+                ));
+            }
             let mut events = vec![json!({"type": "response.created", "response": {"id": id}})];
             if compacting {
                 events.push(json!({
@@ -1513,8 +1525,10 @@ impl nanocode::http::Layer for CodexLayer {
             let output = 10;
             let input = if compact_after_tool {
                 nanocode::codex::Model::Astra63.default_context_window_tokens() - output
+            } else if call == 1 {
+                first_input_tokens
             } else {
-                100
+                CODEX_MOCK_INPUT_TOKENS
             };
             events.push(json!({
                 "type": "response.completed",
@@ -1546,6 +1560,19 @@ impl nanocode::http::Layer for CodexLayer {
             ))
         })
     }
+}
+
+fn codex_bad_request(code: &str, message: &str) -> Response {
+    let body = json!({
+        "error": {"type": "invalid_request_error", "code": code, "message": message}
+    })
+    .to_string()
+    .into_bytes();
+    Response::new(
+        StatusCode::BAD_REQUEST,
+        json_headers(),
+        Box::pin(nanocode_sync::stream::once(async move { Ok(body) })),
+    )
 }
 
 async fn build_codex_agent(
@@ -1850,6 +1877,49 @@ async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Re
     digest = fnv(digest, post1_json.as_bytes());
 
     Ok(digest)
+}
+
+async fn check_codex_resumed_compaction(seed: u64) -> Result<(), String> {
+    let session = format!("0190f5a2-7c1e-7000-8009-{seed:012x}");
+    let gates = MeteredGates::new();
+    let mock = CodexMock::new(seed, 0, None);
+    mock.first_input_tokens.store(
+        codex_model(seed, false).default_context_window_tokens(),
+        Ordering::Release,
+    );
+    let fresh = build_codex_agent(seed, &session, true, &gates, &mock, false).await?;
+    run_prompt(&fresh, "cx-full", "fill the context").await?;
+    drop(fresh);
+
+    let resumed = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
+    run_prompt(&resumed, "cx-compact", "continue after reopening").await?;
+    drop(resumed);
+    let reopened = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
+    run_prompt(&reopened, "cx-continue", "continue after compaction").await?;
+    drop(reopened);
+
+    let requests = mock.bodies();
+    let [initial, compaction, next, later] = requests.as_slice() else {
+        return Err(format!(
+            "Codex cold resume expected four requests, got {}",
+            requests.len()
+        ));
+    };
+    if !canonical_json(compaction).contains(COMPACTION_TRIGGER)
+        || [initial, next, later]
+            .into_iter()
+            .any(|request| canonical_json(request).contains(COMPACTION_TRIGGER))
+    {
+        return Err("Codex cold resume did not compact before the second turn only".to_owned());
+    }
+    let summary = format!("CODEX_COMPACTED_{seed}_2");
+    if ![next, later]
+        .into_iter()
+        .all(|request| canonical_json(request).contains(&summary))
+    {
+        return Err("Codex cold resume did not retain the compacted context".to_owned());
+    }
+    Ok(())
 }
 
 async fn check_codex_resumed_delta(
@@ -2882,6 +2952,7 @@ fn run_seed(
             let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
             let run: Result<(), String> = async {
                 nanocode_platform::sleep(Duration::from_secs(seed % 86_400)).await;
+                check_codex_resumed_compaction(seed).await?;
                 check_claude_reopened_thinking(seed).await?;
                 let claude = check_inherited_compaction(seed, false).await;
                 let codex = check_inherited_compaction(seed, true).await;

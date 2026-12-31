@@ -4,11 +4,15 @@ pub use nanocode_agent_core::backend::AgentFactory;
 pub use nanocode_agent_core::backend::*;
 
 pub(super) fn resolve_fork_point(
+    commands: &mpsc::Sender<Command>,
     point: crate::session::ForkPoint,
     conversation_id: &str,
 ) -> Result<ForkFrom> {
     match point {
-        crate::session::ForkPoint::Latest => Ok(ForkFrom::Latest),
+        crate::session::ForkPoint::Latest => Ok(super::compactions::preserving(commands)
+            .map_or(ForkFrom::Latest, |ticket| {
+                ForkFrom::Live(ticket.snapshot().committed(conversation_id))
+            })),
         crate::session::ForkPoint::Turn(completed) => {
             let boundary = completed
                 .boundary()
@@ -555,6 +559,15 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn checkpoint(&self) -> BackendFuture<Result<SessionCheckpoint>> {
+        if let Some(ticket) = super::compactions::preserving(&self.commands) {
+            let captured = ticket.snapshot();
+            let boundary = self.checkpoints.live(
+                captured.committed(self.checkpoints.conversation_id()),
+                captured.thinking,
+                captured.service_tier,
+            );
+            return Box::pin(async move { boundary.checkpoint() });
+        }
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
@@ -612,7 +625,7 @@ impl LifecycleBackend for LocalLifecycle {
             let transient = request.is_transient()
                 && !crate::sim::mutated(crate::sim::Mutation::TransientForkPersists);
             let (point, origin) = request.into_parts();
-            let point = resolve_fork_point(point, checkpoints.conversation_id())?;
+            let point = resolve_fork_point(&commands, point, checkpoints.conversation_id())?;
             let keep = match transient {
                 true => ForkKeep::Transient,
                 false => ForkKeep::Stored(

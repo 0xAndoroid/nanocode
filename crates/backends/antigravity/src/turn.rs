@@ -1284,6 +1284,7 @@ impl Inner {
         events: &AgentEventPublisher,
         spent: &Spent,
     ) -> Result<Summarized> {
+        self.before_compaction(state).await;
         let prompt = match focus {
             Some(text) => format!("{}\n\n## Compact Instructions\n{text}", prompts::COMPACTION),
             None => prompts::COMPACTION.to_owned(),
@@ -1554,8 +1555,10 @@ impl Inner {
         if self.config.transient {
             return Ok(());
         }
-        let told = latest_drift_notice(&state.contents)
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats));
+        let told = latest_drift_notice(&state.contents).filter(|_| {
+            !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
+                && !crate::sim::mutated(crate::sim::Mutation::ReopenRepeatsContext)
+        });
         let changed = nanocode_agent_core::instructions_changed(
             (
                 &self.pinned.get().template.system,

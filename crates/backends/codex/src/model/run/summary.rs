@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::compactions::{Compactions, IdleInstall};
+use crate::agent::compactions::{Compactions, IdleInstall, SummarySource};
 use crate::client::{
     __private::HistoryBoundary, ResponsesServiceResponse, tower::ResponsesAttempt,
 };
@@ -140,13 +140,14 @@ pub(crate) struct CompactionSnapshot {
     checkpoint: ModelCheckpoint,
     pub(crate) config: Arc<ModelConfig>,
     model: Model,
-    pub(super) thinking: Thinking,
-    service_tier: ServiceTier,
+    pub(crate) thinking: Thinking,
+    pub(crate) service_tier: ServiceTier,
     effort: CompactionEffort,
     logical_turn: u64,
 }
 
 pub(crate) struct SummaryPlace<'a> {
+    pub(crate) source: &'a SummarySource,
     pub(crate) images: &'a ImageHistory,
     pub(crate) before_compaction: Option<&'a dyn crate::execution::BeforeCompaction>,
     pub(crate) session_id: &'a str,
@@ -279,6 +280,17 @@ impl ModelCheckpoint {
 }
 
 impl CompactionSnapshot {
+    pub(crate) fn committed(&self, lineage: &str) -> Arc<crate::session::CommittedSession> {
+        Arc::new(crate::session::CommittedSession::new(
+            Arc::from(lineage),
+            self.model,
+            self.thinking,
+            self.service_tier,
+            self.config.reasoning_mode,
+            self.checkpoint.clone(),
+        ))
+    }
+
     pub(super) const fn context(&self) -> Option<&crate::session::ContextSnapshot> {
         match &self.checkpoint.context_baseline {
             ContextBaseline::Known(snapshot) => Some(snapshot),
@@ -418,7 +430,13 @@ impl CompactionSnapshot {
                 self.checkpoint.provider_session_id.to_string(),
                 history.full(),
             );
-            hook.preserve(request).await?.validate()?;
+            let preserve = async move { hook.preserve(request).await };
+            let receipt = if crate::sim::mutated(crate::sim::Mutation::PreCompactionSnapshotStale) {
+                preserve.await?
+            } else {
+                nanocode_sys::Scoped::new(preserve, place.source.clone()).await?
+            };
+            receipt.validate()?;
         }
         history.fit_context_window(
             factory.profile().prefix(),

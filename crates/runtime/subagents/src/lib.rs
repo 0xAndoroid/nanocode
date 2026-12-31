@@ -47,9 +47,9 @@ pub use model::{
 pub use runtime::{
     AgentDirectoryEntry, AgentSummary, COMPLETION_INSTRUCTIONS_LEAD, CompletionPrompt,
     CompletionStatus, MessageReceipt, ParentResolver, PendingTurnResolver, ProvidersLoader,
-    Registry, Restoration, RunningSubagents, SessionReleased, SubagentActivity, SubagentCompletion,
-    SubagentControl, channel, completion_continuation_prompt, completion_retry_delay,
-    parse_completion_prompt, resumable_sessions,
+    Registry, RemoteReattachResolver, Restoration, RunningSubagents, SessionReleased,
+    SubagentActivity, SubagentCompletion, SubagentControl, channel, completion_continuation_prompt,
+    completion_retry_delay, parse_completion_prompt, resumable_sessions,
     completion_coalesce_delay_for_sim,
 };
 pub use tools::{

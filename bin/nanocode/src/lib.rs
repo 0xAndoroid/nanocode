@@ -312,7 +312,7 @@ fn fast_command(
                     return Some(ExitCode::FAILURE);
                 }
             };
-            if custom_endpoint::may_list_models(clients, &home) {
+            if custom_endpoint::may_list_models(clients, &cli.session.gateway, &home) {
                 return None;
             }
             match defaults::show_local(&home, clients) {
@@ -433,7 +433,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     };
     let gateway = session_gateway(&cli);
     let auth_mode = session_auth_mode(&cli);
-    let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
+    let endpoint = gateway.clone().unwrap_or_default();
     let auth_home = match &cli.command {
         Some(Command::Exec(args)) => args.auth_home.as_deref(),
         _ => None,
@@ -446,7 +446,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        match custom_endpoint::subscriptions(clients, requested, directory) {
+        match custom_endpoint::subscriptions(clients, &endpoint, directory) {
             Ok(clients) => clients,
             Err(error) => {
                 report_error_in(&redaction, error);
@@ -456,16 +456,19 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     } else if auth_mode == AuthModeArg::Auto
         && !matches!(cli.command, Some(Command::Hand(_) | Command::Quota(_)))
     {
-        match custom_endpoint::apply(clients, requested, &home)
-            .and_then(|clients| opencode_go::apply(clients, &home))
-            .and_then(|clients| openrouter::apply(clients, &home))
-        {
+        match custom_endpoint::apply(clients, &endpoint, &home) {
             Ok(clients) => clients,
             Err(error) => {
                 report_error_in(&redaction, error);
                 return ExitCode::FAILURE;
             }
         }
+    } else if endpoint.base_url.is_some() || endpoint.api_format.is_some() {
+        report_error_in(
+            &redaction,
+            "--base-url and --api-format require --auth-mode auto",
+        );
+        return ExitCode::FAILURE;
     } else {
         clients
     };
@@ -765,7 +768,13 @@ fn runner_failure(event: &nanocode::RunnerEvent) -> Option<String> {
 }
 
 fn family(harness: HarnessArg) -> nanocode::HarnessFamily {
-    harness.family()
+    match harness {
+        HarnessArg::Codex => nanocode::HarnessFamily::Codex,
+        HarnessArg::Claude => nanocode::HarnessFamily::Claude,
+        HarnessArg::Antigravity => nanocode::HarnessFamily::new(nanocode::antigravity::FAMILY),
+        HarnessArg::Pi => nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
+        HarnessArg::Freehand => nanocode::HarnessFamily::new(nanocode::freehand::FAMILY),
+    }
 }
 
 async fn interactive(args: SessionArgs, clients: ModelClients) -> Result<()> {
@@ -933,7 +942,7 @@ async fn escalation_model(
     }
     let (escalated, model) = host.config.clients.resolve(name)?;
     let family = session.family();
-    let model = match host::follows_harness(escalated, &model, &family) {
+    let model = match host::follows_harness(&host.config.clients, escalated, &model, &family) {
         true => host::on_harness(&model, &family),
         false => model,
     };

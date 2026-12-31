@@ -1007,7 +1007,7 @@ fn requested_yield(operation: &RemoteOperation) -> (Duration, bool) {
             }
         } else if name == "bash" {
             let ms = match input.get("timeout").and_then(yield_value_ms) {
-                Some(secs) if secs > 0 => secs.saturating_mul(1_000).min(MAX_AWAIT_EXTEND_MS),
+                Some(secs) if secs > 0 => secs.saturating_mul(1_000),
                 _ => FALLBACK_BASH_TIMEOUT_MS,
             };
             return (Duration::from_millis(ms), false);
@@ -1053,8 +1053,7 @@ fn fallback_bash_extend_ms(update: &Value) -> Option<u64> {
                 None => FALLBACK_BASH_TIMEOUT_MS,
                 Some(timeout) => yield_value_ms(timeout)
                     .filter(|secs| *secs > 0)?
-                    .saturating_mul(1_000)
-                    .min(MAX_AWAIT_EXTEND_MS),
+                    .saturating_mul(1_000),
             };
             Some(ms)
         }

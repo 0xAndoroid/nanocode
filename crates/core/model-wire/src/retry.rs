@@ -1,13 +1,14 @@
-pub(crate) mod failure;
+mod failure;
 
+use crate::sse::SseDecoder;
 use crate::types::{PiContent, PiModelResponse};
 pub(crate) use failure::Problem;
-pub use failure::{Cause, ProviderFailure};
+pub use failure::{Cause, ProviderFailure, context_overflow};
 use nanocode_agent_core::events::{
     AgentEventKind, AgentEventPublisher, AssistantTextBlockEnd, StreamStart, WithheldToolInput,
 };
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_http::layer::{Body, Request, Sender, retry};
+use nanocode_http::layer::{Request, Response, Sender, retry};
 use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
 use serde_json::{Value, json};
@@ -35,7 +36,7 @@ struct TextBlock {
     interrupted: String,
 }
 
-pub(crate) struct Call<'a> {
+pub struct Call<'a> {
     pub(crate) index: u32,
     pub(crate) events: &'a AgentEventPublisher,
     pub(crate) model: &'a str,
@@ -64,7 +65,7 @@ impl Drop for Call<'_> {
 }
 
 impl<'a> Call<'a> {
-    pub(crate) fn new(
+    pub fn new(
         index: u32,
         events: &'a AgentEventPublisher,
         model: &'a str,
@@ -95,7 +96,18 @@ impl<'a> Call<'a> {
         }
     }
 
-    pub(crate) const fn counting(mut self, unreported: &'a AtomicU32) -> Self {
+    #[must_use]
+    pub const fn index(&self) -> u32 {
+        self.index
+    }
+
+    #[must_use]
+    pub const fn model(&self) -> &'a str {
+        self.model
+    }
+
+    #[must_use]
+    pub const fn counting(mut self, unreported: &'a AtomicU32) -> Self {
         self.unreported = Some(unreported);
         self
     }
@@ -118,7 +130,7 @@ impl<'a> Call<'a> {
         }
     }
 
-    pub(crate) fn ensure_started(&mut self) {
+    pub fn ensure_started(&mut self) {
         if self.started.is_none() {
             self.started = Some(nanocode_platform::now());
             self.publish(
@@ -133,13 +145,13 @@ impl<'a> Call<'a> {
         }
     }
 
-    pub(crate) fn fail(&mut self, preempted: bool) {
+    pub fn fail(&mut self, preempted: bool) {
         let Some(started) = self.started.take() else {
             return;
         };
         let error = match self.diagnostic.take() {
-            Some(message) => format!("Pi model call failed: {message}"),
-            None => "Pi model call failed".to_owned(),
+            Some(message) => format!("Model call failed: {message}"),
+            None => "Model call failed".to_owned(),
         };
         let mut payload = json!({
             "call_index": self.index,
@@ -153,12 +165,20 @@ impl<'a> Call<'a> {
         self.publish(AgentEventKind::ModelCallFailed, payload);
     }
 
-    pub(crate) fn complete(&mut self, response: PiModelResponse) -> Result<PiModelResponse> {
+    pub fn complete(&mut self, response: PiModelResponse) -> Result<PiModelResponse> {
+        let response = self.finish(response)?;
         let refusal = response
             .stop_reason
             .as_deref()
             .is_some_and(|reason| reason.eq_ignore_ascii_case("refusal"))
             .then(|| self.failure(Problem::new(Cause::Refused)));
+        match refusal {
+            Some(error) => Err(error),
+            None => Ok(response),
+        }
+    }
+
+    pub(crate) fn finish(&mut self, response: PiModelResponse) -> Result<PiModelResponse> {
         let Some(started) = self.started.take() else {
             return Err(NanocodeError::InvalidAttemptState {
                 detail: "Pi call completed before start",
@@ -189,10 +209,7 @@ impl<'a> Call<'a> {
             payload["upstream_provider"] = json!(provider);
         }
         self.publish(AgentEventKind::ModelCallCompleted, payload);
-        match refusal {
-            Some(error) => Err(error),
-            None => Ok(response),
-        }
+        Ok(response)
     }
 
     fn publish_start(&self, kind: AgentEventKind) {
@@ -325,7 +342,7 @@ impl<'a> Call<'a> {
         sender: &dyn Sender,
         request: Request,
         api_key: Option<&str>,
-    ) -> Result<Option<Body>> {
+    ) -> Result<Option<Response>> {
         self.api_key = api_key.map(str::to_owned);
         self.ensure_started();
         if !crate::sim::mutated(crate::sim::Mutation::AttemptUngated)
@@ -345,7 +362,7 @@ impl<'a> Call<'a> {
         };
         let status = response.status.as_u16();
         if status < 400 {
-            return Ok(Some(response.body));
+            return Ok(Some(response));
         }
         self.reported();
         let mut bytes = Vec::new();
@@ -360,18 +377,20 @@ impl<'a> Call<'a> {
 
     pub(crate) async fn read_stream(
         &mut self,
-        mut body: Body,
+        response: Response,
         mut consume: impl FnMut(&str, bool, &mut Self) -> std::result::Result<(), Problem>,
     ) -> Result<bool> {
+        let (_, _, mut body, mut hook) = response.into_parts();
         let mut decoder = SseDecoder::default();
         loop {
             let (frames, trailing) = match body.next().await {
                 Some(Ok(bytes)) => (decoder.push(&bytes), false),
                 Some(Err(_)) | None => (decoder.finish(), true),
             };
-            for data in frames {
+            for frame in frames {
+                frame.observe(&mut hook).await?;
                 self.stream_event();
-                if let Err(problem) = consume(&data, trailing, self) {
+                if let Err(problem) = consume(frame.data(), trailing, self) {
                     drop(body);
                     self.retry("stream", problem).await?;
                     return Ok(false);
@@ -388,7 +407,7 @@ impl<'a> Call<'a> {
             .await
     }
 
-    pub(crate) async fn retry_empty(&mut self) -> Result<()> {
+    pub async fn retry_empty(&mut self) -> Result<()> {
         self.retry("empty_response", Problem::new(Cause::Empty))
             .await
     }
@@ -427,56 +446,6 @@ impl<'a> Call<'a> {
         );
         nanocode_platform::sleep(delay).await;
         Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct SseDecoder {
-    pending: Vec<u8>,
-    data: String,
-    has_data: bool,
-}
-
-impl SseDecoder {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.pending.extend_from_slice(bytes);
-        let mut out = Vec::new();
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.line(&String::from_utf8_lossy(&line), &mut out);
-        }
-        out
-    }
-
-    pub(crate) fn finish(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
-        if !self.pending.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
-            self.line(line.trim_end_matches(['\r', '\n']), &mut out);
-        }
-        self.line("", &mut out);
-        out
-    }
-
-    fn line(&mut self, line: &str, out: &mut Vec<String>) {
-        if line.is_empty() {
-            if self.has_data {
-                out.push(std::mem::take(&mut self.data));
-                self.has_data = false;
-            }
-            return;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            if self.has_data {
-                self.data.push('\n');
-            }
-            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            self.has_data = true;
-        }
     }
 }
 
@@ -541,7 +510,7 @@ mod tests {
         let payload: Value = failed.decode_payload().unwrap();
         let message = payload["error"]
             .as_str()
-            .and_then(|error| error.strip_prefix("Pi model call failed: "))
+            .and_then(|error| error.strip_prefix("Model call failed: "))
             .expect("the provider message");
         assert!(message.starts_with("bad tool schema for [REDACTED] x"));
         assert_eq!(message.chars().count(), MAX_DIAGNOSTIC_CHARS);

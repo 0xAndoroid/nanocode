@@ -183,6 +183,17 @@ tasks report through the tools' Code Mode notices, so the harness hears of them 
 `scripts/antigravity-request-parity.py` replays one model script against `agy` and nanocode through a mock gateway
 and diffs their requests.
 
+## Compaction hooks
+
+Register host callbacks with `AntigravityHarness::before_compaction` and `after_compaction`.
+The harness awaits each callback with the session ID during automatic compaction, context overflow recovery and explicit `agent.compact()`.
+
+In the first callback, `checkpoint()` and `fork(ForkRequest::latest())` include the current turn's tool history.
+Do not await an operation on the same agent that queues behind compaction, such as another `compact()`.
+
+The second callback can return `Some(text)`. The model receives that text after the summary.
+Durable sessions store it with the summary for reopening.
+
 ## Not ported
 
 - agy's subagent, messaging, workflow and swarm tools and its MCP handling: nanocode's own replace them.

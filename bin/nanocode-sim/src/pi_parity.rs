@@ -1,3 +1,5 @@
+mod compaction;
+
 use std::{
     collections::BTreeMap,
     ops::Range,
@@ -50,6 +52,8 @@ pub enum PiParityMutation {
     GoogleWireDrift,
     CompactionDrift,
     ClaudeManualCompactionKeepsOpen,
+    CompactionUsageDropped,
+    CompactionOutputPublished,
     FoldReasoningDrift,
     CancelAdmissionCorruptsState,
     TurnUsageExclusive,
@@ -68,6 +72,8 @@ impl PiParityMutation {
         Self::GoogleWireDrift,
         Self::CompactionDrift,
         Self::ClaudeManualCompactionKeepsOpen,
+        Self::CompactionUsageDropped,
+        Self::CompactionOutputPublished,
         Self::FoldReasoningDrift,
         Self::CancelAdmissionCorruptsState,
         Self::TurnUsageExclusive,
@@ -87,6 +93,8 @@ impl PiParityMutation {
             Self::GoogleWireDrift => "google_wire_drift",
             Self::CompactionDrift => "compaction_drift",
             Self::ClaudeManualCompactionKeepsOpen => "claude_manual_compaction_keeps_open",
+            Self::CompactionUsageDropped => "compaction_usage_dropped",
+            Self::CompactionOutputPublished => "compaction_output_published",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
             Self::CancelAdmissionCorruptsState => "cancel_admission_corrupts_state",
             Self::TurnUsageExclusive => "turn_usage_exclusive",
@@ -1641,6 +1649,18 @@ src/a.rs",
         digest = fnv(digest, b"pi_terminal_usage_inclusive_ok");
     }
 
+    use nanocode_backend_pi::sim::{self, Mutation};
+    sim::mutate(match mutation {
+        PiParityMutation::CompactionUsageDropped => Mutation::CompactionUsageDropped,
+        PiParityMutation::CompactionOutputPublished => Mutation::CompactionOutputPublished,
+        _ => Mutation::None,
+    });
+    let compaction = compaction::check(seed, clock);
+    sim::mutate(Mutation::None);
+    compaction?;
+    stats.durability_checks += 3;
+    digest = fnv(digest, b"pi_compaction_output_and_usage");
+
     Ok((digest, stats))
 }
 
@@ -1848,10 +1868,10 @@ fn check_stream_recovery(
     });
     let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, "pi_stream_recovery"));
     if mutation == PiParityMutation::ReplayTextBlock {
-        nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::ReplayTextBlock);
+        nanocode_model_wire::sim::mutate(nanocode_model_wire::sim::Mutation::ReplayTextBlock);
     }
     let ended = executor.run(vec![task], None);
-    nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
+    nanocode_model_wire::sim::mutate(nanocode_model_wire::sim::Mutation::None);
     let outcome = result
         .into_inner()
         .ok_or_else(|| format!("Pi retry task ended {ended:?}"))?;
@@ -1997,11 +2017,6 @@ fn check_pi_terminal_usage(
     use nanocode_agent_core::PromptRequest;
     use nanocode_agent_core::events::AgentEventKind;
 
-    nanocode_backend_pi::sim::mutate(if mutation == PiParityMutation::TurnUsageExclusive {
-        nanocode_backend_pi::sim::Mutation::TurnUsageExclusive
-    } else {
-        nanocode_backend_pi::sim::Mutation::None
-    });
     let filler = "x".repeat(
         usize::try_from(nanocode_backend_pi::DEFAULT_KEEP_RECENT_TOKENS)
             .map_err(|e| e.to_string())?
@@ -2141,9 +2156,14 @@ fn check_pi_terminal_usage(
         .await;
         result_cell.replace(Some(res));
     });
+    nanocode_model_wire::sim::mutate(if mutation == PiParityMutation::TurnUsageExclusive {
+        nanocode_model_wire::sim::Mutation::TurnUsageExclusive
+    } else {
+        nanocode_model_wire::sim::Mutation::None
+    });
     let ended = executor.run(vec![task], Some(clock.now_ns() + 30_000_000_000));
     while !host::spawned().is_empty() {}
-    nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
+    nanocode_model_wire::sim::mutate(nanocode_model_wire::sim::Mutation::None);
     result_cell
         .into_inner()
         .ok_or_else(|| format!("Pi terminal usage task did not complete (ended={ended:?})"))?

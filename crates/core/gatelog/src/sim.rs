@@ -48,10 +48,11 @@ pub enum Mutation {
     SqlChunksOrdInt4,
     ReplyCancelLosesThinking,
     DeltaUnboundedPredecessor,
+    SqliteForgottenGatesKept,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 45] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -96,6 +97,7 @@ impl Mutation {
         Self::SqlChunksOrdInt4,
         Self::ReplyCancelLosesThinking,
         Self::DeltaUnboundedPredecessor,
+        Self::SqliteForgottenGatesKept,
     ];
 
     #[must_use]
@@ -135,6 +137,7 @@ impl Mutation {
             Self::DeltaKeyframeSkipped => "delta_keyframe_skipped",
             Self::DeltaCompactionChained => "delta_compaction_chained",
             Self::DeltaUnboundedPredecessor => "delta_unbounded_predecessor",
+            Self::SqliteForgottenGatesKept => "sqlite_forgotten_gates_kept",
             Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
             Self::SpillUnprobed => "spill_unprobed",
             Self::TemplateDictUnshipped => "template_dict_unshipped",

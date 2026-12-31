@@ -16,6 +16,10 @@ use crate::{Error, StoreUpdate};
 const COMMAND_CAPACITY: usize = 64;
 
 enum Command {
+    DeleteSession {
+        state_id: String,
+        result: oneshot::Sender<Result<bool, StoreError>>,
+    },
     ReadRecords {
         state_id: String,
         keys: Vec<String>,
@@ -1447,6 +1451,9 @@ fn run<'a>(
                 Command::RememberSummaries { summaries, result } => {
                     drop(result.send(store.remember_summaries(summaries).await));
                 }
+                Command::DeleteSession { state_id, result } => {
+                    drop(result.send(store.delete_session(&state_id).await));
+                }
                 Command::ReadSummary { state_id, result } => {
                     drop(result.send(store.read_summary(&state_id).await));
                 }
@@ -1531,6 +1538,36 @@ pub(crate) fn latest_write(payload: String, records: Vec<crate::StoreRecord>) ->
 }
 
 impl StateStore for SharedStore {
+    fn delete_session<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        let span = nanocode_trace::info_span!(
+            "durability.store",
+            operation = "delete_session",
+            queue.duration_ms = nanocode_trace::field::Empty
+        );
+        Box::pin(async move {
+            let (result, receiver) = oneshot::channel();
+            self.commands
+                .send(StoreRequest {
+                    command: Command::DeleteSession {
+                        state_id: state_id.to_owned(),
+                        result,
+                    },
+                    span,
+                    queued: nanocode_platform::now(),
+                })
+                .map_err(|_| stopped())?;
+            let deleted = receiver.await.map_err(|_| stopped())??;
+            self.sessions.remove_if(state_id, |_| true);
+            if let Some(kept) = &self.kept_checkpoints {
+                let _ = kept.take(state_id);
+            }
+            Ok(deleted)
+        })
+    }
+
     fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
         let span = nanocode_trace::info_span!(
             "durability.store",
@@ -2406,6 +2443,18 @@ impl<S: StateStore> FactsOnly<S> {
 }
 
 impl<S: StateStore> StateStore for FactsOnly<S> {
+    fn delete_session<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let deleted = self.facts.delete_session(state_id).await?;
+            self.checked.remove(state_id);
+            self.payloads.forget_session(state_id).await?;
+            Ok(deleted)
+        })
+    }
+
     fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
         self.facts.facts()
     }

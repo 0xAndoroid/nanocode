@@ -100,6 +100,7 @@ scenarios! {
     "audit_parity" => AuditParity,
     "cross_provider_parity" => CrossProviderParity,
     "pi_parity" => PiParity,
+    "freehand" => Freehand,
     "codex_compaction" => CodexCompaction,
     "queued_prompt" => QueuedPrompt,
     "compaction_trigger" => CompactionTrigger,

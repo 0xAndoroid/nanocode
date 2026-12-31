@@ -1,7 +1,10 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::client::auth::{OpenAiAuth, OpenAiAuthMode, OpenAiAuthSnapshot};
-use nanocode_http::header::{AUTHORIZATION, USER_AGENT};
+use nanocode_http::{
+    header::{AUTHORIZATION, USER_AGENT},
+    layer::origin::{self, Origin},
+};
 use nanocode_tools::ToolDefinition;
 use serde::Serialize;
 
@@ -20,7 +23,7 @@ pub struct ImageGenerationHandler {
     edit_endpoint: String,
     auth: OpenAiAuth,
     save_root: PathBuf,
-    http_layer: Option<std::sync::Arc<dyn nanocode_http::layer::Layer>>,
+    http_layer: Option<Arc<dyn nanocode_http::layer::Layer>>,
 }
 
 impl ImageGenerationHandler {
@@ -168,11 +171,19 @@ impl Tool for ImageGenerationHandler {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let output: ToolResult = {
-                let input = input.function_json()?;
-                Ok(self.run(input.get(), context).await)
+            let input = input.function_json()?;
+            let run = self.run(input.get(), context);
+            if crate::sim::mutated(crate::sim::Mutation::ImageOriginMissing) {
+                return Ok(run.await);
+            }
+            let origin = Origin {
+                context: context
+                    .host_context()
+                    .map(Arc::from)
+                    .or_else(origin::current),
+                session: Some(Arc::from(context.session_id())),
             };
-            output
+            Ok(origin.scope(run).await)
         })
     }
 }

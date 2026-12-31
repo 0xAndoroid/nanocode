@@ -928,7 +928,7 @@ pub(crate) async fn reopened_facts(
         Reopen::Moved(moved) => Some(moved),
         Reopen::List | Reopen::All => None,
     };
-    let (tree, mut usage) = crate::facts::rebuild_for(
+    let (mut tree, mut usage) = crate::facts::rebuild_for(
         &*host.logs,
         &*host.calls,
         host.probe.as_deref(),
@@ -937,6 +937,22 @@ pub(crate) async fn reopened_facts(
         moved,
     )
     .await?;
+    let mut reattached = std::collections::BTreeSet::new();
+    for child in &mut tree.children {
+        if !child.started || !child.cut || child.submitted.is_some() {
+            continue;
+        }
+        let request_id = child
+            .open
+            .as_ref()
+            .map(|(turn, _)| turn.clone())
+            .unwrap_or_else(|| crate::harness::Delivery::Task.request_id(&child.state));
+        if registry.can_reattach_remote(&child.state, &request_id).await {
+            child.cut = false;
+            child.assign = false;
+            reattached.insert(child.state.clone());
+        }
+    }
     registry.facts_reopened(root_session_id, &tree);
     registry
         .facts_messages(root_session_id, tree.messages)
@@ -998,10 +1014,12 @@ pub(crate) async fn reopened_facts(
             reasoning_mode: options.selected_reasoning_mode().unwrap_or_default(),
             budget_usd: budget,
         };
+        let reattach = reattached.contains(&child.state);
         let mut unstarted = super::durable::Unstarted::of(&options);
         unstarted.assign = child.started && child.assign;
         unstarted.reopened = child.started
             && (child.open.is_none() || child.cut)
+            && !reattach
             && !crate::sim::mutated(crate::sim::Mutation::FactsReopenRestarts);
         let cut = unstarted.reopened && child.cut && child.submitted.is_none();
         let settled = unstarted.reopened && !cut;

@@ -179,6 +179,7 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 continue;
             }
         };
+        let amount = seek_from_byte(&input, &opts);
         let (data, size) = match initial_data(ctx, &input, &opts).await {
             Ok(data) => data,
             Err(e) => {
@@ -190,7 +191,7 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         if headers && let Err(e) = write_header(ctx, name, i > 0).await {
             return common::write_failed(ctx, &e).await;
         }
-        let start = start_of(&data, opts.amount, opts.delim);
+        let start = start_of(&data, amount, opts.delim);
         let out = if opts.reverse {
             reverse_lines(&data[start..], opts.delim)
         } else {
@@ -215,6 +216,19 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         return common::write_failed(ctx, &e).await;
     }
     status
+}
+
+fn seek_from_byte(input: &Input, opts: &Options) -> Amount {
+    if !opts.follow
+        && let (Amount::FromByte(n), Input::File(file)) = (opts.amount, input)
+        && n > 1
+        && let Some((_, _, len)) = file.identity()
+        && let Some(Ok(0)) = file.seek(SeekFrom::Current(0))
+        && let Some(Ok(skipped)) = file.seek(SeekFrom::Start((n - 1).min(len)))
+    {
+        return Amount::FromByte(n.saturating_sub(skipped));
+    }
+    opts.amount
 }
 
 async fn initial_data(

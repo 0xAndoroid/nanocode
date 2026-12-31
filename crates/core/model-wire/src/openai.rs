@@ -563,7 +563,37 @@ pub fn build_request_body_with_retention(
     Value::Object(body)
 }
 
-pub(crate) async fn stream(
+pub async fn run_stream(
+    sender: &dyn Sender,
+    endpoint: &OpenAiEndpoint,
+    session_id: &str,
+    body: &Value,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    run_stream_call(sender, endpoint, session_id, body, 0, events).await
+}
+
+pub async fn run_stream_call(
+    sender: &dyn Sender,
+    endpoint: &OpenAiEndpoint,
+    session_id: &str,
+    body: &Value,
+    model_call_index: u32,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    let model = body["model"].as_str().unwrap_or_default();
+    let effort = body["reasoning"]["effort"].as_str().unwrap_or("none");
+    let mode = if effort == "none" {
+        "disabled"
+    } else {
+        "standard"
+    };
+    let mut call = Call::new(model_call_index, events, model, mode, effort);
+    let response = stream(sender, endpoint, session_id, body, &mut call).await?;
+    call.finish(response)
+}
+
+pub async fn stream(
     sender: &dyn Sender,
     endpoint: &OpenAiEndpoint,
     session_id: &str,
@@ -625,7 +655,7 @@ pub(crate) async fn stream(
             body: RequestBody::from(payload.clone()),
         };
 
-        let Some(body_stream) = call
+        let Some(response) = call
             .send(sender, request, endpoint.api_key.as_deref())
             .await?
         else {
@@ -636,7 +666,7 @@ pub(crate) async fn stream(
             ..StreamAccumulator::default()
         };
         if !call
-            .read_stream(body_stream, |data, _, call| state.handle_sse(data, call))
+            .read_stream(response, |data, _, call| state.handle_sse(data, call))
             .await?
         {
             continue;
@@ -1032,13 +1062,19 @@ impl StreamAccumulator {
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let written = u
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cache_write_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
             let reasoning = u
                 .get("output_tokens_details")
                 .and_then(|d| d.get("reasoning_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            self.usage.input_tokens = total_input.saturating_sub(cached);
+            self.usage.input_tokens = total_input.saturating_sub(cached).saturating_sub(written);
+            self.usage.cache_write_input_tokens = written;
             self.usage.cached_input_tokens = cached;
             self.usage.output_tokens = output;
             self.usage.reasoning_output_tokens = reasoning;
@@ -1473,15 +1509,21 @@ mod tests {
 
     #[test]
     fn sse_decoder_handles_crlf_frames_and_trailing_cr() {
-        let mut decoder = crate::retry::SseDecoder::default();
+        let mut decoder = crate::sse::SseDecoder::default();
+        let data = |frames: Vec<crate::sse::SseEvent>| {
+            frames
+                .into_iter()
+                .map(|frame| frame.data().to_owned())
+                .collect::<Vec<_>>()
+        };
         let first = decoder.push(b"data: {\"a\":1}\r\n\r\ndata: {\"b\":2}\r");
-        assert_eq!(first, vec![r#"{"a":1}"#]);
+        assert_eq!(data(first), vec![r#"{"a":1}"#]);
 
         let second = decoder.push(b"\n\r\ndata: {\"c\":3}\r");
-        assert_eq!(second, vec![r#"{"b":2}"#]);
+        assert_eq!(data(second), vec![r#"{"b":2}"#]);
 
         let final_events = decoder.finish();
-        assert_eq!(final_events, vec![r#"{"c":3}"#]);
+        assert_eq!(data(final_events), vec![r#"{"c":3}"#]);
     }
 
     #[test]

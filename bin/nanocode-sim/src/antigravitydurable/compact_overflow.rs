@@ -9,11 +9,13 @@ const DIRECT_COMPACT_TURN: &str = "antigravity-direct-compact-overflow";
 const REJECTED_COMPACT_TURN: &str = "antigravity-rejected-compact";
 const TOOL: &str = "big_step";
 const SUMMARY: &str = "Compacted summary after overflow recovery";
+const CONTEXT: &str = "Host checkpoint retained for the next model call";
+const MANUAL_CONTEXT: &str = "Host checkpoint retained after manual compaction";
 const CLEARED: &str = "[Old tool result content cleared]";
 const ROUNDS: u64 = 5;
-const LOW_LIMIT: u64 = 100;
-const HIGH_TOKENS: u64 = 200;
-const WINDOW: u64 = 150;
+const LOW_LIMIT: u64 = 1_000;
+const HIGH_TOKENS: u64 = 2_000;
+const WINDOW: u64 = 1_500;
 
 fn overflow_response() -> Response {
     let body = json!({
@@ -119,6 +121,36 @@ struct OverflowWire {
     require_drop: AtomicBool,
     truncate_summary: AtomicBool,
     report_tokens: AtomicU64,
+    agent: Atom<Option<std::sync::Weak<nanocode::Agent>>>,
+    boundary: Atom<Option<Result<(), String>>>,
+    summary_returned: AtomicBool,
+    post_finished: AtomicBool,
+    bad_order: AtomicBool,
+}
+
+async fn check_boundary(agent: &nanocode::Agent) -> Result<(), String> {
+    let checkpoint = agent
+        .checkpoint()
+        .await
+        .map_err(|error| error.to_string())?;
+    let fork = agent.fork(nanocode::ForkRequest::latest()).await;
+    let (fork, events) = fork.map_err(|error| format!("pre-compaction fork: {error}"))?;
+    drop(events);
+    let forked = fork.checkpoint().await.map_err(|error| error.to_string())?;
+    fork.shutdown().await.map_err(|error| error.to_string())?;
+    for checkpoint in [checkpoint, forked] {
+        let value: Value = checkpoint
+            .payload()
+            .decode()
+            .map_err(|error| error.to_string())?;
+        let history = value["contents"].to_string();
+        if !history.contains("functionCall") || !history.contains("OVERFLOW_BLOB_00_") {
+            return Err(
+                "pre-compaction checkpoint or fork missed current-turn tool history".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 struct OverflowSender(Arc<OverflowWire>);
@@ -132,12 +164,10 @@ impl layer::Sender for OverflowSender {
             let wire = &self.0;
             wire.calls.fetch_add(1, Ordering::AcqRel);
             let body = String::from_utf8_lossy(&request.body.collect().await?).into_owned();
-            if body.contains(SUMMARY) {
-                wire.saw_summary.store(true, Ordering::Release);
-                return Ok(model_response(vec![json!({"text": DONE})], true));
-            }
-            let is_compaction = body.contains("Write a continuation summary");
-            if is_compaction {
+            if body.contains("Write a continuation summary") {
+                if wire.boundary.get().is_none() {
+                    wire.bad_order.store(true, Ordering::Release);
+                }
                 let has_raw_blob = body.contains("OVERFLOW_BLOB_");
                 let has_early_arg = body.contains("LONG_CALL_MARKER_00_");
                 if has_raw_blob {
@@ -157,11 +187,19 @@ impl layer::Sender for OverflowSender {
                 if wire.truncate_summary.load(Ordering::Acquire) {
                     return Ok(truncated_summary());
                 }
+                wire.summary_returned.store(true, Ordering::Release);
                 return Ok(model_response_usage(
                     vec![json!({"text": SUMMARY})],
                     true,
                     compaction_usage(),
                 ));
+            }
+            if let Some((_, after_summary)) = body.split_once(SUMMARY) {
+                if !wire.post_finished.load(Ordering::Acquire) || !after_summary.contains(CONTEXT) {
+                    wire.bad_order.store(true, Ordering::Release);
+                }
+                wire.saw_summary.store(true, Ordering::Release);
+                return Ok(model_response(vec![json!({"text": DONE})], true));
             }
             let step = wire.tool_calls.fetch_add(1, Ordering::AcqRel);
             if step < ROUNDS {
@@ -183,33 +221,131 @@ impl layer::Sender for OverflowSender {
     }
 }
 
-async fn run_reply_overflow(
+async fn check_context(agent: &nanocode::Agent, expected: &str) -> Result<(), String> {
+    let checkpoint = agent
+        .checkpoint()
+        .await
+        .map_err(|error| error.to_string())?;
+    let value: Value = checkpoint
+        .payload()
+        .decode()
+        .map_err(|error| error.to_string())?;
+    let contents = value["contents"].to_string();
+    if !contents
+        .split_once(SUMMARY)
+        .is_some_and(|(_, tail)| tail.contains(expected))
+    {
+        return Err("post-compaction context did not follow the summary in the checkpoint".into());
+    }
+    Ok(())
+}
+
+fn hooks(wire: &Arc<OverflowWire>, session: &str) -> AntigravityHarness {
+    let pre = Arc::clone(wire);
+    let post = Arc::clone(wire);
+    let expected = session.to_owned();
+    let expected_post = expected.clone();
+    harness(Arc::new(OverflowSender(Arc::clone(wire))), true)
+        .before_compaction(move |session| {
+            let wire = Arc::clone(&pre);
+            let session_matches = session == expected;
+            Box::pin(async move {
+                let agent = wire
+                    .agent
+                    .get()
+                    .as_ref()
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade);
+                let result = match agent {
+                    Some(agent) if session_matches && wire.saw_summary.load(Ordering::Acquire) => {
+                        check_context(&agent, CONTEXT).await
+                    }
+                    Some(agent) if session_matches => check_boundary(&agent).await,
+                    _ => Err("pre-compaction hook did not receive the active session ID".into()),
+                };
+                wire.boundary.set(Some(result));
+            })
+        })
+        .after_compaction(move |session| {
+            let wire = Arc::clone(&post);
+            let session_matches = session == expected_post;
+            Box::pin(async move {
+                nanocode_platform::sleep(POLL).await;
+                if !session_matches || !wire.summary_returned.load(Ordering::Acquire) {
+                    wire.bad_order.store(true, Ordering::Release);
+                }
+                wire.post_finished.store(true, Ordering::Release);
+                let context = if wire.saw_summary.load(Ordering::Acquire) {
+                    MANUAL_CONTEXT
+                } else {
+                    CONTEXT
+                };
+                Some(context.to_owned())
+            })
+        })
+}
+
+impl OverflowWire {
+    fn check_hooks(&self) -> Result<(), String> {
+        self.boundary
+            .get()
+            .as_ref()
+            .as_ref()
+            .ok_or("pre-compaction hook did not run")?
+            .clone()?;
+        if self.bad_order.load(Ordering::Acquire) || !self.post_finished.load(Ordering::Acquire) {
+            return Err(
+                "compaction did not await both hooks in order with the correct session".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn run_overflow(
     wire: Arc<OverflowWire>,
     media: &Media,
     store: Store,
     session: &str,
+    proactive: bool,
 ) -> Result<(), String> {
     let (session_store, facts) = media.open(store).await?;
-    let rt = runtime(
-        Arc::new(OverflowSender(Arc::clone(&wire))),
-        session_store,
-        facts,
-        big_tools()?,
-        true,
-    )?;
+    let harness = hooks(&wire, session).context_window_tokens(proactive.then_some(WINDOW));
+    let rt = runtime_on(harness, session_store, facts, big_tools()?, true)?;
     let (agent, mut events) = rt
         .spawn()
         .session_id(session)
         .build()
         .await
         .map_err(|error| format!("spawn overflow: {error}"))?;
+    let agent = Arc::new(agent);
+    wire.agent.set(Some(Arc::downgrade(&agent)));
+    if proactive {
+        agent
+            .set_auto_compact_token_limit(Some(LOW_LIMIT))
+            .await
+            .map_err(|error| format!("set compact limit: {error}"))?;
+    }
+    let (prompt, turn, invariant) = if proactive {
+        (
+            "Run direct compact overflow",
+            DIRECT_COMPACT_TURN,
+            "antigravity_compaction_overflow_not_recovered",
+        )
+    } else {
+        (
+            "Run overflow recovery",
+            OVERFLOW_TURN,
+            "antigravity_overflow_compaction_skipped",
+        )
+    };
     let done = agent
-        .prompt(PromptRequest::new("Run overflow recovery").request_id(OVERFLOW_TURN))
+        .prompt(PromptRequest::new(prompt).request_id(turn))
         .await
         .map_err(|error| format!("admit overflow: {error}"))?
         .result()
         .await
-        .map_err(|error| format!("antigravity_overflow_compaction_skipped: {error}"))?;
+        .map_err(|error| format!("{invariant}: {error}"))?;
     let mut seen = Vec::new();
     while let Some(event) = events.try_recv() {
         seen.push(event);
@@ -250,28 +386,57 @@ async fn run_reply_overflow(
         )
     });
     check_compaction_counted(&seen, done.usage())?;
-    crate::prompt_cache::check_compaction_usage(
-        "antigravity reply overflow",
-        &seen,
-        &crate::prompt_cache::CompactionTokens {
-            input: 900,
-            cached: 600,
-            cache_write: 0,
-            output: 40,
-        },
-    )?;
+    if proactive {
+        let installed = agent
+            .last_compaction()
+            .map_err(|error| format!("last direct compact: {error}"))?
+            .ok_or("direct compaction overflow installed nothing")?;
+        let usage = installed.usage.reported();
+        let reported = (
+            usage.input_tokens(),
+            usage.cached_input_tokens(),
+            usage.output_tokens(),
+        );
+        if reported != (900, 600, 40) {
+            return Err(format!(
+                "a prepared compaction reported (input, cached, output) = {reported:?}"
+            ));
+        }
+    } else {
+        crate::prompt_cache::check_compaction_usage(
+            "antigravity reply overflow",
+            &seen,
+            &crate::prompt_cache::CompactionTokens {
+                input: 900,
+                cached: 600,
+                cache_write: 0,
+                output: 40,
+            },
+        )?;
+    }
+    wire.check_hooks()?;
+    if done.final_message != DONE || !compacted || !wire.saw_summary.load(Ordering::Acquire) {
+        return Err("overflow did not compact and retry with summary".to_owned());
+    }
+    if !(if proactive {
+        &wire.saw_dropped_compact
+    } else {
+        &wire.saw_cleared_compact
+    })
+    .load(Ordering::Acquire)
+    {
+        return Err("compaction overflow did not trim history before retrying".into());
+    }
+    check_context(&agent, CONTEXT).await?;
     agent
         .shutdown()
         .await
         .map_err(|error| format!("shutdown overflow: {error}"))?;
-    if done.final_message != DONE {
-        return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
-    }
-    if !compacted || !wire.saw_summary.load(Ordering::Acquire) {
-        return Err("reply overflow did not compact and retry with summary".to_owned());
-    }
-    if !wire.saw_cleared_compact.load(Ordering::Acquire) {
-        return Err("compaction overflow did not clear tool results before retrying".to_owned());
+    drop(agent);
+    drop(events);
+    drop(rt);
+    if !proactive {
+        manual_after_reopen(wire, media, store, session).await?;
     }
     Ok(())
 }
@@ -300,7 +465,7 @@ fn check_compaction_counted(
     Ok(())
 }
 
-async fn run_direct_compact_overflow(
+async fn manual_after_reopen(
     wire: Arc<OverflowWire>,
     media: &Media,
     store: Store,
@@ -308,66 +473,46 @@ async fn run_direct_compact_overflow(
 ) -> Result<(), String> {
     let (session_store, facts) = media.open(store).await?;
     let rt = runtime_on(
-        harness(Arc::new(OverflowSender(Arc::clone(&wire))), true)
-            .context_window_tokens(Some(WINDOW)),
+        hooks(&wire, session),
         session_store,
         facts,
         big_tools()?,
         true,
     )?;
-    let (agent, mut events) = rt
-        .spawn()
-        .session_id(session)
-        .build()
+    let (agent, events) = rt
+        .open_session(session)
         .await
-        .map_err(|error| format!("spawn direct compact: {error}"))?;
+        .map_err(|error| error.to_string())?;
+    check_context(&agent, CONTEXT).await?;
+    let agent = Arc::new(agent);
+    wire.agent.set(Some(Arc::downgrade(&agent)));
+    wire.boundary.set(None);
+    wire.summary_returned.store(false, Ordering::Release);
+    wire.post_finished.store(false, Ordering::Release);
     agent
-        .set_auto_compact_token_limit(Some(LOW_LIMIT))
+        .compact()
         .await
-        .map_err(|error| format!("set compact limit: {error}"))?;
-    let done = agent
-        .prompt(PromptRequest::new("Run direct compact overflow").request_id(DIRECT_COMPACT_TURN))
+        .map_err(|error| format!("manual compact: {error}"))?;
+    wire.check_hooks()?;
+    check_context(&agent, MANUAL_CONTEXT).await?;
+    drop(events);
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    drop((agent, rt));
+    let (session_store, facts) = media.open(store).await?;
+    let rt = runtime_on(
+        hooks(&wire, session),
+        session_store,
+        facts,
+        big_tools()?,
+        true,
+    )?;
+    let (agent, events) = rt
+        .open_session(session)
         .await
-        .map_err(|error| format!("admit direct compact: {error}"))?
-        .result()
-        .await
-        .map_err(|error| format!("antigravity_compaction_overflow_not_recovered: {error}"))?;
-    let mut seen = Vec::new();
-    while let Some(event) = events.try_recv() {
-        seen.push(event);
-    }
-    check_compaction_counted(&seen, done.usage())?;
-    let installed = agent
-        .last_compaction()
-        .map_err(|error| format!("last direct compact: {error}"))?
-        .ok_or("direct compaction overflow installed nothing")?;
-    let usage = installed.usage.reported();
-    let reported = (
-        usage.input_tokens(),
-        usage.cached_input_tokens(),
-        usage.output_tokens(),
-    );
-    if reported != (900, 600, 40) {
-        return Err(format!(
-            "a prepared compaction reported (input, cached, output) = {reported:?}"
-        ));
-    }
-    agent
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown direct compact: {error}"))?;
-    if done.final_message != DONE {
-        return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
-    }
-    if !wire.saw_summary.load(Ordering::Acquire) {
-        return Err("direct compaction overflow did not complete with summary".to_owned());
-    }
-    if !wire.saw_dropped_compact.load(Ordering::Acquire) {
-        return Err(
-            "direct compaction overflow did not drop older rounds after clearing".to_owned(),
-        );
-    }
-    Ok(())
+        .map_err(|error| error.to_string())?;
+    check_context(&agent, MANUAL_CONTEXT).await?;
+    drop(events);
+    agent.shutdown().await.map_err(|error| error.to_string())
 }
 
 async fn run_rejected_compaction(
@@ -448,7 +593,7 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
             seed,
             &clock,
             "antigravity reply overflow recovery",
-            run_reply_overflow(Arc::clone(&wire), &media, store, session),
+            run_overflow(Arc::clone(&wire), &media, store, session, false),
         );
         calls += wire.calls.load(Ordering::Acquire);
         match (ended, result) {
@@ -466,11 +611,12 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
         seed,
         &clock,
         "antigravity direct compaction overflow recovery",
-        run_direct_compact_overflow(
+        run_overflow(
             Arc::clone(&wire),
             &media,
             Store::GateLog,
             "0190f5a2-7c1e-7000-8000-0000000a6d42",
+            true,
         ),
     );
     calls += wire.calls.load(Ordering::Acquire);

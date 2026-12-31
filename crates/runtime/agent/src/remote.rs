@@ -74,6 +74,14 @@ pub trait ChildHost: Send + Sync + 'static {
     fn reruns_resent_turns(&self) -> bool {
         false
     }
+
+    fn can_reattach(
+        &self,
+        _session_id: Arc<str>,
+        _request_id: String,
+    ) -> BackendFuture<Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 #[derive(Clone)]
@@ -119,6 +127,19 @@ impl RemoteChildren {
                     remote.restored.insert(session_id, ());
                 }
                 pending.map_err(std::io::Error::other)
+            }))
+        }));
+        let remote = Arc::downgrade(&children);
+        registry.set_remote_reattach_resolver(Arc::new(move |session_id: &str, request_id: &str| {
+            let remote = remote.upgrade()?;
+            let session_id: Arc<str> = session_id.into();
+            let request_id = request_id.to_owned();
+            Some(Box::pin(async move {
+                remote
+                    .host
+                    .can_reattach(session_id, request_id)
+                    .await
+                    .map_err(std::io::Error::other)
             }))
         }));
         children

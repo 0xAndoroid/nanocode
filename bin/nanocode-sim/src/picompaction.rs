@@ -92,6 +92,7 @@ macro_rules! mutations {
                 );
                 nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
                 nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+                nanocode_model_wire::sim::mutate(nanocode_model_wire::sim::Mutation::None);
                 match self {
                     Self::None => {}
                     $(Self::$variant => mutations!(@$owner $variant),)*
@@ -111,6 +112,9 @@ macro_rules! mutations {
     };
     (@gates $variant:ident) => {
         nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::$variant)
+    };
+    (@wire $variant:ident) => {
+        nanocode_model_wire::sim::mutate(nanocode_model_wire::sim::Mutation::$variant)
     };
     (@pi $variant:ident) => {
         nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::$variant)
@@ -134,7 +138,7 @@ mutations! {
     SummaryTakesTurnCall => "summary_takes_turn_call", pi;
     SummaryTakesTurnRound => "summary_takes_turn_round", pi;
     SummaryLogged => "summary_logged", pi;
-    AttemptUngated => "attempt_ungated", pi;
+    AttemptUngated => "attempt_ungated", wire;
     PromptRefusedAtInstall => "prompt_refused_at_install", pi;
     RenderedInstructionsDropped => "rendered_instructions_dropped", agent;
     EarlierAnswerWins => "earlier_answer_wins", agent;

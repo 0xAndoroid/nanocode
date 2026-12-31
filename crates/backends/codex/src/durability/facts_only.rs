@@ -202,6 +202,8 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             fold.settings(),
             fold.reasoning().cloned().unwrap_or_default(),
             fold.context_step,
+            fold.context_tokens()
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsUsageUnrestored)),
         )
         .with_cut(fold.host_binding().cloned(), fold.baseline.clone())
         .continuing(
@@ -246,10 +248,17 @@ impl SessionSnapshot {
 pub(crate) struct FactsOpened {
     pub(crate) policy: Arc<dyn ExecutionPolicy>,
     pub(crate) snapshot: Option<SessionSnapshot>,
+    has_started: bool,
     pub(crate) settings: Option<super::Settings>,
     pub(crate) prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
     pub(crate) prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
     pub(crate) origin: Option<crate::Origin>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InitialFacts {
+    Template,
+    InheritedHistory,
 }
 
 async fn opened(
@@ -257,15 +266,17 @@ async fn opened(
     log: Arc<dyn FactLog>,
     explicit_prompt_cache_key: Option<String>,
     pinned_settings: Option<String>,
+    initial_facts: InitialFacts,
 ) -> AgentResult<FactsOpened> {
     let state_id = state.state_id().to_owned();
     let facts = CodexFacts::open(log)?.keeping_only_facts(true);
-    let resumed = facts
+    let (resumed, has_started) = facts
         .read({
             let state_id = state_id.clone();
-            move |fold| resumed(fold, &state_id)
+            move |fold| (resumed(fold, &state_id), fold.has_started())
         })
-        .await??;
+        .await?;
+    let resumed = resumed?;
     let (
         snapshot,
         settings,
@@ -325,6 +336,7 @@ async fn opened(
         pending: nanocode_sync::Slot::new(Some(steers)),
         explicit_prompt_cache_key,
         pinned_settings,
+        initial_facts,
     };
     if let Some(open) = open {
         policy.open.store(Some(Arc::new(open)));
@@ -332,6 +344,7 @@ async fn opened(
     Ok(FactsOpened {
         policy: Arc::new(policy),
         snapshot,
+        has_started,
         settings,
         prompt_cache_retention,
         prompt_cache_ttl,
@@ -345,6 +358,7 @@ pub(crate) async fn open_child(
     record: Option<nanocode_durability::SessionRecord>,
     explicit_prompt_cache_key: Option<String>,
     settings: &nanocode_home::SessionSettings,
+    initial_facts: InitialFacts,
 ) -> AgentResult<(FactsOpened, ChildJournal)> {
     let stored = store
         .read_summary(&child)
@@ -354,6 +368,12 @@ pub(crate) async fn open_child(
         .transpose()
         .map_err(|error| invalid(&format!("has an invalid child record: {error}")))?;
     let stored_origin = stored.as_ref().map(|record| record.lineage.origin);
+    let recorded_fork = stored
+        .as_ref()
+        .zip(record.as_ref())
+        .is_some_and(|(stored, requested)| {
+            stored.session_id == child && stored.lineage == requested.lineage
+        });
     let record = stored.or(record);
     let state = DurableSession::open_shared_described(store, child, None, record)
         .await
@@ -366,8 +386,17 @@ pub(crate) async fn open_child(
         log,
         explicit_prompt_cache_key,
         nanocode_agent_core::pinned_settings(settings),
+        initial_facts,
     )
     .await?;
+    if matches!(initial_facts, InitialFacts::InheritedHistory)
+        && (opened.has_started || (opened.snapshot.is_some() && !recorded_fork))
+        && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
+    {
+        return Err(NanocodeError::InvalidCheckpoint(
+            "a fork opened on a session that already holds history".into(),
+        ));
+    }
     opened.origin = stored_origin;
     Ok((opened, state.child_journal()))
 }
@@ -389,7 +418,14 @@ pub(super) async fn keep_only_facts<F>(
         builder = builder.session_id(session_id);
     }
     builder = builder.default_prompt_cache_key(state_id);
-    let opened = opened(state, log, explicit_prompt_cache_key, pinned_settings).await?;
+    let opened = opened(
+        state,
+        log,
+        explicit_prompt_cache_key,
+        pinned_settings,
+        InitialFacts::Template,
+    )
+    .await?;
     if !builder.prompt_cache_retention_explicit
         && let Some(retention) = opened.prompt_cache_retention
     {
@@ -422,6 +458,7 @@ struct FactsExecution {
     pending: nanocode_sync::Slot<Vec<(String, String, u32)>>,
     explicit_prompt_cache_key: Option<String>,
     pinned_settings: Option<String>,
+    initial_facts: InitialFacts,
 }
 
 impl FactsExecution {
@@ -620,8 +657,14 @@ impl ExecutionPolicy for FactsExecution {
             if self.facts.read(|fold| fold.template().is_some()).await? {
                 return Ok(());
             }
-            if let Some(snapshot) = snapshot {
-                return self.facts.seed(snapshot).await;
+            match (self.initial_facts, snapshot) {
+                (InitialFacts::InheritedHistory, _)
+                    if crate::sim::mutated(crate::sim::Mutation::FactsForkSeedSkipped) => {}
+                (InitialFacts::InheritedHistory, None) => {
+                    return Err(invalid("forked without a checkpoint"));
+                }
+                (_, Some(snapshot)) => return self.facts.seed(snapshot, self.initial_facts).await,
+                (InitialFacts::Template, None) => {}
             }
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(settings.model.as_str()));

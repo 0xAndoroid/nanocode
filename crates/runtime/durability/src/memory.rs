@@ -396,6 +396,22 @@ impl MemoryStore {
         })
     }
 
+    pub(crate) async fn forget_session(&self, state_id: &str) -> Result<(), StoreError> {
+        let id = state_id.to_owned();
+        self.request(move |tables| {
+            tables.states.remove(&id);
+            tables.owners.remove(&id);
+            tables.events.remove(&id);
+            tables.next_event_seq.remove(&id);
+            tables.summaries.remove(&id);
+            tables.created.retain(|state| state != &id);
+            tables.records.retain(|(state, _), _| state != &id);
+            tables.record_order.retain(|(state, _)| state != &id);
+            Ok(())
+        })
+        .await
+    }
+
     pub fn owned() -> crate::Result<Self> {
         Ok(Self::with_owner(true))
     }

@@ -533,18 +533,21 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         crate::sqlite::carry_roots(self.host.as_ref()).await
     }
 
-    #[cfg(not(nanocode_gates_only))]
     pub async fn forget(&self, session: &Session) -> Result<bool, StoreError> {
         match self.layout {
+            #[cfg(not(nanocode_gates_only))]
             Layout::Log(_) => self.forget_log(session).await,
-            Layout::Sole(_) | Layout::Sqlite(_) => Err(invalid(
-                "forgetting a session runs only on the append-only gate log layout",
-            )),
+            Layout::Sole(_) => self.forget_sqlite(session).await,
+            Layout::Sqlite(_) => Err(invalid("this SQLite gate store is not a sole writer")),
         }
     }
 }
 
 impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
+    fn forget<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(SqlGates::forget(self, session))
+    }
+
     fn keeps_records(&self) -> bool {
         self.sole_writer()
     }

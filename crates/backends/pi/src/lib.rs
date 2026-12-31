@@ -1,16 +1,13 @@
-pub mod anthropic;
 pub mod driver;
 pub mod durability;
 pub mod extract;
 pub mod fold;
-pub mod google;
 pub mod harness;
-pub mod openai;
 pub mod prompts;
-mod retry;
 pub mod sim;
 pub mod tools;
-pub mod types;
+
+pub use nanocode_model_wire::{anthropic, google, openai, types};
 
 pub use anthropic::{
     AnthropicEndpoint, AnthropicRequestOptions, DEFAULT_ANTHROPIC_BASE_URL,
@@ -29,6 +26,7 @@ pub use nanocode_backend_pi_tools::{
     prompt_snippet, resolve_to_cwd, truncate_head, truncate_string_to_bytes_from_end,
     truncate_tail,
 };
+pub use nanocode_model_wire::retry::{Cause, ProviderFailure};
 pub use nanocode_tool_host::deadline::Deadline;
 pub use openai::{
     DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_BASE_URL, OpenAiEndpoint, OpenAiRequestOptions,
@@ -39,7 +37,6 @@ pub use prompts::{
     SystemPromptOptions, TURN_PREFIX_SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_PROMPT,
     build_system_prompt,
 };
-pub use retry::{Cause, ProviderFailure};
 pub use tools::{HAND_TOOLS, builtin_tool_specs, host_tools, local_tools};
 pub use types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, PiToolSpec, PiUsage,

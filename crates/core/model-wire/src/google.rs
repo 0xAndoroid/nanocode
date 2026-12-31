@@ -1,4 +1,5 @@
-use crate::retry::{Call, Cause, Problem, SseDecoder};
+use crate::retry::{Call, Cause, Problem};
+use crate::sse::SseDecoder;
 use crate::types::{
     PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     file_notice,
@@ -877,10 +878,10 @@ pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelRes
         ..StreamAccumulator::default()
     };
     for frame in decoder.push(sse.as_bytes()) {
-        state.handle_chunk(&frame, None, false)?;
+        state.handle_chunk(frame.data(), None, false)?;
     }
     for frame in decoder.finish() {
-        state.handle_chunk(&frame, None, false)?;
+        state.handle_chunk(frame.data(), None, false)?;
     }
     if state.stop_reason.as_deref() == Some("refusal") {
         return Err(Problem::new(Cause::Refused).into());
@@ -888,7 +889,60 @@ pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelRes
     state.finish()
 }
 
-pub(crate) async fn stream(
+pub async fn run_stream(
+    sender: &dyn Sender,
+    endpoint: &GoogleEndpoint,
+    model: &str,
+    body: &Value,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    run_stream_round(sender, endpoint, model, body, 0, events).await
+}
+
+pub async fn run_stream_round(
+    sender: &dyn Sender,
+    endpoint: &GoogleEndpoint,
+    model: &str,
+    body: &Value,
+    round: usize,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    run_stream_round_call(sender, endpoint, model, body, round, 0, events).await
+}
+
+pub async fn run_stream_round_call(
+    sender: &dyn Sender,
+    endpoint: &GoogleEndpoint,
+    model: &str,
+    body: &Value,
+    round: usize,
+    model_call_index: u32,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    let thinking = &body["generationConfig"]["thinkingConfig"];
+    let level = thinking["thinkingLevel"].as_str();
+    let mode = if level.is_some() {
+        "level"
+    } else if thinking["thinkingBudget"]
+        .as_u64()
+        .is_some_and(|budget| budget > 0)
+    {
+        "budget"
+    } else {
+        "disabled"
+    };
+    let mut call = Call::new(
+        model_call_index,
+        events,
+        model,
+        mode,
+        level.unwrap_or_default(),
+    );
+    let response = stream(sender, endpoint, model, body, round, &mut call).await?;
+    call.finish(response)
+}
+
+pub async fn stream(
     sender: &dyn Sender,
     endpoint: &GoogleEndpoint,
     model: &str,
@@ -924,7 +978,7 @@ pub(crate) async fn stream(
             body: RequestBody::from(payload.clone()),
         };
 
-        let Some(body_stream) = call
+        let Some(response) = call
             .send(sender, request, endpoint.api_key.as_deref())
             .await?
         else {
@@ -935,7 +989,7 @@ pub(crate) async fn stream(
             ..StreamAccumulator::default()
         };
         if !call
-            .read_stream(body_stream, |data, trailing, call| {
+            .read_stream(response, |data, trailing, call| {
                 state.handle_chunk(data, Some(call), trailing)
             })
             .await?

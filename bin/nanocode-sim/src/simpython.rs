@@ -518,8 +518,8 @@ impl EvalState<'_, '_, '_> {
             })),
         }
         .map_err(|error| EvalError::Runtime(error.to_string()))?;
-        let mut output: ToolOutput = tool
-            .execute(ToolInput::Function(raw), nested_ctx)
+        let mut output: ToolOutput = nanocode_http::layer::origin::Origin::default()
+            .scope(tool.execute(ToolInput::Function(raw), nested_ctx))
             .await
             .unwrap_or_else(|error| ToolOutput::error(error.to_string()));
         let duration_ns =

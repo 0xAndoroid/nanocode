@@ -9,6 +9,7 @@ pub use connector::connect_async;
 mod crypto;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod deflate;
+pub(crate) mod endpoint;
 pub(crate) mod error;
 pub(crate) mod freeform;
 pub(crate) mod gateway;
@@ -43,6 +44,7 @@ pub use chat::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use crypto::install_default_rustls_crypto_provider;
+pub use endpoint::{ApiFormat, EndpointError, models_endpoint};
 pub use error::{ResponsesError, RetryAdvice};
 pub use gateway::{GatewayHeader, ResponsesGateway};
 pub use nanocode_http::layer;

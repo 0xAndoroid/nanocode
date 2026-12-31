@@ -624,6 +624,16 @@ impl Inner {
             .await
     }
 
+    async fn append_base(&self, digest: &Digest) -> Result<Bytes, Failure> {
+        let base = self.version();
+        let bytes = self.blob(digest).await?;
+        let head = self.version();
+        if base != head {
+            return Err(Refusal::Stale { base, head }.into());
+        }
+        Ok(bytes)
+    }
+
     async fn write_once(&self, path: &[u8], data: &[u8], how: Write) -> io::Result<()> {
         let (path, entry) = self.lookup(path, true)?;
         if path.is_empty() {
@@ -656,7 +666,7 @@ impl Inner {
                     }
                     .into());
                 }
-                let held = self.blob(&digest).await?;
+                let held = self.append_base(&digest).await?;
                 let bytes = match self.tail.borrow_mut().take() {
                     // The blob the last append wrote: carry its hash on, and grow its
                     // buffer in place.

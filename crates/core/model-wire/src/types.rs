@@ -97,7 +97,7 @@ pub(crate) const PDF_MIME_TYPE: &str = "application/pdf";
 
 impl PiContent {
     #[must_use]
-    pub(crate) fn from_file_data(file_data: &str, filename: Option<&str>) -> Self {
+    pub fn from_file_data(file_data: &str, filename: Option<&str>) -> Self {
         let parsed = file_data
             .strip_prefix("data:")
             .and_then(|rest| rest.split_once(";base64,"));
@@ -262,7 +262,8 @@ impl PiUsage {
             && self.reasoning_output_tokens == 0
     }
 
-    pub(crate) const fn total_input_tokens(&self) -> u64 {
+    #[must_use]
+    pub const fn total_input_tokens(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cached_input_tokens)
             .saturating_add(self.cache_write_input_tokens)
@@ -323,7 +324,8 @@ pub struct PiModelResponse {
 }
 
 impl PiModelResponse {
-    pub(crate) fn is_empty_answer(&self) -> bool {
+    #[must_use]
+    pub fn is_empty_answer(&self) -> bool {
         matches!(
             self.stop_reason.as_deref(),
             Some("completed" | "stop" | "end_turn" | "stop_sequence")
@@ -471,11 +473,8 @@ pub fn estimate_model_messages_tokens(model: &str, messages: &[PiMessage]) -> u6
     estimate_tokens(Some(model), messages, &[])
 }
 
-pub(crate) fn estimate_tokens(
-    model: Option<&str>,
-    messages: &[PiMessage],
-    retained: &[PiContent],
-) -> u64 {
+#[must_use]
+pub fn estimate_tokens(model: Option<&str>, messages: &[PiMessage], retained: &[PiContent]) -> u64 {
     let chars: usize = messages
         .iter()
         .flat_map(|msg| match msg {
@@ -487,6 +486,18 @@ pub(crate) fn estimate_tokens(
         .map(|block| estimate_block_chars(model, block))
         .sum();
     u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
+}
+
+#[must_use]
+pub fn answered_status(error: &nanocode_agent_core::NanocodeError) -> Option<u16> {
+    if let Some(failure) = crate::retry::ProviderFailure::get(error) {
+        return failure.status();
+    }
+    let nanocode_agent_core::NanocodeError::InvalidRequest(detail) = error else {
+        return None;
+    };
+    let (_, rest) = detail.split_once(" answered ")?;
+    rest.split_once(':')?.0.parse().ok()
 }
 
 pub const UNPARSED_TOOL_ARGUMENTS_KEY: &str = "__piUnparsedToolArguments";

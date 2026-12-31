@@ -4,6 +4,23 @@ use serde::{Deserialize, Serialize};
 use super::ExecutionFuture;
 use crate::{NanocodeError, Result};
 
+pub trait AfterCompaction: Send + Sync {
+    fn additional_context(
+        &self,
+        request: AfterCompactionRequest,
+    ) -> ExecutionFuture<'_, Result<Option<String>>>;
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfterCompactionRequest {
+    pub boundary_id: String,
+
+    pub session_id: String,
+
+    pub root_session_id: String,
+}
+
 pub trait BeforeCompaction: Send + Sync {
     fn preserve(
         &self,

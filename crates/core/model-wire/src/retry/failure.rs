@@ -331,7 +331,8 @@ fn status_number(value: &Value) -> Option<u16> {
     (400..=599).contains(&number).then_some(number)
 }
 
-pub(crate) fn context_overflow(text: &str) -> bool {
+#[must_use]
+pub fn context_overflow(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("context_length_exceeded")
         || lower.contains("context_window_exceeded")
@@ -369,14 +370,16 @@ impl ProviderFailure {
         self.problem.transient()
     }
 
-    pub(crate) fn get(error: &NanocodeError) -> Option<&Self> {
+    #[must_use]
+    pub fn get(error: &NanocodeError) -> Option<&Self> {
         let NanocodeError::Response(backend) = error else {
             return None;
         };
         backend.as_any().downcast_ref()
     }
 
-    pub(crate) const fn overflow(&self) -> bool {
+    #[must_use]
+    pub const fn overflow(&self) -> bool {
         matches!(self.problem.cause, Cause::Overflow)
     }
 }

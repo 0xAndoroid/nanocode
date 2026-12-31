@@ -9,18 +9,23 @@ use nanocode::{
     agent::{Agent, AgentEvents},
     antigravity::{AntigravityHarness, FAMILY, GoogleBuilder},
     claude::ClaudeClient,
+    codex::transport::ApiFormat,
     durability::SessionStore,
+    freehand::FreehandBuilder,
     pi::PiBuilder,
 };
 pub use nanocode_embed::host::{
-    EmbedClients, Error, Result, claude_model, family_extract, open_gate_store, parse_model,
-    parse_thinking, parse_tier,
+    EmbedClients, Error, Result, claude_model, parse_model, parse_thinking, parse_tier,
 };
 #[cfg(test)]
 pub(crate) use nanocode_embed::host::{PiEndpointConfig, configure_pi_harness};
 
 use crate::{
     cli::{AuthModeArg, GatewayArg, GatewayArgs, GoogleArgs, RemoteArgs, RunnerModeArg},
+    custom_endpoint::{
+        self,
+        resolve::{AnthropicEndpoint, OpenAiEndpoint},
+    },
     opencode_go::{Api, OpenCodeGo},
     openrouter::OpenRouter,
     tempo::Tempo,
@@ -47,11 +52,12 @@ enum Served {
 pub struct ModelClients {
     pub(crate) embed: EmbedClients,
     native_openai: Option<Arc<dyn Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync>>,
-    custom_openai: Option<CustomOpenAi>,
+    custom_openai: Option<OpenAiEndpoint>,
+    session_endpoint: bool,
     tool_environment: Vec<(String, String)>,
     mcp_servers: Vec<(String, nanocode::tools::mcp::McpServer)>,
     models: Option<Served>,
-    custom_claude_endpoint: bool,
+    custom_claude_endpoint: Option<AnthropicEndpoint>,
     subscriptions_only: bool,
     unlisted: Option<HarnessFamily>,
     warm_up: Option<Arc<dyn Fn() -> WarmUp + Send + Sync>>,
@@ -63,12 +69,6 @@ pub struct ModelClients {
     opencode_go: Option<OpenCodeGo>,
     openrouter: Option<OpenRouter>,
     offline: Option<crate::offline::OfflineServer>,
-}
-
-#[derive(Clone)]
-pub(crate) struct CustomOpenAi {
-    pub(crate) base_url: String,
-    pub(crate) api_key: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -118,32 +118,31 @@ impl Route {
     }
 }
 
-pub fn follows_harness(route: Route, model: &ModelSelection, family: &HarnessFamily) -> bool {
+pub fn follows_harness(
+    clients: &ModelClients,
+    route: Route,
+    model: &ModelSelection,
+    family: &HarnessFamily,
+) -> bool {
     match route {
-        Route::Native => {
-            if model.family().as_str() == FAMILY || family.as_str() == FAMILY {
-                return false;
-            }
-            if family.as_str() == nanocode::pi::FAMILY {
-                return true;
-            }
-            if *family == HarnessFamily::Claude && model.is_openai_model() {
-                return CrossProvider::openai().is_some();
-            }
-            if *family == HarnessFamily::Codex && model.is_anthropic_model() {
-                return CrossProvider::anthropic().is_some();
-            }
-            true
+        Route::Native if model.family().as_str() == FAMILY || family.as_str() == FAMILY => false,
+        Route::Tempo | Route::Boundless if family.as_str() == nanocode::freehand::FAMILY => true,
+        _ if family.as_str() == nanocode::freehand::FAMILY => false,
+        Route::Native if family.as_str() == nanocode::pi::FAMILY => true,
+        Route::Native if *family == HarnessFamily::Claude && model.is_openai_model() => {
+            matches!(custom_endpoint::claude_openai(clients), Ok(Some(_)))
         }
+        Route::Native if *family == HarnessFamily::Codex && model.is_anthropic_model() => {
+            matches!(custom_endpoint::codex_anthropic(clients), Ok(Some(_)))
+        }
+        Route::Native => true,
         Route::Tempo => {
             model.as_claude().is_none()
                 && model
                     .as_codex()
                     .is_none_or(|model| !Model::ALL.contains(&model))
         }
-        Route::Offline => {
-            *family == nanocode::HarnessFamily::Codex || *family == nanocode::HarnessFamily::Claude
-        }
+        Route::Offline => *family == HarnessFamily::Codex || *family == HarnessFamily::Claude,
         Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => false,
     }
 }
@@ -156,6 +155,9 @@ fn native_model(model: &ModelSelection) -> bool {
 
 pub fn on_harness(model: &ModelSelection, family: &HarnessFamily) -> ModelSelection {
     let moved = ModelSelection::new(family.clone(), model.as_str());
+    if family.as_str() == nanocode::freehand::FAMILY {
+        return moved;
+    }
     match (
         moved.as_codex().filter(|known| !known.is_custom()),
         moved.as_claude(),
@@ -164,6 +166,40 @@ pub fn on_harness(model: &ModelSelection, family: &HarnessFamily) -> ModelSelect
         (_, Some(model)) => ModelSelection::Claude(model),
         _ => moved,
     }
+}
+
+pub(crate) fn harness_mismatch(
+    route: Route,
+    model: &ModelSelection,
+    family: &HarnessFamily,
+) -> String {
+    if family.as_str() == nanocode::freehand::FAMILY {
+        return format!(
+            "the freehand harness runs only on Tempo models and {} is not one; choose a {}<model>, such as {}gpt-6.2-sol",
+            route.label(model),
+            Tempo::PREFIX,
+            Tempo::PREFIX
+        );
+    }
+    format!(
+        "model {} does not belong to the {family} harness",
+        route.label(model)
+    )
+}
+
+pub(crate) fn spend_cap(
+    value: Option<&str>,
+    model: &ModelSelection,
+) -> Result<Option<nanocode::UsdAmount>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if model.family().as_str() != nanocode::freehand::FAMILY {
+        return Err("--spend-cap applies to the freehand harness".into());
+    }
+    serde_json::from_value(serde_json::Value::from(value.trim_start_matches('$')))
+        .map(Some)
+        .map_err(|error| format!("--spend-cap: {error}").into())
 }
 
 #[derive(Clone)]
@@ -248,12 +284,6 @@ impl ModelClients {
     }
 
     #[must_use]
-    pub(crate) fn custom_openai(mut self, endpoint: CustomOpenAi) -> Self {
-        self.custom_openai = Some(endpoint);
-        self
-    }
-
-    #[must_use]
     pub fn claude(mut self, claude: impl Fn() -> ClaudeClient + Send + Sync + 'static) -> Self {
         self.embed = self.embed.claude(claude);
         self
@@ -275,6 +305,59 @@ impl ModelClients {
             return Err(
                 "--auth-home requires a native Codex or Claude model on its own harness".into(),
             );
+        }
+        if route == Route::Native
+            && model.family() == HarnessFamily::Codex
+            && model.is_anthropic_model()
+            && let Some(source) = custom_endpoint::anthropic_bearer_source(self)
+        {
+            return Err(format!(
+                "{source} uses Bearer authentication, which the Codex harness cannot send to an Anthropic endpoint; use --harness claude or set an Anthropic API key"
+            )
+            .into());
+        }
+        if self.session_endpoint {
+            if route != Route::Native {
+                return Err(format!(
+                    "model {} does not use the configured --base-url endpoint",
+                    route.label(model)
+                )
+                .into());
+            }
+            if self.custom_claude_endpoint.is_some() {
+                let allowed = model.family() == HarnessFamily::Claude
+                    || (model.family() == HarnessFamily::Codex && model.is_anthropic_model());
+                if !allowed {
+                    return Err(format!(
+                        "model {} on the {} harness cannot use --base-url with --api-format anthropic; use --harness claude",
+                        model,
+                        model.family()
+                    )
+                    .into());
+                }
+            } else if let Some(endpoint) = &self.custom_openai {
+                let allowed = match endpoint.format {
+                    ApiFormat::OpenAiChat => model.family() == HarnessFamily::Codex,
+                    ApiFormat::OpenAiResponses => {
+                        (model.family() == HarnessFamily::Codex && !model.is_anthropic_model())
+                            || (model.family() == HarnessFamily::Claude
+                                && model.as_claude().is_none())
+                            || (model.family().as_str() == nanocode::pi::FAMILY
+                                && nanocode::pi::ProviderKind::for_model(model.as_str())
+                                    == nanocode::pi::ProviderKind::OpenAi)
+                    }
+                    ApiFormat::Anthropic => false,
+                };
+                if !allowed {
+                    return Err(format!(
+                        "model {} on the {} harness cannot use --base-url with --api-format {}; choose a compatible model or harness",
+                        model,
+                        model.family(),
+                        endpoint.format
+                    )
+                    .into());
+                }
+            }
         }
         Ok(())
     }
@@ -426,6 +509,9 @@ impl ModelClients {
         if model.family().as_str() == nanocode::pi::FAMILY {
             return nanocode::pi::default_context_window(model.as_str());
         }
+        if model.family().as_str() == nanocode::freehand::FAMILY {
+            return nanocode::freehand::default_context_window(model.as_str());
+        }
         Model::default().default_context_window_tokens()
     }
 
@@ -466,13 +552,37 @@ impl ModelClients {
     }
 
     #[must_use]
-    pub(crate) const fn with_custom_claude_endpoint(mut self) -> Self {
-        self.custom_claude_endpoint = true;
+    pub(crate) fn with_custom_claude_endpoint(mut self, endpoint: AnthropicEndpoint) -> Self {
+        self.custom_claude_endpoint = Some(endpoint);
         self
     }
 
+    pub(crate) const fn custom_claude_endpoint(&self) -> Option<&AnthropicEndpoint> {
+        self.custom_claude_endpoint.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) const fn for_session_endpoint(mut self) -> Self {
+        self.session_endpoint = true;
+        self
+    }
+
+    pub(crate) const fn has_session_endpoint(&self) -> bool {
+        self.session_endpoint
+    }
+
+    #[must_use]
+    pub(crate) fn custom_openai(mut self, endpoint: OpenAiEndpoint) -> Self {
+        self.custom_openai = Some(endpoint);
+        self
+    }
+
+    pub(crate) const fn custom_openai_endpoint(&self) -> Option<&OpenAiEndpoint> {
+        self.custom_openai.as_ref()
+    }
+
     pub(crate) const fn has_custom_claude_endpoint(&self) -> bool {
-        self.custom_claude_endpoint
+        self.custom_claude_endpoint.is_some()
     }
 
     pub(crate) fn codex_listing_url(&self) -> Option<&str> {
@@ -504,6 +614,13 @@ impl ModelClients {
         &self,
         family: Option<&HarnessFamily>,
     ) -> std::result::Result<ModelSelection, String> {
+        if family.is_some_and(|family| family.as_str() == nanocode::freehand::FAMILY) {
+            return Err(format!(
+                "the freehand harness runs only on Tempo models; name one with --model {}<model>, such as {}gpt-6.2-sol",
+                Tempo::PREFIX,
+                Tempo::PREFIX
+            ));
+        }
         if self.has_native_openai() && family.is_none_or(|family| *family == HarnessFamily::Codex) {
             return Ok(HarnessFamily::Codex.default_model());
         }
@@ -640,6 +757,20 @@ impl ModelClients {
 
     pub fn parse_model(&self, value: &str) -> Result<ModelSelection> {
         let trimmed = value.trim();
+        if self.session_endpoint && !trimmed.is_empty() {
+            if self.custom_claude_endpoint.is_some() {
+                return Ok(match claude_model(trimmed) {
+                    Some(model) => ModelSelection::Claude(model),
+                    None => ModelSelection::new(HarnessFamily::Claude, trimmed),
+                });
+            }
+            if self.custom_openai.is_some() {
+                return Ok(match Model::known(trimmed) {
+                    Some(model) => ModelSelection::Codex(model),
+                    None => ModelSelection::new(HarnessFamily::Codex, trimmed),
+                });
+            }
+        }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("gemini-") {
             return Ok(AntigravityHarness::selection(lower));
@@ -759,6 +890,7 @@ pub struct HostConfig {
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
+    pub spend_cap: Option<nanocode::UsdAmount>,
     pub compact_instructions: bool,
     pub codex_direct: bool,
     pub direct_tools: Vec<String>,
@@ -824,65 +956,6 @@ fn env_secret(name: &'static str) -> Option<(&'static str, String)> {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(|value| (name, value))
-}
-
-enum CrossProvider {
-    ApiKey(String),
-    Endpoint,
-}
-
-impl CrossProvider {
-    fn from_env(keys: [&'static str; 2], bases: [&'static str; 2]) -> Option<Self> {
-        match keys.into_iter().find_map(env_secret) {
-            Some((_, key)) => Some(Self::ApiKey(key.trim().to_owned())),
-            None => bases
-                .into_iter()
-                .find_map(env_secret)
-                .map(|_| Self::Endpoint),
-        }
-    }
-
-    fn openai() -> Option<Self> {
-        Self::from_env(
-            ["OPENAI_API_KEY", "NANOCODE_OPENAI_API_KEY"],
-            ["OPENAI_BASE_URL", "NANOCODE_OPENAI_BASE_URL"],
-        )
-    }
-
-    fn anthropic() -> Option<Self> {
-        Self::from_env(
-            ["ANTHROPIC_API_KEY", "NANOCODE_ANTHROPIC_API_KEY"],
-            ["ANTHROPIC_BASE_URL", "NANOCODE_ANTHROPIC_BASE_URL"],
-        )
-    }
-}
-
-fn native_openai_responses_endpoint() -> String {
-    match env_secret("OPENAI_BASE_URL").or_else(|| env_secret("NANOCODE_OPENAI_BASE_URL")) {
-        Some((_, base)) => {
-            let trimmed = base.trim().trim_end_matches('/');
-            if trimmed.ends_with("/responses") {
-                trimmed.to_owned()
-            } else {
-                format!("{trimmed}/responses")
-            }
-        }
-        None => "https://api.openai.com/v1/responses".to_owned(),
-    }
-}
-
-fn native_anthropic_base_url() -> String {
-    match env_secret("ANTHROPIC_BASE_URL").or_else(|| env_secret("NANOCODE_ANTHROPIC_BASE_URL")) {
-        Some((_, base)) => {
-            let trimmed = base.trim().trim_end_matches('/');
-            if let Some(stripped) = trimmed.strip_suffix("/messages") {
-                stripped.to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        }
-        None => "https://api.anthropic.com/v1".to_owned(),
-    }
 }
 
 pub fn gateway(args: &GatewayArgs) -> Result<Option<Gateway>> {
@@ -1131,22 +1204,10 @@ impl Host {
                     .build()
             })
             .transpose()?;
-        let custom = config.clients.custom_openai.as_ref().filter(|_| !strict);
-        let claude_custom = custom
-            .filter(|_| !config.clients.has_custom_claude_endpoint())
-            .map(|endpoint| {
-                let url = format!("{}/responses", endpoint.base_url);
-                match &endpoint.api_key {
-                    Some(key) => ClaudeClient::with_api_key(url, key),
-                    None => ClaudeClient::with_auth_headers(
-                        ClaudeClient::http_client(),
-                        url,
-                        Default::default(),
-                    ),
-                }
-                .with_responses_api()
-            });
-
+        let custom = config
+            .clients
+            .custom_openai_endpoint()
+            .filter(|endpoint| !strict && endpoint.format == ApiFormat::OpenAiResponses);
         let mut builder =
             Nanocode::builder(Arc::clone(&config.session_context)).without_default_backends();
         let install = install_id(&config.session_context.nanocode_home, !config.headless);
@@ -1182,39 +1243,46 @@ impl Host {
         let no_reasoning_replay = config.no_reasoning_replay;
         let tool_output_token_limit = config.tool_output_token_limit;
         let lean_tool_arguments = config.lean_tool_arguments;
-        let codex_anthropic = if !strict {
-            CrossProvider::anthropic()
-                .map(|credential| {
-                    OpenAi::builder(match credential {
-                        CrossProvider::ApiKey(key) => nanocode::codex::OpenAiAuth::api_key(key),
-                        CrossProvider::Endpoint => nanocode::codex::OpenAiAuth::gateway_managed(),
+        let codex_anthropic = if strict {
+            None
+        } else {
+            let codex_anthropic_http = config
+                .clients
+                .has_custom_claude_endpoint()
+                .then(custom_endpoint::no_redirect_http_client)
+                .transpose()?;
+            custom_endpoint::codex_anthropic(&config.clients)?
+                .map(|(url, key)| {
+                    let mut builder = OpenAi::builder(match key {
+                        Some(key) => nanocode::codex::OpenAiAuth::api_key(key),
+                        None => nanocode::codex::OpenAiAuth::gateway_managed(),
                     })
-                    .api_base_url(native_anthropic_base_url())
+                    .api_base_url(url)
                     .transport(nanocode::codex::transport::ResponsesTransport::Https)
                     .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
                     .store(false)
                     .raw_api_events(false)
-                    .hedging(Arc::clone(&hedging))
-                    .build()
+                    .hedging(Arc::clone(&hedging));
+                    if let Some(http) = &codex_anthropic_http {
+                        builder = builder.http_client(http.clone());
+                    }
+                    builder.build()
                 })
                 .transpose()?
-        } else {
-            None
         };
-        let claude_openai = if !strict {
-            CrossProvider::openai().map(|credential| match credential {
-                CrossProvider::ApiKey(key) => {
-                    ClaudeClient::with_api_key(native_openai_responses_endpoint(), key)
+        let claude_openai = if strict {
+            None
+        } else {
+            custom_endpoint::claude_openai(&config.clients)?.map(|(url, key)| {
+                let http = ClaudeClient::custom_endpoint_http_client();
+                match key {
+                    Some(key) => ClaudeClient::new(http, url, key),
+                    None => ClaudeClient::with_auth_headers(http, url, Default::default()),
                 }
-                CrossProvider::Endpoint => ClaudeClient::with_auth_headers(
-                    ClaudeClient::http_client(),
-                    native_openai_responses_endpoint(),
-                    Default::default(),
-                ),
+                .with_responses_api()
             })
-        } else {
-            None
         };
+        let claude_custom = custom.is_some() && !config.clients.has_custom_claude_endpoint();
         if !strict || family == HarnessFamily::Codex {
             let openai = match (config.clients.embed.build_openai(), &config.gateway) {
                 (Some(openai), _) => openai,
@@ -1349,10 +1417,11 @@ impl Host {
                         offline_claude.clone()
                     }
                     Some(Route::Native)
-                        if !request.model.is_openai_model()
+                        if claude_custom
+                            && !request.model.is_openai_model()
                             && request.model.as_claude().is_none() =>
                     {
-                        claude_custom.clone()
+                        claude_openai.clone()
                     }
                     _ => None,
                 };
@@ -1404,7 +1473,8 @@ impl Host {
             });
             builder = builder.claude(claude);
         }
-        if !strict || family.as_str() == nanocode::pi::FAMILY {
+        let unrestricted = !strict && !config.clients.has_session_endpoint();
+        if unrestricted || custom.is_some() || family.as_str() == nanocode::pi::FAMILY {
             let mut pi = config
                 .clients
                 .embed
@@ -1414,8 +1484,8 @@ impl Host {
                 .headless(config.headless);
             if let Some(endpoint) = custom {
                 pi = pi.openai(nanocode::pi::OpenAiEndpoint {
-                    base_url: endpoint.base_url.clone(),
-                    api_key: endpoint.api_key.clone(),
+                    base_url: endpoint.url.clone(),
+                    api_key: endpoint.key.as_ref().map(|key| key.secret.clone()),
                     ..Default::default()
                 });
             }
@@ -1442,7 +1512,40 @@ impl Host {
             }
             builder = builder.pi(pi);
         }
-        let google_harness = if !strict || family.as_str() == FAMILY {
+        if unrestricted {
+            let tempo = config.clients.tempo.clone();
+            let headless = config.headless;
+            let spend_cap = config.spend_cap;
+            let freehand = nanocode::freehand::FreehandHarness::new().route(move |request| {
+                let route = Route::of(request.options.selected_provider()).ok();
+                let refused = || {
+                    nanocode::NanocodeError::InvalidRequest(harness_mismatch(
+                        route.unwrap_or(Route::Native),
+                        &request.model,
+                        &request.model.family(),
+                    ))
+                };
+                let tempo = tempo.as_ref().ok_or_else(refused)?;
+                let mut harness = match route {
+                    Some(Route::Tempo) => tempo.freehand(),
+                    Some(Route::Boundless) => tempo.freehand_boundless(),
+                    _ => return Err(refused()),
+                }
+                .headless(headless);
+                if let Some(tokens) = max_output {
+                    harness = harness.max_output_tokens(tokens);
+                }
+                if let Some(tokens) = context_window {
+                    harness = harness.context_window_tokens(tokens);
+                }
+                if let Some(cap) = spend_cap {
+                    harness = harness.spend_cap(cap);
+                }
+                Ok(Some(harness))
+            });
+            builder = builder.freehand(freehand);
+        }
+        let google_harness = if unrestricted || family.as_str() == FAMILY {
             let google_args = config.google.clone();
             let google_override = config.google_override.clone();
             let google_home = config.session_context.nanocode_home.clone();
@@ -1533,7 +1636,7 @@ impl Host {
                     min_thinking: Some(Thinking::None),
                     ..nanocode::subagents::SpawnPolicy::default()
                 });
-            } else if strict {
+            } else if strict || config.clients.has_session_endpoint() {
                 subagents.update_spawn_policy(|policy| {
                     policy.models = Some(vec![model.clone()]);
                     policy.default_model = Some(model.clone());
@@ -1607,6 +1710,7 @@ impl Host {
         thinking: Thinking,
         route: Route,
     ) -> Result<(Agent, AgentEvents)> {
+        self.config.clients.check_auth_model(route, model)?;
         self.window_listed(model).await?;
         self.replacement_hand().await?;
         let spawn = match route.provider() {
@@ -1753,12 +1857,21 @@ pub async fn open_gate_listing(
     home: &Path,
     model: Option<&ModelSelection>,
 ) -> Result<SessionStore> {
+    let (store, _) = open_gate_store(home, model, false).await?;
+    Ok(store)
+}
+
+pub async fn open_gate_store(
+    home: &Path,
+    model: Option<&ModelSelection>,
+    headless: bool,
+) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
     let extract: Arc<dyn nanocode::gates::Extract> = match model {
         Some(model) => {
             let family = model.family();
             family_extract(&family).ok_or_else(|| {
                 format!(
-                    "sessions keep a gate log for Codex, Claude and Antigravity, and {} runs on {family}",
+                    "sessions keep a gate log for Codex, Claude, Antigravity, Pi and Freehand, and {} runs on {family}",
                     model.as_str()
                 )
             })?
@@ -1772,12 +1885,27 @@ pub async fn open_gate_listing(
         HarnessFamily::Claude,
         HarnessFamily::new(FAMILY),
         HarnessFamily::new(nanocode::pi::FAMILY),
+        HarnessFamily::new(nanocode::freehand::FAMILY),
     ] {
         if let Some(extract) = family_extract(&family) {
             gates.facts().register_family(family.as_str(), extract);
         }
     }
-    Ok(nanocode::session_store(store)?)
+    let store = nanocode::session_store(store)?;
+    let store = if headless {
+        store.with_deferred_start()
+    } else {
+        store
+    };
+    Ok((store, gates))
+}
+
+fn family_extract(family: &HarnessFamily) -> Option<Arc<dyn nanocode::gates::Extract>> {
+    if family.as_str() == nanocode::freehand::FAMILY {
+        Some(Arc::new(nanocode::gates::FreehandExtract::new(Vec::new())))
+    } else {
+        nanocode_embed::host::family_extract(family)
+    }
 }
 
 const HAND_RELAY: &str = "wss://nanocode.xyz/api/hands";
