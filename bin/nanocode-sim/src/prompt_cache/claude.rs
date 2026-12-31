@@ -2095,6 +2095,135 @@ fn compaction_effort_wires(seed: u64, subscription: bool) -> Result<Vec<Captured
     })
 }
 
+fn server_compaction_reply(index: usize, paused: bool) -> String {
+    match (index, paused) {
+        (2, true) => crate::server::events_after(
+            MODEL_OPUS,
+            "paused_search",
+            (
+                &json!({
+                    "type":"server_tool_use","id":"srvtoolu_search","name":"web_search",
+                    "input":{"query":"example"}
+                }),
+                None,
+            ),
+            "pause_turn",
+            18_500,
+        ),
+        (2, false) => {
+            let text = sse_text("msg_retained", MODEL_OPUS, "answered", 18_500, 10);
+            let text = text.replace("\"index\":0", "\"index\":1");
+            let start = json!({
+                "type":"content_block_start","index":0,
+                "content_block":{"type":"redacted_thinking","data":"mock-opaque-block"}
+            });
+            let stop = json!({"type":"content_block_stop","index":0});
+            text.replacen(
+                "event: content_block_start",
+                &format!(
+                    "event: content_block_start\ndata: {start}\n\n\
+                     event: content_block_stop\ndata: {stop}\n\n\
+                     event: content_block_start"
+                ),
+                1,
+            )
+        }
+        (3, _) => crate::server::events(
+            MODEL_OPUS,
+            "server_summary",
+            &json!({"type":"compaction","content":"Older turns.","signature":"mock"}),
+            None,
+            "compaction",
+        ),
+        (4, true) => crate::server::events(
+            MODEL_OPUS,
+            "search_result",
+            &json!({
+                "type":"web_search_tool_result","tool_use_id":"srvtoolu_search","content":[]
+            }),
+            None,
+            "end_turn",
+        ),
+        _ => sse_text(
+            &format!("msg_kept_{index}"),
+            MODEL_OPUS,
+            "answered",
+            100,
+            10,
+        ),
+    }
+}
+
+fn server_compaction_wires(seed: u64, paused: bool) -> Result<Vec<CapturedRequest>, String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_server_compaction", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let transport = MockTransport::dynamic(&clock, move |index, _| ScriptedReply::Sse {
+                status: 200,
+                body: server_compaction_reply(index, paused),
+            });
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+            )
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .build()
+            .map_err(|err| err.to_string())?;
+
+            for prompt in ["Older first", "Older second", "Retained turn"] {
+                run_prompt(&agent, PromptRequest::new(prompt)).await?;
+            }
+            if !paused {
+                run_prompt(&agent, PromptRequest::new("Next turn")).await?;
+            }
+            Ok(transport.captured())
+        }
+    })
+}
+
+fn check_server_compaction(seed: u64, paused: bool) -> Result<(), String> {
+    let wires = server_compaction_wires(seed, paused)?;
+    let [_, _, _, summary, resumed] = wires.as_slice() else {
+        return Err(format!(
+            "expected five compaction requests (paused={paused}), got {}",
+            wires.len()
+        ));
+    };
+    let summary = parse_wire(&summary.body, "server compaction")?;
+    let resumed = parse_wire(&resumed.body, "after compaction")?;
+    if summary["compaction"]["type"] != "summarize"
+        || !messages_contain_text(&summary, "Older second")
+        || messages_contain_text(&summary, "Retained turn") != paused
+    {
+        return Err(
+            "server compaction did not summarize the prefix before the retained messages".into(),
+        );
+    }
+    let first = &resumed["messages"][0]["content"];
+    if first.as_array().is_none_or(|blocks| blocks.len() != 1) || first[0]["type"] != "compaction" {
+        return Err("server compaction block did not stand alone before retained messages".into());
+    }
+    if paused {
+        let messages = resumed["messages"].as_array().ok_or("missing messages")?;
+        let [_, assistant] = messages.as_slice() else {
+            return Err("server tool continuation got extra messages".into());
+        };
+        if assistant["role"] != "assistant" || assistant["content"][0]["id"] != "srvtoolu_search" {
+            return Err("server tool continuation lost the pending call".into());
+        }
+    } else if resumed["messages"][1]["content"][0]["text"] != "Retained turn"
+        || resumed["messages"][2]["content"][0]["data"] != "mock-opaque-block"
+        || resumed["messages"][2]["content"][1]["text"] != "answered"
+        || !messages_contain_text(&resumed, "Continue the conversation from where it left off")
+        || !messages_contain_text(&resumed, "Next turn")
+    {
+        return Err("server compaction did not replay the retained turn before resume text".into());
+    }
+    Ok(())
+}
+
 fn check_compaction_effort_updates(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -3311,6 +3440,10 @@ pub fn run(
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
+    check_server_compaction(seed, false)?;
+    check_server_compaction(seed, true)?;
+    stats.claude_checks += 2;
+    stats.compactions += 2;
     check_manual_compaction_instructions(seed)?;
     check_post_compact_server_turn(seed)?;
     check_post_compact_kept_turn(seed)?;

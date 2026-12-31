@@ -2852,7 +2852,9 @@ pub(crate) const COMPACT_CONTINUED: &str = "This session is being continued from
 const COMPACT_TOOLS_OPEN: &str = "<tools-used-before-summary>";
 const COMPACT_TOOLS_CLOSE: &str = "</tools-used-before-summary>";
 const COMPACT_RESUME: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly \u{2014} do not acknowledge the summary, do not recap what was happening, do not preface with \"I'll continue\" or similar. Pick up the last task as if the break never happened.";
-const COMPACT_KEPT: &str = "The messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them, so something it says has not happened yet may already have happened in them.";
+const COMPACT_KEPT: &str = "The most recent messages from before compaction were kept verbatim. \
+    The summary was written without seeing them, so something it says has not happened yet may \
+    already have happened in them.";
 const INTERRUPTED_BY_USER: &str = "[Request interrupted by user]";
 
 const BACKGROUND_STARTED: [&str; 2] = [

@@ -387,6 +387,49 @@ pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<u
     assistant_best
 }
 
+fn server_compaction_history(
+    block: ContentBlock,
+    mut retained: Vec<HistoryMessage>,
+    resume: bool,
+    unfinished_server_turn: bool,
+) -> Vec<HistoryMessage> {
+    let has_retained = !retained.is_empty();
+    let mut summary = vec![block];
+    if !has_retained && resume {
+        summary.push(ContentBlock::text(COMPACT_RESUME));
+    }
+    let mut kept = vec![HistoryMessage::from(Message {
+        role: Role::User,
+        content: summary,
+        output_config: None,
+    })];
+    kept.append(&mut retained);
+    if !has_retained || unfinished_server_turn {
+        return kept;
+    }
+
+    let mut content = Vec::new();
+    if resume {
+        content.push(ContentBlock::text(COMPACT_RESUME));
+    }
+    content.push(ContentBlock::text(COMPACT_KEPT));
+    let at = if crate::sim::mutated(crate::sim::Mutation::CompactionPrependsResume) {
+        1
+    } else {
+        kept.len()
+    };
+    kept.insert(
+        at,
+        Message {
+            role: Role::User,
+            content,
+            output_config: None,
+        }
+        .into(),
+    );
+    kept
+}
+
 pub(super) fn summarize_locked<'a>(
     state: &'a State,
     context: &'a mut Conversation,
@@ -441,8 +484,12 @@ pub(super) fn summarize_locked<'a>(
             crate::ClaudeLifecycleDecision::Continue => {}
         }
 
+        let unfinished_server_turn = context
+            .pending_continuation
+            .then(|| unfinished_server_turn_start(&messages))
+            .flatten();
         let mut retained = if context.pending_continuation {
-            let start = unfinished_server_turn_start(&messages)
+            let start = unfinished_server_turn
                 .or_else(|| current_server_turn_start(&messages))
                 .or_else(|| {
                     messages
@@ -453,7 +500,13 @@ pub(super) fn summarize_locked<'a>(
             messages.vec_mut().split_off(start)
         } else if matches!(mode, CompactionMode::Automatic) {
             auto_compact_retain_start(&messages)
-                .map(|start| messages[start..].to_vec())
+                .map(|start| {
+                    if crate::sim::mutated(crate::sim::Mutation::CompactionSummarizesRetained) {
+                        messages[start..].to_vec()
+                    } else {
+                        messages.vec_mut().split_off(start)
+                    }
+                })
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -537,19 +590,12 @@ pub(super) fn summarize_locked<'a>(
                     ContentBlock::Compaction { content, .. } => content.clone(),
                     _ => String::new(),
                 };
-                let mut content = vec![block];
-                if !matches!(mode, CompactionMode::Manual(_)) {
-                    content.push(ContentBlock::text(COMPACT_RESUME));
-                }
-                if !retained.is_empty() {
-                    content.push(ContentBlock::text(COMPACT_KEPT));
-                }
-                let mut kept = vec![HistoryMessage::from(Message {
-                    role: Role::User,
-                    content,
-                    output_config: None,
-                })];
-                kept.append(&mut retained);
+                let kept = server_compaction_history(
+                    block,
+                    retained,
+                    !matches!(mode, CompactionMode::Manual(_)),
+                    unfinished_server_turn.is_some(),
+                );
                 (response, kept, String::new(), summary)
             }
             None => {

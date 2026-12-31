@@ -109,6 +109,8 @@ pub enum Mutation {
     SystemNoteStopsAtEffortUpdate,
     CompactionRewritesCachedMedia,
     CompactionDropsInstructions,
+    CompactionSummarizesRetained,
+    CompactionPrependsResume,
     ToolSchemaKeysUncanonicalized,
     BlobImageSizeUsesUrlLen,
     SubscriptionDropsDefaultOneHourCache,
