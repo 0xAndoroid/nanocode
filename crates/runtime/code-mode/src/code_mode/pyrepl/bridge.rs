@@ -776,6 +776,18 @@ fn mcp_call_name(dispatch: &Value) -> Option<String> {
     Some(name.to_owned())
 }
 
+fn mcp_error_text(structured: &Value) -> Option<String> {
+    let texts = structured
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
 fn mcp_status_result(success: bool, structured: &Value) -> Value {
     if success {
         return Value::Null;
@@ -1309,10 +1321,15 @@ where
                 "structured_result": structured,
             })
         } else {
+            let message = if route == NestedToolRoute::McpDispatch {
+                mcp_error_text(&structured)
+            } else {
+                None
+            };
             json!({
                 "ok": true,
                 "success": false,
-                "error": text_output,
+                "error": message.as_deref().unwrap_or(&text_output),
                 "output": text_output,
                 "structured_result": structured,
             })
