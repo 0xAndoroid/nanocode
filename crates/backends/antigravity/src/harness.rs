@@ -639,11 +639,14 @@ impl AntigravityHarness {
             system.push('\n');
             system.push_str(&crate::prompts::session_information(&app_data, &session));
         }
-        if !crate::sim::mutated(crate::sim::Mutation::UserRulesDropped)
-            && let Some(rules) = user_rules(self.nanocode_home.as_deref(), &workspace)
-        {
+        let rules = if crate::sim::mutated(crate::sim::Mutation::UserRulesDropped) {
+            None
+        } else {
+            user_rules(self.nanocode_home.as_deref(), &workspace)
+        };
+        if let Some(rules) = &rules {
             system.push('\n');
-            system.push_str(&rules);
+            system.push_str(rules);
         }
         if let Some(extra) = extra {
             system.push('\n');
@@ -663,8 +666,19 @@ impl AntigravityHarness {
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
         let (pinned_template, tool_result_clearing, pending_system_notice) =
             if let Some(pinned) = resumed_pinned.or(fork_pinned) {
-                let notice = (system != pinned.system)
-                    .then(|| crate::prompts::template_drift_notice(&pinned.system, &system));
+                let notice = if system != pinned.system {
+                    Some(crate::prompts::template_drift_notice(
+                        &pinned.system,
+                        &system,
+                    ))
+                } else if crate::sim::mutated(crate::sim::Mutation::ReopenDropsRestoredContext) {
+                    None
+                } else {
+                    Some(crate::prompts::template_restore_notice(
+                        rules.as_deref(),
+                        extra,
+                    ))
+                };
                 let clearing = pinned.clearing;
                 (pinned, clearing, notice)
             } else {

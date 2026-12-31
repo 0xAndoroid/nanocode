@@ -493,6 +493,7 @@ default_table='
 1 canary_antigravity_user_rules_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dropped
 1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped
 1 canary_antigravity_reopen_repeats_context canary:8 --scenario antigravity_durable --mutation antigravity_reopen_repeats_context
+1 canary_antigravity_reopen_drops_restored_context canary:8 --scenario antigravity_durable --mutation antigravity_reopen_drops_restored_context
 1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
 1 canary_antigravity_read_pdf_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_pdf_dropped

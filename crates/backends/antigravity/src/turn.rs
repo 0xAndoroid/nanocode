@@ -1318,8 +1318,7 @@ impl Inner {
         ))];
         parts.extend(attachments);
         if let Some(notice) = self.pending_system_notice.update(Option::take)
-            && (crate::sim::mutated(crate::sim::Mutation::ReopenRepeatsContext)
-                || prompts::latest_template_drift_notice(&state.contents) != Some(notice.as_str()))
+            && prompts::should_send_template_notice(&state.contents, &notice)
         {
             parts.push(Part::text(system_message(&notice)));
         }

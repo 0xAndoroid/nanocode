@@ -90,6 +90,7 @@ pub enum Mutation {
     UserRulesDropped,
     UserRulesDedupeDropped,
     ReopenRepeatsContext,
+    ReopenDropsRestoredContext,
     ReadImageDropped,
     ReadImageStructuredDropped,
     ReadPdfDropped,

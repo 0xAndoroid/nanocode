@@ -101,6 +101,10 @@ pub(crate) fn user_rules(global: Option<&str>, project: Option<&str>) -> Option<
 const CONTEXT_DRIFT_HEAD: &str = "Updated session context (preserving cached system prefix):\n";
 const CONTEXT_DRIFT_EMPTY: &str =
     "Session context updated; preserving original cached system prefix.";
+const CONTEXT_RESTORED: &str = concat!(
+    "Session context restored to the original cached system instructions. ",
+    "Follow those instructions instead of earlier session context updates.",
+);
 
 pub(crate) fn template_drift_notice(pinned: &str, live: &str) -> String {
     assert_ne!(pinned, live);
@@ -118,7 +122,25 @@ pub(crate) fn template_drift_notice(pinned: &str, live: &str) -> String {
     }
 }
 
-pub(crate) fn latest_template_drift_notice(contents: &[Content]) -> Option<&str> {
+pub(crate) fn template_restore_notice(rules: Option<&str>, extra: Option<&str>) -> String {
+    let mut notice = CONTEXT_RESTORED.to_owned();
+    for text in rules.into_iter().chain(extra) {
+        notice.push('\n');
+        notice.push_str(text);
+    }
+    notice
+}
+
+pub(crate) fn should_send_template_notice(contents: &[Content], notice: &str) -> bool {
+    match latest_template_drift_notice(contents) {
+        Some(previous) => {
+            previous != notice || crate::sim::mutated(crate::sim::Mutation::ReopenRepeatsContext)
+        }
+        None => !notice.starts_with(CONTEXT_RESTORED),
+    }
+}
+
+fn latest_template_drift_notice(contents: &[Content]) -> Option<&str> {
     contents
         .iter()
         .rev()
@@ -135,8 +157,10 @@ pub(crate) fn latest_template_drift_notice(contents: &[Content]) -> Option<&str>
             let text = part.text.as_deref()?;
             let (_, body) = text.split_once("\n\n<SYSTEM_MESSAGE>\n")?;
             let notice = body.strip_suffix("\n</SYSTEM_MESSAGE>")?;
-            (notice == CONTEXT_DRIFT_EMPTY || notice.starts_with(CONTEXT_DRIFT_HEAD))
-                .then_some(notice)
+            (notice == CONTEXT_DRIFT_EMPTY
+                || notice.starts_with(CONTEXT_DRIFT_HEAD)
+                || notice.starts_with(CONTEXT_RESTORED))
+            .then_some(notice)
         })
 }
 

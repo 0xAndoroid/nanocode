@@ -257,13 +257,17 @@ async fn check_reopened_rules(
     pinned: &str,
 ) -> Result<(), String> {
     let reopens = [
-        (UPDATED_RULE, (1, 0)),
-        (UPDATED_RULE, (1, 0)),
-        (LATER_RULE, (1, 1)),
-        (UPDATED_RULE, (2, 1)),
-        (UPDATED_RULE, (2, 1)),
+        (PROJECT_RULE, [1, 0, 0]),
+        (UPDATED_RULE, [1, 1, 0]),
+        (UPDATED_RULE, [1, 1, 0]),
+        (PROJECT_RULE, [2, 1, 0]),
+        (PROJECT_RULE, [2, 1, 0]),
+        (UPDATED_RULE, [2, 2, 0]),
+        (LATER_RULE, [2, 2, 1]),
+        (UPDATED_RULE, [2, 3, 1]),
+        (UPDATED_RULE, [2, 3, 1]),
     ];
-    for ((rule, (expected_updated, expected_later)), turn) in reopens.into_iter().zip(2..) {
+    for ((rule, expected), turn) in reopens.into_iter().zip(2..) {
         std::fs::write(workspace.join("AGENTS.md"), rule)
             .map_err(|error| format!("update workspace AGENTS.md: {error}"))?;
         nanocode_platform::sleep(nanocode_home::INSTRUCTION_CACHE_TTL).await;
@@ -280,17 +284,15 @@ async fn check_reopened_rules(
         if system != pinned {
             return Err(format!("reopen {turn}: changed the cached system prefix"));
         }
-        let (updated, later) = sender.bodies.read(|seen| {
+        let actual = sender.bodies.read(|seen| {
             let text = seen.last().map_or_else(String::new, Value::to_string);
-            (
-                text.matches(UPDATED_RULE).count(),
-                text.matches(LATER_RULE).count(),
-            )
+            [PROJECT_RULE, UPDATED_RULE, LATER_RULE]
+                .map(|rule| text.matches(&format!("\\n{rule}\\n")).count())
         });
-        if updated != expected_updated || later != expected_later {
+        if actual != expected {
             return Err(format!(
-                "antigravity_reopen_repeats_context: reopen {turn} sent {updated} updated and \
-                 {later} later rules, expected {expected_updated} and {expected_later}"
+                "reopen {turn} sent {actual:?} original, updated and later rules, \
+                 expected {expected:?}"
             ));
         }
     }
