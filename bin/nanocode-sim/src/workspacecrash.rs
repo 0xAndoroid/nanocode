@@ -673,7 +673,11 @@ impl Store for Dying {
         if self.dead.load(Ordering::SeqCst) {
             return Box::pin(std::future::ready(Err(Self::gone())));
         }
-        self.inner.blob(digest)
+        Box::pin(async move {
+            let blob = self.inner.blob(digest).await?;
+            YieldOnce(self.yields()).await;
+            Ok(blob)
+        })
     }
 }
 
@@ -1553,7 +1557,12 @@ fn race(
     let views: Vec<WorkspaceFs> = match shared {
         true => {
             stats.races_shared += 1;
-            vec![made.clone(), made]
+            let view = if rng.chance(HALF_PPM) {
+                one(open(stores[0].clone()), rng)??
+            } else {
+                made
+            };
+            vec![view.clone(), view]
         }
         false => {
             stats.races_split += 1;
