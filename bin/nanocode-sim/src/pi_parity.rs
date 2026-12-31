@@ -1,4 +1,3 @@
-mod chat;
 mod compaction;
 
 use std::{
@@ -48,12 +47,6 @@ pub enum PiParityMutation {
     EditFuzzyDrift,
     AnthropicWireDrift,
     OpenAiWireDrift,
-    ChatToolIndexIgnored,
-    ChatResetAsEof,
-    ChatFlatErrorMissed,
-    ChatUsageAssumed,
-    ChatTextLeftOpen,
-    ChatNameAppended,
     CutCallCommitted,
     ReplayTextBlock,
     GoogleWireDrift,
@@ -74,12 +67,6 @@ impl PiParityMutation {
         Self::EditFuzzyDrift,
         Self::AnthropicWireDrift,
         Self::OpenAiWireDrift,
-        Self::ChatToolIndexIgnored,
-        Self::ChatResetAsEof,
-        Self::ChatFlatErrorMissed,
-        Self::ChatUsageAssumed,
-        Self::ChatTextLeftOpen,
-        Self::ChatNameAppended,
         Self::CutCallCommitted,
         Self::ReplayTextBlock,
         Self::GoogleWireDrift,
@@ -101,12 +88,6 @@ impl PiParityMutation {
             Self::EditFuzzyDrift => "edit_fuzzy_drift",
             Self::AnthropicWireDrift => "anthropic_wire_drift",
             Self::OpenAiWireDrift => "openai_wire_drift",
-            Self::ChatToolIndexIgnored => "chat_tool_index_ignored",
-            Self::ChatResetAsEof => "chat_reset_as_eof",
-            Self::ChatFlatErrorMissed => "chat_flat_error_missed",
-            Self::ChatUsageAssumed => "chat_usage_assumed",
-            Self::ChatTextLeftOpen => "chat_text_left_open",
-            Self::ChatNameAppended => "chat_name_appended",
             Self::CutCallCommitted => "cut_call_committed",
             Self::ReplayTextBlock => "replay_text_block",
             Self::GoogleWireDrift => "google_wire_drift",
@@ -366,8 +347,6 @@ fn run_checks_inner(
     mutation: PiParityMutation,
 ) -> Result<(u64, PiParityStats), String> {
     let mut stats = PiParityStats::default();
-    chat::check(seed, clock, mutation)?;
-    stats.wire_checks += 1;
     let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
 
     let mut prompt = build_system_prompt(&SystemPromptOptions {
@@ -695,7 +674,8 @@ fn run_checks_inner(
         base_url: "https://api.openai.com/v1".to_owned(),
         api_key: Some("test-key".to_owned()),
         subscription: false,
-        ..Default::default()
+        model_prefix: None,
+        provider_routing: None,
     };
     let mut openai_body = openai::build_request_body(
         &openai_endpoint,
@@ -2063,7 +2043,8 @@ fn check_pi_terminal_usage(
                     base_url: "https://api.openai.com/v1".to_owned(),
                     api_key: Some("test-key".to_owned()),
                     subscription: false,
-                    ..Default::default()
+                    model_prefix: None,
+                    provider_routing: None,
                 })
                 .sender(sender.clone())
                 .workspace("/workspace")
@@ -2708,7 +2689,8 @@ fn check_pi_cancel_on_admission(
                 base_url: "https://api.openai.com/v1".to_owned(),
                 api_key: Some("test-key".to_owned()),
                 subscription: false,
-                ..Default::default()
+                model_prefix: None,
+                provider_routing: None,
             };
 
             let gates = Arc::new(MemoryGates::new());

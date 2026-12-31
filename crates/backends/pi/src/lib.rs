@@ -30,7 +30,6 @@ pub use nanocode_model_wire::retry::{Cause, ProviderFailure};
 pub use nanocode_tool_host::deadline::Deadline;
 pub use openai::{
     DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_BASE_URL, OpenAiEndpoint, OpenAiRequestOptions,
-    OpenAiWire,
 };
 pub use prompts::{
     ADDITIONAL_TOOLS_NOTE, ContextFile, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,

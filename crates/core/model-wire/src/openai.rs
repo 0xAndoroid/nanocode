@@ -13,21 +13,11 @@ use nanocode_types::responses::{ReasoningPart, StreamedReasoning};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-mod chat;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OpenAiWire {
-    #[default]
-    Responses,
-    ChatCompletions,
-}
-
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenAiEndpoint {
-    pub wire: OpenAiWire,
     pub base_url: String,
     pub api_key: Option<String>,
     pub subscription: bool,
@@ -38,7 +28,6 @@ pub struct OpenAiEndpoint {
 impl std::fmt::Debug for OpenAiEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenAiEndpoint")
-            .field("wire", &self.wire)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("subscription", &self.subscription)
@@ -51,7 +40,6 @@ impl std::fmt::Debug for OpenAiEndpoint {
 impl Default for OpenAiEndpoint {
     fn default() -> Self {
         Self {
-            wire: OpenAiWire::default(),
             base_url: DEFAULT_OPENAI_BASE_URL.to_owned(),
             api_key: None,
             subscription: false,
@@ -64,15 +52,11 @@ impl Default for OpenAiEndpoint {
 impl OpenAiEndpoint {
     #[must_use]
     pub fn responses_url(&self) -> String {
-        self.url("/responses")
-    }
-
-    fn url(&self, suffix: &str) -> String {
         let trimmed = self.base_url.trim_end_matches('/');
-        if trimmed.ends_with(suffix) {
+        if trimmed.ends_with("/responses") {
             trimmed.to_owned()
         } else {
-            format!("{trimmed}{suffix}")
+            format!("{trimmed}/responses")
         }
     }
 
@@ -300,9 +284,6 @@ pub fn build_request_body_with_retention(
     tools: &[PiToolSpec],
     cache_retention: CacheRetention,
 ) -> Value {
-    if endpoint.wire == OpenAiWire::ChatCompletions {
-        return chat::request(endpoint, options, system_prompt, messages, tools);
-    }
     let OpenAiRequestOptions {
         model,
         session_id,
@@ -601,12 +582,7 @@ pub async fn run_stream_call(
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
     let model = body["model"].as_str().unwrap_or_default();
-    let effort = match endpoint.wire {
-        OpenAiWire::Responses => &body["reasoning"]["effort"],
-        OpenAiWire::ChatCompletions => &body["reasoning_effort"],
-    }
-    .as_str()
-    .unwrap_or("none");
+    let effort = body["reasoning"]["effort"].as_str().unwrap_or("none");
     let mode = if effort == "none" {
         "disabled"
     } else {
@@ -625,10 +601,7 @@ pub async fn stream(
     call: &mut Call<'_>,
 ) -> Result<PiModelResponse> {
     let model_call_index = call.index;
-    let url = match endpoint.wire {
-        OpenAiWire::Responses => endpoint.responses_url(),
-        OpenAiWire::ChatCompletions => endpoint.url("/chat/completions"),
-    };
+    let url = endpoint.responses_url();
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize OpenAI body: {error}"))
     })?;
@@ -688,12 +661,6 @@ pub async fn stream(
         else {
             continue;
         };
-        if endpoint.wire == OpenAiWire::ChatCompletions {
-            if let Some(result) = chat::read(response, call).await? {
-                return Ok(result);
-            }
-            continue;
-        }
         let mut state = StreamAccumulator {
             model_call_index,
             ..StreamAccumulator::default()
@@ -718,22 +685,6 @@ pub async fn stream(
             continue;
         }
         return state.finish();
-    }
-}
-
-fn emit_reasoning(index: u32, events: &AgentEventPublisher, text: &str) {
-    if !text.is_empty()
-        && let Ok(payload) = EventPayload::encode(&crate::types::delta_payload(index, text))
-    {
-        let _ = events.publish_next(AgentEventKind::ReasoningSummaryDelta, payload);
-    }
-}
-
-fn tool_arguments(raw: &str) -> Value {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(object @ Value::Object(_)) => object,
-        Ok(_) => crate::types::unparsed_tool_arguments(raw, "tool arguments must be a JSON object"),
-        Err(error) => crate::types::unparsed_tool_arguments(raw, &error.to_string()),
     }
 }
 
@@ -810,7 +761,6 @@ impl StreamAccumulator {
         );
         let response = &value["response"];
         crate::retry::capture_model(&mut self.reported_model, &response["model"]);
-        call.capture_service_tier(response);
         let failed = matches!(kind, "error" | "response.failed")
             || !value["error"].is_null()
             || !response["error"].is_null();
@@ -892,7 +842,7 @@ impl StreamAccumulator {
                         ReasoningPart::Summary(value["summary_index"].as_i64().unwrap_or(0))
                     };
                     self.reasoning.push(index, part, delta);
-                    emit_reasoning(self.model_call_index, events, delta);
+                    self.emit_reasoning(events, delta);
                 }
             }
             "response.output_item.done" => {
@@ -913,6 +863,15 @@ impl StreamAccumulator {
             _ => {}
         }
         Ok(())
+    }
+
+    fn emit_reasoning(&self, events: &AgentEventPublisher, text: &str) {
+        if !text.is_empty()
+            && let Ok(payload) =
+                EventPayload::encode(&crate::types::delta_payload(self.model_call_index, text))
+        {
+            let _ = events.publish_next(AgentEventKind::ReasoningSummaryDelta, payload);
+        }
     }
 
     fn push_output_item(
@@ -944,7 +903,7 @@ impl StreamAccumulator {
                         };
                         if let Some(text) = block["text"].as_str() {
                             let rest = self.reasoning.remaining(output, part, text);
-                            emit_reasoning(self.model_call_index, events, rest);
+                            self.emit_reasoning(events, rest);
                         }
                     }
                 }
@@ -977,7 +936,16 @@ impl StreamAccumulator {
                 ) else {
                     return Err(Problem::new(Cause::Invalid));
                 };
-                let arguments = tool_arguments(args_raw);
+                let arguments = match serde_json::from_str::<Value>(args_raw) {
+                    Ok(Value::Object(map)) => Value::Object(map),
+                    Ok(_) => crate::types::unparsed_tool_arguments(
+                        args_raw,
+                        "tool arguments must be a JSON object",
+                    ),
+                    Err(error) => {
+                        crate::types::unparsed_tool_arguments(args_raw, &error.to_string())
+                    }
+                };
                 OutputContent::Block(PiContent::ToolCall {
                     id: call_id.to_owned(),
                     name: name.to_owned(),

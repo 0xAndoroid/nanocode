@@ -449,10 +449,10 @@ impl Writer {
                 return None;
             }
             turn.progress = TurnProgress::RolledBack(error.clone());
-            Some(turn.clone())
+            Some(Arc::clone(&turn.cancel))
         });
-        if let Some(turn) = cancel {
-            turn.cancel();
+        if let Some(cancel) = cancel {
+            cancel.fire();
         }
     }
 
@@ -577,14 +577,10 @@ impl Writer {
 
     pub(super) async fn finish(
         &self,
-        end: TurnEnd,
-        events: &AgentEventPublisher,
-    ) -> Result<TurnResult> {
-        let TurnEnd {
-            request_id,
-            finished,
-            outcome,
-        } = end;
+        request_id: String,
+        finished: bool,
+        success: bool,
+    ) -> Result<()> {
         if finished && self.config.fact_log.is_some() {
             self.commit(Fact::Decision(Decision::Backend(
                 PiDecision::TurnFinished { request_id },
@@ -593,25 +589,16 @@ impl Writer {
         }
         if finished
             && self.config.fact_log.is_none()
-            && (outcome.is_ok()
-                || !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable))
+            && (success || !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable))
         {
             let mut local = self.local()?;
             let len = local.messages.len();
             local.steps.completed_context_step = local.steps.context_step;
             local.completed = Some(ForkBoundary::Prefix(len));
-            self.publish_local(local).await?;
+            self.publish_local(local).await
         } else {
-            self.persist().await?;
+            self.persist().await
         }
-        let mut result = outcome?;
-        if events.attempt_finished() {
-            let mut payload = self.checkpoint_payload().await?;
-            payload.steps.completed_context_step = payload.steps.context_step;
-            payload.completed = Some(ForkBoundary::Prefix(payload.messages.len()));
-            result.boundary = Some(TurnBoundary::portable(self.checkpoint_with(payload)));
-        }
-        Ok(result)
     }
 
     pub(super) async fn install(

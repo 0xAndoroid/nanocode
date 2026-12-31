@@ -125,7 +125,8 @@ fn environment_endpoints() -> Endpoints {
             base_url: variable("OPENAI_BASE_URL").unwrap_or(endpoint.base_url),
             api_key: Some(key),
             subscription: false,
-            ..Default::default()
+            model_prefix: None,
+            provider_routing: None,
         }
     });
     Endpoints {

@@ -19,12 +19,6 @@ pub enum Mutation {
     AttemptUngated,
     TurnUsageExclusive,
     ReportedModelDropped,
-    ChatToolIndexIgnored,
-    ChatResetAsEof,
-    ChatFlatErrorMissed,
-    ChatUsageAssumed,
-    ChatTextLeftOpen,
-    ChatNameAppended,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -5251,7 +5251,8 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
             base_url: "https://api.openai.com/v1".to_owned(),
             api_key: Some("test-key".to_owned()),
             subscription: false,
-            ..Default::default()
+            model_prefix: None,
+            provider_routing: None,
         })
         .sender(sender)
         .tools(tools);
@@ -5327,7 +5328,8 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
             base_url: "https://api.openai.com/v1".to_owned(),
             api_key: Some("test-key".to_owned()),
             subscription: false,
-            ..Default::default()
+            model_prefix: None,
+            provider_routing: None,
         })
         .sender(Arc::clone(&breaker_sender) as Arc<dyn Sender>)
         .tools(empty_tools);

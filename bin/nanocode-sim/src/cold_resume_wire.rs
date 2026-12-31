@@ -2481,7 +2481,8 @@ async fn build_pi_agent(
             base_url: "https://sim.openai.local/v1".to_owned(),
             api_key: Some("sim-oai-key".to_owned()),
             subscription: false,
-            ..Default::default()
+            model_prefix: None,
+            provider_routing: None,
         })
         .google(GoogleEndpoint {
             base_url: "https://sim.google.local/v1beta".to_owned(),

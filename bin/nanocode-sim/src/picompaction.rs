@@ -1,4 +1,3 @@
-mod attempt;
 mod overflow;
 mod turn;
 
@@ -2289,8 +2288,6 @@ const CASES: &[Case] = &[
         "dropped under a ticket",
         || Box::pin(dropped_under_ticket()),
     ),
-    ("gated redirects", || Box::pin(attempt::redirects())),
-    ("gated turns", || Box::pin(attempt::turns())),
     ("gated attempts", || Box::pin(gated_attempts(false))),
     ("gate finishes", || Box::pin(gated_attempts(true))),
 ];

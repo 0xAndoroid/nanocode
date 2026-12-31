@@ -47,8 +47,6 @@ pub struct Call<'a> {
     retries: u32,
     first_event: Option<Duration>,
     pub(crate) upstream_provider: Option<String>,
-    reported_service_tier: Option<String>,
-    pub(crate) reported_usage: Option<Value>,
     reasoning_started: bool,
     blocks: Vec<TextBlock>,
     ordinal: usize,
@@ -86,8 +84,6 @@ impl<'a> Call<'a> {
             retries: 0,
             first_event: None,
             upstream_provider: None,
-            reported_service_tier: None,
-            reported_usage: None,
             reasoning_started: false,
             blocks: Vec::new(),
             ordinal: 0,
@@ -120,10 +116,6 @@ impl<'a> Call<'a> {
         if let Some(unreported) = self.unreported {
             unreported.fetch_sub(1, Ordering::AcqRel);
         }
-    }
-
-    pub(crate) fn capture_service_tier(&mut self, response: &Value) {
-        capture_model(&mut self.reported_service_tier, &response["service_tier"]);
     }
 
     pub(crate) fn tool_input(&mut self, id: &str, tool: &str) {
@@ -192,6 +184,9 @@ impl<'a> Call<'a> {
                 detail: "Pi call completed before start",
             });
         };
+        if !response.usage.is_zero() {
+            self.reported();
+        }
         let duration = nanocode_platform::elapsed(started);
         let mut payload = json!({
             "call_index": self.index,
@@ -200,26 +195,10 @@ impl<'a> Call<'a> {
             "connection_generation": 0,
             "status": response.stop_reason.as_deref().unwrap_or("unknown"),
             "duration_ns": duration.as_nanos(),
+            "time_to_first_event_ns": self.first_event.unwrap_or(duration).as_nanos(),
             "tool_calls": response.content.iter().filter(|item| matches!(item, PiContent::ToolCall { .. })).count(),
+            "usage": response.usage.event_usage(),
         });
-        if let Some(first) = self.first_event {
-            payload["time_to_first_event_ns"] = json!(first.as_nanos());
-        }
-        if let Some(usage) = self
-            .reported_usage
-            .take()
-            .or_else(|| (!response.usage.is_zero()).then(|| response.usage.event_usage()))
-        {
-            if (usage["input_tokens"].is_u64() && usage["output_tokens"].is_u64())
-                || crate::sim::mutated(crate::sim::Mutation::ChatUsageAssumed)
-            {
-                self.reported();
-            }
-            payload["usage"] = usage;
-        }
-        if let Some(tier) = &self.reported_service_tier {
-            payload["reported_service_tier"] = json!(tier);
-        }
         if let Some(reported_model) = response.reported_model.as_deref().filter(|name| {
             !name.trim().is_empty()
                 && !crate::sim::mutated(crate::sim::Mutation::ReportedModelDropped)
@@ -344,10 +323,14 @@ impl<'a> Call<'a> {
         }))
     }
 
-    pub(crate) fn failure(&mut self, mut problem: Problem) -> NanocodeError {
-        self.diagnostic = problem
-            .diagnostic(self.api_key.as_deref())
-            .map(|message| message.chars().take(MAX_DIAGNOSTIC_CHARS).collect());
+    fn failure(&mut self, mut problem: Problem) -> NanocodeError {
+        self.diagnostic = problem.message.take().map(|message| {
+            let message = match self.api_key.as_deref().filter(|key| !key.is_empty()) {
+                Some(key) => message.replace(key, "[REDACTED]"),
+                None => message,
+            };
+            message.chars().take(MAX_DIAGNOSTIC_CHARS).collect()
+        });
         problem.failure(
             self.attempt(),
             nanocode_platform::elapsed(self.request_started),
@@ -362,9 +345,9 @@ impl<'a> Call<'a> {
     ) -> Result<Option<Response>> {
         self.api_key = api_key.map(str::to_owned);
         self.ensure_started();
-        let gated = self.events.attempt_gate().is_some()
-            && !crate::sim::mutated(crate::sim::Mutation::AttemptUngated);
-        if gated && !self.events.before_attempt().await {
+        if !crate::sim::mutated(crate::sim::Mutation::AttemptUngated)
+            && !self.events.before_attempt().await
+        {
             return Err(NanocodeError::InvalidAttemptState {
                 detail: "host did not admit the attempt",
             });
@@ -372,18 +355,13 @@ impl<'a> Call<'a> {
         if let Some(unreported) = self.unreported {
             unreported.fetch_add(1, Ordering::AcqRel);
         }
-        let sent = if gated {
-            sender.send_once(request)
-        } else {
-            sender.send(request)
-        };
-        let Ok(response) = sent.await else {
+        let Ok(response) = sender.send(request).await else {
             self.retry("transport", Problem::new(Cause::Transport))
                 .await?;
             return Ok(None);
         };
         let status = response.status.as_u16();
-        if response.status.is_success() || (!gated && status < 400) {
+        if status < 400 {
             return Ok(Some(response));
         }
         self.reported();
@@ -400,15 +378,6 @@ impl<'a> Call<'a> {
     pub(crate) async fn read_stream(
         &mut self,
         response: Response,
-        consume: impl FnMut(&str, bool, &mut Self) -> std::result::Result<(), Problem>,
-    ) -> Result<bool> {
-        self.read_stream_until(response, None, consume).await
-    }
-
-    pub(crate) async fn read_stream_until(
-        &mut self,
-        response: Response,
-        terminator: Option<&str>,
         mut consume: impl FnMut(&str, bool, &mut Self) -> std::result::Result<(), Problem>,
     ) -> Result<bool> {
         let (_, _, mut body, mut hook) = response.into_parts();
@@ -416,21 +385,10 @@ impl<'a> Call<'a> {
         loop {
             let (frames, trailing) = match body.next().await {
                 Some(Ok(bytes)) => (decoder.push(&bytes), false),
-                Some(Err(_))
-                    if terminator.is_some()
-                        && !crate::sim::mutated(crate::sim::Mutation::ChatResetAsEof) =>
-                {
-                    drop(body);
-                    self.retry_cut().await?;
-                    return Ok(false);
-                }
                 Some(Err(_)) | None => (decoder.finish(), true),
             };
             for frame in frames {
                 frame.observe(&mut hook).await?;
-                if terminator == Some(frame.data().trim()) {
-                    return Ok(true);
-                }
                 self.stream_event();
                 if let Err(problem) = consume(frame.data(), trailing, self) {
                     drop(body);
@@ -469,8 +427,6 @@ impl<'a> Call<'a> {
         self.ordinal = 0;
         self.first_event = None;
         self.upstream_provider = None;
-        self.reported_service_tier = None;
-        self.reported_usage = None;
         self.reasoning_started = false;
         if crate::sim::mutated(crate::sim::Mutation::ReplayTextBlock) {
             self.blocks.clear();

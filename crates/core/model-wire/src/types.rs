@@ -449,13 +449,6 @@ pub fn default_thinking_for_model(model: &str) -> Thinking {
 pub fn has_preservable_reasoning(content: &[PiContent], provider: ProviderKind) -> bool {
     content.iter().any(|block| match (provider, block) {
         (ProviderKind::OpenAi, PiContent::ReasoningItem { item }) => !item.is_null(),
-        (
-            ProviderKind::OpenAi,
-            PiContent::Thinking {
-                thinking,
-                signature: None,
-            },
-        ) => !thinking.is_empty(),
         (ProviderKind::Anthropic, PiContent::Thinking { signature, .. }) => {
             signature.as_deref().is_some_and(|s| !s.is_empty())
         }

@@ -30,7 +30,7 @@ use nanocode_agent_core::{
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         CompactionContent, ContextBudget, LifecycleBackend, StagedToolDescription,
-        SteerReceiptStatus, TurnBoundary, TurnClose,
+        SteerReceiptStatus, TurnClose,
     },
     compaction::{
         AtBoundary, Captured, CompactionCut, CompactionFuture, CompactionInstalled,
@@ -465,17 +465,12 @@ fn reasoning_mode(model: &str, provider: ProviderKind, thinking: Thinking) -> &'
     }
 }
 
-fn run_started_payload(
-    model: &str,
-    provider: ProviderKind,
-    thinking: Thinking,
-    transport: &str,
-) -> Value {
+fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) -> Value {
     json!({
         "model": model,
         "reasoning_mode": reasoning_mode(model, provider, thinking),
         "effort": thinking.as_str(),
-        "transport": transport,
+        "transport": provider.transport_label(),
         "orchestration": FAMILY,
     })
 }
@@ -602,20 +597,6 @@ struct ActiveTurn {
     key: u64,
     cancel: Arc<Signal>,
     progress: TurnProgress,
-    gated: Option<AgentEventPublisher>,
-}
-
-impl ActiveTurn {
-    fn cancel(&self) {
-        if let Some(gate) = self
-            .gated
-            .as_ref()
-            .and_then(AgentEventPublisher::attempt_gate)
-        {
-            gate.invalidate();
-        }
-        self.cancel.fire();
-    }
 }
 
 struct TurnEnd {
@@ -1373,20 +1354,6 @@ impl Inner {
         }
     }
 
-    fn transport_label(&self, provider: ProviderKind) -> &'static str {
-        if provider == ProviderKind::OpenAi
-            && self
-                .config
-                .openai
-                .as_ref()
-                .is_some_and(|endpoint| endpoint.wire == openai::OpenAiWire::ChatCompletions)
-        {
-            "openai_chat_completions_sse"
-        } else {
-            provider.transport_label()
-        }
-    }
-
     fn provider_kind(&self) -> ProviderKind {
         self.provider_for_model(self.model_name())
     }
@@ -1595,9 +1562,6 @@ impl Inner {
         };
         if result.is_err() {
             call.fail(false);
-        }
-        if matches!(result, Err(NanocodeError::InvalidAttemptState { .. })) {
-            return result;
         }
         let cache_retention = request.cache_retention;
         if (cache_retention != CacheRetention::None
@@ -2077,7 +2041,7 @@ impl Inner {
                     json!({
                         "status": "completed",
                         "model": self.model_name(),
-                        "transport": self.transport_label(provider),
+                        "transport": provider.transport_label(),
                         "orchestration": FAMILY,
                         "duration_ns": elapsed_ns,
                         "final_message": result.final_message,
@@ -2108,7 +2072,7 @@ impl Inner {
                         _ => "failed",
                     },
                     "model": self.model_name(),
-                    "transport": self.transport_label(provider),
+                    "transport": provider.transport_label(),
                     "orchestration": FAMILY,
                     "duration_ns": elapsed_ns,
                 });
@@ -2135,7 +2099,10 @@ impl Inner {
         self.mark_ending(None);
         self.write(move |writer| async move {
             let mut outcome = match writer.check_turn().and(outcome) {
-                Ok(end) => writer.finish(end, &events).await,
+                Ok(end) => writer
+                    .finish(end.request_id, end.finished, end.outcome.is_ok())
+                    .await
+                    .and(end.outcome),
                 Err(error) => Err(error),
             };
             if let Some(close) = close
@@ -2217,12 +2184,7 @@ impl Inner {
         emit_event(
             &events,
             AgentEventKind::RunStarted,
-            run_started_payload(
-                self.model_name(),
-                provider,
-                self.thinking(),
-                self.transport_label(provider),
-            ),
+            run_started_payload(self.model_name(), provider, self.thinking()),
         );
 
         if let Some(prompt_content) = prompt_content {
@@ -2283,22 +2245,27 @@ impl Inner {
         let mut batched = false;
         let mut told = crate::sim::mutated(crate::sim::Mutation::TurnUnchecked);
 
-        let completed = |final_message, usage: &PiUsage| TurnResult {
-            request_id: prompt.request_id.clone(),
-            turn_id: Some(turn_id.clone()),
-            final_message,
-            usage: Some(usage.to_turn_usage(None)),
-            boundary: None,
-        };
         let outcome = 'turn: loop {
             if resuming_turn && let Some(text) = resumed_completed_text {
-                break Ok(completed(text, &total_usage));
+                break Ok(TurnResult {
+                    request_id: prompt.request_id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    final_message: text,
+                    usage: Some(total_usage.to_turn_usage(None)),
+                    boundary: None,
+                });
             }
             if cancel.is_fired() || self.life() != OPEN {
                 break Err(NanocodeError::TurnCancelled);
             }
             if std::mem::take(&mut batched) && self.ending_after_tools() {
-                break Ok(completed(String::new(), &total_usage));
+                break Ok(TurnResult {
+                    request_id: prompt.request_id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    final_message: String::new(),
+                    usage: Some(total_usage.to_turn_usage(None)),
+                    boundary: None,
+                });
             }
             if let Some(reason) = continuation.take() {
                 if output_limits > MAX_OUTPUT_CONTINUATIONS {
@@ -2485,15 +2452,6 @@ impl Inner {
                     round.accepted();
                     resp
                 }
-                Err(NanocodeError::InvalidAttemptState { .. })
-                    if events.attempt_gate().is_some_and(|gate| gate.interrupted())
-                        || cancel.is_fired() =>
-                {
-                    break Err(NanocodeError::TurnCancelled);
-                }
-                Err(NanocodeError::InvalidAttemptState { .. }) if events.attempt_finished() => {
-                    break Ok(completed(String::new(), &total_usage));
-                }
                 Err(error) => {
                     if auto_compact
                         && ProviderFailure::get(&error).is_some_and(ProviderFailure::overflow)
@@ -2643,7 +2601,14 @@ impl Inner {
                 } else if !ending && text.trim().is_empty() {
                     break Err(NanocodeError::InvalidRequest(EMPTY_RESPONSE.into()));
                 }
-                break Ok(completed(text, &total_usage));
+                let turn_usage = total_usage.to_turn_usage(None);
+                break Ok(TurnResult {
+                    request_id: prompt.request_id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    final_message: text,
+                    usage: Some(turn_usage),
+                    boundary: None,
+                });
             }
 
             output_limits = 0;
@@ -3144,7 +3109,7 @@ impl Inner {
             if prompt.cancel_on_admission {
                 let events = prompt.events;
                 let model = self.model_name().to_owned();
-                let transport = self.transport_label(self.provider_kind());
+                let transport = self.provider_kind().transport_label();
                 return Ok((
                     BackendTurn {
                         request_id: prompt.request_id,
@@ -3186,7 +3151,6 @@ impl Inner {
             key: prompt.key.0,
             cancel: Arc::clone(&cancel),
             progress: TurnProgress::Running,
-            gated: prompt.events.attempt_gate().map(|_| prompt.events.clone()),
         };
         let request_id = prompt.request_id.clone();
         let fut = async move {
@@ -3380,10 +3344,6 @@ impl LifecycleBackend for Driver {
         caps
     }
 
-    fn supports_attempt_gate(&self) -> bool {
-        true
-    }
-
     fn persistence(&self) -> Option<Persistence> {
         self.inner
             .config
@@ -3549,7 +3509,7 @@ impl LifecycleBackend for Driver {
             if let Some(active) = (*inner.active.get()).as_ref()
                 && active.key == key.0
             {
-                active.cancel();
+                active.cancel.fire();
             }
             Ok(())
         })
@@ -3559,7 +3519,7 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             if let Some(active) = (*inner.active.get()).as_ref() {
-                active.cancel();
+                active.cancel.fire();
             }
             Ok(())
         })
@@ -3700,7 +3660,7 @@ impl LifecycleBackend for Driver {
                 inner.compactor.close()
             };
             if let Some(active) = (*inner.active.get()).as_ref() {
-                active.cancel();
+                active.cancel.fire();
             }
             if let Some(ticket) = ticket {
                 if crate::sim::mutated(crate::sim::Mutation::ShutdownHoldsWriter) {
@@ -4050,8 +4010,7 @@ mod tests {
         ];
         for (model, provider, expected_mode) in models {
             for (thinking, expected_effort) in levels {
-                let payload =
-                    run_started_payload(model, provider, thinking, provider.transport_label());
+                let payload = run_started_payload(model, provider, thinking);
                 assert_eq!(payload["model"], model);
                 assert_eq!(payload["effort"], expected_effort);
                 assert_eq!(payload["reasoning_mode"], expected_mode);

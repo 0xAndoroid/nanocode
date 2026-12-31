@@ -288,7 +288,8 @@ fn openai_endpoint() -> OpenAiEndpoint {
         base_url: "https://api.openai.com/v1".to_owned(),
         api_key: Some("sim-key".to_owned()),
         subscription: false,
-        ..Default::default()
+        model_prefix: None,
+        provider_routing: None,
     }
 }
 
@@ -1984,7 +1985,8 @@ fn check_upstream_pi_defaults_and_wire(
         base_url: "https://chatgpt.com/backend-api/codex".to_owned(),
         api_key: Some("tok".to_owned()),
         subscription: true,
-        ..Default::default()
+        model_prefix: None,
+        provider_routing: None,
     };
     let tool_msgs = vec![
         PiMessage::user_text("run tool"),
