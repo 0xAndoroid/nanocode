@@ -87,6 +87,7 @@ pub enum HostInterruptMutation {
     PersistenceNudgeIgnoresPolicy,
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
+    FirstRetryPatientFloor,
     GenerationEofRetried,
     GenerationEofBeforeSelection,
     AntigravityFactsJournalOnStore,
@@ -107,7 +108,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -116,6 +117,7 @@ impl HostInterruptMutation {
         Self::PersistenceNudgeIgnoresPolicy,
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
+        Self::FirstRetryPatientFloor,
         Self::GenerationEofRetried,
         Self::GenerationEofBeforeSelection,
         Self::AntigravityFactsJournalOnStore,
@@ -146,6 +148,7 @@ impl HostInterruptMutation {
             Self::PersistenceNudgeIgnoresPolicy => "persistence_nudge_ignores_policy",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
+            Self::FirstRetryPatientFloor => "first_retry_patient_floor",
             Self::GenerationEofRetried => "generation_eof_retried",
             Self::GenerationEofBeforeSelection => "generation_eof_before_selection",
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
@@ -210,6 +213,7 @@ impl HostInterruptMutation {
         });
         client::sim::mutate(match self {
             Self::TurnRateLimitUnclassified => client::sim::Mutation::TurnRateLimitUnclassified,
+            Self::FirstRetryPatientFloor => client::sim::Mutation::FirstRetryPatientFloor,
             Self::GenerationEofRetried => client::sim::Mutation::GenerationEofRetried,
             Self::GenerationEofBeforeSelection => {
                 client::sim::Mutation::GenerationEofBeforeSelection
@@ -1181,6 +1185,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
         };
     }
     if let Err(error) = retry::verify(seed) {
+        wrong.push(error);
+    }
+    if matches!(
+        mutation,
+        HostInterruptMutation::None | HostInterruptMutation::FirstRetryPatientFloor
+    ) && let Err(error) = retry::verify_first_retry(seed)
+    {
         wrong.push(error);
     }
     let cases = BACKENDS

@@ -499,6 +499,9 @@ impl ResponsesAttempt {
     }
 
     pub(crate) fn patient_delay(&self, delay: Duration) -> Duration {
+        if self.attempt == 1 && !crate::sim::mutated(crate::sim::Mutation::FirstRetryPatientFloor) {
+            return delay;
+        }
         retry::patient_delay(
             delay,
             self.first_attempt_at.elapsed(),
