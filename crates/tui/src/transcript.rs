@@ -1685,15 +1685,6 @@ impl RenderContext<'_> {
         let theme = self.theme;
         match kind {
             CellKind::User(text) => {
-                let body = plain(
-                    &escape_terminal_controls(text),
-                    self.width.saturating_sub(2),
-                    Style::default()
-                        .fg(theme.text())
-                        .add_modifier(Modifier::BOLD),
-                    true,
-                    &Part::Text,
-                );
                 let (first, rest) = marker(
                     theme,
                     Span::styled(
@@ -1703,7 +1694,23 @@ impl RenderContext<'_> {
                             .add_modifier(Modifier::BOLD),
                     ),
                 );
-                out.prefixed(body, first, rest);
+                if theme.user_markdown() {
+                    self.chat(text, out, &first, &rest, |mut line| {
+                        line.style = line.style.add_modifier(Modifier::BOLD);
+                        line
+                    });
+                } else {
+                    let body = plain(
+                        &escape_terminal_controls(text),
+                        self.width.saturating_sub(2),
+                        Style::default()
+                            .fg(theme.text())
+                            .add_modifier(Modifier::BOLD),
+                        true,
+                        &Part::Text,
+                    );
+                    out.prefixed(body, first, rest);
+                }
             }
             CellKind::Said(said) => self.said(said, out),
             CellKind::Assistant(_) | CellKind::Btw { .. } => {}
@@ -1792,8 +1799,7 @@ impl RenderContext<'_> {
             .band
             .then(|| Style::default().bg(self.theme.code_background()));
         let width = usize::from(self.width);
-        let row = |line: Line<'static>| {
-            let mut line = prefixed(line, bar.clone());
+        let fill = |mut line: Line<'static>| {
             if let Some(band) = band {
                 let fill = width.saturating_sub(line.width());
                 line.spans.push(Span::raw(" ".repeat(fill)));
@@ -1801,6 +1807,7 @@ impl RenderContext<'_> {
             }
             line
         };
+        let row = |line| fill(prefixed(line, bar.clone()));
         // A message that continues a group joins it across the blank row between them.
         if said.header.is_none()
             && let Some(gap) = out.lines.last_mut()
@@ -1816,17 +1823,31 @@ impl RenderContext<'_> {
                 out.push(row(line), whole(Part::Question));
             }
         }
-        let mut layout = markdown::render_chat(&said.text, inner, self.theme);
+        self.chat(&said.text, out, &bar, &bar, fill);
+    }
+
+    fn chat(
+        &self,
+        text: &str,
+        out: &mut Output,
+        first: &Span<'static>,
+        rest: &Span<'static>,
+        finish: impl Fn(Line<'static>) -> Line<'static>,
+    ) {
+        let mut layout = markdown::render_chat(text, self.width.saturating_sub(2), self.theme);
         let links = std::mem::take(&mut layout.links);
-        for ((line, source), mut links) in rendered(layout, &Part::Text)
+        for (index, ((line, source), mut links)) in rendered(layout, &Part::Text)
             .into_iter()
             .zip(links.into_iter().chain(std::iter::repeat_with(Vec::new)))
+            .enumerate()
         {
+            let prefix = if index == 0 { first } else { rest };
+            let indent = symbol_width(&prefix.content);
             for link in &mut links {
-                link.start = link.start.saturating_add(2);
-                link.end = link.end.saturating_add(2);
+                link.start = link.start.saturating_add(indent);
+                link.end = link.end.saturating_add(indent);
             }
-            out.push_linked(row(line), source, links);
+            out.push_linked(finish(prefixed(line, prefix.clone())), source, links);
         }
     }
 

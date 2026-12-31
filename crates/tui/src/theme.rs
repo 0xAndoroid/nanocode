@@ -26,6 +26,7 @@ pub struct Theme {
     turn_stats: bool,
     placeholder: bool,
     traces: bool,
+    user_markdown: bool,
     #[serde(skip)]
     system_scheme: ColorScheme,
 }
@@ -63,6 +64,7 @@ struct ThemeFields {
     turn_stats: Option<bool>,
     placeholder: Option<bool>,
     traces: Option<bool>,
+    user_markdown: Option<bool>,
     #[serde(flatten)]
     shared: PaletteFields,
 }
@@ -105,6 +107,7 @@ impl Default for Theme {
             turn_stats: true,
             placeholder: true,
             traces: true,
+            user_markdown: true,
             system_scheme: ColorScheme::Dark,
         }
     }
@@ -141,6 +144,10 @@ impl Theme {
 
     pub const fn traces(&self) -> bool {
         self.traces
+    }
+
+    pub const fn user_markdown(&self) -> bool {
+        self.user_markdown
     }
 
     pub const fn text(&self) -> Color {
@@ -318,6 +325,7 @@ impl<'de> Deserialize<'de> for Theme {
             turn_stats: fields.turn_stats.unwrap_or(true),
             placeholder: fields.placeholder.unwrap_or(true),
             traces: fields.traces.unwrap_or(true),
+            user_markdown: fields.user_markdown.unwrap_or(true),
             system_scheme: ColorScheme::Dark,
         })
     }
