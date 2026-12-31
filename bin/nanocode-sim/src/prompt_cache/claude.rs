@@ -10,8 +10,10 @@ use std::{
 };
 
 use nanocode::{
-    Agent, Claude, ClaudeClient, ClaudeHarness, DurableAgentExt, ForkRequest, HarnessFamily,
-    ModelSelection, Nanocode, PromptRequest, SessionCheckpoint, Thinking,
+    Agent, AgentEvents, Claude, ClaudeClient, ClaudeHarness, DurableAgentExt, ForkRequest,
+    HarnessFamily, ModelSelection, Nanocode, NanocodeError, PromptRequest, SessionCheckpoint,
+    Thinking,
+    agent::events::AgentEventKind,
     claude::{
         ClaudeHookFuture, ClaudeLifecycleEvent, ClaudeLifecycleInvocation, ClaudeLifecycleOutcome,
         ClaudeToolDecision, ClaudeToolHooks, ClaudeToolInvocation, ClaudeToolReply, ClaudeTools,
@@ -27,7 +29,7 @@ use nanocode_gatelog::{
     AtRisk, Codec, GateStore, MemoryGates, ThinkingRetention as GateThinkingRetention,
 };
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Tools, Window};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Signal};
 use nanocode_tool_host::{
     effects::{EffectClass, Recovered},
     embedded::HostFuture,
@@ -2567,117 +2569,9 @@ fn check_compaction_keeps_steer(
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
-    let clock = Clock::new();
     let steer = format!("STEERMARK keep the second ledger {seed}");
-
-    let wires = run_sync(seed, "claude_compaction_steer", &clock, {
-        let clock = Arc::clone(&clock);
-        let steer = steer.clone();
-        async move {
-            let calls = Arc::new(AtomicU64::new(0));
-            let transport = MockTransport::dynamic(&clock, move |idx, req| {
-                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                if parsed.get("compaction").is_some() {
-                    return ScriptedReply::Sse {
-                        status: 400,
-                        body: json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "compaction parameter is not supported"
-                            }
-                        })
-                        .to_string(),
-                    };
-                }
-                match calls.fetch_add(1, Ordering::AcqRel) {
-                    0 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_tool_use(
-                            "msg_cs_1",
-                            MODEL_OPUS,
-                            None,
-                            "toolu_cs_hold",
-                            "hold",
-                            &json!({}),
-                        )
-                        .replace("\"input_tokens\":180", "\"input_tokens\":18500"),
-                    },
-                    1 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(
-                            "msg_cs_compact",
-                            MODEL_OPUS,
-                            "<summary>compacted history</summary>",
-                            18_600,
-                            40,
-                        ),
-                    },
-                    _ => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(&format!("msg_cs_{idx}"), MODEL_OPUS, "cs_ok", 600, 20),
-                    },
-                }
-            });
-
-            let entered = Arc::new(nanocode_sync::Signal::new());
-            let release = Arc::new(nanocode_sync::Signal::new());
-            let def = ToolDefinition {
-                name: "hold".into(),
-                description: "waits until released".into(),
-                input_schema: json!({ "type": "object" }).into(),
-                strict: None,
-                defer_loading: false,
-                cache_control: None,
-            };
-            let (agent, _events) = Claude::builder(
-                sim_client(Arc::clone(&transport), "http://claude.sim")?,
-                MODEL_OPUS,
-            )
-            .context_window_tokens(20_000)
-            .auto_compact_window_tokens(10_000)
-            .tools_factory({
-                let entered = Arc::clone(&entered);
-                let release = Arc::clone(&release);
-                move |_| {
-                    let entered = Arc::clone(&entered);
-                    let release = Arc::clone(&release);
-                    Ok(ClaudeTools::new().tool_with_context(
-                        def.clone(),
-                        move |_input: Value, _inv| {
-                            let entered = Arc::clone(&entered);
-                            let release = Arc::clone(&release);
-                            async move {
-                                entered.fire();
-                                release.wait().await;
-                                Ok(ClaudeToolReply::success(ToolResultContent::Text(
-                                    "held".to_owned(),
-                                )))
-                            }
-                        },
-                    ))
-                }
-            })
-            .build()
-            .map_err(|err| format!("build compaction steer agent: {err}"))?;
-
-            let turn = agent
-                .prompt(PromptRequest::new(format!("cs1-{seed}")))
-                .await
-                .map_err(|err| format!("prompt submit failed: {err}"))?;
-            entered.wait().await;
-            turn.control()
-                .steer(steer.as_str())
-                .await
-                .map_err(|err| format!("steer during hold: {err}"))?;
-            release.fire();
-            turn.result()
-                .await
-                .map_err(|err| format!("prompt turn failed: {err}"))?;
-
-            Ok(transport.captured())
-        }
-    })?;
+    compaction_steer_wires(seed, &steer, true)?;
+    let wires = compaction_steer_wires(seed, &steer, false)?;
 
     let parsed: Vec<Value> = wires
         .iter()
@@ -2709,6 +2603,176 @@ fn check_compaction_keeps_steer(
     stats.claude_checks += 1;
     stats.compactions += 1;
     Ok(())
+}
+
+fn compaction_steer_wires(
+    seed: u64,
+    steer: &str,
+    cancel: bool,
+) -> Result<Vec<CapturedRequest>, String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_compaction_steer", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let compacting = cancel.then(|| Arc::new(Signal::new()));
+            let transport = compaction_steer_transport(&clock, compacting.clone());
+            let entered = Arc::new(Signal::new());
+            let release = Arc::new(Signal::new());
+            let (agent, events) = compaction_steer_agent(
+                Arc::clone(&transport),
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            )?;
+            let turn = agent
+                .prompt(PromptRequest::new(format!("cs1-{seed}")))
+                .await
+                .map_err(|err| format!("prompt submit failed: {err}"))?;
+            entered.wait().await;
+            turn.control()
+                .steer(steer)
+                .await
+                .map_err(|err| format!("steer during hold: {err}"))?;
+            release.fire();
+            if let Some(compacting) = compacting {
+                compacting.wait().await;
+                turn.control()
+                    .cancel()
+                    .await
+                    .map_err(|err| format!("cancel compaction: {err}"))?;
+                let ended = turn.result().await;
+                if !matches!(ended, Err(NanocodeError::TurnCancelled)) {
+                    return Err(format!("cancelled compaction ended with {ended:?}"));
+                }
+            } else {
+                turn.result()
+                    .await
+                    .map_err(|err| format!("prompt turn failed: {err}"))?;
+            }
+            check_compaction_steer_events(events, cancel)?;
+            Ok(transport.captured())
+        }
+    })
+}
+
+fn check_compaction_steer_events(mut events: AgentEvents, cancelled: bool) -> Result<(), String> {
+    use AgentEventKind::{
+        ModelCompactionCompleted, ModelCompactionFailed, ModelCompactionStarted, RunSteered,
+    };
+
+    let expected: &[AgentEventKind] = if cancelled {
+        &[ModelCompactionStarted, ModelCompactionFailed]
+    } else {
+        &[ModelCompactionStarted, ModelCompactionCompleted, RunSteered]
+    };
+    let mut observed = Vec::new();
+    while let Some(event) = events.try_recv() {
+        if matches!(
+            event.kind,
+            ModelCompactionStarted | ModelCompactionCompleted | ModelCompactionFailed | RunSteered
+        ) {
+            observed.push(event.kind);
+        }
+    }
+    if observed != expected {
+        return Err(format!(
+            "claude_compaction_acknowledges_steer_early: expected {expected:?}, got {observed:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn compaction_steer_transport(
+    clock: &Arc<Clock>,
+    compacting: Option<Arc<Signal>>,
+) -> Arc<MockTransport> {
+    let calls = AtomicU64::new(0);
+    MockTransport::dynamic(clock, move |idx, req| {
+        if let Some(compacting) = &compacting
+            && idx > 0
+        {
+            compacting.fire();
+            return ScriptedReply::Hang;
+        }
+        let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        if parsed.get("compaction").is_some() {
+            return ScriptedReply::Sse {
+                status: 400,
+                body: json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "compaction parameter is not supported"
+                    }
+                })
+                .to_string(),
+            };
+        }
+        match calls.fetch_add(1, Ordering::AcqRel) {
+            0 => ScriptedReply::Sse {
+                status: 200,
+                body: sse_tool_use(
+                    "msg_cs_1",
+                    MODEL_OPUS,
+                    None,
+                    "toolu_cs_hold",
+                    "hold",
+                    &json!({}),
+                )
+                .replace("\"input_tokens\":180", "\"input_tokens\":18500"),
+            },
+            1 => ScriptedReply::Sse {
+                status: 200,
+                body: sse_text(
+                    "msg_cs_compact",
+                    MODEL_OPUS,
+                    "<summary>compacted history</summary>",
+                    18_600,
+                    40,
+                ),
+            },
+            _ => ScriptedReply::Sse {
+                status: 200,
+                body: sse_text(&format!("msg_cs_{idx}"), MODEL_OPUS, "cs_ok", 600, 20),
+            },
+        }
+    })
+}
+
+fn compaction_steer_agent(
+    transport: Arc<MockTransport>,
+    entered: Arc<Signal>,
+    release: Arc<Signal>,
+) -> Result<(Agent, AgentEvents), String> {
+    let def = ToolDefinition {
+        name: "hold".into(),
+        description: "waits until released".into(),
+        input_schema: json!({ "type": "object" }).into(),
+        strict: None,
+        defer_loading: false,
+        cache_control: None,
+    };
+    Claude::builder(sim_client(transport, "http://claude.sim")?, MODEL_OPUS)
+        .context_window_tokens(20_000)
+        .auto_compact_window_tokens(10_000)
+        .tools_factory(move |_| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Ok(
+                ClaudeTools::new().tool_with_context(def.clone(), move |_input: Value, _inv| {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        entered.fire();
+                        release.wait().await;
+                        Ok(ClaudeToolReply::success(ToolResultContent::Text(
+                            "held".to_owned(),
+                        )))
+                    }
+                }),
+            )
+        })
+        .build()
+        .map_err(|err| format!("build compaction steer agent: {err}"))
 }
 
 // 14. claude_compaction_rewrites_cached_media (CompactionRewritesCachedMedia)

@@ -127,8 +127,9 @@ pub(super) fn run_rounds<'a>(
                 && !crate::sim::mutated(crate::sim::Mutation::CompactionSkippedOnResume)
                 && state.compaction_started(&cursor, index).await?;
             let compact_due = compaction_ready && (!replaying_boundary || recovering_compaction);
-            let unsent_from = pending.len();
-            if !recovering_compaction
+            let steer_early =
+                crate::sim::mutated(crate::sim::Mutation::CompactionAcknowledgesSteerEarly);
+            if (!compact_due || (steer_early && !recovering_compaction))
                 && state
                     .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
                     .await?
@@ -144,11 +145,6 @@ pub(super) fn run_rounds<'a>(
                 return Err(NanocodeError::TurnCancelled);
             }
             if compact_due {
-                let steered = if crate::sim::mutated(crate::sim::Mutation::CompactionDropsSteer) {
-                    Vec::new()
-                } else {
-                    pending[unsent_from..].to_vec()
-                };
                 state.flush_journal(journal).await?;
                 add_usage(
                     usage,
@@ -164,11 +160,12 @@ pub(super) fn run_rounds<'a>(
                 );
                 state.load_all(&[&conversation.messages]).await?;
                 pending = conversation.packed_messages();
-                pending.extend(steered);
-                if recovering_compaction {
-                    state
-                        .consume_steering(request, &mut cursor, &mut pending, false)
-                        .await?;
+                let steer_start = pending.len();
+                state
+                    .consume_steering(request, &mut cursor, &mut pending, false)
+                    .await?;
+                if crate::sim::mutated(crate::sim::Mutation::CompactionDropsSteer) {
+                    pending.vec_mut().truncate(steer_start);
                 }
                 pending.extend(state.tool_changes(&pending));
                 previous_message_id = conversation.previous_message_id.clone();

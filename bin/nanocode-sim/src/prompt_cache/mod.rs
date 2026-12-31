@@ -45,6 +45,7 @@ pub enum PromptCacheMutation {
     ClaudeSystemNoteStopsAtEffortUpdate,
     ClaudeAppendedSystemNoteStopsAtEffortUpdate,
     ClaudeCompactionDropsSteer,
+    ClaudeCompactionAcknowledgesSteerEarly,
     ClaudeCompactionRewritesCachedMedia,
     ClaudeCompactionDropsInstructions,
     ClaudePostCompactContextDropped,
@@ -140,6 +141,7 @@ impl PromptCacheMutation {
         Self::ClaudeSystemNoteStopsAtEffortUpdate,
         Self::ClaudeAppendedSystemNoteStopsAtEffortUpdate,
         Self::ClaudeCompactionDropsSteer,
+        Self::ClaudeCompactionAcknowledgesSteerEarly,
         Self::ClaudeCompactionRewritesCachedMedia,
         Self::ClaudeCompactionDropsInstructions,
         Self::ClaudePostCompactContextDropped,
@@ -251,6 +253,9 @@ impl PromptCacheMutation {
                 "claude_appended_system_note_stops_at_effort_update"
             }
             Self::ClaudeCompactionDropsSteer => "claude_compaction_drops_steer",
+            Self::ClaudeCompactionAcknowledgesSteerEarly => {
+                "claude_compaction_acknowledges_steer_early"
+            }
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
             Self::ClaudeCompactionDropsInstructions => "claude_compaction_drops_instructions",
             Self::ClaudePostCompactContextDropped => "claude_post_compact_context_dropped",
@@ -448,6 +453,11 @@ impl PromptCacheMutation {
             Self::ClaudeOpenAiForkChangesCacheKey => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::OpenAiForkChangesCacheKey,
+                );
+            }
+            Self::ClaudeCompactionAcknowledgesSteerEarly => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionAcknowledgesSteerEarly,
                 );
             }
             Self::ClaudeCompactionDropsSteer => {

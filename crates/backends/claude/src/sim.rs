@@ -118,6 +118,7 @@ pub enum Mutation {
     SubscriptionDropsDefaultOneHourCache,
     HostReadPdfDropped,
     CompactionDropsSteer,
+    CompactionAcknowledgesSteerEarly,
     ArchivalImageRefused,
     SeededHistoryRefused,
     HeadlessHandHoldIgnoresSteer,
