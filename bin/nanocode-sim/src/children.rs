@@ -39,6 +39,7 @@ const CANCEL_HOLD_POLL: Duration = Duration::from_millis(50);
 pub const KILL_AFTER_MS_MAX: u64 = 10_000;
 const QUEUED_SPAWNS_PPM: u64 = 500_000;
 const VOLATILE_PPM: u64 = 250_000;
+const REATTACH_PPM: u64 = 500_000;
 const SPAWN_PPM: u64 = 500_000;
 const MESSAGE_PPM: u64 = 500_000;
 const MESSAGE_PEERS: usize = 2;
@@ -75,6 +76,8 @@ pub enum ChildMutation {
     RemoteCallsUnread,
     CutRerun,
     CutUnlogged,
+    ReattachAlways,
+    ReattachIgnored,
 }
 
 impl ChildMutation {
@@ -105,6 +108,8 @@ impl ChildMutation {
             "child-remote-calls-unread" => Some(Self::RemoteCallsUnread),
             "child-cut-rerun" => Some(Self::CutRerun),
             "child-cut-unlogged" => Some(Self::CutUnlogged),
+            "child-reattach-always" => Some(Self::ReattachAlways),
+            "child-reattach-ignored" => Some(Self::ReattachIgnored),
             _ => None,
         }
     }
@@ -137,10 +142,12 @@ impl ChildMutation {
             Self::RemoteCallsUnread => "child-remote-calls-unread",
             Self::CutRerun => "child-cut-rerun",
             Self::CutUnlogged => "child-cut-unlogged",
+            Self::ReattachAlways => "child-reattach-always",
+            Self::ReattachIgnored => "child-reattach-ignored",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-cut-rerun|child-cut-unlogged|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|child-usage-dropped|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-cut-rerun|child-cut-unlogged|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-reattach-always|child-reattach-ignored|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|child-usage-dropped|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]
@@ -299,6 +306,8 @@ struct Disk {
     accepted: Vec<(String, String)>,
     forced: ForcedCancel,
     cut: BTreeSet<(Arc<str>, String)>,
+    kept: BTreeSet<(Arc<str>, String)>,
+    reattached: BTreeSet<(Arc<str>, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -356,18 +365,42 @@ impl ChildDisk {
         result
     }
 
-    fn cut_running(&self, world: &World) {
+    fn cut_running(&self, seed: u64, epoch: u64, world: &World) {
         self.with(|disk| {
             for (session, child) in &mut disk.children {
-                let Some(running) = child.running.take() else {
+                let Some(running) = child.running.clone() else {
                     continue;
                 };
-                let request = child.aliases.remove(&running).unwrap_or_else(|| running.clone());
+                let task = format!("subagent-task:{session}");
+                if running == task
+                    && child.plan.get(child.cursor).is_some()
+                    && !world.receipted(&child.label)
+                    && Rng::derive(seed, &format!("reattach:{epoch}:{session}:{running}"))
+                        .chance(REATTACH_PPM)
+                {
+                    let key = (Arc::clone(session), running.clone());
+                    disk.reattached.remove(&key);
+                    disk.kept.insert(key);
+                    world.trace(&format!(
+                        "child {session} keeps turn {running} across its parent restart"
+                    ));
+                    continue;
+                }
+                child.running.take();
+                let request = child
+                    .aliases
+                    .remove(&running)
+                    .unwrap_or_else(|| running.clone());
                 let mut cut = vec![running, request];
                 cut.extend(child.queued.drain(..));
                 child.inputs.retain(|input| !cut.contains(&input.request));
-                world.trace(&format!("child {session} loses turns {cut:?} with its parent"));
+                world.trace(&format!(
+                    "child {session} loses turns {cut:?} with its parent"
+                ));
                 for request in cut {
+                    let key = (Arc::clone(session), request.clone());
+                    disk.kept.remove(&key);
+                    disk.reattached.remove(&key);
                     disk.cut.insert((Arc::clone(session), request));
                 }
             }
@@ -499,7 +532,7 @@ impl SimChildren {
             _ => nanocode::router_sim::Mutation::None,
         });
         if faults.volatile && epoch > 0 {
-            disk.cut_running(&world);
+            disk.cut_running(seed, epoch, &world);
         }
         Arc::new(Self {
             seed,
@@ -809,6 +842,22 @@ impl SimChildren {
 
     pub fn forced_cancel(&self) -> ForcedCancel {
         self.disk.with(|disk| disk.forced.clone())
+    }
+
+    pub fn unreattached_kept(&self) -> Vec<String> {
+        self.disk.with(|disk| {
+            disk.kept
+                .iter()
+                .filter(|key| !disk.reattached.contains(*key))
+                .filter_map(|(session, request)| {
+                    let child = disk.children.get(session)?;
+                    Some(format!(
+                        "remote_kept_not_reattached: remote child {session} ({}) turn {request} was reattachable and was never reattached",
+                        child.label
+                    ))
+                })
+                .collect()
+        })
     }
 
     async fn turns(self: Arc<Self>, session: Arc<str>) {
@@ -1258,6 +1307,25 @@ impl ChildHost for Host {
         self.0.faults.volatile
     }
 
+    fn can_reattach(
+        &self,
+        session_id: Arc<str>,
+        request_id: String,
+    ) -> BackendFuture<nanocode::backend::Result<bool>> {
+        let children = Arc::clone(&self.0);
+        Box::pin(async move {
+            let held = children.disk.with(|disk| {
+                disk.children.get(&session_id).is_some_and(|child| {
+                    child.input(&request_id).is_some() || child.notice(&request_id).is_some()
+                })
+            });
+            children.world.trace(&format!(
+                "child {session_id} can_reattach {request_id} -> {held}"
+            ));
+            Ok(held)
+        })
+    }
+
     fn cancel(
         &self,
         session_id: Arc<str>,
@@ -1412,6 +1480,11 @@ impl ChildHost for Host {
                 )));
             }
             let revision = prompt.instruction_revision();
+            children.disk.with(|disk| {
+                if disk.kept.contains(&key) {
+                    disk.reattached.insert(key.clone());
+                }
+            });
             let reply = children.turn(&session_id, &request_id, &text, revision);
             if fate == Fate::Duplicated {
                 children.turn(&session_id, &request_id, &text, revision);

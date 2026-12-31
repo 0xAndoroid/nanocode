@@ -70,10 +70,12 @@ pub enum Mutation {
     SubagentIdBeforePreamble,
     PlainFinalMessageRejected,
     FactsUsageDropped,
+    FactsReattachAlways,
+    FactsReattachIgnored,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 69] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -141,6 +143,8 @@ impl Mutation {
         Self::SubagentIdBeforePreamble,
         Self::PlainFinalMessageRejected,
         Self::FactsUsageDropped,
+        Self::FactsReattachAlways,
+        Self::FactsReattachIgnored,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -212,6 +216,8 @@ impl Mutation {
             Self::SubagentIdBeforePreamble => "subagents_id_before_preamble",
             Self::PlainFinalMessageRejected => "subagents_plain_final_message_rejected",
             Self::FactsUsageDropped => "subagents_facts_usage_dropped",
+            Self::FactsReattachAlways => "subagents_facts_reattach_always",
+            Self::FactsReattachIgnored => "subagents_facts_reattach_ignored",
         }
     }
 }

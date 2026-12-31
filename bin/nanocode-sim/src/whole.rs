@@ -1031,7 +1031,12 @@ async fn held(world: &World, prefix: &str) {
     }
 }
 
-async fn settled(runtime: &Nanocode, shape: &Shape, world: &World) -> Result<(), String> {
+async fn settled(
+    runtime: &Nanocode,
+    shape: &Shape,
+    world: &World,
+    children: Option<&Arc<SimChildren>>,
+) -> Result<(), String> {
     let Some(control) = runtime.subagents() else {
         return Ok(());
     };
@@ -1074,6 +1079,14 @@ async fn settled(runtime: &Nanocode, shape: &Shape, world: &World) -> Result<(),
                     entry.agent_id, entry.status
                 ));
             }
+        }
+    }
+    if shape.stop == Stop::Never
+        && shape.cancel_turn.is_none()
+        && let Some(children) = children
+    {
+        for wrong in children.unreattached_kept() {
+            world.wrong(wrong);
         }
     }
     Ok(())
@@ -1282,7 +1295,7 @@ async fn epoch(
     let agents = agents?;
     stopped?;
     settle(&runtime, &store, shape, world).await?;
-    settled(&runtime, shape, world).await?;
+    settled(&runtime, shape, world, children.as_ref()).await?;
     if shape.stop == Stop::Never && shape.cancel_turn.is_none() && *pending.get() {
         world.wrong("the restored root never made the call its mapped root image made".to_owned());
     }
@@ -1398,6 +1411,12 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     }
     if options.child_mutation == ChildMutation::CutUnlogged {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsCutUnlogged);
+    }
+    if options.child_mutation == ChildMutation::ReattachAlways {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsReattachAlways);
+    }
+    if options.child_mutation == ChildMutation::ReattachIgnored {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsReattachIgnored);
     }
     let shape = Shape::of(seed, options);
     if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {

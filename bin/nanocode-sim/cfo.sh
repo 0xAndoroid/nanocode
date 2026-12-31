@@ -197,6 +197,8 @@ default_table='
 1 canary_child_drop_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-drop-unlogged
 1 canary_child_cut_rerun canary:400 --scenario runtime --store log --children remote --mutation child-cut-rerun
 1 canary_child_cut_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-cut-unlogged
+1 canary_child_reattach_always canary:400 --scenario runtime --store log --children remote --mutation child-reattach-always
+1 canary_child_reattach_ignored canary:400 --scenario runtime --store log --children remote --mutation child-reattach-ignored
 1 canary_child_last_output_dropped canary:1024 --scenario runtime --store log --children remote --mutation child-last-output-dropped
 # child-settles-lazily: OneLog-only: turned off settle_durably, which only the OneLog and OneLog thread-scope stores have; remote children run on the gate log since a25c776b1.
 4 workspace_host pass --scenario workspace_host
