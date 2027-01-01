@@ -1044,6 +1044,7 @@ default_table='
 1 canary_wire_parity_claude_refused_pdf canary:4 --scenario wire_parity --mutation claude_refused_pdf_recovery_skipped
 1 canary_wire_parity_antigravity_refused_pdf canary:4 --scenario wire_parity --mutation antigravity_refused_pdf_recovery_skipped
 1 canary_wire_parity_antigravity_finish_recovery canary:4 --scenario wire_parity --mutation antigravity_finish_recovery_skipped
+1 canary_wire_parity_antigravity_output_limit_retry canary:4 --scenario wire_parity --mutation antigravity_output_limit_retry_uses_continuation
 1 canary_wire_parity_subagent_inherits_fast_mode canary:8 --scenario wire_parity --mutation subagent_inherits_fast_mode
 1 canary_wire_parity_subagent_inherits_one_hour_cache canary:8 --scenario wire_parity --mutation subagent_inherits_one_hour_cache
 1 canary_wire_parity_custom_endpoint_path_doubled canary:4 --scenario wire_parity --mutation custom_endpoint_path_doubled

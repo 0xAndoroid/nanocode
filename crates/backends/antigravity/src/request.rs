@@ -89,8 +89,13 @@ fn vertex_label_value(raw: &str) -> String {
 }
 
 impl Request<'_> {
-    pub fn body(&self) -> ContentsBody {
-        ContentsBody::new(Arc::clone(&self.contents), self.extra.cloned(), self.tail())
+    pub fn body(&self, retry_nudge: Option<&Content>) -> ContentsBody {
+        assert!(self.extra.is_none() || retry_nudge.is_none());
+        ContentsBody::new(
+            Arc::clone(&self.contents),
+            self.extra.or(retry_nudge).cloned(),
+            self.tail(),
+        )
     }
 
     pub fn facts(&self) -> BodyFacts {

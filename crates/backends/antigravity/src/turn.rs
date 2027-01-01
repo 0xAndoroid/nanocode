@@ -372,21 +372,48 @@ struct StreamReply {
     recovery_usage: crate::driver::Usage,
 }
 
+const OUTPUT_LIMIT_RETRIES: u32 = 3;
+const CONTINUE_TRUNCATED: &str =
+    "The output limit cut this response short. Continue directly from where it stopped.";
+
 enum FinishRecovery {
-    Continue,
-    Retry,
+    Continue(String),
+    RetryOutputLimit,
+    RetryMalformedCall,
 }
 
 impl FinishRecovery {
     fn from_reply(reply: &Reply) -> Option<Self> {
         let reason = reply.finish_reason.as_deref()?;
         if reason.eq_ignore_ascii_case("MALFORMED_FUNCTION_CALL") {
-            Some(Self::Retry)
+            Some(Self::RetryMalformedCall)
         } else if reason.eq_ignore_ascii_case("MAX_TOKENS") && !has_calls(&reply.parts) {
-            Some(Self::Continue)
+            let text = visible(&reply.parts);
+            if text.trim().is_empty() {
+                Some(Self::RetryOutputLimit)
+            } else {
+                Some(Self::Continue(text))
+            }
         } else {
             None
         }
+    }
+}
+
+struct FinishRetries {
+    continuation_or_malformed: u32,
+    output_limit: u32,
+}
+
+impl FinishRetries {
+    fn take(&mut self, reply: &Reply) -> Option<FinishRecovery> {
+        let recovery = FinishRecovery::from_reply(reply)?;
+        let remaining = match recovery {
+            FinishRecovery::RetryOutputLimit => &mut self.output_limit,
+            _ => &mut self.continuation_or_malformed,
+        };
+        *remaining = remaining.checked_sub(1)?;
+        Some(recovery)
     }
 }
 
@@ -394,17 +421,27 @@ fn has_calls(parts: &[Part]) -> bool {
     parts.iter().any(|part| part.function_call.is_some())
 }
 
-fn extend_reply(contents: &mut Arc<Vec<Content>>, partial: &mut String, parts: &[Part]) {
-    assert!(!has_calls(parts));
-    let text = visible(parts);
+fn extend_reply(contents: &mut Arc<Vec<Content>>, partial: &mut String, text: String) {
+    assert!(!text.trim().is_empty());
+    partial.push_str(&text);
     let contents = Arc::make_mut(contents);
-    if !text.is_empty() {
-        partial.push_str(&text);
-        contents.push(Content::model(vec![Part::text(text)]));
-    }
+    contents.push(Content::model(vec![Part::text(text)]));
     contents.push(Content::user(vec![Part::text(system_message(
-        "The output limit cut this response short. Continue directly from where it stopped.",
+        CONTINUE_TRUNCATED,
     ))]));
+}
+
+fn output_limit_nudge(remaining: u32) -> Content {
+    let text = if crate::sim::mutated(crate::sim::Mutation::OutputLimitRetryUsesContinuation) {
+        system_message(CONTINUE_TRUNCATED)
+    } else {
+        system_message(&format!(
+            "Error: A response attempt was discarded because its combined reasoning and output \
+             exceeded the output token limit\nPlease keep your reasoning and response shorter\n\
+             Retries remaining: {remaining}"
+        ))
+    };
+    Content::user(vec![Part::text(text)])
 }
 
 fn prepend_partial(parts: &mut Vec<Part>, mut partial: String) {
@@ -433,18 +470,18 @@ async fn stream_reply(
     let mut recovery_usage = crate::driver::Usage::default();
     let mut partial = String::new();
     let mut attempts = 0u32;
-    let mut remaining =
-        if recover && !crate::sim::mutated(crate::sim::Mutation::FinishRecoverySkipped) {
-            client.max_retries()
-        } else {
-            0
-        };
+    let recover = recover && !crate::sim::mutated(crate::sim::Mutation::FinishRecoverySkipped);
+    let mut retries = FinishRetries {
+        continuation_or_malformed: if recover { client.max_retries() } else { 0 },
+        output_limit: if recover { OUTPUT_LIMIT_RETRIES } else { 0 },
+    };
+    let mut retry_nudge = None;
     loop {
         stream.attempt_base = attempts;
         let (mut reply, used, served_priority) = client
             .stream_contents_with_tier(
                 &request.profile.model,
-                request.body(),
+                request.body(retry_nudge.as_ref()),
                 &request.facts(),
                 &mut |event| stream.observe(event),
             )
@@ -453,8 +490,7 @@ async fn stream_reply(
         let priority = nanocode_agent_core::ServiceTier::from_fast_mode(request.fast_mode)
             .served(served_priority.map(nanocode_agent_core::ServiceTier::from_fast_mode))
             != nanocode_agent_core::ServiceTier::Standard;
-        let recovery = FinishRecovery::from_reply(&reply).filter(|_| remaining > 0);
-        let Some(recovery) = recovery else {
+        let Some(recovery) = retries.take(&reply) else {
             prepend_partial(&mut reply.parts, partial);
             return Ok(StreamReply {
                 reply,
@@ -463,20 +499,25 @@ async fn stream_reply(
                 recovery_usage,
             });
         };
-        remaining -= 1;
         recovery_usage.add(reply.usage, priority);
         match recovery {
-            FinishRecovery::Continue => {
-                extend_reply(&mut request.contents, &mut partial, &reply.parts);
+            FinishRecovery::Continue(text) => {
+                retry_nudge = None;
+                extend_reply(&mut request.contents, &mut partial, text);
             }
-            FinishRecovery::Retry => {
+            FinishRecovery::RetryOutputLimit => {
+                retry_nudge = Some(output_limit_nudge(retries.output_limit + 1));
+            }
+            FinishRecovery::RetryMalformedCall => {
                 let error = ClientError::Decode(
                     "response stopped with finish_reason=MALFORMED_FUNCTION_CALL".to_owned(),
                 );
                 stream.observe(StreamEvent::Retrying {
                     attempt: used,
                     next_attempt: used.saturating_add(1),
-                    max_attempts: u64::from(used) + u64::from(remaining) + 1,
+                    max_attempts: u64::from(used)
+                        + u64::from(retries.continuation_or_malformed)
+                        + 1,
                     delay: std::time::Duration::ZERO,
                     error: &error,
                     error_class: "malformed_function_call",
