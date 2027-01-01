@@ -146,12 +146,21 @@ impl LifecycleBackend for Driver {
     }
 
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
-        self.inner.active.read(|active| {
+        let matched = self.inner.active.read(|active| {
             if let Some(active) = active.as_ref().filter(|active| active.key == key.0) {
                 active.cancel.fire();
+                true
+            } else {
+                false
             }
         });
-        Box::pin(async { Ok(()) })
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            if matched {
+                inner.config.nano.cancel_turn().await;
+            }
+            Ok(())
+        })
     }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
@@ -160,7 +169,11 @@ impl LifecycleBackend for Driver {
                 active.cancel.fire();
             }
         });
-        Box::pin(async { Ok(()) })
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            inner.config.nano.cancel_turn().await;
+            Ok(())
+        })
     }
 
     fn set_harness_model(&self, model: ModelSelection) -> BackendFuture<Result<()>> {
@@ -271,6 +284,7 @@ impl LifecycleBackend for Driver {
                     active.cancel.fire();
                 }
             });
+            inner.config.nano.shutdown().await;
             let persisted = inner.persist().await;
             inner.life.store(STOPPED, Ordering::Release);
             persisted

@@ -1,6 +1,8 @@
 use crate::durability::{FAMILY, GrokCheckpoint};
+use crate::sim::{Mutation, mutated};
 use nanocode_agent_core::Thinking;
-use nanocode_backend_grok_client::{GrokItem, GrokResponse, GrokToolCall, GrokUsage};
+use nanocode_backend_grok_client::{ContentPart, GrokItem, GrokResponse, GrokToolCall, GrokUsage};
+use nanocode_backend_grok_tools::TodoItem;
 use nanocode_durability::facts::{Decision, DurableFold, Fact, FoldError, Seen};
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +57,12 @@ pub struct GrokToolOut {
     pub tool_name: String,
     pub output: String,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ContentPart>,
+    #[serde(default)]
+    pub todo_written: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todos: Option<Vec<TodoItem>>,
 }
 
 impl GrokToolOut {
@@ -64,6 +72,9 @@ impl GrokToolOut {
             tool_name: tool.to_owned(),
             output: text,
             is_error: true,
+            images: Vec::new(),
+            todo_written: false,
+            todos: None,
         }
     }
 
@@ -93,6 +104,8 @@ pub struct GrokFold {
     pub turns_since_todo: u64,
     #[serde(default)]
     pub turns_since_todo_reminder: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<TodoItem>,
     #[serde(default)]
     pub usage: GrokUsage,
     #[serde(default)]
@@ -142,6 +155,13 @@ impl GrokFold {
                 self.items.extend_from_slice(items);
             }
             GrokDecision::Appended { items } => {
+                if !mutated(Mutation::TodoReminderNotReset)
+                    && items
+                        .iter()
+                        .any(|item| item.user_text_joined() == crate::prompts::TODO_REMINDER)
+                {
+                    self.turns_since_todo_reminder = 0;
+                }
                 self.items.extend_from_slice(items);
             }
             GrokDecision::Compacted(compacted) => {
@@ -186,14 +206,22 @@ impl GrokFold {
             return;
         };
         self.open_calls.remove(at);
-        if out.tool_name == "todo_write" && !out.is_error {
+        if (out.tool_name == "todo_write" && !out.is_error) || out.todo_written {
             self.turns_since_todo = 0;
         }
+        if let Some(todos) = out.todos {
+            self.todos = todos;
+        }
+        let images = if mutated(Mutation::ToolImageDropped) {
+            Vec::new()
+        } else {
+            out.images
+        };
         self.items.push(GrokItem::ToolResult {
             call_id: call_id.to_owned(),
             tool_name: out.tool_name,
             content: out.output,
-            images: Vec::new(),
+            images,
             is_error: out.is_error,
         });
     }

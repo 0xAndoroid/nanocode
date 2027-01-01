@@ -1,3 +1,4 @@
+use crate::sim::{ClientMutation, client_mutated};
 use crate::types::{GrokError, GrokItem, GrokResponse, GrokToolCall, GrokUsage, IncompleteReason};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -189,15 +190,32 @@ impl StreamAccumulator {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 let reason = IncompleteReason::parse(reason_raw);
-                if reason == IncompleteReason::MaxPromptTokens {
-                    return Err(GrokError::ContextLengthExceeded(format!(
-                        "response incomplete: {reason_raw}"
-                    )));
+                let has_output = response
+                    .get("output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty());
+                let mut decoded = decode_response_object(response, &self.fallback_model)?;
+                decoded.incomplete = Some(reason.clone());
+                if !has_output && !self.output_items.is_empty() {
+                    decoded = decode_output_items(
+                        decoded.response_id.or_else(|| self.response_id.clone()),
+                        decoded.model,
+                        &self.output_items,
+                        decoded.usage,
+                        Some(reason),
+                    )?;
                 }
-                return Err(GrokError::Incomplete {
-                    reason,
-                    detail: format!("response incomplete: {reason_raw}"),
-                });
+                if decoded.text.is_empty() && !self.text_deltas.is_empty() {
+                    decoded.text = self.text_deltas.clone();
+                    if decoded.tool_calls.is_empty() {
+                        decoded.items.push(GrokItem::Assistant {
+                            content: decoded.text.clone(),
+                            tool_calls: Vec::new(),
+                            model: Some(decoded.model.clone()),
+                        });
+                    }
+                }
+                self.terminal = Some(decoded);
             }
             "response.failed" => {
                 let error = value
@@ -346,6 +364,8 @@ fn decode_output_items(
         tool_calls,
         usage,
         incomplete,
+        context_window_header: None,
+        max_completion_tokens_header: None,
     })
 }
 
@@ -368,23 +388,45 @@ pub fn decode_usage(response: &Value) -> GrokUsage {
         .and_then(|value| value.pointer("/output_tokens_details/reasoning_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let mut total_tokens = usage
-        .and_then(|value| value.get("total_tokens"))
-        .and_then(Value::as_u64)
+    let context_details = usage.and_then(|value| value.get("context_details"));
+    let context_total = if client_mutated(ClientMutation::ContextDetailsIgnored) {
+        None
+    } else {
+        context_details
+            .and_then(|details| {
+                let ctx_input = details.get("input_tokens").and_then(Value::as_u64);
+                let ctx_output = details.get("output_tokens").and_then(Value::as_u64);
+                match (ctx_input, ctx_output) {
+                    (Some(inp), Some(out)) => Some(inp.saturating_add(out)),
+                    (Some(inp), None) => Some(inp),
+                    (None, Some(out)) => Some(out),
+                    (None, None) => details.get("total_tokens").and_then(Value::as_u64),
+                }
+            })
+            .or_else(|| {
+                response
+                    .pointer("/context_details/total_tokens")
+                    .and_then(Value::as_u64)
+            })
+            .filter(|tokens| *tokens > 0)
+    };
+    let total_tokens = context_total
+        .or_else(|| {
+            usage
+                .and_then(|value| value.get("total_tokens"))
+                .and_then(Value::as_u64)
+        })
         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-    if let Some(context_total) = response
-        .pointer("/context_details/total_tokens")
-        .and_then(Value::as_u64)
-        .filter(|tokens| *tokens > 0)
-    {
-        total_tokens = context_total;
-    }
+    let cost_in_usd_ticks = usage
+        .and_then(|value| value.get("cost_in_usd_ticks"))
+        .and_then(Value::as_i64);
     GrokUsage {
         input_tokens,
         cached_input_tokens,
         output_tokens,
         reasoning_tokens,
         total_tokens,
+        cost_in_usd_ticks,
     }
 }
 
@@ -398,7 +440,7 @@ pub fn classify_error_object(error: Option<&Value>, fallback: &str) -> GrokError
         .and_then(|value| value.get("message"))
         .and_then(Value::as_str)
         .unwrap_or(fallback);
-    classify_status_and_text(None, Some(code), message, None)
+    classify_status_and_text(None, Some(code), message, None, None)
 }
 
 #[must_use]
@@ -426,10 +468,17 @@ pub fn classify_status_and_text(
     code: Option<&str>,
     message: &str,
     retry_after_secs: Option<u64>,
+    should_retry: Option<bool>,
 ) -> GrokError {
     let lower = message.to_ascii_lowercase();
-    if matches!(status, Some(401 | 403)) {
+    if status == Some(401) {
         return GrokError::Auth(message.to_owned());
+    }
+    if status == Some(403) {
+        if let Some(code) = code.filter(|value| !value.is_empty()) {
+            return GrokError::InvalidRequest(format!("{code}: {message}"));
+        }
+        return GrokError::InvalidRequest(message.to_owned());
     }
     if status == Some(413) {
         return GrokError::PayloadTooLarge(message.to_owned());
@@ -446,6 +495,7 @@ pub fn classify_status_and_text(
         return GrokError::RateLimited {
             message: message.to_owned(),
             retry_after_secs,
+            should_retry,
         };
     }
     if matches!(status, Some(408 | 500..=599)) || status.is_none() && code == Some("server_error") {
@@ -453,6 +503,7 @@ pub fn classify_status_and_text(
             status,
             message: message.to_owned(),
             retry_after_secs,
+            should_retry,
         };
     }
     if let Some(code) = code.filter(|value| !value.is_empty()) {

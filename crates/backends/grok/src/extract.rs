@@ -1,5 +1,5 @@
 use crate::fold::{GrokDecision, GrokStepOut, GrokToolOut};
-use crate::tools::HAND_TOOLS;
+use crate::tools::{HAND_TOOLS, MEDIA_TOOLS};
 use nanocode_backend_grok_client::GrokToolCall;
 use nanocode_gatelog::{Block, Status};
 use nanocode_gates::{Decided, Extract, Extracted, Intended, Used};
@@ -12,9 +12,13 @@ pub struct GrokExtract {
 impl GrokExtract {
     #[must_use]
     pub fn new(mut tools: Vec<String>) -> Self {
-        for name in HAND_TOOLS {
+        for name in ["exec", "wait"]
+            .into_iter()
+            .chain(HAND_TOOLS)
+            .chain(MEDIA_TOOLS)
+        {
             if !tools.iter().any(|existing| existing == name) {
-                tools.push((*name).to_owned());
+                tools.push(name.to_owned());
             }
         }
         Self { tools }

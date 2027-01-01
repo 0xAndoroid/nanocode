@@ -5,8 +5,31 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
-    Text { text: String },
-    Image { url: String },
+    Text {
+        text: String,
+    },
+    Image {
+        url: String,
+    },
+    File {
+        file_data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+    },
+}
+
+impl ContentPart {
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Text { text } => text.len(),
+            Self::Image { url } => url.len(),
+            Self::File {
+                file_data,
+                filename,
+            } => file_data.len() + filename.as_ref().map_or(0, String::len),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +110,7 @@ impl GrokItem {
                 .iter()
                 .filter_map(|part| match part {
                     ContentPart::Text { text } => Some(text.as_str()),
-                    ContentPart::Image { .. } => None,
+                    ContentPart::Image { .. } | ContentPart::File { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -103,13 +126,7 @@ impl GrokItem {
     pub fn estimated_bytes(&self) -> usize {
         match self {
             Self::System { content } => content.len(),
-            Self::User { content, .. } => content
-                .iter()
-                .map(|part| match part {
-                    ContentPart::Text { text } => text.len(),
-                    ContentPart::Image { url } => url.len(),
-                })
-                .sum(),
+            Self::User { content, .. } => content.iter().map(ContentPart::estimated_bytes).sum(),
             Self::Reasoning { item } => {
                 let text_len = item
                     .get("content")
@@ -141,13 +158,7 @@ impl GrokItem {
             Self::ToolResult {
                 content, images, ..
             } => {
-                let image_bytes: usize = images
-                    .iter()
-                    .map(|part| match part {
-                        ContentPart::Text { text } => text.len(),
-                        ContentPart::Image { url } => url.len(),
-                    })
-                    .sum();
+                let image_bytes: usize = images.iter().map(ContentPart::estimated_bytes).sum();
                 content.len() + image_bytes
             }
             Self::BackendToolCall { item } | Self::Compaction { item } => item.to_string().len(),
@@ -208,6 +219,8 @@ pub struct GrokUsage {
     pub reasoning_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_in_usd_ticks: Option<i64>,
 }
 
 impl GrokUsage {
@@ -219,6 +232,12 @@ impl GrokUsage {
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cost_in_usd_ticks = match (self.cost_in_usd_ticks, other.cost_in_usd_ticks) {
+            (Some(left), Some(right)) => Some(left.saturating_add(right)),
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        };
     }
 
     #[must_use]
@@ -228,6 +247,12 @@ impl GrokUsage {
         } else {
             self.input_tokens
         }
+    }
+
+    #[must_use]
+    pub fn reported_cost_nano_usd(self) -> Option<u64> {
+        let ticks = self.cost_in_usd_ticks.filter(|ticks| *ticks > 0)?;
+        Some(u64::try_from(ticks).ok()? / 10)
     }
 }
 
@@ -263,6 +288,10 @@ pub struct GrokResponse {
     pub tool_calls: Vec<GrokToolCall>,
     pub usage: GrokUsage,
     pub incomplete: Option<IncompleteReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_header: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens_header: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +303,37 @@ pub struct CompactResponse {
     pub dropped_message_count: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedImage {
+    pub data_base64: String,
+    pub mime_type: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VideoGenerationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    pub resolution: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_voices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_frame: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<(String, f32)>,
+}
+
 #[derive(Clone, Debug)]
 pub enum GrokError {
     Auth(String),
@@ -283,11 +343,13 @@ pub enum GrokError {
     RateLimited {
         message: String,
         retry_after_secs: Option<u64>,
+        should_retry: Option<bool>,
     },
     Transient {
         status: Option<u16>,
         message: String,
         retry_after_secs: Option<u64>,
+        should_retry: Option<bool>,
     },
     InvalidRequest(String),
     Incomplete {
@@ -313,7 +375,12 @@ impl GrokError {
 
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::RateLimited { .. } | Self::Transient { .. })
+        match self {
+            Self::RateLimited { should_retry, .. } | Self::Transient { should_retry, .. } => {
+                !matches!(should_retry, Some(false))
+            }
+            _ => false,
+        }
     }
 
     #[must_use]

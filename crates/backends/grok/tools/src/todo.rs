@@ -50,6 +50,14 @@ struct TodoUpdate {
     status: Option<TodoStatus>,
 }
 
+fn resolved_new_content(update: &TodoUpdate) -> String {
+    update
+        .content
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .map_or_else(|| update.id.clone(), str::to_owned)
+}
+
 pub fn run(state: &Atom<Vec<TodoItem>>, args: &Value) -> Result<String, String> {
     let merge = lenient_bool(args.get("merge")).unwrap_or(true);
     let raw_todos = args
@@ -107,7 +115,7 @@ pub fn run(state: &Atom<Vec<TodoItem>>, args: &Value) -> Result<String, String> 
                 } else {
                     items.push(TodoItem {
                         id: update.id.clone(),
-                        content: update.content.clone().unwrap_or_default(),
+                        content: resolved_new_content(update),
                         status: update.status.unwrap_or(TodoStatus::Pending),
                     });
                 }
@@ -117,7 +125,7 @@ pub fn run(state: &Atom<Vec<TodoItem>>, args: &Value) -> Result<String, String> 
             for update in &updates {
                 items.push(TodoItem {
                     id: update.id.clone(),
-                    content: update.content.clone().unwrap_or_default(),
+                    content: resolved_new_content(update),
                     status: update.status.unwrap_or(TodoStatus::Pending),
                 });
             }
@@ -131,17 +139,20 @@ pub fn run(state: &Atom<Vec<TodoItem>>, args: &Value) -> Result<String, String> 
 #[must_use]
 pub fn format_todo_summary(todos: &[TodoItem]) -> String {
     if todos.is_empty() {
-        return "Todo list is empty.".to_owned();
+        return "No tasks currently tracked.".to_owned();
     }
-    let mut out = String::from("Todos updated:\n");
-    for item in todos {
-        let _ = writeln!(
+    let mut out = String::new();
+    for (index, item) in todos.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let _ = write!(
             &mut out,
-            "- [{}] ({}) {}",
+            "- [{}] {}: {}",
             item.status.as_str(),
             item.id,
             item.content
         );
     }
-    out.trim_end().to_owned()
+    out
 }

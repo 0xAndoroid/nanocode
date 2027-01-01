@@ -155,7 +155,10 @@ fn push_input_item(out: &mut Vec<Value>, item: &GrokItem) {
                 }));
             }
             for call in tool_calls {
-                let arguments = if call.arguments.trim().is_empty() {
+                let trimmed = call.arguments.trim();
+                let arguments = if trimmed.is_empty()
+                    || serde_json::from_str::<serde::de::IgnoredAny>(&call.arguments).is_err()
+                {
                     "{}"
                 } else {
                     call.arguments.as_str()
@@ -181,13 +184,12 @@ fn push_input_item(out: &mut Vec<Value>, item: &GrokItem) {
                     "type": "input_text",
                     "text": content,
                 })];
-                for image in images {
-                    if let ContentPart::Image { url } = image {
-                        parts.push(json!({
-                            "type": "input_image",
-                            "detail": "auto",
-                            "image_url": url,
-                        }));
+                for attachment in images {
+                    match attachment {
+                        ContentPart::Image { .. } | ContentPart::File { .. } => {
+                            parts.push(encode_content_part(attachment));
+                        }
+                        ContentPart::Text { .. } => {}
                     }
                 }
                 Value::Array(parts)
@@ -204,24 +206,37 @@ fn push_input_item(out: &mut Vec<Value>, item: &GrokItem) {
     }
 }
 
+fn encode_content_part(part: &ContentPart) -> Value {
+    match part {
+        ContentPart::Text { text } => json!({
+            "type": "input_text",
+            "text": text,
+        }),
+        ContentPart::Image { url } => json!({
+            "type": "input_image",
+            "detail": "auto",
+            "image_url": url,
+        }),
+        ContentPart::File {
+            file_data,
+            filename,
+        } => {
+            let mut obj = Map::new();
+            obj.insert("type".to_owned(), Value::String("input_file".to_owned()));
+            obj.insert("file_data".to_owned(), Value::String(file_data.clone()));
+            if let Some(name) = filename.as_deref().filter(|name| !name.is_empty()) {
+                obj.insert("filename".to_owned(), Value::String(name.to_owned()));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
 fn encode_user_content(parts: &[ContentPart]) -> Value {
     if let [ContentPart::Text { text }] = parts {
         return Value::String(text.clone());
     }
-    let items: Vec<Value> = parts
-        .iter()
-        .map(|part| match part {
-            ContentPart::Text { text } => json!({
-                "type": "input_text",
-                "text": text,
-            }),
-            ContentPart::Image { url } => json!({
-                "type": "input_image",
-                "detail": "auto",
-                "image_url": url,
-            }),
-        })
-        .collect();
+    let items: Vec<Value> = parts.iter().map(encode_content_part).collect();
     Value::Array(items)
 }
 
@@ -282,6 +297,7 @@ pub fn build_headers(
     if !session_id.is_empty() && !client_mutated(ClientMutation::PromptCacheKeyOmitted) {
         insert_header(&mut headers, "x-grok-conv-id", session_id);
         insert_header(&mut headers, "x-grok-session-id", session_id);
+        insert_header(&mut headers, "x-grok-agent-id", session_id);
     }
     if !request_id.is_empty() {
         insert_header(&mut headers, "x-grok-req-id", request_id);

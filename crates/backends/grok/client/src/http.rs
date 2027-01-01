@@ -1,20 +1,30 @@
 use crate::models::DEFAULT_BASE_URL;
+use crate::sim::{ClientMutation, client_mutated};
 use crate::sse::{
     SseDecoder, StreamAccumulator, StreamDelta, classify_status_and_text, decode_usage,
 };
-use crate::types::{CompactResponse, GrokError, GrokItem, GrokResponse};
-use crate::wire::{ResponsesRequest, build_compact_body, build_headers, build_responses_body};
+use crate::types::{
+    CompactResponse, GeneratedImage, GrokError, GrokItem, GrokResponse, VideoGenerationRequest,
+};
+use crate::wire::{
+    GROK_USER_AGENT, ResponsesRequest, build_compact_body, build_headers, build_responses_body,
+};
 use nanocode_http::Method;
-use nanocode_http::header::HeaderMap;
+use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
 use nanocode_http::layer::{Body, Request, Sender};
 use nanocode_sync::StreamExt;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const BASE_RETRY_MS: u64 = 1_000;
 const MAX_RETRY_MS: u64 = 30_000;
+const MAX_RETRY_AFTER_SECS: u64 = 120;
+const DEFAULT_IMAGE_MODEL: &str = "grok-imagine-image-2.0";
+const DEFAULT_VIDEO_MODEL: &str = "grok-imagine-video-1.5";
+const VIDEO_POLL_INTERVAL_SECS: u64 = 5;
+const VIDEO_POLL_MAX_ATTEMPTS: u32 = 60;
 #[cfg(not(target_family = "wasm"))]
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 #[cfg(not(target_family = "wasm"))]
@@ -74,6 +84,37 @@ impl Endpoint {
         } else {
             format!("{trimmed}/responses/compact")
         }
+    }
+
+    fn api_root(&self) -> &str {
+        let trimmed = self.base_url.trim_end_matches('/');
+        if let Some(root) = trimmed.strip_suffix("/responses/compact") {
+            root
+        } else if let Some(root) = trimmed.strip_suffix("/responses") {
+            root
+        } else {
+            trimmed
+        }
+    }
+
+    #[must_use]
+    pub fn images_generations_url(&self) -> String {
+        format!("{}/images/generations", self.api_root())
+    }
+
+    #[must_use]
+    pub fn images_edits_url(&self) -> String {
+        format!("{}/images/edits", self.api_root())
+    }
+
+    #[must_use]
+    pub fn videos_generations_url(&self) -> String {
+        format!("{}/videos/generations", self.api_root())
+    }
+
+    #[must_use]
+    pub fn videos_status_url(&self, request_id: &str) -> String {
+        format!("{}/videos/{request_id}", self.api_root())
     }
 }
 
@@ -235,19 +276,27 @@ impl Client {
                     status: None,
                     message: error.to_string(),
                     retry_after_secs: None,
+                    should_retry: None,
                 })?;
         let status = response.status.as_u16();
         let retry_after = parse_retry_after(&response.headers);
+        let should_retry = parse_should_retry(&response.headers);
+        let context_window_header = parse_u64_header(&response.headers, "x-grok-context-window");
+        let max_completion_tokens_header =
+            parse_u32_header(&response.headers, "x-grok-max-completion-tokens");
         let mut stream = response.body;
         if !(200..300).contains(&status) {
             let raw = collect_body(&mut stream).await?;
-            return Err(decode_http_error(status, &raw, retry_after));
+            return Err(decode_http_error(status, &raw, retry_after, should_retry));
         }
         if !request.stream {
             let raw = collect_body(&mut stream).await?;
             let value: Value = serde_json::from_slice(&raw)
                 .map_err(|error| GrokError::Stream(format!("invalid JSON response: {error}")))?;
-            return crate::sse::decode_response_object(&value, request.model);
+            let mut decoded = crate::sse::decode_response_object(&value, request.model)?;
+            decoded.context_window_header = context_window_header;
+            decoded.max_completion_tokens_header = max_completion_tokens_header;
+            return Ok(decoded);
         }
         let mut decoder = SseDecoder::default();
         let mut accumulator = StreamAccumulator::new(request.model.to_owned());
@@ -260,7 +309,10 @@ impl Client {
         for (event, data) in decoder.finish() {
             accumulator.handle_frame(event.as_deref(), &data, on_delta)?;
         }
-        accumulator.finish()
+        let mut decoded = accumulator.finish()?;
+        decoded.context_window_header = context_window_header;
+        decoded.max_completion_tokens_header = max_completion_tokens_header;
+        Ok(decoded)
     }
 
     pub async fn compact_responses(
@@ -298,17 +350,335 @@ impl Client {
                     status: None,
                     message: error.to_string(),
                     retry_after_secs: None,
+                    should_retry: None,
                 })?;
         let status = response.status.as_u16();
         let retry_after = parse_retry_after(&response.headers);
+        let should_retry = parse_should_retry(&response.headers);
         let mut stream = response.body;
         let raw = collect_body(&mut stream).await?;
         if !(200..300).contains(&status) {
-            return Err(decode_http_error(status, &raw, retry_after));
+            return Err(decode_http_error(status, &raw, retry_after, should_retry));
         }
         let value: Value = serde_json::from_slice(&raw)
             .map_err(|error| GrokError::Stream(format!("invalid compact JSON: {error}")))?;
         decode_compact_response(&value, model)
+    }
+
+    pub async fn generate_image(
+        &self,
+        prompt: &str,
+        aspect_ratio: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<GeneratedImage, GrokError> {
+        let model_id = model
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_IMAGE_MODEL);
+        let mut body = Map::new();
+        body.insert("model".to_owned(), Value::String(model_id.to_owned()));
+        body.insert("prompt".to_owned(), Value::String(prompt.to_owned()));
+        if let Some(ratio) = aspect_ratio
+            .map(str::trim)
+            .filter(|ratio| !ratio.is_empty() && !ratio.eq_ignore_ascii_case("auto"))
+        {
+            body.insert("aspect_ratio".to_owned(), Value::String(ratio.to_owned()));
+        }
+        body.insert("resolution".to_owned(), Value::String("1k".to_owned()));
+        body.insert(
+            "response_format".to_owned(),
+            Value::String("b64_json".to_owned()),
+        );
+        let raw = self
+            .post_json(
+                &self.endpoint.images_generations_url(),
+                model_id,
+                &Value::Object(body),
+            )
+            .await?;
+        decode_generated_image(&raw)
+    }
+
+    pub async fn edit_image(
+        &self,
+        prompt: &str,
+        image_urls: &[String],
+        aspect_ratio: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<GeneratedImage, GrokError> {
+        if image_urls.is_empty() {
+            return Err(GrokError::InvalidRequest(
+                "edit_image requires at least one image".to_owned(),
+            ));
+        }
+        let model_id = model
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_IMAGE_MODEL);
+        let mut body = Map::new();
+        body.insert("model".to_owned(), Value::String(model_id.to_owned()));
+        body.insert("prompt".to_owned(), Value::String(prompt.to_owned()));
+        if let [single] = image_urls {
+            body.insert(
+                "image".to_owned(),
+                json!({ "url": single, "type": "image_url" }),
+            );
+        } else {
+            let images = image_urls
+                .iter()
+                .map(|url| json!({ "url": url, "type": "image_url" }))
+                .collect();
+            body.insert("images".to_owned(), Value::Array(images));
+        }
+        if let Some(ratio) = aspect_ratio
+            .map(str::trim)
+            .filter(|ratio| !ratio.is_empty() && !ratio.eq_ignore_ascii_case("auto"))
+        {
+            body.insert("aspect_ratio".to_owned(), Value::String(ratio.to_owned()));
+        }
+        body.insert("resolution".to_owned(), Value::String("1k".to_owned()));
+        body.insert(
+            "response_format".to_owned(),
+            Value::String("b64_json".to_owned()),
+        );
+        let raw = self
+            .post_json(
+                &self.endpoint.images_edits_url(),
+                model_id,
+                &Value::Object(body),
+            )
+            .await?;
+        decode_generated_image(&raw)
+    }
+
+    pub async fn generate_video(
+        &self,
+        request: &VideoGenerationRequest,
+    ) -> Result<Vec<u8>, GrokError> {
+        let model_id = request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_VIDEO_MODEL);
+        let mut body = Map::new();
+        body.insert("model".to_owned(), Value::String(model_id.to_owned()));
+        if let Some(prompt) = request
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert("prompt".to_owned(), Value::String(prompt.to_owned()));
+        }
+        if let Some(duration) = request.duration {
+            body.insert("duration".to_owned(), json!(duration));
+        }
+        if let Some(ratio) = request
+            .aspect_ratio
+            .as_deref()
+            .map(str::trim)
+            .filter(|ratio| !ratio.is_empty() && !ratio.eq_ignore_ascii_case("auto"))
+        {
+            body.insert("aspect_ratio".to_owned(), Value::String(ratio.to_owned()));
+        }
+        if !request.resolution.trim().is_empty() {
+            body.insert(
+                "resolution".to_owned(),
+                Value::String(request.resolution.clone()),
+            );
+        }
+        if let Some(image_url) = request
+            .image_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert("image_url".to_owned(), Value::String(image_url.to_owned()));
+        }
+        if !request.reference_images.is_empty() {
+            let images = request
+                .reference_images
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect();
+            body.insert("reference_images".to_owned(), Value::Array(images));
+        }
+        if !request.reference_voices.is_empty() {
+            let audios = request
+                .reference_voices
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect();
+            body.insert("reference_audios".to_owned(), Value::Array(audios));
+        }
+        if let Some(first_frame) = request
+            .first_frame
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert(
+                "first_frame".to_owned(),
+                Value::String(first_frame.to_owned()),
+            );
+        }
+        if let Some(last_frame) = request
+            .last_frame
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert(
+                "last_frame".to_owned(),
+                Value::String(last_frame.to_owned()),
+            );
+        }
+        if !request.keyframes.is_empty() {
+            let frames = request
+                .keyframes
+                .iter()
+                .map(|(url, timestamp)| json!({ "image_url": url, "timestamp": timestamp }))
+                .collect();
+            body.insert("keyframes".to_owned(), Value::Array(frames));
+        }
+        let start_raw = self
+            .post_json(
+                &self.endpoint.videos_generations_url(),
+                model_id,
+                &Value::Object(body),
+            )
+            .await?;
+        let start_value: Value = serde_json::from_slice(&start_raw)
+            .map_err(|error| GrokError::Stream(format!("invalid video start JSON: {error}")))?;
+        let request_id = start_value
+            .get("request_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| GrokError::Stream("video generation missing request_id".to_owned()))?
+            .to_owned();
+        let status_url = self.endpoint.videos_status_url(&request_id);
+        for attempt in 0..VIDEO_POLL_MAX_ATTEMPTS {
+            if attempt > 0 {
+                nanocode_platform::sleep(Duration::from_secs(VIDEO_POLL_INTERVAL_SECS)).await;
+            }
+            let poll_raw = self.get_bytes(&status_url, true).await?;
+            let poll_value: Value = serde_json::from_slice(&poll_raw).map_err(|error| {
+                GrokError::Stream(format!("invalid video status JSON: {error}"))
+            })?;
+            match poll_value.get("status").and_then(Value::as_str) {
+                Some("done") => {
+                    let video_url = poll_value
+                        .pointer("/video/url")
+                        .or_else(|| poll_value.get("url"))
+                        .and_then(Value::as_str)
+                        .filter(|url| !url.is_empty())
+                        .ok_or_else(|| {
+                            GrokError::Stream("video status done without video.url".to_owned())
+                        })?;
+                    return self.get_bytes(video_url, false).await;
+                }
+                Some("failed" | "expired") => {
+                    let detail = poll_value
+                        .get("error")
+                        .and_then(|err| {
+                            err.as_str()
+                                .or_else(|| err.get("message").and_then(Value::as_str))
+                        })
+                        .unwrap_or("video generation failed");
+                    return Err(GrokError::Stream(detail.to_owned()));
+                }
+                _ => {}
+            }
+        }
+        Err(GrokError::Transient {
+            status: None,
+            message: "video generation timed out".to_owned(),
+            retry_after_secs: None,
+            should_retry: Some(false),
+        })
+    }
+
+    async fn post_json(&self, url: &str, model: &str, body: &Value) -> Result<Vec<u8>, GrokError> {
+        let body_bytes = serde_json::to_vec(body)
+            .map_err(|error| GrokError::InvalidRequest(error.to_string()))?;
+        let headers = build_headers(
+            self.endpoint.api_key.as_deref(),
+            model,
+            "",
+            "",
+            None,
+            0,
+            false,
+        );
+        let http_request = Request {
+            method: Method::POST,
+            url: url.to_owned(),
+            headers,
+            body: body_bytes.into(),
+        };
+        let response =
+            self.sender
+                .send(http_request)
+                .await
+                .map_err(|error| GrokError::Transient {
+                    status: None,
+                    message: error.to_string(),
+                    retry_after_secs: None,
+                    should_retry: None,
+                })?;
+        let status = response.status.as_u16();
+        let retry_after = parse_retry_after(&response.headers);
+        let should_retry = parse_should_retry(&response.headers);
+        let mut stream = response.body;
+        let raw = collect_body(&mut stream).await?;
+        if !(200..300).contains(&status) {
+            return Err(decode_http_error(status, &raw, retry_after, should_retry));
+        }
+        Ok(raw)
+    }
+
+    async fn get_bytes(&self, url: &str, include_auth: bool) -> Result<Vec<u8>, GrokError> {
+        let mut headers = HeaderMap::new();
+        insert_header(&mut headers, "user-agent", GROK_USER_AGENT);
+        if include_auth {
+            insert_header(&mut headers, "accept", "application/json");
+            if let Some(key) = self
+                .endpoint
+                .api_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+            {
+                insert_header(&mut headers, "authorization", &format!("Bearer {key}"));
+            }
+        }
+        let http_request = Request {
+            method: Method::GET,
+            url: url.to_owned(),
+            headers,
+            body: Vec::new().into(),
+        };
+        let response =
+            self.sender
+                .send(http_request)
+                .await
+                .map_err(|error| GrokError::Transient {
+                    status: None,
+                    message: error.to_string(),
+                    retry_after_secs: None,
+                    should_retry: None,
+                })?;
+        let status = response.status.as_u16();
+        let retry_after = parse_retry_after(&response.headers);
+        let should_retry = parse_should_retry(&response.headers);
+        let mut stream = response.body;
+        let raw = collect_body(&mut stream).await?;
+        if !(200..300).contains(&status) {
+            return Err(decode_http_error(status, &raw, retry_after, should_retry));
+        }
+        Ok(raw)
     }
 }
 
@@ -382,24 +752,109 @@ async fn collect_body(stream: &mut Body) -> Result<Vec<u8>, GrokError> {
     Ok(raw)
 }
 
+fn decode_generated_image(raw: &[u8]) -> Result<GeneratedImage, GrokError> {
+    let value: Value = serde_json::from_slice(raw)
+        .map_err(|error| GrokError::Stream(format!("invalid image JSON: {error}")))?;
+    let first = value
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or_else(|| GrokError::Stream("image response missing data[0]".to_owned()))?;
+    let data_base64 = first
+        .get("b64_json")
+        .and_then(Value::as_str)
+        .filter(|data| !data.is_empty())
+        .ok_or_else(|| GrokError::Stream("image response missing b64_json".to_owned()))?
+        .to_owned();
+    let mime_type = first
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or("image/jpeg")
+        .to_owned();
+    Ok(GeneratedImage {
+        data_base64,
+        mime_type,
+    })
+}
+
 fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
     headers
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(|secs| secs.min(MAX_RETRY_AFTER_SECS))
 }
 
-fn decode_http_error(status: u16, raw: &[u8], retry_after: Option<u64>) -> GrokError {
+fn parse_should_retry(headers: &HeaderMap) -> Option<bool> {
+    if client_mutated(ClientMutation::ShouldRetryIgnored) {
+        return None;
+    }
+    let raw = headers
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())?
+        .trim();
+    if raw.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_u64_header(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+}
+
+fn parse_u32_header(headers: &HeaderMap, name: &str) -> Option<u32> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u32>().ok())
+}
+
+fn decode_http_error(
+    status: u16,
+    raw: &[u8],
+    retry_after: Option<u64>,
+    should_retry: Option<bool>,
+) -> GrokError {
     if let Ok(value) = serde_json::from_slice::<Value>(raw) {
+        if let Some(flat_message) = value.get("error").and_then(Value::as_str) {
+            let code = value.get("code").and_then(Value::as_str);
+            return classify_status_and_text(
+                Some(status),
+                code,
+                flat_message,
+                retry_after,
+                should_retry,
+            );
+        }
         let error = value.get("error").unwrap_or(&value);
-        let code = error.get("code").and_then(Value::as_str);
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("code").and_then(Value::as_str));
         let message = error
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| String::from_utf8_lossy(raw).into_owned());
-        return classify_status_and_text(Some(status), code, &message, retry_after);
+        return classify_status_and_text(Some(status), code, &message, retry_after, should_retry);
     }
     let text = String::from_utf8_lossy(raw).into_owned();
-    classify_status_and_text(Some(status), None, &text, retry_after)
+    classify_status_and_text(Some(status), None, &text, retry_after, should_retry)
+}
+
+fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) {
+    if let (Ok(header_name), Ok(header_value)) = (
+        HeaderName::from_bytes(name.as_bytes()),
+        HeaderValue::from_str(value),
+    ) {
+        headers.insert(header_name, header_value);
+    }
 }

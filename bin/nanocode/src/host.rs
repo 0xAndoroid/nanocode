@@ -1517,7 +1517,9 @@ impl Host {
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
             .direct_code_tools(config.direct_tools.clone());
-        let mut grok = nanocode::grok::GrokHarness::new().headless(config.headless);
+        let mut grok = nanocode::grok::GrokHarness::new()
+            .headless(config.headless)
+            .direct_subagents(config.subagents == Subagents::AllModels);
         if let Some(tokens) = config.max_output_tokens {
             grok = grok.max_output_tokens(tokens);
         }

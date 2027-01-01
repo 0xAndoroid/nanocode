@@ -7,6 +7,8 @@ pub enum ClientMutation {
     StoreNotFalse,
     PromptCacheKeyOmitted,
     ReasoningEncryptedDropped,
+    ContextDetailsIgnored,
+    ShouldRetryIgnored,
 }
 
 static CLIENT_MUTATION: AtomicU8 = AtomicU8::new(ClientMutation::None as u8);

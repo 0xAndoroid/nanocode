@@ -8,6 +8,9 @@ pub enum Mutation {
     CompactionUsageNotCounted = 2,
     ToolSchemaNameMismatch = 3,
     UserQueryUnwrapped = 4,
+    CodeModeDisabled = 5,
+    ToolImageDropped = 6,
+    TodoReminderNotReset = 7,
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(Mutation::None as u8);

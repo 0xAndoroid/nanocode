@@ -1,4 +1,4 @@
-use crate::path::{lenient_u64, normalize_path};
+use crate::path::{lenient_bool, lenient_u64, normalize_path};
 use nanocode_process_contracts::{
     ExecCommand, OutputUnit, SessionEnvironment, ShellExecutor, WriteStdin,
 };
@@ -20,11 +20,21 @@ pub async fn run(
         .get("command")
         .and_then(Value::as_str)
         .ok_or_else(|| "run_terminal_command requires command".to_owned())?;
-    let limit_ms = lenient_u64(args.get("block_until_ms"))
-        .or_else(|| lenient_u64(args.get("timeout")))
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_BLOCK_UNTIL_MS)
-        .min(MAX_TIMEOUT_MS);
+    let raw_block_until = lenient_u64(args.get("block_until_ms"));
+    let is_background =
+        raw_block_until == Some(0) || lenient_bool(args.get("is_background")) == Some(true);
+    let limit_ms = if is_background {
+        raw_block_until
+            .or_else(|| lenient_u64(args.get("timeout")))
+            .unwrap_or(0)
+            .min(MAX_TIMEOUT_MS)
+    } else {
+        raw_block_until
+            .or_else(|| lenient_u64(args.get("timeout")))
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_BLOCK_UNTIL_MS)
+            .min(MAX_TIMEOUT_MS)
+    };
     let caller = environment
         .map(SessionEnvironment::session_id)
         .unwrap_or("grok");
@@ -48,14 +58,19 @@ pub async fn run(
     let mut result = shell.execute(request, &cwd).await;
     let mut output = std::mem::take(&mut result.output);
     let mut timed_out = false;
+    let mut background_session: Option<i64> = None;
     while result.exit_code.is_none()
         && let Some(session) = result.session_id
     {
         let elapsed_ms =
             u64::try_from(nanocode_platform::elapsed(started).as_millis()).unwrap_or(u64::MAX);
         if elapsed_ms >= limit_ms {
-            shell.terminate(session, Some(caller.to_owned())).await;
-            timed_out = true;
+            if is_background {
+                background_session = Some(session);
+            } else {
+                shell.terminate(session, Some(caller.to_owned())).await;
+                timed_out = true;
+            }
             break;
         }
         let session = i32::try_from(session).map_err(|error| error.to_string())?;
@@ -69,6 +84,15 @@ pub async fn run(
         .from_caller(caller);
         result = shell.write_stdin(poll).await;
         output.push_str(&result.output);
+    }
+    if let Some(session) = background_session {
+        let bounded = truncate_middle(&output, DEFAULT_TOOL_OUTPUT_CHARS);
+        if bounded.is_empty() {
+            return Ok(format!("status: running (background session {session})"));
+        }
+        return Ok(format!(
+            "status: running (background session {session})\n{bounded}"
+        ));
     }
     if timed_out {
         let bounded = truncate_middle(&output, DEFAULT_TOOL_OUTPUT_CHARS);

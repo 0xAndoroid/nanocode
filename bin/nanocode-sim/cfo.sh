@@ -1203,6 +1203,11 @@ default_table='
 1 canary_grok_prompt_cache_key_omitted canary:16 --scenario grok --mutation prompt_cache_key_omitted
 1 canary_grok_tool_schema_name_mismatch canary:16 --scenario grok --mutation tool_schema_name_mismatch
 1 canary_grok_user_query_unwrapped canary:16 --scenario grok --mutation user_query_unwrapped
+1 canary_grok_code_mode_disabled canary:16 --scenario grok --mutation code_mode_disabled
+1 canary_grok_tool_image_dropped canary:16 --scenario grok --mutation tool_image_dropped
+1 canary_grok_todo_reminder_not_reset canary:16 --scenario grok --mutation todo_reminder_not_reset
+1 canary_grok_context_details_ignored canary:16 --scenario grok --mutation context_details_ignored
+1 canary_grok_should_retry_ignored canary:16 --scenario grok --mutation should_retry_ignored
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped

@@ -1,12 +1,15 @@
 use crate::compaction::{
-    CompactionStrategy, DEFAULT_COMPACTION_INPUT_RESERVE_TOKENS, build_compacted_history,
-    build_state_reminder, build_summary_prompt, fit_conversation_to_budget, is_degenerate_summary,
-    last_real_user_query, prepare_lossy_for_summarization, prepare_verbatim_for_summarization,
+    CompactionStrategy, DEFAULT_COMPACTION_INPUT_RESERVE_TOKENS,
+    build_compacted_history_with_recent, build_state_reminder, build_summary_prompt,
+    estimate_tool_specs_tokens, extract_recent_messages, fit_conversation_to_budget,
+    is_degenerate_summary, last_real_user_query, prepare_lossy_for_summarization,
+    prepare_verbatim_for_summarization,
 };
 use crate::durability::{FAMILY, FORMAT, GrokCheckpoint};
 use crate::fold::{
     GrokCompacted, GrokDecision, GrokFold, GrokPinnedTemplate, GrokStepOut, GrokToolOut,
 };
+use crate::nanotools::{NanoTools, ToolCallOutput};
 use crate::prompts::{
     AUTO_CONTINUE_PROMPT, TODO_REMINDER, TURNS_BETWEEN_TODO_REMINDERS, TURNS_SINCE_TODO_WRITE,
     build_agents_md_reminder, build_system_prompt, build_user_info, wrap_user_query,
@@ -25,9 +28,10 @@ use nanocode_agent_core::{
     estimate_grok_cost,
 };
 use nanocode_backend_grok_client::{
-    Client, ContentPart, GrokError, GrokItem, GrokResponse, GrokToolCall, GrokToolSpec, GrokUsage,
-    HostedTool, IncompleteReason, ResponsesRequest, StreamDelta, ToolChoice,
-    default_auto_compact_threshold_percent, default_context_window, normalize_model_id,
+    Client, ContentPart, GrokError, GrokItem, GrokResponse, GrokToolCall, GrokUsage, HostedTool,
+    IncompleteReason, ResponsesRequest, StreamDelta, ToolChoice,
+    default_auto_compact_threshold_percent, default_context_window, estimate_items_tokens,
+    normalize_model_id,
 };
 use nanocode_backend_grok_tools::Engine;
 use nanocode_durability::{
@@ -40,9 +44,8 @@ use nanocode_durability::{
 };
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{Atom, Signal, Slot};
-use nanocode_tool_contracts::{ToolContext, ToolInput, ToolOutputBody, ToolOutputContent};
+use nanocode_tool_contracts::ToolContext;
 use nanocode_tool_host::deadline::{Deadline, Reminders};
-use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_types::events::EventPayload;
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
@@ -79,7 +82,7 @@ pub(crate) struct DriverConfig {
     pub(crate) headless: bool,
     pub(crate) deadline: Option<Deadline>,
     pub(crate) engine: Engine,
-    pub(crate) runtime: ToolRuntime,
+    pub(crate) nano: NanoTools,
     pub(crate) handle: AgentHandle,
     pub(crate) durable: Option<Arc<DurableOwner>>,
     pub(crate) fact_log: Option<Arc<dyn FactLog>>,
@@ -317,7 +320,8 @@ impl Session {
     async fn settle_calls(&mut self, text: &str) -> Result<usize> {
         let open = self.state().open_calls.clone();
         for call in &open {
-            self.answer(call, text.to_owned(), true, 0).await?;
+            self.answer(call, GrokToolOut::failed(&call.name, text.to_owned()), 0)
+                .await?;
         }
         Ok(open.len())
     }
@@ -325,15 +329,11 @@ impl Session {
     async fn answer(
         &mut self,
         call: &GrokToolCall,
-        output: String,
-        is_error: bool,
+        out: GrokToolOut,
         duration_ns: u64,
     ) -> Result<()> {
-        let encoded = raw(&GrokToolOut {
-            tool_name: call.name.clone(),
-            output,
-            is_error,
-        })?;
+        let is_error = out.is_error;
+        let encoded = raw(&out)?;
         self.record(Fact::EffectResult(EffectResult {
             call_id: call.id.clone(),
             output: encoded,
@@ -356,16 +356,25 @@ impl Turn<'_> {
             .map(|(total, delta)| total.saturating_add(delta));
     }
 
-    fn usage(&self) -> TurnUsage {
-        let zero = UsdAmount::default();
-        let cost = self.cost_nano_usd.map(|nano| {
-            EstimatedUsdCost::new(
-                UsdAmount::from_nano_usd(nano),
-                zero,
-                zero,
-                zero,
-                ServiceTier::Standard,
-            )
+    fn usage(&self, model: &str) -> TurnUsage {
+        let normalized = normalize_model_id(model);
+        let tokens = GrokTokens {
+            input_tokens: self.usage.input_tokens,
+            cached_input_tokens: self.usage.cached_input_tokens,
+            output_tokens: self.usage.output_tokens,
+            reasoning_output_tokens: self.usage.reasoning_tokens,
+        };
+        let cost = estimate_grok_cost(&normalized, tokens).or_else(|| {
+            let zero = UsdAmount::default();
+            self.cost_nano_usd.map(|nano| {
+                EstimatedUsdCost::new(
+                    UsdAmount::from_nano_usd(nano),
+                    zero,
+                    zero,
+                    zero,
+                    ServiceTier::Standard,
+                )
+            })
         });
         let cost_status = if cost.is_some() {
             CostStatus::EstimatedFromUsage
@@ -539,25 +548,6 @@ impl Inner {
         self.session.put(session);
         self.busy.store(false, Ordering::Release);
         outcome.and(published).map(drop)
-    }
-
-    fn tool_specs(&self) -> Result<Vec<GrokToolSpec>> {
-        let definitions = self
-            .config
-            .runtime
-            .try_model_specs(&self.config.session_id)
-            .map_err(NanocodeError::InvalidRequest)?;
-        Ok(definitions
-            .into_iter()
-            .map(|definition| GrokToolSpec {
-                name: definition.name().to_owned(),
-                description: definition.description().to_owned(),
-                parameters: definition
-                    .parameters()
-                    .and_then(|schema| serde_json::to_value(schema).ok())
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-            })
-            .collect())
     }
 
     fn ensure_template_sync(&self, state: &GrokFold) -> GrokPinnedTemplate {
@@ -735,7 +725,7 @@ impl Inner {
         outcome: &Result<TurnResult>,
         duration_ns: u64,
     ) {
-        let usage = turn.usage();
+        let usage = turn.usage(self.config.model.as_str());
         match outcome {
             Ok(result) => emit(
                 events,
@@ -772,6 +762,7 @@ impl Inner {
     }
 
     async fn begin(&self, session: &mut Session, turn: &mut Turn<'_>) -> Result<Option<String>> {
+        self.config.nano.begin_turn();
         if session.state().template.is_none() {
             let template = self.ensure_template_sync(session.state());
             session.decide(GrokDecision::Template(template)).await?;
@@ -962,9 +953,7 @@ impl Inner {
         session: &Session,
         turn: &Turn<'_>,
     ) -> std::result::Result<GrokResponse, GrokError> {
-        let specs = self
-            .tool_specs()
-            .map_err(|error| GrokError::InvalidRequest(error.to_string()))?;
+        let specs = self.config.nano.specs();
         let state = session.state();
         let req_id = format!("{}-{}", turn.request_id, state.turn);
         let request = ResponsesRequest {
@@ -975,7 +964,7 @@ impl Inner {
             thinking: *self.thinking.get(),
             max_output_tokens: self.config.max_output_tokens,
             items: &state.items,
-            tools: &specs,
+            tools: specs,
             hosted_tools: &self.config.hosted_tools,
             tool_choice: Some(ToolChoice::Auto),
             stream: true,
@@ -1002,7 +991,7 @@ impl Inner {
             });
         match unless_cancelled(turn.cancel, call).await {
             Ok(result) => result,
-            Err(_) => Err(GrokError::InvalidRequest("turn cancelled".to_owned())),
+            Err(_) => Err(GrokError::Cancelled),
         }
     }
 
@@ -1013,7 +1002,10 @@ impl Inner {
         response: GrokResponse,
         duration_ns: u64,
     ) -> Result<Stepped> {
-        let cost_nano_usd = estimate_step_cost(self.config.model.as_str(), &response.usage);
+        let cost_nano_usd = response
+            .usage
+            .reported_cost_nano_usd()
+            .or_else(|| estimate_step_cost(self.config.model.as_str(), &response.usage));
         turn.add_usage(&response.usage, cost_nano_usd);
         if !response.text.is_empty() && response.tool_calls.is_empty() {
             emit(
@@ -1072,7 +1064,7 @@ impl Inner {
                         model_out,
                         block: u32::try_from(index).unwrap_or(u32::MAX),
                     }),
-                    cell: false,
+                    cell: self.config.nano.is_cell(&call.name),
                 }))
                 .await?;
             let parsed_args: Value =
@@ -1082,9 +1074,11 @@ impl Inner {
                 AgentEventKind::ToolCall,
                 &json!({ "call_id": call.id, "tool": call.name, "arguments": parsed_args }),
             );
-            let (text, is_error) = self.execute_tool(turn, call).await?;
+            let (out, is_error) = self
+                .execute_tool(turn, call, &parsed_args, session.state().turn)
+                .await?;
             if is_error {
-                let sig = format!("{}:{}:{}", call.name, call.arguments, text);
+                let sig = format!("{}:{}:{}", call.name, call.arguments, out.text);
                 if last_error_sig.as_deref() == Some(sig.as_str()) {
                     *consecutive_tool_errors += 1;
                 } else {
@@ -1102,7 +1096,7 @@ impl Inner {
                 *consecutive_tool_errors = 0;
             }
             let duration_ns = elapsed_ns(started);
-            let shown = text.floor_char_boundary(EVENT_RESULT_BYTES);
+            let shown = out.text.floor_char_boundary(EVENT_RESULT_BYTES);
             emit(
                 &turn.prompt.events,
                 AgentEventKind::ToolResult,
@@ -1111,23 +1105,36 @@ impl Inner {
                     "tool": call.name,
                     "status": if is_error { "failed" } else { "completed" },
                     "duration_ns": duration_ns,
-                    "result": &text[..shown],
+                    "result": &out.text[..shown],
                 }),
             );
-            session.answer(call, text, is_error, duration_ns).await?;
+            let todos = (out.todo_written || (call.name == "todo_write" && !is_error))
+                .then(|| self.config.engine.todos());
+            session
+                .answer(
+                    call,
+                    GrokToolOut {
+                        tool_name: call.name.clone(),
+                        output: out.text,
+                        is_error,
+                        images: out.images,
+                        todo_written: out.todo_written,
+                        todos,
+                    },
+                    duration_ns,
+                )
+                .await?;
         }
         Ok(())
     }
 
-    async fn execute_tool(&self, turn: &Turn<'_>, call: &GrokToolCall) -> Result<(String, bool)> {
-        let raw_args = RawValue::from_string(if call.arguments.trim().is_empty() {
-            "{}".to_owned()
-        } else {
-            call.arguments.clone()
-        })
-        .map_err(|error| {
-            NanocodeError::InvalidRequest(format!("invalid tool arguments: {error}"))
-        })?;
+    async fn execute_tool(
+        &self,
+        turn: &Turn<'_>,
+        call: &GrokToolCall,
+        parsed_args: &Value,
+        model_call_index: u64,
+    ) -> Result<(ToolCallOutput, bool)> {
         let turn_id = turn.turn_id.clone();
         let context = ToolContext::new(
             self.config.model.as_str(),
@@ -1138,33 +1145,23 @@ impl Inner {
         )
         .with_turn_id(Some(&turn_id))
         .with_root_session_id(Some(&self.config.lineage.root_session_id));
-        let call_fut =
-            self.config
-                .runtime
-                .execute_tool(&call.name, ToolInput::Function(raw_args), context);
+        let call_fut = self.config.nano.call(
+            &call.name,
+            parsed_args,
+            context,
+            &turn.prompt.events,
+            model_call_index,
+        );
         match unless_cancelled(turn.cancel, call_fut).await? {
-            Ok(output) => {
-                let text = match output.output {
-                    ToolOutputBody::Text(text) => text,
-                    ToolOutputBody::Content(parts) => parts
-                        .into_iter()
-                        .filter_map(|part| match part {
-                            ToolOutputContent::InputText { text } => Some(text),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                };
-                Ok((text, !output.success))
-            }
-            Err(error) => Ok((error.to_string(), true)),
+            Ok(output) => Ok((output, false)),
+            Err(output) => Ok((output, true)),
         }
     }
 
     async fn run_compaction(
         &self,
         session: &mut Session,
-        turn: Option<&mut Turn<'_>>,
+        mut turn: Option<&mut Turn<'_>>,
         instructions: Option<&str>,
         auto_continue: bool,
     ) -> Result<()> {
@@ -1175,8 +1172,23 @@ impl Inner {
         let template = self.ensure_template_sync(session.state());
         match self.config.compaction_strategy {
             CompactionStrategy::Server => {
-                self.run_server_compaction(session, turn, &template, auto_continue)
+                match self
+                    .run_server_compaction(session, turn.as_deref_mut(), &template, auto_continue)
                     .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(NanocodeError::TurnCancelled) => Err(NanocodeError::TurnCancelled),
+                    Err(_) => {
+                        self.run_summary_compaction(
+                            session,
+                            turn,
+                            &template,
+                            instructions,
+                            auto_continue,
+                        )
+                        .await
+                    }
+                }
             }
             CompactionStrategy::Summary => {
                 self.run_summary_compaction(session, turn, &template, instructions, auto_continue)
@@ -1204,7 +1216,10 @@ impl Inner {
             )
             .await
             .map_err(map_grok_error)?;
-        let cost_nano_usd = estimate_step_cost(self.config.model.as_str(), &response.usage);
+        let cost_nano_usd = response
+            .usage
+            .reported_cost_nano_usd()
+            .or_else(|| estimate_step_cost(self.config.model.as_str(), &response.usage));
         let mut compacted_items = Vec::new();
         let has_system = response
             .output
@@ -1212,12 +1227,29 @@ impl Inner {
             .any(|item| matches!(item, GrokItem::System { .. }));
         if !has_system {
             compacted_items.push(GrokItem::system(template.system_prompt.clone()));
+        }
+        let has_user_info = response
+            .output
+            .iter()
+            .any(|item| item.user_text_joined().contains("<user_info>"));
+        if !has_user_info {
             compacted_items.push(GrokItem::user_meta(template.user_info.clone()));
-            if let Some(agents) = &template.agents_md_reminder {
-                compacted_items.push(GrokItem::user_meta(agents.clone()));
-            }
+        }
+        if let Some(agents) = &template.agents_md_reminder
+            && !response
+                .output
+                .iter()
+                .any(|item| item.user_text_joined() == *agents)
+        {
+            compacted_items.push(GrokItem::user_meta(agents.clone()));
         }
         compacted_items.extend(response.output);
+        if let Some(reminder) = build_state_reminder(
+            &self.config.engine.edited_paths(),
+            &self.config.engine.todos(),
+        ) {
+            compacted_items.push(GrokItem::user_meta(reminder));
+        }
         if auto_continue {
             compacted_items.push(GrokItem::user_meta(AUTO_CONTINUE_PROMPT));
         }
@@ -1257,91 +1289,108 @@ impl Inner {
         instructions: Option<&str>,
         auto_continue: bool,
     ) -> Result<()> {
-        let specs = self.tool_specs()?;
+        let specs = self.config.nano.specs();
         let summary_prompt = build_summary_prompt(instructions);
-        let budget = self
+        let tool_tokens = estimate_tool_specs_tokens(specs);
+        let fitted_budget = self
             .context_window()
             .saturating_sub(DEFAULT_COMPACTION_INPUT_RESERVE_TOKENS)
+            .saturating_sub(tool_tokens)
+            .max(8_000);
+        let lossy_budget = (self.context_window().saturating_mul(7) / 10)
+            .saturating_sub(tool_tokens)
             .max(8_000);
         let base_items = session.state().items.clone();
         let last_query = last_real_user_query(&base_items);
+        let recent_messages = extract_recent_messages(&base_items, fitted_budget / 5);
+        let verbatim = prepare_verbatim_for_summarization(&base_items);
+        let start_stage: u8 = if estimate_items_tokens(&verbatim) > fitted_budget {
+            1
+        } else {
+            0
+        };
         let mut total_usage = GrokUsage::default();
         let mut total_cost = Some(0_u64);
         let mut raw_summary: Option<String> = None;
 
-        for stage in 0_u8..3 {
+        'stages: for stage in start_stage..=2 {
             let mut input_items = match stage {
-                0 => prepare_verbatim_for_summarization(&base_items),
-                1 => fit_conversation_to_budget(
-                    prepare_verbatim_for_summarization(&base_items),
-                    budget,
-                ),
-                _ => prepare_lossy_for_summarization(&base_items, budget),
+                0 => verbatim.clone(),
+                1 => fit_conversation_to_budget(verbatim.clone(), fitted_budget),
+                _ => prepare_lossy_for_summarization(&base_items, lossy_budget),
             };
             input_items.push(GrokItem::user_meta(summary_prompt.clone()));
-            let req_id = format!("compact-s{stage}-{}", nanocode_platform::uuid_v7());
-            let request = ResponsesRequest {
-                model: self.config.model.as_str(),
-                session_id: &self.config.session_id,
-                request_id: &req_id,
-                turn_index: None,
-                thinking: *self.thinking.get(),
-                max_output_tokens: self.config.max_output_tokens,
-                items: &input_items,
-                tools: &specs,
-                hosted_tools: &self.config.hosted_tools,
-                tool_choice: Some(ToolChoice::None),
-                stream: true,
-            };
-            let leak_events = turn
-                .as_deref()
-                .filter(|_| mutated(Mutation::CompactionSummaryLeaked))
-                .map(|t| t.prompt.events.clone());
-            let result = self
-                .config
-                .client
-                .stream_responses(&request, |delta| {
-                    if let (Some(events), StreamDelta::Text(text)) = (&leak_events, delta) {
-                        emit(
-                            events,
-                            AgentEventKind::AssistantDelta,
-                            &json!({ "delta": text }),
-                        );
+            for attempt in 0_u8..3 {
+                let req_id = format!(
+                    "compact-s{stage}-a{attempt}-{}",
+                    nanocode_platform::uuid_v7()
+                );
+                let request = ResponsesRequest {
+                    model: self.config.model.as_str(),
+                    session_id: &self.config.session_id,
+                    request_id: &req_id,
+                    turn_index: None,
+                    thinking: *self.thinking.get(),
+                    max_output_tokens: self.config.max_output_tokens,
+                    items: &input_items,
+                    tools: specs,
+                    hosted_tools: &self.config.hosted_tools,
+                    tool_choice: Some(ToolChoice::None),
+                    stream: true,
+                };
+                let leak_events = turn
+                    .as_deref()
+                    .filter(|_| mutated(Mutation::CompactionSummaryLeaked))
+                    .map(|t| t.prompt.events.clone());
+                let result = self
+                    .config
+                    .client
+                    .stream_responses(&request, |delta| {
+                        if let (Some(events), StreamDelta::Text(text)) = (&leak_events, delta) {
+                            emit(
+                                events,
+                                AgentEventKind::AssistantDelta,
+                                &json!({ "delta": text }),
+                            );
+                        }
+                    })
+                    .await;
+                match result {
+                    Ok(response) => {
+                        let step_cost = response.usage.reported_cost_nano_usd().or_else(|| {
+                            estimate_step_cost(self.config.model.as_str(), &response.usage)
+                        });
+                        total_usage.add_assign(response.usage);
+                        total_cost = total_cost
+                            .zip(step_cost)
+                            .map(|(acc, delta)| acc.saturating_add(delta));
+                        if is_degenerate_summary(&response.text, response.usage.input_tokens) {
+                            continue;
+                        }
+                        raw_summary = Some(response.text);
+                        break 'stages;
                     }
-                })
-                .await;
-            match result {
-                Ok(response) => {
-                    let step_cost = estimate_step_cost(self.config.model.as_str(), &response.usage);
-                    total_usage.add_assign(response.usage);
-                    total_cost = total_cost
-                        .zip(step_cost)
-                        .map(|(acc, delta)| acc.saturating_add(delta));
-                    if is_degenerate_summary(&response.text, response.usage.input_tokens)
-                        && stage < 2
-                    {
-                        continue;
+                    Err(GrokError::ContextLengthExceeded(_)) if stage < 2 => {
+                        continue 'stages;
                     }
-                    raw_summary = Some(response.text);
-                    break;
+                    Err(error) => return Err(map_grok_error(error)),
                 }
-                Err(GrokError::ContextLengthExceeded(_)) if stage < 2 => continue,
-                Err(error) => return Err(map_grok_error(error)),
             }
         }
 
         let summary_text = raw_summary.ok_or_else(|| {
-            NanocodeError::InvalidRequest("grok compaction did not produce a summary".into())
+            NanocodeError::InvalidRequest("grok compaction did not produce a valid summary".into())
         })?;
         let state_reminder = build_state_reminder(
             &self.config.engine.edited_paths(),
             &self.config.engine.todos(),
         );
-        let compacted_items = build_compacted_history(
+        let compacted_items = build_compacted_history_with_recent(
             template.system_prompt.clone(),
             template.user_info.clone(),
             template.agents_md_reminder.clone(),
             last_query,
+            recent_messages,
             &summary_text,
             state_reminder,
             auto_continue.then_some(AUTO_CONTINUE_PROMPT),
@@ -1379,7 +1428,7 @@ impl Inner {
             request_id: turn.prompt.request_id.clone(),
             turn_id: Some(turn.turn_id.clone()),
             final_message,
-            usage: Some(turn.usage()),
+            usage: Some(turn.usage(self.config.model.as_str())),
             boundary: None,
         }
     }

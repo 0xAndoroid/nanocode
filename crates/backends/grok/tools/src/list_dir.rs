@@ -1,34 +1,97 @@
 use crate::path::resolve_workspace_path;
+use nanocode_process_contracts::{
+    ExecCommand, FileHost, OutputUnit, SessionEnvironment, ShellExecutor, WriteStdin,
+};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 10_000;
 const TOP_K_EXTENSIONS: usize = 3;
 const MAX_DIR_DEPTH: usize = 4;
+const LIST_TIMEOUT_MS: u64 = 15_000;
+const POLL_WINDOW_MS: u64 = 5_000;
 
-pub async fn run(workspace: &Path, args: &Value) -> Result<String, String> {
+pub async fn run(
+    shell: &dyn ShellExecutor,
+    files: &dyn FileHost,
+    workspace: &Path,
+    environment: Option<&SessionEnvironment>,
+    args: &Value,
+) -> Result<String, String> {
     let target = args
         .get("target_directory")
         .and_then(Value::as_str)
         .unwrap_or(".");
     let resolved = resolve_workspace_path(workspace, target);
-    let metadata = std::fs::metadata(&resolved)
-        .map_err(|_| format!("Directory not found: {}", resolved.display()))?;
-    if !metadata.is_dir() {
+    let ignored = load_root_gitignore(files, workspace).await;
+    let command = build_find_command(&resolved, &ignored);
+    let caller = environment
+        .map(SessionEnvironment::session_id)
+        .unwrap_or("grok");
+    let started = nanocode_platform::now();
+    let mut request = ExecCommand::new(
+        command,
+        Some(workspace.to_string_lossy().into_owned()),
+        None,
+        Some(false),
+        false,
+        Some(POLL_WINDOW_MS),
+        Some(usize::MAX),
+    )
+    .with_output_unit(OutputUnit::Chars)
+    .from_caller(caller);
+    if let Some(env) = environment {
+        request = request.with_session(env.clone());
+    }
+    let mut result = shell.execute(request, workspace).await;
+    let mut output = std::mem::take(&mut result.output);
+    while result.exit_code.is_none()
+        && let Some(session) = result.session_id
+    {
+        let elapsed_ms =
+            u64::try_from(nanocode_platform::elapsed(started).as_millis()).unwrap_or(u64::MAX);
+        if elapsed_ms >= LIST_TIMEOUT_MS {
+            shell.terminate(session, Some(caller.to_owned())).await;
+            return Err("list_dir timed out".to_owned());
+        }
+        let session = i32::try_from(session).map_err(|error| error.to_string())?;
+        let poll = WriteStdin::new(
+            session,
+            String::new(),
+            Some(
+                LIST_TIMEOUT_MS
+                    .saturating_sub(elapsed_ms)
+                    .min(POLL_WINDOW_MS),
+            ),
+            Some(usize::MAX),
+        )
+        .with_output_unit(OutputUnit::Chars)
+        .from_caller(caller);
+        result = shell.write_stdin(poll).await;
+        output.push_str(&result.output);
+    }
+    let trimmed = output.trim();
+    if trimmed.contains("__MISSING__") {
+        return Err(format!("Directory not found: {}", resolved.display()));
+    }
+    if trimmed.contains("__NOT_DIR__") {
         return Err(format!("Path is not a directory: {}", resolved.display()));
     }
-    let ignored = load_root_gitignore(workspace);
-    Ok(render_bfs_tree(
-        &resolved,
-        &ignored,
-        DEFAULT_MAX_OUTPUT_CHARS,
-    ))
+    if result.exit_code.unwrap_or(0) != 0 && !trimmed.contains("__DIRS__") {
+        return Err(format!(
+            "Failed to list directory {}: {}",
+            resolved.display(),
+            trimmed
+        ));
+    }
+    let tree = parse_find_output(&resolved, &output, &ignored);
+    Ok(render_bfs_tree(&resolved, &tree, DEFAULT_MAX_OUTPUT_CHARS))
 }
 
-fn load_root_gitignore(workspace: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(workspace.join(".gitignore")) else {
+async fn load_root_gitignore(files: &dyn FileHost, workspace: &Path) -> Vec<String> {
+    let Ok(Some(text)) = files.read(&workspace.join(".gitignore")).await else {
         return Vec::new();
     };
     text.lines()
@@ -36,6 +99,40 @@ fn load_root_gitignore(workspace: &Path) -> Vec<String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('!'))
         .map(|line| line.trim_end_matches('/').to_owned())
         .collect()
+}
+
+fn build_find_command(resolved: &Path, ignored: &[String]) -> String {
+    let quoted_root = shell_quote(&resolved.display().to_string());
+    let mut prune_expr = String::from("-name '.*'");
+    let mut seen = BTreeSet::new();
+    for pattern in ignored {
+        if pattern.is_empty() || pattern.contains('/') || !seen.insert(pattern.as_str()) {
+            continue;
+        }
+        let _ = write!(&mut prune_expr, " -o -name {}", shell_quote(pattern));
+    }
+    format!(
+        "if [ ! -e {quoted_root} ]; then printf '__MISSING__\\n'; exit 1; fi; \
+if [ ! -d {quoted_root} ]; then printf '__NOT_DIR__\\n'; exit 1; fi; \
+printf '__DIRS__\\n'; \
+find {quoted_root} -mindepth 1 \\( {prune_expr} \\) -prune -o -type d -print 2>/dev/null || true; \
+printf '__FILES__\\n'; \
+find {quoted_root} -mindepth 1 \\( {prune_expr} \\) -prune -o ! -type d -print 2>/dev/null || true"
+    )
+}
+
+fn shell_quote(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 fn is_ignored(name: &str, ignored: &[String]) -> bool {
@@ -51,50 +148,158 @@ fn is_ignored(name: &str, ignored: &[String]) -> bool {
     })
 }
 
-fn render_bfs_tree(root: &Path, ignored: &[String], budget: usize) -> String {
-    let mut output = format!("{}/\n", root.display());
-    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
-    queue.push_back((root.to_path_buf(), 0));
-    let mut truncated = false;
+struct DirIndex {
+    children: BTreeMap<PathBuf, Vec<(String, PathBuf, bool)>>,
+}
 
-    while let Some((dir, depth)) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+fn parse_find_output(root: &Path, output: &str, ignored: &[String]) -> DirIndex {
+    let mut children: BTreeMap<PathBuf, Vec<(String, PathBuf, bool)>> = BTreeMap::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut in_files = false;
+    let mut started = false;
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "__DIRS__" {
+            started = true;
+            in_files = false;
+            continue;
+        }
+        if line == "__FILES__" {
+            started = true;
+            in_files = true;
+            continue;
+        }
+        if !started || line.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(line);
+        if path == root {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
-        let mut children: Vec<(String, PathBuf, bool)> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name().to_str()?.to_owned();
-                if is_ignored(&name, ignored) {
-                    return None;
-                }
-                let path = entry.path();
-                let is_dir = entry.file_type().ok().is_some_and(|ft| ft.is_dir());
-                Some((name, path, is_dir))
-            })
-            .collect();
-        children.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+        let mut ignored_any = false;
+        for component in rel.components() {
+            let name = component.as_os_str().to_string_lossy();
+            if is_ignored(&name, ignored) {
+                ignored_any = true;
+                break;
+            }
+        }
+        if ignored_any {
+            continue;
+        }
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let is_dir = !in_files;
+        children
+            .entry(parent)
+            .or_default()
+            .push((name.to_owned(), path, is_dir));
+    }
+    for entries in children.values_mut() {
+        entries.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+    }
+    DirIndex { children }
+}
+
+struct TreeNode {
+    line: String,
+    path: PathBuf,
+    depth: usize,
+    is_dir: bool,
+    expanded: bool,
+    children: Vec<usize>,
+}
+
+fn render_bfs_tree(root: &Path, index: &DirIndex, budget: usize) -> String {
+    let header = format!("{}/\n", root.display());
+    let mut nodes = vec![TreeNode {
+        line: header.clone(),
+        path: root.to_path_buf(),
+        depth: 0,
+        is_dir: true,
+        expanded: false,
+        children: Vec::new(),
+    }];
+    let mut used = header.len();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    queue.push_back(0);
+    let mut truncated = false;
+
+    while let Some(node_idx) = queue.pop_front() {
+        let dir = nodes[node_idx].path.clone();
+        let depth = nodes[node_idx].depth;
+        let children = index.children.get(&dir).cloned().unwrap_or_default();
 
         let indent = "  ".repeat(depth + 1);
+        let mut child_indices = Vec::with_capacity(children.len());
         for (name, path, is_dir) in children {
             let line = if is_dir {
                 if depth + 1 >= MAX_DIR_DEPTH {
-                    format!("{indent}{name}/ ({})\n", summarize_dir(&path, ignored))
+                    format!("{indent}- {name}/ {}\n", summarize_dir(&path, index))
                 } else {
-                    queue.push_back((path, depth + 1));
-                    format!("{indent}{name}/\n")
+                    format!("{indent}- {name}/\n")
                 }
             } else {
-                format!("{indent}{name}\n")
+                format!("{indent}- {name}\n")
             };
-            if output.len() + line.len() > budget {
+            if used + line.len() > budget {
                 truncated = true;
                 break;
             }
-            output.push_str(&line);
+            used += line.len();
+            let idx = nodes.len();
+            let can_expand = is_dir && depth + 1 < MAX_DIR_DEPTH;
+            nodes.push(TreeNode {
+                line,
+                path,
+                depth: depth + 1,
+                is_dir,
+                expanded: false,
+                children: Vec::new(),
+            });
+            child_indices.push(idx);
+            if can_expand {
+                queue.push_back(idx);
+            }
         }
+        nodes[node_idx].expanded = true;
+        nodes[node_idx].children = child_indices;
         if truncated {
             break;
+        }
+    }
+
+    let mut output = String::with_capacity(used + 160);
+    let mut stack = vec![0_usize];
+    while let Some(idx) = stack.pop() {
+        let node = &nodes[idx];
+        if idx > 0 && node.is_dir && !node.expanded && node.depth < MAX_DIR_DEPTH {
+            let indent = "  ".repeat(node.depth);
+            let name = node
+                .path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("");
+            let _ = writeln!(
+                &mut output,
+                "{indent}- {name}/ {}",
+                summarize_dir(&node.path, index)
+            );
+        } else {
+            output.push_str(&node.line);
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
         }
     }
 
@@ -106,35 +311,33 @@ fn render_bfs_tree(root: &Path, ignored: &[String], budget: usize) -> String {
     output
 }
 
-fn summarize_dir(dir: &Path, ignored: &[String]) -> String {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return "unreadable".to_owned();
-    };
+fn summarize_dir(dir: &Path, index: &DirIndex) -> String {
+    let mut queue = VecDeque::new();
+    queue.push_back(dir.to_path_buf());
     let mut files = 0_u64;
-    let mut dirs = 0_u64;
     let mut extensions: BTreeMap<String, u64> = BTreeMap::new();
-    for entry in entries.filter_map(Result::ok) {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+
+    while let Some(current) = queue.pop_front() {
+        let Some(entries) = index.children.get(&current) else {
             continue;
         };
-        if is_ignored(&name, ignored) {
-            continue;
-        }
-        if entry.file_type().ok().is_some_and(|ft| ft.is_dir()) {
-            dirs += 1;
-        } else {
-            files += 1;
-            let ext = entry
-                .path()
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map_or_else(|| "other".to_owned(), |ext| format!(".{ext}"));
-            *extensions.entry(ext).or_insert(0) += 1;
+        for (_, path, is_dir) in entries {
+            if *is_dir {
+                queue.push_back(path.clone());
+            } else {
+                files += 1;
+                let ext = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map_or_else(|| "other".to_owned(), |ext| format!("*.{ext}"));
+                *extensions.entry(ext).or_insert(0) += 1;
+            }
         }
     }
+
     let mut ranked: Vec<(String, u64)> = extensions.into_iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    let mut summary = format!("{files} files, {dirs} dirs");
+    let mut summary = format!("[{files} files in subtree");
     if !ranked.is_empty() {
         summary.push_str(": ");
         for (index, (ext, count)) in ranked.into_iter().take(TOP_K_EXTENSIONS).enumerate() {
@@ -144,5 +347,6 @@ fn summarize_dir(dir: &Path, ignored: &[String]) -> String {
             let _ = write!(&mut summary, "{count} {ext}");
         }
     }
+    summary.push(']');
     summary
 }

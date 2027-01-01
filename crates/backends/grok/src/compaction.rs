@@ -1,11 +1,11 @@
 use crate::prompts::wrap_user_query;
-use nanocode_backend_grok_client::{ContentPart, GrokItem, estimate_items_tokens};
+use nanocode_backend_grok_client::{ContentPart, GrokItem, GrokToolSpec, estimate_items_tokens};
 use nanocode_backend_grok_tools::TodoItem;
 use serde::{Deserialize, Serialize};
 
 pub const MIN_SUMMARY_SEED_CHARS: usize = 500;
 pub const MIN_DEGENERATE_CHECK_INPUT_TOKENS: u64 = 2_000;
-pub const DEFAULT_COMPACTION_INPUT_RESERVE_TOKENS: u64 = 32_000;
+pub const DEFAULT_COMPACTION_INPUT_RESERVE_TOKENS: u64 = 32_768;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,6 +13,12 @@ pub enum CompactionStrategy {
     #[default]
     Summary,
     Server,
+}
+
+#[must_use]
+pub fn estimate_tool_specs_tokens(specs: &[GrokToolSpec]) -> u64 {
+    let bytes = serde_json::to_vec(specs).map_or(0, |encoded| encoded.len());
+    u64::try_from(bytes.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
 const FULL_REPLACE_SUMMARY_TEMPLATE: &str = concat!(
@@ -175,6 +181,12 @@ pub fn prepare_lossy_for_summarization(items: &[GrokItem], max_tokens: u64) -> V
                         ContentPart::Image { .. } => ContentPart::Text {
                             text: "[image]".to_owned(),
                         },
+                        ContentPart::File { filename, .. } => ContentPart::Text {
+                            text: filename.as_deref().map_or_else(
+                                || "[file]".to_owned(),
+                                |name| format!("[file: {name}]"),
+                            ),
+                        },
                     })
                     .collect();
                 Some(GrokItem::User {
@@ -218,12 +230,15 @@ pub fn fit_conversation_to_budget(items: Vec<GrokItem>, max_tokens: u64) -> Vec<
     let remaining_budget = max_tokens.saturating_sub(head_tokens);
     let mut kept_rev: Vec<Vec<GrokItem>> = Vec::new();
     let mut used = 0_u64;
-    for group in groups.into_iter().rev() {
+    for mut group in groups.into_iter().rev() {
         let cost = estimate_items_tokens(&group);
         if !kept_rev.is_empty() && used.saturating_add(cost) > remaining_budget {
             break;
         }
-        used = used.saturating_add(cost);
+        if kept_rev.is_empty() && cost > remaining_budget {
+            truncate_group_tool_results(&mut group, remaining_budget);
+        }
+        used = used.saturating_add(estimate_items_tokens(&group));
         kept_rev.push(group);
     }
     kept_rev.reverse();
@@ -231,6 +246,121 @@ pub fn fit_conversation_to_budget(items: Vec<GrokItem>, max_tokens: u64) -> Vec<
         head.extend(group);
     }
     head
+}
+
+fn truncate_group_tool_results(group: &mut [GrokItem], budget_tokens: u64) {
+    if estimate_items_tokens(group) <= budget_tokens {
+        return;
+    }
+    let budget_bytes = usize::try_from(budget_tokens.saturating_mul(4)).unwrap_or(usize::MAX);
+    let mut fixed_bytes = 0_usize;
+    let mut tool_result_count = 0_usize;
+    for item in group.iter() {
+        match item {
+            GrokItem::ToolResult {
+                content, images, ..
+            } => {
+                let image_bytes: usize = images.iter().map(ContentPart::estimated_bytes).sum();
+                fixed_bytes = fixed_bytes.saturating_add(image_bytes);
+                if !content.is_empty() {
+                    tool_result_count += 1;
+                }
+            }
+            other => {
+                fixed_bytes = fixed_bytes.saturating_add(other.estimated_bytes());
+            }
+        }
+    }
+    if tool_result_count == 0 {
+        return;
+    }
+    let available_tool_bytes = budget_bytes.saturating_sub(fixed_bytes);
+    let per_result_max = available_tool_bytes / tool_result_count;
+    for item in group.iter_mut() {
+        if let GrokItem::ToolResult { content, .. } = item
+            && content.len() > per_result_max
+        {
+            *content = middle_truncate(content, per_result_max);
+        }
+    }
+}
+
+fn middle_truncate(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const MARKER: &str = "\n...[truncated]...\n";
+    if max_bytes <= MARKER.len() + 2 {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_owned();
+    }
+    let keep = max_bytes - MARKER.len();
+    let head_budget = keep / 2;
+    let tail_budget = keep - head_budget;
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{}{MARKER}{}", &text[..head_end], &text[tail_start..])
+}
+
+#[must_use]
+pub fn extract_recent_messages(items: &[GrokItem], max_tokens: u64) -> Vec<GrokItem> {
+    if max_tokens == 0 {
+        return Vec::new();
+    }
+    let Some(last_user_idx) = items.iter().rposition(is_real_nonempty_user_query) else {
+        return Vec::new();
+    };
+    let mut tail = items[last_user_idx + 1..].to_vec();
+    while let Some(last_assistant_idx) = tail.iter().rposition(
+        |item| matches!(item, GrokItem::Assistant { tool_calls, .. } if !tool_calls.is_empty()),
+    ) {
+        let missing_result = match &tail[last_assistant_idx] {
+            GrokItem::Assistant { tool_calls, .. } => tool_calls.iter().any(|call| {
+                !tail[last_assistant_idx + 1..].iter().any(|item| {
+                    matches!(item, GrokItem::ToolResult { call_id, .. } if call_id == &call.id)
+                })
+            }),
+            _ => false,
+        };
+        if missing_result {
+            tail.truncate(last_assistant_idx);
+        } else {
+            break;
+        }
+    }
+    if tail.is_empty() || estimate_items_tokens(&tail) > max_tokens {
+        return Vec::new();
+    }
+    tail
+}
+
+fn is_real_nonempty_user_query(item: &GrokItem) -> bool {
+    match item {
+        GrokItem::User {
+            content,
+            synthetic: false,
+        } => {
+            let raw = content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            !unwrap_user_query(&raw).trim().is_empty()
+        }
+        _ => false,
+    }
 }
 
 #[must_use]
@@ -304,6 +434,30 @@ pub fn build_compacted_history(
     state_reminder: Option<String>,
     auto_continue: Option<&str>,
 ) -> Vec<GrokItem> {
+    build_compacted_history_with_recent(
+        system_prompt,
+        user_info,
+        agents_md_reminder,
+        last_user_query,
+        Vec::new(),
+        raw_summary,
+        state_reminder,
+        auto_continue,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_compacted_history_with_recent(
+    system_prompt: String,
+    user_info: String,
+    agents_md_reminder: Option<String>,
+    last_user_query: Option<String>,
+    recent_messages: Vec<GrokItem>,
+    raw_summary: &str,
+    state_reminder: Option<String>,
+    auto_continue: Option<&str>,
+) -> Vec<GrokItem> {
     let mut compacted = vec![
         GrokItem::system(system_prompt),
         GrokItem::user_meta(user_info),
@@ -314,6 +468,7 @@ pub fn build_compacted_history(
     if let Some(query) = last_user_query {
         compacted.push(GrokItem::user_text(wrap_user_query(&query)));
     }
+    compacted.extend(recent_messages);
     compacted.push(GrokItem::user_meta(format_compact_summary_content(
         raw_summary,
     )));

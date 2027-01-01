@@ -3,6 +3,7 @@ use nanocode_process_contracts::{
     ExecCommand, OutputUnit, SessionEnvironment, ShellExecutor, WriteStdin,
 };
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::path::Path;
 
 const CONTENT_LINE_DEFAULT: usize = 200;
@@ -31,22 +32,38 @@ pub async fn run(
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(CONTENT_LINE_DEFAULT)
         .min(CONTENT_LINE_LIMIT);
+    let output_mode = args
+        .get("output_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("content");
 
-    let mut command = String::from("rg --heading --line-number --color=never");
+    let mut command = String::from(
+        "rg --with-filename --color=never --max-columns 1000 --max-columns-preview --max-filesize 5M",
+    );
+    match output_mode {
+        "content" => command.push_str(" --heading --line-number"),
+        "files_with_matches" => command.push_str(" -l"),
+        "count" => command.push_str(" -c"),
+        other => {
+            return Err(format!(
+                "Invalid grep output_mode {other:?}: expected \"content\", \"files_with_matches\", or \"count\""
+            ));
+        }
+    }
     if lenient_bool(args.get("-i")).unwrap_or(false) {
         command.push_str(" -i");
     }
     if lenient_bool(args.get("multiline")).unwrap_or(false) {
         command.push_str(" -U --multiline-dotall");
     }
-    if let Some(before) = lenient_u64(args.get("-B")) {
-        command.push_str(&format!(" -B {before}"));
+    if let Some(before) = lenient_u64(args.get("-B")).filter(|value| *value > 0) {
+        let _ = write!(&mut command, " -B {before}");
     }
-    if let Some(after) = lenient_u64(args.get("-A")) {
-        command.push_str(&format!(" -A {after}"));
+    if let Some(after) = lenient_u64(args.get("-A")).filter(|value| *value > 0) {
+        let _ = write!(&mut command, " -A {after}");
     }
-    if let Some(context) = lenient_u64(args.get("-C")) {
-        command.push_str(&format!(" -C {context}"));
+    if let Some(context) = lenient_u64(args.get("-C")).filter(|value| *value > 0) {
+        let _ = write!(&mut command, " -C {context}");
     }
     if let Some(file_type) = args.get("type").and_then(Value::as_str) {
         command.push_str(" --type ");
@@ -112,6 +129,9 @@ pub async fn run(
     if code == 1 && output.trim().is_empty() {
         return Ok("No matches found.".to_owned());
     }
+    if code == 2 && output.contains("No files were searched") {
+        return Ok("No matches found.".to_owned());
+    }
     if code > 1 && output.trim().is_empty() {
         return Err(format!("grep exited with code {code}"));
     }
@@ -149,10 +169,11 @@ fn cap_grep_output(raw: &str, max_lines: usize, max_bytes: usize, max_line_chars
         emitted_lines += 1;
     }
     if truncated {
-        out.push_str(&format!(
+        let _ = write!(
+            &mut out,
             "\n... [output capped at {emitted_lines} lines; at least {} total lines]",
             raw.lines().count()
-        ));
+        );
     }
     out
 }

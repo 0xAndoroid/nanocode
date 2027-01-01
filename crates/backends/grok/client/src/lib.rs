@@ -16,8 +16,9 @@ pub use models::{
 };
 pub use sse::{StreamDelta, is_context_length_text};
 pub use types::{
-    CompactResponse, ContentPart, GrokError, GrokItem, GrokResponse, GrokToolCall, GrokToolSpec,
-    GrokUsage, HostedTool, IncompleteReason, ToolChoice, estimate_items_tokens,
+    CompactResponse, ContentPart, GeneratedImage, GrokError, GrokItem, GrokResponse, GrokToolCall,
+    GrokToolSpec, GrokUsage, HostedTool, IncompleteReason, ToolChoice, VideoGenerationRequest,
+    estimate_items_tokens,
 };
 pub use wire::{
     GROK_USER_AGENT, ResponsesRequest, build_compact_body, build_headers, build_responses_body,
