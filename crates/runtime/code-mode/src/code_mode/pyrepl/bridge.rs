@@ -5,6 +5,7 @@ use crate::{
     embedded::{
         CodeModeObserver, CodeModeUpdate, NestedToolCall, NestedToolRoute, OwnedToolContext,
     },
+    remote::constant_time_eq,
 };
 use nanocode_io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
@@ -337,7 +338,9 @@ impl TcpBridgeListener {
             std::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
         let addr = std_listener.local_addr()?;
         let listener = nanocode_executor::TcpListener::from_std(std_listener)?;
-        let token = generate_bridge_token()?;
+        let mut raw = [0_u8; BRIDGE_TOKEN_BYTES];
+        nanocode_platform::fill_random(&mut raw)?;
+        let token = crate::remote::hex_encode(&raw);
         Ok(Self {
             listener,
             addr,
@@ -366,26 +369,6 @@ impl TcpBridgeListener {
             return Ok(stream);
         }
     }
-}
-
-#[cfg(any(windows, test))]
-fn generate_bridge_token() -> io::Result<String> {
-    let mut raw = [0_u8; BRIDGE_TOKEN_BYTES];
-    nanocode_platform::fill_random(&mut raw)?;
-    let mut hex = String::with_capacity(raw.len() * 2);
-    for byte in raw {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok(hex)
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = left.len() ^ right.len();
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= usize::from(a ^ b);
-    }
-    diff == 0
 }
 
 pub(super) const BOOTSTRAP_PY: &str = r#"
