@@ -118,6 +118,14 @@ impl Signal {
         self.finish.is_empty()
     }
 
+    /// Returns a receiver-only future that resolves when [`Self::fire`] runs or this signal drops.
+    pub fn waiter(&self) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
+        let finished = self.finished.clone();
+        async move {
+            let _ = finished.await;
+        }
+    }
+
     pub async fn wait(&self) {
         let _ = self.finished.clone().await;
     }

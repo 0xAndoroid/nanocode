@@ -1039,6 +1039,18 @@ impl Inbound {
         }
     }
 
+    pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
+        let waiter = self
+            .shared
+            .upgrade()
+            .map(|shared| shared.close_signal.waiter());
+        async move {
+            if let Some(waiter) = waiter {
+                waiter.await;
+            }
+        }
+    }
+
     pub fn close(&self) {
         if let Some(shared) = self.shared.upgrade() {
             shared.close(CloseOrigin::Transport);
