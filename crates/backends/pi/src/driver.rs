@@ -485,7 +485,8 @@ pub struct DriverConfig {
     pub lineage: Lineage,
     pub workspace: PathBuf,
     pub model: ModelSelection,
-    pub thinking: Thinking,
+    pub thinking: Arc<Atom<Thinking>>,
+    pub stopped: Arc<AtomicBool>,
     pub max_output_tokens: Option<u32>,
     pub context_window: Option<u64>,
     pub auto_compact_window: Option<u64>,
@@ -527,8 +528,9 @@ struct ActiveTurn {
 pub struct Inner {
     config: DriverConfig,
     life: AtomicU8,
+    stopped: Arc<AtomicBool>,
     busy: AtomicBool,
-    thinking: Atom<Thinking>,
+    thinking: Arc<Atom<Thinking>>,
     auto_compact: Atom<Option<u64>>,
     messages: Atom<Vec<PiMessage>>,
     folded: Atom<Option<Folded<PiFold>>>,
@@ -555,7 +557,8 @@ pub struct Driver {
 impl Driver {
     #[must_use]
     pub fn new(mut config: DriverConfig) -> Self {
-        let thinking = config.thinking;
+        let thinking = Arc::clone(&config.thinking);
+        let stopped = Arc::clone(&config.stopped);
         let auto_compact = config.auto_compact_window;
         let messages = config.initial_messages.clone();
         let initial_round = u64::try_from(messages.len()).unwrap_or(0);
@@ -576,8 +579,9 @@ impl Driver {
             inner: Arc::new(Inner {
                 config,
                 life: AtomicU8::new(OPEN),
+                stopped,
                 busy: AtomicBool::new(false),
-                thinking: Atom::new(thinking),
+                thinking,
                 auto_compact: Atom::new(auto_compact),
                 messages: Atom::new(messages),
                 folded: Atom::new(folded),
@@ -1612,6 +1616,7 @@ impl Inner {
     ) -> Result<TurnResult> {
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("pi-turn-{turn_num}");
+        let instruction_revision = prompt.prompt.instruction_revision();
         self.model_calls.store(0, Ordering::Release);
         let started = nanocode_platform::now();
         let events = prompt.events.clone();
@@ -1812,6 +1817,7 @@ impl Inner {
                             0,
                         )
                         .with_turn_id(Some(&turn_id))
+                        .with_instruction_revision(instruction_revision)
                         .with_root_session_id(Some(&self.config.lineage.root_session_id));
                         let route = tool_routes
                             .get(&call.name)
@@ -2317,6 +2323,7 @@ impl Inner {
                         } else {
                             let ctx = ToolContext::new(model_name, session_id, &call.id, &[], 0)
                                 .with_turn_id(Some(turn_id))
+                                .with_instruction_revision(instruction_revision)
                                 .with_root_session_id(Some(root_session_id));
                             let tool_fut = execute_routed_tool(
                                 runtime,
@@ -2889,6 +2896,7 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             inner.life.store(CLOSING, Ordering::Release);
+            inner.stopped.store(true, Ordering::Release);
             if let Some(active) = (*inner.active.get()).as_ref() {
                 active.cancel.fire();
             }

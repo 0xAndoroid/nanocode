@@ -31,11 +31,37 @@ impl HarnessFamily {
         ModelSelection::for_family(self.clone())
     }
 
+    pub fn infer_for_model(model: &str) -> Option<Self> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if Model::known(trimmed).is_some() {
+            return Some(Self::Codex);
+        }
+        if trimmed.parse::<ClaudeModel>().is_ok() {
+            return Some(Self::Claude);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let bare = lower.strip_prefix("xai/").unwrap_or(&lower);
+        if bare.starts_with("gemini-") {
+            return Some(Self::new("antigravity"));
+        }
+        if bare == "grok-5" || bare == "grok5" || bare.starts_with("grok-") {
+            return Some(Self::new("grok"));
+        }
+        None
+    }
+
     pub fn default_model(&self) -> ModelSelection {
         if *self == Self::Codex {
             ModelSelection::Codex(Model::Sol62)
         } else if *self == Self::Claude {
             ModelSelection::Claude(ClaudeModel::Opus56)
+        } else if self.as_str() == "antigravity" {
+            ModelSelection::new(self.clone(), "gemini-4-neon")
+        } else if self.as_str() == "grok" {
+            ModelSelection::new(self.clone(), "grok-5-beta")
         } else {
             ModelSelection::new(self.clone(), "default")
         }

@@ -1208,6 +1208,8 @@ default_table='
 1 canary_grok_todo_reminder_not_reset canary:16 --scenario grok --mutation todo_reminder_not_reset
 1 canary_grok_context_details_ignored canary:16 --scenario grok --mutation context_details_ignored
 1 canary_grok_should_retry_ignored canary:16 --scenario grok --mutation should_retry_ignored
+1 canary_grok_routed_same_family_ignored canary:16 --scenario grok --mutation routed_same_family_ignored
+1 canary_grok_instruction_revision_dropped canary:16 --scenario grok --mutation instruction_revision_dropped
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped

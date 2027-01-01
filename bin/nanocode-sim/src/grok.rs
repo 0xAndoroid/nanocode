@@ -3,11 +3,19 @@ use std::{
     time::Duration,
 };
 
+use nanocode::claude::transport::{
+    HttpError as ClaudeHttpError, HttpFuture as ClaudeHttpFuture, HttpRequest as ClaudeHttpRequest,
+    HttpResponse as ClaudeHttpResponse, HttpTransport as ClaudeHttpTransport,
+};
 use nanocode::grok::{
     CompactionStrategy, DEFAULT_MODEL, Grok, GrokBuilder, GrokExtract, GrokFold, GrokHarness,
     HAND_TOOLS, MEDIA_TOOLS, RetryPolicy,
 };
-use nanocode::{GrokTokens, Thinking, estimate_grok_cost};
+use nanocode::pi::{OpenAiEndpoint, PiBuilder, PiHarness};
+use nanocode::{
+    ClaudeClient, ClaudeHarness, CodexHarness, GrokTokens, ModelSelection, Thinking,
+    estimate_grok_cost,
+};
 use nanocode_agent_core::PromptRequest;
 use nanocode_agent_core::events::AgentEventKind;
 use nanocode_backend_grok::sim::{Mutation as Rule, clear_mutation, set_mutation};
@@ -63,6 +71,8 @@ pub enum GrokMutation {
     TodoReminderNotReset,
     ContextDetailsIgnored,
     ShouldRetryIgnored,
+    RoutedSameFamilyIgnored,
+    InstructionRevisionDropped,
 }
 
 impl GrokMutation {
@@ -79,6 +89,8 @@ impl GrokMutation {
         Self::TodoReminderNotReset,
         Self::ContextDetailsIgnored,
         Self::ShouldRetryIgnored,
+        Self::RoutedSameFamilyIgnored,
+        Self::InstructionRevisionDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -96,12 +108,15 @@ impl GrokMutation {
             Self::TodoReminderNotReset => "todo_reminder_not_reset",
             Self::ContextDetailsIgnored => "context_details_ignored",
             Self::ShouldRetryIgnored => "should_retry_ignored",
+            Self::RoutedSameFamilyIgnored => "routed_same_family_ignored",
+            Self::InstructionRevisionDropped => "instruction_revision_dropped",
         }
     }
 
     fn apply(self) {
         clear_mutation();
         mutate_client(ClientMutation::None);
+        nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
         match self {
             Self::None => {}
             Self::StoreNotFalse => mutate_client(ClientMutation::StoreNotFalse),
@@ -118,6 +133,12 @@ impl GrokMutation {
             Self::CodeModeDisabled => set_mutation(Rule::CodeModeDisabled),
             Self::ToolImageDropped => set_mutation(Rule::ToolImageDropped),
             Self::TodoReminderNotReset => set_mutation(Rule::TodoReminderNotReset),
+            Self::RoutedSameFamilyIgnored => {
+                nanocode::router_sim::mutate(
+                    nanocode::router_sim::Mutation::RoutedSameFamilyIgnored,
+                );
+            }
+            Self::InstructionRevisionDropped => set_mutation(Rule::InstructionRevisionDropped),
         }
     }
 
@@ -142,6 +163,7 @@ pub struct GrokStats {
     pub server_compactions: u64,
     pub media_calls: u64,
     pub resumes: u64,
+    pub subagents_run: u64,
 }
 
 impl GrokStats {
@@ -152,6 +174,7 @@ impl GrokStats {
         self.server_compactions += other.server_compactions;
         self.media_calls += other.media_calls;
         self.resumes += other.resumes;
+        self.subagents_run += other.subagents_run;
     }
 }
 
@@ -1270,6 +1293,809 @@ async fn run_turn(
     })
 }
 
+#[derive(Clone)]
+struct CrossState {
+    calls: u64,
+    grok_child_calls: u64,
+    codex_calls: u64,
+    claude_calls: u64,
+    pi_calls: u64,
+    failure: Option<String>,
+}
+
+struct CrossGrokSender {
+    state: Arc<Atom<CrossState>>,
+}
+
+impl CrossGrokSender {
+    fn fail(&self, message: String) {
+        self.state.update(|state| {
+            if state.failure.is_none() {
+                state.failure = Some(message.clone());
+            }
+        });
+    }
+}
+
+fn input_outputs(input: &[Value]) -> Vec<String> {
+    input
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .map(|item| tool_output_text(item).unwrap_or_default())
+        .collect()
+}
+
+fn running_cell_id(output: &str) -> Option<String> {
+    let rest = output.split("Script running with cell ID ").nth(1)?;
+    let id = rest
+        .split(|ch: char| ch.is_whitespace() || ch == '.' || ch == ',' || ch == ')')
+        .next()
+        .unwrap_or_default();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn responses_sse(item: Value, call_seq: u64, model: &str) -> Response {
+    let events = [
+        json!({ "type": "response.created", "response": { "id": format!("resp_x_{call_seq}") } }),
+        json!({ "type": "response.output_item.done", "output_index": 0, "item": item }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": format!("resp_x_{call_seq}"),
+                "model": model,
+                "status": "completed",
+                "output": [],
+                "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 }
+            }
+        }),
+    ];
+    let mut out = String::new();
+    for event in &events {
+        out.push_str("event: ");
+        out.push_str(event["type"].as_str().unwrap_or_default());
+        out.push_str(
+            "
+data: ",
+        );
+        out.push_str(&event.to_string());
+        out.push_str(
+            "
+
+",
+        );
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("content-type"),
+        HeaderValue::from_static("text/event-stream"),
+    );
+    Response::new(
+        StatusCode::OK,
+        headers,
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(out.into_bytes()) },
+        )),
+    )
+}
+
+impl Sender for CrossGrokSender {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            let bytes = request.body.collect().await?;
+            let body: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| HttpError::new(error.to_string()))?;
+            let seq = self.state.update(|state| {
+                state.calls += 1;
+                state.calls
+            });
+
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_MODEL)
+                .to_owned();
+            let input = body
+                .get("input")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let encoded = Value::Array(input.clone()).to_string();
+            let outputs = input_outputs(&input);
+            if encoded.contains("subagent-parent-grok") {
+                if outputs.is_empty() {
+                    let code = r#"
+const [g, cx, cl, pi] = await Promise.all([
+  tools.spawn_agent({
+    role: 'grok-worker',
+    task: 'grok-same-family-task',
+    harness: null,
+    model: null,
+    thinking: null,
+    reasoning_mode: null,
+    output_contract: { kind: 'object', fields: [{ name: 'step', required: true, schema: { kind: 'string' } }] },
+  }),
+  tools.spawn_agent({
+    role: 'codex-worker',
+    task: 'codex-from-grok-task',
+    harness: 'codex',
+    model: 'gpt-6-luna',
+    thinking: null,
+    reasoning_mode: null,
+    output_contract: { kind: 'string' },
+  }),
+  tools.spawn_agent({
+    role: 'claude-worker',
+    task: 'claude-from-grok-task',
+    harness: 'claude',
+    model: 'claude-haiku-5-5',
+    thinking: null,
+    reasoning_mode: null,
+    output_contract: { kind: 'string' },
+  }),
+  tools.spawn_agent({
+    role: 'pi-worker',
+    task: 'pi-from-grok-task',
+    harness: 'pi',
+    model: 'gpt-6-luna',
+    thinking: null,
+    reasoning_mode: null,
+    output_contract: { kind: 'string' },
+  }),
+]);
+const ids = [g.agent_id, cx.agent_id, cl.agent_id, pi.agent_id];
+const done = {};
+for (let i = 0; i < 8 && Object.keys(done).length < 4; i++) {
+  const remaining = ids.filter((id) => !done[id]);
+  const w = await tools.wait_agent({ agent_ids: remaining, timeout_ms: 60000 });
+  for (const a of w.agents) {
+    if (a.status.state === 'completed' || a.status.state === 'failed') {
+      done[a.agent_id] = a.status;
+    }
+  }
+}
+await tools.send_agent_message({
+  agent_id: g.agent_id,
+  purpose: 'delegate',
+  message: 'grok-same-family-phase2',
+});
+const w2 = await tools.wait_agent({ agent_ids: [g.agent_id], timeout_ms: 60000 });
+text(JSON.stringify({
+  same1: done[g.agent_id],
+  same2: w2.agents[0].status,
+  codex: done[cx.agent_id],
+  claude: done[cl.agent_id],
+  pi: done[pi.agent_id],
+}));
+"#;
+                    return Ok(responses_sse(
+                        json!({
+                            "type": "function_call",
+                            "call_id": format!("call_x_parent_{seq}"),
+                            "name": "exec",
+                            "arguments": json!({ "code": code }).to_string(),
+                        }),
+                        seq,
+                        &model,
+                    ));
+                }
+                let last = outputs.last().cloned().unwrap_or_default();
+                if let Some(cell_id) = running_cell_id(&last) {
+                    return Ok(responses_sse(
+                        json!({
+                            "type": "function_call",
+                            "call_id": format!("call_x_wait_{seq}"),
+                            "name": "wait",
+                            "arguments": json!({ "cell_id": cell_id }).to_string(),
+                        }),
+                        seq,
+                        &model,
+                    ));
+                }
+                return Ok(responses_sse(
+                    json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": last }],
+                    }),
+                    seq,
+                    &model,
+                ));
+            }
+            if encoded.contains("grok-same-family-task") {
+                self.state.update(|state| state.grok_child_calls += 1);
+                let cache_key = body
+                    .get("prompt_cache_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if cache_key.is_empty() || cache_key == "grok-subagent-parent" {
+                    self.fail(format!(
+                        "grok same-family child reused parent prompt_cache_key: {cache_key:?}"
+                    ));
+                }
+                let effort = body
+                    .get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .and_then(Value::as_str);
+                if effort != Some("high") {
+                    self.fail(format!(
+                        "grok same-family child did not inherit live Thinking::High: reasoning={:?}",
+                        body.get("reasoning")
+                    ));
+                }
+                let phase2 = encoded.contains("grok-same-family-phase2");
+                if !phase2 {
+                    if outputs.is_empty() {
+                        let code = "const r = await tools.submit_result({ output: { step: 'grok-v1' } }); text(JSON.stringify(r));";
+                        return Ok(responses_sse(
+                            json!({
+                                "type": "function_call",
+                                "call_id": format!("call_x_g1_{seq}"),
+                                "name": "exec",
+                                "arguments": json!({ "code": code }).to_string(),
+                            }),
+                            seq,
+                            &model,
+                        ));
+                    }
+                    let last = outputs.last().cloned().unwrap_or_default();
+                    if !last.contains(r#""accepted":true"#) {
+                        self.fail(format!(
+                            "grok child phase 1 submit_result not accepted: {last}"
+                        ));
+                    }
+                    return Ok(responses_sse(
+                        json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": "grok-v1-done" }],
+                        }),
+                        seq,
+                        &model,
+                    ));
+                }
+                if outputs.len() <= 1 {
+                    let code = "const r = await tools.submit_result({ output: { step: 'grok-v2' } }); text(JSON.stringify(r));";
+                    return Ok(responses_sse(
+                        json!({
+                            "type": "function_call",
+                            "call_id": format!("call_x_g2_{seq}"),
+                            "name": "exec",
+                            "arguments": json!({ "code": code }).to_string(),
+                        }),
+                        seq,
+                        &model,
+                    ));
+                }
+                let last = outputs.last().cloned().unwrap_or_default();
+                if !last.contains(r#""accepted":true"#) {
+                    self.fail(format!(
+                        "grok child phase 2 submit_result not accepted: {last}"
+                    ));
+                }
+                return Ok(responses_sse(
+                    json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "grok-v2-done" }],
+                    }),
+                    seq,
+                    &model,
+                ));
+            }
+            if encoded.contains("grok-from-codex-task") {
+                self.state.update(|state| state.grok_child_calls += 1);
+                if model != "grok-4.7" {
+                    self.fail(format!(
+                        "codex->grok inferred wrong model: got {model:?}, expected grok-4.7"
+                    ));
+                }
+                if outputs.is_empty() {
+                    let code = "const r = await tools.submit_result({ output: 'grok-for-codex-ok' }); text(JSON.stringify(r));";
+                    return Ok(responses_sse(
+                        json!({
+                            "type": "function_call",
+                            "call_id": format!("call_x_gcx_{seq}"),
+                            "name": "exec",
+                            "arguments": json!({ "code": code }).to_string(),
+                        }),
+                        seq,
+                        &model,
+                    ));
+                }
+                return Ok(responses_sse(
+                    json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "grok-for-codex-done" }],
+                    }),
+                    seq,
+                    &model,
+                ));
+            }
+            if encoded.contains("grok-from-pi-task") {
+                self.state.update(|state| state.grok_child_calls += 1);
+                if model != "grok-5-beta" {
+                    self.fail(format!(
+                        "pi->grok inferred wrong model: got {model:?}, expected grok-5-beta"
+                    ));
+                }
+                if outputs.is_empty() {
+                    let code = "const r = await tools.submit_result({ output: 'grok-for-pi-ok' }); text(JSON.stringify(r));";
+                    return Ok(responses_sse(
+                        json!({
+                            "type": "function_call",
+                            "call_id": format!("call_x_gpi_{seq}"),
+                            "name": "exec",
+                            "arguments": json!({ "code": code }).to_string(),
+                        }),
+                        seq,
+                        &model,
+                    ));
+                }
+                return Ok(responses_sse(
+                    json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "grok-for-pi-done" }],
+                    }),
+                    seq,
+                    &model,
+                ));
+            }
+            self.fail(format!("unexpected cross-harness grok request: {encoded}"));
+            Ok(responses_sse(
+                json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "unexpected" }],
+                }),
+                seq,
+                &model,
+            ))
+        })
+    }
+}
+
+struct CrossCodexLayer {
+    state: Arc<Atom<CrossState>>,
+}
+
+impl nanocode::http::Layer for CrossCodexLayer {
+    fn send<'a>(
+        &'a self,
+        request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let seq = self.state.update(|state| {
+                state.codex_calls += 1;
+                state.codex_calls
+            });
+            let body: Value = serde_json::from_slice(&request.body.collect().await?)
+                .map_err(|error| nanocode::http::Error::new(error.to_string()))?;
+            let input = body
+                .get("input")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let encoded = Value::Array(input.clone()).to_string();
+            let outputs = input_outputs(&input);
+            let item = if encoded.contains("codex-parent-to-grok") {
+                match outputs.len() {
+                    0 => json!({
+                        "type": "function_call",
+                        "id": format!("fc_cx_spawn_{seq}"),
+                        "call_id": format!("call_cx_spawn_{seq}"),
+                        "name": "spawn_agent",
+                        "arguments": json!({
+                            "role": "grok-sub",
+                            "task": "grok-from-codex-task",
+                            "harness": null,
+                            "model": "grok-4.7",
+                            "thinking": null,
+                            "reasoning_mode": null,
+                            "output_contract": { "kind": "string" }
+                        }).to_string(),
+                    }),
+                    1 => {
+                        let parsed: Value = serde_json::from_str(&outputs[0]).unwrap_or_default();
+                        let agent_id = parsed["agent_id"].as_u64().unwrap_or(1);
+                        json!({
+                            "type": "function_call",
+                            "id": format!("fc_cx_wait_{seq}"),
+                            "call_id": format!("call_cx_wait_{seq}"),
+                            "name": "wait_agent",
+                            "arguments": json!({
+                                "agent_ids": [agent_id],
+                                "timeout_ms": 60_000
+                            }).to_string(),
+                        })
+                    }
+                    _ => json!({
+                        "type": "message",
+                        "id": format!("msg_cx_{seq}"),
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": outputs.last().cloned().unwrap_or_default() }],
+                    }),
+                }
+            } else if outputs.is_empty() {
+                json!({
+                    "type": "function_call",
+                    "id": format!("fc_cx_sub_{seq}"),
+                    "call_id": format!("call_cx_sub_{seq}"),
+                    "name": "submit_result",
+                    "arguments": json!({ "output": "codex-child-ok" }).to_string(),
+                })
+            } else {
+                json!({
+                    "type": "message",
+                    "id": format!("msg_cx_done_{seq}"),
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "codex-child-done" }],
+                })
+            };
+            Ok(responses_sse(item, seq, "gpt-6-luna"))
+        })
+    }
+}
+
+struct CrossClaudeTransport {
+    state: Arc<Atom<CrossState>>,
+}
+
+impl ClaudeHttpTransport for CrossClaudeTransport {
+    fn post(
+        &self,
+        request: ClaudeHttpRequest,
+    ) -> ClaudeHttpFuture<'_, Result<ClaudeHttpResponse, ClaudeHttpError>> {
+        Box::pin(async move {
+            let seq = self.state.update(|state| {
+                state.claude_calls += 1;
+                state.claude_calls
+            });
+            let body: Value = serde_json::from_slice(request.body.as_bytes()).map_err(|error| {
+                ClaudeHttpError::Transport {
+                    detail: error.to_string(),
+                    unsent: true,
+                    retryable: false,
+                    timeout: false,
+                }
+            })?;
+            let has_tool_result = body["messages"].to_string().contains("tool_result");
+            let sse = if has_tool_result {
+                crate::server::events(
+                    "claude-haiku-5-5",
+                    &format!("claude-sub-{seq}"),
+                    &json!({ "type": "text", "text": "" }),
+                    Some(json!({ "type": "text_delta", "text": "claude-child-done" })),
+                    "end_turn",
+                )
+            } else {
+                crate::server::events(
+                    "claude-haiku-5-5",
+                    &format!("claude-sub-{seq}"),
+                    &json!({
+                        "type": "tool_use",
+                        "id": format!("toolu_cl_{seq}"),
+                        "name": "submit_result",
+                        "input": {}
+                    }),
+                    Some(json!({
+                        "type": "input_json_delta",
+                        "partial_json": r#"{"output":"claude-child-ok"}"#
+                    })),
+                    "tool_use",
+                )
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("text/event-stream"),
+            );
+            Ok(ClaudeHttpResponse::new(
+                StatusCode::OK,
+                headers,
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+struct CrossPiSender {
+    state: Arc<Atom<CrossState>>,
+}
+
+impl Sender for CrossPiSender {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            let seq = self.state.update(|state| {
+                state.pi_calls += 1;
+                state.pi_calls
+            });
+            let bytes = request.body.collect().await?;
+            let body: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| HttpError::new(error.to_string()))?;
+            let input = body
+                .get("input")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let encoded = Value::Array(input.clone()).to_string();
+            let outputs = input_outputs(&input);
+            let item = if encoded.contains("pi-parent-to-grok") {
+                match outputs.len() {
+                    0 => json!({
+                        "type": "function_call",
+                        "id": format!("fc_pi_spawn_{seq}"),
+                        "call_id": format!("call_pi_spawn_{seq}"),
+                        "name": "spawn_agent",
+                        "arguments": json!({
+                            "role": "grok-sub-pi",
+                            "task": "grok-from-pi-task",
+                            "harness": null,
+                            "model": "grok-5-beta",
+                            "thinking": null,
+                            "reasoning_mode": null,
+                            "output_contract": { "kind": "string" }
+                        }).to_string(),
+                    }),
+                    1 => {
+                        let parsed: Value = serde_json::from_str(&outputs[0]).unwrap_or_default();
+                        let agent_id = parsed["agent_id"].as_u64().unwrap_or(1);
+                        json!({
+                            "type": "function_call",
+                            "id": format!("fc_pi_wait_{seq}"),
+                            "call_id": format!("call_pi_wait_{seq}"),
+                            "name": "wait_agent",
+                            "arguments": json!({
+                                "agent_ids": [agent_id],
+                                "timeout_ms": 60_000
+                            }).to_string(),
+                        })
+                    }
+                    _ => json!({
+                        "type": "message",
+                        "id": format!("msg_pi_{seq}"),
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": outputs.last().cloned().unwrap_or_default() }],
+                    }),
+                }
+            } else if outputs.is_empty() {
+                json!({
+                    "type": "function_call",
+                    "id": format!("fc_pi_sub_{seq}"),
+                    "call_id": format!("call_pi_sub_{seq}"),
+                    "name": "submit_result",
+                    "arguments": json!({ "output": "pi-child-ok" }).to_string(),
+                })
+            } else {
+                json!({
+                    "type": "message",
+                    "id": format!("msg_pi_done_{seq}"),
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "pi-child-done" }],
+                })
+            };
+            Ok(responses_sse(item, seq, "gpt-6-luna"))
+        })
+    }
+}
+
+async fn run_cross_harness_subagents(
+    shell: &Arc<SimShell>,
+    main_server: &Arc<FakeGrokServer>,
+) -> Result<(), String> {
+    let state = Arc::new(Atom::new(CrossState {
+        calls: 0,
+        grok_child_calls: 0,
+        codex_calls: 0,
+        claude_calls: 0,
+        pi_calls: 0,
+        failure: None,
+    }));
+    let grok_sender = Arc::new(CrossGrokSender {
+        state: Arc::clone(&state),
+    });
+    let codex_client = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+        .api_base_url("http://codex.sim")
+        .transport(nanocode::codex::transport::ResponsesTransport::Https)
+        .http_layer(CrossCodexLayer {
+            state: Arc::clone(&state),
+        })
+        .build()
+        .map_err(|error| error.to_string())?;
+    let claude_client = ClaudeClient::messages_api(
+        "http://claude.sim",
+        "sk-sim",
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+    )
+    .map_err(|error| error.to_string())?
+    .with_transport(CrossClaudeTransport {
+        state: Arc::clone(&state),
+    });
+    let pi_sender = Arc::new(CrossPiSender {
+        state: Arc::clone(&state),
+    });
+    let cross_workspace = std::env::temp_dir();
+    let grok_harness = GrokHarness::new()
+        .base_url("https://api.grok.com/v1")
+        .api_key("test-grok-key")
+        .sender(grok_sender as Arc<dyn Sender>)
+        .shell(Arc::clone(shell) as Arc<dyn ShellExecutor>)
+        .files(Arc::clone(shell) as Arc<dyn FileHost>)
+        .workspace(cross_workspace.clone());
+    let cross_facts = gates();
+    let empty_tools = nanocode::Tools::builder()
+        .without_defaults()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let runtime = nanocode::Nanocode::builder()
+        .runner_management(false)
+        .gates(cross_facts)
+        .tools(empty_tools)
+        .workspace(cross_workspace)
+        .thinking(Thinking::Medium)
+        .grok(grok_harness)
+        .openai(
+            CodexHarness::new(codex_client)
+                .headless(true)
+                .direct_tools_for(|_| true)
+                .direct_subagents(true),
+        )
+        .claude(
+            ClaudeHarness::new(claude_client)
+                .direct_tools_for(|_| true)
+                .direct_subagents(true),
+        )
+        .pi(PiHarness::new()
+            .sender(pi_sender as Arc<dyn Sender>)
+            .openai(OpenAiEndpoint {
+                base_url: "http://pi.sim".to_owned(),
+                api_key: Some("sim".to_owned()),
+                ..OpenAiEndpoint::default()
+            }))
+        .build()
+        .map_err(|error| format!("cross-harness runtime: {error}"))?;
+
+    let (grok_parent, _events) = runtime
+        .spawn()
+        .session_id("grok-subagent-parent")
+        .harness_model(GrokHarness::selection(DEFAULT_MODEL))
+        .build()
+        .await
+        .map_err(|error| format!("spawn grok parent: {error}"))?;
+    grok_parent
+        .set_thinking(Thinking::High)
+        .await
+        .map_err(|error| format!("set_thinking on grok parent: {error}"))?;
+    let grok_res = grok_parent
+        .prompt(PromptRequest::new("subagent-parent-grok").request_id("x-grok-1"))
+        .await
+        .map_err(|error| format!("grok parent admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("grok parent turn: {error}"))?;
+    drop(grok_parent.shutdown().await);
+
+    let json_text = grok_res
+        .final_message
+        .split_once(
+            "Output:
+
+",
+        )
+        .map_or(grok_res.final_message.as_str(), |(_, body)| body)
+        .trim();
+    let parsed: Value = serde_json::from_str(json_text).map_err(|error| {
+        format!(
+            "grok parent cross-harness output not JSON ({error}): {}",
+            grok_res.final_message
+        )
+    })?;
+    if parsed["same1"]["state"].as_str() != Some("completed")
+        || parsed["same1"]["output"]["step"].as_str() != Some("grok-v1")
+    {
+        return Err(format!("grok->grok phase 1 failed: {parsed}"));
+    }
+    if parsed["same2"]["state"].as_str() != Some("completed")
+        || parsed["same2"]["output"]["step"].as_str() != Some("grok-v2")
+    {
+        return Err(format!("grok->grok phase 2 reuse failed: {parsed}"));
+    }
+    if parsed["codex"]["state"].as_str() != Some("completed")
+        || parsed["codex"]["output"].as_str() != Some("codex-child-ok")
+    {
+        return Err(format!("grok->codex child failed: {parsed}"));
+    }
+    if parsed["claude"]["state"].as_str() != Some("completed")
+        || parsed["claude"]["output"].as_str() != Some("claude-child-ok")
+    {
+        return Err(format!("grok->claude child failed: {parsed}"));
+    }
+    if parsed["pi"]["state"].as_str() != Some("completed")
+        || parsed["pi"]["output"].as_str() != Some("pi-child-ok")
+    {
+        return Err(format!("grok->pi child failed: {parsed}"));
+    }
+
+    let (codex_parent, _events) = runtime
+        .spawn()
+        .session_id("0190f5a2-7c1e-7000-8000-00000000c0de")
+        .harness_model(ModelSelection::new(
+            nanocode::HarnessFamily::Codex,
+            "gpt-6-luna",
+        ))
+        .build()
+        .await
+        .map_err(|error| format!("spawn codex parent: {error}"))?;
+    let codex_res = codex_parent
+        .prompt(PromptRequest::new("codex-parent-to-grok").request_id("x-codex-1"))
+        .await
+        .map_err(|error| format!("codex parent admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("codex parent turn: {error}"))?;
+    drop(codex_parent.shutdown().await);
+    if !codex_res.final_message.contains("grok-for-codex-ok") {
+        return Err(format!(
+            "codex->grok model-inferred child failed: {}",
+            codex_res.final_message
+        ));
+    }
+
+    let (pi_parent, _events) = runtime
+        .spawn()
+        .session_id("pi-subagent-parent")
+        .harness_model(PiHarness::selection("gpt-6-luna"))
+        .build()
+        .await
+        .map_err(|error| format!("spawn pi parent: {error}"))?;
+    let pi_res = pi_parent
+        .prompt(PromptRequest::new("pi-parent-to-grok").request_id("x-pi-1"))
+        .await
+        .map_err(|error| format!("pi parent admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("pi parent turn: {error}"))?;
+    drop(pi_parent.shutdown().await);
+    if !pi_res.final_message.contains("grok-for-pi-ok") {
+        return Err(format!(
+            "pi->grok model-inferred child failed: {}",
+            pi_res.final_message
+        ));
+    }
+    drop(runtime);
+
+    if let Some(failure) = state.read(|s| s.failure.clone()) {
+        return Err(failure);
+    }
+    let (grok_children, codex_calls, claude_calls, pi_calls) = state.read(|s| {
+        (
+            s.grok_child_calls,
+            s.codex_calls,
+            s.claude_calls,
+            s.pi_calls,
+        )
+    });
+    if grok_children == 0 || codex_calls == 0 || claude_calls == 0 || pi_calls == 0 {
+        return Err(format!(
+            "cross-harness subagent calls missing: grok={grok_children} codex={codex_calls} claude={claude_calls} pi={pi_calls}"
+        ));
+    }
+    main_server.state.update(|s| {
+        s.stats.subagents_run += 6;
+        s.digest = fnv(s.digest, &grok_children.to_le_bytes());
+        s.digest = fnv(s.digest, &codex_calls.to_le_bytes());
+        s.digest = fnv(s.digest, &claude_calls.to_le_bytes());
+        s.digest = fnv(s.digest, &pi_calls.to_le_bytes());
+    });
+    Ok(())
+}
+
 async fn seed_workspace(shell: &SimShell) -> Result<(), String> {
     FileHost::write_bytes(
         shell,
@@ -1553,6 +2379,8 @@ fn simulate_inner(
                     folded.state().spent_nano_usd
                 ));
             }
+
+            run_cross_harness_subagents(&shell, &server).await?;
             Ok(())
         }
         .await;
@@ -1562,6 +2390,7 @@ fn simulate_inner(
     while !host::spawned().is_empty() {}
     clear_mutation();
     mutate_client(ClientMutation::None);
+    nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
     outcome
         .into_inner()
         .ok_or_else(|| format!("the run did not complete: {ended:?}"))??;

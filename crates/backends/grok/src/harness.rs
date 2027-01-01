@@ -9,14 +9,13 @@ use crate::sim::{Mutation, mutated};
 use crate::tools::{ClientMedia, HAND_TOOLS, local_tools};
 use nanocode_agent_config::HarnessRequest;
 use nanocode_agent_config::configuration::{
-    AgentResult, AgentTools, BuiltinFormats, DelegationAuthority, HostServices, RuntimeBackend,
-    RuntimeRequest, Settings,
+    AgentResult, AssembleTools, BuiltinFormats, HostServices, RuntimeBackend, RuntimeRequest,
+    Settings, assemble_tools, child_lineage, routed_handle,
 };
 use nanocode_agent_core::{
-    Agent, AgentHandle, BackendId, ForkRequest, HarnessFamily, Lineage, ModelSelection,
-    NanocodeError, Origin, Result, SessionCheckpoint, SpawnOptions, Thinking,
-    backend::{AgentFactory, BackendFuture, BackendRuntime, ChildJournal},
-    events::AgentEvents,
+    AgentHandle, BackendId, HarnessFamily, ModelSelection, NanocodeError, Result,
+    SessionCheckpoint, Thinking,
+    backend::{BackendFuture, BackendRuntime, ChildJournal},
 };
 use nanocode_backend_grok_client::{
     Client, DEFAULT_BASE_URL, Endpoint, HostedTool, RetryPolicy, model_spec, normalize_model_id,
@@ -28,39 +27,15 @@ use nanocode_durability::{
 };
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::{FileHost, ShellExecutor};
-use nanocode_tool_contracts::ToolCollection as _;
+use nanocode_sync::Atom;
+use nanocode_tool_host::Tools;
 use nanocode_tool_host::deadline::Deadline;
 use nanocode_tool_host::runtime::ToolRuntime;
-use nanocode_tool_host::{ToolExposure, Tools};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub const DEFAULT_MODEL: &str = nanocode_backend_grok_client::DEFAULT_MODEL;
-
-struct UnsupportedFactory;
-
-impl AgentFactory for UnsupportedFactory {
-    fn spawn(
-        &self,
-        _parent: AgentHandle,
-        _options: SpawnOptions,
-        _host_context: Option<Arc<str>>,
-    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(async {
-            Err(NanocodeError::UnsupportedCapability {
-                capability: "spawn",
-            })
-        })
-    }
-
-    fn fork(
-        &self,
-        _parent: AgentHandle,
-        _request: ForkRequest,
-    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "fork" }) })
-    }
-}
 
 pub fn native_sender() -> Result<Arc<dyn Sender>> {
     nanocode_backend_grok_client::native_sender()
@@ -362,17 +337,20 @@ impl GrokHarness {
         let mut opened = Opened::open(spec.durable_state.take()).await?;
         opened.restore(spec.checkpoint.as_ref())?;
 
-        let lineage = lineage(&spec, &session_id);
+        let lineage = child_lineage(&spec, &session_id);
+        let folded_thinking = opened.initial.state().thinking.unwrap_or(spec.thinking);
+        let thinking = Arc::new(Atom::new(folded_thinking));
+        let stopped = Arc::new(AtomicBool::new(false));
         let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
-        let handle = AgentHandle::new(
+        let handle = routed_handle(
+            &spec,
             session_id.clone(),
             model.clone(),
-            Arc::new(UnsupportedFactory),
-        )
-        .with_root_session_id(lineage.root_session_id.clone())
-        .with_origin(lineage.origin)
-        .with_spawn_factory(spec.spawn_factory.clone())
-        .with_child_journal(opened.journal);
+            &lineage,
+            Arc::clone(&thinking),
+            Arc::clone(&stopped),
+            opened.journal,
+        );
 
         let shell = match &self.shell {
             Some(shell) => Arc::clone(shell),
@@ -392,55 +370,23 @@ impl GrokHarness {
             .as_ref()
             .is_some_and(|direct_tools_for| direct_tools_for(&spec))
             || mutated(Mutation::CodeModeDisabled);
-        let remote = settings
-            .tools
-            .as_ref()
-            .is_some_and(AgentTools::has_code_mode_host);
-        let subagents = subagents
-            .filter(|_| !direct || remote || self.direct_subagents || spec.parent.is_some());
-        let invalid = |error: nanocode_tool_host::ToolsBuildError| {
-            NanocodeError::InvalidRequest(error.to_string())
-        };
         let selected = self.selected_tools(&settings, &handle, &engine)?;
-        let selected = services
-            .prepare_tools(&handle, selected, opened.store)
-            .map_err(invalid)?;
-        let mut additive = services.shared_tools(remote).await?;
-        if let Some(subagents) = &subagents {
-            additive.extend(match direct {
-                true => subagents.direct_tools(handle.clone(), DelegationAuthority::Turn),
-                false => subagents.tools(handle.clone(), DelegationAuthority::Turn),
-            });
-        }
-        let selected = match direct {
-            true => selected
-                .into_builder()
-                .exposure(ToolExposure::DirectOnly)
-                .build()
-                .map_err(invalid)?,
-            false => selected,
-        };
-        #[cfg(not(target_family = "wasm"))]
-        let selected = if settings.providers.is_empty() {
-            selected
-        } else {
-            settings
-                .providers
-                .iter()
-                .fold(selected.into_builder(), |builder, provider| {
-                    builder.shared_provider(Arc::clone(provider))
-                })
-                .build()
-                .map_err(invalid)?
-        };
-        let selected = selected
-            .add_shared_tools(additive)?
-            .for_session(&handle.session_environment())
-            .for_backend(handle.session_id(), FAMILY);
+        let selected = assemble_tools(AssembleTools {
+            family: FAMILY,
+            handle: &handle,
+            spec: &spec,
+            settings: &settings,
+            services: services.as_ref(),
+            subagents: subagents.as_ref(),
+            store: opened.store,
+            tools: selected,
+            direct,
+            direct_subagents: self.direct_subagents,
+            include_providers: true,
+        })
+        .await?;
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session_id);
-        let folded = opened.initial.state();
-        let thinking = folded.thinking.unwrap_or(spec.thinking);
 
         let driver = Driver::new(Inner::new(DriverConfig {
             session_id,
@@ -448,6 +394,7 @@ impl GrokHarness {
             workspace: workspace.to_path_buf(),
             model,
             thinking,
+            stopped,
             client,
             instructions: self
                 .instructions
@@ -523,21 +470,6 @@ impl Opened {
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         *self.initial.state_mut() = checkpoint.state;
         Ok(())
-    }
-}
-
-fn lineage(spec: &HarnessRequest, session_id: &str) -> Lineage {
-    if let Some(checkpoint) = &spec.checkpoint {
-        return checkpoint.lineage().clone();
-    }
-    match &spec.parent {
-        Some(parent) => Lineage::new(
-            parent.root_session_id(),
-            Some(parent.session_id().to_owned()),
-            Origin::Subagent,
-            1,
-        ),
-        None => Lineage::root(session_id.to_owned()),
     }
 }
 

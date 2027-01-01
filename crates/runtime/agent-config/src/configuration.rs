@@ -8,13 +8,16 @@ use std::{
 #[cfg(nanocode_gates_only)]
 use crate::gates_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
 use nanocode_agent_core::{
-    AgentHandle, BackendId, ModelSelection, NanocodeError, Result,
-    backend::BackendFuture,
+    AgentHandle, BackendId, Lineage, ModelSelection, NanocodeError, Origin, Result, Thinking,
+    backend::{BackendFuture, ChildJournal, RoutedNative},
     events::{RunFailure, RunFailureKind},
 };
 #[cfg(not(nanocode_gates_only))]
 use nanocode_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
-use nanocode_tool_host::{Tools, ToolsBuildError, image::ImageHistory};
+use nanocode_sync::Atom;
+use nanocode_tool_contracts::ToolCollection as _;
+use nanocode_tool_host::{ToolExposure, Tools, ToolsBuildError, image::ImageHistory};
+use std::sync::atomic::AtomicBool;
 
 #[must_use]
 pub fn run_failure(mut error: &NanocodeError) -> RunFailure {
@@ -110,6 +113,108 @@ pub struct RuntimeRequest {
     pub workspace: Arc<Path>,
     pub subagents: Option<Arc<dyn DelegationTools>>,
     pub services: Arc<dyn HostServices>,
+}
+
+#[must_use]
+pub fn child_lineage(spec: &crate::HarnessRequest, session_id: &str) -> Lineage {
+    if let Some(checkpoint) = &spec.checkpoint {
+        return checkpoint.lineage().clone();
+    }
+    match &spec.parent {
+        Some(parent) => Lineage::new(
+            parent.root_session_id(),
+            Some(parent.session_id().to_owned()),
+            Origin::Subagent,
+            parent.depth().saturating_add(1),
+        ),
+        None => Lineage::root(session_id.to_owned()),
+    }
+}
+
+#[must_use]
+pub fn routed_handle(
+    spec: &crate::HarnessRequest,
+    session_id: String,
+    model: ModelSelection,
+    lineage: &Lineage,
+    thinking: Arc<Atom<Thinking>>,
+    stopped: Arc<AtomicBool>,
+    journal: Option<ChildJournal>,
+) -> AgentHandle {
+    AgentHandle::new(
+        session_id,
+        model,
+        Arc::new(RoutedNative::new(thinking, stopped)),
+    )
+    .with_root_session_id(lineage.root_session_id.clone())
+    .with_origin(lineage.origin)
+    .with_depth(lineage.depth)
+    .with_spawn_factory(spec.spawn_factory.clone())
+    .with_child_journal(journal)
+}
+
+pub struct AssembleTools<'a> {
+    pub family: &'a str,
+    pub handle: &'a AgentHandle,
+    pub spec: &'a crate::HarnessRequest,
+    pub settings: &'a Settings,
+    pub services: &'a dyn HostServices,
+    pub subagents: Option<&'a Arc<dyn DelegationTools>>,
+    pub store: Option<SharedStore>,
+    pub tools: Tools,
+    pub direct: bool,
+    pub direct_subagents: bool,
+    pub include_providers: bool,
+}
+
+pub async fn assemble_tools(input: AssembleTools<'_>) -> Result<Tools> {
+    let invalid = |error: ToolsBuildError| NanocodeError::InvalidRequest(error.to_string());
+    let remote = input
+        .settings
+        .tools
+        .as_ref()
+        .is_some_and(AgentTools::has_code_mode_host);
+    let subagents = input.subagents.filter(|_| {
+        !input.direct || remote || input.direct_subagents || input.spec.parent.is_some()
+    });
+    let selected = input
+        .services
+        .prepare_tools(input.handle, input.tools, input.store)
+        .map_err(invalid)?;
+    let mut additive = input.services.shared_tools(remote).await?;
+    if let Some(subagents) = subagents {
+        additive.extend(match input.direct {
+            true => subagents.direct_tools(input.handle.clone(), DelegationAuthority::Turn),
+            false => subagents.tools(input.handle.clone(), DelegationAuthority::Turn),
+        });
+    }
+    let selected = if input.direct {
+        selected
+            .into_builder()
+            .exposure(ToolExposure::DirectOnly)
+            .build()
+            .map_err(invalid)?
+    } else {
+        selected
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let selected = if !input.include_providers || input.settings.providers.is_empty() {
+        selected
+    } else {
+        input
+            .settings
+            .providers
+            .iter()
+            .fold(selected.into_builder(), |builder, provider| {
+                builder.shared_provider(Arc::clone(provider))
+            })
+            .build()
+            .map_err(invalid)?
+    };
+    Ok(selected
+        .add_shared_tools(additive)?
+        .for_session(&input.handle.session_environment())
+        .for_backend(input.handle.session_id(), input.family))
 }
 
 pub enum DelegationAuthority {

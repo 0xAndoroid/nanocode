@@ -60,7 +60,8 @@ pub(crate) struct DriverConfig {
     pub(crate) workspace: PathBuf,
     pub(crate) directory: String,
     pub(crate) model: ModelSelection,
-    pub(crate) thinking: Thinking,
+    pub(crate) thinking: Arc<Atom<Thinking>>,
+    pub(crate) stopped: Arc<AtomicBool>,
     pub(crate) endpoints: Endpoints,
     pub(crate) wire: Wire,
     pub(crate) instructions: Option<String>,
@@ -99,8 +100,9 @@ pub(crate) struct Session {
 pub(crate) struct Inner {
     pub(crate) config: DriverConfig,
     pub(crate) life: AtomicU8,
+    pub(crate) stopped: Arc<AtomicBool>,
     pub(crate) busy: AtomicBool,
-    pub(crate) thinking: Atom<Thinking>,
+    pub(crate) thinking: Arc<Atom<Thinking>>,
     pub(crate) active: Atom<Option<ActiveTurn>>,
     pub(crate) queue: Atom<Vec<Queued>>,
     pub(crate) published: Atom<Arc<FreehandFold>>,
@@ -400,11 +402,13 @@ impl Turn<'_> {
 impl Inner {
     pub(crate) fn new(mut config: DriverConfig) -> Self {
         let folded = std::mem::take(&mut config.initial);
-        let thinking = config.thinking;
+        let thinking = Arc::clone(&config.thinking);
+        let stopped = Arc::clone(&config.stopped);
         Self {
             life: AtomicU8::new(OPEN),
+            stopped,
             busy: AtomicBool::new(false),
-            thinking: Atom::new(thinking),
+            thinking,
             active: Atom::new(None),
             queue: Atom::new(Vec::new()),
             published: Atom::new(Arc::new(folded.state().clone())),

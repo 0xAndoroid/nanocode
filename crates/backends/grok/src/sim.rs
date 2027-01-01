@@ -11,6 +11,7 @@ pub enum Mutation {
     CodeModeDisabled = 5,
     ToolImageDropped = 6,
     TodoReminderNotReset = 7,
+    InstructionRevisionDropped = 8,
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(Mutation::None as u8);

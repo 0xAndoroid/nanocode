@@ -262,6 +262,7 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             inner.life.store(CLOSING, Ordering::Release);
+            inner.stopped.store(true, Ordering::Release);
             inner.active.read(|active| {
                 if let Some(active) = active {
                     active.cancel.fire();

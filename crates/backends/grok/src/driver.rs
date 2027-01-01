@@ -71,7 +71,8 @@ pub(crate) struct DriverConfig {
     pub(crate) lineage: Lineage,
     pub(crate) workspace: PathBuf,
     pub(crate) model: ModelSelection,
-    pub(crate) thinking: Thinking,
+    pub(crate) thinking: Arc<Atom<Thinking>>,
+    pub(crate) stopped: Arc<AtomicBool>,
     pub(crate) client: Client,
     pub(crate) instructions: Option<String>,
     pub(crate) max_output_tokens: Option<u32>,
@@ -110,8 +111,9 @@ pub(crate) struct Session {
 pub(crate) struct Inner {
     pub(crate) config: DriverConfig,
     pub(crate) life: AtomicU8,
+    pub(crate) stopped: Arc<AtomicBool>,
     pub(crate) busy: AtomicBool,
-    pub(crate) thinking: Atom<Thinking>,
+    pub(crate) thinking: Arc<Atom<Thinking>>,
     pub(crate) auto_compact_limit: AtomicU64,
     pub(crate) active: Atom<Option<ActiveTurn>>,
     pub(crate) queue: Atom<Vec<Queued>>,
@@ -124,6 +126,7 @@ struct Turn<'a> {
     prompt: &'a BackendPrompt,
     request_id: String,
     turn_id: String,
+    instruction_revision: Option<u64>,
     cancel: &'a Signal,
     steers: u64,
     usage: GrokUsage,
@@ -397,7 +400,8 @@ impl Turn<'_> {
 impl Inner {
     pub(crate) fn new(mut config: DriverConfig) -> Self {
         let folded = std::mem::take(&mut config.initial);
-        let thinking = config.thinking;
+        let thinking = Arc::clone(&config.thinking);
+        let stopped = Arc::clone(&config.stopped);
         let window = config
             .context_window_tokens
             .unwrap_or_else(|| default_context_window(config.model.as_str()));
@@ -407,8 +411,9 @@ impl Inner {
             .unwrap_or_else(|| window.saturating_mul(u64::from(default_pct)) / 100);
         Self {
             life: AtomicU8::new(OPEN),
+            stopped,
             busy: AtomicBool::new(false),
-            thinking: Atom::new(thinking),
+            thinking,
             auto_compact_limit: AtomicU64::new(limit),
             active: Atom::new(None),
             queue: Atom::new(Vec::new()),
@@ -665,10 +670,16 @@ impl Inner {
         let started = nanocode_platform::now();
         let events = prompt.events.clone();
         let turn_id = events.turn_id().unwrap_or(events.request_id()).to_owned();
+        let instruction_revision = if mutated(Mutation::InstructionRevisionDropped) {
+            None
+        } else {
+            prompt.prompt.instruction_revision()
+        };
         let mut turn = Turn {
             prompt: &prompt,
             request_id: prompt.request_id.clone().unwrap_or_default(),
             turn_id,
+            instruction_revision,
             cancel: &cancel,
             steers: 0,
             usage: GrokUsage::default(),
@@ -820,6 +831,11 @@ impl Inner {
         for entry in queued {
             match entry {
                 Queued::Steer { id, prompt } => {
+                    if !mutated(Mutation::InstructionRevisionDropped)
+                        && let Some(revision) = prompt.instruction_revision()
+                    {
+                        turn.instruction_revision = Some(revision);
+                    }
                     self.steered(turn, id.as_deref(), &prompt);
                     items.push(prompt_to_grok_item(&prompt));
                 }
@@ -1144,6 +1160,7 @@ impl Inner {
             0,
         )
         .with_turn_id(Some(&turn_id))
+        .with_instruction_revision(turn.instruction_revision)
         .with_root_session_id(Some(&self.config.lineage.root_session_id));
         let call_fut = self.config.nano.call(
             &call.name,

@@ -548,6 +548,7 @@ pub struct AgentHandle {
     pub(super) session_id: Arc<str>,
     root_session_id: Arc<str>,
     origin: crate::Origin,
+    depth: u32,
     pub(super) model: crate::ModelSelection,
     native_model_id: Arc<str>,
     pub(super) native: Arc<dyn super::backend::AgentFactory>,
@@ -565,6 +566,7 @@ impl AgentHandle {
         Self {
             root_session_id: Arc::clone(&session_id),
             origin: crate::Origin::Root,
+            depth: 0,
             session_id,
             model: model.clone(),
             native_model_id: Arc::from(model.as_str()),
@@ -614,6 +616,20 @@ impl AgentHandle {
 
     pub const fn origin(&self) -> crate::Origin {
         self.origin
+    }
+
+    #[must_use]
+    pub const fn with_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    pub const fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    pub fn uses_routed_same_family(&self) -> bool {
+        self.native.uses_routed_same_family()
     }
 
     #[must_use]

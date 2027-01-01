@@ -172,23 +172,30 @@ impl CliAcpBackend {
             saved_harness.filter(|_| !clients.has_session_endpoint() && args.model.is_none())
         });
         let pi = requested_harness == Some(HarnessArg::Pi);
+        let inferred = requested_harness
+            .is_none()
+            .then(|| {
+                (!clients.has_session_endpoint())
+                    .then(|| {
+                        requested_model
+                            .as_deref()
+                            .and_then(nanocode::HarnessFamily::infer_for_model)
+                    })
+                    .flatten()
+            })
+            .flatten();
         let antigravity = match requested_harness {
             Some(harness) => harness == HarnessArg::Antigravity,
             None => {
-                !clients.has_session_endpoint()
-                    && requested_model
-                        .as_deref()
-                        .is_some_and(|model| model.starts_with("gemini-"))
+                inferred.as_ref().map(nanocode::HarnessFamily::as_str)
+                    == Some(nanocode::antigravity::FAMILY)
             }
         };
         let grok = match requested_harness {
             Some(harness) => harness == HarnessArg::Grok,
             None => {
-                !clients.has_session_endpoint()
-                    && requested_model.as_deref().is_some_and(|model| {
-                        let lower = model.trim().to_ascii_lowercase();
-                        lower == "grok-5" || lower == "grok5" || lower.starts_with("grok-")
-                    })
+                inferred.as_ref().map(nanocode::HarnessFamily::as_str)
+                    == Some(nanocode::grok::FAMILY)
             }
         };
         if !antigravity
@@ -452,12 +459,25 @@ impl CliAcpBackend {
                 nanocode::pi::PiHarness::selection(trimmed.to_owned()),
             ));
         }
-        if current_family.as_str() == nanocode::antigravity::FAMILY
-            || trimmed.starts_with("gemini-")
-        {
+        if current_family.as_str() == nanocode::antigravity::FAMILY {
             return Ok((
                 Route::Native,
                 nanocode::antigravity::AntigravityHarness::selection(trimmed.to_owned()),
+            ));
+        }
+        if current_family.as_str() == nanocode::grok::FAMILY {
+            return Ok((
+                Route::Native,
+                nanocode::grok::GrokHarness::selection(trimmed.to_owned()),
+            ));
+        }
+        if let Some(family) = nanocode::HarnessFamily::infer_for_model(trimmed)
+            && family != nanocode::HarnessFamily::Codex
+            && family != nanocode::HarnessFamily::Claude
+        {
+            return Ok((
+                Route::Native,
+                ModelSelection::new(family, trimmed.to_owned()),
             ));
         }
         self.clients
@@ -1092,21 +1112,25 @@ fn resolve_selection(
     from_saved: bool,
 ) -> Result<(Route, ModelSelection)> {
     let pi = requested_harness == Some(HarnessArg::Pi);
+    let inferred = requested_harness
+        .is_none()
+        .then(|| {
+            (!clients.has_session_endpoint())
+                .then(|| requested_model.and_then(nanocode::HarnessFamily::infer_for_model))
+                .flatten()
+        })
+        .flatten();
     let antigravity = match requested_harness {
         Some(harness) => harness == HarnessArg::Antigravity,
         None => {
-            !clients.has_session_endpoint()
-                && requested_model.is_some_and(|model| model.starts_with("gemini-"))
+            inferred.as_ref().map(nanocode::HarnessFamily::as_str)
+                == Some(nanocode::antigravity::FAMILY)
         }
     };
     let grok = match requested_harness {
         Some(harness) => harness == HarnessArg::Grok,
         None => {
-            !clients.has_session_endpoint()
-                && requested_model.is_some_and(|model| {
-                    let lower = model.trim().to_ascii_lowercase();
-                    lower == "grok-5" || lower == "grok5" || lower.starts_with("grok-")
-                })
+            inferred.as_ref().map(nanocode::HarnessFamily::as_str) == Some(nanocode::grok::FAMILY)
         }
     };
     let (route, model) = match (requested_model, requested_harness) {

@@ -14,8 +14,7 @@ use super::{
 use crate::runtime::{RegistryFuture, WaitCall};
 use nanocode_agent_core::usage::{UsdAmount, usd_number};
 use nanocode_agent_core::{
-    AgentHandle, ClaudeModel, ForkRequest, HarnessFamily, Model, ModelSelection, ReasoningMode,
-    SpawnOptions, Thinking,
+    AgentHandle, ForkRequest, HarnessFamily, ModelSelection, ReasoningMode, SpawnOptions, Thinking,
 };
 use nanocode_sync::Atom;
 use nanocode_sync::oneshot;
@@ -299,16 +298,7 @@ fn offered_family(
 fn inferred_harness(parent: Option<HarnessFamily>, model: &str) -> std::io::Result<HarnessFamily> {
     let parent = parent
         .ok_or_else(|| std::io::Error::other("a model requires a backend selection or parent"))?;
-    if Model::known(model).is_some() {
-        return Ok(HarnessFamily::Codex);
-    }
-    if model.parse::<ClaudeModel>().is_ok() {
-        return Ok(HarnessFamily::Claude);
-    }
-    if model.to_ascii_lowercase().starts_with("gemini-") {
-        return Ok(HarnessFamily::new("antigravity"));
-    }
-    Ok(parent)
+    Ok(HarnessFamily::infer_for_model(model).unwrap_or(parent))
 }
 
 #[inline(never)]
@@ -947,7 +937,10 @@ pub(crate) async fn reopened_facts(
             .as_ref()
             .map(|(turn, _)| turn.clone())
             .unwrap_or_else(|| crate::harness::Delivery::Task.request_id(&child.state));
-        if registry.can_reattach_remote(&child.state, &request_id).await {
+        if registry
+            .can_reattach_remote(&child.state, &request_id)
+            .await
+        {
             child.cut = false;
             child.assign = false;
             reattached.insert(child.state.clone());
@@ -1031,7 +1024,10 @@ pub(crate) async fn reopened_facts(
                 contract,
                 Some(super::durable::Spawned {
                     session: child.of.parent.clone(),
-                    call: child.nested.clone().unwrap_or_else(|| child.of.call.clone()),
+                    call: child
+                        .nested
+                        .clone()
+                        .unwrap_or_else(|| child.of.call.clone()),
                 }),
                 UnstartedState {
                     runtime: unstarted,
@@ -1480,12 +1476,11 @@ async fn enqueue_child(
         None => admit_options(&registry.spawn_policy(), &policy_parent, options.clone())?,
     };
     registry.admit_spawn(session_id).await?;
-    let ledger = match nested
-        && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedSpawnUnlogged)
-    {
-        true => registry.facts_spawns(session_id).await?,
-        false => None,
-    };
+    let ledger =
+        match nested && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedSpawnUnlogged) {
+            true => registry.facts_spawns(session_id).await?,
+            false => None,
+        };
     let reservation = registry.reserve(session_id).await?;
     let id = reservation.id;
     let host_context = match host_context {

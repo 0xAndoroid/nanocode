@@ -812,12 +812,11 @@ impl ModelClients {
                 });
             }
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("gemini-") {
-            return Ok(AntigravityHarness::selection(lower));
-        }
-        if lower == "grok-5" || lower == "grok5" || lower.starts_with("grok-") {
-            return Ok(nanocode::grok::GrokHarness::selection(lower));
+        if let Some(family) = nanocode::HarnessFamily::infer_for_model(trimmed)
+            && family != nanocode::HarnessFamily::Codex
+            && family != nanocode::HarnessFamily::Claude
+        {
+            return Ok(ModelSelection::new(family, trimmed.to_ascii_lowercase()));
         }
         let listed = self.listed_model(value);
         let decided = self.codex_models().is_none_or(|served| served.is_ok())
