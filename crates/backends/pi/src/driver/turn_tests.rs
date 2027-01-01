@@ -1090,7 +1090,43 @@ impl Future for YieldOnce {
     }
 }
 
+async fn stopped_after_first_prompt(log: &Arc<GateFactLog>) -> Agent {
+    let folded = new_format(log).await;
+    let turns = GateTurns::open(log.clone(), "session")
+        .await
+        .unwrap()
+        .acknowledging(true);
+    turns.begin("first".into(), "first".into()).await.unwrap();
+
+    let mut cfg = config(|_| Some(answer("stale")));
+    cfg.auto_compact_window = None;
+    cfg.initial_messages = folded.state().messages.clone();
+    cfg.initial_template = folded.state().template.clone();
+    cfg.initial_fold = Some(folded);
+    cfg.fact_log = Some(log.clone());
+    let (runtime, _) = BackendRuntime::new("session");
+    cfg.events = runtime.events();
+    let driver = Driver::new(cfg);
+    driver.inner.life.store(STOPPED, Ordering::Release);
+    runtime.bind(driver).with_durable_turns(Arc::new(turns))
+}
+
+#[derive(Clone)]
+enum ReopenPause {
+    Immediate,
+    BeforeOpen {
+        opening: Arc<Signal>,
+        open: Arc<Signal>,
+    },
+    BeforeAnswer {
+        entered: Arc<Signal>,
+        release: Arc<Signal>,
+        inner: Arc<std::sync::OnceLock<Arc<Inner>>>,
+    },
+}
+
 struct ReopeningOwner {
+    pause: ReopenPause,
     store: Arc<MemoryGates>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1114,7 +1150,12 @@ impl nanocode_agent_core::backend::AgentOwner for ReopeningOwner {
     ) -> Option<BackendFuture<Result<(Agent, nanocode_agent_core::AgentEvents)>>> {
         let store = Arc::clone(&self.store);
         let calls = Arc::clone(&self.calls);
+        let pause = self.pause.clone();
         Some(Box::pin(async move {
+            if let ReopenPause::BeforeOpen { opening, open } = &pause {
+                opening.fire();
+                open.wait().await;
+            }
             let log = gates(store);
             let folded = new_format(&log).await;
             let turns = GateTurns::open(log.clone(), "session")
@@ -1122,10 +1163,28 @@ impl nanocode_agent_core::backend::AgentOwner for ReopeningOwner {
                 .unwrap()
                 .acknowledging(true);
             let pending = turns.interrupted().await.unwrap();
-            let mut cfg = config(move |_| {
-                calls.fetch_add(1, Ordering::AcqRel);
-                Some(answer("done"))
-            });
+            let (mut cfg, slot) = match pause {
+                ReopenPause::BeforeAnswer {
+                    entered,
+                    release,
+                    inner,
+                } => {
+                    let mut cfg = config(|_| None);
+                    cfg.sender = Some(Arc::new(GatedReopenSender {
+                        entered,
+                        release,
+                        calls,
+                    }));
+                    (cfg, Some(inner))
+                }
+                ReopenPause::Immediate | ReopenPause::BeforeOpen { .. } => (
+                    config(move |_| {
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        Some(answer("done"))
+                    }),
+                    None,
+                ),
+            };
             cfg.auto_compact_window = None;
             cfg.initial_messages = folded.state().messages.clone();
             cfg.initial_template = folded.state().template.clone();
@@ -1133,7 +1192,11 @@ impl nanocode_agent_core::backend::AgentOwner for ReopeningOwner {
             cfg.fact_log = Some(log);
             let (runtime, events) = BackendRuntime::new("session");
             cfg.events = runtime.events();
-            let agent = runtime.bind(Driver::new(cfg));
+            let driver = Driver::new(cfg);
+            if let Some(slot) = slot {
+                let _ = slot.set(Arc::clone(&driver.inner));
+            }
+            let agent = runtime.bind(driver);
             let mut interrupted = Vec::with_capacity(pending.len());
             for (request_id, prompt) in pending {
                 interrupted.push((request_id, agent.encode_durable_prompt(&prompt)?));
@@ -1153,29 +1216,13 @@ fn healed_reopen_closes_resubmitted_turn_in_turn_log() {
     run(async {
         let store = Arc::new(MemoryGates::new());
         let log = gates(store.clone());
-        let folded = new_format(&log).await;
-        let turns = GateTurns::open(log.clone(), "session")
-            .await
-            .unwrap()
-            .acknowledging(true);
-        turns.begin("first".into(), "first".into()).await.unwrap();
-
-        let mut cfg = config(|_| Some(answer("stale")));
-        cfg.auto_compact_window = None;
-        cfg.initial_messages = folded.state().messages.clone();
-        cfg.initial_template = folded.state().template.clone();
-        cfg.initial_fold = Some(folded);
-        cfg.fact_log = Some(log.clone());
-        let (runtime, _) = BackendRuntime::new("session");
-        cfg.events = runtime.events();
-        let driver = Driver::new(cfg);
-        driver.inner.life.store(STOPPED, Ordering::Release);
-        let agent = runtime.bind(driver).with_durable_turns(Arc::new(turns));
+        let agent = stopped_after_first_prompt(&log).await;
 
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(ReopeningOwner {
             store: Arc::clone(&store),
             calls: Arc::clone(&calls),
+            pause: ReopenPause::Immediate,
         });
         let owned = nanocode_agent_core::backend::adopt(agent, &owner)
             .await
@@ -1229,106 +1276,25 @@ impl Sender for GatedReopenSender {
     }
 }
 
-struct GatedReopenOwner {
-    store: Arc<MemoryGates>,
-    entered: Arc<Signal>,
-    release: Arc<Signal>,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-    inner: Arc<std::sync::OnceLock<Arc<Inner>>>,
-}
-
-impl nanocode_agent_core::backend::AgentOwner for GatedReopenOwner {
-    fn admit(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn finish(&self) {}
-
-    fn adopt(&self, _: usize, _: Agent) -> bool {
-        true
-    }
-
-    fn release(&self, _: usize) {}
-
-    fn reopen(
-        &self,
-        _: &str,
-    ) -> Option<BackendFuture<Result<(Agent, nanocode_agent_core::AgentEvents)>>> {
-        let store = Arc::clone(&self.store);
-        let sender = Arc::new(GatedReopenSender {
-            entered: Arc::clone(&self.entered),
-            release: Arc::clone(&self.release),
-            calls: Arc::clone(&self.calls),
-        });
-        let slot = Arc::clone(&self.inner);
-        Some(Box::pin(async move {
-            let log = gates(store);
-            let folded = new_format(&log).await;
-            let turns = GateTurns::open(log.clone(), "session")
-                .await
-                .unwrap()
-                .acknowledging(true);
-            let pending = turns.interrupted().await.unwrap();
-            let mut cfg = config(|_| None);
-            cfg.sender = Some(sender);
-            cfg.auto_compact_window = None;
-            cfg.initial_messages = folded.state().messages.clone();
-            cfg.initial_template = folded.state().template.clone();
-            cfg.initial_fold = Some(folded);
-            cfg.fact_log = Some(log);
-            let (runtime, events) = BackendRuntime::new("session");
-            cfg.events = runtime.events();
-            let driver = Driver::new(cfg);
-            let _ = slot.set(Arc::clone(&driver.inner));
-            let agent = runtime.bind(driver);
-            let mut interrupted = Vec::with_capacity(pending.len());
-            for (request_id, prompt) in pending {
-                interrupted.push((request_id, agent.encode_durable_prompt(&prompt)?));
-            }
-            Ok((
-                agent
-                    .with_durable_turns(Arc::new(turns))
-                    .with_interrupted_turns(interrupted),
-                events,
-            ))
-        }))
-    }
-}
-
 #[test]
 fn dropped_healing_prompt_closes_resubmitted_turn() {
     run(async {
         let store = Arc::new(MemoryGates::new());
         let log = gates(store.clone());
-        let folded = new_format(&log).await;
-        let turns = GateTurns::open(log.clone(), "session")
-            .await
-            .unwrap()
-            .acknowledging(true);
-        turns.begin("first".into(), "first".into()).await.unwrap();
-
-        let mut cfg = config(|_| Some(answer("stale")));
-        cfg.auto_compact_window = None;
-        cfg.initial_messages = folded.state().messages.clone();
-        cfg.initial_template = folded.state().template.clone();
-        cfg.initial_fold = Some(folded);
-        cfg.fact_log = Some(log.clone());
-        let (runtime, _) = BackendRuntime::new("session");
-        cfg.events = runtime.events();
-        let driver = Driver::new(cfg);
-        driver.inner.life.store(STOPPED, Ordering::Release);
-        let agent = runtime.bind(driver).with_durable_turns(Arc::new(turns));
+        let agent = stopped_after_first_prompt(&log).await;
 
         let entered = Arc::new(Signal::new());
         let release = Arc::new(Signal::new());
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let inner = Arc::new(std::sync::OnceLock::new());
-        let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(GatedReopenOwner {
+        let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(ReopeningOwner {
             store: Arc::clone(&store),
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
             calls: Arc::clone(&calls),
-            inner: Arc::clone(&inner),
+            pause: ReopenPause::BeforeAnswer {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                inner: Arc::clone(&inner),
+            },
         });
         let owned = nanocode_agent_core::backend::adopt(agent, &owner)
             .await
@@ -1372,102 +1338,23 @@ fn dropped_healing_prompt_closes_resubmitted_turn() {
     });
 }
 
-struct SlowOpenOwner {
-    store: Arc<MemoryGates>,
-    opening: Arc<Signal>,
-    open: Arc<Signal>,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl nanocode_agent_core::backend::AgentOwner for SlowOpenOwner {
-    fn admit(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn finish(&self) {}
-
-    fn adopt(&self, _: usize, _: Agent) -> bool {
-        true
-    }
-
-    fn release(&self, _: usize) {}
-
-    fn reopen(
-        &self,
-        _: &str,
-    ) -> Option<BackendFuture<Result<(Agent, nanocode_agent_core::AgentEvents)>>> {
-        let store = Arc::clone(&self.store);
-        let calls = Arc::clone(&self.calls);
-        let opening = Arc::clone(&self.opening);
-        let open = Arc::clone(&self.open);
-        Some(Box::pin(async move {
-            opening.fire();
-            open.wait().await;
-            let log = gates(store);
-            let folded = new_format(&log).await;
-            let turns = GateTurns::open(log.clone(), "session")
-                .await
-                .unwrap()
-                .acknowledging(true);
-            let pending = turns.interrupted().await.unwrap();
-            let mut cfg = config(move |_| {
-                calls.fetch_add(1, Ordering::AcqRel);
-                Some(answer("done"))
-            });
-            cfg.auto_compact_window = None;
-            cfg.initial_messages = folded.state().messages.clone();
-            cfg.initial_template = folded.state().template.clone();
-            cfg.initial_fold = Some(folded);
-            cfg.fact_log = Some(log);
-            let (runtime, events) = BackendRuntime::new("session");
-            cfg.events = runtime.events();
-            let agent = runtime.bind(Driver::new(cfg));
-            let mut interrupted = Vec::with_capacity(pending.len());
-            for (request_id, prompt) in pending {
-                interrupted.push((request_id, agent.encode_durable_prompt(&prompt)?));
-            }
-            Ok((
-                agent
-                    .with_durable_turns(Arc::new(turns))
-                    .with_interrupted_turns(interrupted),
-                events,
-            ))
-        }))
-    }
-}
-
 #[test]
 fn same_id_retry_during_heal_returns() {
     run(async {
         let store = Arc::new(MemoryGates::new());
         let log = gates(store.clone());
-        let folded = new_format(&log).await;
-        let turns = GateTurns::open(log.clone(), "session")
-            .await
-            .unwrap()
-            .acknowledging(true);
-        turns.begin("first".into(), "first".into()).await.unwrap();
-
-        let mut cfg = config(|_| Some(answer("stale")));
-        cfg.auto_compact_window = None;
-        cfg.initial_messages = folded.state().messages.clone();
-        cfg.initial_template = folded.state().template.clone();
-        cfg.initial_fold = Some(folded);
-        cfg.fact_log = Some(log.clone());
-        let (runtime, _) = BackendRuntime::new("session");
-        cfg.events = runtime.events();
-        let driver = Driver::new(cfg);
-        driver.inner.life.store(STOPPED, Ordering::Release);
-        let agent = runtime.bind(driver).with_durable_turns(Arc::new(turns));
+        let agent = stopped_after_first_prompt(&log).await;
 
         let opening = Arc::new(Signal::new());
         let open = Arc::new(Signal::new());
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(SlowOpenOwner {
+        let owner: Arc<dyn nanocode_agent_core::backend::AgentOwner> = Arc::new(ReopeningOwner {
             store: Arc::clone(&store),
-            opening: Arc::clone(&opening),
-            open: Arc::clone(&open),
             calls: Arc::clone(&calls),
+            pause: ReopenPause::BeforeOpen {
+                opening: Arc::clone(&opening),
+                open: Arc::clone(&open),
+            },
         });
         let owned = nanocode_agent_core::backend::adopt(agent, &owner)
             .await

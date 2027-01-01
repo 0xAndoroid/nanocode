@@ -451,11 +451,10 @@ async fn assert_turn_state(store: &Arc<MemoryGates>, id: &str, expected: TurnSta
     );
 }
 
-#[test]
-fn same_id_retry_during_healed_reopen_single_turn_backend() {
+fn assert_same_id_retry_during_healed_reopen(mode: Mode) {
     run(async {
         let (owned, store, opening, open, submitted, _owner) =
-            setup_stopped_agent(Mode::SingleTurn, &["first"], None).await;
+            setup_stopped_agent(mode, &["first"], None).await;
 
         let mut second = Box::pin(owned.prompt(PromptRequest::new("second").request_id("second")));
         nanocode_sync::select! {
@@ -483,65 +482,6 @@ fn same_id_retry_during_healed_reopen_single_turn_backend() {
         };
 
         let second_turn = second_res.expect("healing prompt must succeed");
-        let retry_turn = retry_res.expect("same-ID retry must not be refused");
-
-        assert_eq!(
-            second_turn
-                .result()
-                .await
-                .expect("second result")
-                .final_message(),
-            "done:second"
-        );
-        assert_eq!(
-            retry_turn
-                .result()
-                .await
-                .expect("retry result")
-                .final_message(),
-            "done:first"
-        );
-        assert_eq!(
-            *submitted.get(),
-            vec!["first".to_owned(), "second".to_owned()]
-        );
-        assert_turn_state(&store, "first", TurnState::Completed).await;
-        assert_turn_state(&store, "second", TurnState::Completed).await;
-    });
-}
-
-#[test]
-fn same_id_retry_during_healed_reopen_queueing_backend_runs_once() {
-    run(async {
-        let (owned, store, opening, open, submitted, _owner) =
-            setup_stopped_agent(Mode::Queueing, &["first"], None).await;
-
-        let mut second = Box::pin(owned.prompt(PromptRequest::new("second").request_id("second")));
-        nanocode_sync::select! {
-            _ = &mut second => panic!("second prompt returned before reopen completed"),
-            () = opening.wait() => {}
-        }
-
-        let mut retry = Box::pin(owned.prompt(PromptRequest::new("first").request_id("first")));
-        for _ in 0..64 {
-            nanocode_sync::select! {
-                _ = &mut retry => panic!("same-ID retry returned before reopen completed"),
-                () = YieldOnce(false) => {}
-            }
-        }
-
-        open.fire();
-
-        let (second_res, retry_res) = nanocode_sync::select! {
-            both = nanocode_sync::future::join(second, retry) => both,
-            () = async {
-                for _ in 0..50_000 {
-                    YieldOnce(false).await;
-                }
-            } => panic!("deadlocked during healed reopen on queueing backend"),
-        };
-
-        let second_turn = second_res.expect("healing prompt must succeed");
         let retry_turn = retry_res.expect("same-ID retry must return stored result");
 
         assert_eq!(
@@ -563,11 +503,21 @@ fn same_id_retry_during_healed_reopen_queueing_backend_runs_once() {
         assert_eq!(
             *submitted.get(),
             vec!["first".to_owned(), "second".to_owned()],
-            "queueing backend must not run the resubmitted interrupted turn a second time"
+            "the backend must not run the resubmitted interrupted turn a second time"
         );
         assert_turn_state(&store, "first", TurnState::Completed).await;
         assert_turn_state(&store, "second", TurnState::Completed).await;
     });
+}
+
+#[test]
+fn same_id_retry_during_healed_reopen_single_turn_backend() {
+    assert_same_id_retry_during_healed_reopen(Mode::SingleTurn);
+}
+
+#[test]
+fn same_id_retry_during_healed_reopen_queueing_backend_runs_once() {
+    assert_same_id_retry_during_healed_reopen(Mode::Queueing);
 }
 
 #[test]
