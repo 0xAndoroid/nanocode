@@ -728,7 +728,10 @@ impl AcpBackend for CliAcpBackend {
             }
             let route = Route::of(stored.summary.record.provider.as_deref())
                 .map_err(|error| RpcError::internal(error.to_string()))?;
-            if !self.clients.serves_route(route) {
+            if !self
+                .clients
+                .serves_route(route, &stored.summary.record.model)
+            {
                 return Err(RpcError::internal(format!(
                     "session {} runs {}, which this build does not offer",
                     request.session_id,
@@ -762,7 +765,7 @@ impl AcpBackend for CliAcpBackend {
             let mut model = stored.summary.record.model.clone();
             let mut route = Route::of(stored.summary.record.provider.as_deref())
                 .map_err(|error| RpcError::internal(error.to_string()))?;
-            if !self.clients.serves_route(route) {
+            if !self.clients.serves_route(route, &model) {
                 return Err(RpcError::internal(format!(
                     "session {} runs {}, which this build does not offer",
                     request.session_id,

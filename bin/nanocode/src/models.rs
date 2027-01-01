@@ -10,6 +10,7 @@ use nanocode_tui::{
 
 use crate::{
     host::{HostConfig, ModelClients, Route},
+    offline::OfflineModel,
     opencode_go::OpenCodeGo,
     openrouter::OpenRouter,
     tempo::Tempo,
@@ -70,11 +71,13 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
     groups.push(Group {
         title: "Offline · local Metal inference".to_owned(),
         note: None,
-        models: vec![(
-            Route::Offline,
-            crate::offline::model(),
-            Some("Qwen4-35B-A3B local".to_owned()),
-        )],
+        models: OfflineModel::ALL
+            .into_iter()
+            .map(|model| {
+                let about = format!("{} local", model.title());
+                (Route::Offline, model.selection(), Some(about))
+            })
+            .collect(),
     });
     if let Some(go) = clients.opencode_go_models() {
         let (models, note) = match go.group() {

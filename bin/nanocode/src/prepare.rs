@@ -142,7 +142,7 @@ pub(super) fn prepare<'a>(
             .capabilities(nanocode::ModelTransport::Native)
             .check_service_tier(tier)?;
         let clients = if route == host::Route::Offline {
-            let server = crate::offline::ensure_ready(notify).await?;
+            let server = crate::offline::ensure_ready(&model, notify).await?;
             clients.offline(server)
         } else {
             clients

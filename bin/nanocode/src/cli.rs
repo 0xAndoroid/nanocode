@@ -363,7 +363,7 @@ const SESSION: Group = Group::new(&[
         .long("model")
         .env("NANOCODE_MODEL")
         .help(
-            "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo wallet; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
+            "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo wallet; offline (Qwen4-35B-A3B) and offline:inkling (Inkling 2 Mini) run on this Mac; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
         ),
     Argument::value("harness", "HARNESS", Parser::Choice(&HarnessArg::CHOICES))
         .long("harness")
