@@ -5,7 +5,9 @@ use nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
 const SHORT: &str = "short script output";
 const HEAD: &str = "head of script output";
 const TAIL: &str = "tail of script output";
-const CUT: &str = "bytes from the middle of the output";
+const CUT: &str = "tokens truncated";
+const REPEATS: u32 = 20_000;
+const LARGE_BUDGET: u32 = 25_000;
 
 #[derive(Default)]
 struct Wire {
@@ -15,7 +17,7 @@ struct Wire {
 
 impl Wire {
     fn preview(&self, name: &str, body: &str) {
-        if body.len() > TRUNCATE_LIMIT
+        if body.len() <= TRUNCATE_LIMIT
             || !body.contains(HEAD)
             || !body.contains(TAIL)
             || !body.contains(CUT)
@@ -23,12 +25,35 @@ impl Wire {
             self.wrong.update(|wrong| {
                 wrong.push(format!(
                     "antigravity_code_output_unbounded: {name} returned {} bytes \
-                     without a bounded head and tail preview",
+                     without a token-budgeted head and tail preview",
                     body.len(),
                 ));
             });
         }
     }
+
+    fn full(&self, expected_tool: &str, name: &str, body: &str) {
+        let payload = format!("{HEAD}{}{TAIL}", "λ".repeat(REPEATS as usize));
+        if name != expected_tool || !body.contains(&payload) || body.contains(CUT) {
+            self.wrong.update(|wrong| {
+                wrong.push(format!(
+                    "antigravity_code_output_capped: {expected_tool} returned {} bytes \
+                     for a {LARGE_BUDGET}-token budget and a {}-byte payload",
+                    body.len(),
+                    payload.len(),
+                ));
+            });
+        }
+    }
+}
+
+fn wait(body: &str, max_tokens: Option<u32>) -> Vec<Value> {
+    let cell = body
+        .split_once("Script running with cell ID ")
+        .and_then(|(_, rest)| rest.split(|ch: char| !ch.is_ascii_digit()).next());
+    vec![json!({"functionCall": {"name": "wait", "args": {
+        "cell_id": cell, "yield_time_ms": 10000, "max_tokens": max_tokens,
+    }}})]
 }
 
 struct Sender(Arc<Wire>);
@@ -52,7 +77,12 @@ impl nanocode_http::layer::Sender for Sender {
                 .map_or(&Value::Null, |part| &part["functionResponse"]);
             let name = response["name"].as_str().unwrap_or_default();
             let body = response["response"]["output"].as_str().unwrap_or_default();
-            let flood = || format!("text('{HEAD}' + 'λ'.repeat({TRUNCATE_LIMIT}) + '{TAIL}');");
+            let flood = format!("text('{HEAD}' + 'λ'.repeat({REPEATS}) + '{TAIL}');");
+            let yielded = || {
+                exec(&format!(
+                    "yield_control(); await new Promise(done => setTimeout(done, 300)); {flood}"
+                ))
+            };
             let parts = match self.0.calls.fetch_add(1, Ordering::AcqRel) {
                 0 => exec(&format!("text('{SHORT}');")),
                 1 => {
@@ -61,30 +91,26 @@ impl nanocode_http::layer::Sender for Sender {
                             wrong.push("short exec output changed".to_owned());
                         });
                     }
-                    exec(&flood())
+                    exec(&flood)
                 }
                 2 => {
                     self.0.preview(name, body);
-                    exec(&format!(
-                        "yield_control(); await new Promise(done => setTimeout(done, 300)); {}",
-                        flood()
-                    ))
-                }
-                3 => {
-                    let cell = body
-                        .split_once("Script running with cell ID ")
-                        .and_then(|(_, rest)| rest.split(|ch: char| !ch.is_ascii_digit()).next());
-                    vec![json!({"functionCall": {"name": "wait", "args": {
-                        "cell_id": cell, "yield_time_ms": 10000,
+                    vec![json!({"functionCall": {"name": "exec", "args": {
+                        "code": flood, "max_output_tokens": LARGE_BUDGET,
                     }}})]
                 }
-                _ => {
-                    if name != "wait" {
-                        self.0
-                            .wrong
-                            .update(|wrong| wrong.push("missing wait output".to_owned()));
-                    }
+                3 => {
+                    self.0.full("exec", name, body);
+                    yielded()
+                }
+                4 => wait(body, None),
+                5 => {
                     self.0.preview(name, body);
+                    yielded()
+                }
+                6 => wait(body, Some(LARGE_BUDGET)),
+                _ => {
+                    self.0.full("wait", name, body);
                     vec![json!({"text": DONE})]
                 }
             };
@@ -129,7 +155,7 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     let calls = wire.calls.load(Ordering::Acquire);
     let mut wrong = wire.wrong.read(Clone::clone);
     match (ended, result) {
-        (Ended::Finished, Some(Ok(()))) if calls == 5 => {}
+        (Ended::Finished, Some(Ok(()))) if calls == 8 => {}
         (ended, result) => wrong.push(format!(
             "antigravity code output ended {ended:?} after {calls} model calls: {result:?}"
         )),

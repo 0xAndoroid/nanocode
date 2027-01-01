@@ -145,6 +145,7 @@ pub enum AntigravityMutation {
     CancelAdmissionSkipsAttempt,
     CellsOutliveTurn,
     CodeOutputUnbounded,
+    CodeOutputCapped,
     RetryHintKept,
     PartialStreamFatal,
     ModelRetriesKeepsStale,
@@ -249,6 +250,7 @@ impl AntigravityMutation {
         Self::CancelAdmissionSkipsAttempt,
         Self::CellsOutliveTurn,
         Self::CodeOutputUnbounded,
+        Self::CodeOutputCapped,
         Self::RetryHintKept,
         Self::PartialStreamFatal,
         Self::ModelRetriesKeepsStale,
@@ -360,6 +362,7 @@ impl AntigravityMutation {
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::CellsOutliveTurn => "antigravity_cells_outlive_turn",
             Self::CodeOutputUnbounded => "antigravity_code_output_unbounded",
+            Self::CodeOutputCapped => "antigravity_code_output_capped",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::PartialStreamFatal => "antigravity_partial_stream_fatal",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
@@ -460,6 +463,7 @@ impl AntigravityMutation {
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::CellsOutliveTurn => Production::CellsOutliveTurn,
             Self::CodeOutputUnbounded => Production::CodeOutputUnbounded,
+            Self::CodeOutputCapped => Production::CodeOutputCapped,
             Self::UserRulesDropped => Production::UserRulesDropped,
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
             Self::ReopenRepeatsContext => Production::ReopenRepeatsContext,
@@ -663,6 +667,7 @@ impl AntigravityMutation {
             | Self::CancelAdmissionSkipsAttempt
             | Self::CellsOutliveTurn
             | Self::CodeOutputUnbounded
+            | Self::CodeOutputCapped
             | Self::RetryHintKept
             | Self::PartialStreamFatal
             | Self::ModelRetriesKeepsStale

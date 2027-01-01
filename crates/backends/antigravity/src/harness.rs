@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 pub const FAMILY: &str = "antigravity";
 pub const DEFAULT_MODEL: &str = "gemini-4-neon";
+const CODE_MODE_OUTPUT_TOKENS: usize = 10_000;
 
 type Direct = Arc<dyn Fn(&HarnessRequest) -> bool + Send + Sync>;
 type ResolveGoogle = Arc<dyn Fn() -> BackendFuture<Result<GoogleConfig>> + Send + Sync>;
@@ -619,6 +620,13 @@ impl AntigravityHarness {
             .add_shared_tools(additive)?
             .for_session(&handle.session_environment())
             .for_backend(handle.session_id(), FAMILY);
+        let selected = if selected.output_budget().is_none()
+            && !crate::sim::mutated(crate::sim::Mutation::CodeOutputUnbounded)
+        {
+            selected.with_output_budget(CODE_MODE_OUTPUT_TOKENS)
+        } else {
+            selected
+        };
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
         let skills = skills(&workspace);

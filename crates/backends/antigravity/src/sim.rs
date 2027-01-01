@@ -106,6 +106,7 @@ pub enum Mutation {
     ModelCallContextWindowMissing,
     RefusedPdfRecoverySkipped,
     CodeOutputUnbounded,
+    CodeOutputCapped,
     FinishRecoverySkipped,
 }
 

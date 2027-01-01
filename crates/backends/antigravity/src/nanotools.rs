@@ -712,8 +712,8 @@ fn rendered(
     execution: nanocode_tool_host::embedded::CodeModeExecution,
 ) -> std::result::Result<ToolCallOutput, ToolCallOutput> {
     let (mut body, parts) = body_parts(&execution.output);
-    let cut = body.len() > TRUNCATE_LIMIT
-        && !crate::sim::mutated(crate::sim::Mutation::CodeOutputUnbounded);
+    let cut =
+        crate::sim::mutated(crate::sim::Mutation::CodeOutputCapped) && body.len() > TRUNCATE_LIMIT;
     if cut {
         body = truncate(&body, None);
     }
