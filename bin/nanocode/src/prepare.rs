@@ -49,7 +49,18 @@ pub(super) fn prepare<'a>(
                         .is_some_and(|model| model.starts_with("gemini-"))
             }
         };
+        let grok = match requested_harness {
+            Some(harness) => harness == crate::HarnessArg::Grok,
+            None => {
+                !clients.has_session_endpoint()
+                    && requested_model.as_deref().is_some_and(|model| {
+                        let lower = model.trim().to_ascii_lowercase();
+                        lower == "grok-5" || lower == "grok5" || lower.starts_with("grok-")
+                    })
+            }
+        };
         if !antigravity
+            && !grok
             && !pi
             && requested_model
                 .as_deref()
@@ -72,6 +83,14 @@ pub(super) fn prepare<'a>(
                     model
                         .clone()
                         .unwrap_or_else(|| nanocode::antigravity::DEFAULT_MODEL.to_owned()),
+                ),
+            ),
+            (model, _) if grok => (
+                host::Route::Native,
+                nanocode::grok::GrokHarness::selection(
+                    model
+                        .clone()
+                        .unwrap_or_else(|| nanocode::grok::DEFAULT_MODEL.to_owned()),
                 ),
             ),
             (Some(model), harness) => {

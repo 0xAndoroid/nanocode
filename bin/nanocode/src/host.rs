@@ -631,6 +631,11 @@ impl ModelClients {
         &self,
         family: Option<&nanocode::HarnessFamily>,
     ) -> std::result::Result<ModelSelection, String> {
+        if family.is_some_and(|family| family.as_str() == nanocode::grok::FAMILY) {
+            return Ok(nanocode::grok::GrokHarness::selection(
+                nanocode::grok::DEFAULT_MODEL,
+            ));
+        }
         if family.is_some_and(|family| family.as_str() == nanocode::freehand::FAMILY) {
             return Err(format!(
                 "the freehand harness runs only on Tempo models; name one with --model {}<model>, such as {}gpt-6.2-sol",
