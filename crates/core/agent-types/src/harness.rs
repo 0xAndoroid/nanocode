@@ -382,6 +382,20 @@ impl ModelSelection {
                     let fast_mode = lower == "gemini-4-neon";
                     (thinking, default_thinking, fast_mode, false, false)
                 }
+                _ if self.backend.as_str() == "grok" => {
+                    let lower = self.model.to_ascii_lowercase();
+                    let (thinking, default_thinking) =
+                        if lower == "grok-5" || lower == "grok5" || lower.starts_with("grok-5-") {
+                            (set(&[Low, Medium, High, Max]), Medium)
+                        } else if lower.starts_with("grok-4.7") || lower.starts_with("grok-4.6") {
+                            (set(&[Low, Medium, High, Xhigh]), High)
+                        } else if lower.starts_with("grok-4.5") {
+                            (set(&[Low, Medium, High]), High)
+                        } else {
+                            (set(&[Low, Medium, High, Max]), Medium)
+                        };
+                    (thinking, default_thinking, false, false, false)
+                }
                 _ => (
                     set(&Thinking::ALL) & !thinking_bit(Thinking::Persistent),
                     Medium,
@@ -740,6 +754,20 @@ fn display_name(model: &ModelSelection) -> &'static str {
         (_, Some(ClaudeModel::Sonnet46), _) => "Claude Sonnet 4.6",
         (_, Some(ClaudeModel::Haiku45), _) => "Claude Haiku 4.5",
         (_, _, Some(Model::Custom(model))) => model.as_str(),
+        _ if model.backend.as_str() == "grok" => {
+            let lower = model.model.to_ascii_lowercase();
+            if lower == "grok-5" || lower == "grok5" || lower.starts_with("grok-5-") {
+                "Grok 5 Beta"
+            } else if lower.starts_with("grok-4.7") {
+                "Grok 4.7"
+            } else if lower.starts_with("grok-4.6") {
+                "Grok 4.6"
+            } else if lower.starts_with("grok-4.5") {
+                "Grok 4.5"
+            } else {
+                "Grok"
+            }
+        }
         _ => "The selected model",
     }
 }
@@ -800,7 +828,8 @@ impl Serialize for ModelSelection {
             .as_codex()
             .is_some_and(|model| model.as_str() == self.as_str())
             && self.as_str().parse::<ClaudeModel>().is_err()
-            && !self.as_str().starts_with("gemini-");
+            && !self.as_str().starts_with("gemini-")
+            && !self.as_str().starts_with("grok-");
         let bare_claude = self
             .as_claude()
             .is_some_and(|model| model.as_str() == self.as_str());

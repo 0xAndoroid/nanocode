@@ -179,6 +179,7 @@ dependencies = [
  "nanocode-backend-codex",
  "nanocode-backend-codex-client",
  "nanocode-backend-freehand",
+ "nanocode-backend-grok",
  "nanocode-backend-pi",
  "nanocode-code-mode",
  "nanocode-computer",
@@ -528,6 +529,52 @@ dependencies = [
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-grok"
+version = "1.0.0"
+dependencies = [
+ "nanocode-agent-config",
+ "nanocode-agent-core",
+ "nanocode-backend-grok-client",
+ "nanocode-backend-grok-tools",
+ "nanocode-durability",
+ "nanocode-gatelog",
+ "nanocode-gates",
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-grok-client"
+version = "1.0.0"
+dependencies = [
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-tls",
+ "nanocode-types-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-grok-tools"
+version = "1.0.0"
+dependencies = [
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-sync",
  "serde",
  "serde_json",
 ]
@@ -1516,6 +1563,8 @@ dependencies = [
  "nanocode-backend-claude-client",
  "nanocode-backend-codex",
  "nanocode-backend-freehand",
+ "nanocode-backend-grok",
+ "nanocode-backend-grok-client",
  "nanocode-backend-pi",
  "nanocode-backend-pi-tools",
  "nanocode-board",

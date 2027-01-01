@@ -19,7 +19,9 @@ pub use harness::{
     ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection, ModelTransport,
     model_catalog,
 };
-pub use nanocode_agent_types::{ClaudeTokens, GeminiTokens, estimate_gemini_cost};
+pub use nanocode_agent_types::{
+    ClaudeTokens, GeminiTokens, GrokTokens, estimate_gemini_cost, estimate_grok_cost,
+};
 pub use nanocode_types::pricing::estimate_tokens;
 pub use nanocode_types::{CustomModel, Model, ReasoningMode, Thinking, events::AgentEvents};
 pub use session::{

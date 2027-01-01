@@ -5,11 +5,11 @@ pub use nanocode_agent::hedge;
 pub use nanocode_agent::input::PromptMessage;
 pub use nanocode_agent::{
     AgentEvents, AgentSessionContext, Capabilities, ClaudeModel, CostStatus, EstimatedUsdCost,
-    ExecutionPolicyDisposition, ForkPoint, ForkRequest, GeminiTokens, HarnessFamily, Lineage,
-    ModelCapabilities, ModelTransport, Mutability, NanocodeError, Origin, Persistence,
+    ExecutionPolicyDisposition, ForkPoint, ForkRequest, GeminiTokens, GrokTokens, HarnessFamily,
+    Lineage, ModelCapabilities, ModelTransport, Mutability, NanocodeError, Origin, Persistence,
     PromptRequest, PromptRoute, ReportedTurnUsage, ServiceTier, SessionCheckpoint, SessionInfo,
     SessionTitle, SideAnswer, SteerReceiptStatus, Turn, TurnControl, TurnResult, TurnUsage,
-    UsageRecord, UsdAmount, WeakAgent, estimate_gemini_cost,
+    UsageRecord, UsdAmount, WeakAgent, estimate_gemini_cost, estimate_grok_cost,
 };
 pub use nanocode_agent::{
     BackendId, BackendKind, BackendRegistration as Backend, BackendRequest, ModelSelection,
@@ -135,6 +135,57 @@ pub mod freehand {
 
     impl<B> FreehandBuilder for crate::NanocodeBuilder<B> {
         fn freehand(self, harness: impl Into<FreehandHarness>) -> Self {
+            self.harness(harness.into())
+        }
+    }
+}
+#[cfg(all(
+    feature = "grok",
+    not(any(nanocode_claude_only, nanocode_claude_codex_only))
+))]
+pub mod grok {
+    pub use nanocode_backend_grok::{
+        AUTO_CONTINUE_PROMPT, CORE_TOOL_NAMES, Client, CompactResponse, CompactionStrategy,
+        ContentPart, DEFAULT_BASE_URL, DEFAULT_COMPACT_THRESHOLD_PERCENT,
+        DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, Endpoint, Engine, FAMILY, FORMAT, GROK_4_5,
+        GROK_4_6, GROK_4_7, GROK_4_CONTEXT_WINDOW_TOKENS, GROK_5_BETA,
+        GROK_5_CONTEXT_WINDOW_TOKENS, GROK_USER_AGENT, GrokCheckpoint, GrokCheckpointFormat,
+        GrokCompacted, GrokDecision, GrokError, GrokExtract, GrokFold, GrokHarness, GrokItem,
+        GrokModelSpec, GrokPinnedTemplate, GrokResponse, GrokStepOut, GrokToolCall, GrokToolOut,
+        GrokToolSpec, GrokUsage, HAND_TOOLS, HostedTool, IncompleteReason, KNOWN_MODELS,
+        LocalFiles, MIN_SUMMARY_SEED_CHARS, PINNED_COMPACT_THRESHOLD_PERCENT, ResponsesRequest,
+        RetryPolicy, StreamDelta, TodoItem, TodoStatus, ToolChoice, ToolRunOutput,
+        build_agents_md_reminder, build_compacted_history, build_summary_prompt,
+        build_system_prompt, build_user_info, default_auto_compact_threshold_percent,
+        default_context_window, default_max_output_tokens, format_compact_summary,
+        format_compact_summary_content, host_tools, is_degenerate_summary, local_tools,
+        model_display_label, model_spec, native_sender, normalize_model_id,
+        patch_reasoning_text_types, reasoning_effort_wire, tool_description, tool_parameters,
+        wrap_user_query,
+    };
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct Grok;
+
+    impl crate::BackendKind for Grok {
+        type Model = String;
+
+        fn backend_id() -> crate::BackendId {
+            crate::BackendId::new(FAMILY)
+        }
+
+        fn model_id(model: &Self::Model) -> &str {
+            model.as_str()
+        }
+    }
+
+    pub trait GrokBuilder {
+        #[must_use]
+        fn grok(self, harness: impl Into<GrokHarness>) -> Self;
+    }
+
+    impl<B> GrokBuilder for crate::NanocodeBuilder<B> {
+        fn grok(self, harness: impl Into<GrokHarness>) -> Self {
             self.harness(harness.into())
         }
     }
@@ -322,6 +373,11 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
                 not(any(nanocode_claude_only, nanocode_claude_codex_only))
             ))]
             <freehand::FreehandHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats,
+            #[cfg(all(
+                feature = "grok",
+                not(any(nanocode_claude_only, nanocode_claude_codex_only))
+            ))]
+            <grok::GrokHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats,
         ];
         formats.iter().flat_map(|formats| formats()).collect()
     }
@@ -343,6 +399,11 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
                 not(any(nanocode_claude_only, nanocode_claude_codex_only))
             ))]
             <freehand::FreehandHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts,
+            #[cfg(all(
+                feature = "grok",
+                not(any(nanocode_claude_only, nanocode_claude_codex_only))
+            ))]
+            <grok::GrokHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts,
         ];
         extracts.iter().flat_map(|extracts| extracts()).collect()
     }
@@ -587,6 +648,11 @@ pub mod gates {
     ))]
     pub use nanocode_backend_freehand::{FreehandExtract, FreehandFold};
     #[cfg(all(
+        feature = "grok",
+        not(any(nanocode_claude_only, nanocode_claude_codex_only))
+    ))]
+    pub use nanocode_backend_grok::{GrokExtract, GrokFold};
+    #[cfg(all(
         feature = "pi",
         not(any(nanocode_claude_only, nanocode_claude_codex_only))
     ))]
@@ -702,6 +768,11 @@ pub mod prelude {
         not(any(nanocode_claude_only, nanocode_claude_codex_only))
     ))]
     pub use crate::freehand::{FreehandBuilder, FreehandHarness};
+    #[cfg(all(
+        feature = "grok",
+        not(any(nanocode_claude_only, nanocode_claude_codex_only))
+    ))]
+    pub use crate::grok::{GrokBuilder, GrokHarness};
     #[cfg(all(
         feature = "pi",
         not(any(nanocode_claude_only, nanocode_claude_codex_only))

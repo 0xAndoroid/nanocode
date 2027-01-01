@@ -68,6 +68,9 @@
 | `nanocode-backend-antigravity-tools` | Antigravity's engine tools, their declarations and output formats |
 | `nanocode-backend-antigravity` | The Antigravity driver, its pinned prompts, reminders and compaction |
 | `nanocode-backend-freehand` | The Freehand driver: its pinned prompt and bash tool, the transcript file the model edits and its durable replacement, the meter and the spend cap |
+| `nanocode-backend-grok-client` | Grok Build Responses wire format, SSE streaming, retries and server-side compaction for Grok 5 and Grok 4 |
+| `nanocode-backend-grok-tools` | Grok Build coding tools, declarations and output formats |
+| `nanocode-backend-grok` | The Grok 5 driver, pinned Grok Build prompts, reasoning replay, RL-trained summary compaction and durability format |
 | `nanocode-backend-claude-client` | The Messages wire format, authentication, credential pools, the subscription wire, streaming, message threads |
 | `nanocode-backend-claude-tools` | Claude's tool definitions and handlers |
 | `nanocode-backend-claude` | The Claude driver, its pinned upstream prompts and tools, durability format |

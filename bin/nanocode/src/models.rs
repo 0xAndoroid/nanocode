@@ -68,6 +68,21 @@ pub fn catalog(clients: &ModelClients) -> Vec<Group> {
             .map(|model| (Route::Native, AntigravityHarness::selection(model), None))
             .collect(),
     });
+    let grok = nanocode::grok::GrokHarness::selection(nanocode::grok::DEFAULT_MODEL);
+    groups.push(Group {
+        title: family_label(&grok.family()).to_owned(),
+        note: None,
+        models: nanocode::grok::KNOWN_MODELS
+            .iter()
+            .map(|spec| {
+                (
+                    Route::Native,
+                    nanocode::grok::GrokHarness::selection(spec.id),
+                    None,
+                )
+            })
+            .collect(),
+    });
     groups.push(Group {
         title: "Offline · local Metal inference".to_owned(),
         note: None,
@@ -236,6 +251,8 @@ pub(crate) fn family_label(family: &HarnessFamily) -> &'static str {
         "Claude"
     } else if family.as_str() == nanocode::antigravity::FAMILY {
         "Antigravity"
+    } else if family.as_str() == nanocode::grok::FAMILY {
+        "Grok"
     } else {
         "Codex"
     }

@@ -1192,6 +1192,15 @@ default_table='
 1 canary_freehand_spend_cap_ignored canary:16 --scenario freehand --mutation spend_cap_ignored
 1 canary_freehand_status_line_omitted canary:16 --scenario freehand --mutation status_line_omitted
 1 canary_freehand_open_call_unsettled canary:16 --scenario freehand --mutation open_call_unsettled
+2 grok pass --scenario grok
+1 grok_twice pass --scenario grok --twice
+1 canary_grok_store_not_false canary:16 --scenario grok --mutation store_not_false
+1 canary_grok_reasoning_encrypted_dropped canary:16 --scenario grok --mutation reasoning_encrypted_dropped
+1 canary_grok_compaction_summary_leaked canary:16 --scenario grok --mutation compaction_summary_leaked
+1 canary_grok_compaction_usage_not_counted canary:16 --scenario grok --mutation compaction_usage_not_counted
+1 canary_grok_prompt_cache_key_omitted canary:16 --scenario grok --mutation prompt_cache_key_omitted
+1 canary_grok_tool_schema_name_mismatch canary:16 --scenario grok --mutation tool_schema_name_mismatch
+1 canary_grok_user_query_unwrapped canary:16 --scenario grok --mutation user_query_unwrapped
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_gate_initial_thinking_dropped canary:4 --scenario cold_resume_wire --mutation gate_initial_thinking_dropped

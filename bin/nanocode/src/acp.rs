@@ -557,6 +557,9 @@ impl CliAcpBackend {
             HarnessArg::Antigravity => Ok(nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL.to_owned(),
             )),
+            HarnessArg::Grok => Ok(nanocode::grok::GrokHarness::selection(
+                nanocode::grok::DEFAULT_MODEL.to_owned(),
+            )),
             HarnessArg::Codex | HarnessArg::Claude | HarnessArg::Freehand => self
                 .clients
                 .default_model(Some(&family(harness)))
@@ -1246,6 +1249,8 @@ fn harness_config_option(current: &HarnessFamily) -> ConfigOption {
         "claude"
     } else if current.as_str() == nanocode::antigravity::FAMILY {
         "antigravity"
+    } else if current.as_str() == nanocode::grok::FAMILY {
+        "grok"
     } else if current.as_str() == nanocode::pi::FAMILY {
         "pi"
     } else if current.as_str() == nanocode::freehand::FAMILY {
@@ -1274,6 +1279,11 @@ fn harness_config_option(current: &HarnessFamily) -> ConfigOption {
             SelectOption {
                 value: "antigravity".to_owned(),
                 name: "Antigravity".to_owned(),
+                description: None,
+            },
+            SelectOption {
+                value: "grok".to_owned(),
+                name: "Grok".to_owned(),
                 description: None,
             },
             SelectOption {

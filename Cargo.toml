@@ -43,6 +43,9 @@ members = [
     "crates/backends/antigravity/client",
     "crates/backends/antigravity/tools",
     "crates/backends/freehand",
+    "crates/backends/grok",
+    "crates/backends/grok/client",
+    "crates/backends/grok/tools",
     "crates/backends/pi",
     "crates/backends/pi/tools",
     "crates/backends/claude",
@@ -174,6 +177,9 @@ nanocode-backend-antigravity = { version = "1.0.0", path = "crates/backends/anti
 nanocode-backend-antigravity-client = { version = "1.0.0", path = "crates/backends/antigravity/client" }
 nanocode-backend-antigravity-tools = { version = "1.0.0", path = "crates/backends/antigravity/tools" }
 nanocode-backend-freehand = { version = "1.0.0", path = "crates/backends/freehand" }
+nanocode-backend-grok = { version = "1.0.0", path = "crates/backends/grok" }
+nanocode-backend-grok-client = { version = "1.0.0", path = "crates/backends/grok/client" }
+nanocode-backend-grok-tools = { version = "1.0.0", path = "crates/backends/grok/tools" }
 nanocode-backend-pi = { version = "1.0.0", path = "crates/backends/pi" }
 nanocode-backend-pi-tools = { version = "1.0.0", path = "crates/backends/pi/tools" }
 nanocode-backend-claude-client = { version = "1.0.0", path = "crates/backends/claude/client" }

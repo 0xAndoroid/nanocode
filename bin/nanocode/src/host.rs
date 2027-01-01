@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use nanocode::antigravity::{AntigravityHarness, FAMILY, GoogleBuilder};
 use nanocode::freehand::FreehandBuilder;
+use nanocode::grok::GrokBuilder;
 use nanocode::pi::PiBuilder;
 use nanocode::{
     ClaudeHarness, ClaudeModel, CodexHarness, Model, ModelSelection, Nanocode, OpenAi, Runner,
@@ -123,6 +124,13 @@ pub fn follows_harness(
 ) -> bool {
     match route {
         Route::Native if model.family().as_str() == FAMILY || family.as_str() == FAMILY => false,
+        Route::Native
+            if model.family().as_str() == nanocode::grok::FAMILY
+                || family.as_str() == nanocode::grok::FAMILY =>
+        {
+            model.family().as_str() == nanocode::grok::FAMILY
+                && family.as_str() == nanocode::grok::FAMILY
+        }
         Route::Tempo | Route::Boundless if family.as_str() == nanocode::freehand::FAMILY => true,
         _ if family.as_str() == nanocode::freehand::FAMILY => false,
         Route::Native if family.as_str() == nanocode::pi::FAMILY => true,
@@ -150,6 +158,7 @@ pub fn follows_harness(
 
 fn native_model(model: &ModelSelection) -> bool {
     model.family().as_str() == FAMILY
+        || model.family().as_str() == nanocode::grok::FAMILY
         || model.as_str().parse::<ClaudeModel>().is_ok()
         || Model::known(model.as_str()).is_some_and(|known| Model::ALL.contains(&known))
 }
@@ -517,6 +526,9 @@ impl ModelClients {
         if model.family().as_str() == nanocode::freehand::FAMILY {
             return nanocode::freehand::default_context_window(model.as_str());
         }
+        if model.family().as_str() == nanocode::grok::FAMILY {
+            return nanocode::grok::default_context_window(model.as_str());
+        }
         Model::default().default_context_window_tokens()
     }
 
@@ -798,6 +810,9 @@ impl ModelClients {
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("gemini-") {
             return Ok(AntigravityHarness::selection(lower));
+        }
+        if lower == "grok-5" || lower == "grok5" || lower.starts_with("grok-") {
+            return Ok(nanocode::grok::GrokHarness::selection(lower));
         }
         let listed = self.listed_model(value);
         let decided = self.codex_models().is_none_or(|served| served.is_ok())
@@ -1497,8 +1512,19 @@ impl Host {
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
             .direct_code_tools(config.direct_tools.clone());
+        let mut grok = nanocode::grok::GrokHarness::new().headless(config.headless);
+        if let Some(tokens) = config.max_output_tokens {
+            grok = grok.max_output_tokens(tokens);
+        }
+        if let Some(tokens) = config.context_window {
+            grok = grok.context_window_tokens(tokens);
+        }
         if !config.clients.subscriptions_only && !config.clients.has_session_endpoint() {
-            builder = builder.google(google.clone()).pi(pi).freehand(freehand);
+            builder = builder
+                .google(google.clone())
+                .grok(grok)
+                .pi(pi)
+                .freehand(freehand);
         } else if config
             .clients
             .custom_openai_endpoint()
@@ -1803,6 +1829,7 @@ fn register_family_extracts(facts: &nanocode::gates::GateFacts) {
         nanocode::HarnessFamily::Claude,
         nanocode::HarnessFamily::new(FAMILY),
         nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
+        nanocode::HarnessFamily::new(nanocode::grok::FAMILY),
         nanocode::HarnessFamily::new(nanocode::freehand::FAMILY),
     ];
     for family in &families {
@@ -1827,6 +1854,9 @@ fn family_extract(
         )),
         family if family.as_str() == nanocode::pi::FAMILY => Some(std::sync::Arc::new(
             nanocode::gates::PiExtract::new(Vec::new()),
+        )),
+        family if family.as_str() == nanocode::grok::FAMILY => Some(std::sync::Arc::new(
+            nanocode::gates::GrokExtract::new(Vec::new()),
         )),
         family if family.as_str() == nanocode::freehand::FAMILY => Some(std::sync::Arc::new(
             nanocode::gates::FreehandExtract::new(Vec::new()),

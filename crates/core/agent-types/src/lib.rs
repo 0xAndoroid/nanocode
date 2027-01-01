@@ -12,7 +12,9 @@ pub use harness::{
     ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection, ModelTransport,
     is_anthropic_model, is_openai_model, model_catalog,
 };
-pub use pricing::{ClaudeTokens, GeminiTokens, estimate_gemini_cost};
+pub use pricing::{
+    ClaudeTokens, GeminiTokens, GrokTokens, estimate_gemini_cost, estimate_grok_cost,
+};
 pub use usage::{
     AgentUsage, CostStatus, EstimatedUsdCost, ReportedTurnUsage, ServiceTier, TurnUsage,
     UsageRecord, UsdAmount,

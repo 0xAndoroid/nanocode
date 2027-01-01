@@ -349,6 +349,8 @@ fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
         HarnessArg::Claude
     } else if family.as_str() == nanocode::antigravity::FAMILY {
         HarnessArg::Antigravity
+    } else if family.as_str() == nanocode::grok::FAMILY {
+        HarnessArg::Grok
     } else if family.as_str() == nanocode::pi::FAMILY {
         HarnessArg::Pi
     } else if family.as_str() == nanocode::freehand::FAMILY {
@@ -397,6 +399,10 @@ fn effective_model(
             nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL,
             ),
+        ),
+        Some(HarnessArg::Grok) => (
+            Source::Harness,
+            nanocode::grok::GrokHarness::selection(nanocode::grok::DEFAULT_MODEL),
         ),
         Some(HarnessArg::Pi) => (
             Source::Harness,
