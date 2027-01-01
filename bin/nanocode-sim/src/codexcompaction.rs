@@ -29,8 +29,8 @@ use nanocode_backend_codex::client::auth::{
     OpenAiAuthSource,
 };
 use nanocode_durability_core::{FactLog, Folded, StoreError};
-use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode_gatelog::MemoryGates;
+use nanocode_gates::{GateFacts, SharedGates};
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
@@ -38,6 +38,14 @@ use crate::{
     cold_resume_wire::MeteredGates,
     executor::{Clock, Ended},
     hosttext::{Host, Render},
+    mocks::{
+        Backend, ExternalEffects,
+        compaction::{
+            OUTPUT, POLL, SUMMARY_INPUT, both, count, ended, failed, installed, settled, spent,
+            status, until,
+        },
+        gate_facts_with,
+    },
     rng::{FNV_OFFSET, fnv},
     steercarry::{epoch, event_stream, json_headers},
 };
@@ -61,8 +69,6 @@ const RENDERED_AGAIN: &str = "again-rendered-instructions";
 const NOTICE: &str = "notice:";
 const CHANGED: &str = nanocode_agent_core::INSTRUCTIONS_CHANGED;
 const TURN_INPUT: u64 = 100;
-const SUMMARY_INPUT: u64 = 1_000;
-const OUTPUT: u64 = 7;
 const TRIGGER: u64 = 40_000;
 const WINDOW: u64 = 60_000;
 const TINY_WINDOW: u64 = 100;
@@ -71,7 +77,6 @@ const DEADLINE: &str = "The task deadline is ";
 const PACE: Duration = Duration::from_millis(2);
 const STAGING: Duration = Duration::from_millis(3);
 const STAGED_POLLS: usize = 24;
-const POLL: Duration = Duration::from_millis(5);
 const SETTLED: Duration = Duration::from_secs(1);
 const FAILING: &str = "server_error";
 
@@ -397,12 +402,6 @@ impl Wire {
     }
 }
 
-async fn until(done: impl Fn() -> bool) {
-    while !done() {
-        nanocode_platform::sleep(POLL).await;
-    }
-}
-
 struct Probe(Arc<Wire>);
 
 impl nanocode::FunctionHandler for Probe {
@@ -542,30 +541,13 @@ impl nanocode::http::Layer for Layer {
     }
 }
 
-struct ExternalEffects;
-
-impl nanocode_gates::Tools for ExternalEffects {
-    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
-        nanocode_tool_host::effects::EffectClass::External
-    }
-}
-
 fn gate_facts(gates: &Arc<MeteredGates>) -> Arc<GateFacts> {
-    Arc::new(GateFacts::new(GateConfig {
-        store: Arc::clone(gates) as SharedGates,
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: Default::default(),
-            seen: Window::Turns(16),
-            thinking: ThinkingRetention::Session,
-        },
-        extract: Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-            false,
-            vec![TOOL.to_owned()],
-        )),
-        tools: Arc::new(ExternalEffects),
-        workspace: None,
-    }))
+    gate_facts_with(
+        Backend::Codex,
+        Arc::clone(gates) as SharedGates,
+        Arc::new(ExternalEffects),
+        vec![TOOL.to_owned()],
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -651,10 +633,6 @@ struct Session {
     wire: Arc<Wire>,
     open: Open,
     host: Host,
-}
-
-fn failed<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
-    move |error| format!("{what}: {error}")
 }
 
 impl Session {
@@ -1089,13 +1067,6 @@ fn ordered(sent: &Sent, expected: &[&str], absent: &[&str]) -> Result<(), String
     }
 }
 
-fn status(receipt: &CompactionReceipt) -> String {
-    match &receipt.outcome {
-        CompactionOutcome::Failed(failure) => format!("{} ({failure})", receipt.status()),
-        _ => receipt.status().to_owned(),
-    }
-}
-
 fn instructed(what: &str, sent: &Sent, text: &str) -> Result<(), String> {
     let prefix: String = sent.input().iter().take(2).map(Value::to_string).collect();
     let others = [OPENED, REOPENED, RENDERED, RENDERED_AGAIN];
@@ -1112,48 +1083,6 @@ fn instructed(what: &str, sent: &Sent, text: &str) -> Result<(), String> {
         )),
         false => Ok(()),
     }
-}
-
-fn installed(receipt: &CompactionReceipt) -> Result<u64, String> {
-    receipt
-        .installed()
-        .map(|installed| installed.tail.items)
-        .ok_or_else(|| format!("the ticket ended {}, not installed", status(receipt)))
-}
-
-fn spent(receipt: &CompactionReceipt, calls: u64, exact: bool) -> Result<(), String> {
-    let usage = receipt.usage.reported();
-    let reported = (
-        usage.input_tokens(),
-        usage.output_tokens(),
-        receipt.usage.is_exact(),
-    );
-    let expected = (calls * SUMMARY_INPUT, calls * OUTPUT, exact);
-    if reported == expected {
-        Ok(())
-    } else {
-        Err(format!(
-            "the receipt reports (input, output, exact) {reported:?}, not {expected:?}"
-        ))
-    }
-}
-
-async fn ended(turn: Turn) -> Result<(Vec<AgentEvent>, u64), String> {
-    let mut turn = turn;
-    let mut events = Vec::new();
-    while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
-        events.push(event);
-    }
-    let result = turn.await.map_err(failed("turn"))?;
-    let input = result
-        .usage
-        .as_ref()
-        .map_or(0, nanocode::TurnUsage::input_tokens);
-    Ok((events, input))
-}
-
-fn count(events: &[AgentEvent], kind: AgentEventKind) -> usize {
-    events.iter().filter(|event| event.kind == kind).count()
 }
 
 async fn tail(completed: usize) -> Result<(), String> {
@@ -1455,15 +1384,6 @@ async fn ready_at_turn_end(beside: Beside) -> Result<(), String> {
     session.close().await
 }
 
-async fn both<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B>) -> (A, B) {
-    use nanocode_sync::future::{Either, select};
-    let (left, right) = (std::pin::pin!(left), std::pin::pin!(right));
-    match select(left, right).await {
-        Either::Left((left, right)) => (left, right.await),
-        Either::Right((right, left)) => (left.await, right),
-    }
-}
-
 async fn idle_beside(beside: Beside) -> Result<(), String> {
     let session = Session::started(Open::default()).await?;
     let ticket = session.begin_held().await?;
@@ -1695,20 +1615,6 @@ async fn threshold(open: Open) -> Result<(Session, AgentEvents), String> {
         .map_err(failed("trigger"))?;
     let stream = session.agent.subscribe();
     Ok((session, stream))
-}
-
-fn settled(stream: &mut AgentEvents) -> (usize, Vec<String>) {
-    let events: Vec<AgentEvent> = std::iter::from_fn(|| stream.try_recv()).collect();
-    let statuses = events
-        .iter()
-        .filter(|event| event.kind == AgentEventKind::CompactionSettled)
-        .filter_map(|event| {
-            serde_json::from_str::<Value>(event.payload.get()).ok()?["status"]
-                .as_str()
-                .map(str::to_owned)
-        })
-        .collect();
-    (count(&events, AgentEventKind::CompactionStarted), statuses)
 }
 
 async fn two_thresholds() -> Result<(), String> {

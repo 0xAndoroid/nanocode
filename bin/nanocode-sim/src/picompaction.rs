@@ -12,12 +12,9 @@ use std::{
 
 use nanocode::{
     Agent, ForkRequest, Nanocode, NanocodeError, PromptRequest, Thinking, Tools, Turn, TurnControl,
-    compaction::{
-        CompactionFailure, CompactionOutcome, CompactionReceipt, CompactionTicket, Stale,
-        SummaryUsage,
-    },
+    compaction::{CompactionFailure, CompactionOutcome, CompactionTicket, Stale, SummaryUsage},
     gates::PiFold,
-    pi::{AnthropicEndpoint, GoogleEndpoint, Pi, PiBuilder, PiExtract, PiHarness},
+    pi::{AnthropicEndpoint, GoogleEndpoint, Pi, PiBuilder, PiHarness},
 };
 use nanocode_agent_core::{
     AgentEvents, ExecutionPolicyDisposition,
@@ -26,10 +23,10 @@ use nanocode_agent_core::{
 use nanocode_durability::MemoryStore;
 use nanocode_durability_core::{FactLog, Folded, StoreError, StoreFuture};
 use nanocode_gatelog::{
-    ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink, MemoryGates,
-    Session as GateSession, ThinkingRetention, Tip,
+    ChunkKey, ChunkSink, Encoded, GateError, GateStore, Hash, Head, LiveSink, MemoryGates,
+    Session as GateSession, Tip,
 };
-use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode_gates::{GateFacts, SharedGates};
 use nanocode_sync::{Atom, Slot};
 use nanocode_tool_provider::{DescriptionFuture, DynamicToolProvider, StagedToolDescription};
 use serde_json::{Value, json};
@@ -37,6 +34,14 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     hosttext::{Host, Render},
+    mocks::{
+        Backend, ExternalEffects,
+        compaction::{
+            OUTPUT, SUMMARY_INPUT, both, count, ended, failed, installed, settled, spent, status,
+            until,
+        },
+        gate_facts_with,
+    },
     rng::{FNV_OFFSET, fnv},
     steercarry::{epoch, event_stream, json_headers},
 };
@@ -56,10 +61,7 @@ const CALLED: &str = "called-instructions";
 const UNDONE: &str = "applies as it is written";
 const FILLER_CHARS: usize = 90_000;
 const TURN_INPUT: u64 = 100;
-const SUMMARY_INPUT: u64 = 1_000;
-const OUTPUT: u64 = 7;
 const TRIGGER: u64 = 60_000;
-const POLL: Duration = Duration::from_millis(5);
 const SETTLED: Duration = Duration::from_secs(1);
 const START_POLLS: usize = 24;
 const REFUSALS: u64 = 4;
@@ -316,12 +318,6 @@ impl Wire {
     }
 }
 
-async fn until(done: impl Fn() -> bool) {
-    while !done() {
-        nanocode_platform::sleep(POLL).await;
-    }
-}
-
 struct Probe(Arc<Wire>);
 
 impl nanocode::FunctionHandler for Probe {
@@ -476,14 +472,6 @@ impl DynamicToolProvider for Specs {
     }
 }
 
-struct ExternalEffects;
-
-impl nanocode_gates::Tools for ExternalEffects {
-    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
-        nanocode_tool_host::effects::EffectClass::External
-    }
-}
-
 #[derive(Default)]
 struct Store {
     gates: Arc<MemoryGates>,
@@ -629,18 +617,12 @@ impl GateStore for Store {
 }
 
 fn gate_facts(store: SharedGates) -> Arc<GateFacts> {
-    Arc::new(GateFacts::new(GateConfig {
+    gate_facts_with(
+        Backend::Pi,
         store,
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: Default::default(),
-            seen: Window::Turns(16),
-            thinking: ThinkingRetention::Session,
-        },
-        extract: Arc::new(PiExtract::new(vec![TOOL.to_owned()])),
-        tools: Arc::new(ExternalEffects),
-        workspace: None,
-    }))
+        Arc::new(ExternalEffects),
+        vec![TOOL.to_owned()],
+    )
 }
 
 struct Session {
@@ -650,10 +632,6 @@ struct Session {
     gates: Arc<MemoryGates>,
     wire: Arc<Wire>,
     host: Host,
-}
-
-fn failed<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
-    move |error| format!("{what}: {error}")
 }
 
 impl Session {
@@ -980,55 +958,6 @@ fn ordered(conversation: &str, expected: &[&str], absent: &[&str]) -> Result<(),
     }
 }
 
-fn status(receipt: &CompactionReceipt) -> String {
-    match &receipt.outcome {
-        CompactionOutcome::Failed(failure) => format!("{} ({failure})", receipt.status()),
-        _ => receipt.status().to_owned(),
-    }
-}
-
-fn installed(receipt: &CompactionReceipt) -> Result<u64, String> {
-    receipt
-        .installed()
-        .map(|installed| installed.tail.items)
-        .ok_or_else(|| format!("the ticket ended {}, not installed", status(receipt)))
-}
-
-fn spent(receipt: &CompactionReceipt, calls: u64, exact: bool) -> Result<(), String> {
-    let usage = receipt.usage.reported();
-    let reported = (
-        usage.input_tokens(),
-        usage.output_tokens(),
-        receipt.usage.is_exact(),
-    );
-    let expected = (calls * SUMMARY_INPUT, calls * OUTPUT, exact);
-    if reported == expected {
-        Ok(())
-    } else {
-        Err(format!(
-            "the receipt reports (input, output, exact) {reported:?}, not {expected:?}"
-        ))
-    }
-}
-
-async fn ended(turn: Turn) -> Result<(Vec<AgentEvent>, u64), String> {
-    let mut turn = turn;
-    let mut events = Vec::new();
-    while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
-        events.push(event);
-    }
-    let result = turn.await.map_err(failed("turn"))?;
-    let input = result
-        .usage
-        .as_ref()
-        .map_or(0, nanocode::TurnUsage::input_tokens);
-    Ok((events, input))
-}
-
-fn count(events: &[AgentEvent], kind: AgentEventKind) -> usize {
-    events.iter().filter(|event| event.kind == kind).count()
-}
-
 async fn tail(completed: usize) -> Result<(), String> {
     let session = Session::fresh(Wire::new(false), None).await?;
     session.large(["mark-old", "mark-edge"]).await?;
@@ -1304,15 +1233,6 @@ async fn last_reply(session: &Session) {
     until(|| !session.wire.turn_held.load(Ordering::Acquire)).await;
 }
 
-async fn both<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B>) -> (A, B) {
-    use nanocode_sync::future::{Either, select};
-    let (left, right) = (std::pin::pin!(left), std::pin::pin!(right));
-    match select(left, right).await {
-        Either::Left((left, right)) => (left, right.await),
-        Either::Right((right, left)) => (left.await, right),
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Written {
     Note,
@@ -1510,20 +1430,6 @@ async fn threshold(session: &Session) -> Result<AgentEvents, String> {
         .await
         .map_err(failed("trigger"))?;
     Ok(session.agent.subscribe())
-}
-
-fn settled(stream: &mut AgentEvents) -> (usize, Vec<String>) {
-    let events: Vec<AgentEvent> = std::iter::from_fn(|| stream.try_recv()).collect();
-    let statuses = events
-        .iter()
-        .filter(|event| event.kind == AgentEventKind::CompactionSettled)
-        .filter_map(|event| {
-            serde_json::from_str::<Value>(event.payload.get()).ok()?["status"]
-                .as_str()
-                .map(str::to_owned)
-        })
-        .collect();
-    (count(&events, AgentEventKind::CompactionStarted), statuses)
 }
 
 async fn two_thresholds() -> Result<(), String> {

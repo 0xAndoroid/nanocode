@@ -1,3 +1,5 @@
+pub mod compaction;
+
 use std::{
     future::Future,
     path::PathBuf,

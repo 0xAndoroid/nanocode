@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     host,
-    mocks::{Backend, WireResponse, claude_client, gate_facts, gate_facts_with, scripted},
+    mocks::{Backend, WireResponse, claude_client, gate_facts_with, scripted},
     rng::{FNV_OFFSET, fnv},
     steercarry::epoch,
 };
@@ -263,12 +263,10 @@ async fn open_claude(
     hold_first: Option<(Arc<Signal>, Arc<Signal>)>,
     responder: impl Fn(usize, &Value) -> WireResponse + Send + Sync + 'static,
 ) -> Result<(nanocode::Nanocode, nanocode::Agent, Arc<Atom<Vec<Value>>>), String> {
-    let gates = Arc::new(MemoryGates::new());
-    let _ = gate_facts(Backend::Claude, &gates);
     open_claude_with_store(
         session_id,
         true,
-        gates as SharedGates,
+        Arc::new(MemoryGates::new()),
         runs,
         hold_first,
         responder,
