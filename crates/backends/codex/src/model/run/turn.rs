@@ -265,11 +265,11 @@ impl ModelRun {
                     }
                     return Err(error);
                 }
-                if error
+                let context_overflow = error
                     .responses_error()
-                    .is_some_and(ResponsesError::is_context_window_exceeded)
-                {
-                    self.force_compaction = true;
+                    .is_some_and(ResponsesError::is_context_window_exceeded);
+                if context_overflow && let Some(session) = &mut self.session {
+                    session.conversation.force_compaction = true;
                 }
                 let stopped = if self.active_tool_calls.is_empty() {
                     self.detach_turn_cells().await;
@@ -287,6 +287,13 @@ impl ModelRun {
                     self.terminate_turn_cells().await;
                     self.stop_open_calls().await?
                 };
+                if context_overflow && self.session.is_some() {
+                    super::facts::fact_context_overflow(
+                        self.execution_steps.as_ref(),
+                        self.defaults,
+                    )
+                    .await?;
+                }
                 self.emit_run_error(&error)?;
                 self.record_transport();
                 let usage = self.stats.turn_usage();
@@ -1305,7 +1312,7 @@ impl ModelRun {
                     && !incomplete_nudged
                     && message
                         .as_deref()
-                        .is_some_and(nanocode_tool_host::deadline::admits_incomplete)
+                        .is_some_and(|message| self.persistence_nudge.matches(message))
                 {
                     incomplete_nudged = true;
                     persistence_final = message;

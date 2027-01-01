@@ -166,6 +166,7 @@ impl CommittedSession {
             client_authored: self.model.client_authored().clone(),
             context_snapshot: Some(self.model.context_baseline().clone()),
             context_usage: Some(self.model.context_usage()),
+            force_compaction: self.model.force_compaction(),
             reasoning: self.model.reasoning().clone(),
             context_step: self.model.context_step(),
             thinking: Some(self.thinking),
@@ -210,6 +211,8 @@ pub struct SessionSnapshot {
     context_snapshot: Option<ContextBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context_usage: Option<ContextUsage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    force_compaction: bool,
     #[serde(default)]
     reasoning: crate::reasoning::ReasoningState,
     #[serde(
@@ -433,6 +436,7 @@ impl SessionSnapshot {
             }),
             reasoning,
             context_step,
+            force_compaction: false,
             thinking: settings.map(|settings| settings.thinking),
             service_tier: settings.map(|settings| settings.service_tier),
             reasoning_mode: settings.map(|settings| settings.reasoning_mode),
@@ -448,6 +452,11 @@ impl SessionSnapshot {
     ) -> Self {
         self.host_binding = binding;
         self.context_snapshot = baseline;
+        self
+    }
+
+    pub(crate) const fn with_force_compaction(mut self, force_compaction: bool) -> Self {
+        self.force_compaction = force_compaction;
         self
     }
 
@@ -498,11 +507,14 @@ impl SessionSnapshot {
             seeded.push(CodexDecision::Prefix(prefix.to_vec()));
         }
         if let Some(thinking) = self.thinking {
-            seeded.push(CodexDecision::Settings(crate::durability::Settings::new(
-                thinking,
-                self.service_tier.unwrap_or_default(),
-                self.reasoning_mode.unwrap_or_default(),
-            )));
+            seeded.push(CodexDecision::Settings(
+                crate::durability::Settings::new(
+                    thinking,
+                    self.service_tier.unwrap_or_default(),
+                    self.reasoning_mode.unwrap_or_default(),
+                )
+                .with_force_compaction(self.force_compaction),
+            ));
         }
         if self.context_step != 0 {
             seeded.push(CodexDecision::ContextStep(self.context_step));
@@ -683,6 +695,7 @@ impl SessionSnapshot {
                 checkpoint.restore_prefix_settings(
                     self.request_prefix_settings.as_deref().map(Arc::from),
                 );
+                checkpoint.restore_force_compaction(self.force_compaction);
                 if let Some(usage) = self.context_usage.as_ref() {
                     checkpoint.restore_context_usage(usage);
                 }
@@ -701,6 +714,7 @@ impl SessionSnapshot {
             context_baseline: self.context_snapshot,
             reasoning: self.reasoning,
             context_step: self.context_step,
+            force_compaction: self.force_compaction,
             checkpoint,
         })
     }
@@ -717,5 +731,6 @@ pub(crate) struct SessionResume {
     pub(crate) context_baseline: Option<ContextBaseline>,
     pub(crate) reasoning: crate::reasoning::ReasoningState,
     pub(crate) context_step: u8,
+    pub(crate) force_compaction: bool,
     pub(crate) checkpoint: Option<ModelCheckpoint>,
 }

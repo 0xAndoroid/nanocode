@@ -1557,7 +1557,7 @@ impl Agent {
                     Err(resume::AdmitError { error, .. }) => return Err(error),
                 },
             };
-            prompt = self.recordable_prompt(prompt).await;
+            prompt = self.recordable_prompt(prompt).await?;
             let pinned = self
                 .owned
                 .as_ref()
@@ -1713,11 +1713,13 @@ impl Agent {
         }
     }
 
-    async fn recordable_prompt(&self, prompt: Prompt) -> Prompt {
-        match &self.turns {
-            Some(_) => self.backend.recordable_prompt(prompt).await,
-            None => prompt,
+    async fn recordable_prompt(&self, prompt: Prompt) -> Result<Prompt> {
+        if self.turns.is_none() {
+            return Ok(prompt);
         }
+        let prompt = self.backend.recordable_prompt(prompt).await;
+        self.backend.validate_recordable_prompt(&prompt)?;
+        Ok(prompt)
     }
 
     fn durable_request_id(&self, request_id: Option<String>) -> Option<String> {
@@ -1855,7 +1857,7 @@ impl Agent {
                     Err(resume::AdmitError { error, .. }) => return Err(error),
                 },
             };
-            prompt = self.recordable_prompt(prompt).await;
+            prompt = self.recordable_prompt(prompt).await?;
             let pinned = self
                 .owned
                 .as_ref()

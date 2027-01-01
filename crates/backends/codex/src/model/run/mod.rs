@@ -141,13 +141,13 @@ pub(crate) struct ModelRun {
     instruction_revision: Option<u64>,
     words_before_tools: Option<String>,
     global_instructions: Option<Arc<str>>,
-    force_compaction: bool,
     turn_compaction: TurnCompaction,
     pending_developer_messages: Vec<ResponseItem>,
     execution_steps: Option<ExecutionSteps>,
     after_compaction: Option<Arc<dyn crate::execution::AfterCompaction>>,
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
+    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
     finish_check: bool,
     root: bool,
     images: ImageHistory,
@@ -229,6 +229,7 @@ pub(crate) struct HistoryCheckpoint {
     pub(crate) context_baseline: Option<ContextBaseline>,
     pub(crate) reasoning: crate::reasoning::ReasoningState,
     pub(crate) context_step: u8,
+    pub(crate) force_compaction: bool,
 }
 
 impl ModelCheckpoint {
@@ -302,6 +303,14 @@ impl ModelCheckpoint {
             usage.server_reasoning_included,
             usage.is_estimate,
         );
+    }
+
+    pub(crate) const fn force_compaction(&self) -> bool {
+        self.conversation.force_compaction
+    }
+
+    pub(crate) const fn restore_force_compaction(&mut self, force_compaction: bool) {
+        self.conversation.force_compaction = force_compaction;
     }
 
     pub(crate) fn snapshot_history(&self) -> Vec<ResponseItem> {
@@ -454,13 +463,13 @@ impl ModelRun {
             instruction_revision: None,
             words_before_tools: None,
             global_instructions,
-            force_compaction: false,
             turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
             after_compaction: None,
             before_tool_call: None,
             deadline: None,
+            persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge::default(),
             finish_check: false,
             root: false,
             compactions,
@@ -552,13 +561,13 @@ impl ModelRun {
             instruction_revision: None,
             words_before_tools: None,
             global_instructions,
-            force_compaction: false,
             turn_compaction: TurnCompaction::default(),
             pending_developer_messages: Vec::new(),
             execution_steps: None,
             after_compaction: None,
             before_tool_call: None,
             deadline: None,
+            persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge::default(),
             finish_check: false,
             root: false,
             compactions,
@@ -587,6 +596,13 @@ impl ModelRun {
         self.finish_check = root && deadline.is_some();
         self.root = root;
         self.deadline = deadline.map(nanocode_tool_host::deadline::Reminders::new);
+    }
+
+    pub(crate) fn set_persistence_nudge(
+        &mut self,
+        policy: nanocode_tool_host::deadline::PersistenceNudge,
+    ) {
+        self.persistence_nudge = policy;
     }
 
     pub(crate) fn set_images(&mut self, images: ImageHistory) {
@@ -1101,6 +1117,7 @@ pub(crate) fn prepare_history_checkpoint(
         context_baseline,
         reasoning,
         context_step,
+        force_compaction,
     } = resume;
     let selected_agents_md = context_source
         .project_instructions(&workspace)
@@ -1143,6 +1160,7 @@ pub(crate) fn prepare_history_checkpoint(
         &context_source.session_context().settings,
     ));
     checkpoint.restore_reasoning(reasoning);
+    checkpoint.restore_force_compaction(force_compaction);
     let checkpoint = code_only_checkpoint(checkpoint, &runtime);
     Ok(PreparedCheckpoint {
         checkpoint,

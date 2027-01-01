@@ -1957,12 +1957,18 @@ async fn size_refusal(refusals: u64) -> Result<(), String> {
     let stored = reopened.wire.last_turn();
     reopened.close().await?;
     session.ask(NEXT).await?;
-    ordered(
-        &stored,
-        &["mark-refused", SUMMARY_SECOND, NEXT],
-        &["answer-1."],
-    )?;
-    if refusals == 1 {
+    if refusals == 2 {
+        ordered(
+            &stored,
+            &["mark-refused", NEXT, SUMMARY_FIRST],
+            &["answer-1.", SUMMARY_SECOND],
+        )?;
+    } else {
+        ordered(
+            &stored,
+            &["mark-refused", SUMMARY_SECOND, NEXT],
+            &["answer-1."],
+        )?;
         let what = "a session reopened after a size refusal";
         same(what, &session.wire.last_turn(), &stored)?;
     }

@@ -111,6 +111,7 @@ impl Inner {
         &self,
         events: &AgentEventPublisher,
         result: &Result<TurnResult>,
+        stopped_usage: Option<TurnUsage>,
         replayed: bool,
         nanos: u64,
     ) {
@@ -131,7 +132,10 @@ impl Inner {
             Err(_) => ("failed", AgentEventKind::RunFailed),
         };
         let (model, effort) = self.labels();
-        let usage = result.as_ref().ok().and_then(TurnResult::usage);
+        let usage = match result {
+            Ok(result) => result.usage(),
+            Err(_) => stopped_usage.as_ref(),
+        };
         let cost = usage.and_then(TurnUsage::estimated_cost);
         let mut payload = json!({
             "status": status,
@@ -280,7 +284,7 @@ impl Inner {
                     Admission::Cancelled => Some(Err(NanocodeError::TurnCancelled)),
                 };
                 if let Some(result) = terminal {
-                    self.emit_finished(&events, &result, true, 0);
+                    self.emit_finished(&events, &result, None, true, 0);
                     return Ok(BackendTurn {
                         request_id: Some(id),
                         result: Box::pin(async move { result }),
@@ -352,6 +356,8 @@ impl Inner {
             ending: AtomicBool::new(false),
             calls: AtomicU32::new(0),
             steered: AtomicU32::new(0),
+            spent: Atom::default(),
+            recovered: Atom::default(),
             steers: Atom::default(),
             preempt: nanocode_sync::watch::Sender::new(0),
             cut: nanocode_sync::watch::Sender::new(0),
@@ -427,7 +433,8 @@ impl Inner {
             .await;
         let nanos =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
-        self.emit_finished(&turn.events, &result, false, nanos);
+        let stopped_usage = turn.stopped_usage(&self.profile.get().model);
+        self.emit_finished(&turn.events, &result, stopped_usage, false, nanos);
         result
     }
 
@@ -1357,17 +1364,6 @@ impl Inner {
             if let Some(index) = steer.index {
                 state.progress.steers.push((index, call));
             }
-            let steered = turn.steered.fetch_add(1, Ordering::SeqCst) + 1;
-            let mut data = json!({
-                "steer_index": steer.index.unwrap_or(steered),
-                "instruction_bytes": steer.prompt.text_bytes(),
-            });
-            if let Some(id) = &steer.id {
-                data["message_id"] = json!(id);
-            }
-            if !crate::sim::mutated(crate::sim::Mutation::RunSteeredMissing) {
-                emit(&turn.events, AgentEventKind::RunSteered, data);
-            }
         }
         state.step += 1;
         match Arc::make_mut(&mut state.contents).last_mut() {
@@ -1387,10 +1383,30 @@ impl Inner {
             _ => state.push(Content::user(parts)),
         }
         self.save(state);
+        for _ in &steers {
+            turn.steered.fetch_add(1, Ordering::SeqCst);
+        }
         if self.facts_only() {
             self.bind_steers(turn, &steers, call).await?;
         }
         Ok(steers)
+    }
+
+    pub(crate) fn report_steers(turn: &Turn, steers: &[Steer]) {
+        let placed = turn.steered.load(Ordering::SeqCst);
+        let before = steers.iter().fold(placed, |placed, _| placed - 1);
+        for (steer, steered) in steers.iter().zip(before + 1..) {
+            let mut data = json!({
+                "steer_index": steer.index.unwrap_or(steered),
+                "instruction_bytes": steer.prompt.text_bytes(),
+            });
+            if let Some(id) = &steer.id {
+                data["message_id"] = json!(id);
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::RunSteeredMissing) {
+                emit(&turn.events, AgentEventKind::RunSteered, data);
+            }
+        }
     }
 
     pub(crate) async fn bind_steers(&self, turn: &Turn, steers: &[Steer], call: u32) -> Result<()> {

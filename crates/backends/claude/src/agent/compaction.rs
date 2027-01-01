@@ -533,10 +533,28 @@ impl State {
         }
         let resume = matches!(live.place, Place::Round { .. }).then_some(COMPACT_RESUME);
         let kept = (!tail.is_empty()).then_some(COMPACT_KEPT);
+        let unfinished = unfinished_server_turn_start(&tail).is_some();
+        let mut notice = Vec::new();
         let content = match form {
-            SummaryForm::Block(block) => std::iter::once(block)
-                .chain([resume, kept].into_iter().flatten().map(ContentBlock::text))
-                .collect(),
+            SummaryForm::Block(block) => {
+                let mut notes = [resume, kept]
+                    .into_iter()
+                    .flatten()
+                    .map(ContentBlock::text)
+                    .collect::<Vec<_>>();
+                let mut content = vec![block];
+                if resume.is_some()
+                    && kept.is_some()
+                    && !crate::sim::mutated(crate::sim::Mutation::CompactionPrependsResume)
+                {
+                    if !unfinished {
+                        notice = notes;
+                    }
+                } else {
+                    content.append(&mut notes);
+                }
+                content
+            }
             SummaryForm::Text(continued) => {
                 let resume = resume.map_or_else(String::new, |text| format!("\n{text}"));
                 let kept = kept.map_or_else(String::new, |text| format!("\n\n{text}"));
@@ -562,10 +580,10 @@ impl State {
             head.push(Message::effort(effort).into());
         }
         let hook_at = if install.trigger == CompactionTrigger::Threshold
-            && unfinished_server_turn_start(&tail).is_none()
+            && !unfinished
             && !crate::sim::mutated(crate::sim::Mutation::PostCompactContextBeforeRetained)
         {
-            head.len() + tail.len()
+            head.len() + tail.len() + usize::from(!notice.is_empty())
         } else {
             head.len()
         };
@@ -598,6 +616,16 @@ impl State {
                 .fold(0, u64::saturating_add),
         };
         head.extend(tail);
+        if !notice.is_empty() {
+            head.push(
+                Message {
+                    role: Role::User,
+                    content: notice,
+                    output_config: None,
+                }
+                .into(),
+            );
+        }
         next.messages = head.into();
         next.summary.clear();
         next.main_cached_prefix = None;

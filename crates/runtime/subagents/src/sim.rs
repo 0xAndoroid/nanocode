@@ -76,10 +76,12 @@ pub enum Mutation {
     FactsUsageDropped,
     FactsReattachAlways,
     FactsReattachIgnored,
+    FactsRefusedSendReplayed,
+    FactsMessageThreadsSkipped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 75] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -153,6 +155,8 @@ impl Mutation {
         Self::FactsUsageDropped,
         Self::FactsReattachAlways,
         Self::FactsReattachIgnored,
+        Self::FactsRefusedSendReplayed,
+        Self::FactsMessageThreadsSkipped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -230,6 +234,8 @@ impl Mutation {
             Self::FactsUsageDropped => "subagents_facts_usage_dropped",
             Self::FactsReattachAlways => "subagents_facts_reattach_always",
             Self::FactsReattachIgnored => "subagents_facts_reattach_ignored",
+            Self::FactsRefusedSendReplayed => "subagents_facts_refused_send_replayed",
+            Self::FactsMessageThreadsSkipped => "subagents_facts_message_threads_skipped",
         }
     }
 }

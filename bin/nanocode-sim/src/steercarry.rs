@@ -118,6 +118,7 @@ pub enum CarryMutation {
     AntigravityPythonOnlyStaleTools,
     ClaudePromptImageUnbounded,
     ClaudePromptImageBoundFirst,
+    ClaudePromptValidationSkipped,
     AntigravityFactsResumeExecutes,
     AntigravityFactsTurnUnseeded,
     AntigravityFactsQueuedAbandonSkipped,
@@ -223,6 +224,7 @@ impl CarryMutation {
         Self::AntigravityPythonOnlyStaleTools,
         Self::ClaudePromptImageUnbounded,
         Self::ClaudePromptImageBoundFirst,
+        Self::ClaudePromptValidationSkipped,
         Self::AntigravityFactsResumeExecutes,
         Self::AntigravityFactsTurnUnseeded,
         Self::AntigravityFactsQueuedAbandonSkipped,
@@ -335,6 +337,7 @@ impl CarryMutation {
             Self::AntigravityPythonOnlyStaleTools => "antigravity_python_only_stale_tools",
             Self::ClaudePromptImageUnbounded => "claude_prompt_image_unbounded",
             Self::ClaudePromptImageBoundFirst => "claude_prompt_image_bound_first",
+            Self::ClaudePromptValidationSkipped => "claude_prompt_validation_skipped",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
             Self::AntigravityFactsQueuedAbandonSkipped => {
@@ -521,6 +524,7 @@ impl CarryMutation {
             | Self::GatesFactGateReplayed
             | Self::ClaudeCancelLeavesToolUnsettled
             | Self::CodexCancelLeavesToolUnsettled
+            | Self::ClaudePromptValidationSkipped
             | Self::ClaudePromptImageUnbounded
             | Self::ClaudePromptImageBoundFirst => nanocode_durability::sim::Mutation::None,
         }
@@ -632,6 +636,9 @@ impl CarryMutation {
             }
             Self::ClaudePromptImageBoundFirst => {
                 nanocode::claude::sim::Mutation::PromptImageBoundFirst
+            }
+            Self::ClaudePromptValidationSkipped => {
+                nanocode::claude::sim::Mutation::PromptValidationSkipped
             }
             _ => nanocode::claude::sim::Mutation::None,
         }
@@ -1777,6 +1784,7 @@ async fn carry_turn(
         | CarryMutation::GatesFactGateReplayed
         | CarryMutation::ClaudeCancelLeavesToolUnsettled
         | CarryMutation::CodexCancelLeavesToolUnsettled
+        | CarryMutation::ClaudePromptValidationSkipped
         | CarryMutation::ClaudePromptImageUnbounded
         | CarryMutation::ClaudePromptImageBoundFirst => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))

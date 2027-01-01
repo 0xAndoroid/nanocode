@@ -88,8 +88,10 @@ pub enum HostInterruptMutation {
     ClaudeIdentifiedRefused,
     ReadyStopsRoot,
     CodexNudgeReplyReplaces,
+    PersistenceNudgeIgnoresPolicy,
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
+    FirstRetryPatientFloor,
     GenerationEofRetried,
     GenerationEofBeforeSelection,
     ModelProgressDeadlineDisabled,
@@ -116,15 +118,17 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 33] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::CodexReopenErrorDropped,
         Self::ClaudeIdentifiedRefused,
         Self::ReadyStopsRoot,
         Self::CodexNudgeReplyReplaces,
+        Self::PersistenceNudgeIgnoresPolicy,
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
+        Self::FirstRetryPatientFloor,
         Self::GenerationEofRetried,
         Self::GenerationEofBeforeSelection,
         Self::ModelProgressDeadlineDisabled,
@@ -159,8 +163,10 @@ impl HostInterruptMutation {
             Self::ClaudeIdentifiedRefused => "claude_identified_refused",
             Self::ReadyStopsRoot => "ready_stops_root",
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
+            Self::PersistenceNudgeIgnoresPolicy => "persistence_nudge_ignores_policy",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
+            Self::FirstRetryPatientFloor => "first_retry_patient_floor",
             Self::GenerationEofRetried => "generation_eof_retried",
             Self::GenerationEofBeforeSelection => "generation_eof_before_selection",
             Self::ModelProgressDeadlineDisabled => "model_progress_deadline_disabled",
@@ -203,6 +209,12 @@ impl HostInterruptMutation {
 
     fn apply(self) {
         use nanocode_agent_core::backend::sim::{Mutation, mutate};
+        nanocode_tool_host::sim::mutate(match self {
+            Self::PersistenceNudgeIgnoresPolicy => {
+                nanocode_tool_host::sim::Mutation::PersistenceNudgeIgnoresPolicy
+            }
+            _ => nanocode_tool_host::sim::Mutation::None,
+        });
         nanocode_gatelog::sim::mutate(match self {
             Self::SqliteForgottenGatesKept => {
                 nanocode_gatelog::sim::Mutation::SqliteForgottenGatesKept
@@ -227,6 +239,7 @@ impl HostInterruptMutation {
         });
         client::sim::mutate(match self {
             Self::TurnRateLimitUnclassified => client::sim::Mutation::TurnRateLimitUnclassified,
+            Self::FirstRetryPatientFloor => client::sim::Mutation::FirstRetryPatientFloor,
             Self::GenerationEofRetried => client::sim::Mutation::GenerationEofRetried,
             Self::GenerationEofBeforeSelection => {
                 client::sim::Mutation::GenerationEofBeforeSelection
@@ -1210,6 +1223,13 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
     if let Err(error) = pinned::verify_boundaries(seed) {
         wrong.push(error);
     }
+    if matches!(
+        mutation,
+        HostInterruptMutation::None | HostInterruptMutation::FirstRetryPatientFloor
+    ) && let Err(error) = retry::verify_first_retry(seed)
+    {
+        wrong.push(error);
+    }
     let cases = BACKENDS
         .map(|backend| Case::of(seed, backend, false))
         .into_iter()
@@ -1356,13 +1376,16 @@ fn simulate(seed: u64, mutation: HostInterruptMutation) -> Outcome {
             wrong.push(format!("lost state {lost:?}: {}", failed.join("; ")));
         }
     }
-    for follow_up in persist::FOLLOW_UPS {
-        let (failed, calls) = persist::simulate_case(seed, follow_up);
+    for (harness, follow_up) in persist::CASES {
+        let (failed, calls) = persist::simulate_case(seed, harness, follow_up);
         stats.model_calls += calls;
-        digest = fnv(digest, format!("persist {follow_up:?} {calls}").as_bytes());
+        digest = fnv(
+            digest,
+            format!("persist {harness:?} {follow_up:?} {calls}").as_bytes(),
+        );
         if !failed.is_empty() {
             wrong.push(format!(
-                "persistence reply {follow_up:?}: {}",
+                "persistence reply {harness:?} {follow_up:?}: {}",
                 failed.join("; ")
             ));
         }

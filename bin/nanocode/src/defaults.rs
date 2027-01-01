@@ -110,12 +110,18 @@ pub async fn command(words: Vec<String>, clients: ModelClients, home: PathBuf) -
 
 pub async fn run(words: &[String], clients: &ModelClients, home: &Path) -> Result<String> {
     clients.listed().await?;
-    let current = load(home).await?;
     let mut report = String::new();
     let shown = if words.is_empty() {
-        current
+        load(home).await?
     } else {
-        let (next, dropped) = edit(words, &current, clients)?;
+        let words = words
+            .iter()
+            .flat_map(|word| word.split_whitespace())
+            .collect::<Vec<_>>();
+        let (next, dropped) = match words.as_slice() {
+            [word] if word.eq_ignore_ascii_case("reset") => (Defaults::default(), Vec::new()),
+            _ => edit(&words, &load(home).await?, clients)?,
+        };
         for note in dropped {
             writeln!(report, "{note}")?;
         }
@@ -158,20 +164,15 @@ struct Update {
 }
 
 fn edit(
-    words: &[String],
+    words: &[&str],
     current: &Defaults,
     clients: &ModelClients,
 ) -> Result<(Defaults, Vec<String>)> {
-    let words = words
-        .iter()
-        .flat_map(|word| word.split_whitespace())
-        .collect::<Vec<_>>();
     let Some((first, rest)) = words.split_first() else {
         return Ok((current.clone(), Vec::new()));
     };
     let first = first.to_ascii_lowercase();
     match (first.as_str(), rest) {
-        ("reset", []) => return Ok((Defaults::default(), Vec::new())),
         ("unset", []) => return Err(format!("name what to unset: {KEYS}").into()),
         ("unset", keys) => {
             let mut next = current.clone();
@@ -205,7 +206,7 @@ fn edit(
             return Err(format!("nc default {key} takes one value").into());
         }
         _ => {
-            for word in &words {
+            for word in words {
                 classify(&mut update, word, clients)?;
             }
         }

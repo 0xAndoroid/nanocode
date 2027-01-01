@@ -16,8 +16,10 @@ use std::{
 };
 
 use nanocode::{
-    Agent, Claude, ClaudeClient, ClaudeHarness, DurableAgentExt, ForkRequest, HarnessFamily,
-    ModelSelection, Nanocode, PromptRequest, SessionCheckpoint, Thinking,
+    Agent, AgentEvents, Claude, ClaudeClient, ClaudeHarness, DurableAgentExt, ForkRequest,
+    HarnessFamily, ModelSelection, Nanocode, NanocodeError, PromptRequest, SessionCheckpoint,
+    Thinking,
+    agent::events::AgentEventKind,
     claude::{
         ClaudeHookFuture, ClaudeLifecycleEvent, ClaudeLifecycleInvocation, ClaudeLifecycleOutcome,
         ClaudeToolDecision, ClaudeToolHooks, ClaudeToolInvocation, ClaudeToolReply, ClaudeTools,
@@ -33,7 +35,7 @@ use nanocode_gatelog::{
     AtRisk, Codec, GateStore, MemoryGates, ThinkingRetention as GateThinkingRetention,
 };
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Tools, Window};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Signal};
 use nanocode_tool_host::{
     effects::{EffectClass, Recovered},
     embedded::HostFuture,
@@ -2232,6 +2234,130 @@ fn compaction_effort_wires(seed: u64, subscription: bool) -> Result<Vec<Captured
     })
 }
 
+fn server_compaction_reply(request: &CapturedRequest) -> String {
+    let parsed: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    if parsed.get("compaction").is_some() {
+        let summary = json!({"type":"compaction","content":"Older turns.","signature":"mock"});
+        sse_compaction_blocks("server_summary", "compaction", 18_600, &[summary])
+    } else if request.body.contains("tool_result\"") {
+        sse_text("msg_done", MODEL_OPUS, "answered", 100, 10)
+    } else if request.body.contains("Retained turn") {
+        sse_tool_use(
+            "msg_hold",
+            MODEL_OPUS,
+            Some(("open thought", "open-signature")),
+            "toolu_hold",
+            "hold",
+            &json!({}),
+        )
+    } else {
+        let tokens = match request.body.contains("Older second") {
+            true => 18_500,
+            false => 100,
+        };
+        sse_text("msg_older", MODEL_OPUS, "older answer", tokens, 10)
+    }
+}
+
+fn check_server_compaction(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    let wires = run_sync(seed, "claude_server_compaction", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let transport = MockTransport::dynamic(&clock, |_, request| ScriptedReply::Sse {
+                status: 200,
+                body: server_compaction_reply(request),
+            });
+            let hold = ToolDefinition {
+                name: "hold".into(),
+                description: "waits".into(),
+                input_schema: json!({ "type": "object" }).into(),
+                strict: None,
+                defer_loading: false,
+                cache_control: None,
+            };
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+                crate::context(),
+            )
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .thinking(Thinking::High)
+            .map_err(|err| err.to_string())?
+            .thinking_retention(ClaudeThinkingRetention::Turn)
+            .tools_factory(move |_| {
+                Ok(ClaudeTools::new().tool_with_context(
+                    hold.clone(),
+                    |_input: Value, _inv| async {
+                        nanocode_platform::sleep(Duration::from_secs(60)).await;
+                        Ok(ClaudeToolReply::success(ToolResultContent::Text(
+                            "held".to_owned(),
+                        )))
+                    },
+                ))
+            })
+            .build()
+            .map_err(|err| err.to_string())?;
+            for prompt in ["Older first", "Older second", "Retained turn"] {
+                run_prompt(&agent, PromptRequest::new(prompt)).await?;
+            }
+            Ok(transport.captured())
+        }
+    })?;
+    let bodies = wires
+        .iter()
+        .map(|wire| parse_wire(&wire.body, "server compaction"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let [.., resumed] = bodies.as_slice() else {
+        return Err("server compaction sent no request".into());
+    };
+    let summaries = bodies
+        .iter()
+        .filter(|body| body["compaction"]["type"] == "summarize")
+        .collect::<Vec<_>>();
+    if bodies.len() != 5
+        || !matches!(summaries.as_slice(), [summary]
+            if messages_contain_text(summary, "Older second")
+                && !messages_contain_text(summary, "Retained turn"))
+    {
+        return Err(format!(
+            "server compaction must summarize only the turns before the cut, got {} requests with {} summaries",
+            bodies.len(),
+            summaries.len()
+        ));
+    }
+    let blocks = resumed["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .collect::<Vec<_>>();
+    let text = |value: &str| {
+        blocks.iter().position(|block| {
+            block["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(value))
+        })
+    };
+    let kind = |value: &str| blocks.iter().position(|block| block["type"] == value);
+    let positions = [
+        kind("compaction"),
+        text("Retained turn"),
+        kind("thinking"),
+        kind("tool_use"),
+        kind("tool_result"),
+        text("Continue the conversation from where it left off"),
+        text("The most recent messages from before compaction"),
+    ];
+    if positions.iter().any(Option::is_none) || !positions.is_sorted() {
+        return Err(format!(
+            "server compaction must put the resume text after the retained messages, got {positions:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn check_compaction_effort_updates(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -2573,6 +2699,38 @@ fn check_subscription_compaction_effort(
     Ok(())
 }
 
+fn is_system_note(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("system")
+        && message.get("output_config").is_none()
+}
+
+fn inline_effort(messages: &[Value], effort: &str) -> bool {
+    messages.iter().any(|message| {
+        message
+            .pointer("/output_config/effort")
+            .and_then(Value::as_str)
+            == Some(effort)
+    })
+}
+
+fn check_system_note_places<'a>(request: &'a Value, mutation: &str) -> Result<&'a [Value], String> {
+    let messages = request
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{mutation}: missing messages"))?;
+    for (at, pair) in messages.windows(2).enumerate() {
+        if is_system_note(&pair[0])
+            && !is_system_note(&pair[1])
+            && pair[1].get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            return Err(format!(
+                "{mutation}: messages.{at} is a system note before a user message or an effort update"
+            ));
+        }
+    }
+    Ok(messages)
+}
+
 fn check_compaction_places_system_notes(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -2654,34 +2812,11 @@ fn check_compaction_places_system_notes(
     let mut covered = false;
     for wire in &wires {
         let request = parse_wire(&wire.body, "cn_req")?;
-        let messages = request
-            .get("messages")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "claude_compaction_system_note: missing messages".to_owned())?;
-        let role = |message: &Value| {
-            message
-                .get("role")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        };
-        let is_note = |message: &Value| {
-            role(message).as_deref() == Some("system") && message.get("output_config").is_none()
-        };
-        for (at, _) in messages.iter().enumerate().filter(|(_, m)| is_note(m)) {
-            let next = messages[at + 1..]
-                .iter()
-                .find(|next| role(next).as_deref() != Some("system"));
-            if next.is_some_and(|next| role(next).as_deref() == Some("user")) {
-                return Err(format!(
-                    "claude_system_note_stops_at_effort_update: messages.{at} is a system note before a user message"
-                ));
-            }
-        }
+        let messages =
+            check_system_note_places(&request, "claude_system_note_stops_at_effort_update")?;
         covered |= request.get("compaction").is_none()
-            && messages
-                .iter()
-                .any(|m| m.pointer("/output_config/effort").and_then(Value::as_str) == Some("low"))
-            && messages.last().is_some_and(is_note);
+            && inline_effort(messages, "low")
+            && messages.last().is_some_and(is_system_note);
     }
     if !covered {
         return Err(format!(
@@ -2696,63 +2831,23 @@ fn check_compaction_places_system_notes(
     Ok(())
 }
 
-// 13b. claude_compaction_drops_steer (CompactionDropsSteer)
-fn check_compaction_keeps_steer(
+fn check_appended_system_notes(
     seed: u64,
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
+    const MODEL: &str = "claude-haiku-5-5";
     let clock = Clock::new();
-    let steer = format!("STEERMARK keep the second ledger {seed}");
 
-    let wires = run_sync(seed, "claude_compaction_steer", &clock, {
+    let wires = run_sync(seed, "claude_appended_system_note", &clock, {
         let clock = Arc::clone(&clock);
-        let steer = steer.clone();
         async move {
-            let calls = Arc::new(AtomicU64::new(0));
-            let transport = MockTransport::dynamic(&clock, move |idx, req| {
-                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
-                if parsed.get("compaction").is_some() {
-                    return ScriptedReply::Sse {
-                        status: 400,
-                        body: json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "compaction parameter is not supported"
-                            }
-                        })
-                        .to_string(),
-                    };
-                }
-                match calls.fetch_add(1, Ordering::AcqRel) {
-                    0 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_tool_use(
-                            "msg_cs_1",
-                            MODEL_OPUS,
-                            None,
-                            "toolu_cs_hold",
-                            "hold",
-                            &json!({}),
-                        )
-                        .replace("\"input_tokens\":180", "\"input_tokens\":20500"),
-                    },
-                    1 => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(
-                            "msg_cs_compact",
-                            MODEL_OPUS,
-                            "<summary>compacted history</summary>",
-                            18_600,
-                            40,
-                        ),
-                    },
-                    _ => ScriptedReply::Sse {
-                        status: 200,
-                        body: sse_text(&format!("msg_cs_{idx}"), MODEL_OPUS, "cs_ok", 600, 20),
-                    },
-                }
+            let transport = MockTransport::dynamic(&clock, |idx, _req| ScriptedReply::Sse {
+                status: 200,
+                body: match idx {
+                    0 => sse_tool_use("msg_an_1", MODEL, None, "toolu_an", "hold", &json!({})),
+                    _ => sse_text(&format!("msg_an_{idx}"), MODEL, "an_ok", 600, 20),
+                },
             });
 
             let entered = Arc::new(nanocode_sync::Signal::new());
@@ -2767,11 +2862,13 @@ fn check_compaction_keeps_steer(
             };
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
-                MODEL_OPUS,
+                MODEL,
                 crate::context(),
             )
-            .context_window_tokens(20_000)
-            .auto_compact_window_tokens(10_000)
+            .thinking(Thinking::High)
+            .map_err(|err| format!("thinking high: {err}"))?
+            .upstream_context()
+            .low_effort_rounds(true)
             .tools_factory({
                 let entered = Arc::clone(&entered);
                 let release = Arc::clone(&release);
@@ -2795,25 +2892,56 @@ fn check_compaction_keeps_steer(
                 }
             })
             .build()
-            .map_err(|err| format!("build compaction steer agent: {err}"))?;
+            .map_err(|err| format!("build appended system note agent: {err}"))?;
 
             let turn = agent
-                .prompt(PromptRequest::new(format!("cs1-{seed}")))
+                .prompt(PromptRequest::new(format!("an1-{seed}")))
                 .await
                 .map_err(|err| format!("prompt submit failed: {err}"))?;
             entered.wait().await;
-            turn.control()
-                .steer(steer.as_str())
+            agent
+                .set_thinking(Thinking::Medium)
                 .await
-                .map_err(|err| format!("steer during hold: {err}"))?;
+                .map_err(|err| format!("set_thinking medium: {err}"))?;
             release.fire();
             turn.result()
                 .await
                 .map_err(|err| format!("prompt turn failed: {err}"))?;
-
             Ok(transport.captured())
         }
     })?;
+
+    let mut covered = false;
+    for wire in &wires {
+        let request = parse_wire(&wire.body, "an_req")?;
+        let messages = check_system_note_places(
+            &request,
+            "claude_appended_system_note_stops_at_effort_update",
+        )?;
+        covered |= inline_effort(messages, "medium") && messages.last().is_some_and(is_system_note);
+    }
+    if !covered {
+        return Err(format!(
+            "claude_appended_system_note: no request after the tool round carried a trailing system note and an effort update (captured {} requests)",
+            wires.len()
+        ));
+    }
+
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    Ok(())
+}
+
+// 13b. claude_compaction_drops_steer (CompactionDropsSteer)
+fn check_compaction_keeps_steer(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let steer = format!("STEERMARK keep the second ledger {seed}");
+    compaction_steer_wires(seed, &steer, true, false)?;
+    compaction_steer_wires(seed, &steer, true, true)?;
+    let wires = compaction_steer_wires(seed, &steer, false, false)?;
 
     let parsed: Vec<Value> = wires
         .iter()
@@ -2845,6 +2973,192 @@ fn check_compaction_keeps_steer(
     stats.claude_checks += 1;
     stats.compactions += 1;
     Ok(())
+}
+
+fn compaction_steer_wires(
+    seed: u64,
+    steer: &str,
+    cancel: bool,
+    durable: bool,
+) -> Result<Vec<CapturedRequest>, String> {
+    let clock = Clock::new();
+    run_sync(seed, "claude_compaction_steer", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let compacting = cancel.then(|| Arc::new(Signal::new()));
+            let transport = compaction_steer_transport(&clock, compacting.clone());
+            let entered = Arc::new(Signal::new());
+            let release = Arc::new(Signal::new());
+            let mut builder = compaction_steer_builder(
+                Arc::clone(&transport),
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            )?;
+            if durable {
+                let session = format!("compaction-steer-{seed}");
+                let sql = SimSql::open(seed, &clock);
+                let state = DurableSession::open(sql.store(), session.clone())
+                    .await
+                    .map_err(|err| err.to_string())?;
+                builder = builder
+                    .session_id(session)
+                    .durability(state)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
+            let (agent, events) = builder
+                .build()
+                .map_err(|err| format!("build compaction steer agent: {err}"))?;
+            let turn = agent
+                .prompt(PromptRequest::new(format!("cs1-{seed}")))
+                .await
+                .map_err(|err| format!("prompt submit failed: {err}"))?;
+            entered.wait().await;
+            turn.control()
+                .steer(steer)
+                .await
+                .map_err(|err| format!("steer during hold: {err}"))?;
+            release.fire();
+            if let Some(compacting) = compacting {
+                compacting.wait().await;
+                turn.control()
+                    .cancel()
+                    .await
+                    .map_err(|err| format!("cancel compaction: {err}"))?;
+                let ended = turn.result().await;
+                if !matches!(ended, Err(NanocodeError::TurnCancelled)) {
+                    return Err(format!("cancelled compaction ended with {ended:?}"));
+                }
+            } else {
+                turn.result()
+                    .await
+                    .map_err(|err| format!("prompt turn failed: {err}"))?;
+            }
+            check_compaction_steer_events(events, cancel)?;
+            Ok(transport.captured())
+        }
+    })
+}
+
+fn check_compaction_steer_events(mut events: AgentEvents, cancelled: bool) -> Result<(), String> {
+    use AgentEventKind::{CompactionSettled, CompactionStarted, RunSteered};
+
+    let expected: &[AgentEventKind] = if cancelled {
+        &[CompactionStarted]
+    } else {
+        &[CompactionStarted, CompactionSettled, RunSteered]
+    };
+    let mut observed = Vec::new();
+    while let Some(event) = events.try_recv() {
+        if matches!(
+            event.kind,
+            CompactionStarted | CompactionSettled | RunSteered
+        ) {
+            observed.push(event.kind);
+        }
+    }
+    if observed != expected {
+        return Err(format!(
+            "claude_compaction_acknowledges_steer_early: expected {expected:?}, got {observed:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn compaction_steer_transport(
+    clock: &Arc<Clock>,
+    compacting: Option<Arc<Signal>>,
+) -> Arc<MockTransport> {
+    let calls = AtomicU64::new(0);
+    MockTransport::dynamic(clock, move |idx, req| {
+        if let Some(compacting) = &compacting
+            && idx > 0
+        {
+            compacting.fire();
+            return ScriptedReply::Hang;
+        }
+        let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        if parsed.get("compaction").is_some() {
+            return ScriptedReply::Sse {
+                status: 400,
+                body: json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "compaction parameter is not supported"
+                    }
+                })
+                .to_string(),
+            };
+        }
+        match calls.fetch_add(1, Ordering::AcqRel) {
+            0 => ScriptedReply::Sse {
+                status: 200,
+                body: sse_tool_use(
+                    "msg_cs_1",
+                    MODEL_OPUS,
+                    None,
+                    "toolu_cs_hold",
+                    "hold",
+                    &json!({}),
+                )
+                .replace("\"input_tokens\":180", "\"input_tokens\":20500"),
+            },
+            1 => ScriptedReply::Sse {
+                status: 200,
+                body: sse_text(
+                    "msg_cs_compact",
+                    MODEL_OPUS,
+                    "<summary>compacted history</summary>",
+                    18_600,
+                    40,
+                ),
+            },
+            _ => ScriptedReply::Sse {
+                status: 200,
+                body: sse_text(&format!("msg_cs_{idx}"), MODEL_OPUS, "cs_ok", 600, 20),
+            },
+        }
+    })
+}
+
+fn compaction_steer_builder(
+    transport: Arc<MockTransport>,
+    entered: Arc<Signal>,
+    release: Arc<Signal>,
+) -> Result<nanocode::claude::ClaudeBuilder, String> {
+    let def = ToolDefinition {
+        name: "hold".into(),
+        description: "waits until released".into(),
+        input_schema: json!({ "type": "object" }).into(),
+        strict: None,
+        defer_loading: false,
+        cache_control: None,
+    };
+    Ok(Claude::builder(
+        sim_client(transport, "http://claude.sim")?,
+        MODEL_OPUS,
+        crate::context(),
+    )
+    .context_window_tokens(20_000)
+    .auto_compact_window_tokens(10_000)
+    .tools_factory(move |_| {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        Ok(
+            ClaudeTools::new().tool_with_context(def.clone(), move |_input: Value, _inv| {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                async move {
+                    entered.fire();
+                    release.wait().await;
+                    Ok(ClaudeToolReply::success(ToolResultContent::Text(
+                        "held".to_owned(),
+                    )))
+                }
+            }),
+        )
+    }))
 }
 
 // 14. claude_compaction_rewrites_cached_media (CompactionRewritesCachedMedia)
@@ -4595,6 +4909,9 @@ pub fn run(
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
+    check_server_compaction(seed)?;
+    stats.claude_checks += 2;
+    stats.compactions += 2;
     check_manual_compaction_instructions(seed)?;
     check_post_compact_server_turn(seed)?;
     check_post_compact_kept_turn(seed)?;
@@ -4620,6 +4937,7 @@ pub fn run(
     check_compaction_effort_updates(seed, stats, digest)?;
     check_subscription_compaction_effort(seed, stats, digest)?;
     check_compaction_places_system_notes(seed, stats, digest)?;
+    check_appended_system_notes(seed, stats, digest)?;
     check_compaction_keeps_steer(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
     check_compaction_usage(seed, stats, digest)?;

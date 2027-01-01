@@ -1284,6 +1284,7 @@ pub(super) fn request_response<'a>(
                     && (unsigned_thinking(&error)
                         || refused_thinking_binding(&error)
                         || request_too_large(&error)
+                        || refused_pdf(&error)
                         || (refused_summary(&error)
                             && (request.compaction.is_some()
                                 || error.to_string().contains("compaction")))

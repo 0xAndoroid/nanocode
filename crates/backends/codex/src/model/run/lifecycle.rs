@@ -180,7 +180,7 @@ impl ModelRun {
             window: self.config.context_window_tokens,
             trigger: self.auto_compact_token_limit(),
         };
-        let forced = self.force_compaction && load.trigger.is_some();
+        let forced = session.conversation.force_compaction && load.trigger.is_some();
         if !forced
             && self.turn_compaction == TurnCompaction::AwaitingRelief
             && load.trigger.is_some_and(|limit| load.input >= limit)
@@ -434,6 +434,9 @@ impl ModelRun {
             CompactionTrigger::Threshold if idle.is_none() => TurnCompaction::AwaitingRelief,
             _ => TurnCompaction::Ready,
         };
+        if !crate::sim::mutated(crate::sim::Mutation::InstallKeepsForce) {
+            next.conversation.force_compaction = false;
+        }
         self.persist_cut(
             &mut next,
             rejected,
@@ -444,9 +447,6 @@ impl ModelRun {
         )
         .await?;
         *session = next;
-        if !crate::sim::mutated(crate::sim::Mutation::InstallKeepsForce) {
-            self.force_compaction = false;
-        }
         if let Some(description) = &staged {
             session
                 .tools

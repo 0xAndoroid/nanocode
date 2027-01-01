@@ -159,6 +159,8 @@ pub(crate) struct Turn {
     pub(crate) ending: AtomicBool,
     pub(crate) calls: AtomicU32,
     pub(crate) steered: AtomicU32,
+    pub(crate) spent: Atom<Usage>,
+    pub(crate) recovered: Atom<Usage>,
     pub(crate) steers: Atom<Vec<Steer>>,
     pub(crate) preempt: watch::Sender<u64>,
     pub(crate) cut: watch::Sender<u64>,

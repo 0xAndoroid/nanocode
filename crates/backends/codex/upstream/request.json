@@ -2,7 +2,7 @@
  "codesign_differences": {
   "input:developer:You are Codex, an agent based on GPT-6. ": "With codesign enabled, nanocode removes skill instructions without a catalog and applies its headless prompt tuning. Codesign off preserves the pinned upstream base prompt verbatim.",
   "input:developer:permissions instructions": "With codesign enabled, nanocode appends runtime model identity and plain decimal guidance to the permissions message.",
-  "tool:functions.wait": "With codesign enabled, headless tuning removes four redundant parameter guidance lines from the wait description; its schema and behavior are unchanged."
+  "tool:functions.wait": "The wait description explains when to finish yielded cells. Headless tuning also removes four redundant parameter guidance lines."
  },
  "codex": "0.169.1",
  "differences": {
@@ -32,6 +32,7 @@
   "tool:functions.request_user_input": "codex-cli offers it in exec although it answers only in Plan mode; nanocode exec has no user to ask.",
   "tool:functions.request_user_input_async": "codex-cli offers it in exec, where no reply can arrive; nanocode exec has no user to ask.",
   "tool:functions.send_message_to_user_async": "codex-cli offers a live user-message callback. nanocode headless exec has no asynchronous user response transport and does not advertise one.",
+  "tool:functions.wait": "The wait description explains when to finish yielded cells and distinguishes cells from background shell processes.",
   "turn-metadata:agent_name": "codex-cli names the agent by task path (/root, /root/<task>) in its multi-agent v2 tree; nanocode's RequestProfile does not know whether the session is a root or a subagent.",
   "turn-metadata:analytics_enabled": "codex-cli reports whether its analytics client collects; nanocode sends no analytics.",
   "turn-metadata:auto_review_enabled": "codex-cli reports its own approval and sandbox policy here; nanocode's request layer has no such policy to report, so it sends nothing rather than a value that could be wrong.",

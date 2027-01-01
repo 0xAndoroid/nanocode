@@ -72,6 +72,7 @@ impl InitialResume {
             context_baseline,
             reasoning,
             context_step,
+            force_compaction,
             checkpoint,
             ..
         } = resume;
@@ -87,6 +88,7 @@ impl InitialResume {
                     context_baseline,
                     reasoning,
                     context_step,
+                    force_compaction,
                 }))
             },
             |checkpoint| Self::Exact(Box::new(checkpoint)),

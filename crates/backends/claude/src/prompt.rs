@@ -15,6 +15,7 @@ const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_SOURCE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 const IMAGE_PATCH: u32 = 28;
+const MAX_CONTENT_ITEMS: usize = 100;
 const MAX_IMAGES: usize = 20;
 const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 
@@ -289,7 +290,7 @@ pub(crate) fn archival_image(prompt: &Prompt) -> bool {
     let PromptInput::Content(items) = &prompt.instruction else {
         return false;
     };
-    if !prompt.transcript().is_empty() || items.len() > 100 {
+    if !prompt.transcript().is_empty() || items.len() > MAX_CONTENT_ITEMS {
         return false;
     }
     let mut found = false;
@@ -512,12 +513,7 @@ pub(crate) async fn bound_images(prompt: &mut Prompt, resolution: ImageResolutio
     let PromptInput::Content(items) = &prompt.instruction else {
         return;
     };
-    if items.len() > 100
-        || items
-            .iter()
-            .filter(|item| matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }))
-            .count()
-            > MAX_IMAGES
+    if check_cardinality(items).is_err()
         || !items.iter().any(|item| {
             matches!(item, UserInput::Image { image_url, .. } if !fits_image_limit(image_url))
         })
@@ -554,16 +550,7 @@ pub(crate) async fn freeze(
         .await
         .map_err(crate::durability_rt::agent_store_error)?;
     if let PromptInput::Content(items) = &mut prompt.instruction {
-        if items.len() > 100 {
-            return Err(invalid("Claude prompt exceeds 100 content items"));
-        }
-        let image_count = items
-            .iter()
-            .filter(|item| matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }))
-            .count();
-        if image_count > MAX_IMAGES {
-            return Err(invalid("Claude prompt exceeds 20 images"));
-        }
+        check_cardinality(items)?;
         let mut total = 0;
         for item in items {
             let (image_url, detail, local) = match item {
@@ -632,7 +619,42 @@ pub(crate) async fn freeze(
     Ok(prompt)
 }
 
+fn check_cardinality(items: &[UserInput]) -> Result<()> {
+    if items.len() > MAX_CONTENT_ITEMS {
+        return Err(invalid("Claude prompt exceeds 100 content items"));
+    }
+    let images = items
+        .iter()
+        .filter(|item| matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }))
+        .count();
+    if images > MAX_IMAGES {
+        return Err(invalid("Claude prompt exceeds 20 images"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_recorded(prompt: &Prompt) -> Result<()> {
+    if let PromptInput::Content(items) = &prompt.instruction {
+        check_cardinality(items)?;
+        if items
+            .iter()
+            .any(|item| !matches!(item, UserInput::Text { .. }))
+        {
+            recorded_messages(prompt)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn messages(prompt: &Prompt) -> Result<Vec<Message>> {
+    render_messages(prompt, false)
+}
+
+pub(crate) fn recorded_messages(prompt: &Prompt) -> Result<Vec<Message>> {
+    render_messages(prompt, true)
+}
+
+fn render_messages(prompt: &Prompt, local_placeholder: bool) -> Result<Vec<Message>> {
     let mut messages = prompt
         .transcript()
         .iter()
@@ -649,7 +671,7 @@ pub(crate) fn messages(prompt: &Prompt) -> Result<Vec<Message>> {
     let content = match &prompt.instruction {
         PromptInput::Text(text) => vec![ContentBlock::text(text)],
         PromptInput::Content(items) => {
-            if items.len() > 100 {
+            if items.len() > MAX_CONTENT_ITEMS {
                 return Err(invalid("Claude prompt exceeds 100 content items"));
             }
             let mut images = 0;
@@ -670,6 +692,9 @@ pub(crate) fn messages(prompt: &Prompt) -> Result<Vec<Message>> {
                         bytes += size;
                         if bytes > MAX_TOTAL_BYTES { return Err(invalid("Claude prompt exceeds 20 MiB of media data")); }
                         block
+                    }
+                    UserInput::LocalImage { path, .. } if local_placeholder => {
+                        ContentBlock::text(format!("[local image at `{}`]", path.display()))
                     }
                     UserInput::LocalImage { .. } => return Err(invalid("Claude local image was not frozen before execution")),
                     UserInput::ImageFile { .. } => return Err(invalid("Claude cannot use opaque OpenAI image file IDs; supply a data URL or local image")),

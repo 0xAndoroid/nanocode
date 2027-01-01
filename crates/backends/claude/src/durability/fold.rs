@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use nanocode_agent_core::compaction::InstalledCompaction;
-use nanocode_agent_core::input::{ImageDetail, Prompt, PromptInput, UserInput};
+use nanocode_agent_core::input::{ImageDetail, Prompt};
 use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
     Input, InputKind, Intent, IntentTarget, Marker, ModelOut, PENDING_AFTER, PackRead, Seen,
@@ -68,6 +68,12 @@ fn tool_use_id_finder() -> &'static memchr::memmem::Finder<'static> {
 
 fn check_wire_message_role(bytes: &[u8], prev_system: &mut bool, has_system: &mut bool) -> bool {
     if bytes.starts_with(br#"{"role":"system""#) {
+        if *prev_system
+            && has_output_config_bytes(bytes)
+            && !crate::sim::mutated(crate::sim::Mutation::SplicedSystemNoteStopsAtEffortUpdate)
+        {
+            return false;
+        }
         *has_system = true;
         *prev_system = true;
         true
@@ -4966,18 +4972,9 @@ impl ClaudeFold {
             }
             _ => None,
         };
-        let mut prompt: Prompt = decode(seq, "prompt", input.value)?;
-        if let PromptInput::Content(items) = &mut prompt.instruction {
-            for item in items {
-                if let UserInput::LocalImage { path, .. } = item {
-                    *item = UserInput::Text {
-                        text: format!("[local image at `{}`]", path.display()),
-                    };
-                }
-            }
-        }
-        let messages =
-            crate::prompt::messages(&prompt).map_err(|error| rejected(seq, error.to_string()))?;
+        let prompt: Prompt = decode(seq, "prompt", input.value)?;
+        let messages = crate::prompt::recorded_messages(&prompt)
+            .map_err(|error| rejected(seq, error.to_string()))?;
         let queued = messages.into_iter().map(|message| Queued {
             turn: input.turn.clone(),
             message,
@@ -6102,13 +6099,11 @@ impl ClaudeFold {
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[doc(hidden)]
-pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> {
+fn spliced_wire_body(
+    messages: &[Message],
+    effort_updates: bool,
+) -> Result<Option<Vec<u8>>, String> {
     let cache = nanocode_backend_claude_client::WireCache::default();
-    let messages = vec![
-        Message::text(Role::User, literal),
-        Message::text(Role::Assistant, "ok"),
-    ];
     let head = nanocode_backend_claude_client::MessagesRequest {
         model: "claude-sonnet-4-6".to_owned(),
         max_tokens: 1024,
@@ -6124,7 +6119,7 @@ pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> 
         messages: Vec::new(),
         container: None,
         tools: Vec::new(),
-        effort_updates: false,
+        effort_updates,
     };
     let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
         "https://api.anthropic.com",
@@ -6134,7 +6129,7 @@ pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> 
     )
     .map_err(|error| format!("client: {error}"))?;
     client
-        .prepare_cached_wire(&head, &messages, true, Some(&cache))
+        .prepare_cached_wire(&head, messages, true, Some(&cache))
         .map_err(|error| format!("wire prepare: {error}"))?;
     let section = cache
         .harvest_wire_body(false)
@@ -6148,9 +6143,22 @@ pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> 
         .map_err(|error| format!("wire_body encode: {error}"))?;
     let mut out = Vec::new();
     let encoded = nanocode_sync::SectionBytes::Whole(Arc::from(encoded));
-    if ClaudeFold::append_wire_body_bytes(&encoded, messages.len(), true, &mut out).is_none() {
-        return Err("append_wire_body_bytes rejected canonical wire_body".to_owned());
-    }
+    Ok(
+        ClaudeFold::append_wire_body_bytes(&encoded, messages.len(), true, &mut out)
+            .is_some()
+            .then_some(out),
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> {
+    let messages = [
+        Message::text(Role::User, literal),
+        Message::text(Role::Assistant, "ok"),
+    ];
+    let out = spliced_wire_body(&messages, false)?
+        .ok_or_else(|| "append_wire_body_bytes rejected canonical wire_body".to_owned())?;
     let json = format!("[{}]", String::from_utf8(out).map_err(|e| e.to_string())?);
     let parsed: Vec<Value> =
         serde_json::from_str(&json).map_err(|e| format!("invalid json: {e}"))?;
@@ -6162,6 +6170,23 @@ pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> 
         ));
     }
     Ok(json)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub fn check_spliced_wire_system_notes() -> Result<(), String> {
+    let user = Message::text(Role::User, "continue");
+    let note = Message::text(Role::System, "a system note");
+    let effort = Message::effort(crate::Effort::Low);
+    let reply = Message::text(Role::Assistant, "ok");
+    let placed = [user.clone(), effort.clone(), note.clone(), reply.clone()];
+    if spliced_wire_body(&placed, true)?.is_none() {
+        return Err("append_wire_body_bytes rejected an effort update before a note".to_owned());
+    }
+    if spliced_wire_body(&[user, note, effort, reply], true)?.is_some() {
+        return Err("append_wire_body_bytes kept a note before an effort update".to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]

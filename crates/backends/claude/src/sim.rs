@@ -113,8 +113,11 @@ pub enum Mutation {
     CompactionDropsEffortUpdates,
     CompactionLowersTopLevelEffort,
     SystemNoteStopsAtEffortUpdate,
+    AppendedSystemNoteStopsAtEffortUpdate,
+    SplicedSystemNoteStopsAtEffortUpdate,
     CompactionRewritesCachedMedia,
     CompactionDropsInstructions,
+    CompactionPrependsResume,
     ToolSchemaKeysUncanonicalized,
     BlobImageSizeUsesUrlLen,
     MediaAsText,
@@ -126,6 +129,7 @@ pub enum Mutation {
     SubscriptionDropsDefaultOneHourCache,
     HostReadPdfDropped,
     CompactionDropsSteer,
+    CompactionAcknowledgesSteerEarly,
     ArchivalImageRefused,
     SeededHistoryRefused,
     HeadlessHandHoldIgnoresSteer,
@@ -192,7 +196,6 @@ pub enum Mutation {
     TransientForkChangesCacheKey,
     SettingsChangeKeepsPin,
     CodeOnlyAnnouncesDirect,
-    IgnorePromptOverflow,
     SkipRecoveryTrim,
     OverflowCutsReply,
     OverflowForgetsPrompt,
@@ -232,6 +235,9 @@ pub enum Mutation {
     StoredNoticesIgnored,
     PostCompactContextDropped,
     PostCompactContextBeforeRetained,
+    ContextOverflowIgnored,
+    RefusedPdfRecoverySkipped,
+    PromptValidationSkipped,
 }
 
 type Loan = (

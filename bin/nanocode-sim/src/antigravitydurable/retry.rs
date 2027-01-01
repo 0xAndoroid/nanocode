@@ -1,7 +1,7 @@
 use super::*;
 use nanocode_agent_core::events::{
-    AgentEvent, AgentEventData, AgentEventKind, EventPayload, ModelCallFailed, ModelCallStarted,
-    ModelCallTiming, ModelEvent, ModelRetries, Retry, TransportEvent,
+    AgentEvent, AgentEventData, AgentEventKind, AssistantText, EventPayload, ModelCallFailed,
+    ModelCallStarted, ModelCallTiming, ModelEvent, ModelRetries, Retry, TransportEvent,
 };
 use nanocode_backend_antigravity_client::{
     BodyFacts, Client, ClientError, ContentsBody, Endpoint, RetryPolicy, StreamEvent,
@@ -50,6 +50,19 @@ const RATE_LIMIT_SERVICE_DISABLED: Fault = Fault {
 };
 const RATE_LIMIT_HINT: &str = "after nanocode's retries";
 const SERVICE_DISABLED_HINT: &str = "generativelanguage.googleapis.com";
+const PARTIAL: &str = "discard this";
+const TRUNCATED: Fault = Fault {
+    status: StatusCode::OK,
+    body: "",
+    error: "Gemini response could not be decoded: stream ended before finishReason",
+};
+const STREAM_503: Fault = Fault {
+    status: StatusCode::OK,
+    body: r#"data: {"error":{"code":503,"status":"UNAVAILABLE","message":"unavailable"}}
+
+"#,
+    error: SERVER_503.error,
+};
 const RETRY_DELAYS_NS: [u64; 2] = [1_000_000_000, 2_000_000_000];
 const RECOVER_EXPECT: [RetryExpect; 2] = [
     RetryExpect {
@@ -105,6 +118,17 @@ impl layer::Sender for RetrySender {
             });
             nanocode_platform::sleep(Duration::from_millis(SEND_MS)).await;
             match self.faults.get(index).copied() {
+                Some(fault) if fault.status.is_success() => {
+                    let partial = json!({
+                        "candidates": [{"content": {"role": "model", "parts": [{"text": PARTIAL}]}}]
+                    });
+                    let body = format!("data: {partial}\n\n{}", fault.body).into_bytes();
+                    Ok(Response::new(
+                        fault.status,
+                        event_stream(),
+                        Box::pin(nanocode_sync::stream::once(async move { Ok(body) })),
+                    ))
+                }
                 Some(fault) => Ok(Response::new(
                     fault.status,
                     HeaderMap::new(),
@@ -251,15 +275,19 @@ fn check_recover(sends: &[u64], events: &[(AgentEvent, u64)]) -> Result<(), Stri
     check_recover_timing(timing.as_ref(), RETRY_DELAYS_NS.iter().sum())
 }
 
-async fn run_recover(clock: &Arc<Clock>, media: &Media) -> Result<u64, String> {
-    let sender = RetrySender::new([RATE_LIMIT, SERVER_503], clock);
+async fn run_turn(
+    clock: &Arc<Clock>,
+    media: &Media,
+    sender: &Arc<RetrySender>,
+    session: &str,
+) -> Result<Vec<(AgentEvent, u64)>, String> {
     let (store, _facts) = media.open(Store::Kv).await?;
     let tools = Tools::builder()
         .without_defaults()
         .build()
         .map_err(|error| error.to_string())?;
     let runtime = runtime(
-        Arc::clone(&sender) as Arc<dyn layer::Sender>,
+        Arc::clone(sender) as Arc<dyn layer::Sender>,
         store,
         None,
         tools,
@@ -267,7 +295,7 @@ async fn run_recover(clock: &Arc<Clock>, media: &Media) -> Result<u64, String> {
     )?;
     let (agent, mut events) = runtime
         .spawn()
-        .session_id(SESSION)
+        .session_id(session)
         .build()
         .await
         .map_err(|error| format!("open: {error}"))?;
@@ -283,6 +311,7 @@ async fn run_recover(clock: &Arc<Clock>, media: &Media) -> Result<u64, String> {
                 | AgentEventKind::ModelCallCompleted
                 | AgentEventKind::ModelCallFailed
                 | AgentEventKind::ModelAttemptRetrying
+                | AgentEventKind::AssistantDelta
         ) {
             captured.push((event, clock.now_ns()));
         }
@@ -307,9 +336,57 @@ async fn run_recover(clock: &Arc<Clock>, media: &Media) -> Result<u64, String> {
     if done.final_message != DONE {
         return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
     }
+    Ok(captured)
+}
+
+async fn run_recover(clock: &Arc<Clock>, media: &Media) -> Result<u64, String> {
+    let sender = RetrySender::new([RATE_LIMIT, SERVER_503], clock);
+    let captured = run_turn(clock, media, &sender, SESSION).await?;
     let sends = sender.sends.read(Clone::clone);
     check_recover(&sends, &captured)?;
     Ok(3)
+}
+
+async fn check_stream_recovery(clock: &Arc<Clock>, media: &Media) -> Result<u64, String> {
+    for (fault, class) in [
+        (TRUNCATED, "incomplete_stream"),
+        (STREAM_503, "http_server"),
+    ] {
+        let sender = RetrySender::new([fault], clock);
+        let captured = run_turn(clock, media, &sender, class)
+            .await
+            .map_err(|error| format!("recover {class}: {error}"))?;
+        let sends = sender.sends.read(Clone::clone);
+        let [_, next_send] = sends.as_slice() else {
+            return Err(format!("{class}: expected 2 sends, got {}", sends.len()));
+        };
+        let mut text = AssistantText::default();
+        let mut rendered = Vec::new();
+        let mut retries = ModelRetries::default();
+        let expected = RetryExpect {
+            class,
+            cause: ModelRetries::cause(class),
+            error: fault.error,
+            delay_ns: RETRY_DELAYS_NS[0],
+        };
+        let mut count = 0;
+        for observed in captured {
+            let data = observed.0.data().map_err(|error| error.to_string())?;
+            if let Some(Retry::Attempt { cause }) = retries.observe(&data) {
+                check_retry_event(count, &observed, cause, expected, *next_send)?;
+                count += 1;
+            }
+            if let Some(update) = text.observe(&data) {
+                rendered.push(update.text.to_owned());
+            }
+        }
+        if count != 1 || rendered != [PARTIAL, DONE] {
+            return Err(format!(
+                "{class}: retry mixed partial and final text {rendered:?}"
+            ));
+        }
+    }
+    Ok(4)
 }
 
 fn check_terminal_hint<T: std::fmt::Debug>(
@@ -627,9 +704,10 @@ async fn run_same_session_retry(media: &Media, store: Store, session: &str) -> R
 async fn run(clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
     let recover_calls = run_recover(&clock, media).await?;
     let client_calls = check_client_hints(&clock).await?;
+    let stream_calls = check_stream_recovery(&clock, media).await?;
     let kv_calls = run_same_session_retry(media, Store::Kv, SAME_SESSION_KV).await?;
     let gatelog_calls = run_same_session_retry(media, Store::GateLog, SAME_SESSION_GATELOG).await?;
-    Ok(recover_calls + client_calls + kv_calls + gatelog_calls)
+    Ok(recover_calls + client_calls + stream_calls + kv_calls + gatelog_calls)
 }
 
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {

@@ -1,10 +1,13 @@
+mod refused_pdf;
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use nanocode::{
-    Agent, Claude, ClaudeClient, ForkRequest, Nanocode, PromptRequest, Thinking,
+    Agent, AgentEvents, Claude, ClaudeClient, ForkRequest, Nanocode, PromptRequest, SteerPriority,
+    Thinking,
     antigravity::{AntigravityHarness, Auth, Endpoint, GoogleBuilder, Profile, Route},
     backend::{Prompt, SpawnOptions},
     claude::{
@@ -26,14 +29,14 @@ use nanocode::{
 use nanocode_agent::{GateHolds, GateWakes};
 use nanocode_agent_core::events::AgentEventKind;
 use nanocode_agent_core::{ClaudeModel, ModelSelection};
-use nanocode_backend_antigravity::{AntigravityExtract, InlineData, Part};
+use nanocode_backend_antigravity::{AntigravityExtract, InlineData, Part, sim};
 use nanocode_backend_codex::client::{Model as CodexModel, transport::translate_for_sim};
 use nanocode_durability::StoreError;
 use nanocode_gatelog::{Codec, GateStore, MemoryGates, Session, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFactLog, Policy, SharedGates, Window};
 use nanocode_http::layer::{BoxFuture, Error as HttpError, Request, Response, Sender};
 use nanocode_http::types::StatusCode;
-use nanocode_sync::{Atom, StreamExt as _};
+use nanocode_sync::{Atom, Signal, StreamExt as _};
 use nanocode_tool_host::{
     ToolContext, ToolDefinition, ToolInput, ToolOutput,
     contract::{Tool, ToolOutputBody, ToolOutputContent, ToolResult},
@@ -346,9 +349,7 @@ async fn check_antigravity_finish_reasons(kv: SimSql) -> Result<(), String> {
         "PROHIBITED_CONTENT",
         "BLOCKLIST",
         "SPII",
-        "MALFORMED_FUNCTION_CALL",
         "UNEXPECTED_TOOL_CALL",
-        "MAX_TOKENS",
     ] {
         let sender = ScriptedSender::new(vec![
             stop_chunk("stale earlier text"),
@@ -405,6 +406,195 @@ async fn check_antigravity_finish_reasons(kv: SimSql) -> Result<(), String> {
             "NC-S1: unexpected output {:?}",
             outcome.final_message
         ));
+    }
+    Ok(())
+}
+
+async fn check_antigravity_finish_recovery(kv: SimSql) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for reason in ["MAX_TOKENS", "MALFORMED_FUNCTION_CALL"] {
+        let partial = match reason {
+            "MAX_TOKENS" => vec![json!({"text": "cut "})],
+            _ => vec![json!({"functionCall": {"name": "inspect_media", "args": {}}})],
+        };
+        let sender = ScriptedSender::new(vec![
+            finish_chunk(partial, Some(reason)),
+            stop_chunk("finished"),
+        ]);
+        let runtime = build_agy_runtime(&kv, sender.clone() as Arc<dyn Sender>, true)?;
+        let (agent, mut events) = runtime.spawn().build().await.map_err(|e| e.to_string())?;
+        let result = agent
+            .prompt(PromptRequest::new("answer"))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
+            .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                failures.push(format!("{reason}: {error}"));
+                continue;
+            }
+        };
+        if !result
+            .usage()
+            .is_some_and(|usage| usage.input_tokens() == 2 && usage.output_tokens() == 2)
+        {
+            return Err(format!("{reason}: usage did not include both attempts"));
+        }
+        check_recovery_events(&mut events, &[(1, Some(1))], 2)
+            .map_err(|error| format!("{reason}: {error}"))?;
+        let bodies = sender.bodies.get();
+        let [before, after] = bodies.as_slice() else {
+            return Err(format!("{reason}: expected two model requests"));
+        };
+        let expected = match reason {
+            "MAX_TOKENS" => {
+                let contents = after["contents"].as_array().ok_or("missing contents")?;
+                let [.., model, user] = contents.as_slice() else {
+                    return Err("missing continuation turns".to_owned());
+                };
+                if model["role"] != "model"
+                    || model["parts"][0]["text"] != "cut "
+                    || user["role"] != "user"
+                {
+                    return Err(format!("{reason}: continuation lost partial output"));
+                }
+                "cut finished"
+            }
+            _ => {
+                if after["contents"] != before["contents"] {
+                    return Err(format!("{reason}: retry carried rejected content"));
+                }
+                "finished"
+            }
+        };
+        if result.final_message != expected {
+            return Err(format!(
+                "{reason}: unexpected output {:?}",
+                result.final_message
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn check_recovery_events(
+    events: &mut AgentEvents,
+    completed: &[(u64, Option<u64>)],
+    total: u64,
+) -> Result<(), String> {
+    let input = |usage: &Value| usage["input_tokens"].as_u64();
+    let mut calls = Vec::new();
+    let mut ended = None;
+    while let Some(event) = events.try_recv() {
+        let payload: Value =
+            serde_json::from_str(event.payload.get()).map_err(|error| error.to_string())?;
+        match event.kind {
+            AgentEventKind::ModelCallCompleted => calls.push((
+                input(&payload["usage"]).unwrap_or_default(),
+                input(&payload["recovery_usage"]),
+            )),
+            AgentEventKind::RunCompleted | AgentEventKind::RunFailed => {
+                ended = input(&payload["usage"]);
+            }
+            _ => {}
+        }
+    }
+    if calls != completed || ended != Some(total) {
+        return Err(format!(
+            "expected completed calls {completed:?} and {total} input tokens for the run, \
+             got {calls:?} and {ended:?}"
+        ));
+    }
+    Ok(())
+}
+
+struct HeldContinuation {
+    replies: Arc<ScriptedSender>,
+    held: Signal,
+}
+
+impl Sender for HeldContinuation {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            let response = self.replies.send(request).await;
+            if self.replies.bodies.get().len() == 2 {
+                self.held.fire();
+                std::future::pending::<()>().await;
+            }
+            response
+        })
+    }
+}
+
+async fn check_antigravity_stopped_recovery(kv: SimSql, cancel: bool) -> Result<(), String> {
+    let replies = ScriptedSender::new(vec![
+        finish_chunk(vec![json!({"text": "cut "})], Some("MAX_TOKENS")),
+        stop_chunk("preempted"),
+        stop_chunk("steered"),
+    ]);
+    let sender = Arc::new(HeldContinuation {
+        replies,
+        held: Signal::new(),
+    });
+    let runtime = build_agy_runtime(&kv, sender.clone() as Arc<dyn Sender>, false)?;
+    let (agent, mut events) = runtime.spawn().build().await.map_err(|e| e.to_string())?;
+    let turn = agent
+        .prompt(PromptRequest::new("answer"))
+        .await
+        .map_err(|e| e.to_string())?;
+    sender.held.wait().await;
+    if cancel {
+        turn.cancel().await.map_err(|e| e.to_string())?;
+        if turn.result().await.is_ok() {
+            return Err("a cancelled continuation completed".to_owned());
+        }
+        return check_recovery_events(&mut events, &[], 1);
+    }
+    turn.control()
+        .steer_with_priority("now".to_owned(), Prompt::new("change"), SteerPriority::Now)
+        .await
+        .map_err(|e| e.to_string())?;
+    let result = turn.result().await.map_err(|e| e.to_string())?;
+    let usage = result.usage().map(nanocode::TurnUsage::input_tokens);
+    if result.final_message != "steered" || usage != Some(2) {
+        return Err(format!(
+            "preempted recovery: {:?} with {usage:?} input tokens, expected both completed replies",
+            result.final_message
+        ));
+    }
+    check_recovery_events(&mut events, &[(1, None)], 2)
+}
+
+async fn check_antigravity_finish_exhaustion(kv: SimSql) -> Result<(), String> {
+    for reason in ["MAX_TOKENS", "MALFORMED_FUNCTION_CALL"] {
+        let reply = finish_chunk(vec![], Some(reason));
+        let sender = ScriptedSender::new(vec![reply.clone(), reply]);
+        let retry = nanocode::antigravity::RetryPolicy {
+            max_retries: 1,
+            ..nanocode::antigravity::RetryPolicy::NONE
+        };
+        let harness = agy_harness(sender.clone() as Arc<dyn Sender>).retry(retry);
+        let runtime = agy_runtime(&kv, harness, false)?;
+        let (agent, mut events) = runtime.spawn().build().await.map_err(|e| e.to_string())?;
+        let result = agent
+            .prompt(PromptRequest::new("answer"))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
+            .await;
+        if result.is_ok() || sender.bodies.get().len() != 2 {
+            return Err(format!(
+                "{reason}: did not stop at the configured retry limit"
+            ));
+        }
+        check_recovery_events(&mut events, &[(1, Some(1))], 2)
+            .map_err(|error| format!("{reason}: {error}"))?;
     }
     Ok(())
 }
@@ -1719,6 +1909,26 @@ pub fn verify(
         "silent_failures finish",
         check_antigravity_finish_reasons,
     )?;
+    if mutation == WireParityMutation::AntigravityFinishRecoverySkipped {
+        sim::mutate(sim::Mutation::FinishRecoverySkipped);
+    }
+    let result = run_async(
+        seed,
+        "silent_failures finish recovery",
+        check_antigravity_finish_recovery,
+    );
+    sim::mutate(sim::Mutation::None);
+    result?;
+    run_async(
+        seed,
+        "silent_failures finish exhaustion",
+        check_antigravity_finish_exhaustion,
+    )?;
+    for cancel in [false, true] {
+        run_async(seed, "silent_failures stopped recovery", |kv| {
+            check_antigravity_stopped_recovery(kv, cancel)
+        })?;
+    }
     run_async(
         seed,
         "silent_failures multimodal",
@@ -1752,7 +1962,8 @@ pub fn verify(
     let waited = run_async(seed, "silent_failures async_wait", |_| check_async_wait());
     claude_sim::mutate(claude_sim::Mutation::None);
     waited?;
-    stats.prefix_checks += 19;
+    refused_pdf::verify(seed, mutation)?;
+    stats.prefix_checks += 21;
     *digest = fnv(*digest, b"silent_failures_v3");
     Ok(())
 }

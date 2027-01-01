@@ -791,15 +791,36 @@ pub(super) fn omit_images(messages: &mut [HistoryMessage]) -> bool {
 }
 
 pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
+    replace_documents(messages, |_| true, DOCUMENT_OMITTED)
+}
+
+pub(super) fn omit_refused_pdfs(messages: &mut [HistoryMessage]) -> bool {
+    replace_documents(messages, pdf_source, REFUSED_PDF_OMITTED)
+}
+
+fn pdf_source(source: &Value) -> bool {
+    source["media_type"] == "application/pdf"
+        || source["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:application/pdf;"))
+}
+
+fn replace_documents(
+    messages: &mut [HistoryMessage],
+    select: impl Fn(&Value) -> bool,
+    note: &str,
+) -> bool {
     let mut omitted = false;
     for message in messages {
         let has_document = message.mentions("document")
             && message.any_block(|block| match block {
-                ContentBlock::Document { .. } => true,
+                ContentBlock::Document { source, .. } => select(source),
                 ContentBlock::ToolResult {
                     content: ToolResultContent::Blocks(blocks),
                     ..
-                } => blocks.iter().any(|block| block["type"] == "document"),
+                } => blocks
+                    .iter()
+                    .any(|block| block["type"] == "document" && select(&block["source"])),
                 _ => false,
             });
         if !has_document {
@@ -808,10 +829,12 @@ pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
         omitted = true;
         for block in &mut message.make_mut().content {
             match block {
-                ContentBlock::Document { extra, .. } => {
+                ContentBlock::Document { source, extra } if select(source) => {
+                    let mut extra = std::mem::take(extra);
+                    extra.retain(|key, _| key == "cache_control");
                     *block = ContentBlock::Text {
-                        text: DOCUMENT_OMITTED.to_owned(),
-                        extra: std::mem::take(extra),
+                        text: note.to_owned(),
+                        extra,
                     };
                 }
                 ContentBlock::ToolResult {
@@ -820,9 +843,9 @@ pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
                 } => {
                     for block in blocks
                         .iter_mut()
-                        .filter(|block| block["type"] == "document")
+                        .filter(|block| block["type"] == "document" && select(&block["source"]))
                     {
-                        let mut text = json!({"type": "text", "text": DOCUMENT_OMITTED});
+                        let mut text = json!({"type": "text", "text": note});
                         if let Some(control) = block.get("cache_control") {
                             text["cache_control"] = control.clone();
                         }
@@ -836,6 +859,7 @@ pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
     omitted
 }
 
+const REFUSED_PDF_OMITTED: &str = "[The provider rejected the PDF. Its contents are unavailable.]";
 const DOCUMENT_OMITTED: &str = "[document omitted after the provider returned an empty reply]";
 
 #[doc(hidden)]

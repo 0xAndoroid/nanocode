@@ -634,6 +634,9 @@ impl LifecycleBackend for Owned {
     fn recordable_prompt(&self, prompt: Prompt) -> BackendFuture<Prompt> {
         self.0.backend().recordable_prompt(prompt)
     }
+    fn validate_recordable_prompt(&self, prompt: &Prompt) -> Result<()> {
+        self.0.backend().validate_recordable_prompt(prompt)
+    }
     fn harness_family(&self) -> crate::HarnessFamily {
         self.0.backend().harness_family()
     }

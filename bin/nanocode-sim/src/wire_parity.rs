@@ -56,6 +56,7 @@ pub enum WireParityMutation {
     CollidePrefixKey,
     CompactionForgetsState,
     DeclineSplicedReplay,
+    SplicedSystemNoteStopsAtEffortUpdate,
     IgnoreExplicitFiveMinuteTtl,
     MissingGitStatusContext,
     MissingMidConvSystemBeta,
@@ -87,6 +88,9 @@ pub enum WireParityMutation {
     ShortNestedBashTimeout,
     BlockSleepWithoutBgJobs,
     DropImagesOnFrameCut,
+    ClaudeRefusedPdfRecoverySkipped,
+    AntigravityRefusedPdfRecoverySkipped,
+    AntigravityFinishRecoverySkipped,
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
     SpliceBashDescription,
@@ -128,6 +132,7 @@ impl WireParityMutation {
         Self::CollidePrefixKey,
         Self::CompactionForgetsState,
         Self::DeclineSplicedReplay,
+        Self::SplicedSystemNoteStopsAtEffortUpdate,
         Self::IgnoreExplicitFiveMinuteTtl,
         Self::MissingGitStatusContext,
         Self::MissingMidConvSystemBeta,
@@ -159,6 +164,9 @@ impl WireParityMutation {
         Self::ShortNestedBashTimeout,
         Self::BlockSleepWithoutBgJobs,
         Self::DropImagesOnFrameCut,
+        Self::ClaudeRefusedPdfRecoverySkipped,
+        Self::AntigravityRefusedPdfRecoverySkipped,
+        Self::AntigravityFinishRecoverySkipped,
         Self::SubagentInheritsFastMode,
         Self::SubagentInheritsOneHourCache,
         Self::SpliceBashDescription,
@@ -201,6 +209,9 @@ impl WireParityMutation {
             "collide_prefix_key" => Some(Self::CollidePrefixKey),
             "compaction_forgets_state" => Some(Self::CompactionForgetsState),
             "decline_spliced_replay" => Some(Self::DeclineSplicedReplay),
+            "spliced_system_note_stops_at_effort_update" => {
+                Some(Self::SplicedSystemNoteStopsAtEffortUpdate)
+            }
             "ignore_explicit_5m_ttl" => Some(Self::IgnoreExplicitFiveMinuteTtl),
             "missing_git_status_context" => Some(Self::MissingGitStatusContext),
             "missing_mid_conv_system_beta" => Some(Self::MissingMidConvSystemBeta),
@@ -232,6 +243,11 @@ impl WireParityMutation {
             "short_nested_bash_timeout" => Some(Self::ShortNestedBashTimeout),
             "block_sleep_without_bg_jobs" => Some(Self::BlockSleepWithoutBgJobs),
             "drop_images_on_frame_cut" => Some(Self::DropImagesOnFrameCut),
+            "claude_refused_pdf_recovery_skipped" => Some(Self::ClaudeRefusedPdfRecoverySkipped),
+            "antigravity_refused_pdf_recovery_skipped" => {
+                Some(Self::AntigravityRefusedPdfRecoverySkipped)
+            }
+            "antigravity_finish_recovery_skipped" => Some(Self::AntigravityFinishRecoverySkipped),
             "subagent_inherits_fast_mode" => Some(Self::SubagentInheritsFastMode),
             "subagent_inherits_one_hour_cache" => Some(Self::SubagentInheritsOneHourCache),
             "splice_bash_description" => Some(Self::SpliceBashDescription),
@@ -280,6 +296,9 @@ impl WireParityMutation {
             Self::CollidePrefixKey => "collide_prefix_key",
             Self::CompactionForgetsState => "compaction_forgets_state",
             Self::DeclineSplicedReplay => "decline_spliced_replay",
+            Self::SplicedSystemNoteStopsAtEffortUpdate => {
+                "spliced_system_note_stops_at_effort_update"
+            }
             Self::IgnoreExplicitFiveMinuteTtl => "ignore_explicit_5m_ttl",
             Self::MissingGitStatusContext => "missing_git_status_context",
             Self::MissingMidConvSystemBeta => "missing_mid_conv_system_beta",
@@ -311,6 +330,9 @@ impl WireParityMutation {
             Self::ShortNestedBashTimeout => "short_nested_bash_timeout",
             Self::BlockSleepWithoutBgJobs => "block_sleep_without_bg_jobs",
             Self::DropImagesOnFrameCut => "drop_images_on_frame_cut",
+            Self::ClaudeRefusedPdfRecoverySkipped => "claude_refused_pdf_recovery_skipped",
+            Self::AntigravityRefusedPdfRecoverySkipped => "antigravity_refused_pdf_recovery_skipped",
+            Self::AntigravityFinishRecoverySkipped => "antigravity_finish_recovery_skipped",
             Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
             Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
             Self::SpliceBashDescription => "splice_bash_description",
@@ -1042,7 +1064,7 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
                     claude_sim::Mutation::ReplayRejectedMedia
                 }
                 WireParityMutation::IgnorePromptOverflow => {
-                    claude_sim::Mutation::IgnorePromptOverflow
+                    claude_sim::Mutation::ContextOverflowIgnored
                 }
                 WireParityMutation::SkipRecoveryTrim => claude_sim::Mutation::SkipRecoveryTrim,
                 WireParityMutation::SplitRecoveryAtUser => {
@@ -1163,6 +1185,12 @@ fn check_extended_parity(
     if !spliced_json.contains("cache_control") {
         return Err("spliced wire_body dropped literal text".to_owned());
     }
+    if mutation == WireParityMutation::SplicedSystemNoteStopsAtEffortUpdate {
+        claude_sim::mutate(claude_sim::Mutation::SplicedSystemNoteStopsAtEffortUpdate);
+    }
+    let notes = nanocode::claude::durability::check_spliced_wire_system_notes();
+    claude_sim::mutate(claude_sim::Mutation::None);
+    notes?;
     let _ = rng;
     let elapsed_secs = 360 + (seed % 600);
     let (explicit_5m_outlived, cold_resume_outlived) =

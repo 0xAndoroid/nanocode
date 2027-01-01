@@ -1,3 +1,4 @@
+mod acknowledged_steer;
 mod cancel;
 mod clearing;
 mod close;
@@ -140,6 +141,7 @@ pub enum AntigravityMutation {
     LocalSettlementUnlogged,
     CancelAdmissionSkipsAttempt,
     RetryHintKept,
+    PartialStreamFatal,
     ModelRetriesKeepsStale,
     SubscriptionVariantUnresolved,
     RoutedSessionIdDropped,
@@ -209,7 +211,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 127] = [
+    const ALL: &'static [Self] = &[
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -271,6 +273,7 @@ impl AntigravityMutation {
         Self::LocalSettlementUnlogged,
         Self::CancelAdmissionSkipsAttempt,
         Self::RetryHintKept,
+        Self::PartialStreamFatal,
         Self::ModelRetriesKeepsStale,
         Self::SubscriptionVariantUnresolved,
         Self::RoutedSessionIdDropped,
@@ -341,7 +344,8 @@ impl AntigravityMutation {
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|mutation| mutation.name() == name)
     }
 
@@ -408,6 +412,7 @@ impl AntigravityMutation {
             Self::LocalSettlementUnlogged => "antigravity_local_settlement_unlogged",
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
+            Self::PartialStreamFatal => "antigravity_partial_stream_fatal",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::SubscriptionVariantUnresolved => "antigravity_subscription_variant_unresolved",
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
@@ -598,6 +603,7 @@ impl AntigravityMutation {
             | Self::RoutedSessionIdDropped
             | Self::SubscriptionVariantUnresolved
             | Self::RetryHintKept
+            | Self::PartialStreamFatal
             | Self::ModelRetriesKeepsStale
             | Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
@@ -696,6 +702,9 @@ impl AntigravityMutation {
         match self {
             Self::RetryHintKept => {
                 nanocode_backend_antigravity_client::sim::Mutation::RetryHintKept
+            }
+            Self::PartialStreamFatal => {
+                nanocode_backend_antigravity_client::sim::Mutation::PartialStreamFatal
             }
             Self::SubscriptionVariantUnresolved => {
                 nanocode_backend_antigravity_client::sim::Mutation::SubscriptionVariantUnresolved
@@ -805,6 +814,7 @@ impl AntigravityMutation {
             | Self::CodeModeReminded
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
+            | Self::PartialStreamFatal
             | Self::ModelRetriesKeepsStale
             | Self::SubscriptionVariantUnresolved
             | Self::RoutedSessionIdDropped
@@ -1546,6 +1556,21 @@ struct Media {
 }
 
 impl Media {
+    fn gate_facts(&self, tools: Arc<dyn nanocode_gates::Tools>) -> GateFacts {
+        GateFacts::new(GateConfig {
+            store: Arc::clone(&self.gates) as SharedGates,
+            policy: nanocode_gates::Policy {
+                codec: Codec::Plain,
+                at_risk: Default::default(),
+                seen: Window::Turns(8),
+                thinking: nanocode_gatelog::ThinkingRetention::Session,
+            },
+            extract: Arc::new(AntigravityExtract::new(Vec::new())),
+            tools,
+            workspace: None,
+        })
+    }
+
     async fn open(&self, store: Store) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
         self.open_with(store, Arc::new(NoEffects)).await
     }
@@ -1562,21 +1587,7 @@ impl Media {
                 Ok((store, None))
             }
             Store::GateLog => {
-                let facts = Arc::new(
-                    GateFacts::new(GateConfig {
-                        store: Arc::clone(&self.gates),
-                        policy: nanocode_gates::Policy {
-                            codec: Codec::Plain,
-                            at_risk: Default::default(),
-                            seen: Window::Turns(8),
-                            thinking: nanocode_gatelog::ThinkingRetention::Session,
-                        },
-                        extract: Arc::new(AntigravityExtract::new(Vec::new())),
-                        tools,
-                        workspace: None,
-                    })
-                    .pin_model_boundaries(),
-                );
+                let facts = Arc::new(self.gate_facts(tools).pin_model_boundaries());
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((store, Some(facts)))
@@ -2047,6 +2058,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, error) = acknowledged_steer::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(error);
     let (calls, errors) = retry::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;

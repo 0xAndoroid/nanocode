@@ -210,7 +210,11 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             fold.continuation()
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ContinuationUnrestored)),
         )
-        .with_continuation_policy(continuation_policy),
+        .with_continuation_policy(continuation_policy)
+        .with_force_compaction(
+            fold.force_compaction()
+                && !crate::sim::mutated(crate::sim::Mutation::FactsOverflowUnrestored),
+        ),
         settings: fold
             .settings()
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::SettingsUnrestored)),

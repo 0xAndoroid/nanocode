@@ -808,9 +808,13 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         lean_cells: builder.lean_cells,
         low_effort_rounds: builder.low_effort_rounds,
         persist_finish: builder.persist_finish,
-        persistence_nudge: settings
-            .persistence_nudge
-            .unwrap_or(builder.persistence_nudge || builder.headless),
+        persistence_nudge: {
+            let mut nudge = builder.persistence_nudge;
+            if let Some(enabled) = settings.persistence_nudge {
+                nudge.set_enabled(enabled);
+            }
+            nudge
+        },
         codesign: builder.codesign,
         finish_ambiguity: builder.finish_ambiguity,
         finish_tool_truth: builder.finish_tool_truth,

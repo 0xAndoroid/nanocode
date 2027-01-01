@@ -33,6 +33,8 @@ const EXACT_SESSION: &str = "0190f5a2-7c1e-7000-8000-0000007a4106";
 const RESUME_STEER_SESSION: &str = "0190f5a2-7c1e-7000-8000-0000007a4107";
 const COLD_ROUTE_SESSION: &str = "0190f5a2-7c1e-7000-8000-0000007a4108";
 const SONNET_SESSION: &str = "0190f5a2-7c1e-7000-8000-0000007a4109";
+const REFUSED_SESSION: &str = "0190f5a2-7c1e-7000-8000-0000007a4110";
+const REFUSED_BYTES_SESSION: &str = "0190f5a2-7c1e-7000-8000-0000007a4111";
 const CLAUDE_MODEL: &str = "claude-opus-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
 const LIMIT_BYTES: usize = 5 * 1024 * 1024;
@@ -916,6 +918,133 @@ fn check_exact_limit(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     Ok(wire.calls.load(Ordering::Acquire))
 }
 
+async fn reject_prompt(
+    agent: &nanocode::Agent,
+    id: &str,
+    prompt: Prompt,
+    reason: &str,
+    routed: bool,
+) -> Result<(), String> {
+    let request = PromptRequest::new(prompt).request_id(id);
+    let result = if routed {
+        agent.route_prompt_request(request).await.map(drop)
+    } else {
+        agent.prompt(request).await.map(drop)
+    };
+    match result {
+        Err(nanocode::NanocodeError::InvalidRequest(error)) if error.contains(reason) => Ok(()),
+        other => Err(format!("{id}: expected {reason}, got {:?}", other.err())),
+    }
+}
+
+struct RefusedCase {
+    session: &'static str,
+    prompt: Prompt,
+    reason: &'static str,
+    routed: bool,
+}
+
+async fn run_refused_prompt(
+    wire: &Arc<Wire>,
+    gates: &Arc<nanocode_gatelog::MemoryGates>,
+    case: RefusedCase,
+) -> Result<(), String> {
+    let nanocode = runtime(wire, gates)?;
+    let agent = open_agent(&nanocode, case.session).await?;
+    ask(&agent, "turn-before-refusal", Prompt::new("first")).await?;
+    reject_prompt(
+        &agent,
+        "turn-refused",
+        case.prompt,
+        case.reason,
+        case.routed,
+    )
+    .await?;
+    let reply = ask(&agent, "turn-after-refusal", Prompt::new("next")).await?;
+    if reply != "reply 2" {
+        return Err(format!("next prompt after refusal returned {reply:?}"));
+    }
+    Ok(())
+}
+
+async fn reopen_after_refusal(
+    wire: &Arc<Wire>,
+    gates: &Arc<nanocode_gatelog::MemoryGates>,
+    session: &str,
+) -> Result<(), String> {
+    let nanocode = runtime(wire, gates)?;
+    let (agent, _events) = nanocode
+        .open_session(session)
+        .await
+        .map_err(|error| format!("reopen after refusal: {error}"))?;
+    if recorded_prompt(gates, session, "turn-refused")
+        .await
+        .is_ok()
+    {
+        return Err("refused prompt was recorded".to_owned());
+    }
+    let reply = ask(&agent, "turn-reopened", Prompt::new("reopened")).await?;
+    if reply != "reply 3" {
+        return Err(format!("reopened after refusal returned {reply:?}"));
+    }
+    Ok(())
+}
+
+fn check_refused(seed: u64, clock: &Arc<Clock>, case: RefusedCase) -> Result<u64, String> {
+    let wire = Wire::new(false, false);
+    let gates = Arc::new(nanocode_gatelog::MemoryGates::new());
+    let session = case.session;
+    let label = case.reason;
+    let outcomes = [
+        epoch(seed, clock, label, run_refused_prompt(&wire, &gates, case)),
+        epoch(
+            seed,
+            clock,
+            label,
+            reopen_after_refusal(&wire, &gates, session),
+        ),
+    ];
+    let errors: Vec<_> = outcomes
+        .into_iter()
+        .filter_map(|(ended, result)| match (ended, result) {
+            (Ended::Finished, Some(result)) => result.err(),
+            (ended, _) => Some(format!("refused prompt scenario ended {ended:?}")),
+        })
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!("{label}: {}", errors.join(" | ")));
+    }
+    Ok(wire.calls.load(Ordering::Acquire))
+}
+
+fn refused_cases() -> [RefusedCase; 2] {
+    let small = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(encode_png(
+            &Image::new(1, 1, Pixels::Rgb8(vec![0, 0, 0])).expect("1x1 image"),
+        ))
+    );
+    let image = |url: &str| UserInput::Image {
+        image_url: url.to_owned(),
+        detail: None,
+    };
+    let large = exact_limit_png();
+    [
+        RefusedCase {
+            session: REFUSED_SESSION,
+            prompt: Prompt::content((0..21).map(|_| image(&small))),
+            reason: "20 images",
+            routed: false,
+        },
+        RefusedCase {
+            session: REFUSED_BYTES_SESSION,
+            prompt: Prompt::content((0..4).map(|_| image(&large)).chain([image(&small)])),
+            reason: "20 MiB",
+            routed: true,
+        },
+    ]
+}
+
 pub fn check(seed: u64) -> Result<u64, String> {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
@@ -930,7 +1059,10 @@ pub fn check(seed: u64) -> Result<u64, String> {
         check_cold_route_retry(seed, &clock, &image),
         check_sonnet_inbox(seed, &clock, &image),
         check_exact_limit(seed, &clock),
-    ] {
+    ]
+    .into_iter()
+    .chain(refused_cases().map(|case| check_refused(seed, &clock, case)))
+    {
         match result {
             Ok(count) => calls += count,
             Err(error) => errors.push(error),

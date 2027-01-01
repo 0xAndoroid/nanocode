@@ -318,7 +318,6 @@ impl ModelRun {
         if !repin {
             session.prefix_settings = saved.prefix_settings;
         }
-        self.force_compaction = saved.force_compaction;
         self.turn_compaction = saved.turn_compaction;
         self.instruction_revision = saved.instruction_revision;
         let restored_continuation =
@@ -359,6 +358,7 @@ impl ModelRun {
             saved.context_usage_is_estimate,
         );
         session.conversation.reasoning = saved.reasoning;
+        session.conversation.force_compaction = saved.force_compaction;
         session
             .conversation
             .prepare_request_policy(self.continuation_policy());
@@ -518,7 +518,7 @@ impl ModelRun {
             warmup_reported: self.stats.warmup_usage.cost.reported(),
             warmup_cost: self.stats.warmup_usage.cost.estimated().cloned(),
             context_window_tokens: self.config.context_window_tokens,
-            force_compaction: cut.is_none() && self.force_compaction,
+            force_compaction: session.conversation.force_compaction,
             turn_compaction: self.turn_compaction,
             tool_call_indices: self.tool_call_indices.clone(),
             previous_response_id: session

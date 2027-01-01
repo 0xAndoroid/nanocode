@@ -17,7 +17,7 @@ use nanocode_agent_core::{
         StagedToolDescription, TurnBoundary,
     },
     compaction::{CompactionOwner, Compactor, InstalledCompaction, LiveInstructions, TailTurn},
-    events::{AgentEventKind, AgentEventPublisher, TextDeltaRef},
+    events::{AgentEventKind, AgentEventPublisher, RunFailureKind, TextDeltaRef},
     hedge::HedgeOutcome,
     input::Prompt,
 };
@@ -1218,7 +1218,7 @@ pub struct ClaudeBuilder {
     tool_repair: bool,
     low_effort_rounds: bool,
     persist_finish: bool,
-    persistence_nudge: bool,
+    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
     codesign: bool,
     skip_finish_check: bool,
     finish_ambiguity: bool,
@@ -1343,7 +1343,7 @@ impl ClaudeBuilder {
             tool_repair: false,
             low_effort_rounds: false,
             persist_finish: false,
-            persistence_nudge: false,
+            persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge::default(),
             codesign: true,
             skip_finish_check: false,
             finish_ambiguity: false,
@@ -1954,7 +1954,15 @@ impl ClaudeBuilder {
     }
 
     pub const fn persistence_nudge(mut self, nudge: bool) -> Self {
-        self.persistence_nudge = nudge;
+        self.persistence_nudge.set_enabled(nudge);
+        self
+    }
+
+    pub fn persistence_phrases(
+        mut self,
+        phrases: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.persistence_nudge.set_phrases(phrases);
         self
     }
 
@@ -3089,7 +3097,9 @@ pub(crate) const COMPACT_CONTINUED: &str = "This session is being continued from
 const COMPACT_TOOLS_OPEN: &str = "<tools-used-before-summary>";
 const COMPACT_TOOLS_CLOSE: &str = "</tools-used-before-summary>";
 const COMPACT_RESUME: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly \u{2014} do not acknowledge the summary, do not recap what was happening, do not preface with \"I'll continue\" or similar. Pick up the last task as if the break never happened.";
-const COMPACT_KEPT: &str = "The messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them, so something it says has not happened yet may already have happened in them.";
+const COMPACT_KEPT: &str = "The most recent messages from before compaction were kept verbatim. \
+    The summary was written without seeing them, so something it says has not happened yet may \
+    already have happened in them.";
 const INTERRUPTED_BY_USER: &str = "[Request interrupted by user]";
 
 const BACKGROUND_STARTED: [&str; 2] = [
@@ -4162,14 +4172,15 @@ fn wire_messages_into_tracked(
     }
     let changes =
         |message: &HistoryMessage| message.role() == Role::System && !message.is_effort_update();
-    let passes = |message: &HistoryMessage| {
-        message.role() == Role::User
-            || (message.is_effort_update()
-                && !crate::sim::mutated(crate::sim::Mutation::SystemNoteStopsAtEffortUpdate))
-    };
     for index in (0..sent.len().saturating_sub(1)).rev() {
         let mut at = index;
-        while at + 1 < sent.len() && changes(&sent[at]) && passes(&sent[at + 1]) {
+        while at + 1 < sent.len()
+            && changes(&sent[at])
+            && precedes_system_notes(
+                &sent[at + 1],
+                crate::sim::Mutation::SystemNoteStopsAtEffortUpdate,
+            )
+        {
             sent.swap(at, at + 1);
             if let Some(sources) = wire_sources.as_deref_mut() {
                 sources.swap(at, at + 1);
@@ -4180,11 +4191,15 @@ fn wire_messages_into_tracked(
     companions
 }
 
+fn precedes_system_notes(message: &HistoryMessage, stopped: crate::sim::Mutation) -> bool {
+    message.role() == Role::User || (message.is_effort_update() && !crate::sim::mutated(stopped))
+}
+
 fn place_appended(sent: &mut history::History, message: HistoryMessage) -> usize {
-    let run = if message.role() == Role::User
-        || (message.is_effort_update()
-            && !crate::sim::mutated(crate::sim::Mutation::SystemNoteStopsAtEffortUpdate))
-    {
+    let run = if precedes_system_notes(
+        &message,
+        crate::sim::Mutation::AppendedSystemNoteStopsAtEffortUpdate,
+    ) {
         sent.iter()
             .rev()
             .take_while(|sent| sent.role() == Role::System && !sent.is_effort_update())
@@ -4635,7 +4650,7 @@ struct State {
     lean_cells: bool,
     low_effort_rounds: bool,
     persist_finish: bool,
-    persistence_nudge: bool,
+    persistence_nudge: nanocode_tool_host::deadline::PersistenceNudge,
     codesign: bool,
     finish_ambiguity: bool,
     finish_tool_truth: bool,
@@ -5469,26 +5484,46 @@ fn unsupported(message: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(message.into())
 }
 fn request_too_large(error: &NanocodeError) -> bool {
-    #[derive(Deserialize)]
-    struct Body {
-        error: crate::ApiError,
-    }
-    let NanocodeError::Response(backend) = error else {
+    let NanocodeError::Response(response) = error else {
         return false;
     };
-    if let Some(ClaudeError::Http {
-        status: 400, body, ..
-    }) = backend.as_any().downcast_ref::<ClaudeError>()
-        && let Ok(Body { error }) = serde_json::from_str(body)
-        && error.kind == "invalid_request_error"
-        && (error.message == "prompt is too long"
-            || error.message.starts_with("prompt is too long:"))
-        && !crate::sim::mutated(crate::sim::Mutation::IgnorePromptOverflow)
+    if !crate::sim::mutated(crate::sim::Mutation::ContextOverflowIgnored)
+        && response.run_failure().kind == RunFailureKind::ContextWindowExceeded
     {
         return true;
     }
-    let text = error.to_string();
+    let text = response.to_string();
     text.contains("request_too_large") || text.contains("context_length_exceeded")
+}
+fn refused_pdf(error: &NanocodeError) -> bool {
+    let NanocodeError::Response(error) = error else {
+        return false;
+    };
+    let body = match error.0.as_any().downcast_ref::<ClaudeError>() {
+        Some(ClaudeError::Http {
+            status: 400, body, ..
+        }) => body.as_str(),
+        Some(ClaudeError::Protocol(refusal)) => {
+            let Some(body) = refusal.strip_prefix("Messages HTTP 400: ") else {
+                return false;
+            };
+            body
+        }
+        _ => return false,
+    };
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let Some(message) = body["error"]["message"].as_str() else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    body["error"]["type"] == "invalid_request_error"
+        && (message.contains("the pdf specified was not valid")
+            || (message.contains("pdf")
+                && (message.contains("password-protected")
+                    || message.contains("password protected")
+                    || message.contains("encrypted"))))
 }
 fn unsigned_thinking(error: &NanocodeError) -> bool {
     if !matches!(error, NanocodeError::Response(_)) {
@@ -9606,6 +9641,13 @@ impl LifecycleBackend for Driver {
             }
             prompt
         })
+    }
+
+    fn validate_recordable_prompt(&self, prompt: &Prompt) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::PromptValidationSkipped) {
+            return Ok(());
+        }
+        crate::prompt::validate_recorded(prompt)
     }
 
     fn harness_family(&self) -> HarnessFamily {

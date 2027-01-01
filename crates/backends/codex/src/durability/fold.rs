@@ -68,6 +68,8 @@ pub struct Settings {
     pub(crate) thinking: crate::Thinking,
     pub(crate) service_tier: crate::ServiceTier,
     pub(crate) reasoning_mode: crate::ReasoningMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    force_compaction: bool,
 }
 
 impl Settings {
@@ -80,7 +82,13 @@ impl Settings {
             thinking,
             service_tier,
             reasoning_mode,
+            force_compaction: false,
         }
+    }
+
+    pub(crate) const fn with_force_compaction(mut self, force_compaction: bool) -> Self {
+        self.force_compaction = force_compaction;
+        self
     }
 }
 
@@ -140,6 +148,8 @@ pub struct CodexFold {
     previous_response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    force_compaction: bool,
     queued: Vec<ResponseItem>,
     nested: BTreeSet<String>,
     abandoned: BTreeSet<String>,
@@ -275,6 +285,8 @@ struct BaseSnapshot {
     request_prefix: Option<Vec<ResponseItem>>,
     #[serde(default)]
     client_authored: BTreeSet<String>,
+    #[serde(default)]
+    force_compaction: bool,
 }
 
 #[derive(Deserialize)]
@@ -859,6 +871,7 @@ impl CodexFold {
         self.context_step = snapshot.context_step;
         self.prefix = snapshot.request_prefix.unwrap_or_default();
         self.client_authored = snapshot.client_authored;
+        self.force_compaction = snapshot.force_compaction;
         Ok(())
     }
 
@@ -1187,7 +1200,8 @@ impl CodexFold {
                 Ok(())
             }
             CodexDecision::Settings(settings) => {
-                self.settings = Some(*settings);
+                self.force_compaction |= settings.force_compaction;
+                self.settings = Some(settings.with_force_compaction(false));
                 Ok(())
             }
             CodexDecision::Continued(continued) => {
@@ -1348,6 +1362,10 @@ impl CodexFold {
         self.settings
     }
 
+    pub(crate) const fn force_compaction(&self) -> bool {
+        self.force_compaction
+    }
+
     pub(crate) const fn context_tokens(&self) -> Option<u64> {
         self.context_tokens
     }
@@ -1473,6 +1491,7 @@ impl CodexFold {
         self.context_step = 0;
         self.history = response.output;
         self.context_tokens = None;
+        self.force_compaction = false;
         self.previous_response_id = None;
         self.queued.clear();
         self.unrooted = false;
@@ -1653,6 +1672,7 @@ impl CodexFold {
             &self.client_authored,
         );
         self.context_tokens = None;
+        self.force_compaction = false;
         self.previous_response_id = None;
         self.discontinue();
         Ok(())

@@ -41,7 +41,7 @@ impl Prefix {
 }
 
 pub struct Request<'a> {
-    pub contents: &'a Arc<Vec<Content>>,
+    pub contents: Arc<Vec<Content>>,
     pub extra: Option<&'a Content>,
     pub prefix: &'a Prefix,
     pub profile: &'a Profile,
@@ -90,7 +90,7 @@ fn vertex_label_value(raw: &str) -> String {
 
 impl Request<'_> {
     pub fn body(&self) -> ContentsBody {
-        ContentsBody::new(Arc::clone(self.contents), self.extra.cloned(), self.tail())
+        ContentsBody::new(Arc::clone(&self.contents), self.extra.cloned(), self.tail())
     }
 
     pub fn facts(&self) -> BodyFacts {

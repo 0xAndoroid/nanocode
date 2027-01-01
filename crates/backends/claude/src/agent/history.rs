@@ -3796,12 +3796,16 @@ fn is_synthetic_continuation_text(text: &str) -> bool {
     text == super::REFUSAL_CONTINUATION
         || text == super::OUTPUT_LIMIT_CONTINUATION
         || text == super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+        || text == super::COMPACT_RESUME
+        || text == super::COMPACT_KEPT
 }
 
 fn may_hold_synthetic_user_marker(bytes: &[u8]) -> bool {
     memchr::memmem::find(bytes, b"<system-reminder>").is_some()
         || memchr::memmem::find(bytes, b"stopped by a safety classifier").is_some()
         || memchr::memmem::find(bytes, b"Output token limit hit").is_some()
+        || memchr::memmem::find(bytes, b"Continue the conversation from where it left off")
+            .is_some()
 }
 
 fn is_mid_turn_synthetic_user_json(json: &str) -> bool {

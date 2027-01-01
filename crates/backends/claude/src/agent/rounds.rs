@@ -209,22 +209,7 @@ pub(super) fn run_rounds<'a>(
                 ));
             }
             let replaying_boundary = cursor.recovered_code_index == Some(index);
-            let unsent_from = pending.len();
-            if state
-                .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
-                .await?
-            {
-                state.retain_pending(&mut cursor, &pending);
-                if !replaying_boundary {
-                    state
-                        .defer_cursor(&mut cursor, conversation, journal)
-                        .await?;
-                }
-            }
-            if cancel.is_cancelled() && state.policy.is_none() {
-                return Err(NanocodeError::TurnCancelled);
-            }
-            if !replaying_boundary
+            let boundary_open = !replaying_boundary
                 && index > 0
                 && (cursor
                     .unresolved
@@ -232,9 +217,16 @@ pub(super) fn run_rounds<'a>(
                     .is_none_or(|(at, _)| *at != index)
                     || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
                 && !conversation.messages.is_empty()
-                && !crate::sim::mutated(crate::sim::Mutation::StarveImageLoop)
+                && !(cancel.is_cancelled() && state.policy.is_none())
+                && !crate::sim::mutated(crate::sim::Mutation::StarveImageLoop);
+            if boundary_open
+                && crate::sim::mutated(crate::sim::Mutation::CompactionAcknowledgesSteerEarly)
             {
-                let steered = pending.len() - unsent_from;
+                state
+                    .consume_steering(request, &mut cursor, &mut pending, false)
+                    .await?;
+            }
+            let compacted = if boundary_open {
                 let latch = conversation.fallback_latch.clone();
                 let boundary = state
                     .at_boundary(
@@ -255,19 +247,36 @@ pub(super) fn run_rounds<'a>(
                 if conversation.fallback_latch != latch {
                     emit_fallback(state, &request.events, &conversation.fallback_latch, None);
                 }
-                if boundary != AtBoundary::Unchanged {
-                    if crate::sim::mutated(crate::sim::Mutation::CompactionDropsSteer) {
-                        let keep = pending.len().saturating_sub(steered);
-                        pending.vec_mut().truncate(keep);
-                    }
-                    pending.extend(state.tool_changes(&pending)?);
-                    previous_message_id = conversation.previous_message_id.clone();
-                    state.retain_pending(&mut cursor, &pending);
-                    cursor.usage = usage.clone();
+                if cancel.is_cancelled() && state.policy.is_none() {
+                    return Err(NanocodeError::TurnCancelled);
+                }
+                boundary != AtBoundary::Unchanged
+            } else {
+                false
+            };
+            let steer_start = pending.len();
+            let steered = !(boundary_open && cancel.is_cancelled())
+                && state
+                    .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
+                    .await?;
+            if compacted {
+                if crate::sim::mutated(crate::sim::Mutation::CompactionDropsSteer) {
+                    pending.vec_mut().truncate(steer_start);
+                }
+                pending.extend(state.tool_changes(&pending)?);
+                previous_message_id = conversation.previous_message_id.clone();
+                cursor.usage = usage.clone();
+            }
+            if steered || compacted {
+                state.retain_pending(&mut cursor, &pending);
+                if !replaying_boundary {
                     state
                         .defer_cursor(&mut cursor, conversation, journal)
                         .await?;
                 }
+            }
+            if cancel.is_cancelled() && state.policy.is_none() {
+                return Err(NanocodeError::TurnCancelled);
             }
 
             if let Some(notice) = next_notice.take()
@@ -315,6 +324,7 @@ pub(super) fn run_rounds<'a>(
             let mut plain_summary = false;
             let mut stripped_binding = false;
             let mut fresh_tools = false;
+            let mut stripped_pdf = false;
             let mut attempted_scope = String::new();
             let response = loop {
                 state.publish_side_view(&pending, None);
@@ -357,6 +367,7 @@ pub(super) fn run_rounds<'a>(
                     stripped_binding.then_some("no-thinking-binding"),
                     plain_summary.then_some("plain-summary"),
                     fresh_tools.then_some("fresh-tools"),
+                    stripped_pdf.then_some("no-refused-pdf"),
                     cursor.size_retry.map(|retry| match retry {
                         durable::SizeRetry::Compacted => "request-too-large",
                         durable::SizeRetry::WithoutMedia => "request-too-large-without-media",
@@ -425,6 +436,20 @@ pub(super) fn run_rounds<'a>(
                         if pending.len() < outgoing {
                             state.compactor.cancel_open().await;
                         }
+                    }
+                    Err(failure)
+                        if !stripped_pdf
+                            && failure.recovery.is_none()
+                            && refused_pdf(&failure.error)
+                            && !crate::sim::mutated(
+                                crate::sim::Mutation::RefusedPdfRecoverySkipped,
+                            )
+                            && images::omit_refused_pdfs(&mut pending) =>
+                    {
+                        images::omit_refused_pdfs(&mut conversation.messages);
+                        state.kept_prefix.set(None);
+                        state.sent_prefix.update(super::SentPrefix::clear);
+                        stripped_pdf = true;
                     }
                     Err(failure)
                         if !cursor.context_recovery_attempted
@@ -2005,11 +2030,10 @@ fn finish_turn_round<'a>(
             }
         }
         if !ending
-            && state.persistence_nudge
             && state.headless
             && !cursor.persistence_nudged
             && state.lineage.root_session_id == state.session_id
-            && nanocode_tool_host::deadline::admits_incomplete(&text)
+            && state.persistence_nudge.matches(&text)
         {
             cursor.persistence_nudged = true;
             let notice = nanocode_tool_host::deadline::PERSISTENCE_NUDGE;

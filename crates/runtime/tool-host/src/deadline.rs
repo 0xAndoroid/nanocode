@@ -1,7 +1,7 @@
 use nanocode_code_mode::code_mode_spec::EXEC_PRAGMA_PREFIX;
 use nanocode_sync::Atom;
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const EARLY_REMINDER: &str = "Keep working until then. First put every output the task asks for in its final location, then use the time that remains to improve and test it. Test it on an input you made that differs from the given example, because the task's checks use inputs you have not seen.";
 const EARLY_TARGET_REMINDER: &str = "First put every output the task asks for in its final location. If it already meets every target the task states, with a margin across repeated runs of the task's own check, finish now instead of improving it further; otherwise use the time that remains to reach them. Test it on an input you made that differs from the given example, because the task's checks use inputs you have not seen.";
@@ -414,11 +414,51 @@ pub const REFUSAL_RECOVERY_NUDGE: &str = concat!(
     "</authorization_context>",
 );
 
+#[derive(Clone, Default)]
+pub struct PersistenceNudge {
+    disabled: bool,
+    phrases: Option<Arc<[String]>>,
+}
+
+impl PersistenceNudge {
+    pub const fn set_enabled(&mut self, enabled: bool) {
+        self.disabled = !enabled;
+    }
+
+    pub fn set_phrases(&mut self, phrases: impl IntoIterator<Item = impl AsRef<str>>) {
+        self.phrases = Some(
+            phrases
+                .into_iter()
+                .map(|phrase| normalize_admission(phrase.as_ref()))
+                .collect(),
+        );
+    }
+
+    #[must_use]
+    pub fn matches(&self, message: &str) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::PersistenceNudgeIgnoresPolicy) {
+            return admits_incomplete(message);
+        }
+        if self.disabled {
+            return false;
+        }
+        match &self.phrases {
+            None => admits_incomplete(message),
+            Some(phrases) => {
+                let message = normalize_admission(message);
+                phrases.iter().any(|phrase| message.contains(phrase))
+            }
+        }
+    }
+}
+
+fn normalize_admission(text: &str) -> String {
+    text.replace(['\u{2018}', '\u{2019}'], "'").to_lowercase()
+}
+
 #[must_use]
 pub fn admits_incomplete(message: &str) -> bool {
-    let message = message
-        .replace(['\u{2018}', '\u{2019}'], "'")
-        .to_lowercase();
+    let message = normalize_admission(message);
     INCOMPLETE_ADMISSIONS
         .iter()
         .any(|admission| message.contains(admission))

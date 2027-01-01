@@ -214,16 +214,20 @@ impl nanocode_agent_types::BackendFailure for ClaudeError {
     fn run_failure(&self) -> RunFailure {
         let kind = match self {
             Self::Http {
-                status: 400 | 413,
+                status: status @ (400 | 413),
                 body,
                 ..
             } if serde_json::from_str::<serde_json::Value>(body).is_ok_and(|json| {
                 let error = &json["error"];
                 error["code"] == "context_length_exceeded"
                     || error["type"] == "context_length_exceeded"
-                    || error["message"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("prompt is too long"))
+                    || ((*status == 413
+                        || error["type"]
+                            .as_str()
+                            .is_none_or(|kind| kind == "invalid_request_error"))
+                        && error["message"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("prompt is too long")))
             }) =>
             {
                 RunFailureKind::ContextWindowExceeded
