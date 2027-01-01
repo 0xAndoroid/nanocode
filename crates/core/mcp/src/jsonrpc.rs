@@ -85,11 +85,7 @@ impl RpcError {
 
 impl fmt::Display for RpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)?;
-        if let Some(data) = &self.data {
-            write!(f, "({data})")?;
-        }
-        Ok(())
+        write!(f, "{}: {}", self.code, self.message)
     }
 }
 
