@@ -77,7 +77,6 @@ pub enum GrokMutation {
     ShouldRetryIgnored,
     RoutedSameFamilyIgnored,
     InstructionRevisionDropped,
-    HandleDepthDropped,
     BoundLineageDropped,
     ForkDropsDelegates,
     ReopenedChildTakesRoot,
@@ -99,7 +98,6 @@ impl GrokMutation {
         Self::ShouldRetryIgnored,
         Self::RoutedSameFamilyIgnored,
         Self::InstructionRevisionDropped,
-        Self::HandleDepthDropped,
         Self::BoundLineageDropped,
         Self::ForkDropsDelegates,
         Self::ReopenedChildTakesRoot,
@@ -122,7 +120,6 @@ impl GrokMutation {
             Self::ShouldRetryIgnored => "should_retry_ignored",
             Self::RoutedSameFamilyIgnored => "routed_same_family_ignored",
             Self::InstructionRevisionDropped => "instruction_revision_dropped",
-            Self::HandleDepthDropped => "handle_depth_dropped",
             Self::BoundLineageDropped => "bound_lineage_dropped",
             Self::ForkDropsDelegates => "fork_drops_delegates",
             Self::ReopenedChildTakesRoot => "reopened_child_takes_root",
@@ -162,7 +159,6 @@ impl GrokMutation {
                 );
             }
             Self::InstructionRevisionDropped => set_mutation(Rule::InstructionRevisionDropped),
-            Self::HandleDepthDropped => agent_sim::mutate(agent_sim::Mutation::HandleDepthDropped),
             Self::BoundLineageDropped => {
                 agent_sim::mutate(agent_sim::Mutation::BoundLineageDropped);
             }

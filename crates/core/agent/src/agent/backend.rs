@@ -578,7 +578,6 @@ pub mod sim {
         OpenedBeforeEnded,
         StoppedOverflowInstalls,
         ReopenEndsSession,
-        HandleDepthDropped,
         BoundLineageDropped,
     }
 

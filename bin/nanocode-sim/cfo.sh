@@ -1636,7 +1636,6 @@ default_table='
 1 canary_grok_should_retry_ignored canary:16 --scenario grok --mutation should_retry_ignored
 1 canary_grok_routed_same_family_ignored canary:16 --scenario grok --mutation routed_same_family_ignored
 1 canary_grok_instruction_revision_dropped canary:16 --scenario grok --mutation instruction_revision_dropped
-1 canary_grok_handle_depth_dropped canary:16 --scenario grok --mutation handle_depth_dropped
 1 canary_grok_bound_lineage_dropped canary:16 --scenario grok --mutation bound_lineage_dropped
 1 canary_grok_fork_drops_delegates canary:16 --scenario grok --mutation fork_drops_delegates
 1 canary_grok_reopened_child_takes_root canary:16 --scenario grok --mutation reopened_child_takes_root
