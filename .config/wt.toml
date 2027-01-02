@@ -1,0 +1,4 @@
+# `wt hook pre-merge -y` runs these on the commit about to land (`wt -y land <sha>` runs them, then
+# pushes): lint-sized checks for the fork's no-pull-request flow. `scripts/check` stays the real gate.
+[[pre-merge]]
+lockfile = "cargo metadata --locked --format-version 1 > /dev/null"
