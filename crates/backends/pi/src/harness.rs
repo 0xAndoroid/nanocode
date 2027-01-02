@@ -499,6 +499,7 @@ impl RuntimeBackend for PiHarness {
                 .working_directory(&session_id)?
                 .map_or(workspace, Arc::from);
 
+            let lineage = child_lineage(&spec, &session_id);
             let (
                 durable,
                 durable_journal,
@@ -603,7 +604,6 @@ impl RuntimeBackend for PiHarness {
                     .unwrap_or_default()
             };
 
-            let lineage = child_lineage(&spec, &session_id);
             let restored_thinking =
                 (!crate::sim::mutated(crate::sim::Mutation::ResumeDropsThinking))
                     .then(|| {

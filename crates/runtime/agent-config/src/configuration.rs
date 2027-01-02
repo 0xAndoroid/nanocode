@@ -120,6 +120,14 @@ pub fn child_lineage(spec: &crate::HarnessRequest, session_id: &str) -> Lineage 
     if let Some(checkpoint) = &spec.checkpoint {
         return checkpoint.lineage().clone();
     }
+    #[cfg(not(nanocode_gates_only))]
+    if let Some(lineage) = spec
+        .durable_state
+        .as_ref()
+        .and_then(durability::DurableSession::child_lineage)
+    {
+        return lineage;
+    }
     match &spec.parent {
         Some(parent) => Lineage::new(
             parent.root_session_id(),

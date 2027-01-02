@@ -15,6 +15,7 @@ pub enum Mutation {
     CarryIgnoresPrunedReceipts,
     AdmissionBusyFatal,
     RestoredChildTakesTurns,
+    ReopenedChildTakesRoot,
     TurnRereadsSession,
     ResumableReadsHistory,
     FactsOnlyHidden,

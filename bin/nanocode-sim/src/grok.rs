@@ -24,6 +24,7 @@ use nanocode_backend_grok::sim::{Mutation as Rule, clear_mutation, set_mutation}
 use nanocode_backend_grok_client::sim::{ClientMutation, mutate_client};
 use nanocode_backend_pi::sim as pi_sim;
 use nanocode_durability::facts::{FactLogs, fold_facts};
+use nanocode_durability::sim as store_sim;
 use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_http::{
@@ -79,6 +80,7 @@ pub enum GrokMutation {
     HandleDepthDropped,
     BoundLineageDropped,
     ForkDropsDelegates,
+    ReopenedChildTakesRoot,
 }
 
 impl GrokMutation {
@@ -100,6 +102,7 @@ impl GrokMutation {
         Self::HandleDepthDropped,
         Self::BoundLineageDropped,
         Self::ForkDropsDelegates,
+        Self::ReopenedChildTakesRoot,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -122,6 +125,7 @@ impl GrokMutation {
             Self::HandleDepthDropped => "handle_depth_dropped",
             Self::BoundLineageDropped => "bound_lineage_dropped",
             Self::ForkDropsDelegates => "fork_drops_delegates",
+            Self::ReopenedChildTakesRoot => "reopened_child_takes_root",
         }
     }
 
@@ -131,6 +135,7 @@ impl GrokMutation {
         nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
         agent_sim::mutate(agent_sim::Mutation::None);
         pi_sim::mutate(pi_sim::Mutation::None);
+        store_sim::mutate(store_sim::Mutation::None);
     }
 
     fn apply(self) {
@@ -162,6 +167,9 @@ impl GrokMutation {
                 agent_sim::mutate(agent_sim::Mutation::BoundLineageDropped);
             }
             Self::ForkDropsDelegates => pi_sim::mutate(pi_sim::Mutation::ForkDropsDelegates),
+            Self::ReopenedChildTakesRoot => {
+                store_sim::mutate(store_sim::Mutation::ReopenedChildTakesRoot);
+            }
         }
     }
 
@@ -1872,39 +1880,76 @@ async fn check_child_lineage(
             .spawn_with(options)
             .await
             .map_err(|error| format!("spawn {middle}: {error}"))?;
-        for leaf in [
-            PiHarness::selection("gpt-6-luna"),
-            GrokHarness::selection(DEFAULT_MODEL),
-        ] {
-            let path = format!("grok->{middle}->{leaf}");
-            let options = SpawnOptions::new().harness_model(leaf);
-            let (grandchild, _events) = child
-                .spawn_with(options)
-                .await
-                .map_err(|error| format!("spawn {path}: {error}"))?;
-            let checkpoint = grandchild
-                .checkpoint()
-                .await
-                .map_err(|error| format!("checkpoint {path}: {error}"))?;
-            let live = grandchild.session().lineage.clone();
-            if live != *checkpoint.lineage() || live.depth != 2 {
-                return Err(format!(
-                    "{path} runs as {live:?} but its checkpoint says {:?}",
-                    checkpoint.lineage()
-                ));
-            }
-            grandchild
-                .shutdown()
-                .await
-                .map_err(|error| format!("close {path}: {error}"))?;
-            drop(grandchild);
-            let (resumed, _events) = runtime
-                .resume(checkpoint)
-                .await
-                .map_err(|error| format!("resume {path}: {error}"))?;
-            drop(resumed.shutdown().await);
-        }
+        check_grandchildren(runtime, &child, &format!("grok->{middle}")).await?;
+        let (id, lineage) = (
+            child.session_id().to_owned(),
+            child.session().lineage.clone(),
+        );
         drop(child.shutdown().await);
+        drop(child);
+        let (reopened, _events) = runtime
+            .open_session(&id)
+            .await
+            .map_err(|error| format!("reopen {middle}: {error}"))?;
+        let live = reopened.session().lineage.clone();
+        if live != lineage {
+            return Err(format!("{middle} reopened as {live:?}, not {lineage:?}"));
+        }
+        check_grandchildren(runtime, &reopened, &format!("grok->reopened {middle}")).await?;
+        check_resumes(runtime, reopened, &format!("reopened {middle}")).await?;
+    }
+    Ok(())
+}
+
+async fn check_resumes(
+    runtime: &nanocode::Nanocode,
+    agent: nanocode::Agent,
+    path: &str,
+) -> Result<(), String> {
+    let checkpoint = agent
+        .checkpoint()
+        .await
+        .map_err(|error| format!("checkpoint {path}: {error}"))?;
+    let live = agent.session().lineage.clone();
+    if live != *checkpoint.lineage() {
+        return Err(format!(
+            "{path} runs as {live:?} but its checkpoint says {:?}",
+            checkpoint.lineage()
+        ));
+    }
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("close {path}: {error}"))?;
+    drop(agent);
+    let (resumed, _events) = runtime
+        .resume(checkpoint)
+        .await
+        .map_err(|error| format!("resume {path}: {error}"))?;
+    drop(resumed.shutdown().await);
+    Ok(())
+}
+
+async fn check_grandchildren(
+    runtime: &nanocode::Nanocode,
+    child: &nanocode::Agent,
+    parent: &str,
+) -> Result<(), String> {
+    for leaf in [
+        PiHarness::selection("gpt-6-luna"),
+        GrokHarness::selection(DEFAULT_MODEL),
+    ] {
+        let path = format!("{parent}->{leaf}");
+        let options = SpawnOptions::new().harness_model(leaf);
+        let (grandchild, _events) = child
+            .spawn_with(options)
+            .await
+            .map_err(|error| format!("spawn {path}: {error}"))?;
+        let depth = grandchild.session().lineage.depth;
+        if depth != 2 {
+            return Err(format!("{path} runs at depth {depth}, expected 2"));
+        }
+        check_resumes(runtime, grandchild, &path).await?;
     }
     Ok(())
 }

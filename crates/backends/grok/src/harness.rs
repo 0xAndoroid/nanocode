@@ -347,10 +347,10 @@ impl GrokHarness {
             .map_or(workspace, Arc::from);
         let client = self.resolved_client()?;
 
+        let lineage = child_lineage(&spec, &session_id);
         let mut opened = Opened::open(spec.durable_state.take()).await?;
         opened.restore(spec.checkpoint.as_ref())?;
 
-        let lineage = child_lineage(&spec, &session_id);
         let folded_thinking = opened.initial.state().thinking.unwrap_or(spec.thinking);
         let thinking = Arc::new(Atom::new(folded_thinking));
         let stopped = Arc::new(AtomicBool::new(false));

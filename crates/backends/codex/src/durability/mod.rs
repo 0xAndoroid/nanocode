@@ -55,8 +55,8 @@ impl<F> DurableAgentExt for CodexBuilder<F> {
             && let Some(log) = state.facts()
         {
             let builder = facts_only::keep_only_facts(self, &state, log).await?;
-            return Ok(match state.described_child() {
-                Some(lineage) => builder.lineage(lineage.clone()),
+            return Ok(match state.child_lineage() {
+                Some(lineage) => builder.lineage(lineage),
                 None => builder,
             });
         }

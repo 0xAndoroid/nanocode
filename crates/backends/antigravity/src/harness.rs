@@ -334,7 +334,9 @@ impl AntigravityHarness {
         use crate::nanotools::NanoTools;
         use crate::profile::Profile;
         use crate::request::Ids;
-        use nanocode_agent_config::configuration::{AgentTools, DelegationAuthority};
+        use nanocode_agent_config::configuration::{
+            AgentTools, DelegationAuthority, child_lineage,
+        };
         use nanocode_agent_core::{AgentHandle, backend::BackendRuntime};
         use nanocode_backend_antigravity_client::Client;
         use nanocode_tool_contracts::ToolCollection as _;
@@ -441,6 +443,7 @@ impl AntigravityHarness {
             client = client.with_retry(retry);
         }
         let initial_notice = self.initial_notice(&spec, &settings, services.as_ref());
+        let requested = child_lineage(&spec, &session);
         let mut durable = match spec.durable_state.take() {
             Some(state) if state.facts_only() && state.facts().is_some() => {
                 Some(acquire_facts(state).await?)
@@ -547,22 +550,7 @@ impl AntigravityHarness {
                     .and_then(|durable| durable.record.as_ref())
                     .map(|record| record.lineage.clone())
             })
-            .or_else(|| {
-                spec.checkpoint
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.lineage().clone())
-            })
-            .or_else(|| {
-                spec.parent.as_ref().map(|parent| {
-                    Lineage::new(
-                        parent.root_session_id(),
-                        Some(parent.session_id().to_owned()),
-                        nanocode_agent_core::Origin::Subagent,
-                        parent.depth().saturating_add(1),
-                    )
-                })
-            })
-            .unwrap_or_else(|| Lineage::root(session.clone()));
+            .unwrap_or(requested);
         let mut profile = Profile::for_model(model.as_str()).with_level(level(&model, thinking));
         if let Some(window) = self.context_window {
             profile.context_window = window;

@@ -3921,11 +3921,7 @@ impl DurableSession {
     #[must_use]
     pub fn facts(&self) -> Option<Arc<dyn crate::FactLog>> {
         let logs = StateStore::facts(&self.store)?;
-        let lineage = self
-            .described
-            .as_ref()
-            .or(self.stored.as_ref())
-            .map(|record| &record.lineage);
+        let lineage = self.recorded_lineage();
         let turns = crate::sim::mutated(crate::sim::Mutation::RestoredChildTakesTurns)
             || lineage.is_none_or(|lineage| {
                 lineage.parent_session_id.is_none()
@@ -4091,11 +4087,21 @@ impl DurableSession {
         self.described.as_ref()
     }
 
-    #[must_use]
-    pub fn described_child(&self) -> Option<&nanocode_agent_core::Lineage> {
-        self.described_record()
+    fn recorded_lineage(&self) -> Option<&nanocode_agent_core::Lineage> {
+        self.described
+            .as_ref()
+            .or(self.stored.as_ref())
             .map(|record| &record.lineage)
+    }
+
+    #[must_use]
+    pub fn child_lineage(&self) -> Option<nanocode_agent_core::Lineage> {
+        if crate::sim::mutated(crate::sim::Mutation::ReopenedChildTakesRoot) {
+            return None;
+        }
+        self.recorded_lineage()
             .filter(|lineage| lineage.parent_session_id.is_some())
+            .cloned()
     }
 
     fn try_acquire_inline(

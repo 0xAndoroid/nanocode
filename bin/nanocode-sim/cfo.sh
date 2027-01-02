@@ -1639,6 +1639,7 @@ default_table='
 1 canary_grok_handle_depth_dropped canary:16 --scenario grok --mutation handle_depth_dropped
 1 canary_grok_bound_lineage_dropped canary:16 --scenario grok --mutation bound_lineage_dropped
 1 canary_grok_fork_drops_delegates canary:16 --scenario grok --mutation fork_drops_delegates
+1 canary_grok_reopened_child_takes_root canary:16 --scenario grok --mutation reopened_child_takes_root
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 canary_cold_resume_wire_context_step_repeated canary:4 --scenario cold_resume_wire --mutation context_step_repeated
 1 canary_cold_resume_wire_context_step_window_ignored canary:4 --scenario cold_resume_wire --mutation context_step_window_ignored

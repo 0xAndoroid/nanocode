@@ -350,7 +350,7 @@ async fn import_payload(
 
 impl ClaudeBuilder {
     async fn folded(self, state: DurableSession) -> AgentResult<Self> {
-        let lineage = state.described_child().cloned();
+        let lineage = state.child_lineage();
         let builder = self.fold_session(state).await?;
         Ok(match lineage {
             Some(lineage) => builder.lineage(lineage),

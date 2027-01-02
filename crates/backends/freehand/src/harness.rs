@@ -348,10 +348,10 @@ impl FreehandHarness {
         let endpoints = self.resolved_endpoints();
         let wire = Wire::choose(model.as_str(), &endpoints)?;
 
+        let lineage = child_lineage(&spec, &session_id);
         let mut opened = Opened::open(spec.durable_state.take()).await?;
         opened.restore(spec.checkpoint.as_ref())?;
 
-        let lineage = child_lineage(&spec, &session_id);
         let folded = opened.initial.state();
         let wire = folded
             .template
