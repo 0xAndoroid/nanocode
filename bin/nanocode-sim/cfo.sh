@@ -353,7 +353,7 @@ default_table='
 1 canary_preempt_forgets_hand canary:8 --scenario steer_carry --mutation preempt_forgets_hand
 1 canary_claude_steer_preempts_cell canary:8 --scenario steer_carry --mutation claude_steer_preempts_cell
 1 canary_codex_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_steer_preempts_cell
-1 canary_antigravity_steer_preempts_cell canary:8 --scenario steer_carry --mutation antigravity_steer_preempts_cell
+1 canary_steer_carry_antigravity_steer_preempts_cell canary:8 --scenario steer_carry --mutation antigravity_steer_preempts_cell
 1 canary_claude_now_waits canary:8 --scenario steer_carry --mutation claude_now_waits
 1 canary_claude_steer_deadline_ignored canary:8 --scenario steer_carry --mutation claude_steer_deadline_ignored
 1 canary_codex_now_waits canary:8 --scenario steer_carry --mutation codex_now_waits
