@@ -4091,6 +4091,13 @@ impl DurableSession {
         self.described.as_ref()
     }
 
+    #[must_use]
+    pub fn described_child(&self) -> Option<&nanocode_agent_core::Lineage> {
+        self.described_record()
+            .map(|record| &record.lineage)
+            .filter(|lineage| lineage.parent_session_id.is_some())
+    }
+
     fn try_acquire_inline(
         &self,
     ) -> Option<Result<(DurableOwner, Option<EncodedPayload>, bool)>> {

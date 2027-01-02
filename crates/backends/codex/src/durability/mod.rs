@@ -54,7 +54,11 @@ impl<F> DurableAgentExt for CodexBuilder<F> {
         if state.facts_only()
             && let Some(log) = state.facts()
         {
-            return facts_only::keep_only_facts(self, &state, log).await;
+            let builder = facts_only::keep_only_facts(self, &state, log).await?;
+            return Ok(match state.described_child() {
+                Some(lineage) => builder.lineage(lineage.clone()),
+                None => builder,
+            });
         }
         let state_id = state.state_id().to_owned();
         let (owner, checkpoint) = state

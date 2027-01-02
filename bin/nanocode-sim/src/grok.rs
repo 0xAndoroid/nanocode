@@ -1850,6 +1850,12 @@ impl Sender for CrossPiSender {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CrossStore {
+    Gates,
+    Records,
+}
+
 async fn check_child_lineage(
     runtime: &nanocode::Nanocode,
     root: &nanocode::Agent,
@@ -1906,6 +1912,7 @@ async fn check_child_lineage(
 async fn run_cross_harness_subagents(
     shell: &Arc<SimShell>,
     main_server: &Arc<FakeGrokServer>,
+    store: CrossStore,
 ) -> Result<(), String> {
     let state = Arc::new(Atom::new(CrossState {
         calls: 0,
@@ -1947,15 +1954,19 @@ async fn run_cross_harness_subagents(
         .shell(Arc::clone(shell) as Arc<dyn ShellExecutor>)
         .files(Arc::clone(shell) as Arc<dyn FileHost>)
         .workspace(cross_workspace.clone());
-    let store = nanocode_durability::MemoryStore::new().map_err(|error| error.to_string())?;
     let empty_tools = nanocode::Tools::builder()
         .without_defaults()
         .build()
         .map_err(|error| error.to_string())?
         .code_mode_host(crate::simpython::SimPythonHost::new());
-    let runtime = nanocode::Nanocode::builder(crate::context())
-        .runner_management(false)
-        .durability(store)
+    let builder = nanocode::Nanocode::builder(crate::context()).runner_management(false);
+    let builder = match store {
+        CrossStore::Gates => builder.gates(gates()),
+        CrossStore::Records => builder.durability(
+            nanocode_durability::MemoryStore::new().map_err(|error| error.to_string())?,
+        ),
+    };
+    let runtime = builder
         .tools(empty_tools)
         .workspace(cross_workspace)
         .thinking(Thinking::Medium)
@@ -2420,7 +2431,11 @@ fn simulate_inner(
                 ));
             }
 
-            run_cross_harness_subagents(&shell, &server).await?;
+            for store in [CrossStore::Gates, CrossStore::Records] {
+                run_cross_harness_subagents(&shell, &server, store)
+                    .await
+                    .map_err(|error| format!("{store:?}: {error}"))?;
+            }
             Ok(())
         }
         .await;

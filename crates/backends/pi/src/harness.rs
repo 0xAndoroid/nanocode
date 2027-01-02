@@ -80,10 +80,10 @@ impl AgentFactory for PiFactory {
         let workspace = Arc::clone(&self.workspace);
         let store = self.store.clone();
         let spawn_factory = Arc::clone(&self.router);
-        let subagents = self
-            .subagents
-            .clone()
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ForkDropsDelegates));
+        let subagents = self.subagents.clone().filter(|_| {
+            !request.is_transient()
+                && !crate::sim::mutated(crate::sim::Mutation::ForkDropsDelegates)
+        });
         Box::pin(async move {
             if !matches!(request.point(), ForkPoint::Latest) || request.origin() != Origin::Fork {
                 return Err(NanocodeError::UnsupportedCapability {

@@ -350,6 +350,15 @@ async fn import_payload(
 
 impl ClaudeBuilder {
     async fn folded(self, state: DurableSession) -> AgentResult<Self> {
+        let lineage = state.described_child().cloned();
+        let builder = self.fold_session(state).await?;
+        Ok(match lineage {
+            Some(lineage) => builder.lineage(lineage),
+            None => builder,
+        })
+    }
+
+    async fn fold_session(self, state: DurableSession) -> AgentResult<Self> {
         let bounded = state.memory_budget().is_bounded();
         let log = state.facts().ok_or_else(|| {
             agent_error(nanocode_durability::Error::InvalidState(
