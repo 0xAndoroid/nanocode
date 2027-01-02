@@ -191,3 +191,62 @@ impl GeminiTokens {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GrokTokens {
+    pub input_tokens: u64,
+
+    pub cached_input_tokens: u64,
+
+    pub output_tokens: u64,
+
+    pub reasoning_output_tokens: u64,
+}
+
+#[derive(Clone, Copy)]
+struct GrokRates {
+    input: u64,
+    cached_input: u64,
+    output: u64,
+}
+
+const GROK_5_LONG_CONTEXT_TOKENS: u64 = 256_000;
+
+const GROK_5_BETA_STANDARD: GrokRates = GrokRates {
+    input: 1_000,
+    cached_input: 100,
+    output: 3_000,
+};
+
+const GROK_5_BETA_LONG: GrokRates = GrokRates {
+    input: 2_000,
+    cached_input: 200,
+    output: 6_000,
+};
+
+fn grok_rates(model: &str, prompt_tokens: u64) -> Option<GrokRates> {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.strip_prefix("xai/").unwrap_or(&lower);
+    if name == "grok-5" || name == "grok5" || name.starts_with("grok-5-") {
+        return Some(if prompt_tokens >= GROK_5_LONG_CONTEXT_TOKENS {
+            GROK_5_BETA_LONG
+        } else {
+            GROK_5_BETA_STANDARD
+        });
+    }
+    None
+}
+
+#[must_use]
+pub fn estimate_grok_cost(model: &str, tokens: GrokTokens) -> Option<EstimatedUsdCost> {
+    let rates = grok_rates(model, tokens.input_tokens)?;
+    let cached = tokens.cached_input_tokens.min(tokens.input_tokens);
+    let uncached = tokens.input_tokens - cached;
+    Some(EstimatedUsdCost::new(
+        UsdAmount::saturating_mul(uncached, rates.input),
+        UsdAmount::saturating_mul(cached, rates.cached_input),
+        UsdAmount::default(),
+        UsdAmount::saturating_mul(tokens.output_tokens, rates.output),
+        ServiceTier::Standard,
+    ))
+}

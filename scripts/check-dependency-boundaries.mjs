@@ -39,6 +39,14 @@ const forbiddenDependencies = {
     "nanocode-agent-core", "nanocode-backend-claude-tools",
     "nanocode-agent-config", "nanocode-tool-host", "nanocode-code-mode", "nanocode-durability",
   ]),
+  "nanocode-backend-grok-client": new Set([
+    "nanocode-agent-core", "nanocode-backend-grok-tools",
+    "nanocode-agent-config", "nanocode-tool-host", "nanocode-code-mode", "nanocode-durability",
+  ]),
+  "nanocode-backend-grok-tools": new Set([
+    "nanocode-backend-grok-client", "nanocode-agent-core", "nanocode-agent-types",
+    "nanocode-agent-config", "nanocode-tool-host", "nanocode-code-mode", "nanocode-durability",
+  ]),
   "nanocode-tui": new Set([
     "nanocode-types-core", "nanocode-durability-core", "nanocode-tool-contracts", "nanocode-tools-macros",
     "nanocode-process-contracts", "nanocode-http", "nanocode-mcp", "nanocode-mcp-http", "nanocode-schema",

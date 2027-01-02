@@ -91,6 +91,7 @@ pub enum WireParityMutation {
     ClaudeRefusedPdfRecoverySkipped,
     AntigravityRefusedPdfRecoverySkipped,
     AntigravityFinishRecoverySkipped,
+    AntigravityOutputLimitRetryUsesContinuation,
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
     SpliceBashDescription,
@@ -167,6 +168,7 @@ impl WireParityMutation {
         Self::ClaudeRefusedPdfRecoverySkipped,
         Self::AntigravityRefusedPdfRecoverySkipped,
         Self::AntigravityFinishRecoverySkipped,
+        Self::AntigravityOutputLimitRetryUsesContinuation,
         Self::SubagentInheritsFastMode,
         Self::SubagentInheritsOneHourCache,
         Self::SpliceBashDescription,
@@ -248,6 +250,9 @@ impl WireParityMutation {
                 Some(Self::AntigravityRefusedPdfRecoverySkipped)
             }
             "antigravity_finish_recovery_skipped" => Some(Self::AntigravityFinishRecoverySkipped),
+            "antigravity_output_limit_retry_uses_continuation" => {
+                Some(Self::AntigravityOutputLimitRetryUsesContinuation)
+            }
             "subagent_inherits_fast_mode" => Some(Self::SubagentInheritsFastMode),
             "subagent_inherits_one_hour_cache" => Some(Self::SubagentInheritsOneHourCache),
             "splice_bash_description" => Some(Self::SpliceBashDescription),
@@ -333,6 +338,9 @@ impl WireParityMutation {
             Self::ClaudeRefusedPdfRecoverySkipped => "claude_refused_pdf_recovery_skipped",
             Self::AntigravityRefusedPdfRecoverySkipped => "antigravity_refused_pdf_recovery_skipped",
             Self::AntigravityFinishRecoverySkipped => "antigravity_finish_recovery_skipped",
+            Self::AntigravityOutputLimitRetryUsesContinuation => {
+                "antigravity_output_limit_retry_uses_continuation"
+            }
             Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
             Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
             Self::SpliceBashDescription => "splice_bash_description",

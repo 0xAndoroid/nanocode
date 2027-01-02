@@ -62,7 +62,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 const OPEN: u8 = 0;
 const CLOSING: u8 = 1;
@@ -482,7 +482,8 @@ pub struct DriverConfig {
     pub(crate) events: AgentEventPublisher,
     pub workspace: PathBuf,
     pub model: ModelSelection,
-    pub thinking: Thinking,
+    pub thinking: Arc<Atom<Thinking>>,
+    pub stopped: Arc<AtomicBool>,
     pub max_output_tokens: Option<u32>,
     pub context_window: Option<u64>,
     pub auto_compact_window: Option<u64>,
@@ -610,7 +611,8 @@ pub struct Inner {
     life: AtomicU8,
     occupant: watch::Sender<Occupant>,
     compactor: Compactor<Self>,
-    thinking: Atom<Thinking>,
+    stopped: Arc<AtomicBool>,
+    thinking: Arc<Atom<Thinking>>,
     trigger: Atom<Option<u64>>,
     owner: std::sync::Weak<Self>,
     writer: std::sync::OnceLock<nanocode_sync::mpsc::UnboundedSender<Write>>,
@@ -637,7 +639,8 @@ pub struct Driver {
 impl Driver {
     #[must_use]
     pub fn new(mut config: DriverConfig) -> Self {
-        let thinking = config.thinking;
+        let thinking = Arc::clone(&config.thinking);
+        let stopped = Arc::clone(&config.stopped);
         let messages = std::mem::take(&mut config.initial_messages);
         let initial_round = u64::try_from(messages.len()).unwrap_or(0);
         let folded = config.initial_fold.take();
@@ -679,7 +682,8 @@ impl Driver {
             life: AtomicU8::new(OPEN),
             occupant: watch::Sender::new(Occupant::Idle),
             compactor,
-            thinking: Atom::new(thinking),
+            stopped,
+            thinking,
             trigger: Atom::new(None),
             active: Atom::new(None),
             withdrawn_steers: Atom::new(std::collections::HashSet::new()),
@@ -2125,6 +2129,7 @@ impl Inner {
         events: AgentEventPublisher,
         provider: ProviderKind,
     ) -> Result<TurnEnd> {
+        let instruction_revision = prompt.prompt.instruction_revision();
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("pi-turn-{turn_num}");
         self.model_calls.store(0, Ordering::Release);
@@ -2723,6 +2728,7 @@ impl Inner {
                         } else {
                             let ctx = ToolContext::new(model_name, session_id, &call.id, &[], 0)
                                 .with_turn_id(Some(turn_id))
+                                .with_instruction_revision(instruction_revision)
                                 .with_root_session_id(Some(root_session_id));
                             let tool_fut = execute_routed_tool(
                                 runtime,
@@ -3654,6 +3660,7 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             inner.life.store(CLOSING, Ordering::Release);
+            inner.stopped.store(true, Ordering::Release);
             let ticket = if crate::sim::mutated(crate::sim::Mutation::ShutdownLeavesTicket) {
                 None
             } else {

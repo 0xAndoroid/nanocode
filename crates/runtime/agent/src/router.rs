@@ -21,6 +21,7 @@ pub mod sim {
         None,
         CrossFamilyStaysNative,
         RoutedSessionIdDropped,
+        RoutedSameFamilyIgnored,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -528,7 +529,10 @@ impl AgentFactory for RoutedFactory {
                                     inner.resolve(options, parent_model, parent_thinking)?;
                                 return remote.spawn(parent, options, host_context).await;
                             }
-                            None if same_family => {
+                            None if same_family
+                                && (!parent.uses_routed_same_family()
+                                    || sim::mutated(sim::Mutation::RoutedSameFamilyIgnored)) =>
+                            {
                                 return parent
                                     .spawn_native_with_host_context(options, host_context)
                                     .await;
@@ -581,7 +585,8 @@ impl AgentFactory for RoutedFactory {
         let inner = Arc::clone(&self.inner);
         let remote = inner.remote.clone();
         Box::pin(async move {
-            inner
+            let router = Arc::clone(&inner);
+            router
                 .tracked(async move {
                     parent.ensure_available().await?;
                     debug_assert_eq!(
@@ -591,6 +596,40 @@ impl AgentFactory for RoutedFactory {
                     if let Some(remote) = &remote {
                         let spawned = nanocode_sync::join_in_order((0..count).map(|_| {
                             remote.spawn(parent.clone(), SpawnOptions::new(), host_context.clone())
+                        }))
+                        .await;
+                        let mut children = Vec::with_capacity(count);
+                        let mut failed = None;
+                        for child in spawned {
+                            match child {
+                                Ok(child) => children.push(child),
+                                Err(error) => failed = failed.or(Some(error)),
+                            }
+                        }
+                        if let Some(error) = failed {
+                            for (child, _) in &children {
+                                let _ = child.shutdown().await;
+                            }
+                            return Err(error);
+                        }
+                        for (child, _) in &children {
+                            observer(child.session_id());
+                        }
+                        return Ok(children);
+                    }
+                    if parent.uses_routed_same_family()
+                        && !sim::mutated(sim::Mutation::RoutedSameFamilyIgnored)
+                    {
+                        let (parent_model, parent_thinking) = parent_settings(&parent).await?;
+                        let options =
+                            inner.resolve(SpawnOptions::new(), parent_model, parent_thinking)?;
+                        let spawned = nanocode_sync::join_in_order((0..count).map(|_| {
+                            Arc::clone(&inner).construct(
+                                Some(parent.clone()),
+                                options.clone(),
+                                host_context.clone(),
+                                Reopen::default(),
+                            )
                         }))
                         .await;
                         let mut children = Vec::with_capacity(count);
@@ -653,9 +692,15 @@ impl AgentFactory for RoutedFactory {
                         None => (checkpoint, None),
                     };
                     #[cfg(nanocode_gates_only)]
-                    let (checkpoint, provider): (SessionCheckpoint, Option<String>) =
-                        (checkpoint, None);
-                    if provider.is_none() && checkpoint.family() == parent.harness_family() {
+                    let (checkpoint, provider): (
+                        SessionCheckpoint,
+                        Option<String>,
+                    ) = (checkpoint, None);
+                    if provider.is_none()
+                        && checkpoint.family() == parent.harness_family()
+                        && (!parent.uses_routed_same_family()
+                            || sim::mutated(sim::Mutation::RoutedSameFamilyIgnored))
+                    {
                         return parent
                             .restore_native_runtime(checkpoint, host_context)
                             .await;

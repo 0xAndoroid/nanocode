@@ -20,7 +20,7 @@ pub(super) fn open_session<'a>(
         .await?;
         let model = stored.summary.record.model.clone();
         let route = Route::of(stored.summary.record.provider.as_deref())?;
-        if !host.config.clients.serves_route(route) {
+        if !host.config.clients.serves_route(route, &model) {
             return Err(format!(
                 "session {session_id} runs {}, which this build does not offer",
                 route.label(&model)

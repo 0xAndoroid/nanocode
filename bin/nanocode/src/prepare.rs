@@ -45,16 +45,34 @@ pub(super) fn prepare<'a>(
             saved_harness.filter(|_| !clients.has_session_endpoint() && args.model.is_none())
         });
         let pi = requested_harness == Some(crate::HarnessArg::Pi);
+        let inferred = requested_harness
+            .is_none()
+            .then(|| {
+                (!clients.has_session_endpoint())
+                    .then(|| {
+                        requested_model
+                            .as_deref()
+                            .and_then(nanocode::HarnessFamily::infer_for_model)
+                    })
+                    .flatten()
+            })
+            .flatten();
         let antigravity = match requested_harness {
             Some(harness) => harness == crate::HarnessArg::Antigravity,
             None => {
-                !clients.has_session_endpoint()
-                    && requested_model
-                        .as_deref()
-                        .is_some_and(|model| model.starts_with("gemini-"))
+                inferred.as_ref().map(nanocode::HarnessFamily::as_str)
+                    == Some(nanocode::antigravity::FAMILY)
+            }
+        };
+        let grok = match requested_harness {
+            Some(harness) => harness == crate::HarnessArg::Grok,
+            None => {
+                inferred.as_ref().map(nanocode::HarnessFamily::as_str)
+                    == Some(nanocode::grok::FAMILY)
             }
         };
         if !antigravity
+            && !grok
             && !pi
             && requested_model
                 .as_deref()
@@ -77,6 +95,14 @@ pub(super) fn prepare<'a>(
                     model
                         .clone()
                         .unwrap_or_else(|| nanocode::antigravity::DEFAULT_MODEL.to_owned()),
+                ),
+            ),
+            (model, _) if grok => (
+                host::Route::Native,
+                nanocode::grok::GrokHarness::selection(
+                    model
+                        .clone()
+                        .unwrap_or_else(|| nanocode::grok::DEFAULT_MODEL.to_owned()),
                 ),
             ),
             (Some(model), harness) => {
@@ -152,7 +178,7 @@ pub(super) fn prepare<'a>(
             .capabilities(nanocode::ModelTransport::Native)
             .check_service_tier(tier)?;
         let clients = if route == host::Route::Offline {
-            let server = crate::offline::ensure_ready(notify).await?;
+            let server = crate::offline::ensure_ready(&model, notify).await?;
             clients.offline(server)
         } else {
             clients

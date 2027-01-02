@@ -13,10 +13,12 @@ use nanocode_digest::Sha256;
 use nanocode_http::types::header::{ACCEPT_ENCODING, RANGE};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MODEL_ID: &str = "offline";
+const MODEL_ID: &str = "offline";
+const INKLING_ID: &str = "offline:inkling";
 pub(crate) const PROVIDER_NAME: &str = "offline";
 
-const MODEL_DIR_NAME: &str = "spellbreaker-v2-qwen4-35b-a3b-iq4-xs";
+const INKLING_GGUF: &str = "Inkling-2-Mini-IQ4_NL.gguf";
+const INKLING_ENGINE_FLAG: &str = "--loop-count";
 const VERIFIED_FILE: &str = ".verified.json";
 const SERVER_FILE: &str = "server.json";
 const SERVER_LOCK: &str = "server.lock";
@@ -46,7 +48,7 @@ const ENV_SUP_PORT: &str = "NANOCODE_OFFLINE_SUP_PORT";
 const ENV_SUP_ROOT: &str = "NANOCODE_OFFLINE_SUP_ROOT";
 const ENV_SUP_SERVER_BIN: &str = "NANOCODE_OFFLINE_SUP_SERVER_BIN";
 const ENV_SUP_METALLIB: &str = "NANOCODE_OFFLINE_SUP_METALLIB";
-const ENV_SUP_MODEL_DIR: &str = "NANOCODE_OFFLINE_SUP_MODEL_DIR";
+const ENV_SUP_MODEL: &str = "NANOCODE_OFFLINE_SUP_MODEL";
 const ENV_SUP_GRACE: &str = "NANOCODE_OFFLINE_SUP_GRACE";
 const ENV_SUP_IDLE_SECS: &str = "NANOCODE_OFFLINE_SUP_IDLE_SECS";
 const ENV_SUP_CONCURRENT: &str = "NANOCODE_OFFLINE_SUP_CONCURRENT";
@@ -83,7 +85,7 @@ struct ModelFile {
     sha256: &'static str,
 }
 
-const PINNED_FILES: [ModelFile; 4] = [
+const QWEN_FILES: [ModelFile; 4] = [
     ModelFile {
         rel_path: "draft/config.json",
         url: "https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/resolve/c5a9152602aa9af9165e518f1df3aa09688217fe/config.json",
@@ -110,22 +112,89 @@ const PINNED_FILES: [ModelFile; 4] = [
     },
 ];
 
-pub(crate) fn model() -> ModelSelection {
-    ModelSelection::Codex(Model::Custom(nanocode::CustomModel::new(MODEL_ID)))
+const INKLING_FILES: [ModelFile; 1] = [ModelFile {
+    rel_path: INKLING_GGUF,
+    url: "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-IQ4_NL.gguf",
+    size: 17_627_940_768,
+    sha256: "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
+}];
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OfflineModel {
+    #[default]
+    Qwen,
+    Inkling,
 }
 
-pub(crate) fn is_offline_name(value: &str) -> bool {
-    value.trim().eq_ignore_ascii_case(MODEL_ID)
+impl OfflineModel {
+    pub(crate) const ALL: [Self; 2] = [Self::Qwen, Self::Inkling];
+
+    pub(crate) fn named(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|model| value.eq_ignore_ascii_case(model.id()))
+    }
+
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Qwen => MODEL_ID,
+            Self::Inkling => INKLING_ID,
+        }
+    }
+
+    pub(crate) const fn title(self) -> &'static str {
+        match self {
+            Self::Qwen => "Qwen4-35B-A3B",
+            Self::Inkling => "Inkling 2 Mini",
+        }
+    }
+
+    pub(crate) fn selection(self) -> ModelSelection {
+        ModelSelection::Codex(Model::Custom(nanocode::CustomModel::new(self.id())))
+    }
+
+    const fn files(self) -> &'static [ModelFile] {
+        match self {
+            Self::Qwen => &QWEN_FILES,
+            Self::Inkling => &INKLING_FILES,
+        }
+    }
+
+    fn dir(self, root: &Path) -> PathBuf {
+        root.join("models").join(match self {
+            Self::Qwen => "spellbreaker-v2-qwen4-35b-a3b-iq4-xs",
+            Self::Inkling => "inkling-2-mini-iq4-nl",
+        })
+    }
+
+    fn engine_path(self, root: &Path) -> PathBuf {
+        let dir = self.dir(root);
+        match self {
+            Self::Qwen => dir,
+            Self::Inkling => dir.join(INKLING_GGUF),
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct OfflineServer {
+    model: OfflineModel,
     base_url: Arc<str>,
     context_window: Option<u64>,
     _lease: Arc<LeaseGuard>,
 }
 
 impl OfflineServer {
+    pub(crate) const fn model(&self) -> OfflineModel {
+        self.model
+    }
+
+    pub(crate) fn serves(&self, model: &ModelSelection) -> bool {
+        OfflineModel::named(model.as_str()) == Some(self.model)
+    }
+
     pub(crate) fn openai(&self) -> nanocode::codex::OpenAiBuilder {
         nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("offline"))
             .chat_gateway(
@@ -230,6 +299,8 @@ struct ServerRecord {
     context_window: Option<u64>,
     started_at_ms: u64,
     #[serde(default)]
+    model: OfflineModel,
+    #[serde(default)]
     server_bin_mtime_secs: Option<u64>,
     #[serde(default)]
     metallib_mtime_secs: Option<u64>,
@@ -238,7 +309,7 @@ struct ServerRecord {
 }
 
 impl ServerRecord {
-    fn supervised(port: u16, engine: EngineStamp) -> Self {
+    fn supervised(port: u16, model: OfflineModel, engine: EngineStamp) -> Self {
         Self {
             port,
             base_url: base_url(port),
@@ -246,6 +317,7 @@ impl ServerRecord {
             engine_pid: None,
             context_window: None,
             started_at_ms: now_millis(),
+            model,
             server_bin_mtime_secs: Some(engine.server_bin.modified_secs),
             metallib_mtime_secs: Some(engine.metallib.modified_secs),
             engine: Some(engine),
@@ -306,14 +378,17 @@ enum WorkerEvent<T> {
 }
 
 pub(crate) async fn ensure_ready(
+    model: &ModelSelection,
     notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
 ) -> crate::host::Result<OfflineServer> {
+    let model = OfflineModel::named(model.as_str())
+        .ok_or_else(|| format!("offline: {} is not a local model", model.as_str()))?;
     nanocode::codex::transport::install_default_rustls_crypto_provider();
     let root = std::path::absolute(offline_root()?)
         .map_err(|error| format!("offline: cannot resolve the offline directory: {error}"))?;
     let run = RunDir::of(&root);
     let leases_dir = run.file(LEASES_DIR);
-    let model_dir = root.join("models").join(MODEL_DIR_NAME);
+    let model_dir = model.dir(&root);
     let prefix_cache_dir = root.join("cache").join("prefix");
     fs::create_dir_all(&leases_dir).map_err(|error| {
         format!(
@@ -331,15 +406,19 @@ pub(crate) async fn ensure_ready(
     })?;
 
     let engine = resolve_engine_paths(&root)?;
-    ensure_weights(&run, &model_dir, notify).await?;
+    if model == OfflineModel::Inkling {
+        check_inkling_engine(engine.server_bin.clone()).await?;
+    }
+    ensure_weights(&run, model, &model_dir, notify).await?;
     let launch = Launch {
         root,
         run,
         engine,
-        model_dir,
+        model,
     };
     let (ready, lease) = ensure_server(&launch, notify).await?;
     Ok(OfflineServer {
+        model,
         base_url: Arc::from(base_url(ready.port)),
         context_window: ready.context_window,
         _lease: Arc::new(lease),
@@ -368,6 +447,25 @@ fn resolve_engine_paths(root: &Path) -> std::result::Result<EnginePaths, String>
         server_bin: binary.canonical,
         metallib,
     })
+}
+
+async fn check_inkling_engine(server_bin: PathBuf) -> crate::host::Result<()> {
+    on_worker(move || {
+        let output = Command::new(&server_bin)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("offline: cannot run {}: {error}", server_bin.display()))?;
+        if String::from_utf8_lossy(&output.stdout).contains(INKLING_ENGINE_FLAG) {
+            return Ok(());
+        }
+        Err(format!(
+            "offline: {} is too old for {INKLING_ID}: it has no Inkling backend; \
+             update {SERVER_BIN_NAME} and {METALLIB_NAME}",
+            server_bin.display()
+        ))
+    })
+    .await
 }
 
 fn find_server_bin(root: &Path) -> std::result::Result<ResolvedBinary, String> {
@@ -499,10 +597,11 @@ fn is_executable_file(path: &Path) -> bool {
 
 async fn ensure_weights(
     run: &RunDir,
+    model: OfflineModel,
     model_dir: &Path,
     notify: &mut (dyn FnMut(&str) -> crate::host::Result<()> + Send),
 ) -> crate::host::Result<()> {
-    if is_manifest_valid(model_dir) {
+    if is_manifest_valid(model, model_dir) {
         return Ok(());
     }
     let lock_path = run.file(DOWNLOAD_LOCK);
@@ -512,11 +611,11 @@ async fn ensure_weights(
         notify,
     )
     .await?;
-    if is_manifest_valid(model_dir) {
+    if is_manifest_valid(model, model_dir) {
         return Ok(());
     }
-    let mut verified = Vec::with_capacity(PINNED_FILES.len());
-    for file in &PINNED_FILES {
+    let mut verified = Vec::with_capacity(model.files().len());
+    for file in model.files() {
         let dest = model_dir.join(file.rel_path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|error| {
@@ -558,7 +657,7 @@ async fn ensure_weights(
     Ok(())
 }
 
-fn is_manifest_valid(model_dir: &Path) -> bool {
+fn is_manifest_valid(model: OfflineModel, model_dir: &Path) -> bool {
     let manifest_path = model_dir.join(VERIFIED_FILE);
     let Ok(bytes) = fs::read(&manifest_path) else {
         return false;
@@ -566,10 +665,10 @@ fn is_manifest_valid(model_dir: &Path) -> bool {
     let Ok(manifest) = serde_json::from_slice::<VerifiedManifest>(&bytes) else {
         return false;
     };
-    if manifest.files.len() != PINNED_FILES.len() {
+    if manifest.files.len() != model.files().len() {
         return false;
     }
-    for pinned in &PINNED_FILES {
+    for pinned in model.files() {
         let Some(entry) = manifest
             .files
             .iter()
@@ -881,7 +980,7 @@ struct Launch {
     root: PathBuf,
     run: RunDir,
     engine: EnginePaths,
-    model_dir: PathBuf,
+    model: OfflineModel,
 }
 
 struct ReadyServer {
@@ -923,6 +1022,18 @@ async fn ensure_server(
         .map_err(|error| format!("offline: cannot read {}: {error}", leases_dir.display()))?
         > 0;
     let found = find_server(run).await?;
+    if let Some(running) = run.record().map(|record| record.model)
+        && shared
+        && running != launch.model
+    {
+        return Err(format!(
+            "offline: other sessions still use the local engine with {}; \
+             close them first, or use --model {}",
+            running.title(),
+            running.id()
+        )
+        .into());
+    }
     let lease = acquire_lease(&leases_dir)?;
     if let Some(ready) = join_server(launch, &found, shared, notify).await? {
         return Ok((ready, lease));
@@ -974,7 +1085,7 @@ async fn join_server(
         Found::Unlocked(record, engine) => (record, engine.supervised),
     };
     let wanted = EngineStamp::of(&launch.engine.server_bin, &launch.engine.metallib)?;
-    if !(supervised && record.runs(&wanted)) {
+    if !(supervised && record.model == launch.model && record.runs(&wanted)) {
         if !shared {
             return Ok(None);
         }
@@ -1011,7 +1122,10 @@ async fn start_server(
     for stale in [SERVER_FILE, ENGINE_PID_FILE] {
         remove(&run.file(stale))?;
     }
-    notify("offline: starting local Qwen4-35B-A3B engine…")?;
+    notify(&format!(
+        "offline: starting local {} engine…",
+        launch.model.title()
+    ))?;
     let supervisor_pid = spawn_supervisor(launch, port, lock)?;
     match wait_for_ready(run, notify).await? {
         Waited::Ready(ready) => Ok(ready),
@@ -1061,7 +1175,7 @@ fn spawn_supervisor(launch: &Launch, port: u16, lock: File) -> std::result::Resu
         .env(ENV_SUP_ROOT, &launch.root)
         .env(ENV_SUP_SERVER_BIN, &launch.engine.server_bin)
         .env(ENV_SUP_METALLIB, &launch.engine.metallib)
-        .env(ENV_SUP_MODEL_DIR, &launch.model_dir)
+        .env(ENV_SUP_MODEL, launch.model.id())
         .env(ENV_SUP_GRACE, resolve_grace_secs().to_string())
         .env(ENV_SUP_IDLE_SECS, resolve_idle_release_secs().to_string())
         .env(ENV_SUP_CONCURRENT, max_concurrent.to_string())
@@ -1190,7 +1304,7 @@ struct SupervisorConfig {
     root: PathBuf,
     server_bin: PathBuf,
     metallib: PathBuf,
-    model_dir: PathBuf,
+    model: OfflineModel,
     grace: Option<Duration>,
     idle_release_secs: u64,
     max_concurrent: u32,
@@ -1210,8 +1324,9 @@ impl SupervisorConfig {
             PathBuf::from(std::env::var(ENV_SUP_SERVER_BIN).map_err(|error| error.to_string())?);
         let metallib =
             PathBuf::from(std::env::var(ENV_SUP_METALLIB).map_err(|error| error.to_string())?);
-        let model_dir =
-            PathBuf::from(std::env::var(ENV_SUP_MODEL_DIR).map_err(|error| error.to_string())?);
+        let model = std::env::var(ENV_SUP_MODEL).map_err(|error| error.to_string())?;
+        let model = OfflineModel::named(&model)
+            .ok_or_else(|| format!("offline: {ENV_SUP_MODEL}: unknown model {model}"))?;
         let grace_secs = env_u64(ENV_SUP_GRACE, DEFAULT_GRACE_SECS);
         let idle_release_secs = env_u64(ENV_SUP_IDLE_SECS, DEFAULT_IDLE_RELEASE_SECS);
         let max_concurrent = env_u32(ENV_SUP_CONCURRENT, DEFAULT_MAX_CONCURRENT);
@@ -1220,7 +1335,7 @@ impl SupervisorConfig {
             root,
             server_bin,
             metallib,
-            model_dir,
+            model,
             grace: (grace_secs > 0).then(|| Duration::from_secs(grace_secs)),
             idle_release_secs,
             max_concurrent,
@@ -1373,7 +1488,7 @@ fn try_shutdown_idle(run: &RunDir, child: &mut Child) -> bool {
 
 fn launch_engine(config: &SupervisorConfig, run: &RunDir, port: u16) -> Option<Child> {
     let launched = EngineStamp::of(&config.server_bin, &config.metallib)
-        .map(|engine| ServerRecord::supervised(port, engine))
+        .map(|engine| ServerRecord::supervised(port, config.model, engine))
         .and_then(|record| write_server_record(&run.file(SERVER_FILE), &record))
         .and_then(|()| spawn_engine_process(config, port, &run.file(ENGINE_LOG)));
     match launched {
@@ -1408,7 +1523,7 @@ fn spawn_engine_process(
         .arg("--port")
         .arg(port.to_string())
         .arg("--model-dir")
-        .arg(&config.model_dir)
+        .arg(config.model.engine_path(&config.root))
         .arg("--metallib")
         .arg(&config.metallib)
         .arg("--prefix-cache-dir")

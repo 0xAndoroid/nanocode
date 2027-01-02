@@ -65,6 +65,10 @@ impl App {
             self.notice(NoticeLevel::Error, error.to_string());
             return;
         }
+        if let Err(error) = self.host.config.clients.check_offline_model(route, &model) {
+            self.notice(NoticeLevel::Error, error.to_string());
+            return;
+        }
         let Some(agent) = self.agent.clone() else {
             self.model = model;
             self.route = route;

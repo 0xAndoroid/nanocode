@@ -13,12 +13,13 @@ use crate::prompts::ContextFile;
 use crate::tools::local_tools;
 use crate::types::CacheRetention;
 use nanocode_agent_config::configuration::{
-    AgentResult, BuiltinFormats, HostServices, RuntimeBackend, RuntimeRequest, Settings,
+    AgentResult, BuiltinFormats, DelegationAuthority, HostServices, RuntimeBackend, RuntimeRequest,
+    Settings, child_lineage,
 };
 use nanocode_agent_core::{
     Agent, AgentHandle, BackendId, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     NanocodeError, Origin, Result, SpawnOptions, Thinking,
-    backend::{AgentFactory, BackendFuture, BackendRuntime},
+    backend::{AgentFactory, BackendFuture, BackendRuntime, RoutedNative},
     events::AgentEvents,
 };
 use nanocode_durability::{
@@ -26,11 +27,14 @@ use nanocode_durability::{
 };
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
+use nanocode_sync::Atom;
+use nanocode_tool_contracts::ToolCollection as _;
 use nanocode_tool_host::Tools;
 use nanocode_tool_host::deadline::Deadline;
 use nanocode_tool_host::runtime::ToolRuntime;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
@@ -42,20 +46,29 @@ struct PiFactory {
     workspace: Arc<std::path::Path>,
     store: Option<SharedStore>,
     router: Arc<dyn AgentFactory>,
+    routed: RoutedNative,
 }
 
 impl AgentFactory for PiFactory {
+    fn uses_routed_same_family(&self) -> bool {
+        self.routed.uses_routed_same_family()
+    }
+
+    fn ensure_available(&self, parent: AgentHandle) -> BackendFuture<Result<()>> {
+        self.routed.ensure_available(parent)
+    }
+
+    fn settings(&self, parent: AgentHandle) -> BackendFuture<Result<(ModelSelection, Thinking)>> {
+        self.routed.settings(parent)
+    }
+
     fn spawn(
         &self,
-        _parent: AgentHandle,
-        _options: SpawnOptions,
-        _host_context: Option<Arc<str>>,
+        parent: AgentHandle,
+        options: SpawnOptions,
+        host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(async {
-            Err(NanocodeError::UnsupportedCapability {
-                capability: "spawn",
-            })
-        })
+        self.routed.spawn(parent, options, host_context)
     }
 
     fn fork(&self, parent: AgentHandle, request: ForkRequest) -> BackendFuture<AgentResult> {
@@ -462,8 +475,8 @@ impl RuntimeBackend for PiHarness {
                 settings,
                 defaults,
                 workspace,
+                subagents,
                 services,
-                ..
             } = request;
 
             let workspace = harness.workspace.clone().unwrap_or(workspace);
@@ -585,21 +598,22 @@ impl RuntimeBackend for PiHarness {
                     .unwrap_or_default()
             };
 
-            let lineage = spec
-                .checkpoint
-                .as_ref()
-                .map(|checkpoint| checkpoint.lineage().clone())
-                .or_else(|| {
-                    spec.parent.as_ref().map(|parent| {
-                        Lineage::new(
-                            parent.root_session_id(),
-                            Some(parent.session_id().to_owned()),
-                            Origin::Subagent,
-                            1,
-                        )
+            let lineage = child_lineage(&spec, &session_id);
+            let restored_thinking =
+                (!crate::sim::mutated(crate::sim::Mutation::ResumeDropsThinking))
+                    .then(|| {
+                        initial_fold
+                            .as_ref()
+                            .and_then(|folded| folded.state().thinking)
+                            .or_else(|| {
+                                checkpoint_payload.as_ref().and_then(|payload| {
+                                    crate::durability::parse_thinking(&payload.thinking)
+                                })
+                            })
                     })
-                })
-                .unwrap_or_else(|| Lineage::root(session_id.clone()));
+                    .flatten();
+            let thinking = Arc::new(Atom::new(restored_thinking.unwrap_or(spec.thinking)));
+            let stopped = Arc::new(AtomicBool::new(false));
 
             let forking = spec.parent.is_some() && lineage.origin == Origin::Fork;
             if forking
@@ -633,12 +647,14 @@ impl RuntimeBackend for PiHarness {
                 workspace: Arc::clone(&workspace),
                 store: durable_store.clone(),
                 router: Arc::clone(&spec.spawn_factory),
+                routed: RoutedNative::new(Arc::clone(&thinking), Arc::clone(&stopped)),
             });
             let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
             let handle = AgentHandle::new(session_id.clone(), model.clone(), factory.clone())
                 .with_root_session_id(lineage.root_session_id.clone())
                 .with_transient(harness.transient)
                 .with_origin(lineage.origin)
+                .with_depth(lineage.depth)
                 .with_spawn_factory(spec.spawn_factory.clone())
                 .with_child_journal(durable_journal);
 
@@ -674,20 +690,21 @@ impl RuntimeBackend for PiHarness {
             let selected_tools = builder
                 .build()
                 .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-            let selected_tools = if session_context.settings.python_only == Some(true)
+            let mut shared = if session_context.settings.python_only == Some(true)
                 && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyNoShared)
             {
-                use nanocode_tool_contracts::ToolCollection as _;
-                let shared = services
+                services
                     .shared_tools(selected_tools.has_code_mode_host())
-                    .await?;
-                selected_tools
-                    .add_shared_tools(shared)
-                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+                    .await?
             } else {
-                selected_tools
+                Vec::new()
             };
+            if let Some(subagents) = &subagents {
+                shared.extend(subagents.direct_tools(handle.clone(), DelegationAuthority::Turn));
+            }
             let selected_tools = selected_tools
+                .add_shared_tools(shared)
+                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
                 .for_session(&handle.session_environment())
                 .for_backend(handle.session_id(), FAMILY);
 
@@ -719,21 +736,6 @@ impl RuntimeBackend for PiHarness {
                 .instructions
                 .clone()
                 .or_else(|| settings.instructions.as_deref().map(str::to_owned));
-
-            let restored_thinking =
-                (!crate::sim::mutated(crate::sim::Mutation::ResumeDropsThinking))
-                    .then(|| {
-                        initial_fold
-                            .as_ref()
-                            .and_then(|folded| folded.state().thinking)
-                            .or_else(|| {
-                                checkpoint_payload.as_ref().and_then(|payload| {
-                                    crate::durability::parse_thinking(&payload.thinking)
-                                })
-                            })
-                    })
-                    .flatten();
-            let thinking = restored_thinking.unwrap_or(spec.thinking);
             let initial_template =
                 (!crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix))
                     .then(|| {
@@ -813,6 +815,7 @@ impl RuntimeBackend for PiHarness {
                 ),
                 model,
                 thinking,
+                stopped,
                 max_output_tokens: harness.max_output_tokens,
                 context_window: harness.context_window_tokens,
                 auto_compact_window: harness.auto_compact_window_tokens,

@@ -457,6 +457,9 @@ async fn check_antigravity_finish_recovery(kv: SimSql) -> Result<(), String> {
                 if model["role"] != "model"
                     || model["parts"][0]["text"] != "cut "
                     || user["role"] != "user"
+                    || !user["parts"][0]["text"].as_str().is_some_and(|text| {
+                        text.contains("Continue directly from where it stopped.")
+                    })
                 {
                     return Err(format!("{reason}: continuation lost partial output"));
                 }
@@ -571,9 +574,80 @@ async fn check_antigravity_stopped_recovery(kv: SimSql, cancel: bool) -> Result<
     check_recovery_events(&mut events, &[(1, None)], 2)
 }
 
+async fn check_antigravity_output_limit_retry(kv: SimSql) -> Result<(), String> {
+    let cut = finish_chunk(
+        vec![json!({"text": "unfinished reasoning", "thought": true})],
+        Some("MAX_TOKENS"),
+    );
+    for exhaust in [true, false] {
+        let chunks = if exhaust {
+            vec![cut.clone(); 6]
+        } else {
+            vec![cut.clone(), cut.clone(), stop_chunk("finished")]
+        };
+        let sender = ScriptedSender::new(chunks);
+        let harness = agy_harness(sender.clone() as Arc<dyn Sender>).retry(
+            nanocode::antigravity::RetryPolicy {
+                max_retries: if exhaust { 5 } else { 0 },
+                ..nanocode::antigravity::RetryPolicy::NONE
+            },
+        );
+        let runtime = agy_runtime(&kv, harness, false)?;
+        let (agent, _events) = runtime.spawn().build().await.map_err(|e| e.to_string())?;
+        let result = agent
+            .prompt(PromptRequest::new("answer"))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
+            .await;
+        let bodies = sender.bodies.get();
+        check_antigravity_output_limit_requests(&bodies)?;
+        if exhaust {
+            if bodies.len() != 4
+                || !result.is_err_and(|error| error.to_string().contains("MAX_TOKENS"))
+            {
+                return Err("thinking-only replies did not stop after three retries".to_owned());
+            }
+        } else {
+            let result = result.map_err(|error| error.to_string())?;
+            if bodies.len() != 3
+                || result.final_message != "finished"
+                || !result
+                    .usage()
+                    .is_some_and(|usage| usage.input_tokens() == 3 && usage.output_tokens() == 3)
+            {
+                return Err("thinking-only retry lost output or usage".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_antigravity_output_limit_requests(bodies: &[Value]) -> Result<(), String> {
+    let [first, retries @ ..] = bodies else {
+        return Err("missing initial model request".to_owned());
+    };
+    let initial = first["contents"].as_array().ok_or("missing contents")?;
+    for (remaining, body) in (1..=3).rev().zip(retries) {
+        let contents = body["contents"].as_array().ok_or("missing contents")?;
+        let [prefix @ .., nudge] = contents.as_slice() else {
+            return Err("missing output limit nudge".to_owned());
+        };
+        let text = nudge["parts"][0]["text"].as_str().unwrap_or_default();
+        if prefix != initial
+            || nudge["role"] != "user"
+            || !text.contains("Please keep your reasoning and response shorter")
+            || !text.contains(&format!("Retries remaining: {remaining}"))
+        {
+            return Err("thinking-only retry did not send one shorter-reasoning nudge".to_owned());
+        }
+    }
+    Ok(())
+}
+
 async fn check_antigravity_finish_exhaustion(kv: SimSql) -> Result<(), String> {
     for reason in ["MAX_TOKENS", "MALFORMED_FUNCTION_CALL"] {
-        let reply = finish_chunk(vec![], Some(reason));
+        let reply = finish_chunk(vec![json!({"text": "cut "})], Some(reason));
         let sender = ScriptedSender::new(vec![reply.clone(), reply]);
         let retry = nanocode::antigravity::RetryPolicy {
             max_retries: 1,
@@ -1916,6 +1990,16 @@ pub fn verify(
         seed,
         "silent_failures finish recovery",
         check_antigravity_finish_recovery,
+    );
+    sim::mutate(sim::Mutation::None);
+    result?;
+    if mutation == WireParityMutation::AntigravityOutputLimitRetryUsesContinuation {
+        sim::mutate(sim::Mutation::OutputLimitRetryUsesContinuation);
+    }
+    let result = run_async(
+        seed,
+        "silent_failures output limit retry",
+        check_antigravity_output_limit_retry,
     );
     sim::mutate(sim::Mutation::None);
     result?;

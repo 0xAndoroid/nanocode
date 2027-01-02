@@ -172,16 +172,34 @@ impl CliAcpBackend {
             saved_harness.filter(|_| !clients.has_session_endpoint() && args.model.is_none())
         });
         let pi = requested_harness == Some(HarnessArg::Pi);
+        let inferred = requested_harness
+            .is_none()
+            .then(|| {
+                (!clients.has_session_endpoint())
+                    .then(|| {
+                        requested_model
+                            .as_deref()
+                            .and_then(nanocode::HarnessFamily::infer_for_model)
+                    })
+                    .flatten()
+            })
+            .flatten();
         let antigravity = match requested_harness {
             Some(harness) => harness == HarnessArg::Antigravity,
             None => {
-                !clients.has_session_endpoint()
-                    && requested_model
-                        .as_deref()
-                        .is_some_and(|model| model.starts_with("gemini-"))
+                inferred.as_ref().map(nanocode::HarnessFamily::as_str)
+                    == Some(nanocode::antigravity::FAMILY)
+            }
+        };
+        let grok = match requested_harness {
+            Some(harness) => harness == HarnessArg::Grok,
+            None => {
+                inferred.as_ref().map(nanocode::HarnessFamily::as_str)
+                    == Some(nanocode::grok::FAMILY)
             }
         };
         if !antigravity
+            && !grok
             && !pi
             && requested_model
                 .as_deref()
@@ -466,12 +484,25 @@ impl CliAcpBackend {
                 nanocode::pi::PiHarness::selection(trimmed.to_owned()),
             ));
         }
-        if current_family.as_str() == nanocode::antigravity::FAMILY
-            || trimmed.starts_with("gemini-")
-        {
+        if current_family.as_str() == nanocode::antigravity::FAMILY {
             return Ok((
                 Route::Native,
                 nanocode::antigravity::AntigravityHarness::selection(trimmed.to_owned()),
+            ));
+        }
+        if current_family.as_str() == nanocode::grok::FAMILY {
+            return Ok((
+                Route::Native,
+                nanocode::grok::GrokHarness::selection(trimmed.to_owned()),
+            ));
+        }
+        if let Some(family) = nanocode::HarnessFamily::infer_for_model(trimmed)
+            && family != nanocode::HarnessFamily::Codex
+            && family != nanocode::HarnessFamily::Claude
+        {
+            return Ok((
+                Route::Native,
+                ModelSelection::new(family, trimmed.to_owned()),
             ));
         }
         self.clients
@@ -581,6 +612,9 @@ impl CliAcpBackend {
             )),
             HarnessArg::Antigravity => Ok(nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL.to_owned(),
+            )),
+            HarnessArg::Grok => Ok(nanocode::grok::GrokHarness::selection(
+                nanocode::grok::DEFAULT_MODEL.to_owned(),
             )),
             HarnessArg::Codex | HarnessArg::Claude | HarnessArg::Freehand => self
                 .clients
@@ -755,7 +789,10 @@ impl AcpBackend for CliAcpBackend {
             }
             let route = Route::of(stored.summary.record.provider.as_deref())
                 .map_err(|error| RpcError::internal(error.to_string()))?;
-            if !self.clients.serves_route(route) {
+            if !self
+                .clients
+                .serves_route(route, &stored.summary.record.model)
+            {
                 return Err(RpcError::internal(format!(
                     "session {} runs {}, which this build does not offer",
                     request.session_id,
@@ -789,7 +826,7 @@ impl AcpBackend for CliAcpBackend {
             let mut model = stored.summary.record.model.clone();
             let mut route = Route::of(stored.summary.record.provider.as_deref())
                 .map_err(|error| RpcError::internal(error.to_string()))?;
-            if !self.clients.serves_route(route) {
+            if !self.clients.serves_route(route, &model) {
                 return Err(RpcError::internal(format!(
                     "session {} runs {}, which this build does not offer",
                     request.session_id,
@@ -1102,11 +1139,25 @@ fn resolve_selection(
     from_saved: bool,
 ) -> Result<(Route, ModelSelection)> {
     let pi = requested_harness == Some(HarnessArg::Pi);
+    let inferred = requested_harness
+        .is_none()
+        .then(|| {
+            (!clients.has_session_endpoint())
+                .then(|| requested_model.and_then(nanocode::HarnessFamily::infer_for_model))
+                .flatten()
+        })
+        .flatten();
     let antigravity = match requested_harness {
         Some(harness) => harness == HarnessArg::Antigravity,
         None => {
-            !clients.has_session_endpoint()
-                && requested_model.is_some_and(|model| model.starts_with("gemini-"))
+            inferred.as_ref().map(nanocode::HarnessFamily::as_str)
+                == Some(nanocode::antigravity::FAMILY)
+        }
+    };
+    let grok = match requested_harness {
+        Some(harness) => harness == HarnessArg::Grok,
+        None => {
+            inferred.as_ref().map(nanocode::HarnessFamily::as_str) == Some(nanocode::grok::FAMILY)
         }
     };
     let (route, model) = match (requested_model, requested_harness) {
@@ -1124,6 +1175,14 @@ fn resolve_selection(
                 model
                     .map(str::to_owned)
                     .unwrap_or_else(|| nanocode::antigravity::DEFAULT_MODEL.to_owned()),
+            ),
+        ),
+        (model, _) if grok => (
+            Route::Native,
+            nanocode::grok::GrokHarness::selection(
+                model
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| nanocode::grok::DEFAULT_MODEL.to_owned()),
             ),
         ),
         (Some(model), harness) => {
@@ -1270,6 +1329,8 @@ fn harness_config_option(current: &HarnessFamily) -> ConfigOption {
         "claude"
     } else if current.as_str() == nanocode::antigravity::FAMILY {
         "antigravity"
+    } else if current.as_str() == nanocode::grok::FAMILY {
+        "grok"
     } else if current.as_str() == nanocode::pi::FAMILY {
         "pi"
     } else if current.as_str() == nanocode::freehand::FAMILY {
@@ -1298,6 +1359,11 @@ fn harness_config_option(current: &HarnessFamily) -> ConfigOption {
             SelectOption {
                 value: "antigravity".to_owned(),
                 name: "Antigravity".to_owned(),
+                description: None,
+            },
+            SelectOption {
+                value: "grok".to_owned(),
+                name: "Grok".to_owned(),
                 description: None,
             },
             SelectOption {

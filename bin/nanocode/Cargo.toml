@@ -44,7 +44,7 @@ name = "mcp_hand"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
 nanocode-sys.workspace = true
-nanocode = { path = "../../crates/nanocode", version = "1.0.0", default-features = false, features = ["antigravity", "code-mode", "codex", "freehand", "log-query", "pi", "subagents"] }
+nanocode = { path = "../../crates/nanocode", version = "1.0.0", default-features = false, features = ["antigravity", "code-mode", "codex", "freehand", "grok", "log-query", "pi", "subagents"] }
 nanocode-agent.workspace = true
 nanocode-agent-host = { path = "../../crates/integrations/agent-host", version = "1.0.0", features = ["cua"] }
 nanocode-store-sqlite.workspace = true

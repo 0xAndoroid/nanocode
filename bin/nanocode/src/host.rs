@@ -12,6 +12,7 @@ use nanocode::{
     codex::transport::ApiFormat,
     durability::SessionStore,
     freehand::FreehandBuilder,
+    grok::GrokBuilder,
     pi::PiBuilder,
 };
 pub use nanocode_embed::host::{
@@ -26,6 +27,7 @@ use crate::{
         self,
         resolve::{AnthropicEndpoint, OpenAiEndpoint},
     },
+    offline::OfflineModel,
     opencode_go::{Api, OpenCodeGo},
     openrouter::OpenRouter,
     tempo::Tempo,
@@ -113,7 +115,7 @@ impl Route {
             Self::Boundless => format!("{}{}/{model}", Tempo::PREFIX, Tempo::BOUNDLESS),
             Self::OpenCodeGo => format!("{}{model}", OpenCodeGo::PREFIX),
             Self::OpenRouter => format!("{}{model}", OpenRouter::PREFIX),
-            Self::Offline => crate::offline::MODEL_ID.to_owned(),
+            Self::Offline => model.as_str().to_owned(),
         }
     }
 }
@@ -126,6 +128,13 @@ pub fn follows_harness(
 ) -> bool {
     match route {
         Route::Native if model.family().as_str() == FAMILY || family.as_str() == FAMILY => false,
+        Route::Native
+            if model.family().as_str() == nanocode::grok::FAMILY
+                || family.as_str() == nanocode::grok::FAMILY =>
+        {
+            model.family().as_str() == nanocode::grok::FAMILY
+                && family.as_str() == nanocode::grok::FAMILY
+        }
         Route::Tempo | Route::Boundless if family.as_str() == nanocode::freehand::FAMILY => true,
         _ if family.as_str() == nanocode::freehand::FAMILY => false,
         Route::Native if family.as_str() == nanocode::pi::FAMILY => true,
@@ -149,6 +158,7 @@ pub fn follows_harness(
 
 fn native_model(model: &ModelSelection) -> bool {
     model.family().as_str() == FAMILY
+        || model.family().as_str() == nanocode::grok::FAMILY
         || model.as_str().parse::<ClaudeModel>().is_ok()
         || Model::known(model.as_str()).is_some_and(|known| Model::ALL.contains(&known))
 }
@@ -306,6 +316,7 @@ impl ModelClients {
                 "--auth-home requires a native Codex or Claude model on its own harness".into(),
             );
         }
+        self.check_offline_model(route, model)?;
         if route == Route::Native
             && model.family() == HarnessFamily::Codex
             && model.is_anthropic_model()
@@ -512,6 +523,9 @@ impl ModelClients {
         if model.family().as_str() == nanocode::freehand::FAMILY {
             return nanocode::freehand::default_context_window(model.as_str());
         }
+        if model.family().as_str() == nanocode::grok::FAMILY {
+            return nanocode::grok::default_context_window(model.as_str());
+        }
         Model::default().default_context_window_tokens()
     }
 
@@ -614,6 +628,11 @@ impl ModelClients {
         &self,
         family: Option<&HarnessFamily>,
     ) -> std::result::Result<ModelSelection, String> {
+        if family.is_some_and(|family| family.as_str() == nanocode::grok::FAMILY) {
+            return Ok(nanocode::grok::GrokHarness::selection(
+                nanocode::grok::DEFAULT_MODEL,
+            ));
+        }
         if family.is_some_and(|family| family.as_str() == nanocode::freehand::FAMILY) {
             return Err(format!(
                 "the freehand harness runs only on Tempo models; name one with --model {}<model>, such as {}gpt-6.2-sol",
@@ -687,20 +706,35 @@ impl ModelClients {
         self
     }
 
-    pub(crate) const fn serves_route(&self, route: Route) -> bool {
+    pub(crate) fn check_offline_model(&self, route: Route, model: &ModelSelection) -> Result<()> {
+        match &self.offline {
+            Some(server) if route == Route::Offline && !server.serves(model) => Err(format!(
+                "the local engine runs {}; start nanocode with --model {} to use that model",
+                server.model().title(),
+                model.as_str()
+            )
+            .into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn serves_route(&self, route: Route, model: &ModelSelection) -> bool {
         match route {
             Route::Native => true,
             Route::Tempo | Route::Boundless => self.tempo.is_some(),
             Route::OpenCodeGo => self.opencode_go.is_some(),
             Route::OpenRouter => self.openrouter.is_some(),
-            Route::Offline => self.offline.is_some(),
+            Route::Offline => self
+                .offline
+                .as_ref()
+                .is_some_and(|server| server.serves(model)),
         }
     }
 
     pub(crate) fn resolve(&self, value: &str) -> Result<(Route, ModelSelection)> {
         let value = value.trim();
-        if crate::offline::is_offline_name(value) {
-            return Ok((Route::Offline, crate::offline::model()));
+        if let Some(model) = OfflineModel::named(value) {
+            return Ok((Route::Offline, model.selection()));
         }
         if let Some(id) = value.strip_prefix(OpenCodeGo::PREFIX) {
             let go = self.opencode_go.as_ref().ok_or_else(|| {
@@ -771,9 +805,11 @@ impl ModelClients {
                 });
             }
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("gemini-") {
-            return Ok(AntigravityHarness::selection(lower));
+        if let Some(family) = nanocode::HarnessFamily::infer_for_model(trimmed)
+            && family != nanocode::HarnessFamily::Codex
+            && family != nanocode::HarnessFamily::Claude
+        {
+            return Ok(ModelSelection::new(family, trimmed.to_ascii_lowercase()));
         }
         let listed = self.listed_model(value);
         let decided = self.codex_models().is_none_or(|served| served.is_ok())
@@ -1317,7 +1353,7 @@ impl Host {
                         }
                         Some(Route::OpenRouter) => return openrouter_responses.clone(),
                         Some(Route::Offline) => return offline_openai.clone(),
-                        _ if request.model.as_str() == crate::offline::MODEL_ID => {
+                        _ if OfflineModel::named(request.model.as_str()).is_some() => {
                             return offline_openai.clone();
                         }
                         Some(Route::Native)
@@ -1346,9 +1382,8 @@ impl Host {
                 .configure(move |builder| {
                     let window = context_window
                         .or_else(|| {
-                            (builder.selected_model().as_str() == crate::offline::MODEL_ID)
-                                .then_some(offline_window)
-                                .flatten()
+                            OfflineModel::named(builder.selected_model().as_str())
+                                .and(offline_window)
                         })
                         .or_else(|| {
                             listed_window(listed.as_ref(), builder.selected_model().as_str())
@@ -1413,7 +1448,7 @@ impl Host {
                     Some(Route::OpenCodeGo) => go_claude.clone(),
                     Some(Route::OpenRouter) => openrouter_claude.clone(),
                     Some(Route::Offline) => offline_claude.clone(),
-                    _ if request.model.as_str() == crate::offline::MODEL_ID => {
+                    _ if OfflineModel::named(request.model.as_str()).is_some() => {
                         offline_claude.clone()
                     }
                     Some(Route::Native)
@@ -1543,7 +1578,16 @@ impl Host {
                 }
                 Ok(Some(harness))
             });
-            builder = builder.freehand(freehand);
+            let mut grok = nanocode::grok::GrokHarness::new()
+                .headless(config.headless)
+                .direct_subagents(config.subagents == Subagents::AllModels);
+            if let Some(tokens) = max_output {
+                grok = grok.max_output_tokens(tokens);
+            }
+            if let Some(tokens) = context_window {
+                grok = grok.context_window_tokens(tokens);
+            }
+            builder = builder.freehand(freehand).grok(grok);
         }
         let google_harness = if unrestricted || family.as_str() == FAMILY {
             let google_args = config.google.clone();
@@ -1738,7 +1782,7 @@ impl Host {
     async fn window_listed(&self, model: &ModelSelection) -> Result<()> {
         if self.config.context_window.is_none()
             && !native_model(model)
-            && model.as_str() != crate::offline::MODEL_ID
+            && OfflineModel::named(model.as_str()).is_none()
         {
             self.config.clients.listed().await?;
         }
@@ -1903,6 +1947,8 @@ pub async fn open_gate_store(
 fn family_extract(family: &HarnessFamily) -> Option<Arc<dyn nanocode::gates::Extract>> {
     if family.as_str() == nanocode::freehand::FAMILY {
         Some(Arc::new(nanocode::gates::FreehandExtract::new(Vec::new())))
+    } else if family.as_str() == nanocode::grok::FAMILY {
+        Some(Arc::new(nanocode::gates::GrokExtract::new(Vec::new())))
     } else {
         nanocode_embed::host::family_extract(family)
     }

@@ -1,0 +1,26 @@
+[package]
+autotests = false
+autobenches = false
+name = "nanocode-backend-grok-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Grok Build coding tools: run_terminal_command, read_file, search_replace, list_dir, grep and todo_write with exact Grok Build schemas and output formats"
+
+[dependencies]
+nanocode-platform.workspace = true
+nanocode-process-contracts.workspace = true
+nanocode-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+doctest = false
+bench = false

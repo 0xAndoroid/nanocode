@@ -216,7 +216,7 @@ fn edit(
 
 fn harness(value: &str) -> Result<HarnessArg> {
     HarnessArg::named(value).ok_or_else(|| {
-        format!("unknown harness {value:?}; expected codex (or openai, chatgpt), claude (or anthropic) or antigravity (or google, gemini)").into()
+        format!("unknown harness {value:?}; expected codex (or openai, chatgpt), claude (or anthropic), antigravity (or google, gemini), grok (or xai) or pi").into()
     })
 }
 
@@ -226,10 +226,13 @@ fn tier(value: &str) -> Result<ServiceTier> {
 }
 
 fn model(value: &str, clients: &ModelClients) -> Result<(host::Route, ModelSelection)> {
-    if value.to_ascii_lowercase().starts_with("gemini-") {
+    if let Some(family) = nanocode::HarnessFamily::infer_for_model(value)
+        && family != nanocode::HarnessFamily::Codex
+        && family != nanocode::HarnessFamily::Claude
+    {
         return Ok((
             host::Route::Native,
-            nanocode::antigravity::AntigravityHarness::selection(value),
+            ModelSelection::new(family, value.trim().to_ascii_lowercase()),
         ));
     }
     clients.resolve(value)
@@ -349,6 +352,8 @@ fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
         HarnessArg::Claude
     } else if family.as_str() == nanocode::antigravity::FAMILY {
         HarnessArg::Antigravity
+    } else if family.as_str() == nanocode::grok::FAMILY {
+        HarnessArg::Grok
     } else if family.as_str() == nanocode::pi::FAMILY {
         HarnessArg::Pi
     } else if family.as_str() == nanocode::freehand::FAMILY {
@@ -397,6 +402,10 @@ fn effective_model(
             nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL,
             ),
+        ),
+        Some(HarnessArg::Grok) => (
+            Source::Harness,
+            nanocode::grok::GrokHarness::selection(nanocode::grok::DEFAULT_MODEL),
         ),
         Some(HarnessArg::Pi) => (
             Source::Harness,

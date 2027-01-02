@@ -392,6 +392,10 @@ pub trait AgentFactory: Send + Sync + 'static {
     ) -> Option<BackendFuture<Result<(Agent, AgentEvents)>>> {
         None
     }
+
+    fn uses_routed_same_family(&self) -> bool {
+        false
+    }
 }
 
 pub struct CrossHarnessOnly;
@@ -404,6 +408,61 @@ impl AgentFactory for CrossHarnessOnly {
         _host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         unsupported("same_harness_spawn")
+    }
+}
+
+pub struct RoutedNative {
+    thinking: Arc<nanocode_sync::Atom<Thinking>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RoutedNative {
+    #[must_use]
+    pub const fn new(
+        thinking: Arc<nanocode_sync::Atom<Thinking>>,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self { thinking, stopped }
+    }
+}
+
+impl AgentFactory for RoutedNative {
+    fn uses_routed_same_family(&self) -> bool {
+        true
+    }
+
+    fn ensure_available(&self, _parent: AgentHandle) -> BackendFuture<Result<()>> {
+        let stopped = self.stopped.load(std::sync::atomic::Ordering::Acquire);
+        Box::pin(async move {
+            if stopped {
+                Err(NanocodeError::AgentStopped)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn settings(
+        &self,
+        parent: AgentHandle,
+    ) -> BackendFuture<Result<(crate::ModelSelection, Thinking)>> {
+        let stopped = self.stopped.load(std::sync::atomic::Ordering::Acquire);
+        let thinking = *self.thinking.get();
+        Box::pin(async move {
+            if stopped {
+                return Err(NanocodeError::AgentStopped);
+            }
+            Ok((parent.harness_model(), thinking))
+        })
+    }
+
+    fn spawn(
+        &self,
+        _parent: AgentHandle,
+        _options: SpawnOptions,
+        _host_context: Option<Arc<str>>,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        unsupported("routed_native_spawn")
     }
 }
 

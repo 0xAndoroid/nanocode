@@ -375,15 +375,17 @@ pub enum HarnessArg {
     Codex,
     Claude,
     Antigravity,
+    Grok,
     Pi,
     Freehand,
 }
 
 impl HarnessArg {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Codex,
         Self::Claude,
         Self::Antigravity,
+        Self::Grok,
         Self::Pi,
         Self::Freehand,
     ];
@@ -393,6 +395,7 @@ impl HarnessArg {
             "codex" | "openai" | "chatgpt" => Some(Self::Codex),
             "claude" | "anthropic" => Some(Self::Claude),
             "antigravity" | "google" | "gemini" => Some(Self::Antigravity),
+            "grok" | "xai" | "grok5" | "grok-5" => Some(Self::Grok),
             "pi" => Some(Self::Pi),
             "freehand" => Some(Self::Freehand),
             _ => None,
@@ -404,15 +407,19 @@ impl HarnessArg {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
+            Self::Grok => "grok",
             Self::Pi => "pi",
             Self::Freehand => "freehand",
         }
     }
-    const CHOICES: [Choice; 5] = [
+    const CHOICES: [Choice; 6] = [
         Choice::new("codex").help("OpenAI Codex models (ChatGPT login)"),
         Choice::new("claude").help("Anthropic Claude models (Claude Code login)"),
         Choice::new("antigravity").help(
             "Google Antigravity's engine on Gemini models (nanocode login google for a subscription, GEMINI_API_KEY, AGY_LLM_GATEWAY_URL, or Vertex AI after nanocode setup google)",
+        ),
+        Choice::new("grok").help(
+            "xAI Grok 5 and Grok Build harness (XAI_API_KEY or GROK_API_KEY, Responses API with Grok Build tools and compaction)",
         ),
         Choice::new("pi").help(
             "Pi 1.8.0 prompt and tool harness running on Claude or OpenAI/GPT models",
@@ -557,7 +564,7 @@ const SESSION: Group = Group::new(&[
         .long("model")
         .env("NANOCODE_MODEL")
         .help(
-            "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo wallet; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
+            "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo wallet; offline (Qwen4-35B-A3B) and offline:inkling (Inkling 2 Mini) run on this Mac; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
         ),
     Argument::value("harness", "HARNESS", Parser::Choice(&HarnessArg::CHOICES))
         .long("harness")

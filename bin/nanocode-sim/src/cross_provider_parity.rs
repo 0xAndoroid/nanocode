@@ -5338,6 +5338,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
     let nc2 = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .durability(store2)
+        .without_subagents()
         .pi(breaker_harness)
         .for_backend::<nanocode::pi::Pi>()
         .model("gpt-6.2-sol".to_owned())
