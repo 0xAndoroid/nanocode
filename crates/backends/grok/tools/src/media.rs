@@ -19,7 +19,10 @@ const MIN_REF_VIDEO_DURATION: u32 = 1;
 const MAX_REF_VIDEO_DURATION: u32 = 15;
 const VALID_VIDEO_ASPECT_RATIOS: [&str; 7] = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
 
+#[cfg(not(target_family = "wasm"))]
 pub type MediaFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_family = "wasm")]
+pub type MediaFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaImage {
