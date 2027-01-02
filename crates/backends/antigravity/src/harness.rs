@@ -558,7 +558,7 @@ impl AntigravityHarness {
                         parent.root_session_id(),
                         Some(parent.session_id().to_owned()),
                         nanocode_agent_core::Origin::Subagent,
-                        1,
+                        parent.depth().saturating_add(1),
                     )
                 })
             })
@@ -607,6 +607,7 @@ impl AntigravityHarness {
         .with_root_session_id(root)
         .with_transient(transient.is_some())
         .with_origin(lineage.origin)
+        .with_depth(lineage.depth)
         .with_spawn_factory(spec.spawn_factory.clone())
         .with_child_journal(durable.as_ref().map(|durable| durable.journal.clone()));
         let session_context = services.session_context();

@@ -75,6 +75,8 @@ pub enum Mutation {
     KeepInvisibleReasoning,
     CompactionUsageDropped,
     CompactionOutputPublished,
+    StoppedDriverSpawns,
+    ForkDropsDelegates,
 }
 
 type OutputHold = (

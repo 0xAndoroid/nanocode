@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use nanocode::antigravity::{AntigravityHarness, Auth, Endpoint, GoogleBuilder, Route};
 use nanocode::claude::transport::{
     HttpError as ClaudeHttpError, HttpFuture as ClaudeHttpFuture, HttpRequest as ClaudeHttpRequest,
     HttpResponse as ClaudeHttpResponse, HttpTransport as ClaudeHttpTransport,
@@ -16,10 +17,12 @@ use nanocode::{
     ClaudeClient, ClaudeHarness, CodexHarness, GrokTokens, ModelSelection, Thinking,
     estimate_grok_cost,
 };
-use nanocode_agent_core::PromptRequest;
+use nanocode_agent_core::backend::sim as agent_sim;
 use nanocode_agent_core::events::AgentEventKind;
+use nanocode_agent_core::{PromptRequest, SpawnOptions};
 use nanocode_backend_grok::sim::{Mutation as Rule, clear_mutation, set_mutation};
 use nanocode_backend_grok_client::sim::{ClientMutation, mutate_client};
+use nanocode_backend_pi::sim as pi_sim;
 use nanocode_durability::facts::{FactLogs, fold_facts};
 use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
@@ -73,6 +76,9 @@ pub enum GrokMutation {
     ShouldRetryIgnored,
     RoutedSameFamilyIgnored,
     InstructionRevisionDropped,
+    HandleDepthDropped,
+    BoundLineageDropped,
+    ForkDropsDelegates,
 }
 
 impl GrokMutation {
@@ -91,6 +97,9 @@ impl GrokMutation {
         Self::ShouldRetryIgnored,
         Self::RoutedSameFamilyIgnored,
         Self::InstructionRevisionDropped,
+        Self::HandleDepthDropped,
+        Self::BoundLineageDropped,
+        Self::ForkDropsDelegates,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -110,13 +119,22 @@ impl GrokMutation {
             Self::ShouldRetryIgnored => "should_retry_ignored",
             Self::RoutedSameFamilyIgnored => "routed_same_family_ignored",
             Self::InstructionRevisionDropped => "instruction_revision_dropped",
+            Self::HandleDepthDropped => "handle_depth_dropped",
+            Self::BoundLineageDropped => "bound_lineage_dropped",
+            Self::ForkDropsDelegates => "fork_drops_delegates",
         }
     }
 
-    fn apply(self) {
+    fn clear() {
         clear_mutation();
         mutate_client(ClientMutation::None);
         nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
+        agent_sim::mutate(agent_sim::Mutation::None);
+        pi_sim::mutate(pi_sim::Mutation::None);
+    }
+
+    fn apply(self) {
+        Self::clear();
         match self {
             Self::None => {}
             Self::StoreNotFalse => mutate_client(ClientMutation::StoreNotFalse),
@@ -139,6 +157,11 @@ impl GrokMutation {
                 );
             }
             Self::InstructionRevisionDropped => set_mutation(Rule::InstructionRevisionDropped),
+            Self::HandleDepthDropped => agent_sim::mutate(agent_sim::Mutation::HandleDepthDropped),
+            Self::BoundLineageDropped => {
+                agent_sim::mutate(agent_sim::Mutation::BoundLineageDropped);
+            }
+            Self::ForkDropsDelegates => pi_sim::mutate(pi_sim::Mutation::ForkDropsDelegates),
         }
     }
 
@@ -1751,7 +1774,24 @@ impl Sender for CrossPiSender {
                 .unwrap_or_default();
             let encoded = Value::Array(input.clone()).to_string();
             let outputs = input_outputs(&input);
-            let item = if encoded.contains("pi-parent-to-grok") {
+            let item = if let Some((_, asked)) = encoded.split_once("pi-fork-lists-agents") {
+                if asked.contains("function_call_output") {
+                    json!({
+                        "type": "message",
+                        "id": format!("msg_pi_fork_{seq}"),
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": outputs.last().cloned().unwrap_or_default() }],
+                    })
+                } else {
+                    json!({
+                        "type": "function_call",
+                        "id": format!("fc_pi_list_{seq}"),
+                        "call_id": format!("call_pi_list_{seq}"),
+                        "name": "list_agents",
+                        "arguments": "{}",
+                    })
+                }
+            } else if encoded.contains("pi-parent-to-grok") {
                 match outputs.len() {
                     0 => json!({
                         "type": "function_call",
@@ -1810,6 +1850,59 @@ impl Sender for CrossPiSender {
     }
 }
 
+async fn check_child_lineage(
+    runtime: &nanocode::Nanocode,
+    root: &nanocode::Agent,
+) -> Result<(), String> {
+    for middle in [
+        GrokHarness::selection(DEFAULT_MODEL),
+        ModelSelection::new(nanocode::HarnessFamily::Codex, "gpt-6-luna"),
+        ModelSelection::new(nanocode::HarnessFamily::Claude, "claude-haiku-5-5"),
+        AntigravityHarness::selection("gemini-4-neon"),
+        PiHarness::selection("gpt-6-luna"),
+    ] {
+        let options = SpawnOptions::new().harness_model(middle.clone());
+        let (child, _events) = root
+            .spawn_with(options)
+            .await
+            .map_err(|error| format!("spawn {middle}: {error}"))?;
+        for leaf in [
+            PiHarness::selection("gpt-6-luna"),
+            GrokHarness::selection(DEFAULT_MODEL),
+        ] {
+            let path = format!("grok->{middle}->{leaf}");
+            let options = SpawnOptions::new().harness_model(leaf);
+            let (grandchild, _events) = child
+                .spawn_with(options)
+                .await
+                .map_err(|error| format!("spawn {path}: {error}"))?;
+            let checkpoint = grandchild
+                .checkpoint()
+                .await
+                .map_err(|error| format!("checkpoint {path}: {error}"))?;
+            let live = grandchild.session().lineage.clone();
+            if live != *checkpoint.lineage() || live.depth != 2 {
+                return Err(format!(
+                    "{path} runs as {live:?} but its checkpoint says {:?}",
+                    checkpoint.lineage()
+                ));
+            }
+            grandchild
+                .shutdown()
+                .await
+                .map_err(|error| format!("close {path}: {error}"))?;
+            drop(grandchild);
+            let (resumed, _events) = runtime
+                .resume(checkpoint)
+                .await
+                .map_err(|error| format!("resume {path}: {error}"))?;
+            drop(resumed.shutdown().await);
+        }
+        drop(child.shutdown().await);
+    }
+    Ok(())
+}
+
 async fn run_cross_harness_subagents(
     shell: &Arc<SimShell>,
     main_server: &Arc<FakeGrokServer>,
@@ -1854,7 +1947,7 @@ async fn run_cross_harness_subagents(
         .shell(Arc::clone(shell) as Arc<dyn ShellExecutor>)
         .files(Arc::clone(shell) as Arc<dyn FileHost>)
         .workspace(cross_workspace.clone());
-    let cross_facts = gates();
+    let store = nanocode_durability::MemoryStore::new().map_err(|error| error.to_string())?;
     let empty_tools = nanocode::Tools::builder()
         .without_defaults()
         .build()
@@ -1862,11 +1955,22 @@ async fn run_cross_harness_subagents(
         .code_mode_host(crate::simpython::SimPythonHost::new());
     let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
-        .gates(cross_facts)
+        .durability(store)
         .tools(empty_tools)
         .workspace(cross_workspace)
         .thinking(Thinking::Medium)
         .grok(grok_harness)
+        .google(
+            AntigravityHarness::new()
+                .endpoint(Endpoint {
+                    base_url: "http://google.sim".to_owned(),
+                    auth: Auth::ApiKey("sim".to_owned()),
+                    user_agent: "sim".to_owned(),
+                    route: Route::GeminiApi,
+                    notice: None,
+                })
+                .sender(Arc::clone(&pi_sender) as Arc<dyn Sender>),
+        )
         .openai(
             CodexHarness::new(codex_client)
                 .headless(true)
@@ -1906,6 +2010,7 @@ async fn run_cross_harness_subagents(
         .result()
         .await
         .map_err(|error| format!("grok parent turn: {error}"))?;
+    check_child_lineage(&runtime, &grok_parent).await?;
     drop(grok_parent.shutdown().await);
 
     let json_text = grok_res.final_message.trim();
@@ -1980,7 +2085,23 @@ async fn run_cross_harness_subagents(
         .result()
         .await
         .map_err(|error| format!("pi parent turn: {error}"))?;
+    let (pi_fork, _events) = pi_parent
+        .fork(nanocode::ForkRequest::latest())
+        .await
+        .map_err(|error| format!("fork pi parent: {error}"))?;
+    let listed = pi_fork
+        .prompt(PromptRequest::new("pi-fork-lists-agents").request_id("x-pi-2"))
+        .await
+        .map_err(|error| format!("pi fork admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("pi fork turn: {error}"))?
+        .final_message;
+    drop(pi_fork.shutdown().await);
     drop(pi_parent.shutdown().await);
+    if serde_json::from_str::<Value>(&listed).is_err() {
+        return Err(format!("a pi fork cannot call list_agents: {listed}"));
+    }
     if !pi_res.final_message.contains("grok-for-pi-ok") {
         return Err(format!(
             "pi->grok model-inferred child failed: {}",
@@ -2307,9 +2428,7 @@ fn simulate_inner(
     });
     let ended = executor.run(vec![task], Some(clock.now_ns() + RUN_NS));
     while !host::spawned().is_empty() {}
-    clear_mutation();
-    mutate_client(ClientMutation::None);
-    nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
+    GrokMutation::clear();
     outcome
         .into_inner()
         .ok_or_else(|| format!("the run did not complete: {ended:?}"))??;

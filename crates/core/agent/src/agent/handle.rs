@@ -804,8 +804,10 @@ impl AgentHandle {
     }
 
     #[must_use]
-    pub const fn with_depth(mut self, depth: u32) -> Self {
-        self.depth = depth;
+    pub fn with_depth(mut self, depth: u32) -> Self {
+        if !super::backend::sim::mutated(super::backend::sim::Mutation::HandleDepthDropped) {
+            self.depth = depth;
+        }
         self
     }
 

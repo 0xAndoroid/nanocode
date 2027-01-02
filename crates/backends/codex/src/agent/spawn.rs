@@ -217,7 +217,8 @@ pub(super) fn spawn_agent_driver(
     )
     .with_root_session_id(origin.lineage.root_session_id.as_str())
     .with_transient(spawner.transient)
-    .with_origin(origin.lineage.origin);
+    .with_origin(origin.lineage.origin)
+    .with_depth(origin.lineage.depth);
     if let Some(factory) = &spawner.spawn_factory {
         child_handle = child_handle.with_spawn_factory(factory.clone());
     }

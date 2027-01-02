@@ -3309,6 +3309,9 @@ impl PreparedCompaction for Inner {
                 && !crate::sim::mutated(crate::sim::Mutation::UnresolvedInstallKeepsDriver)
             {
                 self.life.store(STOPPED, Ordering::Release);
+                if !crate::sim::mutated(crate::sim::Mutation::StoppedDriverSpawns) {
+                    self.stopped.store(true, Ordering::Release);
+                }
             }
             installed
         })

@@ -173,6 +173,7 @@ mutations! {
     SaveSnapshotsEarly => "save_snapshots_early", pi;
     ShutdownHoldsWriter => "shutdown_holds_writer", pi;
     KeepInvisibleReasoning => "keep_invisible_reasoning", pi;
+    StoppedDriverSpawns => "stopped_driver_spawns", pi;
     FreshCutFenced => "gates_fresh_cut_fenced", gates;
 }
 
@@ -1909,6 +1910,9 @@ async fn unresolved_install(applied: bool) -> Result<(), String> {
         return Err("the driver still runs after an unresolved install".to_owned());
     }
     store.down.store(false, Ordering::Release);
+    if session.agent.spawn().await.is_ok() {
+        return Err("a stopped driver spawned a child".to_owned());
+    }
     session.ask("mark-after").await?;
     if session.last_installed()?.is_some() != applied {
         return Err("the reopened session reports another last compaction".to_owned());

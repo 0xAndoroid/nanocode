@@ -408,7 +408,7 @@ impl GrokHarness {
 
         let driver = Driver::new(Inner::new(DriverConfig {
             session_id,
-            lineage,
+            lineage: lineage.clone(),
             workspace: workspace.to_path_buf(),
             model,
             thinking,
@@ -431,7 +431,7 @@ impl GrokHarness {
             fact_log: opened.log,
             initial: opened.initial,
         }));
-        Ok((backend_runtime.bind(driver), events))
+        Ok((backend_runtime.with_lineage(lineage).bind(driver), events))
     }
 }
 

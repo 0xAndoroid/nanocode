@@ -13,8 +13,8 @@ use crate::prompts::ContextFile;
 use crate::tools::local_tools;
 use crate::types::CacheRetention;
 use nanocode_agent_config::configuration::{
-    AgentResult, BuiltinFormats, DelegationAuthority, HostServices, RuntimeBackend, RuntimeRequest,
-    Settings, child_lineage,
+    AgentResult, BuiltinFormats, DelegationAuthority, DelegationTools, HostServices,
+    RuntimeBackend, RuntimeRequest, Settings, child_lineage,
 };
 use nanocode_agent_core::{
     Agent, AgentHandle, BackendId, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
@@ -47,6 +47,7 @@ struct PiFactory {
     store: Option<SharedStore>,
     router: Arc<dyn AgentFactory>,
     routed: RoutedNative,
+    subagents: Option<Arc<dyn DelegationTools>>,
 }
 
 impl AgentFactory for PiFactory {
@@ -79,6 +80,10 @@ impl AgentFactory for PiFactory {
         let workspace = Arc::clone(&self.workspace);
         let store = self.store.clone();
         let spawn_factory = Arc::clone(&self.router);
+        let subagents = self
+            .subagents
+            .clone()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ForkDropsDelegates));
         Box::pin(async move {
             if !matches!(request.point(), ForkPoint::Latest) || request.origin() != Origin::Fork {
                 return Err(NanocodeError::UnsupportedCapability {
@@ -135,7 +140,7 @@ impl AgentFactory for PiFactory {
                     settings,
                     services,
                     defaults: Settings::default(),
-                    subagents: None,
+                    subagents,
                 })
                 .await
         })
@@ -648,6 +653,7 @@ impl RuntimeBackend for PiHarness {
                 store: durable_store.clone(),
                 router: Arc::clone(&spec.spawn_factory),
                 routed: RoutedNative::new(Arc::clone(&thinking), Arc::clone(&stopped)),
+                subagents: subagents.clone(),
             });
             let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
             let handle = AgentHandle::new(session_id.clone(), model.clone(), factory.clone())
@@ -807,7 +813,7 @@ impl RuntimeBackend for PiHarness {
                 initial_completed,
                 initial_steps,
                 session_id,
-                lineage,
+                lineage: lineage.clone(),
                 events: backend_runtime.events(),
                 workspace: selected_tools.replacement_workspace().map_or_else(
                     || workspace.to_path_buf(),
@@ -853,7 +859,7 @@ impl RuntimeBackend for PiHarness {
             if forking && !empty_fact_log {
                 driver.inner.persist_checkpoint().await?;
             }
-            let agent = backend_runtime.bind(driver);
+            let agent = backend_runtime.with_lineage(lineage).bind(driver);
             Ok((agent, events))
         })
     }

@@ -1274,6 +1274,7 @@ default_table='
 1 canary_pi_compaction_standing_notice_withdrawn canary:8 --scenario pi_compaction --mutation standing_notice_withdrawn
 1 canary_pi_compaction_idle_refold_error_dropped canary:8 --scenario pi_compaction --mutation idle_refold_error_dropped
 1 canary_pi_compaction_unresolved_install_keeps_driver canary:8 --scenario pi_compaction --mutation unresolved_install_keeps_driver
+1 canary_pi_compaction_stopped_driver_spawns canary:8 --scenario pi_compaction --mutation stopped_driver_spawns
 1 canary_pi_compaction_shutdown_leaves_ticket canary:8 --scenario pi_compaction --mutation shutdown_leaves_ticket
 1 canary_pi_compaction_lost_append_returned canary:8 --scenario pi_compaction --mutation lost_append_returned
 1 canary_pi_compaction_note_closes_open_turn canary:8 --scenario pi_compaction --mutation note_closes_open_turn
@@ -1635,6 +1636,9 @@ default_table='
 1 canary_grok_should_retry_ignored canary:16 --scenario grok --mutation should_retry_ignored
 1 canary_grok_routed_same_family_ignored canary:16 --scenario grok --mutation routed_same_family_ignored
 1 canary_grok_instruction_revision_dropped canary:16 --scenario grok --mutation instruction_revision_dropped
+1 canary_grok_handle_depth_dropped canary:16 --scenario grok --mutation handle_depth_dropped
+1 canary_grok_bound_lineage_dropped canary:16 --scenario grok --mutation bound_lineage_dropped
+1 canary_grok_fork_drops_delegates canary:16 --scenario grok --mutation fork_drops_delegates
 2 cold_resume_wire pass --scenario cold_resume_wire
 1 canary_cold_resume_wire_context_step_repeated canary:4 --scenario cold_resume_wire --mutation context_step_repeated
 1 canary_cold_resume_wire_context_step_window_ignored canary:4 --scenario cold_resume_wire --mutation context_step_window_ignored

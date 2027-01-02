@@ -578,6 +578,8 @@ pub mod sim {
         OpenedBeforeEnded,
         StoppedOverflowInstalls,
         ReopenEndsSession,
+        HandleDepthDropped,
+        BoundLineageDropped,
     }
 
     std::thread_local! {
@@ -990,7 +992,9 @@ impl BackendRuntime {
 
     #[must_use]
     pub fn with_lineage(mut self, lineage: Lineage) -> Self {
-        self.lineage = lineage;
+        if !sim::mutated(sim::Mutation::BoundLineageDropped) {
+            self.lineage = lineage;
+        }
         self
     }
 
